@@ -446,10 +446,12 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
         Request::OpenViewer {
             host: EventId::new(),
             writable: false,
+            attempt_id: None,
         },
         Request::OpenViewer {
             host: EventId::new(),
             writable: true,
+            attempt_id: None,
         },
         Request::Stop {
             session: person.clone(),

@@ -158,6 +158,7 @@ impl Tile {
         fits: bool,
         remote: Option<crate::remote::Client>,
     ) -> Self {
+        let explicit_watch = !fits;
         let fits = fits && remote.is_none();
         let session_id = session.key.clone();
         let shown_ = Arc::new(Mutex::new(Shown::default()));
@@ -183,7 +184,7 @@ impl Tile {
                         Ok(stream) => Watch::remote(stream).await,
                         Err(error) => Err(error),
                     },
-                    None => Watch::open(&socket).await,
+                    None => Watch::open(&socket, explicit_watch).await,
                 };
                 let note = match link {
                     Ok(mut watch) => {
@@ -652,6 +653,31 @@ fn paint_tile(
 // ----- keys ------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Trigger {
+    Enter,
+    LetterO,
+    KittyEnter,
+    Finder,
+}
+
+impl Trigger {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::LetterO => "o",
+            Self::KittyEnter => "kitty_enter",
+            Self::Finder => "finder",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CsiClass {
+    Kitty,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Key {
     Left,
     Right,
@@ -661,7 +687,8 @@ pub(super) enum Key {
     PageDown,
     Scroll(isize),
     Typing,
-    Open,
+    Open(Trigger),
+    UnknownCsi(CsiClass),
     /// `/`, Ctrl-P: open the finder.
     Find,
     /// `?`.
@@ -709,7 +736,7 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
         }
         const KITTY_ENTER: &[&[u8]] = &[b"\x1b[13u", b"\x1b[13;1u", b"\x1b[13;1:1u"];
         if let Some(key) = KITTY_ENTER.iter().find(|key| rest.starts_with(key)) {
-            out.push(Key::Open);
+            out.push(Key::Open(Trigger::KittyEnter));
             at += key.len();
             continue;
         }
@@ -719,7 +746,8 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
         let (key, len) = match rest {
             // Ctrl-C, in raw mode a plain byte.
             [b'q' | 0x03, ..] => (Some(Key::Quit), 1),
-            [b'\r' | b'\n' | b'o', ..] => (Some(Key::Open), 1),
+            [b'\r' | b'\n', ..] => (Some(Key::Open(Trigger::Enter)), 1),
+            [b'o', ..] => (Some(Key::Open(Trigger::LetterO)), 1),
             [b'h', ..] => (Some(Key::Left), 1),
             [b'l', ..] => (Some(Key::Right), 1),
             [b'k', ..] => (Some(Key::Up), 1),
@@ -753,7 +781,14 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
             // Any other sequence is skipped whole, so none of its bytes
             // reads as a key of its own.
             [0x1b, b'[', tail @ ..] => match tail.iter().position(|b| (0x40..=0x7e).contains(b)) {
-                Some(end) => (unknown, end + 3),
+                Some(end) => {
+                    let class = if tail[end] == b'u' {
+                        CsiClass::Kitty
+                    } else {
+                        CsiClass::Other
+                    };
+                    (unknown.map(|_| Key::UnknownCsi(class)), end + 3)
+                }
                 None if !detach => break,
                 None => (unknown, rest.len()),
             },
@@ -804,6 +839,8 @@ struct Viewer {
     last_find: String,
     /// How wide this terminal draws the glyphs terminals disagree on.
     widths: Widths,
+    attach_failure: Option<(super::diagnostics::AttemptId, &'static str)>,
+    unknown_csi: [u32; 2],
 }
 
 /// The most a count is taken to be.
@@ -823,6 +860,8 @@ impl Viewer {
             g: false,
             last_find: String::new(),
             widths: Widths::WIDEST,
+            attach_failure: None,
+            unknown_csi: [0; 2],
         }
     }
 
@@ -937,11 +976,15 @@ impl Viewer {
         let last = self.tiles.len().saturating_sub(1);
         match key {
             Key::Quit => return Some(Left::Quit),
-            Key::Open => {
+            Key::Open(trigger) => {
                 return self
                     .tiles
                     .get(self.focus)
-                    .map(|tile| Left::Attach(tile.session.clone()));
+                    .map(|tile| Left::Attach(tile.session.clone(), trigger));
+            }
+            Key::UnknownCsi(class) => {
+                let count = &mut self.unknown_csi[class as usize];
+                *count = count.saturating_add(1);
             }
             Key::Find => self.finder = Some(Finder::new(self.focus)),
             Key::Help => self.help = true,
@@ -983,7 +1026,10 @@ impl Viewer {
                 self.last_find = std::mem::take(&mut finder.query);
                 self.finder = None;
                 if edit == Edit::Accept {
-                    return Some(Left::Attach(self.tiles[self.focus].session.clone()));
+                    return Some(Left::Attach(
+                        self.tiles[self.focus].session.clone(),
+                        Trigger::Finder,
+                    ));
                 }
             }
             edit => finder.edit(edit),
@@ -1147,6 +1193,8 @@ impl Viewer {
             let titles = self.titles();
             cursor = finder::paint(&mut frame, area, open, &self.found(), &titles);
             " find · Enter attach · Tab show · Ctrl-N/P move · Ctrl-U clear · Esc close".to_owned()
+        } else if let Some((id, category)) = self.attach_failure {
+            format!(" Attach failed ({category}) · {id}")
         } else {
             status
         };
@@ -1209,7 +1257,7 @@ enum Left {
     Quit,
     AllAttached,
     /// Attach to this session, then come back.
-    Attach(Session),
+    Attach(Session, Trigger),
 }
 
 /// Opening the raw terminal fails on Windows (`RawTerminal`), before any
@@ -1287,8 +1335,11 @@ async fn stay(
                 if let Some(relist) = relist.as_mut()
                     && let Ok(sessions) = (relist.fetch)().await
                 {
-                    let Some(sessions) = relist.visible(sessions) else { break Left::AllAttached };
-                    viewer.list(sessions);
+                    match relist.visible(sessions) {
+                        Some(sessions) => viewer.list(sessions),
+                        None if viewer.attach_failure.is_some() => viewer.list(Vec::new()),
+                        None => break Left::AllAttached,
+                    }
                     dirty = true;
                 }
             }
@@ -1299,7 +1350,19 @@ async fn stay(
                 }
                 pending.extend_from_slice(&input[..n]);
                 let (rows, cols) = terminal.window()?;
+                let previous_csi = viewer.unknown_csi;
                 let (changed, leave) = viewer.input(&mut pending, rows, cols);
+                if let Some(paths) = relist.as_ref().map(|grid| grid.paths) {
+                    let [kitty, other] = viewer.unknown_csi;
+                    // One notice per class per Watch invocation. Include total
+                    // counts with each subsequent attach for input diagnosis.
+                    if (previous_csi[0] == 0 && kitty != 0) || (previous_csi[1] == 0 && other != 0) {
+                        use super::diagnostics::{AttemptId, Trace};
+                        Trace::new(paths, AttemptId::new(), "watch").event("unrecognized_csi", serde_json::json!({
+                            "kitty_count": kitty, "other_csi_count": other,
+                        }));
+                    }
+                }
                 dirty |= changed;
                 if let Some(leave) = leave {
                     break leave;
@@ -1319,6 +1382,7 @@ type Listing = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Vec<Session>
 type Relist<'a> = Box<dyn FnMut() -> Listing + Send + 'a>;
 
 struct GridListing<'a> {
+    paths: &'a Paths,
     fetch: Relist<'a>,
     all: bool,
     just_detached: Option<String>,
@@ -1388,6 +1452,7 @@ async fn watch_grid(
 ) -> anyhow::Result<()> {
     let first = sessions().await?;
     let mut grid = GridListing {
+        paths,
         fetch: Box::new(sessions),
         all,
         just_detached: None,
@@ -1406,19 +1471,39 @@ async fn watch_grid(
                 println!("{HINT}");
                 return Ok(());
             }
-            Left::Attach(session) => {
-                let result = match &viewer.remote {
-                    Some(client) => match client.stream(session.key.clone(), true).await {
-                        Ok(stream) => super::attach_stream(stream, &session.title, None).await,
-                        Err(error) => Err(error),
-                    },
-                    None => super::attach(&session.tty, paths, &session.title).await,
-                };
-                if let Err(error) = result {
-                    eprintln!("{error:#}");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+            Left::Attach(session, trigger) => {
+                use super::diagnostics::{AttemptId, Trace, category};
+                let id = AttemptId::new();
+                let host = if viewer.remote.is_none() {
+                    super::viewer_address(&session.tty)
+                        .ok()
+                        .map(|(_, host)| host)
                 } else {
-                    grid.just_detached = Some(session.key);
+                    None
+                };
+                let [kitty, other] = viewer.unknown_csi;
+                Trace::new(paths, id, "watch").event("attach_selected", serde_json::json!({
+                    "trigger": trigger.name(), "host": host, "kitty_count": kitty, "other_csi_count": other,
+                }));
+                let trace = Trace::new(paths, id, "client");
+                let result = match &viewer.remote {
+                    Some(client) => {
+                        super::attach_remote(client, session.key.clone(), &session.title, trace)
+                            .await
+                    }
+                    None => super::attach_local(&session.tty, &session.title, trace).await,
+                };
+                Trace::new(paths, id, "watch").event(
+                    "attach_result",
+                    serde_json::json!({
+                        "outcome": result.as_ref().map_or_else(category, |_| "detached"),
+                    }),
+                );
+                grid.just_detached = Some(session.key);
+                if let Err(error) = result {
+                    viewer.attach_failure = Some((id, category(&error)));
+                } else {
+                    viewer.attach_failure = None;
                 }
             }
         }
@@ -1444,7 +1529,10 @@ mod tests {
 
     #[test]
     fn grid_visibility_tracks_interactive_viewers_and_the_return_from_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
         let mut listing = GridListing {
+            paths: &paths,
             fetch: Box::new(|| unreachable!()),
             all: false,
             just_detached: None,
@@ -2103,7 +2191,7 @@ mod tests {
         let mut pending = b"\x1b[13;1:".to_vec();
         assert!(keys(&mut pending).is_empty());
         pending.extend_from_slice(b"1u");
-        assert_eq!(keys(&mut pending), [Key::Open]);
+        assert_eq!(keys(&mut pending), [Key::Open(Trigger::KittyEnter)]);
         assert!(keys(&mut b"\x1b[13;2u".to_vec()).is_empty());
     }
 
@@ -2123,7 +2211,7 @@ mod tests {
                 Key::Up,
                 Key::PageUp,
                 Key::PageDown,
-                Key::Open
+                Key::Open(Trigger::Enter)
             ]
         );
         // Typing is not a key of the viewer, whatever it is.
@@ -2189,7 +2277,7 @@ mod tests {
 
     fn attached(left: Option<Left>) -> Option<String> {
         match left {
-            Some(Left::Attach(session)) => Some(session.alias),
+            Some(Left::Attach(session, _)) => Some(session.alias),
             _ => None,
         }
     }

@@ -1323,6 +1323,7 @@ mod tests {
             let request = Request::OpenViewer {
                 host: EventId::new(),
                 writable,
+                attempt_id: None,
             };
             assert!(person_only(&request).is_some());
             assert_eq!(request_effect(&request), RequestEffect::Operator);
@@ -1516,10 +1517,12 @@ mod tests {
             Request::OpenViewer {
                 host: EventId::new(),
                 writable: false,
+                attempt_id: None,
             },
             Request::OpenViewer {
                 host: EventId::new(),
                 writable: true,
+                attempt_id: None,
             },
             Request::Stop {
                 session: person.clone(),

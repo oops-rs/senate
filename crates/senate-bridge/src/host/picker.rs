@@ -138,13 +138,14 @@ impl<'a> List<'a> {
             Key::Last => self.focus = last,
             Key::Scroll(_)
             | Key::Typing
+            | Key::UnknownCsi(_)
             | Key::Find
             | Key::Help
             | Key::G
             | Key::Next
             | Key::Prev
             | Key::Digit(_) => {}
-            Key::Open => return Some(Some(self.focus)),
+            Key::Open(_) => return Some(Some(self.focus)),
             Key::Quit | Key::Detach => return Some(None),
         }
         if self.focus < self.top {
@@ -244,7 +245,10 @@ mod tests {
         assert_eq!(list.focus, 9, "stops at the last");
         list.step(Key::PageUp, 5);
         assert_eq!(list.focus, 7);
-        assert_eq!(list.step(Key::Open, 5), Some(Some(7)));
+        assert_eq!(
+            list.step(Key::Open(crate::host::view::Trigger::Enter), 5),
+            Some(Some(7))
+        );
         assert_eq!(list.step(Key::Quit, 5), Some(None));
         assert_eq!(list.step(Key::Detach, 5), Some(None));
     }
@@ -271,7 +275,12 @@ mod tests {
         let mut pending = b"j\x1b[B\r\x03".to_vec();
         assert_eq!(
             keys(&mut pending),
-            [Key::Down, Key::Down, Key::Open, Key::Quit]
+            [
+                Key::Down,
+                Key::Down,
+                Key::Open(crate::host::view::Trigger::Enter),
+                Key::Quit
+            ]
         );
     }
 }

@@ -2960,7 +2960,9 @@ async fn attach_target(
     label: Option<String>,
     read_only: bool,
 ) -> anyhow::Result<()> {
+    use crate::host::diagnostics::{AttemptId, Trace};
     use std::io::Write as _;
+    let trace = Trace::new(paths, AttemptId::new(), "client");
     let selector = match &target {
         ipc::AttachTarget::Senator { senator } => senator.to_string(),
         ipc::AttachTarget::Session { session_id } => session_id.clone(),
@@ -2972,6 +2974,19 @@ async fn attach_target(
         Duration::from_secs(6),
     )
     .await
+    .inspect_err(|error| {
+        if !read_only {
+            let category = match error {
+                ipc::ClientError::Connect { .. } => "daemon_unreachable",
+                ipc::ClientError::Timeout => "target_lookup_timeout",
+                _ => "target_lookup_failed",
+            };
+            trace.event(
+                "failed",
+                serde_json::json!({"category": category, "stage": "target_lookup"}),
+            );
+        }
+    })
     .with_context(|| format!("look up terminal for {selector}"))?;
     let label = label.unwrap_or_else(|| info.primary.to_string());
     if let Some(tty) = info.tty {
@@ -2986,7 +3001,7 @@ async fn attach_target(
             })
             .await;
         }
-        return match crate::host::attach(&tty, paths, &label).await {
+        return match crate::host::attach_local(&tty, &label, trace).await {
             Err(error) if error.downcast_ref::<crate::host::Busy>().is_some() => {
                 let rows: ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
                 let row = rows.rows.iter().find(|r| r.session_id == info.session_id);
@@ -5819,6 +5834,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
         Request::OpenViewer {
             host: EventId::new(),
             writable: true,
+            attempt_id: None,
         },
         Request::Stop {
             session: SessionSelector::default(),

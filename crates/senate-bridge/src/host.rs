@@ -7,6 +7,7 @@
 
 pub(crate) mod activity;
 pub(crate) mod control;
+pub(crate) mod diagnostics;
 mod emulation;
 mod input;
 mod keyboard;
@@ -84,8 +85,8 @@ use crate::paths::{HOME_ENV, Paths, SOCKET_PATH_LIMIT};
 
 use emulation::{Colors, Emulation, Scheme};
 pub use picker::{Choice, pick, pick_session};
-pub(crate) use terminal::attach_stream;
 pub use terminal::{Busy, attach};
+pub(crate) use terminal::{attach_local, attach_remote};
 
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -459,6 +460,8 @@ pub(crate) struct ViewTicket {
     pub peer: crate::kernel_process::BoundProcess,
     pub writable: bool,
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<diagnostics::AttemptId>,
 }
 
 pub(super) struct Admission {
@@ -515,10 +518,8 @@ impl Admission {
         true
     }
 
-    async fn viewer(&self, stream: &mut UnixStream, writable: bool) -> bool {
-        let Some(pid) = Self::peer(stream) else {
-            return false;
-        };
+    async fn viewer(&self, stream: &mut UnixStream, writable: bool) -> Option<ViewTicket> {
+        let pid = Self::peer(stream)?;
         let eligible = self
             .tickets
             .lock()
@@ -531,14 +532,14 @@ impl Admission {
                     && ticket.peer.live()
             });
         if !eligible {
-            return false;
+            return None;
         }
         let mut nonce = [0u8; 32];
         if !tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut nonce))
             .await
             .is_ok_and(|read| read.is_ok())
         {
-            return false;
+            return None;
         }
         let mut tickets = self
             .tickets
@@ -547,16 +548,13 @@ impl Admission {
         let now = Instant::now();
         tickets.retain(|(expires, _)| *expires > now);
         let nonce = hex::encode(nonce);
-        let Some(index) = tickets.iter().position(|(_, ticket)| {
+        let index = tickets.iter().position(|(_, ticket)| {
             ticket.writable == writable
                 && ticket.nonce == nonce
                 && ticket.peer.pid == pid
                 && ticket.peer.live()
-        }) else {
-            return false;
-        };
-        tickets.swap_remove(index);
-        true
+        })?;
+        Some(tickets.swap_remove(index).1)
     }
 }
 
@@ -593,11 +591,17 @@ pub(crate) fn legacy_viewer(paths: &Paths, id: &EventId) -> bool {
     !dir.join("host-protocol.json").exists() && !dir.join("host-process").exists()
 }
 
+fn read_protocol(paths: &Paths, id: &EventId) -> Option<HostProtocol> {
+    let bytes = std::fs::read(directory(paths, id).join("host-protocol.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn protocol_version(paths: &Paths, id: &EventId) -> Option<u32> {
+    read_protocol(paths, id).map(|protocol| protocol.version)
+}
+
 pub(crate) fn health(paths: &Paths, id: &EventId) -> Option<ipc::HostHealth> {
-    let protocol = std::fs::read(directory(paths, id).join("host-protocol.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<HostProtocol>(&bytes).ok());
-    if let Some(protocol) = protocol {
+    if let Some(protocol) = read_protocol(paths, id) {
         let outdated = protocol.version < HOST_PROTOCOL;
         let daemon_unverified =
             protocol.daemon.pid != std::process::id() || !protocol.daemon.live();
@@ -710,23 +714,59 @@ fn viewer_address(socket: &Path) -> anyhow::Result<(Paths, EventId)> {
     Ok((Paths::new(home), host))
 }
 
-pub(crate) async fn open_viewer(socket: &Path, writable: bool) -> anyhow::Result<UnixStream> {
-    let (paths, host) = viewer_address(socket)?;
+pub(crate) async fn open_viewer(
+    socket: &Path,
+    writable: bool,
+    trace: Option<diagnostics::Trace<'_>>,
+) -> anyhow::Result<UnixStream> {
+    use diagnostics::Failure;
+    let (paths, host) = viewer_address(socket).context(Failure("invalid_host_address"))?;
+    if let Some(trace) = trace {
+        trace.event("broker_request", serde_json::json!({ "host": host }));
+    }
     let result: Result<String, _> = ipc::request(
         &paths.socket(),
-        &ipc::Request::OpenViewer { host, writable },
+        &ipc::Request::OpenViewer {
+            host,
+            writable,
+            attempt_id: trace.map(|trace| trace.id),
+        },
         Duration::from_secs(1),
         Duration::from_secs(20),
     )
     .await;
-    match result {
+    let stream = match result {
         Ok(nonce) => connect_viewer(socket, &nonce).await,
         Err(ipc::ClientError::Remote(error)) if error.code == ipc::codes::LEGACY_HOST => {
+            if let Some(trace) = trace {
+                trace.event("broker_legacy_socket", serde_json::Value::Null);
+            }
             eprintln!("{}", error.message);
-            Ok(UnixStream::connect(socket).await?)
+            UnixStream::connect(socket).await.map_err(Into::into)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => {
+            let category = match &error {
+                ipc::ClientError::Remote(error) if error.code == ipc::codes::NOT_A_PERSON => {
+                    "auth_refused"
+                }
+                ipc::ClientError::Remote(error)
+                    if error.code == ipc::codes::VIEWER_HOST_UNREACHABLE =>
+                {
+                    "host_unreachable"
+                }
+                ipc::ClientError::Remote(_) => "broker_refused",
+                ipc::ClientError::Connect { .. } => "daemon_unreachable",
+                ipc::ClientError::Timeout => "broker_timeout",
+                _ => "broker_ipc_failed",
+            };
+            return Err(error).context(Failure(category));
+        }
     }
+    .context(Failure("host_unreachable"))?;
+    if let Some(trace) = trace {
+        trace.event("socket_connected", serde_json::Value::Null);
+    }
+    Ok(stream)
 }
 
 /// Connect an integration fixture that owns the host's launching process.
@@ -737,7 +777,7 @@ pub async fn open_fixture_viewer(socket: &Path, writable: bool) -> anyhow::Resul
         cfg!(debug_assertions) && crate::testenv::confined(socket),
         "outside a host fixture"
     );
-    let nonce = control::grant_viewer(&paths, &host, std::process::id(), writable)
+    let nonce = control::grant_viewer(&paths, &host, std::process::id(), writable, None)
         .await
         .map_err(|error| anyhow::anyhow!("{}", error.message))?;
     connect_viewer(socket, &nonce).await
@@ -1689,8 +1729,14 @@ async fn serve(
 ) -> anyhow::Result<()> {
     loop {
         let mut stream = accept(listener).await;
-        if !admission.viewer(&mut stream, true).await {
+        let Some(ticket) = admission.viewer(&mut stream, true).await else {
             continue;
+        };
+        let trace = ticket
+            .attempt_id
+            .map(|id| diagnostics::Trace::new(&admission.paths, id, "host"));
+        if let Some(trace) = trace {
+            trace.event("viewer_admitted", serde_json::Value::Null);
         }
         {
             let mut viewer = Viewer::lock(viewer);
@@ -1699,22 +1745,31 @@ async fn serve(
         }
         tty.attached.store(true, Ordering::Release);
         {
-            let relay = relay(stream, tty, viewer);
+            let relay = relay(stream, tty, viewer, trace);
             tokio::pin!(relay);
             loop {
                 tokio::select! {
                     biased;
                     result = &mut relay => {
-                        if let Err(error) = result {
-                            tracing::debug!(%error, "terminal attachment ended");
+                        let reason = match &result {
+                            Ok(()) => "viewer_closed",
+                            Err(error) => diagnostics::category(error),
+                        };
+                        if let Some(trace) = trace {
+                            trace.event("detach", serde_json::json!({"reason": reason}));
                         }
                         break;
                     }
                     mut other = accept(listener) => {
-                        if !admission.viewer(&mut other, true).await {
+                        let Some(ticket) = admission.viewer(&mut other, true).await else {
                             continue;
+                        };
+                        let replied = other.try_write(&[BUSY]).is_ok_and(|written| written == 1);
+                        if let Some(id) = ticket.attempt_id {
+                            diagnostics::Trace::new(&admission.paths, id, "host").event("reply", serde_json::json!({
+                                "reply": "BUSY", "outcome": "busy", "sent": replied,
+                            }));
                         }
-                        let _ = other.try_write(&[BUSY]);
                         // The one who asked can now see which terminal has it.
                         tty.find.notify_one();
                     }
@@ -1741,8 +1796,20 @@ async fn serve(
 }
 
 #[cfg(unix)]
-async fn relay(mut stream: UnixStream, tty: &Tty, viewer: &Mutex<Viewer>) -> anyhow::Result<()> {
-    stream.write_u8(ATTACHED_NATIVE).await?;
+async fn relay(
+    mut stream: UnixStream,
+    tty: &Tty,
+    viewer: &Mutex<Viewer>,
+    trace: Option<diagnostics::Trace<'_>>,
+) -> anyhow::Result<()> {
+    use diagnostics::Failure;
+    stream
+        .write_u8(ATTACHED_NATIVE)
+        .await
+        .context(Failure("attach_reply_write_failed"))?;
+    if let Some(trace) = trace {
+        trace.event("reply", serde_json::json!({"reply": "ATTACHED_NATIVE"}));
+    }
     let (rows, cols) = tokio::time::timeout(Duration::from_secs(3), async {
         ensure!(
             stream.read_u8().await? == RESIZE,
@@ -1750,7 +1817,22 @@ async fn relay(mut stream: UnixStream, tty: &Tty, viewer: &Mutex<Viewer>) -> any
         );
         attachment_size(&mut stream).await
     })
-    .await??;
+    .await
+    .context(Failure("initial_resize_timeout"))?
+    .map_err(|error| {
+        let reason = if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof)
+        {
+            "early_eof"
+        } else {
+            "initial_resize_failed"
+        };
+        error.context(Failure(reason))
+    })?;
+    if let Some(trace) = trace {
+        trace.event("initial_resize_received", serde_json::Value::Null);
+    }
     let (mut output, initial_screen) = tokio::time::timeout(Duration::from_secs(3), async {
         tty.resize(rows, cols).await?;
         // Subscribe alongside the snapshot and the modes, between complete
@@ -1771,7 +1853,14 @@ async fn relay(mut stream: UnixStream, tty: &Tty, viewer: &Mutex<Viewer>) -> any
         .await;
         Ok::<_, anyhow::Error>((output, initial_screen))
     })
-    .await??;
+    .await
+    .context(Failure("initial_screen_timeout"))?
+    .context(Failure("initial_screen_failed"))?;
+    if let Some(trace) = trace {
+        trace.event("initial_screen", serde_json::json!({
+            "outcome": if initial_screen.is_ok() { "sent" } else { "initial_screen_write_failed" },
+        }));
+    }
     let (mut input, mut screen) = stream.into_split();
     let mut classify = input::Input::default();
     let cursor = std::sync::Mutex::new(input::CursorQueries::default());
@@ -2058,18 +2147,19 @@ mod tests {
         let (mut sender, (mut receiver, _)) =
             tokio::try_join!(UnixStream::connect(&socket), listener.accept(),)?;
         assert!(!admission.is_daemon(&receiver, &EventId::new()).await);
-        assert!(!admission.viewer(&mut receiver, false).await);
+        assert!(admission.viewer(&mut receiver, false).await.is_none());
 
         let nonce = [37; 32];
         assert!(admission.grant(ViewTicket {
             peer,
             writable: false,
             nonce: hex::encode(nonce),
+            attempt_id: None,
         }));
-        assert!(!admission.viewer(&mut receiver, true).await);
+        assert!(admission.viewer(&mut receiver, true).await.is_none());
         sender.write_all(&nonce).await?;
-        assert!(admission.viewer(&mut receiver, false).await);
-        assert!(!admission.viewer(&mut receiver, false).await);
+        assert!(admission.viewer(&mut receiver, false).await.is_some());
+        assert!(admission.viewer(&mut receiver, false).await.is_none());
         Ok(())
     }
     use super::*;
@@ -2297,7 +2387,7 @@ mod tests {
             );
             viewer.shutdown().await.unwrap();
         };
-        let (result, ()) = tokio::join!(relay(host, &tty, &activity), check);
+        let (result, ()) = tokio::join!(relay(host, &tty, &activity, None), check);
         result.unwrap();
     }
 
@@ -2314,7 +2404,7 @@ mod tests {
             draft: input::Draft::default(),
         });
         let (host, mut client) = UnixStream::pair()?;
-        let mut relay = std::pin::pin!(relay(host, &tty, &viewer));
+        let mut relay = std::pin::pin!(relay(host, &tty, &viewer, None));
         tokio::select! {
             () = async {
                 begin_viewer(&mut client, 3, 40).await;
@@ -2356,7 +2446,7 @@ mod tests {
             drop(replay_gate);
             Ok::<_, anyhow::Error>(())
         };
-        let (relay, detach) = tokio::join!(relay(host, &tty, &viewer), detach);
+        let (relay, detach) = tokio::join!(relay(host, &tty, &viewer, None), detach);
         detach?;
         assert!(
             Viewer::lock(&viewer).draft.pending(),
@@ -2387,7 +2477,7 @@ mod tests {
                 tty.output(format!("\r\nrow-{row:03}").as_bytes()).await;
             }
         };
-        let (result, ()) = tokio::join!(relay(host, &tty, &activity), lag);
+        let (result, ()) = tokio::join!(relay(host, &tty, &activity, None), lag);
         assert!(matches!(
             result.unwrap_err().downcast_ref(),
             Some(broadcast::error::RecvError::Lagged(_))
@@ -2410,7 +2500,7 @@ mod tests {
             );
             viewer.shutdown().await.unwrap();
         };
-        let (result, ()) = tokio::join!(relay(host, &tty, &activity), reattach);
+        let (result, ()) = tokio::join!(relay(host, &tty, &activity, None), reattach);
         result.unwrap();
     }
 
@@ -2445,7 +2535,7 @@ mod tests {
             viewer.write_all(&[KEYS, 0, 1, b'R']).await.unwrap();
             viewer.shutdown().await.unwrap();
         };
-        let _ = tokio::join!(relay(host, &tty, &activity), view_only);
+        let _ = tokio::join!(relay(host, &tty, &activity, None), view_only);
         assert_eq!(Viewer::lock(&activity).activity.input_at, 0);
 
         let (host, mut viewer) = UnixStream::pair().unwrap();
@@ -2454,7 +2544,7 @@ mod tests {
             viewer.write_all(&[KEYS, 0, 1, b'x']).await.unwrap();
             viewer.shutdown().await.unwrap();
         };
-        let _ = tokio::join!(relay(host, &tty, &activity), with_input);
+        let _ = tokio::join!(relay(host, &tty, &activity, None), with_input);
         assert_ne!(Viewer::lock(&activity).activity.input_at, 0);
     }
 

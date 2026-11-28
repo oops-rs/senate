@@ -258,7 +258,11 @@ pub(super) async fn serve(
                 let screen = screen.clone();
                 let admission = admission.clone();
                 watchers.spawn(async move {
-                    if !admission.viewer(&mut stream, false).await { return; }
+                    let Some(ticket) = admission.viewer(&mut stream, false).await else { return; };
+                    if let Some(id) = ticket.attempt_id {
+                        super::diagnostics::Trace::new(&admission.paths, id, "host")
+                            .event("watch_admitted", serde_json::Value::Null);
+                    }
                     if let Err(error) = watch(stream, &screen).await {
                         tracing::debug!(%error, "a terminal watcher left");
                     }
@@ -658,23 +662,50 @@ impl Fitter {
 
 impl Watch {
     /// Start watching the host whose watch socket is `socket`.
-    pub(crate) async fn open(socket: &Path) -> anyhow::Result<Self> {
-        ensure!(
-            crate::testenv::confined(socket),
-            "watch socket is outside the test directory"
-        );
-        let mut stream = open_watch_stream(socket)
-            .await
-            .context("connect to the hosted terminal's watch socket")?;
-        match tokio::time::timeout(Duration::from_secs(3), stream.read_u8()).await?? {
-            WATCHING => {}
-            _ => bail!("unrecognized terminal host reply"),
+    pub(crate) async fn open(socket: &Path, explicit: bool) -> anyhow::Result<Self> {
+        use super::diagnostics::{AttemptId, Failure, Trace, category};
+        let address = explicit
+            .then(|| super::viewer_address(socket).ok())
+            .flatten();
+        let trace = address
+            .as_ref()
+            .map(|(paths, _)| Trace::new(paths, AttemptId::new(), "client"));
+        let result = async {
+            ensure!(
+                crate::testenv::confined(socket),
+                "watch socket is outside the test directory"
+            );
+            let mut stream = open_watch_stream(socket, trace)
+                .await
+                .context("connect to the hosted terminal's watch socket")?;
+            let reply = tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
+                .await
+                .context(Failure("startup_reply_timeout"))?
+                .map_err(|error| {
+                    let reason = if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        "early_eof"
+                    } else {
+                        "startup_reply_read_failed"
+                    };
+                    anyhow::Error::new(error).context(Failure(reason))
+                })?;
+            ensure!(reply == WATCHING, Failure("unexpected_startup_reply"));
+            let (from, to) = stream.into_split();
+            Ok(Self {
+                from: Box::new(from),
+                to: Some(to),
+            })
         }
-        let (from, to) = stream.into_split();
-        Ok(Self {
-            from: Box::new(from),
-            to: Some(to),
-        })
+        .await;
+        if let Some(trace) = trace {
+            trace.event(
+                "watch_startup",
+                serde_json::json!({
+                    "outcome": result.as_ref().map_or_else(category, |_| "watching"),
+                }),
+            );
+        }
+        result
     }
 
     pub(crate) async fn remote(
@@ -703,13 +734,16 @@ impl Watch {
     }
 }
 
-async fn open_watch_stream(socket: &Path) -> anyhow::Result<UnixStream> {
+async fn open_watch_stream(
+    socket: &Path,
+    trace: Option<super::diagnostics::Trace<'_>>,
+) -> anyhow::Result<UnixStream> {
     #[cfg(test)]
     if super::viewer_address(socket).is_err() {
         // The grid-input unit test uses a synthetic screen server without a bridge.
         return Ok(UnixStream::connect(socket).await?);
     }
-    super::open_viewer(socket, false).await
+    super::open_viewer(socket, false, trace).await
 }
 
 async fn read_frame(from: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Option<Frame>> {

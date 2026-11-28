@@ -10,6 +10,7 @@
 //! | `branches/<repository>/<branch>/` | `senate` and the daemon | the saved copy of a worktree's `.senate/` files for each branch ([`crate::follow`]) |
 //! | `bridge.sock` | the daemon | local IPC ([`crate::ipc`]), mode 0600 |
 //! | `hook-drops.log` | `senate hook` | stdin timeouts whose IPC could not be acknowledged |
+//! | `viewer-diagnostics.jsonl` | viewer, daemon and host | attach lifecycle and failure categories, joined by attempt ID |
 //!
 //! The directory itself is created with mode 0700: it holds the person's token
 //! and every session's inbox token.

@@ -70,7 +70,7 @@ impl Look {
     /// when this returns.
     pub(crate) async fn open(paths: &Paths, id: &EventId) -> Result<Self, IpcError> {
         let see = directory(paths, id).join(SOCKET);
-        let ticket = control::grant_viewer(paths, id, std::process::id(), false).await?;
+        let ticket = control::grant_viewer(paths, id, std::process::id(), false, None).await?;
         let unreadable =
             |error: anyhow::Error| IpcError::internal(format!("cannot read the screen: {error}"));
         let opened = async {
