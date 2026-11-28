@@ -162,9 +162,22 @@ mod queue {
 
         #[cfg(debug_assertions)]
         pub(crate) fn confirm_fixture(&self) -> Option<bool> {
+            self.answer_fixture(true).map(|(answered, _)| answered)
+        }
+
+        /// Answer the oldest prompt as the app would, with its reason.
+        #[cfg(debug_assertions)]
+        pub(crate) fn answer_fixture(&self, approved: bool) -> Option<(bool, String)> {
             self.poll()
                 .first()
-                .map(|prompt| self.respond(&prompt.id, true))
+                .map(|prompt| (self.respond(&prompt.id, approved), prompt.reason.clone()))
+        }
+
+        /// The prompts waiting, counted as the app polls them (which also
+        /// makes the app present for the next five seconds).
+        #[cfg(debug_assertions)]
+        pub(crate) fn pending_fixture(&self) -> usize {
+            self.poll().len()
         }
 
         // Only messages from the code-authenticated app reach these methods.
@@ -426,6 +439,9 @@ pub(crate) fn request_reason(request: &crate::ipc::Request, requester: &str) -> 
         }
         Request::Refuse { committee, seq, .. } => {
             format!("Refuse desk item {committee} #{seq}")
+        }
+        Request::Authorize { committee, seq, .. } => {
+            format!("Authorize execution of forwarded request {committee} #{seq}")
         }
         Request::DeskOpenCommittee { committee, .. } => {
             format!("Open committee {committee} and start its chair")

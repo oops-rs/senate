@@ -2194,3 +2194,282 @@ async fn ordinary_secretary_cannot_forge_direct_execution_auth_and_non_person_ca
     .await;
     server.running.shutdown().await.unwrap();
 }
+
+/// A request the desk forwarded to `refund-v2` from `commons`, without
+/// execution authorization: the forward-only receipt the grant follows.
+async fn forwarded_root(server: &TestServer, body: &str) -> Event {
+    let origin = Origin {
+        locator: "/senate::commons::senator::bob".parse().unwrap(),
+        thread: Seq(1),
+    };
+    stored(
+        server,
+        ALICE,
+        &with_acted_by(
+            from_speaker(committee(), Kind::Request, body)
+                .to(Address::senator(&path("codex")))
+                .with_meta(meta::ORIGIN, origin.value()),
+            "claude",
+        ),
+    )
+    .await
+}
+
+/// A follow-up grant in `root`'s thread, as the desk writes it.
+fn grant(root: &Event, target: &senate_core::EventId, mode: serde_json::Value) -> NewEvent {
+    from_speaker(committee(), Kind::Note, "now authorized")
+        .to(Address::senator(&path("codex")))
+        .in_thread(root.seq)
+        .with_meta(
+            meta::EXECUTION_AUTH,
+            json!({ "authorized_by": "alice", "mode": mode, "target_event_id": target }),
+        )
+}
+
+fn direct_grant(root: &Event, target: &senate_core::EventId) -> NewEvent {
+    with_acted_by(grant(root, target, json!({ "kind": "direct" })), "alice")
+        .with_meta(meta::DESK_PERSON, json!("alice"))
+}
+
+#[tokio::test]
+async fn an_already_forwarded_request_is_authorized_once_in_its_thread() {
+    let server = start(None, office_of_alice).await;
+    let root = forwarded_root(&server, "Fix the diagnostic logging").await;
+
+    // An ordinary senator cannot write a grant at all.
+    let forged = NewEvent::new(
+        committee(),
+        Kind::Note,
+        Address::senator(&path("claude")),
+        "authorized",
+    )
+    .in_thread(root.seq)
+    .with_meta(
+        meta::EXECUTION_AUTH,
+        json!({ "authorized_by": "alice", "mode": { "kind": "direct" }, "target_event_id": root.id }),
+    );
+    api_error(
+        server.post_event(ALICE, &forged).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    // A secretary without a proxy cannot issue the person's direct grant...
+    let by_secretary = with_acted_by(
+        grant(&root, &root.id, json!({ "kind": "direct" })),
+        "claude",
+    )
+    .with_meta(meta::DESK_PERSON, json!("alice"));
+    api_error(
+        server.post_event(ALICE, &by_secretary).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    // ...nor its own proxy grant.
+    let proxy = with_acted_by(
+        grant(
+            &root,
+            &root.id,
+            json!({ "kind": "secretary_proxy", "secretary": "claude" }),
+        ),
+        "claude",
+    );
+    api_error(
+        server.post_event(ALICE, &proxy).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    // The grant names its root exactly, and is a note in that thread.
+    api_error(
+        server
+            .post_event(ALICE, &direct_grant(&root, &senate_core::EventId::new()))
+            .await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+    let mut as_status = direct_grant(&root, &root.id);
+    as_status.kind = Kind::Status;
+    api_error(
+        server.post_event(ALICE, &as_status).await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+    // Only a request the desk forwarded from another committee.
+    let local = stored(
+        &server,
+        BOB,
+        &NewEvent::new(
+            committee(),
+            Kind::Request,
+            Address::senior(&name("bob")),
+            "Local work",
+        )
+        .to(Address::senator(&path("codex"))),
+    )
+    .await;
+    let mut on_local = direct_grant(&local, &local.id);
+    on_local.thread = Some(local.seq);
+    api_error(
+        server.post_event(ALICE, &on_local).await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+    // `initiated_by` names a desk secretary the person runs, on a direct grant.
+    for (who, status) in [
+        ("aider", StatusCode::FORBIDDEN),
+        ("codex", StatusCode::FORBIDDEN),
+    ] {
+        let initiated = direct_grant(&root, &root.id).with_meta(meta::INITIATED_BY, json!(who));
+        api_error(
+            server.post_event(ALICE, &initiated).await,
+            status,
+            "forbidden",
+        )
+        .await;
+    }
+
+    // The person's direct grant, initiated by the secretary, is stored once.
+    let first = direct_grant(&root, &root.id)
+        .with_meta(meta::INITIATED_BY, json!("claude"))
+        .with_id(senate_core::ExecutionAuthPayload::grant_id(&root));
+    let stored_grant = stored(&server, ALICE, &first).await;
+    let auth = senate_core::ExecutionAuthPayload::grant_of(&stored_grant).unwrap();
+    assert_eq!(auth.mode, senate_core::ExecutionAuthMode::Direct);
+    assert_eq!(auth.target_event_id.as_ref(), Some(&root.id));
+    assert_eq!(
+        stored_grant.meta.get(meta::INITIATED_BY),
+        Some(&json!("claude"))
+    );
+    assert_eq!(stored_grant.to, vec![Address::senator(&path("codex"))]);
+    // A retry is the same event; another grant is refused.
+    let retry = server.post_event(ALICE, &first).await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let retry: AppendResponse = retry.json().await.unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.event.seq, stored_grant.seq);
+    api_error(
+        server
+            .post_event(ALICE, &direct_grant(&root, &root.id))
+            .await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+    // Senators may not carry the audit key either.
+    let claimed = NewEvent::new(
+        committee(),
+        Kind::Note,
+        Address::senator(&path("claude")),
+        "I asked",
+    )
+    .with_meta(meta::INITIATED_BY, json!("claude"));
+    api_error(
+        server.post_event(ALICE, &claimed).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_grant_needs_an_unauthorized_root_and_a_proxy_grant_an_active_proxy() {
+    let server = start(None, office_of_alice).await;
+    // A root that carries its own authorization takes no grant.
+    let origin = Origin {
+        locator: "/senate::commons::senator::bob".parse().unwrap(),
+        thread: Seq(1),
+    };
+    let authorized = stored(
+        &server,
+        ALICE,
+        &with_acted_by(
+            from_speaker(committee(), Kind::Request, "Already authorized")
+                .to(Address::senator(&path("codex")))
+                .with_meta(meta::ORIGIN, origin.value())
+                .with_meta(meta::DESK_PERSON, json!("alice"))
+                .with_meta(
+                    meta::EXECUTION_AUTH,
+                    json!({ "authorized_by": "alice", "mode": { "kind": "direct" } }),
+                ),
+            "alice",
+        ),
+    )
+    .await;
+    api_error(
+        server
+            .post_event(ALICE, &direct_grant(&authorized, &authorized.id))
+            .await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+    // A root carries no target id of its own.
+    let mut targeted = with_acted_by(
+        from_speaker(committee(), Kind::Request, "Targeted root")
+            .to(Address::senator(&path("codex")))
+            .with_meta(meta::ORIGIN, origin.value())
+            .with_meta(meta::DESK_PERSON, json!("alice")),
+        "alice",
+    );
+    targeted.meta.insert(
+        meta::EXECUTION_AUTH.into(),
+        json!({ "authorized_by": "alice", "mode": { "kind": "direct" }, "target_event_id": authorized.id }),
+    );
+    api_error(
+        server.post_event(ALICE, &targeted).await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+
+    // Under an active proxy, the secretary's grant stands.
+    let route = senate_core::api::secretaries_of_path(&path("alice"));
+    let active = json!({
+        "secretaries": ["claude"],
+        "execution_proxies": [{ "secretary": "claude", "expires_at": null }]
+    });
+    assert_eq!(
+        put(&server, ALICE, &route, &active).await.status(),
+        StatusCode::OK
+    );
+    let root = forwarded_root(&server, "Proxy-authorized later").await;
+    let proxy = with_acted_by(
+        grant(
+            &root,
+            &root.id,
+            json!({ "kind": "secretary_proxy", "secretary": "claude" }),
+        ),
+        "claude",
+    );
+    let stored_grant = stored(&server, ALICE, &proxy).await;
+    assert!(matches!(
+        senate_core::ExecutionAuthPayload::grant_of(&stored_grant)
+            .unwrap()
+            .mode,
+        senate_core::ExecutionAuthMode::SecretaryProxy { .. }
+    ));
+    // `initiated_by` is for the person's direct authorization only.
+    let root2 = forwarded_root(&server, "Proxy with initiator").await;
+    let proxy2 = with_acted_by(
+        grant(
+            &root2,
+            &root2.id,
+            json!({ "kind": "secretary_proxy", "secretary": "claude" }),
+        ),
+        "claude",
+    )
+    .with_meta(meta::INITIATED_BY, json!("claude"));
+    api_error(
+        server.post_event(ALICE, &proxy2).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    server.running.shutdown().await.unwrap();
+}

@@ -282,6 +282,15 @@ pub mod codes {
     pub const INTERNAL: &str = "internal";
     /// A hosted spawn may have created a session, but has no confirmed receipt.
     pub const SPAWN_OUTCOME_UNKNOWN: &str = "spawn_outcome_unknown";
+    /// The person declined a one-shot confirmation, or their authentication failed.
+    pub const CONFIRMATION_DECLINED: &str = "confirmation_declined";
+    /// Nobody answered a one-shot confirmation within its lifetime.
+    pub const CONFIRMATION_EXPIRED: &str = "confirmation_expired";
+    /// A one-shot confirmation was withdrawn before it was answered: the
+    /// caller disconnected or the daemon is stopping.
+    pub const CONFIRMATION_CANCELED: &str = "confirmation_canceled";
+    /// What a person was asked to confirm changed before it could be done.
+    pub const CONFIRMATION_STALE: &str = "confirmation_stale";
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1913,6 +1922,22 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<EventId>,
     },
+    /// Authorize execution of a request already forwarded to another
+    /// committee, in its existing thread there, without delivering it
+    /// again. `committee` and `seq` name the forwarded root, or the asker's
+    /// item it was forwarded from. From a session (the `speaker_authorize`
+    /// tool), a desk secretary's: under its active execution proxy, or else
+    /// on the person's one-shot confirmation. Without one, the person's own
+    /// (`senate desk authorize`), always confirmed in person. The grant's
+    /// id is derived from the root, so a retry adds nothing.
+    Authorize {
+        #[serde(default)]
+        session: SessionSelector,
+        committee: CommitteeId,
+        seq: Seq,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// Send a desk item back to its sender with the reason.
     Refuse {
         session: SessionSelector,
@@ -2320,6 +2345,19 @@ pub struct Forwarded {
     /// recipients), which it would otherwise collide with.
     #[serde(rename = "forwarded_to")]
     pub to: senate_core::Locator,
+}
+
+/// A forwarded request authorized in its existing thread ([`Request::Authorize`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Authorized {
+    /// The grant in the forwarded request's thread (`duplicate` when an
+    /// earlier call already wrote it).
+    #[serde(flatten)]
+    pub posted: Posted,
+    /// The forwarded root it authorizes, on `posted.committee`.
+    pub root: Seq,
+    /// `direct` or `secretary_proxy`.
+    pub mode: String,
 }
 
 /// Where `escalate` handed a thread.

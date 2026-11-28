@@ -14,8 +14,8 @@ use senate_core::{CommitteeId, EventId, Locale, Seq};
 use super::{BridgeConfig, daemon_call, message_text, print_json, runtime};
 use crate::Paths;
 use crate::ipc::{
-    DeskAction, DeskDecision, DeskItemDetail, DeskOutcome, DocketReply, Request, SessionSelector,
-    StatusReply, UnsafeModeReply,
+    Authorized, DeskAction, DeskDecision, DeskItemDetail, DeskOutcome, DocketReply, Request,
+    SessionSelector, StatusReply, UnsafeModeReply,
 };
 
 #[derive(Args)]
@@ -75,6 +75,20 @@ enum Action {
         authorize: bool,
         /// Optional scope/reason note attached with `--authorize`.
         #[arg(long, requires = "authorize")]
+        note: Option<String>,
+    },
+    /// Authorize execution of a request already forwarded to another
+    /// committee without authorization, in its existing thread there
+    /// (Touch ID). It is not delivered again; its assignee is told.
+    #[command(after_help = "Examples:
+  senate desk authorize senate#267       The forwarded request
+  senate desk authorize office#228       The asker's item it came from
+  senate desk authorize senate#267 --note 'logs only'")]
+    Authorize {
+        /// `committee#seq`: the forwarded request, or the asker's item it was forwarded from.
+        item: String,
+        /// Optional scope note kept with the authorization.
+        #[arg(long)]
         note: Option<String>,
     },
     /// Inspect or toggle local `[desk].unsafe_ignore_execution_auth`.
@@ -142,6 +156,36 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             } else {
                 (item, DeskDecision::Forward, DeskAction::Forward)
             }
+        }
+        Action::Authorize { item, note } => {
+            let (committee, seq) = item
+                .trim()
+                .split_once('#')
+                .and_then(|(c, seq)| Some((CommitteeId::new(c).ok()?, Seq(seq.parse().ok()?))))
+                .ok_or_else(|| anyhow::anyhow!("name the request as `committee#seq`: {item:?}"))?;
+            let reply: Authorized = rt.block_on(daemon_call(
+                &paths,
+                &Request::Authorize {
+                    session: SessionSelector::default(),
+                    committee,
+                    seq,
+                    note,
+                },
+            ))?;
+            let (c, root, at) = (&reply.posted.committee, reply.root, reply.posted.seq);
+            let again = if reply.posted.duplicate {
+                locale.pick("（之前已经授权）", " (it was already authorized)")
+            } else {
+                ""
+            };
+            println!(
+                "{}",
+                locale.pick(
+                    format!("已授权执行 {c} #{root}（授权记录 #{at}）{again}；执行者已在原 thread 收到通知。"),
+                    format!("Authorized execution of {c} #{root} (grant #{at}){again}; its assignee is told in that thread."),
+                )
+            );
+            return Ok(());
         }
         Action::Unsafe { enable, disable } => {
             if enable || disable {

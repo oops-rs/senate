@@ -7,13 +7,13 @@ use senate_core::{
     api::{Me, Resolved},
 };
 
-struct Destination {
-    committee: CommitteeId,
-    address: Address,
+pub(super) struct Destination {
+    pub(super) committee: CommitteeId,
+    pub(super) address: Address,
 }
 
 impl Destination {
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         format!("{}::{}", self.committee, self.address)
     }
 }
@@ -37,14 +37,14 @@ fn origin_name(item: &Event) -> Option<String> {
 }
 
 impl Shared {
-    fn desk_no_authority(&self) -> IpcError {
+    pub(super) fn desk_no_authority(&self) -> IpcError {
         IpcError::new(codes::NOT_PRESIDING, self.locale.pick(
             "只有 Speaker 本人或担任 Speaker 的智能体的所有者可以处理此请求。",
             "Only the Speaker or the owner of the agent serving as Speaker can decide this request.",
         ))
     }
 
-    async fn desk_destination(&self, item: &Event) -> Result<Destination, IpcError> {
+    pub(super) async fn desk_destination(&self, item: &Event) -> Result<Destination, IpcError> {
         let unsupported = || {
             IpcError::bad_request(self.locale.pick(
                 "这里只能处理本 Senate 内发往其他委员会的请求。",
@@ -337,76 +337,15 @@ impl Shared {
                             authorized_by: me.person.clone(),
                             mode: senate_core::ExecutionAuthMode::Direct,
                             note,
+                            target_event_id: None,
                         })
                     }
                     _ => None,
                 };
                 let target = self.desk_destination(&item).await?;
-                let delivery_id = EventId::derived(
-                    item.ts.timestamp_millis().cast_unsigned(),
-                    &format!("person-desk-forward:{}:{id}", item.id),
-                );
-                let origin = Origin {
-                    locator: self.locator_of(&committee, asker.clone()),
-                    thread: seq,
-                };
-                let mut outbound = office(
-                    NewEvent::new(target.committee, item.kind, Address::Speaker, item.body)
-                        .to(target.address)
-                        .with_id(delivery_id)
-                        .with_meta(meta::ORIGIN, origin.value()),
-                );
-                if let Some(ref auth) = auth {
-                    outbound = outbound.with_meta(meta::EXECUTION_AUTH, auth.value());
-                }
-                if let Some(refs) = item.refs {
-                    outbound = outbound.with_refs(refs);
-                }
-                let delivered = self.post(outbound).await?;
-                let destination = delivered
-                    .to
-                    .first()
-                    .map(|address| format!("{}::{address}", delivered.committee))
-                    .ok_or_else(|| {
-                        IpcError::internal("the Senate returned a receipt without a destination")
-                    })?;
-                let outcome = DeskOutcome::Delivered {
-                    destination: destination.clone(),
-                    committee: delivered.committee,
-                    seq: delivered.seq,
-                };
-                let body = if auth.is_some() {
-                    self.locale.pick(
-                        format!(
-                            "{} 批准转发并签发执行授权；已送达 {destination} #{}。",
-                            me.person, delivered.seq
-                        ),
-                        format!(
-                            "{} approved forwarding with direct execution authorization. Delivered to {destination} #{}.",
-                            me.person, delivered.seq
-                        ),
-                    )
-                } else {
-                    self.locale.pick(
-                        format!(
-                            "{} 批准转发；已送达 {destination} #{}。",
-                            me.person, delivered.seq
-                        ),
-                        format!(
-                            "{} approved forwarding. Delivered to {destination} #{}.",
-                            me.person, delivered.seq
-                        ),
-                    )
-                };
-                self.post(
-                    source(Kind::Note, body)
-                        .with_meta(meta::FORWARDED_TO, serde_json::json!(destination))
-                        .with_meta(meta::DESK_OUTCOME, serde_json::json!(outcome)),
-                )
-                .await.map_err(|error| IpcError::new(&error.code, self.locale.pick(
-                    format!("已送达 {destination} #{}，但回执未能记录：{}", delivered.seq, error.message),
-                    format!("Delivered to {destination} #{}, but recording the receipt failed. {}", delivered.seq, error.message),
-                )))?;
+                let (_, _, outcome) = self
+                    .desk_forward(&me, &actor, &item, target, &id, auth, None)
+                    .await?;
                 Ok(outcome)
             }
             DeskDecision::Refuse { reason } => {
@@ -430,5 +369,126 @@ impl Shared {
                 })
             }
         }
+    }
+
+    /// Deliver a desk item to its resolved destination as the person in
+    /// person (`acted_by` the Speaker's seat, `desk_person` the person),
+    /// with their direct execution authorization when given, and record the
+    /// receipt in the asker's thread. `initiated_by` names the secretary that
+    /// asked for the person's one-shot confirmation: audit only.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn desk_forward(
+        &self,
+        me: &Me,
+        actor: &SenatorName,
+        item: &Event,
+        target: Destination,
+        id: &EventId,
+        auth: Option<senate_core::ExecutionAuthPayload>,
+        initiated_by: Option<&SenatorName>,
+    ) -> Result<(Posted, Posted, DeskOutcome), IpcError> {
+        let committee = item.committee.clone();
+        let seq = item.seq;
+        let asker = item.on_behalf_of.clone().unwrap_or(item.from.clone());
+        let office = |event: NewEvent| {
+            let event = event
+                .with_meta(meta::ACTED_BY, serde_json::json!(actor))
+                .with_meta(meta::DESK_PERSON, serde_json::json!(me.person));
+            match initiated_by {
+                Some(secretary) => {
+                    event.with_meta(meta::INITIATED_BY, serde_json::json!(secretary))
+                }
+                None => event,
+            }
+        };
+        let delivery_id = EventId::derived(
+            item.ts.timestamp_millis().cast_unsigned(),
+            &format!("person-desk-forward:{}:{id}", item.id),
+        );
+        let origin = Origin {
+            locator: self.locator_of(&committee, asker.clone()),
+            thread: seq,
+        };
+        let mut outbound = office(
+            NewEvent::new(
+                target.committee,
+                item.kind.clone(),
+                Address::Speaker,
+                item.body.clone(),
+            )
+            .to(target.address)
+            .with_id(delivery_id)
+            .with_meta(meta::ORIGIN, origin.value()),
+        );
+        if let Some(ref auth) = auth {
+            outbound = outbound.with_meta(meta::EXECUTION_AUTH, auth.value());
+        }
+        if let Some(refs) = item.refs.clone() {
+            outbound = outbound.with_refs(refs);
+        }
+        let delivered = self.post(outbound).await?;
+        let destination = delivered
+            .to
+            .first()
+            .map(|address| format!("{}::{address}", delivered.committee))
+            .ok_or_else(|| {
+                IpcError::internal("the Senate returned a receipt without a destination")
+            })?;
+        let outcome = DeskOutcome::Delivered {
+            destination: destination.clone(),
+            committee: delivered.committee.clone(),
+            seq: delivered.seq,
+        };
+        let body = if auth.is_some() {
+            self.locale.pick(
+                format!(
+                    "{} 批准转发并签发执行授权；已送达 {destination} #{}。",
+                    me.person, delivered.seq
+                ),
+                format!(
+                    "{} approved forwarding with direct execution authorization. Delivered to {destination} #{}.",
+                    me.person, delivered.seq
+                ),
+            )
+        } else {
+            self.locale.pick(
+                format!(
+                    "{} 批准转发；已送达 {destination} #{}。",
+                    me.person, delivered.seq
+                ),
+                format!(
+                    "{} approved forwarding. Delivered to {destination} #{}.",
+                    me.person, delivered.seq
+                ),
+            )
+        };
+        let note = self
+            .post(
+                office(
+                    NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, body)
+                        .to(asker)
+                        .in_thread(seq)
+                        .with_id(id.clone()),
+                )
+                .with_meta(meta::FORWARDED_TO, serde_json::json!(destination))
+                .with_meta(meta::DESK_OUTCOME, serde_json::json!(outcome)),
+            )
+            .await
+            .map_err(|error| {
+                IpcError::new(
+                    &error.code,
+                    self.locale.pick(
+                        format!(
+                            "已送达 {destination} #{}，但回执未能记录：{}",
+                            delivered.seq, error.message
+                        ),
+                        format!(
+                            "Delivered to {destination} #{}, but recording the receipt failed. {}",
+                            delivered.seq, error.message
+                        ),
+                    ),
+                )
+            })?;
+        Ok((delivered, note, outcome))
     }
 }

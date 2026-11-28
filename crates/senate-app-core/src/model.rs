@@ -1541,6 +1541,7 @@ mod tests {
             authorized_by: Name::new("alice").unwrap(),
             mode: senate_core::ExecutionAuthMode::Direct,
             note: None,
+            target_event_id: None,
         });
         dst.threads[2].state = StatusState::Processing;
         // 23: completed read -> omitted

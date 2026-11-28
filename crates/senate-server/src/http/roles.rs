@@ -23,8 +23,9 @@ use super::{
 /// it there. A senator carrying one could pass a message off as the
 /// desk's, or have the server relay a "Speaker's" answer into another
 /// committee's thread.
-const OFFICE_KEYS: [&str; 12] = [
+const OFFICE_KEYS: [&str; 13] = [
     meta::ACTED_BY,
+    meta::INITIATED_BY,
     meta::ORIGIN,
     meta::FORWARDED_TO,
     meta::ANSWERED_BY,
@@ -40,9 +41,14 @@ const OFFICE_KEYS: [&str; 12] = [
 
 pub(super) fn reject_office_keys(event: &NewEvent, sender: Sender) -> Result<(), ApiFailure> {
     if sender != Sender::Speaker
-        && [meta::DESK_PERSON, meta::DESK_OUTCOME, meta::EXECUTION_AUTH]
-            .iter()
-            .any(|key| event.meta.contains_key(*key))
+        && [
+            meta::DESK_PERSON,
+            meta::DESK_OUTCOME,
+            meta::EXECUTION_AUTH,
+            meta::INITIATED_BY,
+        ]
+        .iter()
+        .any(|key| event.meta.contains_key(*key))
     {
         return Err(ApiFailure::forbidden(
             "only the Speaker's office writes desk receipts and execution authorizations",

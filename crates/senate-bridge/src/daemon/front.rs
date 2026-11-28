@@ -44,6 +44,9 @@ pub(crate) struct Front {
     pub(super) process_checks: tokio::sync::Semaphore,
     #[cfg(target_os = "macos")]
     pub(super) app_confirmations: Arc<crate::app_confirmation::Queue>,
+    /// How long an agent-initiated confirmation waits for the person.
+    #[cfg(target_os = "macos")]
+    pub(super) confirmation_lifetime: std::sync::Mutex<Duration>,
     pub(super) session_drops: tokio::sync::Semaphore,
     watch: broadcast::Sender<WatchEvent>,
     /// Watch clients that show notifications themselves, connected now.
@@ -70,6 +73,8 @@ impl Front {
             process_checks: tokio::sync::Semaphore::new(4),
             #[cfg(target_os = "macos")]
             app_confirmations: Arc::default(),
+            #[cfg(target_os = "macos")]
+            confirmation_lifetime: std::sync::Mutex::new(crate::app_confirmation::LIFETIME),
             session_drops: tokio::sync::Semaphore::new(2),
             watch,
             app_clients,
@@ -666,6 +671,28 @@ impl Front {
                 ),
                 Err(e) => Reply::err(e),
             },
+            // The person's own, confirmed in person before it got here.
+            Request::Authorize {
+                session,
+                committee,
+                seq,
+                note,
+            } if session == SessionSelector::default() => {
+                wrap(on_heap(|| self.primary().on_desk_authorize(committee, seq, note)).await)
+            }
+            // A desk secretary's under its execution proxy; without one, the
+            // socket asks the person first (`agent_initiated_dispatch`).
+            Request::Authorize {
+                session,
+                committee,
+                seq,
+                note,
+            } => match self.presiding(&session) {
+                Ok((seat, speaker)) => {
+                    wrap(on_heap(|| seat.on_authorize(&speaker, committee, seq, note)).await)
+                }
+                Err(e) => Reply::err(e),
+            },
             Request::Refuse {
                 session,
                 committee,
@@ -909,7 +936,7 @@ impl Front {
 
     /// The presiding session behind `selector`: the Senate whose seat its
     /// agent holds, and that agent. Refused for any other session.
-    fn presiding(
+    pub(super) fn presiding(
         &self,
         selector: &SessionSelector,
     ) -> Result<(Arc<Shared>, SenatorName), IpcError> {
@@ -1081,6 +1108,7 @@ macro_rules! request_selector {
             | Request::SpeakerAlias { session, .. }
             | Request::SpeakerUnseat { session, .. }
             | Request::Forward { session, .. }
+            | Request::Authorize { session, .. }
             | Request::Refuse { session, .. }
             | Request::Terminal { session, .. }
             | Request::SetChair { session, .. }

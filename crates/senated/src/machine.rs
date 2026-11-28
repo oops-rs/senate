@@ -525,6 +525,18 @@ impl Machine {
         }
     }
 
+    /// The developer-machine side's app confirmation queue, as the signed
+    /// app sees it, when it is running (in-process test fixtures only).
+    #[doc(hidden)]
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    pub fn app_confirmations(&self) -> Option<daemon::AppConfirmationFixture> {
+        self.pauser
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(daemon::ShutdownPauser::app_confirmations)
+    }
+
     /// Stop the uplink, the developer-machine side, then every hosted
     /// Senate.
     pub async fn shutdown(mut self) {

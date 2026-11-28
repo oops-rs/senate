@@ -1143,6 +1143,13 @@ impl TaskBoard {
             return;
         };
         thread.updated = event.seq;
+        // An already-forwarded request authorized after the fact: the
+        // server checked the grant against this root when it was written.
+        if thread.execution_auth.is_none()
+            && let Some(grant) = crate::ExecutionAuthPayload::grant_of(event)
+        {
+            thread.execution_auth = Some(grant);
+        }
         if let Some(activity) = &mut thread.activity {
             activity.last_at = event.ts;
             activity.last_author = activity_author(event);
@@ -2392,6 +2399,62 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_in_a_forwarded_roots_thread_authorizes_that_task() {
+        let wendell = name("wendell");
+        let mut board = TaskBoard::new(People::new([wendell.clone()]));
+        let origin = crate::Origin {
+            locator: "/senate::office::senator::secretary".parse().unwrap(),
+            thread: Seq(228),
+        };
+        let root = NewEvent::new(c(), Kind::Request, Address::Speaker, "Fix logging")
+            .to(addr("senator::codex"))
+            .with_meta(meta::ORIGIN, origin.value())
+            .into_event(Seq(1), Utc::now());
+        board.observe(&root);
+        assert!(board.get(Seq(1)).unwrap().execution_auth.is_none());
+        assert!(!board.get(Seq(1)).unwrap().is_sponsored_by(&wendell));
+        let auth = crate::ExecutionAuthPayload {
+            authorized_by: wendell.clone(),
+            mode: crate::ExecutionAuthMode::Direct,
+            note: None,
+            target_event_id: Some(root.id.clone()),
+        };
+        // Only the office's note carrying the target counts as a grant.
+        let from_agent = NewEvent::new(c(), Kind::Note, addr("senator::codex"), "x")
+            .in_thread(Seq(1))
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
+            .into_event(Seq(2), Utc::now());
+        assert!(crate::ExecutionAuthPayload::grant_of(&from_agent).is_none());
+        board.observe(&from_agent);
+        assert!(board.get(Seq(1)).unwrap().execution_auth.is_none());
+        let grant = NewEvent::new(c(), Kind::Note, Address::Speaker, "authorized")
+            .to(addr("senator::codex"))
+            .in_thread(Seq(1))
+            .with_id(crate::ExecutionAuthPayload::grant_id(&root))
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
+            .into_event(Seq(3), Utc::now());
+        assert_eq!(
+            crate::ExecutionAuthPayload::grant_of(&grant),
+            Some(auth.clone())
+        );
+        board.observe(&grant);
+        let task = board.get(Seq(1)).unwrap();
+        assert_eq!(task.execution_auth.as_ref(), Some(&auth));
+        assert!(task.is_sponsored_by(&wendell));
+        // One id per root: a retry finds the first.
+        assert_eq!(
+            crate::ExecutionAuthPayload::grant_id(&root),
+            crate::ExecutionAuthPayload::grant_id(&root)
+        );
+        let other = NewEvent::new(c(), Kind::Request, Address::Speaker, "Other")
+            .into_event(Seq(4), Utc::now());
+        assert_ne!(
+            crate::ExecutionAuthPayload::grant_id(&root),
+            crate::ExecutionAuthPayload::grant_id(&other)
+        );
+    }
+
+    #[test]
     fn sponsored_rules_signals_and_buckets_follow_w2_spec() {
         let wendell = name("wendell");
         let bob = name("bob");
@@ -2430,6 +2493,7 @@ mod tests {
                         secretary: path("secretary"),
                     },
                     note: None,
+                    target_event_id: None,
                 }
                 .value(),
             )

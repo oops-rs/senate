@@ -164,6 +164,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SpeakerAlias { session, .. }
         | Request::SpeakerUnseat { session, .. }
         | Request::Forward { session, .. }
+        | Request::Authorize { session, .. }
         | Request::Refuse { session, .. }
             if session != &SessionSelector::default() =>
         {
@@ -185,6 +186,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SpeakerAlias { .. }
         | Request::SpeakerUnseat { .. }
         | Request::Forward { .. }
+        | Request::Authorize { .. }
         | Request::Refuse { .. }
         | Request::SetChair { .. }
         | Request::DeskOpenCommittee { .. }
@@ -582,6 +584,21 @@ pub(crate) fn session_id_claim(request: &Request) -> Option<&str> {
     }
 }
 
+/// Whether `request` is a desk worker's request for an execution
+/// authorization: served under its execution proxy, or else only on the
+/// person's one-shot confirmation ([`Front::agent_initiated_dispatch`]).
+pub(crate) fn person_confirmed_for_agent(request: &Request) -> bool {
+    match request {
+        Request::Forward {
+            session,
+            authorize: true,
+            ..
+        }
+        | Request::Authorize { session, .. } => session != &SessionSelector::default(),
+        _ => false,
+    }
+}
+
 /// Whether `request` is a high-stakes execution authorization / proxy / unsafe
 /// toggle that ALWAYS requires Touch ID / `app_confirmation` on macOS, even
 /// if `approvals_require_touch` is off or the caller is the signed app.
@@ -591,10 +608,12 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
         Request::DeskDecide {
             decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
-        } | Request::Secretaries {
-            action: ipc::SecretaryOp::GrantProxy | ipc::SecretaryOp::RevokeProxy,
-            ..
-        } | Request::SetUnsafeMode { enabled: true }
+        } | Request::Authorize { .. }
+            | Request::Secretaries {
+                action: ipc::SecretaryOp::GrantProxy | ipc::SecretaryOp::RevokeProxy,
+                ..
+            }
+            | Request::SetUnsafeMode { enabled: true }
     )
 }
 
@@ -947,6 +966,30 @@ impl Front {
                 Err(error) => return Reply::err(error),
             }
         }
+        // The person's own grant is shown, and sealed, as exactly what it
+        // authorizes.
+        let grant_plan = match &request {
+            Request::Authorize {
+                session,
+                committee,
+                seq,
+                note,
+            } if *session == SessionSelector::default() => {
+                match self
+                    .primary()
+                    .plan_grant_auth(None, committee.clone(), *seq, note.clone())
+                    .await
+                {
+                    Ok(super::execution_auth::Planned::Confirm(plan)) => {
+                        reason = format!("{} — requested by {requester}", plan.reason());
+                        Some(plan)
+                    }
+                    Ok(super::execution_auth::Planned::Done(done)) => return Reply::ok(&done),
+                    Err(error) => return Reply::err(error),
+                }
+            }
+            _ => None,
+        };
         if let Some(notice) = crate::app_confirmation::macos::change_notice(home) {
             reason = format!("{notice}\n{reason}");
         }
@@ -1009,6 +1052,9 @@ impl Front {
                     .await,
             );
         }
+        if let Some(plan) = grant_plan {
+            return wrap(self.primary().grant_confirmed(&plan).await);
+        }
         if let Some(target) = approval_target {
             let Request::ApproveSession { decision, .. } = approved.into_request() else {
                 unreachable!("presence request is sealed to its original payload");
@@ -1037,6 +1083,257 @@ impl Front {
             peer.remote_operator,
         );
         Reply::err(refusal(APP_CONFIRMATION))
+    }
+
+    /// A desk worker's request for an execution authorization it cannot
+    /// issue itself ([`person_confirmed_for_agent`]): under its active
+    /// execution proxy it is served as before; without one, the person is
+    /// asked once, in person, to confirm exactly this act, and only then is
+    /// it posted as the person's own direct authorization. The session's
+    /// verified process is the requester; nothing about it stands in for
+    /// the person's authentication, and nothing is granted beyond the act.
+    pub(super) async fn agent_initiated_dispatch<R: tokio::io::AsyncBufRead + Unpin>(
+        self: &Arc<Self>,
+        peer: PresencePeer,
+        fixture: bool,
+        request: Request,
+        reader: &mut R,
+        shutdown: watch::Receiver<bool>,
+    ) -> Reply {
+        use super::execution_auth::Planned;
+
+        let (session, committee, seq, note, forward) = match &request {
+            Request::Forward {
+                session,
+                committee,
+                seq,
+                note,
+                ..
+            } => (session, committee, *seq, note, true),
+            Request::Authorize {
+                session,
+                committee,
+                seq,
+                note,
+            } => (session, committee, *seq, note, false),
+            _ => return self.dispatch(request).await,
+        };
+        let (seat, secretary) = match self.presiding(session) {
+            Ok(found) => found,
+            Err(error) => return Reply::err(error),
+        };
+        if seat.holds_execution_proxy(&secretary).await {
+            return VERIFIED_ORIGIN
+                .scope("session", self.dispatch(request))
+                .await;
+        }
+        let planned = if forward {
+            seat.plan_forward_auth(&secretary, committee.clone(), seq, note.clone())
+                .await
+                .map(Planned::Confirm)
+        } else {
+            seat.plan_grant_auth(Some(&secretary), committee.clone(), seq, note.clone())
+                .await
+        };
+        let plan = match planned {
+            Ok(Planned::Confirm(plan)) => plan,
+            Ok(Planned::Done(done)) => return Reply::ok(&done),
+            Err(error) => return Reply::err(error),
+        };
+        if let Err(error) = self
+            .confirm_for_agent(&peer, fixture, &plan, &request, reader, shutdown)
+            .await
+        {
+            return Reply::err(error);
+        }
+        let id = match &request {
+            Request::Forward { id: Some(id), .. } => id.clone(),
+            _ => EventId::new(),
+        };
+        let result = VERIFIED_ORIGIN
+            .scope("person-confirmed", async {
+                if forward {
+                    seat.forward_confirmed(&plan, id)
+                        .await
+                        .map(|f| Reply::ok(&f))
+                } else {
+                    seat.grant_confirmed(&plan).await.map(|a| Reply::ok(&a))
+                }
+            })
+            .await;
+        match result {
+            Ok(reply) => {
+                tracing::info!(
+                    act = %plan.subject_line(),
+                    secretary = %secretary,
+                    "execution authorization posted on the person's confirmation"
+                );
+                reply
+            }
+            Err(error) => {
+                tracing::warn!(
+                    act = %plan.subject_line(),
+                    secretary = %secretary,
+                    code = %error.code,
+                    "execution authorization confirmed but not posted"
+                );
+                Reply::err(error)
+            }
+        }
+    }
+
+    /// Wait for the person's one-shot confirmation of `plan`: the signed
+    /// app's Touch ID / device-owner prompt, or the trusted helper's when
+    /// the app is not running. Never approved without the person: refused
+    /// behind SSH, for a requester that is gone, while trust records are
+    /// changing, and withdrawn (`Drop for Ticket`) when the caller hangs up,
+    /// the daemon stops or the prompt's lifetime ends.
+    #[cfg(target_os = "macos")]
+    async fn confirm_for_agent<R: tokio::io::AsyncBufRead + Unpin>(
+        &self,
+        peer: &PresencePeer,
+        fixture: bool,
+        plan: &super::execution_auth::PersonAuthPlan,
+        request: &Request,
+        reader: &mut R,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), IpcError> {
+        use crate::app_confirmation::EnqueueError;
+        use tokio::io::AsyncBufReadExt;
+
+        enum Outcome {
+            Approved,
+            Declined,
+            Expired,
+            Canceled(&'static str),
+            Refused(IpcError),
+        }
+
+        let act = plan.subject_line();
+        let home = &self.primary().home;
+        if crate::app_confirmation::macos::pending_change(home).is_some() {
+            tracing::warn!(%act, "refused an agent-initiated confirmation: trust records are changing");
+            return Err(refusal(
+                "The Senate app's trust records are changing; confirm that change in person before authorizing execution",
+            ));
+        }
+        let Some(requester) = peer.session else {
+            return Err(refusal(NO_PROOF));
+        };
+        let Some(instance) = kernel_process::inspect(requester)
+            .ok()
+            .and_then(|process| kernel_process::BoundProcess::capture(process.identity).ok())
+        else {
+            return Err(refusal(
+                "the daemon could not bind the requesting session's process",
+            ));
+        };
+        if peer.remote_operator || crate::mac_scope::behind_ssh(requester) != Some(false) {
+            tracing::warn!(%act, pid = requester, "refused an agent-initiated confirmation: the requester is behind SSH or unreadable");
+            return Err(refusal(APP_CONFIRMATION));
+        }
+        let reason = plan.reason();
+        let lifetime = *self
+            .confirmation_lifetime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracing::info!(%act, pid = requester, "execution authorization confirmation enqueued");
+        let wait = async {
+            match self.app_confirmations.enqueue(request.clone(), &reason) {
+                Ok(mut ticket) => match (&mut ticket.reply).await {
+                    Ok(Some(_)) => Outcome::Approved,
+                    Ok(None) => Outcome::Declined,
+                    Err(_) => Outcome::Expired,
+                },
+                // The disposable fixtures never reach the OS prompt.
+                Err(EnqueueError::AppUnavailable) if fixture => {
+                    Outcome::Refused(refusal("The Senate app is not running to confirm this"))
+                }
+                Err(EnqueueError::AppUnavailable) => match self
+                    .app_confirmations
+                    .authenticate_helper(home, request.clone(), &reason)
+                    .await
+                {
+                    Some(_) => Outcome::Approved,
+                    None => Outcome::Declined,
+                },
+                Err(EnqueueError::Busy) => {
+                    Outcome::Refused(refusal("The Senate app has too many pending confirmations"))
+                }
+                Err(EnqueueError::RequestTooLarge) => Outcome::Refused(IpcError::bad_request(
+                    "The confirmation request is too large",
+                )),
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.changed() => Outcome::Canceled("the daemon is stopping"),
+            _ = reader.fill_buf() => Outcome::Canceled("the caller disconnected"),
+            () = tokio::time::sleep(lifetime) => Outcome::Expired,
+            outcome = wait => outcome,
+        };
+        match outcome {
+            Outcome::Approved if !instance.live() => {
+                tracing::warn!(%act, "execution authorization confirmation approved for a requester that is gone");
+                Err(refusal(
+                    "The requesting process changed while waiting for authentication",
+                ))
+            }
+            Outcome::Approved if crate::app_confirmation::macos::pending_change(home).is_some() => {
+                Err(refusal(
+                    "The installed trust records changed while waiting for authentication",
+                ))
+            }
+            Outcome::Approved => {
+                tracing::info!(%act, "execution authorization confirmation approved");
+                Ok(())
+            }
+            Outcome::Declined => {
+                tracing::info!(%act, "execution authorization confirmation declined");
+                Err(IpcError::new(
+                    codes::CONFIRMATION_DECLINED,
+                    "The person declined the confirmation (or authentication failed); nothing was forwarded or authorized",
+                ))
+            }
+            Outcome::Expired => {
+                tracing::info!(%act, "execution authorization confirmation expired");
+                Err(IpcError::new(
+                    codes::CONFIRMATION_EXPIRED,
+                    format!(
+                        "Nobody confirmed within {} seconds; nothing was forwarded or authorized",
+                        lifetime.as_secs()
+                    ),
+                ))
+            }
+            Outcome::Canceled(why) => {
+                tracing::info!(%act, why, "execution authorization confirmation canceled");
+                Err(IpcError::new(
+                    codes::CONFIRMATION_CANCELED,
+                    format!(
+                        "The confirmation was withdrawn: {why}; nothing was forwarded or authorized"
+                    ),
+                ))
+            }
+            Outcome::Refused(error) => {
+                tracing::warn!(%act, code = %error.code, "execution authorization confirmation refused");
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn confirm_for_agent<R: tokio::io::AsyncBufRead + Unpin>(
+        &self,
+        peer: &PresencePeer,
+        fixture: bool,
+        plan: &super::execution_auth::PersonAuthPlan,
+        _request: &Request,
+        _reader: &mut R,
+        _shutdown: watch::Receiver<bool>,
+    ) -> Result<(), IpcError> {
+        let _ = (peer.session, fixture);
+        tracing::warn!(act = %plan.subject_line(), "refused an agent-initiated confirmation: no in-person confirmation on this platform");
+        Err(refusal(APP_CONFIRMATION))
     }
 
     /// Refuse a caller inside a coding session's process tree.
@@ -1922,5 +2219,51 @@ mod tests {
         assert!(person_only(&revoke_proxy).is_some());
         assert!(person_only(&enable_unsafe).is_some());
         assert!(person_only(&disable_unsafe).is_some());
+    }
+
+    #[test]
+    fn only_a_sessions_authorizing_forward_or_grant_waits_on_the_person() {
+        let session = SessionSelector {
+            session_id: Some("s-secretary".into()),
+            claude_pid: None,
+        };
+        let forward = |session: SessionSelector, authorize: bool| Request::Forward {
+            session,
+            committee: CommitteeId::new("office").unwrap(),
+            seq: Seq(228),
+            authorize,
+            note: None,
+            id: None,
+        };
+        let grant = |session: SessionSelector| Request::Authorize {
+            session,
+            committee: CommitteeId::new("senate").unwrap(),
+            seq: Seq(267),
+            note: None,
+        };
+        // A secretary's authorizing forward or grant: proxy or the person.
+        assert!(person_confirmed_for_agent(&forward(session.clone(), true)));
+        assert!(person_confirmed_for_agent(&grant(session.clone())));
+        // A forward-only stays the session's, prompt-free.
+        assert!(!person_confirmed_for_agent(&forward(
+            session.clone(),
+            false
+        )));
+        assert_eq!(
+            request_effect(&forward(session.clone(), false)),
+            RequestEffect::SessionOrRead
+        );
+        // Session-scoped requests carry no person authority of their own.
+        assert_eq!(
+            request_effect(&grant(session.clone())),
+            RequestEffect::SessionOrRead
+        );
+        assert!(!crate::app_confirmation::required(&grant(session)));
+        // The person's own grant is Speaker-level and always authenticated.
+        let own = grant(SessionSelector::default());
+        assert!(!person_confirmed_for_agent(&own));
+        assert_eq!(request_effect(&own), RequestEffect::Presence);
+        assert!(always_requires_touch(&own));
+        assert!(crate::app_confirmation::required(&own));
     }
 }
