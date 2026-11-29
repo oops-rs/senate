@@ -124,7 +124,8 @@ no in-app confirmation unless it is Speaker-level.
 
 Speaker-level operations keep the local authentication prompt: acting with the
 authority of the Speaker's office or changing who holds authority—deciding,
-forwarding or refusing desk items (`DeskDecide`, `Forward`, `Refuse`,
+forwarding, refusing or authorizing desk items (`DeskDecide`, `Forward`,
+`Refuse`, `Authorize`,
 `Desk { set }`), adding a secretary or appointing/dismissing a secretary
 session (`Secretaries { Add }`, `SetSecretarySession`, `EnsureSecretary`),
 appointing a chair (`SetChair`, `Spawn` with `--chair` or `--secretary`),
@@ -159,6 +160,27 @@ chair spawning, restoring or stopping its committee's members, and the
 Speaker's office's desk tools (forward, refuse, alias, unseat, naming a chair,
 opening a committee) run on the verified session's proof and the handlers' role
 and scope checks. Appointing a desk secretary still requires presence.
+
+**Agent-initiated execution authorization.** One desk act is the exception
+that asks the person from a session: a desk secretary's
+`speaker_forward(authorize=true)` or `speaker_authorize` when it holds no
+active execution proxy. The daemon checks the request before asking (the item
+is still on the desk, a request, for one resolved seat of this Senate; or a
+forwarded request with no authorization yet; and the person here owns the
+desk), then queues one confirmation naming the secretary, the item, its
+destination and a one-line summary. The session's verified process is the
+requester (refused behind SSH, or once it is gone), and the person still
+authenticates with Touch ID or the device password every time (reuse window
+zero). A declined, expired (60 s), canceled or disconnected prompt posts
+nothing and is withdrawn. After approval the daemon checks the same item, by
+id and text, still goes to the same seat, and posts it as the person's own
+`Direct` authorization, naming the secretary in `meta.initiated_by`; no proxy
+is granted. An already-forwarded request is authorized by one follow-up note
+in its existing thread (`execution_auth` with `target_event_id`, one derived
+id), which the server accepts only for an unauthorized forwarded root; the
+assignee is told and the request is not delivered again. The person's own
+form from the terminal is `senate desk authorize <committee#seq>`, always
+confirmed in person.
 
 **Accepted residual.** An agent the person starts by hand in their own terminal
 (not Senate-hosted) is indistinguishable from the person for prompt-free

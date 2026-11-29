@@ -1820,7 +1820,11 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
     assert!(push2.contains("release v0.4.0"), "{push2}");
     assert!(!push2.contains("show it to your user first"), "{push2}");
 
-    // 3. SecretaryProxy: rejected before grant, accepted while active, rejected once expired or revoked.
+    // 3. SecretaryProxy: accepted while active, rejected once expired or
+    // revoked. Without a grant it waits for the person's one-shot
+    // confirmation instead (see
+    // a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirmation),
+    // and with nobody to confirm it here, nothing is forwarded.
     let req3 = send_req("Proxy without grant").await;
     on_the_desk(&desk, req3.posted.seq).await;
     assert!(
@@ -2285,5 +2289,507 @@ async fn pending_acceptance_and_downstream_mirror_e2e() {
     assert!(!closed_summary.awaiting_acceptance);
     assert_eq!(closed_summary.waits(), None);
 
+    desk.stop().await;
+}
+
+/// The forwarded roots on refund-v2 whose text is `body`: one per delivery.
+async fn delivered(desk: &Desk, body: &str) -> Vec<senate_core::Event> {
+    desk.senate()
+        .daemon
+        .hub
+        .read(&committee(), senate_core::Seq::ZERO, 10_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.thread.is_none() && e.from == Address::Speaker && e.body == body)
+        .collect()
+}
+
+/// What codex on ledger asks of copilot on refund-v2, put on the desk.
+async fn desk_request(desk: &Desk, body: &str) -> senate_core::Seq {
+    let reply: SendReply = desk
+        .ipc(Request::Send {
+            session: Laptop::session("s-codex"),
+            kind: SayKind::Request,
+            to: Vec::new(),
+            at: Some(senate_core::Locator::parse_short("refund-v2::copilot").unwrap()),
+            body: body.into(),
+            refs: None,
+            id: None,
+        })
+        .await;
+    on_the_desk(desk, reply.posted.seq).await;
+    reply.posted.seq
+}
+
+/// Wait until `call` has put its prompt to the person (it must not be
+/// answered before).
+#[cfg(all(target_os = "macos", debug_assertions))]
+async fn until_asked<F>(call: &mut F, app: &senate_bridge::daemon::AppConfirmationFixture)
+where
+    F: std::future::Future + Unpin,
+    F::Output: std::fmt::Debug,
+{
+    loop {
+        tokio::select! {
+            result = &mut *call => panic!("answered without the person: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                if app.pending() == 1 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn secretary_forward(seq: senate_core::Seq, authorize: bool, note: Option<&str>) -> Request {
+    Request::Forward {
+        session: Laptop::session("s-claude"),
+        committee: ledger(),
+        seq,
+        authorize,
+        note: note.map(str::to_owned),
+        id: Some(senate_core::EventId::new()),
+    }
+}
+
+fn secretary_authorize(committee: CommitteeId, seq: senate_core::Seq) -> Request {
+    Request::Authorize {
+        session: Laptop::session("s-claude"),
+        committee,
+        seq,
+        note: Some("logging only".into()),
+    }
+}
+
+/// senate#273: a desk secretary without an execution proxy asks the person
+/// to confirm one authorizing forward in person; the root then carries the
+/// person's own direct authorization. Declined, expired, withdrawn or stale,
+/// nothing is posted.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirmation() {
+    use senate_bridge::ipc::{
+        DeskDecision, DeskOutcome, SecretariesReply, SecretaryOp, SessionSelector,
+    };
+    use senate_core::{ExecutionAuthMode, ExecutionAuthPayload};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
+    let hub = desk.senate().daemon.hub.clone();
+    let app = desk
+        .machine()
+        .app_confirmations()
+        .expect("the bridge is running");
+
+    // Baseline: with nobody to confirm it (no app, no proxy), nothing is
+    // forwarded and the item stays on the desk.
+    let unconfirmed = desk_request(&desk, "Nobody is there to confirm").await;
+    let refused = desk
+        .try_ipc::<Forwarded>(secretary_forward(unconfirmed, true, None))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("not running"), "{refused}");
+    on_the_desk(&desk, unconfirmed).await;
+    assert!(
+        delivered(&desk, "Nobody is there to confirm")
+            .await
+            .is_empty()
+    );
+
+    // Confirmed: the person's direct authorization, the secretary recorded
+    // as who asked, and no proxy granted.
+    let item = desk_request(&desk, "Fix the diagnostic logging").await;
+    app.pending();
+    let (forwarded, reason) = tokio::join!(
+        desk.try_ipc::<Forwarded>(secretary_forward(item, true, Some("logging only"))),
+        app.answer_next(true),
+    );
+    let forwarded = forwarded.unwrap();
+    let reason = reason.expect("a prompt for the person");
+    for shown in [
+        "[senator::claude]",
+        &format!("ledger #{item}"),
+        "refund-v2::senator::copilot",
+        "Fix the diagnostic logging",
+        "logging only",
+    ] {
+        assert!(reason.contains(shown), "{shown}: {reason}");
+    }
+    let root = hub
+        .get(&committee(), forwarded.posted.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = ExecutionAuthPayload::of(&root).unwrap();
+    assert_eq!(auth.mode, ExecutionAuthMode::Direct);
+    assert_eq!(auth.authorized_by.as_str(), "alice");
+    assert_eq!(auth.note.as_deref(), Some("logging only"));
+    assert_eq!(
+        root.meta.get(meta::INITIATED_BY),
+        Some(&serde_json::json!("claude"))
+    );
+    assert_eq!(
+        root.meta.get(meta::DESK_PERSON),
+        Some(&serde_json::json!("alice"))
+    );
+    assert_eq!(
+        root.meta.get(meta::ACTED_BY),
+        Some(&serde_json::json!("alice"))
+    );
+    assert_eq!(
+        root.meta.get("verified_origin"),
+        Some(&serde_json::json!("person-confirmed"))
+    );
+    let secretaries: SecretariesReply = desk
+        .ipc(Request::Secretaries {
+            session: SessionSelector::default(),
+            action: SecretaryOp::List,
+            for_: None,
+            secretary: None,
+            expires_at: None,
+        })
+        .await;
+    assert!(secretaries.execution_proxies.is_empty());
+    let push = copilot.wait_for("Fix the diagnostic logging").await;
+    assert!(push.contains("authorized by [senator::alice]"), "{push}");
+    assert!(push.contains("logging only"), "{push}");
+    assert!(!push.contains("show it to your user first"), "{push}");
+    assert_eq!(
+        delivered(&desk, "Fix the diagnostic logging").await.len(),
+        1
+    );
+    assert_eq!(app.pending(), 0);
+
+    // Declined: nothing forwarded, the item stays.
+    let declined = desk_request(&desk, "Declined deploy").await;
+    app.pending();
+    let (result, asked) = tokio::join!(
+        desk.try_ipc::<Forwarded>(secretary_forward(declined, true, None)),
+        app.answer_next(false),
+    );
+    assert!(asked.is_some());
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("declined"), "{error}");
+    on_the_desk(&desk, declined).await;
+    assert!(delivered(&desk, "Declined deploy").await.is_empty());
+
+    // Expired: the prompt goes when its lifetime does.
+    app.set_lifetime(Duration::from_millis(400));
+    let expired = desk_request(&desk, "Unanswered deploy").await;
+    app.pending();
+    let error = desk
+        .try_ipc::<Forwarded>(secretary_forward(expired, true, None))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Nobody confirmed"), "{error}");
+    assert_eq!(app.pending(), 0);
+    on_the_desk(&desk, expired).await;
+    app.set_lifetime(Duration::from_secs(60));
+
+    // The caller hangs up: the prompt is withdrawn at once.
+    let dropped = desk_request(&desk, "Abandoned deploy").await;
+    app.pending();
+    {
+        let mut call = Box::pin(desk.try_ipc::<Forwarded>(secretary_forward(dropped, true, None)));
+        until_asked(&mut call, &app).await;
+    }
+    eventually("the abandoned prompt withdrawn", || {
+        (app.pending() == 0).then_some(())
+    })
+    .await;
+    on_the_desk(&desk, dropped).await;
+    assert!(delivered(&desk, "Abandoned deploy").await.is_empty());
+
+    // The item changes while the person is asked (here: the person closes
+    // it on the desk): the approval posts nothing.
+    let stale = desk_request(&desk, "Stale deploy").await;
+    let stale_event = hub.get(&ledger(), stale).await.unwrap().unwrap();
+    app.pending();
+    let mut call = Box::pin(desk.try_ipc::<Forwarded>(secretary_forward(stale, true, None)));
+    until_asked(&mut call, &app).await;
+    let closed: DeskOutcome = desk
+        .ipc(Request::DeskDecide {
+            committee: ledger(),
+            seq: stale,
+            item_id: stale_event.id,
+            id: senate_core::EventId::new(),
+            decision: DeskDecision::Close {
+                reason: Some("settled elsewhere".into()),
+            },
+        })
+        .await;
+    assert!(matches!(closed, DeskOutcome::Closed { .. }), "{closed:?}");
+    let (result, asked) = tokio::join!(call, app.answer_next(true));
+    assert!(asked.is_some());
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("changed while waiting"), "{error}");
+    assert!(delivered(&desk, "Stale deploy").await.is_empty());
+
+    // The destination resolves elsewhere while the person is asked (the
+    // chair it was meant for changes): the approval posts nothing.
+    let set_chair = |senator: &'static str| Request::SetChair {
+        session: Default::default(),
+        committee: Some(committee()),
+        senator: path(senator),
+    };
+    let _: senate_core::api::ChairInfo = desk.ipc(set_chair("copilot")).await;
+    let to_chair: SendReply = desk
+        .ipc(Request::Send {
+            session: Laptop::session("s-codex"),
+            kind: SayKind::Request,
+            to: Vec::new(),
+            at: Some(senate_core::Locator::parse_short("refund-v2::chair").unwrap()),
+            body: "Moved deploy".into(),
+            refs: None,
+            id: None,
+        })
+        .await;
+    on_the_desk(&desk, to_chair.posted.seq).await;
+    app.pending();
+    let mut call =
+        Box::pin(desk.try_ipc::<Forwarded>(secretary_forward(to_chair.posted.seq, true, None)));
+    until_asked(&mut call, &app).await;
+    let _: senate_core::api::ChairInfo = desk.ipc(set_chair("claude")).await;
+    let (result, reason) = tokio::join!(call, app.answer_next(true));
+    assert!(
+        reason.is_some_and(|r| r.contains("refund-v2::senator::copilot")),
+        "the person was shown the seat it resolved to then"
+    );
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("resolved destination changed"), "{error}");
+    assert!(delivered(&desk, "Moved deploy").await.is_empty());
+    on_the_desk(&desk, to_chair.posted.seq).await;
+    desk.stop().await;
+}
+
+/// senate#273: a request already forwarded without authorization (the
+/// office#228 -> senate#267 case) is authorized in its existing thread by
+/// one grant, never delivered again, on the person's one-shot confirmation.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_already_forwarded_request_is_authorized_in_its_thread_without_redelivery() {
+    use senate_bridge::ipc::Authorized;
+    use senate_core::{ExecutionAuthMode, ExecutionAuthPayload};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
+    let hub = desk.senate().daemon.hub.clone();
+    let app = desk
+        .machine()
+        .app_confirmations()
+        .expect("the bridge is running");
+    let forward_only = |body: &'static str| {
+        let (desk, copilot) = (&desk, &copilot);
+        async move {
+            let item = desk_request(desk, body).await;
+            let forwarded: Forwarded = desk.ipc(secretary_forward(item, false, None)).await;
+            let push = copilot.wait_for(body).await;
+            // Baseline: forward-only keeps the receiver's confirmation gate.
+            assert!(push.contains("show it to your user first"), "{push}");
+            (item, forwarded.posted.seq)
+        }
+    };
+
+    // By the asker's item, confirmed by the person.
+    let (item, root_seq) = forward_only("Fix the logging already forwarded").await;
+    let root = hub.get(&committee(), root_seq).await.unwrap().unwrap();
+    assert!(ExecutionAuthPayload::of(&root).is_none());
+    app.pending();
+    let (granted, reason) = tokio::join!(
+        desk.try_ipc::<Authorized>(secretary_authorize(ledger(), item)),
+        app.answer_next(true),
+    );
+    let granted = granted.unwrap();
+    let reason = reason.expect("a prompt for the person");
+    assert!(
+        reason.contains(&format!("already-forwarded request refund-v2 #{root_seq}")),
+        "{reason}"
+    );
+    assert!(reason.contains("[senator::claude]"), "{reason}");
+    assert_eq!(granted.root, root_seq);
+    assert_eq!(granted.posted.committee, committee());
+    assert_eq!(granted.posted.thread, Some(root_seq));
+    assert_eq!(granted.mode, "direct");
+    assert!(!granted.posted.duplicate);
+    let grant = hub
+        .get(&committee(), granted.posted.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = ExecutionAuthPayload::grant_of(&grant).unwrap();
+    assert_eq!(auth.mode, ExecutionAuthMode::Direct);
+    assert_eq!(auth.target_event_id.as_ref(), Some(&root.id));
+    assert_eq!(
+        grant.meta.get(meta::INITIATED_BY),
+        Some(&serde_json::json!("claude"))
+    );
+    assert_eq!(
+        grant.meta.get(meta::DESK_PERSON),
+        Some(&serde_json::json!("alice"))
+    );
+    let push = copilot.wait_for("already-forwarded request is now").await;
+    assert!(push.contains("authorized by [senator::alice]"), "{push}");
+    assert!(push.contains("not delivered again"), "{push}");
+    assert!(
+        push.contains(&format!("answer(thread={root_seq})")),
+        "{push}"
+    );
+    // Retried by the forwarded root itself: the same grant, no prompt.
+    let again: Authorized = desk.ipc(secretary_authorize(committee(), root_seq)).await;
+    assert!(again.posted.duplicate);
+    assert_eq!(again.posted.seq, granted.posted.seq);
+    assert_eq!(app.pending(), 0);
+    // Delivered once; one grant in its thread; no proxy granted.
+    assert_eq!(
+        delivered(&desk, "Fix the logging already forwarded")
+            .await
+            .len(),
+        1
+    );
+    let grants = hub
+        .thread(&committee(), root_seq)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| ExecutionAuthPayload::grant_of(e).is_some())
+        .count();
+    assert_eq!(grants, 1);
+    let board = hub.tasks(&committee()).await.unwrap();
+    assert_eq!(
+        board.get(root_seq).and_then(|t| t.execution_auth.clone()),
+        Some(auth)
+    );
+
+    // Declined: no grant.
+    let (_, declined_root) = forward_only("Declined retro authorization").await;
+    app.pending();
+    let (result, asked) = tokio::join!(
+        desk.try_ipc::<Authorized>(secretary_authorize(committee(), declined_root)),
+        app.answer_next(false),
+    );
+    assert!(asked.is_some());
+    assert!(result.unwrap_err().to_string().contains("declined"));
+    assert!(
+        !hub.thread(&committee(), declined_root)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| ExecutionAuthPayload::grant_of(e).is_some())
+    );
+    desk.stop().await;
+}
+
+/// senate#273: a request already forwarded without authorization is
+/// authorized in its existing thread under an active proxy, or by the person
+/// from the terminal; without either, a secretary's grant posts nothing
+/// unless the person confirms it (macOS, above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_already_forwarded_request_is_authorized_by_proxy_or_by_the_person() {
+    use senate_bridge::ipc::{Authorized, SecretariesReply, SecretaryOp, SessionSelector};
+    use senate_core::{ExecutionAuthMode, ExecutionAuthPayload};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut desk, _claude, copilot, _codex) = alices_machine(dir.path()).await;
+    let hub = desk.senate().daemon.hub.clone();
+    let forward_only = |body: &'static str| {
+        let (desk, copilot) = (&desk, &copilot);
+        async move {
+            let item = desk_request(desk, body).await;
+            let forwarded: Forwarded = desk.ipc(secretary_forward(item, false, None)).await;
+            let push = copilot.wait_for(body).await;
+            assert!(push.contains("show it to your user first"), "{push}");
+            (item, forwarded.posted.seq)
+        }
+    };
+
+    // Baseline: no proxy and nobody to confirm it here: no grant.
+    let (_, unconfirmed_root) = forward_only("Unconfirmed retro authorization").await;
+    assert!(
+        desk.try_ipc::<Authorized>(secretary_authorize(committee(), unconfirmed_root))
+            .await
+            .is_err()
+    );
+    assert!(
+        !hub.thread(&committee(), unconfirmed_root)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| ExecutionAuthPayload::grant_of(e).is_some())
+    );
+
+    // Under an active proxy: at once, as the proxy, with no prompt.
+    let _: SecretariesReply = desk
+        .ipc(Request::Secretaries {
+            session: SessionSelector::default(),
+            action: SecretaryOp::GrantProxy,
+            for_: None,
+            secretary: Some(path("claude")),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+        })
+        .await;
+    let (_, proxy_root) = forward_only("Proxy retro authorization").await;
+    let proxied: Authorized = desk.ipc(secretary_authorize(committee(), proxy_root)).await;
+    assert_eq!(proxied.mode, "secretary_proxy");
+    // Served at once: with no app here, any prompt would have refused it.
+    let push = copilot
+        .wait_for("via secretary proxy [senator::claude]")
+        .await;
+    assert!(push.contains("already-forwarded request is now"), "{push}");
+    // The proxy's authorizing forward is unchanged: no prompt either.
+    let item = desk_request(&desk, "Proxy forward unchanged").await;
+    let forwarded: Forwarded = desk.ipc(secretary_forward(item, true, None)).await;
+    let stored = hub
+        .get(&committee(), forwarded.posted.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ExecutionAuthPayload::of(&stored).unwrap().mode,
+        ExecutionAuthMode::SecretaryProxy { .. }
+    ));
+    assert!(stored.meta.get(meta::INITIATED_BY).is_none());
+    let _: SecretariesReply = desk
+        .ipc(Request::Secretaries {
+            session: SessionSelector::default(),
+            action: SecretaryOp::RevokeProxy,
+            for_: None,
+            secretary: Some(path("claude")),
+            expires_at: None,
+        })
+        .await;
+
+    // The person's own grant from the terminal (`senate desk authorize`).
+    let (_, own_root) = forward_only("Person retro authorization").await;
+    let own: Authorized = desk
+        .ipc(Request::Authorize {
+            session: SessionSelector::default(),
+            committee: committee(),
+            seq: own_root,
+            note: None,
+        })
+        .await;
+    assert_eq!(own.mode, "direct");
+    let own_grant = hub
+        .get(&committee(), own.posted.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(own_grant.meta.get(meta::INITIATED_BY).is_none());
+    // An already-authorized root takes no grant.
+    let authorized = desk
+        .try_ipc::<Authorized>(Request::Authorize {
+            session: SessionSelector::default(),
+            committee: committee(),
+            seq: forwarded.posted.seq,
+            note: None,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(authorized.contains("already carries"), "{authorized}");
     desk.stop().await;
 }

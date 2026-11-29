@@ -962,6 +962,7 @@ mod tests {
                         authorized_by: senate_core::Name::new("alice").unwrap(),
                         mode: senate_core::ExecutionAuthMode::Direct,
                         note: Some("in scope".into()),
+                        target_event_id: None,
                     }
                     .value(),
                 ),
@@ -999,5 +1000,43 @@ mod tests {
         assert_eq!(view.events[1].execution_auth_mode, None);
         assert_eq!(view.events[1].execution_auth_badge, None);
         let _ = alice;
+    }
+
+    #[test]
+    fn a_grant_in_an_already_forwarded_thread_shows_its_badge() {
+        let root = event(10, Kind::Request, Address::Speaker, "Fix logging.");
+        let grant = Event {
+            thread: Some(Seq(10)),
+            meta: [(
+                senate_core::meta::EXECUTION_AUTH.to_owned(),
+                senate_core::ExecutionAuthPayload {
+                    authorized_by: senate_core::Name::new("alice").unwrap(),
+                    mode: senate_core::ExecutionAuthMode::SecretaryProxy {
+                        secretary: "claude".parse().unwrap(),
+                    },
+                    note: None,
+                    target_event_id: Some(root.id.clone()),
+                }
+                .value(),
+            )]
+            .into_iter()
+            .collect(),
+            ..event(12, Kind::Note, Address::Speaker, "Now authorized.")
+        };
+        let reply = ThreadReply {
+            committee: CommitteeId::new("senate").unwrap(),
+            root: Seq(10),
+            events: vec![root, grant],
+        };
+        let view = thread_view(reply, None, Locale::En);
+        assert_eq!(view.events[0].execution_auth_badge, None);
+        assert_eq!(
+            view.events[1].execution_auth_mode.as_deref(),
+            Some("secretary_proxy")
+        );
+        assert_eq!(
+            view.events[1].execution_auth_badge.as_deref(),
+            Some("authorized via secretary [senator::claude] under [senator::alice]'s proxy")
+        );
     }
 }

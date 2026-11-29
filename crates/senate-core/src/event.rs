@@ -450,6 +450,11 @@ pub struct ExecutionAuthPayload {
     /// Optional short note summarizing the person's instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// On a follow-up grant ([`ExecutionAuthPayload::grant_of`]): the id of
+    /// the already-forwarded root it authorizes. Absent on a root, which
+    /// carries its own authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_event_id: Option<crate::EventId>,
 }
 
 /// How execution authorization was issued.
@@ -476,6 +481,26 @@ impl ExecutionAuthPayload {
     /// Decode from a pending event, when valid.
     pub fn of_new(event: &NewEvent) -> Option<Self> {
         serde_json::from_value(event.meta.get(meta::EXECUTION_AUTH)?.clone()).ok()
+    }
+
+    /// A follow-up grant: the Speaker's note in the thread of a request it
+    /// already forwarded, authorizing that root after the fact. Only the
+    /// Speaker's office writes the key and the server checks the root it
+    /// names ([`Self::target_event_id`]), so a stored one is verified.
+    pub fn grant_of(event: &Event) -> Option<Self> {
+        if event.from != Address::Speaker || event.thread.is_none() || event.kind != Kind::Note {
+            return None;
+        }
+        Self::of(event).filter(|auth| auth.target_event_id.is_some())
+    }
+
+    /// The one id a follow-up grant for `root` is written with: a retry, or
+    /// a second issuer, finds the first and adds nothing.
+    pub fn grant_id(root: &Event) -> crate::EventId {
+        crate::EventId::derived(
+            root.ts.timestamp_millis().cast_unsigned(),
+            &format!("exec-auth-grant:{}", root.id),
+        )
     }
 
     /// Wire name of the authorization mode.
@@ -796,6 +821,12 @@ pub mod meta {
     /// Server-verified execution authorization for a forwarded request root;
     /// written only by the Speaker's office.
     pub const EXECUTION_AUTH: &str = "execution_auth";
+    /// On a person's in-person desk act ([`DESK_PERSON`], with a direct
+    /// [`EXECUTION_AUTH`] when it carries one) and its receipt: the desk
+    /// secretary that asked for the person's one-shot confirmation, as a
+    /// name. Audit only: the authorization is the person's, never the
+    /// secretary's. Speaker only; the server refuses it from senators.
+    pub const INITIATED_BY: &str = "initiated_by";
     /// The receipt written to the original thread by the desk.
     pub const DESK_OUTCOME: &str = "desk_outcome";
     /// On the root of a question submitted to a worker's configured desk inbox.

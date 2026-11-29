@@ -293,12 +293,19 @@ impl AppState {
                         meta::EXECUTION_AUTH
                     ))
                 })?;
-            if event.kind != Kind::Request
-                || event.thread.is_some()
-                || senate_core::Origin::of_new(event).is_none()
-            {
+            // On the forwarded root itself, or as a follow-up grant in the
+            // thread of a root already forwarded (checked against that root
+            // in `check_execution_auth_grant`).
+            let on_root = event.kind == Kind::Request
+                && event.thread.is_none()
+                && senate_core::Origin::of_new(event).is_some()
+                && auth.target_event_id.is_none();
+            let grant = event.kind == Kind::Note
+                && event.thread.is_some()
+                && auth.target_event_id.is_some();
+            if !on_root && !grant {
                 return Err(ApiFailure::bad_request(format!(
-                    "meta.{} is only valid on a cross-committee forwarded request root",
+                    "meta.{} is only valid on a cross-committee forwarded request root, or as a grant in its thread naming it",
                     meta::EXECUTION_AUTH
                 )));
             }
@@ -349,6 +356,25 @@ impl AppState {
                         ));
                     }
                 }
+            }
+        }
+        // Who asked for the person's in-person act: on that act only (its
+        // `desk_person` was checked above to be this person).
+        if let Some(initiated) = event.meta.get(meta::INITIATED_BY) {
+            let in_person = event.meta.contains_key(meta::DESK_PERSON)
+                && senate_core::ExecutionAuthPayload::of_new(event)
+                    .is_none_or(|auth| auth.mode == senate_core::ExecutionAuthMode::Direct);
+            let initiated = initiated
+                .as_str()
+                .and_then(|s| s.parse::<SenatorName>().ok())
+                .filter(|secretary| {
+                    office.works_desk(secretary) && roster.may_act_for_office(&person.0, secretary)
+                });
+            if !in_person || initiated.is_none() {
+                return Err(ApiFailure::forbidden(format!(
+                    "meta.{} names a desk secretary of the person acting in person (meta.desk_person, direct execution_auth)",
+                    meta::INITIATED_BY
+                )));
             }
         }
         event.meta.insert(
@@ -616,6 +642,7 @@ async fn append(
     match sender {
         Sender::Speaker => {
             check_speaker_write(&event)?;
+            check_execution_auth_grant(&state, &event).await?;
             inherit_uplink_source(&state, &mut event).await?;
         }
         Sender::Child => {
@@ -637,6 +664,65 @@ async fn append(
         event: appended.event,
         duplicate: appended.duplicate,
     }))
+}
+
+/// A follow-up execution grant ([`senate_core::ExecutionAuthPayload::grant_of`])
+/// authorizes exactly one root: a request the Speaker's office forwarded here
+/// from another committee, named by its id, that carries no authorization of
+/// its own and has no other grant. The issuer was checked in
+/// [`AppState::preside`]; a retry with the grant's own id passes here and is
+/// answered as a duplicate.
+async fn check_execution_auth_grant(state: &AppState, event: &NewEvent) -> Result<(), ApiFailure> {
+    let Some(root_seq) = event.thread else {
+        return Ok(());
+    };
+    let Some(auth) = senate_core::ExecutionAuthPayload::of_new(event) else {
+        return Ok(());
+    };
+    let Some(target) = auth.target_event_id.as_ref() else {
+        return Ok(());
+    };
+    let refused = |why: &str| {
+        Err(ApiFailure::bad_request(format!(
+            "meta.{}: {why}",
+            meta::EXECUTION_AUTH
+        )))
+    };
+    let Some(root) = state.hub.get(&event.committee, root_seq).await? else {
+        return refused("the thread it names does not exist");
+    };
+    let forwarded = senate_core::Origin::of(&root).is_some_and(|origin| {
+        origin.locator.committee() != Some(&root.committee)
+            || origin
+                .locator
+                .senate()
+                .is_some_and(|senate| senate != &state.hub.senate_path())
+    });
+    if root.thread.is_some()
+        || root.kind != Kind::Request
+        || root.from != Address::Speaker
+        || !forwarded
+    {
+        return refused(
+            "a grant authorizes a request the Speaker's office forwarded from another committee",
+        );
+    }
+    if &root.id != target {
+        return refused("target_event_id does not name the thread's root");
+    }
+    if senate_core::ExecutionAuthPayload::of(&root).is_some() {
+        return refused("the forwarded request already carries an execution authorization");
+    }
+    let other_grant = state
+        .hub
+        .thread(&event.committee, root_seq)
+        .await?
+        .iter()
+        .any(|e| senate_core::ExecutionAuthPayload::grant_of(e).is_some() && event.id != e.id);
+    if other_grant {
+        return refused("the forwarded request has already been authorized");
+    }
+    Ok(())
 }
 
 /// When a presiding senator routes or forwards an incoming item, attest only

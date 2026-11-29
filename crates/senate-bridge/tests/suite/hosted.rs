@@ -3703,8 +3703,7 @@ async fn viewer_diagnostics_link_success_busy_and_early_eof_without_viewer_conte
     // EOF before resize and records a detach in viewer.json.
     let mut cmd = tokio::process::Command::new(BIN);
     testenv::isolate_async(&mut cmd, h.dir.path());
-    cmd
-        .args(["attach", "north"])
+    cmd.args(["attach", "north"])
         .env("SENATE_HOME", h.paths.home())
         .kill_on_drop(true);
     let (pty, pts) = pty_process::open().unwrap();

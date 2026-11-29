@@ -1178,6 +1178,7 @@ impl Shared {
                     secretary: acted_by.clone(),
                 },
                 note,
+                target_event_id: None,
             };
             forwarded = forwarded.with_meta(meta::EXECUTION_AUTH, auth.value());
         }

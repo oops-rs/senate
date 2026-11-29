@@ -174,6 +174,7 @@ pub mod default_secretary;
 mod delivery_check;
 mod desk_decision;
 mod desk_open;
+mod execution_auth;
 mod front;
 mod host_policy;
 mod hosted_approvals;
@@ -766,6 +767,61 @@ impl ShutdownPauser {
             .filter(|shared| shared.config.pause_on_shutdown)
             .map(|shared| shared.pause_all_within(shared.timing.shutdown_pause));
         futures::future::join_all(pauses).await;
+    }
+}
+
+/// The signed app's side of the confirmation queue, for in-process test
+/// fixtures (debug builds on macOS only). The production transport reaches
+/// the queue only from the code-authenticated app.
+#[doc(hidden)]
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(Clone)]
+pub struct AppConfirmationFixture {
+    front: Arc<Front>,
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+impl AppConfirmationFixture {
+    /// Answer the next prompt (waiting up to five seconds for one), as the
+    /// person would in the app: its reason, or `None` when none came.
+    pub async fn answer_next(&self, approved: bool) -> Option<String> {
+        let queue = &self.front.app_confirmations;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((true, reason)) = queue.answer_fixture(approved) {
+                    return reason;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .ok()
+    }
+
+    /// The prompts waiting now; it also marks the app present, as its poll
+    /// does, so the next prompt is queued for it.
+    pub fn pending(&self) -> usize {
+        self.front.app_confirmations.pending_fixture()
+    }
+
+    /// How long an agent-initiated confirmation waits for the person.
+    pub fn set_lifetime(&self, lifetime: Duration) {
+        *self
+            .front
+            .confirmation_lifetime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = lifetime;
+    }
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+impl ShutdownPauser {
+    /// The confirmation queue of the daemon this pauses (tests only).
+    #[doc(hidden)]
+    pub fn app_confirmations(&self) -> AppConfirmationFixture {
+        AppConfirmationFixture {
+            front: self.front.clone(),
+        }
     }
 }
 
@@ -3873,6 +3929,7 @@ impl Shared {
             | Request::Hold { .. }
             | Request::Refer { .. }
             | Request::Forward { .. }
+            | Request::Authorize { .. }
             | Request::SpeakerAlias { .. }
             | Request::SpeakerUnseat { .. }
             | Request::Refuse { .. } => Reply::err(IpcError::bad_request(
@@ -7828,6 +7885,24 @@ async fn serve_connection(
                         }
                         tracing::warn!("refused a person write from behind SSH");
                         (Reply::err(approval_guard::behind_ssh_refusal()), false)
+                    }
+                    // A desk worker asking for an execution authorization:
+                    // its proxy, or the person's one-shot confirmation.
+                    Ok(request) if approval_guard::person_confirmed_for_agent(&request) => {
+                        let reply = Box::pin(shared.agent_initiated_dispatch(
+                            approval_guard::PresencePeer {
+                                operator: person_peer,
+                                session: session_peer,
+                                signed_app,
+                                remote_operator,
+                            },
+                            fixture,
+                            request,
+                            &mut reader,
+                            shutdown.clone(),
+                        ))
+                        .await;
+                        (reply, false)
                     }
                     Ok(request)
                         if crate::app_confirmation::required(&request)

@@ -450,10 +450,13 @@ fn crossing(event: &Event, locale: Locale) -> String {
             Locale::En => format!(" · meant for {to}"),
         });
     }
+    let auth = if event.thread.is_none() && Origin::of(event).is_some() {
+        senate_core::ExecutionAuthPayload::of(event)
+    } else {
+        senate_core::ExecutionAuthPayload::grant_of(event)
+    };
     if event.from == Address::Speaker
-        && event.thread.is_none()
-        && Origin::of(event).is_some()
-        && let Some(auth) = senate_core::ExecutionAuthPayload::of(event)
+        && let Some(auth) = auth
     {
         let badge = one_line(&auth.badge(locale));
         out.push_str(&format!(" · {badge}"));
@@ -816,11 +819,63 @@ fn verified_execution_auth(
         return None;
     }
     let auth = senate_core::ExecutionAuthPayload::of(event)?;
+    verified_for(auth, me)
+}
+
+/// A follow-up grant authorizing a request already forwarded, in its thread
+/// ([`senate_core::ExecutionAuthPayload::grant_of`]).
+fn verified_execution_grant(
+    event: &Event,
+    me: &Reader,
+) -> Option<senate_core::ExecutionAuthPayload> {
+    verified_for(senate_core::ExecutionAuthPayload::grant_of(event)?, me)
+}
+
+fn verified_for(
+    auth: senate_core::ExecutionAuthPayload,
+    me: &Reader,
+) -> Option<senate_core::ExecutionAuthPayload> {
     let authorized_senator = senate_core::SenatorName::new(auth.authorized_by.clone()).ok()?;
     if !me.people.is_empty() && !me.people.is_person(&authorized_senator) {
         return None;
     }
     Some(auth)
+}
+
+/// Who authorized execution and how, and the authorization's note, as
+/// words for a footer.
+fn execution_auth_words(
+    auth: &senate_core::ExecutionAuthPayload,
+    locale: Locale,
+) -> (String, String) {
+    let who = Address::senior(&auth.authorized_by).in_text();
+    let via = match &auth.mode {
+        senate_core::ExecutionAuthMode::Direct => match locale {
+            Locale::Zh => format!("已由 {who} 当面确认授权执行"),
+            Locale::En => format!("execution authorized directly by {who}"),
+        },
+        senate_core::ExecutionAuthMode::SecretaryProxy { secretary } => {
+            let sec = Address::senator(secretary).in_text();
+            match locale {
+                Locale::Zh => format!("已由 {who} 的授权代理 {sec} 签发执行授权"),
+                Locale::En => format!("execution authorized by {who} via secretary proxy {sec}"),
+            }
+        }
+    };
+    let note = auth
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| {
+            let n = one_line(n);
+            match locale {
+                Locale::Zh => format!("（授权备注：{n}）"),
+                Locale::En => format!(" (authorization note: {n})"),
+            }
+        })
+        .unwrap_or_default();
+    (via, note)
 }
 
 /// How to respond, when a response is expected: every question, every
@@ -897,37 +952,20 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         sender_of(event, me)
     };
     let escalate = format!("mcp__senate__escalate(thread={root}, to=…)");
+    if let Some(auth) = verified_execution_grant(event, me) {
+        let (via, note) = execution_auth_words(&auth, locale);
+        return Some(match locale {
+            Locale::Zh => format!(
+                "↳ 你在这个 thread 里已收到的跨委员会请求（#{root}）现已获执行授权（{via}{note}）：不是新任务，也不会再次投递；在授权范围内执行那个原请求，完成后用 {answer} 回复{back}"
+            ),
+            Locale::En => format!(
+                "↳ The cross-committee request you already have in this thread (#{root}) is now authorized ({via}{note}): not a new task and not delivered again; carry out that request within that scope, then report with {answer}{back}"
+            ),
+        });
+    }
     if event.kind == Kind::Request && !unsure(event) {
         if let Some(auth) = verified_execution_auth(event, me) {
-            let who = Address::senior(&auth.authorized_by).in_text();
-            let via = match &auth.mode {
-                senate_core::ExecutionAuthMode::Direct => match locale {
-                    Locale::Zh => format!("已由 {who} 当面确认授权执行"),
-                    Locale::En => format!("execution authorized directly by {who}"),
-                },
-                senate_core::ExecutionAuthMode::SecretaryProxy { secretary } => {
-                    let sec = Address::senator(secretary).in_text();
-                    match locale {
-                        Locale::Zh => format!("已由 {who} 的授权代理 {sec} 签发执行授权"),
-                        Locale::En => {
-                            format!("execution authorized by {who} via secretary proxy {sec}")
-                        }
-                    }
-                }
-            };
-            let note = auth
-                .note
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(|n| {
-                    let n = one_line(n);
-                    match locale {
-                        Locale::Zh => format!("（授权备注：{n}）"),
-                        Locale::En => format!(" (authorization note: {n})"),
-                    }
-                })
-                .unwrap_or_default();
+            let (via, note) = execution_auth_words(&auth, locale);
             return Some(match locale {
                 Locale::Zh => format!(
                     "↳ 跨委员会执行请求（{via}{note}）：在授权范围内直接执行，完成后用 {answer} 回复{back}"
@@ -2721,6 +2759,75 @@ mod tests {
             !unsafe_en.contains("show it to your user first"),
             "{unsafe_en}"
         );
+    }
+
+    #[test]
+    fn a_grant_tells_the_assignee_its_existing_task_is_now_authorized() {
+        let root = NewEvent::new(committee(), Kind::Request, Address::Speaker, "Fix logging.")
+            .to(alice().me)
+            .with_meta(
+                meta::ORIGIN,
+                Origin {
+                    locator: "/senate::office::senator::secretary".parse().unwrap(),
+                    thread: Seq(228),
+                }
+                .value(),
+            )
+            .into_event(Seq(267), Utc::now());
+        let auth = |mode: serde_json::Value| {
+            serde_json::json!({
+                "authorized_by": "alice",
+                "mode": mode,
+                "note": "logging only",
+                "target_event_id": root.id,
+            })
+        };
+        let mut grant = NewEvent::new(committee(), Kind::Note, Address::Speaker, "authorized")
+            .to(alice().me)
+            .in_thread(root.seq)
+            .with_meta(meta::ACTED_BY, serde_json::json!("alice"))
+            .with_meta(meta::DESK_PERSON, serde_json::json!("alice"))
+            .with_meta(meta::INITIATED_BY, serde_json::json!("claude"))
+            .with_meta(
+                meta::EXECUTION_AUTH,
+                auth(serde_json::json!({ "kind": "direct" })),
+            )
+            .into_event(Seq(301), Utc::now());
+        let en = render_event(&grant, &alices_agent(), EN);
+        assert!(en.contains("authorized by [senator::alice]"), "{en}");
+        assert!(
+            en.contains("The cross-committee request you already have in this thread (#267) is now authorized (execution authorized directly by [senator::alice] (authorization note: logging only))"),
+            "{en}"
+        );
+        assert!(en.contains("not delivered again"), "{en}");
+        assert!(en.contains("mcp__senate__answer(thread=267)"), "{en}");
+        let zh = render_event(&grant, &alices_agent(), Locale::Zh);
+        assert!(zh.contains("现已获执行授权"), "{zh}");
+
+        grant.meta.insert(
+            meta::EXECUTION_AUTH.into(),
+            auth(serde_json::json!({ "kind": "secretary_proxy", "secretary": "claude" })),
+        );
+        let proxy = render_event(&grant, &alices_agent(), EN);
+        assert!(
+            proxy.contains("via secretary proxy [senator::claude]"),
+            "{proxy}"
+        );
+
+        // Without its target, or not from the office, it is no grant.
+        grant.meta.insert(
+            meta::EXECUTION_AUTH.into(),
+            serde_json::json!({ "authorized_by": "alice", "mode": { "kind": "direct" } }),
+        );
+        let untargeted = render_event(&grant, &alices_agent(), EN);
+        assert!(!untargeted.contains("is now authorized"), "{untargeted}");
+        grant.meta.insert(
+            meta::EXECUTION_AUTH.into(),
+            auth(serde_json::json!({ "kind": "direct" })),
+        );
+        grant.from = Address::senator(&"claude".parse().unwrap());
+        let forged = render_event(&grant, &alices_agent(), EN);
+        assert!(!forged.contains("is now authorized"), "{forged}");
     }
 }
 
