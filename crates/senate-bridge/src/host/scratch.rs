@@ -62,8 +62,8 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use super::{
     Admission, DaemonIdentity, HOST_PID, HOSTED_AGY_ENV, HOSTED_CLAUDE_ENV, IO_CHUNK, READY,
-    RemoveDirectory, START_TIMEOUT, ViewTicket, Viewer, ViewerActivity, accept, control, directory,
-    emulation, hosts, input, keys, open_lock, running, socket, vanished, watch, write_protocol,
+    RemoveDirectory, START_TIMEOUT, Viewer, ViewerActivity, accept, control, directory, emulation,
+    hosts, input, keys, open_lock, running, socket, vanished, watch, write_protocol,
 };
 #[cfg(unix)]
 use super::{Tty, serve, stop_group};
@@ -480,12 +480,6 @@ struct Request {
     scratch: Control,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Grant {
-    viewer: ViewTicket,
-}
-
 /// What became of a [`Control`] request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sent {
@@ -517,8 +511,7 @@ async fn serve_control(
         else {
             continue;
         };
-        if let Ok(Grant { viewer }) = serde_json::from_str::<Grant>(&line) {
-            let _ = stream.write_u8(u8::from(admission.grant(viewer))).await;
+        if control::try_grant_viewer(&line, &mut stream, admission, host).await {
             continue;
         }
         if line == r#"{"protocol_probe":true}"# {

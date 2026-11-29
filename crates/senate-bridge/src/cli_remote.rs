@@ -448,7 +448,9 @@ pub(super) async fn attach(
     }
     super::require_attach_terminal()?;
     eprintln!("Authenticate writable attach on the hosting Mac.");
-    host::attach_stream(client.stream(tile.key, true).await?, &tile.title, None).await
+    use host::diagnostics::{AttemptId, Trace};
+    let trace = Trace::new(paths, AttemptId::new(), "client");
+    host::attach_remote(&client, tile.key, &tile.title, trace).await
 }
 
 #[cfg(test)]

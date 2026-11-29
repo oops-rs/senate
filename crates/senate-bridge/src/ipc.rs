@@ -259,6 +259,7 @@ pub(crate) const SESSION_DROP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Error codes.
 pub mod codes {
+    pub const VIEWER_HOST_UNREACHABLE: &str = "viewer_host_unreachable";
     pub const LEGACY_HOST: &str = "legacy_host";
     /// The request was malformed or its arguments invalid.
     pub const BAD_REQUEST: &str = "bad_request";
@@ -1464,6 +1465,8 @@ pub enum Request {
     OpenViewer {
         host: EventId,
         writable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: Option<crate::host::diagnostics::AttemptId>,
     },
     /// Terminal use ([`TerminalAction`]): the calling session's own scratch
     /// terminals, and a chair's read of a hosted session's screen. Without

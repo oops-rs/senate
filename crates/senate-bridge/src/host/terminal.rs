@@ -10,7 +10,9 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use crate::local::Stream as UnixStream;
-use anyhow::{Context, bail, ensure};
+#[cfg(windows)]
+use anyhow::bail;
+use anyhow::{Context, ensure};
 #[cfg(unix)]
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 #[cfg(unix)]
@@ -21,12 +23,14 @@ use tokio::io::{AsyncReadExt, Interest, unix::AsyncFd};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
+use super::diagnostics::{AttemptId, Failure, Trace, category};
 use super::emulation::{Colors, Scheme};
 use super::keyboard;
 #[cfg(unix)]
 use super::paste::Pastes;
 use super::{ATTACHED, ATTACHED_NATIVE, ATTACHED_PLAIN, BUSY, COLORS, IO_CHUNK, KEYS, RESIZE};
 use crate::paths::Paths;
+use serde_json::{Value, json};
 
 // Ctrl-] in the legacy and Kitty keyboard encodings. Kitty can also
 // include the event type when the terminal reports key presses separately.
@@ -286,7 +290,7 @@ impl RawTerminal {
 
     /// What this terminal says its colours are, and what the person typed
     /// while it was being asked.
-    async fn colors(&self) -> (TerminalProbe, Vec<u8>) {
+    async fn colors(&self) -> (TerminalProbe, Vec<u8>, bool) {
         let mut answers = Vec::new();
         if self.draw(ASK_COLORS).await.is_ok() {
             let mut chunk = [0u8; 256];
@@ -305,8 +309,7 @@ impl RawTerminal {
             // A terminal that answers nothing at all must not hold us up.
             let _ = tokio::time::timeout(Duration::from_millis(300), read).await;
         }
-        let (colors, typed, _) = read_colors(&answers);
-        (colors, typed)
+        read_colors(&answers)
     }
 
     /// Read what was typed into `buf`; 0 when the terminal is gone.
@@ -384,42 +387,67 @@ fn own_tty() -> Option<String> {
         .and_then(|name| name.into_string().ok())
 }
 
-/// No hosted terminals on Windows, so nothing to attach to.
-#[cfg(windows)]
-pub async fn attach(_path: &Path, _paths: &Paths, _label: &str) -> anyhow::Result<()> {
-    bail!(super::HOSTED_UNSUPPORTED)
-}
-
-#[cfg(windows)]
-pub(crate) async fn attach_stream(
-    _stream: impl AsyncRead + AsyncWrite + Unpin,
-    _label: &str,
-    _drops: Option<std::path::PathBuf>,
-) -> anyhow::Result<()> {
-    bail!(super::HOSTED_UNSUPPORTED)
-}
-
 /// Attach until Ctrl-], the person closes the terminal, or the host exits.
-#[cfg(unix)]
 pub async fn attach(path: &Path, paths: &Paths, label: &str) -> anyhow::Result<()> {
+    let trace = Trace::new(paths, AttemptId::new(), "client");
+    attach_local(path, label, trace).await
+}
+
+pub(crate) async fn attach_local(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Result<()> {
+    trace.event("dispatch", json!({"transport": "local"}));
+    let result = attach_socket(path, label, trace).await;
+    report_result(trace, &result);
+    result
+}
+
+#[cfg(windows)]
+async fn attach_socket(_path: &Path, _label: &str, _trace: Trace<'_>) -> anyhow::Result<()> {
+    bail!(super::HOSTED_UNSUPPORTED)
+}
+
+#[cfg(unix)]
+async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Result<()> {
     ensure!(
         crate::testenv::confined(path),
         "terminal socket is outside the test directory"
     );
-    let drops = super::paste::drop_directory(paths, path).ok();
-    let stream = super::open_viewer(path, true)
+    let drops = super::paste::drop_directory(trace.paths(), path).ok();
+    let stream = super::open_viewer(path, true, Some(trace))
         .await
         .with_context(|| format!("connect to {label}'s terminal host"))?;
-    drive(stream, label, drops, UnixStream::into_split).await
+    drive(stream, label, drops, UnixStream::into_split, trace).await
 }
 
-#[cfg(unix)]
-pub(crate) async fn attach_stream(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+pub(crate) async fn attach_remote(
+    client: &crate::remote::Client,
+    session: String,
     label: &str,
-    drops: Option<std::path::PathBuf>,
+    trace: Trace<'_>,
 ) -> anyhow::Result<()> {
-    drive(stream, label, drops, tokio::io::split).await
+    trace.event("dispatch", json!({"transport": "remote"}));
+    let result = match client.stream(session, true).await {
+        Ok(stream) => {
+            trace.event("socket_connected", Value::Null);
+            #[cfg(unix)]
+            {
+                drive(stream, label, None, tokio::io::split, trace).await
+            }
+            #[cfg(windows)]
+            {
+                let _ = (stream, label);
+                Err(anyhow::anyhow!(super::HOSTED_UNSUPPORTED))
+            }
+        }
+        Err(error) => Err(error).context(Failure("remote_stream_failed")),
+    };
+    report_result(trace, &result);
+    result
+}
+
+fn report_result(trace: Trace<'_>, result: &anyhow::Result<()>) {
+    if let Err(error) = result {
+        trace.event("failed", json!({"category": category(error)}));
+    }
 }
 
 #[cfg(unix)]
@@ -431,37 +459,71 @@ async fn drive<S, R, W>(
     label: &str,
     drops: Option<std::path::PathBuf>,
     split: impl FnOnce(S) -> (R, W),
+    trace: Trace<'_>,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (takes_colors, native) =
-        match tokio::time::timeout(ATTACH_STARTUP_TIMEOUT, stream.read_u8())
-            .await
-            .with_context(|| format!("{label}'s terminal host did not answer in time"))?
-            .with_context(|| format!("read the reply from {label}'s terminal host"))?
-        {
-            ATTACHED_NATIVE => (true, true),
-            ATTACHED => (true, false),
-            ATTACHED_PLAIN => (false, false),
-            BUSY => return Err(Busy.into()),
-            _ => bail!("unrecognized terminal host reply"),
-        };
+    let started = std::time::Instant::now();
+    let reply = tokio::time::timeout(ATTACH_STARTUP_TIMEOUT, stream.read_u8())
+        .await
+        .with_context(|| format!("{label}'s terminal host did not answer in time"))
+        .context(Failure("startup_reply_timeout"))?
+        .map_err(|error| {
+            let reason = if error.kind() == io::ErrorKind::UnexpectedEof {
+                "early_eof"
+            } else {
+                "startup_reply_read_failed"
+            };
+            anyhow::Error::new(error).context(Failure(reason))
+        })?;
+    let name = match reply {
+        ATTACHED_NATIVE => "ATTACHED_NATIVE",
+        ATTACHED => "ATTACHED",
+        ATTACHED_PLAIN => "ATTACHED_PLAIN",
+        BUSY => "BUSY",
+        _ => "unexpected",
+    };
+    trace.event(
+        "reply",
+        json!({"reply": name, "elapsed_ms": started.elapsed().as_millis()}),
+    );
+    let (takes_colors, native) = match reply {
+        ATTACHED_NATIVE => (true, true),
+        ATTACHED => (true, false),
+        ATTACHED_PLAIN => (false, false),
+        BUSY => return Err(Busy.into()),
+        _ => return Err(Failure("unexpected_startup_reply").into()),
+    };
 
     let mut winch = signal(SignalKind::window_change())?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let terminal = RawTerminal::open(!native).await?;
+    let terminal = RawTerminal::open(!native)
+        .await
+        .context(Failure("tty_open_failed"))?;
+    trace.event("tty_open", Value::Null);
     if native {
-        let (_, cols) = terminal.window()?;
+        let (_, cols) = terminal.window().context(Failure("tty_size_failed"))?;
         terminal
             .draw(attach_separator(label, cols).as_bytes())
             .await?;
     }
-    let (mut probe, typed) = terminal.colors().await;
+    let probe_started = std::time::Instant::now();
+    trace.event("terminal_probe_started", Value::Null);
+    let (mut probe, typed, complete) = terminal.colors().await;
+    trace.event(
+        "terminal_probe",
+        json!({
+            "complete": complete, "keyboard_reply": probe.colors.keyboard_flags.is_some(),
+            "foreground_reply": probe.colors.foreground.is_some(),
+            "background_reply": probe.colors.background.is_some(),
+            "elapsed_ms": probe_started.elapsed().as_millis(),
+        }),
+    );
     probe.colors.tty = own_tty();
     // The terminal's title names the session while it is attached.
     let _ = terminal.draw(&super::title::set(label)).await;
@@ -469,23 +531,36 @@ where
 
     let to_host = async {
         if native {
-            terminal.size(&mut keys).await?;
+            terminal
+                .size(&mut keys)
+                .await
+                .context(Failure("initial_resize_send_failed"))?;
+            trace.event("initial_resize_sent", Value::Null);
         }
         if takes_colors {
-            let colors = serde_json::to_vec(&probe.colors)?;
-            keys.write_u8(COLORS).await?;
-            keys.write_u16(u16::try_from(colors.len())?).await?;
-            keys.write_all(&colors).await?;
+            let send = async {
+                let colors = serde_json::to_vec(&probe.colors)?;
+                keys.write_u8(COLORS).await?;
+                keys.write_u16(u16::try_from(colors.len())?).await?;
+                keys.write_all(&colors).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            send.await.context(Failure("colors_send_failed"))?;
+            trace.event("colors_sent", Value::Null);
         }
         if !native {
-            terminal.size(&mut keys).await?;
+            terminal
+                .size(&mut keys)
+                .await
+                .context(Failure("initial_resize_send_failed"))?;
+            trace.event("initial_resize_sent", Value::Null);
         }
         let mut input = [0u8; IO_CHUNK];
         let mut pastes = Pastes::default();
         let (bytes, detaching) = pastes.feed(&typed, drops.as_deref()).await;
         send_keys(&mut keys, &bytes).await?;
         if detaching {
-            return Ok(());
+            return Ok("detach_key");
         }
         loop {
             let n = tokio::select! {
@@ -500,12 +575,12 @@ where
                 }
             };
             if n == 0 {
-                return Ok(());
+                return Ok("tty_closed");
             }
             let (bytes, detaching) = pastes.feed(&input[..n], drops.as_deref()).await;
             send_keys(&mut keys, &bytes).await?;
             if detaching {
-                return Ok(());
+                return Ok("detach_key");
             }
         }
     };
@@ -513,22 +588,44 @@ where
         let mut bytes = [0; IO_CHUNK];
         // A native host always sends a replay after the initial resize.
         // Legacy relays may have no screen to send until the TUI paints.
-        if native {
-            let n = tokio::time::timeout(ATTACH_STARTUP_TIMEOUT, screen.read(&mut bytes))
+        let waiting = std::time::Instant::now();
+        trace.event(
+            "initial_screen_wait",
+            json!({
+                "timeout_ms": native.then_some(ATTACH_STARTUP_TIMEOUT.as_millis()),
+            }),
+        );
+        let first = screen.read(&mut bytes);
+        let n = if native {
+            tokio::time::timeout(ATTACH_STARTUP_TIMEOUT, first)
                 .await
                 .with_context(|| {
                     format!("{label}'s terminal host did not send its initial screen in time")
-                })??;
-            ensure!(
-                n != 0,
-                "{label}'s terminal host closed before sending its initial screen"
-            );
-            terminal.draw(&bytes[..n]).await?;
+                })
+                .context(Failure("initial_screen_timeout"))?
+        } else {
+            first.await
         }
+        .map_err(|error| {
+            let reason = match error.kind() {
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => "early_eof",
+                _ => "initial_screen_read_failed",
+            };
+            anyhow::Error::new(error).context(Failure(reason))
+        })?;
+        ensure!(n != 0, Failure("early_eof"));
+        terminal
+            .draw(&bytes[..n])
+            .await
+            .context(Failure("initial_screen_draw_failed"))?;
+        trace.event(
+            "initial_screen",
+            json!({"elapsed_ms": waiting.elapsed().as_millis()}),
+        );
         loop {
             let n = screen.read(&mut bytes).await?;
             if n == 0 {
-                return Ok(());
+                return Ok("host_closed");
             }
             terminal.draw(&bytes[..n]).await?;
         }
@@ -536,16 +633,22 @@ where
     let result = tokio::select! {
         result = to_host => result,
         result = to_screen => result,
-        _ = hup.recv() => Ok(()),
-        _ = term.recv() => Ok(()),
-        _ = interrupt.recv() => Ok(()),
+        _ = hup.recv() => Ok("tty_hangup"),
+        _ = term.recv() => Ok("terminated"),
+        _ = interrupt.recv() => Ok("interrupted"),
     };
     // draw handles partial writes and waits for writable readiness. Bound
     // cleanup in case the attached terminal has disappeared.
     let mut reset = reset_display(native, &probe);
     reset.extend_from_slice(super::title::RESTORE);
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&reset)).await;
-    result
+    if let Ok(reason) = result {
+        trace.event(
+            "detach",
+            json!({"reason": reason, "elapsed_ms": started.elapsed().as_millis()}),
+        );
+    }
+    result.map(drop)
 }
 
 fn reset_display(native: bool, probe: &TerminalProbe) -> Vec<u8> {

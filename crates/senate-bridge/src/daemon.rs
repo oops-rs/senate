@@ -7462,6 +7462,7 @@ impl Front {
                         Request::OpenViewer {
                             host: id.clone(),
                             writable: true,
+                            attempt_id: None,
                         },
                         &crate::format::one_line(&reason),
                     )
@@ -7493,13 +7494,20 @@ impl Front {
             tty.with_file_name(crate::host::watch::SOCKET)
         };
         ensure!(crate::testenv::confined(&path), "host is outside test home");
-        let ticket = crate::host::control::grant_viewer(&paths, &id, std::process::id(), attach)
-            .await
-            .map_err(|error| anyhow::anyhow!("{}", error.message))?;
+        let ticket =
+            crate::host::control::grant_viewer(&paths, &id, std::process::id(), attach, None)
+                .await
+                .map_err(|error| anyhow::anyhow!("{}", error.message))?;
         crate::host::connect_viewer(&path, &ticket).await
     }
 
-    async fn broker_viewer(&self, host: &EventId, writable: bool, peer: Option<u32>) -> Reply {
+    async fn broker_viewer(
+        &self,
+        host: &EventId,
+        writable: bool,
+        peer: Option<u32>,
+        trace: Option<crate::host::diagnostics::Trace<'_>>,
+    ) -> Reply {
         let Some(peer) = peer else {
             return Reply::err(IpcError::new(
                 codes::NOT_A_PERSON,
@@ -7508,7 +7516,24 @@ impl Front {
         };
         let shared = self.primary();
         let paths = Paths::new(&shared.home);
-        match shared.store.session_for_host(host) {
+        let binding = shared.store.session_for_host(host);
+        if let Some(trace) = trace {
+            let socket = crate::host::socket(&paths, host);
+            let socket = if writable {
+                socket
+            } else {
+                socket.with_file_name(crate::host::watch::SOCKET)
+            };
+            trace.event(
+                "broker_target",
+                serde_json::json!({
+                    "session": binding.as_ref().ok().and_then(|session| session.as_deref()),
+                    "host": host, "socket": socket,
+                    "host_protocol": crate::host::protocol_version(&paths, host),
+                }),
+            );
+        }
+        match binding {
             Ok(Some(session)) if !shared.hosts.unpublished(&session) => {
                 if shared.store.session_host(&session).ok().flatten().as_ref() != Some(host) {
                     return Reply::err(IpcError::bad_request("The terminal binding changed"));
@@ -7534,7 +7559,16 @@ impl Front {
                 ),
             ));
         }
-        wrap(crate::host::control::grant_viewer(&paths, host, peer, writable).await)
+        wrap(
+            crate::host::control::grant_viewer(
+                &paths,
+                host,
+                peer,
+                writable,
+                trace.map(|trace| trace.id),
+            )
+            .await,
+        )
     }
 }
 
@@ -7766,11 +7800,32 @@ async fn serve_connection(
                         })
                     })
                 };
+                let diagnostic_paths;
+                let viewer_trace = match &decoded {
+                    Ok(Request::OpenViewer {
+                        host,
+                        writable,
+                        attempt_id: Some(id),
+                    }) => {
+                        diagnostic_paths = Paths::new(&shared.primary().home);
+                        let trace =
+                            crate::host::diagnostics::Trace::new(&diagnostic_paths, *id, "daemon");
+                        trace.event("request", serde_json::json!({
+                            "host": host, "writable": writable, "peer_pid": peer, "caller_pid": person_peer,
+                            "origin": if remote_operator { "ssh" } else { origin },
+                        }));
+                        Some(trace)
+                    }
+                    _ => None,
+                };
                 match decoded {
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
                     Ok(request)
                         if remote_operator && approval_guard::refused_behind_ssh(&request) =>
                     {
+                        if let Some(trace) = viewer_trace {
+                            trace.event("authorization", serde_json::json!({"outcome": "auth_refused", "reason": "ssh"}));
+                        }
                         tracing::warn!("refused a person write from behind SSH");
                         (Reply::err(approval_guard::behind_ssh_refusal()), false)
                     }
@@ -7812,7 +7867,8 @@ async fn serve_connection(
                         };
                         (reply, false)
                     }
-                    Ok(Request::OpenViewer { host, writable }) => {
+                    Ok(Request::OpenViewer { host, writable, .. }) => {
+                        let trace = viewer_trace;
                         let authorized = if shared.scope_fixture {
                             Ok(())
                         } else {
@@ -7823,10 +7879,27 @@ async fn serve_connection(
                                 )
                                 .await
                         };
+                        // Apply the same proof requirement as the broker even in fixtures.
+                        let admitted = authorized.is_ok() && person_peer.is_some();
+                        if let Some(trace) = trace {
+                            trace.event("authorization", serde_json::json!({
+                                "outcome": if admitted { "authorized" } else { "auth_refused" },
+                            }));
+                        }
                         let reply = match authorized {
-                            Ok(()) => shared.broker_viewer(&host, writable, person_peer).await,
+                            Ok(()) => shared.broker_viewer(&host, writable, person_peer, trace).await,
                             Err(error) => Reply::err(error),
                         };
+                        if let Some(trace) = trace {
+                            let outcome = match reply.error.as_ref().map(|error| error.code.as_str()) {
+                                None => "granted",
+                                Some(codes::LEGACY_HOST) => "legacy_socket",
+                                Some(codes::VIEWER_HOST_UNREACHABLE) => "host_unreachable",
+                                Some(_) if !admitted => "auth_refused",
+                                Some(_) => "broker_refused",
+                            };
+                            trace.event("broker_result", serde_json::json!({"outcome": outcome}));
+                        }
                         (reply, false)
                     }
                     Ok(Request::Watch { app }) => {

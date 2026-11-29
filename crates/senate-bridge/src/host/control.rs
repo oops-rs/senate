@@ -178,8 +178,7 @@ pub(super) async fn next_stop(
         else {
             continue;
         };
-        if let Ok(GrantViewer { viewer }) = serde_json::from_str::<GrantViewer>(&line) {
-            let _ = stream.write_u8(u8::from(admission.grant(viewer))).await;
+        if try_grant_viewer(&line, &mut stream, admission, host).await {
             continue;
         }
         if line == r#"{"protocol_probe":true}"# {
@@ -270,11 +269,34 @@ struct GrantViewer {
     viewer: super::ViewTicket,
 }
 
+#[cfg(unix)]
+pub(super) async fn try_grant_viewer(
+    line: &str,
+    stream: &mut UnixStream,
+    admission: &super::Admission,
+    host: &EventId,
+) -> bool {
+    let Ok(GrantViewer { viewer }) = serde_json::from_str(line) else {
+        return false;
+    };
+    let attempt_id = viewer.attempt_id;
+    let accepted = admission.grant(viewer);
+    if let Some(id) = attempt_id {
+        super::diagnostics::Trace::new(&admission.paths, id, "host").event(
+            "ticket",
+            serde_json::json!({"host": host, "accepted": accepted}),
+        );
+    }
+    let _ = stream.write_u8(u8::from(accepted)).await;
+    true
+}
+
 pub(crate) async fn grant_viewer(
     paths: &Paths,
     host: &EventId,
     peer: u32,
     writable: bool,
+    attempt_id: Option<super::diagnostics::AttemptId>,
 ) -> Result<String, IpcError> {
     let peer = crate::kernel_process::inspect(peer)
         .and_then(|process| crate::kernel_process::BoundProcess::capture(process.identity))
@@ -287,6 +309,7 @@ pub(crate) async fn grant_viewer(
             peer,
             writable,
             nonce: nonce.clone(),
+            attempt_id,
         },
     })
     .map_err(IpcError::internal)?;
@@ -297,8 +320,8 @@ pub(crate) async fn grant_viewer(
         stream.read_u8().await
     })
     .await
-    .map_err(IpcError::internal)?
-    .map_err(IpcError::internal)
+    .map_err(|error| IpcError::new(codes::VIEWER_HOST_UNREACHABLE, error.to_string()))?
+    .map_err(|error| IpcError::new(codes::VIEWER_HOST_UNREACHABLE, error.to_string()))
     .and_then(|accepted| {
         if accepted == 1 {
             Ok(nonce)

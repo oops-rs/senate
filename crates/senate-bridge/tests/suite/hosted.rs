@@ -3557,6 +3557,250 @@ async fn watch_all_hints_when_every_viewer_is_attached_and_all_shows_them() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewer_diagnostics_link_success_busy_and_early_eof_without_viewer_content() {
+    use serde_json::Value;
+    use tokio::net::UnixListener;
+
+    let (h, typed) = watched_sessions(&["north"]).await;
+    let tty = watched_hosts(&h).pop().unwrap().join("tty");
+    let log = h.paths.home().join("viewer-diagnostics.jsonl");
+    let read_log = || std::fs::read_to_string(&log).unwrap();
+    let records = || {
+        read_log()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let attempt = |component: &str, phase: &str, field: &str, expected: &str| {
+        records()
+            .into_iter()
+            .find(|entry| {
+                entry["component"] == component
+                    && entry["phase"] == phase
+                    && entry["detail"][field] == expected
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {component}/{phase}/{field}={expected}: {}",
+                    read_log()
+                )
+            })["attempt_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let linked = |id: &str, expected: &[(&str, &str)]| {
+        let records = records();
+        for (component, phase) in expected {
+            assert!(
+                records.iter().any(|entry| entry["attempt_id"] == id
+                    && entry["component"] == *component
+                    && entry["phase"] == *phase),
+                "{id} missing {component}/{phase}"
+            );
+        }
+        let phases = records
+            .iter()
+            .filter(|entry| entry["attempt_id"] == id)
+            .map(|entry| format!("{}/{}", entry["component"], entry["phase"]))
+            .collect::<Vec<_>>();
+        eprintln!("{id}: {}", phases.join(" "));
+    };
+
+    // Direct CLI control: real authorization, ticket, resize, screen and keys.
+    let sentinel = "private-viewer-input-71259";
+    let input = format!("{sentinel}\r\x1d");
+    attach(&h, "north", input.as_bytes()).await;
+    eventually("host records the normal detach", TIMEOUT, || {
+        read_log().contains("viewer_closed").then_some(())
+    })
+    .await;
+    assert!(std::fs::read_to_string(&typed).unwrap().contains(sentinel));
+    let success = attempt("client", "detach", "reason", "detach_key");
+    linked(
+        &success,
+        &[
+            ("daemon", "authorization"),
+            ("daemon", "broker_target"),
+            ("host", "viewer_admitted"),
+            ("host", "initial_screen"),
+            ("client", "initial_screen"),
+            ("host", "detach"),
+        ],
+    );
+
+    let mut held = senate_bridge::host::open_fixture_viewer(&tty, true)
+        .await
+        .unwrap();
+    begin_viewer(&mut held).await;
+    let mut cmd = tokio::process::Command::new(BIN);
+    testenv::isolate_async(&mut cmd, h.dir.path());
+    cmd.args(["session", "watch", "--all"])
+        .env("SENATE_HOME", h.paths.home())
+        .kill_on_drop(true);
+    let (pty, pts) = pty_process::open().unwrap();
+    pty.resize(pty_process::Size::new(24, 100)).unwrap();
+    let mut watch = pty_process::Command::from(cmd).spawn(pts).unwrap();
+    let (mut output, mut input) = pty.into_split();
+    wait_for_screen(&mut output, 24, 100, |screen| {
+        screen.contains("fixture TUI")
+    })
+    .await;
+
+    // Send an unrecognized CSI-u followed by Kitty Enter. Only the
+    // class count and trigger kind belong in the diagnostics.
+    input
+        .write_all(b"\x1b[771239;8u\x1b[13;1:1u")
+        .await
+        .unwrap();
+    wait_for_screen(&mut output, 24, 100, |screen| {
+        screen.contains("Attach failed (busy)")
+    })
+    .await;
+    let busy = attempt("client", "failed", "category", "busy");
+    assert_eq!(
+        attempt("watch", "attach_selected", "trigger", "kitty_enter"),
+        busy
+    );
+    assert_eq!(attempt("host", "reply", "reply", "BUSY"), busy);
+    linked(
+        &busy,
+        &[
+            ("watch", "attach_selected"),
+            ("daemon", "broker_result"),
+            ("host", "reply"),
+            ("client", "failed"),
+            ("watch", "attach_result"),
+        ],
+    );
+    let before_idle = read_log();
+    assert!(before_idle.contains("\"kitty_count\":1"));
+    assert!(before_idle.contains("unrecognized_csi"));
+    // Cross two ordinary listing refresh intervals while the banner remains.
+    tokio::time::sleep(Duration::from_millis(4200)).await;
+    assert_eq!(read_log(), before_idle);
+    input.write_all(b"?").await.unwrap();
+    wait_for_screen(&mut output, 24, 100, |screen| {
+        screen.contains("any key closes")
+    })
+    .await;
+    input.write_all(b"?").await.unwrap();
+    wait_for_screen(&mut output, 24, 100, |screen| {
+        screen.contains("Attach failed (busy)") && screen.contains(&busy)
+    })
+    .await;
+    drop(held);
+    eventually("held viewer fully detached", TIMEOUT, || {
+        std::fs::read_to_string(tty.with_file_name("viewer.json"))
+            .ok()
+            .filter(|state| state.contains("\"attached\":false"))
+    })
+    .await;
+
+    // A viewer with an unusable terminal still takes the real ticket and
+    // startup reply. The size check fails locally, and the real host sees
+    // EOF before resize and records a detach in viewer.json.
+    let mut cmd = tokio::process::Command::new(BIN);
+    testenv::isolate_async(&mut cmd, h.dir.path());
+    cmd
+        .args(["attach", "north"])
+        .env("SENATE_HOME", h.paths.home())
+        .kill_on_drop(true);
+    let (pty, pts) = pty_process::open().unwrap();
+    pty.resize(pty_process::Size::new(0, 0)).unwrap();
+    let mut client = pty_process::Command::from(cmd).spawn(pts).unwrap();
+    assert!(
+        !tokio::time::timeout(TIMEOUT, client.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let no_size = attempt("client", "failed", "category", "tty_size_failed");
+    eventually("host classifies EOF before resize", TIMEOUT, || {
+        records()
+            .iter()
+            .any(|entry| {
+                entry["attempt_id"] == no_size
+                    && entry["component"] == "host"
+                    && entry["detail"]["reason"] == "early_eof"
+            })
+            .then_some(())
+    })
+    .await;
+    linked(
+        &no_size,
+        &[
+            ("daemon", "broker_result"),
+            ("host", "viewer_admitted"),
+            ("host", "reply"),
+            ("client", "failed"),
+            ("host", "detach"),
+        ],
+    );
+
+    // Replace only the isolated tty endpoint. The actual daemon and host
+    // still broker a ticket, then the test endpoint replies and closes
+    // after reading the initial frames without ever providing a screen.
+    std::fs::rename(&tty, tty.with_file_name("real-tty")).unwrap();
+    let proxy = UnixListener::bind(&tty).unwrap();
+    let bridge = tokio::spawn(async move {
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut nonce = [0; 32];
+        client.read_exact(&mut nonce).await.unwrap();
+        client.write_u8(3).await.unwrap(); // ATTACHED_NATIVE
+        let mut resize = [0; 5];
+        client.read_exact(&mut resize).await.unwrap();
+        assert_eq!(resize[0], 1);
+        assert_eq!(client.read_u8().await.unwrap(), 3); // COLORS
+        let size = client.read_u16().await.unwrap();
+        client
+            .read_exact(&mut vec![0; usize::from(size)])
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        hex::encode(nonce)
+    });
+    input.write_all(b"o").await.unwrap();
+    wait_for_screen(&mut output, 24, 100, |screen| {
+        screen.contains("Attach failed (early_eof)")
+    })
+    .await;
+    let nonce = bridge.await.unwrap();
+    let early = attempt("client", "failed", "category", "early_eof");
+    linked(
+        &early,
+        &[
+            ("watch", "attach_selected"),
+            ("daemon", "broker_result"),
+            ("host", "ticket"),
+            ("client", "initial_screen_wait"),
+            ("client", "failed"),
+        ],
+    );
+    assert_eq!(attempt("watch", "attach_selected", "trigger", "o"), early);
+
+    for private in [sentinel, "fixture TUI", "771239", &nonce, "nonce", "token"] {
+        assert!(
+            !read_log().contains(private),
+            "viewer diagnostics contained private data"
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    input.write_all(b"q").await.unwrap();
+    assert!(
+        tokio::time::timeout(TIMEOUT, watch.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
 /// `senate session watch` shows unattached sessions side by side, each under
 /// its name. Enter attaches to the focused one as `senate attach` does,
 /// detaching comes back to the grid, and `q` leaves.
