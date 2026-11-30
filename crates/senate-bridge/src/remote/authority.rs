@@ -4,6 +4,16 @@ pub(crate) use senate_remote_admin::*;
 pub(crate) fn installation_checks() -> Vec<crate::doctor::Check> {
     use crate::doctor::Check;
 
+    // The helper is a root-owned Unix binary under /usr/local/libexec run
+    // through sudo, and the store root-owned files under /etc: nothing of
+    // it exists on Windows, where remote access is refused.
+    if cfg!(windows) {
+        return vec![
+            Check::ok("remote.helper", "not supported on Windows"),
+            Check::ok("remote.authority", "not supported on Windows"),
+        ];
+    }
+
     fn missing(error: &anyhow::Error) -> bool {
         error
             .downcast_ref::<std::io::Error>()
@@ -99,6 +109,26 @@ pub(crate) async fn notify_history(
                 if seen != previous && let Ok(file) = super::durable(&cursor, &seen) {
                     let _ = file.persist(&cursor);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::doctor::Status;
+
+    /// On Windows remote authority is not a failed check but an absent
+    /// feature; on Unix the checks look at the system as before.
+    #[test]
+    fn windows_reports_remote_authority_as_unsupported() {
+        let checks = super::installation_checks();
+        let ids: Vec<&str> = checks.iter().map(|check| check.id.as_str()).collect();
+        assert_eq!(ids, ["remote.helper", "remote.authority"]);
+        if cfg!(windows) {
+            for check in &checks {
+                assert_eq!(check.status, Status::Ok, "{check:?}");
+                assert_eq!(check.found, "not supported on Windows");
             }
         }
     }

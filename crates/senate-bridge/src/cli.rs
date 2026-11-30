@@ -3501,6 +3501,7 @@ fn run_doctor(json: bool) -> anyhow::Result<()> {
     let locale = BridgeConfig::locale_at(&paths.config());
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
+        .map(|p| crate::paths::without_verbatim(&p))
         .context("locating this binary")?;
     let install = install::InstallOptions::resolve(
         exe.clone(),
@@ -5285,6 +5286,8 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
         } => {
             let exe = std::env::current_exe()
                 .and_then(|p| p.canonicalize())
+                // The plain path is what hooks and agents' configs name.
+                .map(|p| crate::paths::without_verbatim(&p))
                 .context("locating this binary")?;
             let choice = |no: bool, yes: bool| {
                 if no {
