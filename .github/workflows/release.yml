@@ -224,13 +224,14 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt --clobber
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GH_REPO" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" \
+            gh release create "$TAG" --repo "$GH_REPO" \
               dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt \
               --title "Senate $TAG" \
               --generate-notes
