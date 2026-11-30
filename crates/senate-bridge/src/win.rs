@@ -23,8 +23,8 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -286,6 +286,7 @@ pub(crate) fn foreign(error: &io::Error) -> bool {
 /// one user and nobody else, protected from inheritance.
 pub(crate) struct OwnerOnly {
     descriptor: PSECURITY_DESCRIPTOR,
+    owner: Option<Sid>,
 }
 
 // SAFETY: the descriptor is immutable after creation.
@@ -296,7 +297,9 @@ unsafe impl Sync for OwnerOnly {}
 impl OwnerOnly {
     /// For `user`; containers pass it on to what is created inside them.
     pub(crate) fn new(user: &Sid) -> io::Result<Self> {
-        Self::from_sddl(&format!("D:P(A;OICI;GA;;;{})", user.string()?))
+        let mut security = Self::from_sddl(&format!("D:P(A;OICI;GA;;;{})", user.string()?))?;
+        security.owner = Some(user.clone());
+        Ok(security)
     }
 
     /// From an SDDL string. Tests use it to make a descriptor for someone
@@ -314,7 +317,10 @@ impl OwnerOnly {
                 std::ptr::null_mut(),
             )
         })?;
-        Ok(Self { descriptor })
+        Ok(Self {
+            descriptor,
+            owner: None,
+        })
     }
 
     /// For the current user.
@@ -345,17 +351,25 @@ impl OwnerOnly {
         Ok(dacl)
     }
 
-    /// Replace `path`'s DACL with this one, inherited by nothing above it.
+    /// Replace `path`'s owner (when known) and DACL with this one, inherited by nothing above it.
     pub(crate) fn apply(&self, path: &Path) -> io::Result<()> {
         let dacl = self.dacl()?;
         let path = wide_path(path);
-        // SAFETY: a NUL-terminated path and a DACL inside `self`.
+        let mut info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        let owner = match &self.owner {
+            Some(owner) => {
+                info |= OWNER_SECURITY_INFORMATION;
+                owner.ptr()
+            }
+            None => std::ptr::null_mut(),
+        };
+        // SAFETY: a NUL-terminated path, and `dacl`/`owner` inside `self`.
         let status = unsafe {
             SetNamedSecurityInfoW(
                 path.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
+                info,
+                owner,
                 std::ptr::null_mut(),
                 dacl,
                 std::ptr::null(),

@@ -3565,7 +3565,7 @@ fn run_doctor(json: bool) -> anyhow::Result<()> {
     checks.extend(crate::app_confirmation::macos::app_copies_doctor(
         paths.home(),
     ));
-    checks.extend(crate::remote::authority::installation_checks());
+    checks.extend(crate::remote::authority::installation_checks(&paths));
     if let Some(line) = crate::remote::authority::latest_history(&paths) {
         checks.push(crate::doctor::Check::ok("remote.last_administration", line));
     }

@@ -7532,7 +7532,7 @@ impl Front {
         );
         let paths = Paths::new(&shared.home);
         ensure!(crate::host::running(&paths, &id)?, "host is stopped");
-        if attach && !self.scope_fixture {
+        if attach && !self.scope_fixture && self.user_presence_auth {
             #[cfg(target_os = "macos")]
             {
                 ensure!(

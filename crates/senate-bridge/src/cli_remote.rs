@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::io::IsTerminal as _;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,13 +21,20 @@ pub(super) enum Command {
         /// Path to the helper artifact from the trusted build or release.
         artifact: PathBuf,
     },
+    /// Show remote listener, authority store, and paired machine status.
+    Status,
     /// Prepare the exact host key and address for administrator approval.
     Enable {
         /// Exact IP address and port to authorize on the target.
         #[arg(long)]
         listen: SocketAddr,
     },
-    /// Print the administrator command to disable the listener and its grants.
+    /// Complete a pending enrollment request against the Windows user-owned store.
+    Enroll {
+        /// Authorization request payload printed by `pair`.
+        request: String,
+    },
+    /// Print or execute the administrator command to disable the listener and its grants.
     Disable,
     /// Create an expiring offer and prepare the administrator enrollment command.
     Pair {
@@ -48,8 +57,9 @@ pub(super) enum Command {
         device: Name,
     },
     /// List the device grants on this machine.
+    #[command(visible_alias = "list")]
     Devices,
-    /// Print the administrator command to revoke a device and end its streams.
+    /// Print or execute the administrator command to revoke a device and end its streams.
     Revoke {
         /// Device ID from the local device list.
         device: String,
@@ -91,6 +101,12 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
     let rt = super::runtime(false)?;
     match command {
         Command::InstallHelper { artifact } => {
+            if cfg!(windows) {
+                anyhow::bail!(
+                    "Windows uses a user-owned remote authority store under {}; no administrator helper is needed.",
+                    remote::authority::store_dir(&paths).display()
+                );
+            }
             use sha2::{Digest, Sha256};
             remote::authority::check_install_location()?;
             ensure!(
@@ -178,14 +194,51 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             println!("sudo -k /bin/chmod 0755 {}", remote::authority::HELPER);
             println!(r#"sudo -k /bin/rmdir "${{stage:?create the root staging directory first}}""#);
         }
+        Command::Status => {
+            for line in status_lines(&paths, cfg!(windows)) {
+                println!("{line}");
+            }
+        }
         Command::Enable { listen } => {
             let request: String = local(&rt, &paths, Control::PrepareEnable { listen })?;
-            print_admin("enable", Some(&request))?;
-            println!(
-                "Set [remote] experimental = true and restart the daemon after authorization."
-            );
+            #[cfg(windows)]
+            {
+                validate_admin_argument(Some(&request))?;
+                remote::authorize_user(&paths, &["enable".into(), request])?;
+                println!(
+                    "Set [remote] experimental = true in {} and restart the daemon.",
+                    paths.config().display()
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                print_admin("enable", Some(&request))?;
+                println!(
+                    "Set [remote] experimental = true and restart the daemon after authorization."
+                );
+            }
         }
-        Command::Disable => print_admin("disable", None)?,
+        Command::Enroll { request } => {
+            validate_admin_argument(Some(&request))?;
+            #[cfg(windows)]
+            {
+                remote::authorize_user(&paths, &["enroll".into(), request])?;
+            }
+            #[cfg(not(windows))]
+            {
+                print_admin("enroll", Some(&request))?;
+            }
+        }
+        Command::Disable => {
+            #[cfg(windows)]
+            {
+                remote::authorize_user(&paths, &["disable".into()])?;
+            }
+            #[cfg(not(windows))]
+            {
+                print_admin("disable", None)?;
+            }
+        }
         Command::Pair {
             attach,
             list_only,
@@ -229,7 +282,19 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 candidate.valid_secs
             );
             let request: String = local(&rt, &paths, Control::PrepareEnroll)?;
-            print_admin("enroll", Some(&request))?;
+            #[cfg(windows)]
+            {
+                validate_admin_argument(Some(&request))?;
+                if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                    remote::authorize_user(&paths, &["enroll".into(), request])?;
+                } else {
+                    println!("senate setup remote enroll {request}");
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                print_admin("enroll", Some(&request))?;
+            }
         }
         Command::Connect { machine, device } => {
             print!("Paste the target's pairing code: ");
@@ -264,10 +329,85 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 remote::authority::pin(&device),
                 "expected the full device SPKI"
             );
-            print_admin("revoke", Some(&device))?;
+            #[cfg(windows)]
+            {
+                remote::authorize_user(&paths, &["revoke".into(), device])?;
+            }
+            #[cfg(not(windows))]
+            {
+                print_admin("revoke", Some(&device))?;
+            }
         }
     }
     Ok(())
+}
+
+fn status_lines(paths: &Paths, is_windows: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(
+        remote::experimental_notice(paths)
+            .unwrap_or("Remote access is not configured.")
+            .to_owned(),
+    );
+    if is_windows {
+        let store_dir = remote::authority::store_dir(paths);
+        lines.push(format!(
+            "Authority store: {} (user-owned, OwnerOnly SID DACL)",
+            store_dir.display()
+        ));
+        lines.push(format!(
+            "warn: remote.authority on Windows uses an advisory user-owned store at {} (OwnerOnly SID DACL; weaker than Unix root-owned /etc/senate).",
+            store_dir.display()
+        ));
+    } else {
+        lines.push(format!(
+            "Authority store: {} (root-owned)",
+            remote::authority::SYSTEM_DIR
+        ));
+    }
+    for check in remote::authority::installation_checks(paths) {
+        let level = match check.status {
+            crate::doctor::Status::Info => "info",
+            crate::doctor::Status::Ok => "ok",
+            crate::doctor::Status::Warn => "warn",
+            crate::doctor::Status::Fail => "fail",
+        };
+        lines.push(format!("  [{level}] {}: {}", check.id, check.found));
+    }
+    match remote::authority_for(paths).and_then(|store| store.read()) {
+        Ok(profile) => {
+            if let Some(policy) = &profile.policy {
+                let prefix: String = policy.listener.host_pin.chars().take(16).collect();
+                lines.push(format!(
+                    "Listener policy: {} (host SPKI {}, generation {}, {} enrolled device(s))",
+                    policy.listener.at,
+                    prefix,
+                    profile.generation,
+                    profile.devices.len()
+                ));
+            } else {
+                lines.push(format!(
+                    "Listener policy: disabled (generation {})",
+                    profile.generation
+                ));
+            }
+        }
+        Err(error) => {
+            lines.push(format!("Listener policy: unreadable ({error:#})"));
+        }
+    }
+    if let Some(line) = remote::authority::latest_history(paths) {
+        lines.push(line);
+    }
+    let mut paired = remote::names(paths);
+    paired.sort();
+    if paired.is_empty() {
+        lines.push("Paired machines: none".to_owned());
+    } else {
+        let names: Vec<String> = paired.into_iter().map(|n| n.to_string()).collect();
+        lines.push(format!("Paired machines: {}", names.join(", ")));
+    }
+    lines
 }
 
 fn validate_admin_argument(argument: Option<&str>) -> anyhow::Result<()> {
@@ -284,6 +424,7 @@ fn validate_admin_argument(argument: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn print_admin(action: &str, argument: Option<&str>) -> anyhow::Result<()> {
     validate_admin_argument(argument)?;
     let helper = remote::authority::HELPER;
@@ -447,7 +588,7 @@ pub(super) async fn attach(
         return host::view::watch_remote_one(tile, client).await;
     }
     super::require_attach_terminal()?;
-    eprintln!("Authenticate writable attach on the hosting Mac.");
+    eprintln!("Requesting writable remote attach (confirm on the target host if prompted).");
     use host::diagnostics::{AttemptId, Trace};
     let trace = Trace::new(paths, AttemptId::new(), "client");
     host::attach_remote(&client, tile.key, &tile.title, trace).await
@@ -469,5 +610,42 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn remote_status_reports_explicit_advisory_warning_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let lines = status_lines(&paths, true);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("warn: remote.authority on Windows uses an advisory user-owned store")
+                && joined.contains("OwnerOnly SID DACL"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn remote_cli_parses_status_enroll_and_list_alias() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        assert!(matches!(
+            Wrapper::try_parse_from(["remote", "status"]).unwrap().cmd,
+            Command::Status
+        ));
+        assert!(matches!(
+            Wrapper::try_parse_from(["remote", "list"]).unwrap().cmd,
+            Command::Devices
+        ));
+        assert!(matches!(
+            Wrapper::try_parse_from(["remote", "enroll", "REQ"])
+                .unwrap()
+                .cmd,
+            Command::Enroll { .. }
+        ));
     }
 }

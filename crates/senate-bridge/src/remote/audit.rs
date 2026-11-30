@@ -145,7 +145,7 @@ fn open(path: &Path) -> io::Result<File> {
     options.create(true).append(true).mode(0o600);
     let file = crate::fsmode::no_follow(&mut options).open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || !crate::fsmode::owner_only(&meta) {
+    if !meta.is_file() || !crate::fsmode::private(path, &meta) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "remote audit must be a private file",
@@ -165,6 +165,7 @@ fn append(path: &Path, record: &Value, limit: u64) -> io::Result<()> {
     }
     let mut file = open(path)?;
     if file.metadata()?.len().saturating_add(line.len() as u64) > limit {
+        drop(file);
         fs::rename(path, path.with_extension("jsonl.1"))?;
         file = open(path)?;
     }
@@ -245,11 +246,11 @@ mod tests {
         Ok(())
     }
 
-    // Unix paths and programs; remote authority is Unix only.
-    #[cfg(unix)]
     #[test]
     fn audit_retains_at_most_two_bounded_files() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
+        #[cfg(windows)]
+        crate::win::OwnerOnly::current()?.apply(dir.path())?;
         let path = dir.path().join("audit.jsonl");
         for n in 0..20 {
             append(&path, &json!({"action": "test", "n": n}), 100)?;
