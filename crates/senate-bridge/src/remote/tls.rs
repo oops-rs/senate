@@ -26,11 +26,28 @@ fn key(
 }
 
 pub(super) fn client(dir: &Path, machine: &Machine) -> anyhow::Result<Arc<ClientConfig>> {
+    client_with(
+        &machine.host,
+        &machine.identity.cert,
+        machine.identity.secret(dir)?,
+    )
+}
+
+/// A client for the pinned `host` certificate with this device's `cert`
+/// and PKCS#8 `secret` (base64url DER certificates).
+pub(super) fn client_with(
+    host: &str,
+    cert: &str,
+    secret: Vec<u8>,
+) -> anyhow::Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     roots
-        .add(CertificateDer::from(URL_SAFE_NO_PAD.decode(&machine.host)?))
+        .add(CertificateDer::from(URL_SAFE_NO_PAD.decode(host)?))
         .context("invalid pinned host certificate")?;
-    let (cert, secret) = key(dir, &machine.identity)?;
+    let (cert, secret) = (
+        vec![CertificateDer::from(URL_SAFE_NO_PAD.decode(cert)?)],
+        PrivateKeyDer::from(PrivatePkcs8KeyDer::from(secret)),
+    );
     let mut config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -207,6 +224,7 @@ mod tests {
                 scopes: super::super::Scopes {
                     watch: false,
                     attach: false,
+                    ..Default::default()
                 },
                 expires: now() + 60,
                 deadline: now() + 30,

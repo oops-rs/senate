@@ -26,6 +26,8 @@ pub(super) struct Audit {
     routine: Sink,
     critical: Sink,
     attach: Sink,
+    /// The app's writes and Speaker acts from a paired device, every one.
+    app: Sink,
     recent: Mutex<BTreeMap<(String, &'static str), Instant>>,
     next_rejection: AtomicI64,
 }
@@ -74,6 +76,7 @@ impl Audit {
             routine: Sink::open(dir.join("audit.jsonl"), FILE_LIMIT)?,
             critical: Sink::open(dir.join("audit-important.jsonl"), CRITICAL_FILE_LIMIT)?,
             attach: Sink::open(dir.join("audit-attach.jsonl"), CRITICAL_FILE_LIMIT)?,
+            app: Sink::open(dir.join("audit-app.jsonl"), CRITICAL_FILE_LIMIT)?,
             recent: Mutex::new(BTreeMap::new()),
             next_rejection: AtomicI64::new(0),
         })
@@ -122,6 +125,34 @@ impl Audit {
             "action": action, "peer": peer, "session": session,
         });
         sink.enqueue(entry);
+    }
+
+    /// One app request from a paired device: its kind (the request's
+    /// `op`), the scope it needed, whether the device verified its user,
+    /// and what became of it. Reads are sampled like the other routine
+    /// records; every write and Speaker act is kept.
+    pub(super) fn app_call(
+        &self,
+        device: &Device,
+        peer: SocketAddr,
+        kind: &str,
+        scope: &'static str,
+        user_verified: bool,
+        outcome: &'static str,
+    ) {
+        let sink = if scope != "read" {
+            &self.app
+        } else if self.allow_routine(&device.id, "app_read") {
+            &self.routine
+        } else {
+            return;
+        };
+        let kind: String = kind.chars().take(64).collect();
+        sink.enqueue(json!({
+            "at": chrono::Utc::now(), "device": device.id, "name": device.name,
+            "action": "app_call", "kind": kind, "scope": scope,
+            "user_verified": user_verified, "outcome": outcome, "peer": peer,
+        }));
     }
 
     pub(super) fn rejected(&self, peer: SocketAddr) {
@@ -186,6 +217,7 @@ mod tests {
             },
             critical: Sink::open(dir.path().join("critical"), CRITICAL_FILE_LIMIT)?,
             attach: Sink::open(dir.path().join("attach"), CRITICAL_FILE_LIMIT)?,
+            app: Sink::open(dir.path().join("app"), CRITICAL_FILE_LIMIT)?,
             recent: Mutex::new(BTreeMap::new()),
             next_rejection: AtomicI64::new(0),
         };
@@ -204,6 +236,7 @@ mod tests {
         let (routine, routine_records) = mpsc::sync_channel(2);
         let (critical, critical_records) = mpsc::sync_channel(2);
         let (attach, attach_records) = mpsc::sync_channel(2);
+        let (app, app_records) = mpsc::sync_channel(4);
         let audit = Audit {
             routine: Sink {
                 sender: routine,
@@ -217,6 +250,10 @@ mod tests {
                 sender: attach,
                 queue_warning: AtomicBool::new(false),
             },
+            app: Sink {
+                sender: app,
+                queue_warning: AtomicBool::new(false),
+            },
             recent: Mutex::new(BTreeMap::new()),
             next_rejection: AtomicI64::new(0),
         };
@@ -227,6 +264,7 @@ mod tests {
             scopes: super::super::Scopes {
                 watch: true,
                 attach: true,
+                ..Default::default()
             },
             expires: 0,
             deadline: 0,
@@ -238,7 +276,14 @@ mod tests {
             audit.record(&device, "attach", None, None);
         }
         audit.record(&device, "revoke", None, None);
-        assert_eq!(routine_records.try_iter().count(), 1);
+        let peer = "127.0.0.1:4000".parse()?;
+        for _ in 0..3 {
+            audit.app_call(&device, peer, "say", "control", false, "ok");
+        }
+        audit.app_call(&device, peer, "status", "read", false, "ok");
+        audit.app_call(&device, peer, "desk_decide", "speaker", false, "unverified");
+        assert_eq!(app_records.try_iter().count(), 4);
+        assert_eq!(routine_records.try_iter().count(), 2);
         assert_eq!(attach_records.try_iter().count(), 1);
         let important = critical_records.try_recv()?;
         assert_eq!(important["action"], "revoke");

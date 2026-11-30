@@ -54,7 +54,12 @@ pub(super) fn annotate_origin(event: NewEvent) -> NewEvent {
 pub(super) fn check_person_author(is_person: bool) -> Result<(), IpcError> {
     if is_person
         && VERIFIED_ORIGIN
-            .try_with(|origin| !matches!(*origin, "app" | "person-terminal"))
+            .try_with(|origin| {
+                !matches!(
+                    *origin,
+                    "app" | "person-terminal" | super::remote_app::REMOTE_APP
+                )
+            })
             .unwrap_or(false)
     {
         return Err(refusal(
@@ -1580,13 +1585,19 @@ mod tests {
                 assert!(person_only(&request).is_some());
             }
         }
-        for origin in ["session", "unverified", "person-terminal", "app"] {
+        for origin in [
+            "session",
+            "unverified",
+            "person-terminal",
+            "app",
+            "remote-app",
+        ] {
             VERIFIED_ORIGIN
                 .scope(origin, async {
                     assert!(check_person_author(false).is_ok());
                     assert_eq!(
                         check_person_author(true).is_ok(),
-                        matches!(origin, "person-terminal" | "app")
+                        matches!(origin, "person-terminal" | "app" | "remote-app")
                     );
                 })
                 .await;
@@ -1790,6 +1801,7 @@ mod tests {
                     scopes: crate::remote::Scopes {
                         watch: true,
                         attach: false,
+                        ..Default::default()
                     },
                     valid_secs: 60,
                 },

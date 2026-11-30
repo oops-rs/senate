@@ -2,10 +2,9 @@
 
 use super::*;
 use crate::ipc::{TimelineDirection, TimelineReply, TimelineUpdate};
-use crate::local::{OwnedReadHalf, OwnedWriteHalf};
 use crate::timeline::{self, SidebarTranscript, Transcript};
 use chrono::{DateTime, Utc};
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite};
 
 impl Shared {
     pub(super) fn timeline_session(&self, id: &str) -> Result<Session, IpcError> {
@@ -124,8 +123,8 @@ pub(super) async fn serve(
     shared: &Shared,
     session_id: String,
     after: u64,
-    mut reader: BufReader<OwnedReadHalf>,
-    mut write: OwnedWriteHalf,
+    mut reader: impl AsyncBufRead + Unpin + Send,
+    mut write: impl AsyncWrite + Unpin + Send,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::select! {
@@ -178,7 +177,12 @@ impl Source {
     }
 }
 
-async fn stream(shared: &Shared, id: &str, after: u64, write: &mut OwnedWriteHalf) {
+async fn stream(
+    shared: &Shared,
+    id: &str,
+    after: u64,
+    write: &mut (impl AsyncWrite + Unpin + Send),
+) {
     let start = async {
         let session = shared.timeline_session(id)?;
         let runtime = session.runtime;

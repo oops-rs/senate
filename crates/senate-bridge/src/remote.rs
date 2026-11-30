@@ -1,7 +1,13 @@
 //! Versioned direct machine access. Local IPC controls enrollment. The
 //! remote transport accepts only this module's wire types.
+//!
+//! Version 4 is pairing, the session list and the terminal streams; version
+//! 5 adds the Senate app's own requests and streams ([`app`]), for a paired
+//! phone or tablet. A version 4 call is still sent and served as one.
+mod app;
 mod audit;
 pub(crate) mod authority;
+mod bonjour;
 mod limits;
 mod terminal;
 mod tls;
@@ -25,15 +31,25 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
+/// The enrollment protocol and the calls from before the app's: unchanged
+/// since version 4, which both sides still speak for them.
+const PAIRING: u8 = 4;
 use authority::MAX_VALID_SECS;
 const HANDSHAKE: Duration = Duration::from_secs(6);
 const ATTACH_HANDSHAKE: Duration = Duration::from_secs(70);
 const OFFER_TTL: Duration = Duration::from_secs(authority::OFFER_SECONDS);
 const MAX_REQUEST: usize = 4096;
-const MAX_REPLY: usize = 1024 * 1024;
+/// An enrolled device's request: an app request carries a message body.
+const MAX_APP_REQUEST: usize = 256 * 1024;
+/// A reply: an app reply is as long as a local one may be, and its wrapper.
+const MAX_REPLY: usize = crate::ipc::MAX_LINE + 4096;
 
 pub use senate_remote_admin::{Device, Scopes};
+
+/// The `senate://` link a phone's camera opens the app with: a pairing
+/// code, as `senate remote pair --qr` shows it.
+pub const PAIRING_LINK: &str = "senate://pair?code=";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -72,10 +88,77 @@ struct Envelope {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Call {
-    Enroll { secret: String, name: Name },
+    Enroll {
+        secret: String,
+        name: Name,
+    },
     List {},
-    Watch { session: String },
-    Attach { session: String },
+    Watch {
+        session: String,
+    },
+    Attach {
+        session: String,
+    },
+    /// One of the app's requests ([`app`] admits it), `app_call`.
+    #[serde(rename = "app_call")]
+    App {
+        request: Box<crate::ipc::Request>,
+        /// The device verified its user just before (Face ID / Touch
+        /// ID); a Speaker-level request needs it.
+        #[serde(default)]
+        user_verified: bool,
+    },
+    /// The app's `watch` stream.
+    AppWatch {},
+    /// One session's timeline as it grows.
+    TimelineWatch {
+        session_id: String,
+        after: u64,
+    },
+    /// Committee activity as it happens.
+    ActivityWatch {
+        #[serde(default)]
+        committees: Option<Vec<senate_core::CommitteeId>>,
+        #[serde(default)]
+        after: BTreeMap<senate_core::CommitteeId, senate_core::Seq>,
+    },
+}
+
+impl Envelope {
+    /// A version this side speaks, with a call that version has.
+    fn supported(&self) -> bool {
+        (PAIRING..=VERSION).contains(&self.version) && self.call.version() <= self.version
+    }
+}
+
+impl Call {
+    /// The oldest protocol version with this call.
+    fn version(&self) -> u8 {
+        match self {
+            Self::Enroll { .. } | Self::List {} | Self::Watch { .. } | Self::Attach { .. } => {
+                PAIRING
+            }
+            Self::App { .. }
+            | Self::AppWatch {}
+            | Self::TimelineWatch { .. }
+            | Self::ActivityWatch { .. } => VERSION,
+        }
+    }
+}
+
+/// One of the app's streams, opened with [`Client::app_stream`]. Its lines
+/// are what the same request on the local socket writes.
+#[derive(Clone, Debug)]
+pub enum AppStream {
+    /// `watch`: a reply, then [`crate::ipc::WatchEvent`]s.
+    Watch,
+    /// `timeline_watch`: [`crate::ipc::TimelineUpdate`]s, or a refusal.
+    Timeline { session_id: String, after: u64 },
+    /// `activity_watch`: [`crate::ipc::ActivityBatch`]es, or a refusal.
+    Activity {
+        committees: Option<Vec<senate_core::CommitteeId>>,
+        after: BTreeMap<senate_core::CommitteeId, senate_core::Seq>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -94,11 +177,24 @@ pub struct Row {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
-    Compare { device: Device, proof: String },
-    Enrolled { device: Device },
-    Rows { rows: Vec<Row> },
+    Compare {
+        device: Device,
+        proof: String,
+    },
+    Enrolled {
+        device: Device,
+    },
+    Rows {
+        rows: Vec<Row>,
+    },
     Stream,
-    Refused { message: String },
+    Refused {
+        message: String,
+    },
+    /// The daemon's reply to an app request, as the local socket gives it.
+    App {
+        reply: crate::ipc::Reply,
+    },
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -131,7 +227,7 @@ fn comparison_context(
     device: &Device,
 ) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
-        VERSION,
+        PAIRING,
         secret,
         at,
         authority::digest(host, device)?,
@@ -571,7 +667,7 @@ impl Service {
                 );
                 let secret = random()?;
                 let code = OfferCode {
-                    v: VERSION,
+                    v: PAIRING,
                     at: self.at,
                     host: self.identity.cert.clone(),
                     secret: secret.clone(),
@@ -792,11 +888,100 @@ pub(crate) fn names(paths: &Paths) -> Vec<Name> {
         .collect()
 }
 
+/// A paired machine's address and keys, held by an app (in the device's
+/// keychain) instead of in a Senate home.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credentials {
+    /// Where the machine listens.
+    pub at: SocketAddr,
+    /// The machine's certificate, pinned (base64url DER).
+    pub host: String,
+    /// This device's certificate (base64url DER).
+    pub cert: String,
+    /// This device's private key (base64url PKCS#8 DER).
+    pub key: String,
+}
+
+impl Credentials {
+    /// The machine's key pin: what its Bonjour record names (a prefix of
+    /// it) and its administrator approved.
+    pub fn host_pin(&self) -> anyhow::Result<String> {
+        Ok(fingerprint(&URL_SAFE_NO_PAD.decode(&self.host)?.into())?)
+    }
+
+    /// This device's id on the machine (its key pin).
+    pub fn device_id(&self) -> anyhow::Result<String> {
+        Ok(fingerprint(&URL_SAFE_NO_PAD.decode(&self.cert)?.into())?)
+    }
+}
+
+/// The machine refused a call (its reason, made safe to show). Every
+/// other failure is the connection's.
+#[derive(Debug, thiserror::Error)]
+#[error("remote refused: {0}")]
+pub struct Refused(pub String);
+
+/// What a pairing code says, before pairing with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingOffer {
+    pub at: SocketAddr,
+    pub host_pin: String,
+}
+
+/// Read a pairing code, bare or as a [`PAIRING_LINK`].
+fn offer_code(code: &str) -> anyhow::Result<OfferCode> {
+    let code = code.trim();
+    let code = code.strip_prefix(PAIRING_LINK).unwrap_or(code);
+    ensure!(code.len() <= 4096, "oversized pairing code");
+    let offer: OfferCode = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(code)?)?;
+    ensure!(offer.v == PAIRING, "unsupported pairing version");
+    Ok(offer)
+}
+
+/// What `code` offers: the machine's address and key pin.
+pub fn inspect_pairing_code(code: &str) -> anyhow::Result<PairingOffer> {
+    let offer = offer_code(code)?;
+    Ok(PairingOffer {
+        at: offer.at,
+        host_pin: fingerprint(&URL_SAFE_NO_PAD.decode(&offer.host)?.into())?,
+    })
+}
+
+/// Pair a new device key, made and kept in memory, with the machine a
+/// pairing code offers: an app's pairing. `compare` is told the comparison
+/// code (and the grant proposed) to show while the machine's administrator
+/// types it there; this returns once they did, with the keys to keep.
+pub async fn enroll(
+    code: &str,
+    device: Name,
+    compare: impl FnOnce(&str, &Device) + Send,
+) -> anyhow::Result<(Device, Credentials)> {
+    let offer = offer_code(code)?;
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
+    let credentials = Credentials {
+        at: offer.at,
+        host: offer.host,
+        cert: URL_SAFE_NO_PAD.encode(cert.der()),
+        key: URL_SAFE_NO_PAD.encode(signing_key.serialize_der()),
+    };
+    let client = Client::from_credentials(&credentials)?;
+    let device = client
+        .enroll(&offer.secret, &credentials.cert, device, compare)
+        .await?;
+    Ok((device, credentials))
+}
+
 #[derive(Clone)]
 pub struct Client {
-    machine: Machine,
+    at: SocketAddr,
+    host: String,
     config: Arc<rustls::ClientConfig>,
 }
+
+/// An app stream's connection, after the machine accepted it.
+pub type RemoteStream = Pipe<tokio_rustls::client::TlsStream<TcpStream>>;
 
 impl Client {
     pub fn open(paths: &Paths, name: &Name) -> anyhow::Result<Self> {
@@ -804,27 +989,52 @@ impl Client {
         let machine: Machine = read(&dir.join("machines").join(format!("{name}.json")))
             .with_context(|| format!("paired machine {name}"))?;
         let config = tls::client(&dir, &machine)?;
-        Ok(Self { machine, config })
+        Ok(Self {
+            at: machine.at,
+            host: machine.host,
+            config,
+        })
+    }
+
+    /// A client with keys an app keeps itself.
+    pub fn from_credentials(credentials: &Credentials) -> anyhow::Result<Self> {
+        let config = tls::client_with(
+            &credentials.host,
+            &credentials.cert,
+            URL_SAFE_NO_PAD.decode(&credentials.key)?,
+        )?;
+        Ok(Self {
+            at: credentials.at,
+            host: credentials.host.clone(),
+            config,
+        })
+    }
+
+    /// Where the machine is reached.
+    pub fn at(&self) -> SocketAddr {
+        self.at
+    }
+
+    /// The same machine at another address (found again on the network):
+    /// its pinned key still decides whether it is the one.
+    pub fn with_endpoint(&self, at: SocketAddr) -> Self {
+        Self { at, ..self.clone() }
     }
 
     async fn call(
         &self,
         call: Call,
         pairing: bool,
-    ) -> anyhow::Result<(Pipe<tokio_rustls::client::TlsStream<TcpStream>>, Reply)> {
-        let timeout = if matches!(call, Call::Attach { .. }) {
-            ATTACH_HANDSHAKE
-        } else {
-            HANDSHAKE
-        };
+        timeout: Duration,
+    ) -> anyhow::Result<(RemoteStream, Reply)> {
         tokio::time::timeout(timeout, async {
-            let socket = TcpStream::connect(self.machine.at).await?;
+            let socket = TcpStream::connect(self.at).await?;
             socket.set_nodelay(true)?;
             let server = if pairing { tls::PAIR } else { tls::HOST };
             let tls = tokio_rustls::TlsConnector::from(self.config.clone())
                 .connect(rustls::pki_types::ServerName::try_from(server)?, socket)
                 .await?;
-            let expected = URL_SAFE_NO_PAD.decode(&self.machine.host)?;
+            let expected = URL_SAFE_NO_PAD.decode(&self.host)?;
             ensure!(
                 tls.get_ref()
                     .1
@@ -837,7 +1047,7 @@ impl Client {
             send(
                 &mut stream,
                 &Envelope {
-                    version: VERSION,
+                    version: call.version(),
                     call,
                 },
             )
@@ -849,7 +1059,7 @@ impl Client {
                         .filter(|ch| !authority::unsafe_display(*ch))
                         .take(256)
                         .collect();
-                    bail!("remote refused: {display}");
+                    Err(Refused(display).into())
                 }
                 reply => Ok((stream, reply)),
             }
@@ -859,7 +1069,7 @@ impl Client {
     }
 
     pub async fn list(&self) -> anyhow::Result<Vec<Row>> {
-        match self.call(Call::List {}, false).await?.1 {
+        match self.call(Call::List {}, false, HANDSHAKE).await?.1 {
             Reply::Rows { rows } => Ok(rows),
             _ => bail!("unexpected remote reply"),
         }
@@ -870,14 +1080,106 @@ impl Client {
         session: String,
         attach: bool,
     ) -> anyhow::Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static> {
-        let call = if attach {
-            Call::Attach { session }
+        let (call, timeout) = if attach {
+            (Call::Attach { session }, ATTACH_HANDSHAKE)
         } else {
-            Call::Watch { session }
+            (Call::Watch { session }, HANDSHAKE)
         };
-        let (stream, reply) = self.call(call, false).await?;
+        let (stream, reply) = self.call(call, false, timeout).await?;
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
         Ok(stream)
+    }
+
+    /// One of the app's requests, answered as the local socket answers
+    /// it. `user_verified`: the device verified its user for this call
+    /// (a Speaker-level request needs it). `timeout` covers connecting
+    /// and the daemon's work.
+    pub async fn app_call(
+        &self,
+        request: &crate::ipc::Request,
+        user_verified: bool,
+        timeout: Duration,
+    ) -> anyhow::Result<crate::ipc::Reply> {
+        let call = Call::App {
+            request: Box::new(request.clone()),
+            user_verified,
+        };
+        match self.call(call, false, timeout.max(HANDSHAKE)).await?.1 {
+            Reply::App { reply } => Ok(reply),
+            _ => bail!("unexpected remote reply"),
+        }
+    }
+
+    /// Open one of the app's streams; its lines follow on the connection.
+    pub async fn app_stream(&self, stream: AppStream) -> anyhow::Result<RemoteStream> {
+        let call = match stream {
+            AppStream::Watch => Call::AppWatch {},
+            AppStream::Timeline { session_id, after } => Call::TimelineWatch { session_id, after },
+            AppStream::Activity { committees, after } => Call::ActivityWatch { committees, after },
+        };
+        let (stream, reply) = self.call(call, false, HANDSHAKE).await?;
+        ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
+        Ok(stream)
+    }
+
+    /// Enroll this client's key with an offer's secret. `own` is its
+    /// certificate; `compare` shows the comparison code while the
+    /// machine's administrator confirms it.
+    async fn enroll(
+        &self,
+        secret: &str,
+        own: &str,
+        device: Name,
+        compare: impl FnOnce(&str, &Device) + Send,
+    ) -> anyhow::Result<Device> {
+        let (mut stream, reply) = self
+            .call(
+                Call::Enroll {
+                    secret: secret.to_owned(),
+                    name: device.clone(),
+                },
+                true,
+                HANDSHAKE,
+            )
+            .await?;
+        let Reply::Compare {
+            device: proposed,
+            proof,
+        } = reply
+        else {
+            bail!("unexpected pairing reply")
+        };
+        let own = fingerprint(&URL_SAFE_NO_PAD.decode(own)?.into())?;
+        let host = fingerprint(&URL_SAFE_NO_PAD.decode(&self.host)?.into())?;
+        verify_enrollment_identity(&proposed, &own, &device)?;
+        let context = comparison_context(secret, self.at, &host, &proposed)?;
+        let expected = binding(stream.get_ref().get_ref().1.export_keying_material(
+            [0; 32],
+            b"EXPORTER-Senate-Pair-v4",
+            Some(&context),
+        )?);
+        verify_enrollment_proof(&proposed, &proof, &expected, now())?;
+        compare(
+            &authority::grouped(&authority::comparison(&host, &proposed)?),
+            &proposed,
+        );
+        let reply =
+            tokio::time::timeout(OFFER_TTL, read_message::<Reply, _>(&mut stream, MAX_REPLY))
+                .await
+                .context("pairing expired")??;
+        let Reply::Enrolled { device } = reply else {
+            bail!("pairing was declined or expired")
+        };
+        ensure!(
+            device == proposed && device.expires > now(),
+            "the enrollment grant does not match this device and connection"
+        );
+        // Before committing the local machine, verify that the enrolled
+        // key can actually authenticate on the operational endpoint.
+        self.list()
+            .await
+            .context("the paired endpoint did not accept the enrolled key")?;
+        Ok(device)
     }
 
     pub(crate) async fn pair(
@@ -886,9 +1188,7 @@ impl Client {
         device: Name,
         code: &str,
     ) -> anyhow::Result<Device> {
-        ensure!(code.len() <= 4096, "oversized pairing code");
-        let offer: OfferCode = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(code.trim())?)?;
-        ensure!(offer.v == VERSION, "unsupported pairing version");
+        let offer = offer_code(code)?;
         let isolated_test = test_root(paths)?.is_some();
         ensure!(
             !isolated_test || offer.at.ip().is_loopback(),
@@ -906,66 +1206,26 @@ impl Client {
             identity: Identity::create(&dir, isolated_test)?,
         };
         let result = async {
-            let config = tls::client(&dir, &machine)?;
             let client = Client {
-                machine: machine.clone(),
-                config,
+                at: machine.at,
+                host: machine.host.clone(),
+                config: tls::client(&dir, &machine)?,
             };
-            let (mut stream, reply) = client
-                .call(
-                    Call::Enroll {
-                        secret: offer.secret.clone(),
-                        name: device.clone(),
-                    },
-                    true,
-                )
+            let own = machine.identity.cert.clone();
+            let device = client
+                .enroll(&offer.secret, &own, device, |code, proposed| {
+                    let expiry = chrono::DateTime::from_timestamp(proposed.expires, 0)
+                        .map_or_else(|| proposed.expires.to_string(), |at| at.to_string());
+                    println!("Comparison code {code}. Confirm it on the target machine.");
+                    println!(
+                        "Candidate {} · key {} · {} · expires {expiry}",
+                        proposed.name,
+                        &proposed.id[..16],
+                        proposed.scopes.describe(),
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                })
                 .await?;
-            let Reply::Compare {
-                device: proposed,
-                proof,
-            } = reply
-            else {
-                bail!("unexpected pairing reply")
-            };
-            let own = fingerprint(&URL_SAFE_NO_PAD.decode(&machine.identity.cert)?.into())?;
-            let host = fingerprint(&URL_SAFE_NO_PAD.decode(&machine.host)?.into())?;
-            verify_enrollment_identity(&proposed, &own, &device)?;
-            let context = comparison_context(&offer.secret, machine.at, &host, &proposed)?;
-            let expected = binding(stream.get_ref().get_ref().1.export_keying_material(
-                [0; 32],
-                b"EXPORTER-Senate-Pair-v4",
-                Some(&context),
-            )?);
-            verify_enrollment_proof(&proposed, &proof, &expected, now())?;
-            let code = authority::grouped(&authority::comparison(&host, &proposed)?);
-            let expiry = chrono::DateTime::from_timestamp(proposed.expires, 0)
-                .context("invalid grant expiry")?;
-            println!("Comparison code {code}. Confirm it on the target machine.");
-            println!(
-                "Candidate {} · key {} · list, watch={}, attach={} · expires {expiry}",
-                proposed.name,
-                &own[..16],
-                proposed.scopes.watch,
-                proposed.scopes.attach
-            );
-            std::io::Write::flush(&mut std::io::stdout())?;
-            let reply =
-                tokio::time::timeout(OFFER_TTL, read_message::<Reply, _>(&mut stream, MAX_REPLY))
-                    .await
-                    .context("pairing expired")??;
-            let Reply::Enrolled { device } = reply else {
-                bail!("pairing was declined or expired")
-            };
-            ensure!(
-                device == proposed && device.expires > now(),
-                "the enrollment grant does not match this device and connection"
-            );
-            // Before committing the local machine, verify that the enrolled
-            // key can actually authenticate on the operational endpoint.
-            client
-                .list()
-                .await
-                .context("the paired endpoint did not accept the enrolled key")?;
             save_new(&path, &machine)?;
             Ok(device)
         }
@@ -992,6 +1252,8 @@ impl Service {
         let mut authority_refresh = tokio::time::interval(Duration::from_millis(250));
         authority_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut listener = Some(listener);
+        let advertise = || bonjour::advertise(self.at, &self.policy.listener.host_pin);
+        let mut _advertised = advertise();
         loop {
             tokio::select! {
                 biased;
@@ -1001,6 +1263,7 @@ impl Service {
                         match TcpListener::bind(self.at).await {
                             Ok(bound) => {
                                 listener = Some(bound);
+                                _advertised = advertise();
                                 tracing::info!("remote administrator policy recovered; listening again");
                             }
                             Err(_) => self.deactivate(),
@@ -1009,6 +1272,7 @@ impl Service {
                     Ok(()) => {}
                     Err(error) => {
                         self.deactivate();
+                        _advertised = None;
                         if listener.take().is_some() {
                             tracing::warn!(%error, "remote listener paused; retrying administrator policy");
                             connections.shutdown().await;
@@ -1042,7 +1306,7 @@ impl Service {
     async fn connection(
         &self,
         (socket, peer): (TcpStream, SocketAddr),
-        front: &crate::daemon::Front,
+        front: &Arc<crate::daemon::Front>,
         (ordinary, enrollment): (Arc<rustls::ServerConfig>, Arc<rustls::ServerConfig>),
         (limits, admission): (&limits::Limits, limits::Handshake),
     ) -> anyhow::Result<()> {
@@ -1074,11 +1338,13 @@ impl Service {
                 .context("missing device certificate")?;
             let id = fingerprint(cert)?;
             let mut wire = Pipe::new(transport);
-            let request = read_message::<Envelope, _>(&mut wire, MAX_REQUEST).await?;
-            ensure!(
-                request.version == VERSION,
-                "unknown remote protocol version"
-            );
+            let limit = if pairing {
+                MAX_REQUEST
+            } else {
+                MAX_APP_REQUEST
+            };
+            let request = read_message::<Envelope, _>(&mut wire, limit).await?;
+            ensure!(request.supported(), "unknown remote protocol version");
             Ok::<_, anyhow::Error>((pairing, wire, id, request.call))
         })
         .await
@@ -1142,7 +1408,7 @@ impl Service {
     async fn action(
         &self,
         mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
-        front: &crate::daemon::Front,
+        front: &Arc<crate::daemon::Front>,
         device: &Device,
         peer: SocketAddr,
         request: Call,
@@ -1160,6 +1426,59 @@ impl Service {
             Call::Watch { session } => (device.scopes.watch, false, session),
             Call::Attach { session } => (device.scopes.attach, true, session),
             Call::Enroll { .. } => bail!("enrollment endpoint required"),
+            Call::App {
+                request,
+                user_verified,
+            } => {
+                let kind = app::kind(&request);
+                let answer = match app::admit(&request, &device.scopes, user_verified) {
+                    Ok(scope) => {
+                        let answer = front.remote_app_call(*request).await;
+                        let outcome = if answer.ok { "ok" } else { "failed" };
+                        self.audit.app_call(
+                            device,
+                            peer,
+                            &kind,
+                            scope.as_str(),
+                            user_verified,
+                            outcome,
+                        );
+                        Reply::App { reply: answer }
+                    }
+                    Err(refusal) => {
+                        let scope = match refusal {
+                            app::Refusal::NoGrant(scope) => scope.as_str(),
+                            app::Refusal::Unverified => app::AppScope::Speaker.as_str(),
+                            app::Refusal::NotRemote => "none",
+                        };
+                        self.audit.app_call(
+                            device,
+                            peer,
+                            &kind,
+                            scope,
+                            user_verified,
+                            refusal.outcome(),
+                        );
+                        Reply::Refused {
+                            message: refusal.message(),
+                        }
+                    }
+                };
+                return reply(&mut wire, answer).await;
+            }
+            Call::AppWatch {} => {
+                return self
+                    .app_stream(wire, front, device, peer, AppStream::Watch)
+                    .await;
+            }
+            Call::TimelineWatch { session_id, after } => {
+                let stream = AppStream::Timeline { session_id, after };
+                return self.app_stream(wire, front, device, peer, stream).await;
+            }
+            Call::ActivityWatch { committees, after } => {
+                let stream = AppStream::Activity { committees, after };
+                return self.app_stream(wire, front, device, peer, stream).await;
+            }
         };
         let (allowed, attach, session) = stream;
         let action = if attach { "attach" } else { "watch" };
@@ -1213,6 +1532,39 @@ impl Service {
         reply(&mut wire, Reply::Stream).await?;
         terminal::relay(wire, host, attach).await
     }
+
+    /// One of the app's streams, for a device with the app's read grant.
+    async fn app_stream(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        device: &Device,
+        peer: SocketAddr,
+        stream: AppStream,
+    ) -> anyhow::Result<()> {
+        let kind = match stream {
+            AppStream::Watch => "app_watch",
+            AppStream::Timeline { .. } => "timeline_watch",
+            AppStream::Activity { .. } => "activity_watch",
+        };
+        let read = app::AppScope::Read;
+        if !read.granted(&device.scopes) {
+            let refusal = app::Refusal::NoGrant(read);
+            self.audit
+                .app_call(device, peer, kind, read.as_str(), false, refusal.outcome());
+            let message = refusal.message();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
+        }
+        self.audit
+            .app_call(device, peer, kind, read.as_str(), false, "ok");
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        let (reader, writer) = tokio::io::split(wire);
+        front
+            .remote_app_stream(stream, BufReader::new(reader), writer)
+            .await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1227,6 +1579,7 @@ mod tests {
             scopes: Scopes {
                 watch: true,
                 attach: false,
+                ..Default::default()
             },
             expires: now() + 60,
             deadline: now() + 30,
@@ -1262,6 +1615,7 @@ mod tests {
             scopes: Scopes {
                 watch: true,
                 attach: false,
+                ..Default::default()
             },
             expires: wall + 60,
             deadline: wall + 30,
@@ -1304,6 +1658,58 @@ mod tests {
         assert_ne!(first.der(), second.der());
         assert_eq!(fingerprint(first.der())?, fingerprint(second.der())?);
         assert_ne!(fingerprint(first.der())?, fingerprint(other.der())?);
+        Ok(())
+    }
+
+    #[test]
+    fn app_calls_need_version_five_and_older_calls_keep_version_four() -> anyhow::Result<()> {
+        let parse = |text: &str| serde_json::from_str::<Envelope>(text);
+        assert!(parse(r#"{"version":4,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":5,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":3,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":6,"call":{"op":"list"}}"#)?.supported());
+        let app = parse(r#"{"version":5,"call":{"op":"app_call","request":{"op":"status"}}}"#)?;
+        assert!(app.supported());
+        assert!(matches!(
+            app.call,
+            Call::App {
+                user_verified: false,
+                ..
+            }
+        ));
+        assert!(!parse(r#"{"version":4,"call":{"op":"app_watch"}}"#)?.supported());
+        assert!(
+            parse(r#"{"version":5,"call":{"op":"timeline_watch","session_id":"s","after":0}}"#)?
+                .supported()
+        );
+        // A client sends each call at its own version, so an older machine
+        // still serves the calls it has.
+        assert_eq!(Call::List {}.version(), 4);
+        assert_eq!(Call::AppWatch {}.version(), 5);
+        assert!(parse(r#"{"version":5,"call":{"op":"app_watch","extra":1}}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_links_and_bare_codes_read_the_same() -> anyhow::Result<()> {
+        let code = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&OfferCode {
+            v: PAIRING,
+            at: "192.168.1.5:9443".parse()?,
+            host: URL_SAFE_NO_PAD.encode(
+                rcgen::generate_simple_self_signed(vec![tls::HOST.into()])?
+                    .cert
+                    .der(),
+            ),
+            secret: "s".into(),
+        })?);
+        let bare = inspect_pairing_code(&code)?;
+        assert_eq!(
+            inspect_pairing_code(&format!("{PAIRING_LINK}{code}\n"))?,
+            bare
+        );
+        assert_eq!(bare.at, "192.168.1.5:9443".parse()?);
+        assert_eq!(bare.host_pin.len(), 64);
+        assert!(inspect_pairing_code("senate://pair?code=%%%").is_err());
         Ok(())
     }
 

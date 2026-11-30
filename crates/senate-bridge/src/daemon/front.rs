@@ -515,7 +515,7 @@ impl Front {
         Box::pin(self.dispatch_authorized(request)).await
     }
 
-    async fn dispatch_authorized(self: &Arc<Self>, request: Request) -> Reply {
+    pub(super) async fn dispatch_authorized(self: &Arc<Self>, request: Request) -> Reply {
         match request {
             Request::NativeAuthorityCandidate { session_id } => {
                 wrap(self.pending_native_details(&session_id))

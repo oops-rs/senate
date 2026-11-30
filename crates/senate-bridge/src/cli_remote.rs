@@ -33,8 +33,26 @@ pub(super) enum Command {
         #[arg(long)]
         attach: bool,
         /// Only grant metadata listing, with no terminal streams.
-        #[arg(long, conflicts_with = "attach")]
+        #[arg(long, conflicts_with_all = ["attach", "ios"])]
         list_only: bool,
+        /// Let the Senate app on the device read what the app shows.
+        #[arg(long)]
+        app_read: bool,
+        /// Let the Senate app on the device write as you: replies, notes,
+        /// session lifecycle. Implies --app-read.
+        #[arg(long)]
+        app_control: bool,
+        /// Let the Senate app on the device make Speaker-level decisions,
+        /// each after Face ID or Touch ID there. Implies --app-control.
+        #[arg(long)]
+        app_speaker: bool,
+        /// The Senate iPhone or iPad app: watch, attach, --app-read and
+        /// --app-control. Add --app-speaker for Speaker-level decisions.
+        #[arg(long)]
+        ios: bool,
+        /// Also show the pairing code as a QR code for the device's camera.
+        #[arg(long)]
+        qr: bool,
         /// Maximum grant lifetime in seconds from the start of enrollment.
         #[arg(long, default_value_t = 30 * 86400)]
         valid_secs: u64,
@@ -189,20 +207,33 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
         Command::Pair {
             attach,
             list_only,
+            app_read,
+            app_control,
+            app_speaker,
+            ios,
+            qr,
             valid_secs,
         } => {
+            let app_control = app_control || app_speaker || ios;
             let code: String = local(
                 &rt,
                 &paths,
                 Control::Pair {
                     scopes: Scopes {
                         watch: !list_only,
-                        attach,
+                        attach: attach || ios,
+                        app_read: app_read || app_control,
+                        app_control,
+                        app_speaker,
                     },
                     valid_secs,
                 },
             )?;
             println!("Pairing code, valid for two minutes:\n{code}");
+            if qr {
+                println!("{}", qr_code(&format!("{}{code}", remote::PAIRING_LINK))?);
+                println!("Scan it with the device's camera, or paste the code in the Senate app.");
+            }
             let candidate = rt.block_on(async {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
                 loop {
@@ -221,11 +252,10 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 }
             })?;
             println!(
-                "Candidate {} · key {} · watch {} · attach {} · valid {}s",
+                "Candidate {} · key {} · {} · valid {}s",
                 candidate.name,
                 candidate.key_prefix,
-                candidate.scopes.watch,
-                candidate.scopes.attach,
+                candidate.scopes.describe(),
                 candidate.valid_secs
             );
             let request: String = local(&rt, &paths, Control::PrepareEnroll)?;
@@ -248,6 +278,15 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 if device.scopes.attach {
                     scopes.push("attach");
                 }
+                if device.scopes.app_read {
+                    scopes.push("app_read");
+                }
+                if device.scopes.app_control {
+                    scopes.push("app_control");
+                }
+                if device.scopes.app_speaker {
+                    scopes.push("app_speaker");
+                }
                 let expiry = chrono::DateTime::from_timestamp(device.expires, 0)
                     .context("invalid expiry")?;
                 println!(
@@ -268,6 +307,39 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `text` as a QR code drawn with half blocks: two modules a character
+/// row, dark on the terminal's light, with the quiet zone a scanner needs.
+fn qr_code(text: &str) -> anyhow::Result<String> {
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L)
+        .context("the pairing code is too long for a QR code")?;
+    let width = code.width();
+    let quiet = 2;
+    let dark = |x: isize, y: isize| {
+        x >= 0
+            && y >= 0
+            && (x as usize) < width
+            && (y as usize) < width
+            && code[(x as usize, y as usize)] == qrcode::Color::Dark
+    };
+    let mut out = String::new();
+    let span = width as isize + quiet;
+    let mut y = -quiet;
+    while y < span {
+        for x in -quiet..span {
+            out.push(match (dark(x, y), dark(x, y + 1)) {
+                (false, false) => '\u{2588}',
+                (true, false) => '\u{2584}',
+                (false, true) => '\u{2580}',
+                (true, true) => ' ',
+            });
+        }
+        out.push('\n');
+        y += 2;
+    }
+    out.pop();
+    Ok(out)
 }
 
 fn validate_admin_argument(argument: Option<&str>) -> anyhow::Result<()> {
@@ -456,6 +528,20 @@ pub(super) async fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pairing_link_fits_a_terminal_qr_code() -> anyhow::Result<()> {
+        // A pairing code is about a kilobyte: a host certificate and a secret.
+        let link = format!("{}{}", remote::PAIRING_LINK, "A".repeat(1100));
+        let drawn = qr_code(&link)?;
+        let rows: Vec<&str> = drawn.lines().collect();
+        assert!(rows.len() < 50, "{} rows", rows.len());
+        assert!(
+            rows.iter()
+                .all(|row| row.chars().count() == rows[0].chars().count())
+        );
+        Ok(())
+    }
 
     #[test]
     fn administrator_argument_has_a_bounded_shell_safe_alphabet() -> anyhow::Result<()> {

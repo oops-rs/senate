@@ -49,11 +49,51 @@ pub fn canonical_name(name: &str) -> anyhow::Result<&str> {
     Ok(name)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scopes {
     pub watch: bool,
     pub attach: bool,
+    /// The Senate app's reads (state, threads, timelines) over protocol v5.
+    /// Absent in grants made before it, and left out when false so an older
+    /// reader still parses this grant.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub app_read: bool,
+    /// The person's routine writes from the app: replies, notes, session
+    /// lifecycle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub app_control: bool,
+    /// Speaker-level acts (desk decisions, execution authorizations,
+    /// approvals). Each call also needs the device's own user verification.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub app_speaker: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl Scopes {
+    /// One bit per scope; the pre-v5 grants keep their old value.
+    pub fn bits(&self) -> u8 {
+        u8::from(self.watch)
+            | (u8::from(self.attach) << 1)
+            | (u8::from(self.app_read) << 2)
+            | (u8::from(self.app_control) << 3)
+            | (u8::from(self.app_speaker) << 4)
+    }
+
+    /// `list, watch=.., attach=..`, and the app scopes when any is granted.
+    pub fn describe(&self) -> String {
+        let mut text = format!("list, watch={}, attach={}", self.watch, self.attach);
+        if self.app_read || self.app_control || self.app_speaker {
+            text.push_str(&format!(
+                ", app_read={}, app_control={}, app_speaker={}",
+                self.app_read, self.app_control, self.app_speaker
+            ));
+        }
+        text
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -600,7 +640,7 @@ pub fn digest(host_pin: &str, device: &Device) -> anyhow::Result<[u8; 32]> {
     digest.update(hex::decode(&device.id)?);
     digest.update((name.len() as u16).to_be_bytes());
     digest.update(name.as_bytes());
-    digest.update([u8::from(device.scopes.watch) | (u8::from(device.scopes.attach) << 1)]);
+    digest.update([device.scopes.bits()]);
     digest.update(device.expires.to_be_bytes());
     digest.update(device.deadline.to_be_bytes());
     Ok(digest.finalize().into())
@@ -710,8 +750,8 @@ fn authorize(
             )?;
             writeln!(
                 tty,
-                "Scopes: list, watch={}, attach={}. Expires {expiry}.",
-                device.scopes.watch, device.scopes.attach
+                "Scopes: {}. Expires {expiry}.",
+                device.scopes.describe()
             )?;
             writeln!(
                 tty,
@@ -1037,6 +1077,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn app_scopes_are_optional_on_the_wire_and_bound_by_the_digest() -> anyhow::Result<()> {
+        // A grant written before the app scopes still parses, and one
+        // without them is written the old way.
+        let old: Scopes = serde_json::from_str(r#"{"watch":true,"attach":false}"#)?;
+        assert_eq!(old.bits(), 1);
+        assert_eq!(
+            serde_json::to_string(&old)?,
+            r#"{"watch":true,"attach":false}"#
+        );
+        assert!(
+            serde_json::from_str::<Scopes>(r#"{"watch":true,"attach":false,"admin":true}"#)
+                .is_err()
+        );
+        let app = Scopes {
+            app_read: true,
+            app_speaker: true,
+            ..old
+        };
+        assert_eq!(app.bits(), 0b10101);
+        assert!(app.describe().contains("app_speaker=true"));
+        assert!(!old.describe().contains("app_"));
+        let device = |scopes| Device {
+            id: "a".repeat(64),
+            name: "phone".into(),
+            scopes,
+            expires: 10,
+            deadline: 5,
+        };
+        let host = "b".repeat(64);
+        assert_ne!(digest(&host, &device(old))?, digest(&host, &device(app))?);
+        Ok(())
+    }
+
+    #[test]
     fn approval_digest_vector_and_normalization() -> anyhow::Result<()> {
         let host = "a".repeat(64);
         let mut device = Device {
@@ -1046,6 +1120,7 @@ mod tests {
             scopes: Scopes {
                 watch: true,
                 attach: false,
+                ..Default::default()
             },
             expires: 1_750_000_000,
             deadline: 1_749_999_990,
@@ -1174,6 +1249,7 @@ mod tests {
             scopes: Scopes {
                 watch: true,
                 attach: false,
+                ..Default::default()
             },
             expires: now() + 60,
             deadline: now() + 30,
@@ -1252,6 +1328,7 @@ mod tests {
                 scopes: Scopes {
                     watch: true,
                     attach: false,
+                    ..Default::default()
                 },
                 expires: now() + 60,
                 deadline: now() + 30,
@@ -1301,6 +1378,7 @@ mod tests {
             scopes: Scopes {
                 watch: false,
                 attach: true,
+                ..Default::default()
             },
             expires: wall + MAX_VALID_SECS as i64 + 1,
             deadline: wall + 60,

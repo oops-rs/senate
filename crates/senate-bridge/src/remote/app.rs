@@ -1,0 +1,319 @@
+//! What the Senate app may ask over a paired device's connection
+//! (protocol v5), and with which grant.
+//!
+//! Three tiers, granted on this Mac at pairing: `app_read` (what the app
+//! shows), `app_control` (the person's routine writes and session
+//! lifecycle) and `app_speaker` (what the signed app here asks the person
+//! to confirm: desk decisions, execution authorizations, approvals). A
+//! Speaker-level call also needs the device to say it verified its user
+//! just before (Face ID / Touch ID); the device's grant is what makes that
+//! word count, so a device without `app_speaker` gets nothing from it.
+//!
+//! Anything else is refused, and so is any request naming a session: an
+//! app acts as the person, never as one of the person's agents. Device
+//! pairing and revocation (`remote_control`) stay on this Mac.
+
+use crate::ipc::{Request, SecretaryOp};
+
+use super::Scopes;
+
+/// The grant a request needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppScope {
+    Read,
+    Control,
+    Speaker,
+}
+
+impl AppScope {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Control => "control",
+            Self::Speaker => "speaker",
+        }
+    }
+
+    pub(crate) fn granted(self, scopes: &Scopes) -> bool {
+        match self {
+            Self::Read => scopes.app_read,
+            Self::Control => scopes.app_control,
+            Self::Speaker => scopes.app_speaker,
+        }
+    }
+}
+
+/// Why a request is not served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// Not something the app may ask from another device.
+    NotRemote,
+    /// The device's grant does not cover it.
+    NoGrant(AppScope),
+    /// A Speaker-level act without the device's user verification.
+    Unverified,
+}
+
+impl Refusal {
+    pub(crate) fn outcome(self) -> &'static str {
+        match self {
+            Self::NotRemote => "not_remote",
+            Self::NoGrant(_) => "no_grant",
+            Self::Unverified => "unverified",
+        }
+    }
+
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::NotRemote => "this request is not available from a paired device".into(),
+            Self::NoGrant(scope) => format!("device has no app_{} grant", scope.as_str()),
+            Self::Unverified => {
+                "confirm with Face ID or Touch ID on the device for this Speaker action".into()
+            }
+        }
+    }
+}
+
+/// The grant `request` needs, or `None` when no paired device may ask it.
+pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
+    use AppScope::{Control, Read, Speaker};
+
+    if crate::daemon::approval_guard::session_selector(request).is_some() {
+        return None;
+    }
+    Some(match request {
+        Request::Ping
+        | Request::Status
+        | Request::Profiles
+        | Request::Sessions
+        | Request::Stats { .. }
+        | Request::SessionHistory { .. }
+        | Request::SessionSearch { .. }
+        | Request::Timeline { .. }
+        | Request::CommitteeThreads { .. }
+        | Request::ArchivedCommittees
+        | Request::DefaultSecretary
+        | Request::Roster
+        | Request::Aliases
+        | Request::Roles
+        | Request::Approvals
+        | Request::Inbox { .. }
+        | Request::Docket { .. }
+        | Request::DeskItem { .. }
+        | Request::ConferenceList { .. }
+        | Request::ConferenceGet { .. }
+        | Request::Search { .. }
+        | Request::Brief { .. }
+        | Request::ChatThread { .. }
+        | Request::Desk { set: None }
+        | Request::Thread {
+            mark_seen: false, ..
+        }
+        | Request::Secretaries {
+            action: SecretaryOp::List,
+            ..
+        } => Read,
+
+        Request::Thread {
+            mark_seen: true, ..
+        }
+        | Request::Seen { .. }
+        | Request::Answer { .. }
+        | Request::Take { .. }
+        | Request::Task { .. }
+        | Request::Say { .. }
+        | Request::Ask { .. }
+        | Request::Post { .. }
+        | Request::Send { .. }
+        | Request::Escalate { .. }
+        | Request::Duty { .. }
+        | Request::ConferenceConvene { .. }
+        | Request::ConferenceRsvp { .. }
+        | Request::ConferenceStart { .. }
+        | Request::ConferencePost { .. }
+        | Request::ConferenceAdjourn { .. }
+        | Request::Pause { .. }
+        | Request::Resume { .. }
+        | Request::Stop { .. }
+        | Request::Restore { .. }
+        | Request::Spawn {
+            chair: false,
+            secretary: false,
+            ..
+        } => Control,
+
+        Request::DeskDecide { .. }
+        | Request::Forward { .. }
+        | Request::Authorize { .. }
+        | Request::Refuse { .. }
+        | Request::Approve { .. }
+        | Request::ApproveSession { .. }
+        | Request::SetUnsafeMode { .. }
+        | Request::EnsureSecretary
+        | Request::SetChair { .. }
+        | Request::Spawn { .. }
+        | Request::Desk { set: Some(_) }
+        | Request::Secretaries { .. } => Speaker,
+
+        _ => return None,
+    })
+}
+
+/// Whether a paired device with `scopes` may make `request`.
+pub(crate) fn admit(
+    request: &Request,
+    scopes: &Scopes,
+    user_verified: bool,
+) -> Result<AppScope, Refusal> {
+    let scope = required_scope(request).ok_or(Refusal::NotRemote)?;
+    if !scope.granted(scopes) {
+        return Err(Refusal::NoGrant(scope));
+    }
+    if scope == AppScope::Speaker && !user_verified {
+        return Err(Refusal::Unverified);
+    }
+    Ok(scope)
+}
+
+/// The request's `op`, for the audit.
+pub(crate) fn kind(request: &Request) -> String {
+    serde_json::to_value(request)
+        .ok()
+        .and_then(|value| value.get("op")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::approval_guard::{RequestEffect, request_effect};
+    use crate::ipc::SessionSelector;
+
+    fn request(value: serde_json::Value) -> Request {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn all() -> Scopes {
+        Scopes {
+            app_read: true,
+            app_control: true,
+            app_speaker: true,
+            ..Scopes::default()
+        }
+    }
+
+    #[test]
+    fn each_tier_needs_its_own_grant_and_speaker_acts_need_verification() {
+        let read = request(serde_json::json!({"op": "status"}));
+        let write = request(serde_json::json!({
+            "op": "answer", "session": {}, "thread": 3, "body": "ok", "committee": "senate"
+        }));
+        let decide = request(serde_json::json!({"op": "set_unsafe_mode", "enabled": true}));
+        let reader = Scopes {
+            app_read: true,
+            ..Scopes::default()
+        };
+        assert_eq!(admit(&read, &reader, false), Ok(AppScope::Read));
+        assert_eq!(
+            admit(&write, &reader, false),
+            Err(Refusal::NoGrant(AppScope::Control))
+        );
+        assert_eq!(
+            admit(&read, &Scopes::default(), false),
+            Err(Refusal::NoGrant(AppScope::Read))
+        );
+        assert_eq!(admit(&write, &all(), false), Ok(AppScope::Control));
+        assert_eq!(admit(&decide, &all(), false), Err(Refusal::Unverified));
+        assert_eq!(admit(&decide, &all(), true), Ok(AppScope::Speaker));
+        // Verification is no grant of its own.
+        let controller = Scopes {
+            app_control: true,
+            ..reader
+        };
+        assert_eq!(
+            admit(&decide, &controller, true),
+            Err(Refusal::NoGrant(AppScope::Speaker))
+        );
+        // The pre-v5 terminal grants give nothing here.
+        let terminal = Scopes {
+            watch: true,
+            attach: true,
+            ..Scopes::default()
+        };
+        assert!(admit(&read, &terminal, true).is_err());
+    }
+
+    #[test]
+    fn pairing_agent_requests_and_session_selectors_stay_local() {
+        for value in [
+            serde_json::json!({"op": "remote_control", "command": {"op": "devices"}}),
+            serde_json::json!({"op": "remote_control", "command": {"op": "pair", "scopes": {"watch": true, "attach": true}, "valid_secs": 60}}),
+            serde_json::json!({"op": "watch", "app": true}),
+            serde_json::json!({"op": "prune_hosts"}),
+            serde_json::json!({"op": "set_alias", "alias": "x", "senator": "y"}),
+            serde_json::json!({"op": "checkpoint", "session": {"session_id": "s"}}),
+        ] {
+            if let Ok(request) = serde_json::from_value::<Request>(value) {
+                assert_eq!(admit(&request, &all(), true), Err(Refusal::NotRemote));
+            }
+        }
+        let as_agent = request(serde_json::json!({
+            "op": "answer", "session": {"session_id": "agent"}, "thread": 3, "body": "ok"
+        }));
+        assert_eq!(admit(&as_agent, &all(), true), Err(Refusal::NotRemote));
+        assert_eq!(
+            crate::daemon::approval_guard::session_selector(&as_agent),
+            Some(&SessionSelector {
+                session_id: Some("agent".into()),
+                claude_pid: None,
+            })
+        );
+    }
+
+    /// Whatever the signed app on this Mac must have the person confirm
+    /// needs the Speaker grant and verification from a device too, and
+    /// nothing the person could do without that confirmation does.
+    #[test]
+    fn speaker_tier_is_exactly_the_presence_effect() {
+        for value in [
+            serde_json::json!({"op": "status"}),
+            serde_json::json!({"op": "sessions"}),
+            serde_json::json!({"op": "approvals"}),
+            serde_json::json!({"op": "roster"}),
+            serde_json::json!({"op": "thread", "session": {}, "thread": 1}),
+            serde_json::json!({"op": "thread", "session": {}, "thread": 1, "mark_seen": true}),
+            serde_json::json!({"op": "say", "session": {}, "kind": "note", "body": "hi"}),
+            serde_json::json!({"op": "take", "session": {}, "thread": 1}),
+            serde_json::json!({"op": "pause", "senator": "main"}),
+            serde_json::json!({"op": "stop", "senator": "main"}),
+            serde_json::json!({"op": "desk"}),
+            serde_json::json!({"op": "desk", "set": ["alice"]}),
+            serde_json::json!({"op": "approve", "id": "a", "decision": "allow"}),
+            serde_json::json!({"op": "approve_session", "senator": "main", "decision": "allow"}),
+            serde_json::json!({"op": "set_unsafe_mode", "enabled": true}),
+            serde_json::json!({"op": "set_unsafe_mode", "enabled": false}),
+            serde_json::json!({"op": "ensure_secretary"}),
+            serde_json::json!({"op": "authorize", "committee": "senate", "seq": 4}),
+            serde_json::json!({"op": "forward", "session": {}, "committee": "senate", "seq": 4}),
+            serde_json::json!({"op": "refuse", "session": {}, "committee": "senate", "seq": 4, "reason": "no"}),
+            serde_json::json!({"op": "secretaries", "session": {}, "action": "list"}),
+            serde_json::json!({"op": "secretaries", "session": {}, "action": "grant_proxy"}),
+            serde_json::json!({"op": "secretaries", "session": {}, "action": "remove"}),
+            serde_json::json!({"op": "spawn", "committee": "senate", "cwd": "/tmp"}),
+            serde_json::json!({"op": "spawn", "committee": "senate", "cwd": "/tmp", "chair": true}),
+        ] {
+            let request = request(value.clone());
+            let Some(scope) = required_scope(&request) else {
+                panic!("{value} should be available remotely");
+            };
+            let effect = request_effect(&request);
+            if effect == RequestEffect::Presence {
+                assert_eq!(scope, AppScope::Speaker, "{value}");
+            } else if scope == AppScope::Speaker {
+                // Only acts that shrink authority sit above their local
+                // effect (disabling unsafe mode, removing a secretary).
+                assert!(effect.requires_operator(), "{value}");
+            }
+        }
+    }
+}

@@ -5,10 +5,9 @@
 
 use std::sync::Weak;
 
-use crate::local::{OwnedReadHalf, OwnedWriteHalf};
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 use tokio::sync::broadcast;
 
 use super::*;
@@ -362,8 +361,8 @@ pub(super) async fn serve(
     shared: &Arc<Shared>,
     committees: Option<Vec<CommitteeId>>,
     after: BTreeMap<CommitteeId, Seq>,
-    mut reader: BufReader<OwnedReadHalf>,
-    mut write: OwnedWriteHalf,
+    mut reader: impl AsyncBufRead + Unpin + Send,
+    mut write: impl AsyncWrite + Unpin + Send,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut epoch = shared.resyncs();
@@ -381,7 +380,7 @@ async fn stream(
     shared: &Arc<Shared>,
     committees: Option<Vec<CommitteeId>>,
     after: BTreeMap<CommitteeId, Seq>,
-    write: &mut OwnedWriteHalf,
+    write: &mut (impl AsyncWrite + Unpin + Send),
 ) {
     let mut bus = shared.activity.live.subscribe();
     let committees = match shared.api.me().await.map_err(server_error).and_then(|me| {
@@ -510,7 +509,7 @@ async fn replay(
     committee: &CommitteeId,
     cursor: &mut Seq,
     through: Seq,
-    write: &mut OwnedWriteHalf,
+    write: &mut (impl AsyncWrite + Unpin + Send),
 ) -> bool {
     if *cursor > through || through.0.saturating_sub(cursor.0) > BACKLOG {
         return false;
@@ -548,7 +547,7 @@ async fn replay(
     true
 }
 
-async fn reset(write: &mut OwnedWriteHalf) {
+async fn reset(write: &mut (impl AsyncWrite + Unpin + Send)) {
     send_batch(
         write,
         ActivityBatch {
@@ -560,7 +559,10 @@ async fn reset(write: &mut OwnedWriteHalf) {
     .await;
 }
 
-async fn flush(write: &mut OwnedWriteHalf, events: &mut Vec<ActivityEntry>) -> bool {
+async fn flush(
+    write: &mut (impl AsyncWrite + Unpin + Send),
+    events: &mut Vec<ActivityEntry>,
+) -> bool {
     events.is_empty()
         || send_batch(
             write,
@@ -573,7 +575,7 @@ async fn flush(write: &mut OwnedWriteHalf, events: &mut Vec<ActivityEntry>) -> b
         .await
 }
 
-async fn send_batch(write: &mut OwnedWriteHalf, batch: ActivityBatch) -> bool {
+async fn send_batch(write: &mut (impl AsyncWrite + Unpin + Send), batch: ActivityBatch) -> bool {
     tokio::time::timeout(WRITE_TIMEOUT, send_ipc_line(write, &batch))
         .await
         .unwrap_or(false)

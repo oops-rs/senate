@@ -186,6 +186,7 @@ mod pause;
 #[path = "daemon/stats.rs"]
 mod personal_stats;
 mod preside;
+mod remote_app;
 mod remote_approve;
 mod replace;
 mod roles;
@@ -7656,7 +7657,10 @@ async fn serve_ipc(
     }
 }
 
-async fn send_ipc_line<T: Serialize>(write: &mut crate::local::OwnedWriteHalf, value: &T) -> bool {
+async fn send_ipc_line<T: Serialize>(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
+    value: &T,
+) -> bool {
     use tokio::io::AsyncWriteExt;
 
     let Ok(mut line) = serde_json::to_vec(value) else {
@@ -8239,13 +8243,16 @@ async fn serve_connection(
 /// daemon stops. Anything the client sends is ignored.
 async fn serve_watch(
     shared: &Front,
-    mut reader: tokio::io::BufReader<crate::local::OwnedReadHalf>,
-    mut write: crate::local::OwnedWriteHalf,
+    mut reader: impl tokio::io::AsyncBufRead + Unpin + Send,
+    mut write: impl tokio::io::AsyncWrite + Unpin + Send,
     mut shutdown: watch::Receiver<bool>,
 ) {
     use tokio::io::AsyncWriteExt;
 
-    async fn send<T: Serialize>(write: &mut crate::local::OwnedWriteHalf, value: &T) -> bool {
+    async fn send<T: Serialize>(
+        write: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
+        value: &T,
+    ) -> bool {
         let Ok(mut line) = serde_json::to_string(value) else {
             return false;
         };

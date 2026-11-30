@@ -407,6 +407,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
                 scopes: senate_bridge::remote::Scopes {
                     watch: true,
                     attach: false,
+                    ..Default::default()
                 },
                 valid_secs: 60,
             },

@@ -5,7 +5,7 @@ use crate::common;
 use common::{Harness, committee, fast_timing, name, path};
 use senate_bridge::daemon::{DaemonOptions, start_with_host_binary};
 use senate_bridge::ipc::{self, HostedRuntime, Request, SpawnReply};
-use senate_bridge::remote::{Client, Control, Device, Scopes, authorize_isolated_test};
+use senate_bridge::remote::{AppStream, Client, Control, Device, Scopes, authorize_isolated_test};
 use senate_bridge::{Paths, testenv};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -65,6 +65,7 @@ fn admin(target: &Harness, args: &[&str], answer: &str) -> String {
     .unwrap()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pair(
     target: &Harness,
     client: &Harness,
@@ -73,6 +74,7 @@ async fn pair(
     attach: bool,
     watch: bool,
     valid_secs: u64,
+    app: &[&str],
 ) -> (Device, String) {
     let mut command = senate(person.home());
     command.args([
@@ -87,6 +89,7 @@ async fn pair(
     } else if !watch {
         command.arg("--list-only");
     }
+    command.args(app);
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut pairing = command.spawn().unwrap();
     drop(pairing.stdin.take());
@@ -200,6 +203,166 @@ async fn pair(
         .find(|device| candidate.contains(&device.id[..16]))
         .unwrap();
     (device, code)
+}
+
+/// Protocol v5: the Senate app's requests and streams from paired devices,
+/// each tier behind its own grant, Speaker acts behind the device's user
+/// verification too, and every write in the app audit.
+async fn app_protocol(target: &Harness, client: &Harness, person: &Paths, session: &str) {
+    let say = |body: &str| Request::Say {
+        session: Default::default(),
+        committee: Some(committee()),
+        kind: ipc::SayKind::Note,
+        to: Vec::new(),
+        at: None,
+        body: body.into(),
+        thread: None,
+        id: None,
+    };
+    pair(
+        target,
+        client,
+        person,
+        "reader",
+        false,
+        false,
+        60,
+        &["--app-read"],
+    )
+    .await;
+    let reader = Client::open(&client.paths, &name("reader")).unwrap();
+    let status = reader
+        .app_call(&Request::Status, false, WAIT)
+        .await
+        .unwrap();
+    assert!(status.ok, "{:?}", status.error);
+    let sessions = reader
+        .app_call(&Request::Sessions, false, WAIT)
+        .await
+        .unwrap();
+    assert!(
+        sessions.result.unwrap().to_string().contains(session),
+        "the person's session listing"
+    );
+    let refused = reader.app_call(&say("from the reader"), false, WAIT).await;
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("no app_control grant"),
+        "a read grant writes nothing"
+    );
+    for local_only in [
+        Request::RemoteControl {
+            command: Control::Devices,
+        },
+        Request::PruneHosts,
+        Request::Inbox {
+            session: ipc::SessionSelector {
+                session_id: Some(session.into()),
+                claude_pid: None,
+            },
+            committee: None,
+            agent: None,
+            all: false,
+        },
+    ] {
+        let error = reader.app_call(&local_only, true, WAIT).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not available from a paired device"),
+            "{error}"
+        );
+    }
+    // The v4 calls still work for a device paired with app grants only.
+    assert_eq!(reader.list().await.unwrap().len(), 1);
+    let mut watch = reader.app_stream(AppStream::Watch).await.unwrap();
+    let mut first = String::new();
+    tokio::time::timeout(WAIT, watch.read_line(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.contains("\"watching\":true"), "{first}");
+    let mut timeline = reader
+        .app_stream(AppStream::Timeline {
+            session_id: session.into(),
+            after: 0,
+        })
+        .await
+        .unwrap();
+    let mut update = String::new();
+    tokio::time::timeout(WAIT, timeline.read_line(&mut update))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!update.trim().is_empty());
+    drop((watch, timeline));
+
+    pair(target, client, person, "phone", false, true, 60, &["--ios"]).await;
+    let phone = Client::open(&client.paths, &name("phone")).unwrap();
+    let posted = phone
+        .app_call(&say("from the phone"), false, WAIT)
+        .await
+        .unwrap();
+    assert!(posted.ok, "{:?}", posted.error);
+    let unsafe_off = Request::SetUnsafeMode { enabled: false };
+    let error = phone.app_call(&unsafe_off, true, WAIT).await.unwrap_err();
+    assert!(
+        error.to_string().contains("no app_speaker grant"),
+        "{error}"
+    );
+
+    pair(
+        target,
+        client,
+        person,
+        "speaker",
+        false,
+        true,
+        60,
+        &["--app-speaker"],
+    )
+    .await;
+    let speaker = Client::open(&client.paths, &name("speaker")).unwrap();
+    let error = speaker
+        .app_call(&unsafe_off, false, WAIT)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Face ID"), "{error}");
+    let decided = speaker.app_call(&unsafe_off, true, WAIT).await.unwrap();
+    assert!(decided.ok, "{:?}", decided.error);
+
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let audit = std::fs::read_to_string(target.paths.home().join("remote/audit-app.jsonl"))
+                .unwrap_or_default();
+            let records: Vec<serde_json::Value> = audit
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            let seen = |kind: &str, scope: &str, verified: bool, outcome: &str| {
+                records.iter().any(|record| {
+                    record["kind"] == kind
+                        && record["scope"] == scope
+                        && record["user_verified"] == verified
+                        && record["outcome"] == outcome
+                })
+            };
+            if seen("say", "control", false, "ok")
+                && seen("say", "control", false, "no_grant")
+                && seen("remote_control", "none", true, "not_remote")
+                && seen("set_unsafe_mode", "speaker", false, "unverified")
+                && seen("set_unsafe_mode", "speaker", true, "no_grant")
+                && seen("set_unsafe_mode", "speaker", true, "ok")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn until(stream: &mut (impl AsyncRead + Unpin), needle: &[u8]) {
@@ -356,6 +519,7 @@ async fn remote_test_child() {
                 scopes: Scopes {
                     watch: true,
                     attach: false,
+                    ..Default::default()
                 },
                 valid_secs: 60,
             },
@@ -384,7 +548,7 @@ async fn remote_test_child() {
         },
     )
     .await;
-    let (device, used) = pair(&target, &client, &person, "target", false, true, 60).await;
+    let (device, used) = pair(&target, &client, &person, "target", false, true, 60, &[]).await;
     let remote = Client::open(&client.paths, &name("target")).unwrap();
     let rows = remote.list().await.unwrap();
     assert_eq!(rows.len(), 1);
@@ -404,7 +568,7 @@ async fn remote_test_child() {
             && hint.contains("senate attach --machine target refund-v2::chair"),
         "{hint}"
     );
-    pair(&target, &client, &person, "metadata", false, false, 60).await;
+    pair(&target, &client, &person, "metadata", false, false, 60, &[]).await;
     let metadata = Client::open(&client.paths, &name("metadata")).unwrap();
     assert_eq!(metadata.list().await.unwrap().len(), 1);
     assert!(
@@ -416,6 +580,15 @@ async fn remote_test_child() {
             .to_string()
             .contains("no watch grant")
     );
+    assert!(
+        metadata
+            .app_call(&Request::Status, false, WAIT)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no app_read grant")
+    );
+    app_protocol(&target, &client, &person, &session).await;
     let mut input_watch = remote.stream(session.clone(), false).await.unwrap();
     until(&mut input_watch, b"terminal fixture").await;
     input_watch
@@ -503,7 +676,17 @@ async fn remote_test_child() {
         "revoked client key must fail a new handshake"
     );
 
-    let (device, _) = pair(&target, &client, &person, "interactive", true, true, 60).await;
+    let (device, _) = pair(
+        &target,
+        &client,
+        &person,
+        "interactive",
+        true,
+        true,
+        60,
+        &[],
+    )
+    .await;
     let remote = Client::open(&client.paths, &name("interactive")).unwrap();
     terminal(
         &client,
@@ -549,7 +732,17 @@ async fn remote_test_child() {
     admin(&target, &["revoke", &device.id], "revoke");
     closed(&mut attached).await;
 
-    let (_, _) = pair(&target, &client, &person, "short-lived", false, true, 3).await;
+    let (_, _) = pair(
+        &target,
+        &client,
+        &person,
+        "short-lived",
+        false,
+        true,
+        3,
+        &[],
+    )
+    .await;
     let short = Client::open(&client.paths, &name("short-lived")).unwrap();
     let mut watch = short.stream(session, false).await.unwrap();
     until(&mut watch, b"terminal fixture").await;
@@ -667,6 +860,7 @@ async fn remote_agent_child() {
             scopes: Scopes {
                 watch: true,
                 attach: true,
+                ..Default::default()
             },
             valid_secs: 60,
         },
