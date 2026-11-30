@@ -235,3 +235,42 @@ jobs:
               --title "Senate $TAG" \
               --generate-notes
           fi
+
+  update-homebrew-tap:
+    name: Update Homebrew tap
+    needs: [prepare, publish]
+    runs-on: ubuntu-22.04
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Skip when tap token is unavailable
+        if: ${{ env.HOMEBREW_TAP_TOKEN == '' }}
+        run: echo "HOMEBREW_TAP_TOKEN is not configured; skipping tap update"
+
+      - name: Check out tap repository
+        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: oops-rs/homebrew-tap
+          ref: main
+          token: ${{ env.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Update senate formula
+        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
+        run: bash tap/scripts/update-formula.sh senate "${TAG}"
+
+      - name: Commit and push updated formula
+        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          if git -C tap diff --quiet -- Formula; then
+            echo "senate formula already up to date"
+            exit 0
+          fi
+
+          git -C tap config user.name "github-actions[bot]"
+          git -C tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C tap add Formula
+          git -C tap commit -m "senate ${TAG}"
+          git -C tap push origin HEAD:main

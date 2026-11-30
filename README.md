@@ -173,7 +173,13 @@ Senates can nest hierarchically without synchronizing raw event histories:
 
 ### Install Prebuilt Binaries (Recommended — No Rust Toolchain Needed)
 
-**macOS, Linux, and WSL:**
+**Homebrew (macOS and Linux):**
+
+```sh
+brew install oops-rs/tap/senate
+```
+
+**macOS, Linux, and WSL (install script):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oops-rs/senate/main/install.sh | sh
