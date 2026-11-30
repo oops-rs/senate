@@ -25,6 +25,39 @@ use senate_core::Locale;
 /// them the terminating NUL.
 pub const SOCKET_PATH_LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
+/// `path` without Windows' verbatim prefix: `\\?\C:\x` is `C:\x`, and
+/// `\\?\UNC\server\share\x` is `\\server\share\x`. `canonicalize`
+/// returns the verbatim form, which no shell and no coding agent writes:
+/// a hook command or a config path compared against Codex's own carries
+/// the plain one. Anything else is returned as it is.
+pub fn without_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut parts = path.components();
+        if let Some(Component::Prefix(prefix)) = parts.next() {
+            let plain = match prefix.kind() {
+                Prefix::VerbatimDisk(drive) => Some(format!("{}:", char::from(drive))),
+                Prefix::VerbatimUNC(server, share) => Some(format!(
+                    r"\\{}\{}",
+                    server.to_string_lossy(),
+                    share.to_string_lossy()
+                )),
+                _ => None,
+            };
+            if let Some(plain) = plain {
+                let mut out = PathBuf::from(plain);
+                out.push(std::path::MAIN_SEPARATOR_STR);
+                for part in parts.filter(|part| !matches!(part, Component::RootDir)) {
+                    out.push(part);
+                }
+                return out;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Environment variable that replaces `~/.senate`.
 pub const HOME_ENV: &str = "SENATE_HOME";
 
@@ -179,6 +212,33 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_verbatim_prefix_is_dropped() {
+        for (verbatim, plain) in [
+            (r"\\?\C:\Users\pc\.codex", r"C:\Users\pc\.codex"),
+            (r"\\?\D:\senate.exe", r"D:\senate.exe"),
+            (r"\\?\UNC\server\share\x\y", r"\\server\share\x\y"),
+            (r"C:\already\plain", r"C:\already\plain"),
+        ] {
+            assert_eq!(without_verbatim(Path::new(verbatim)), PathBuf::from(plain));
+        }
+        let real = std::env::temp_dir().canonicalize().unwrap();
+        let plain = without_verbatim(&real);
+        assert!(
+            !plain.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            plain.display()
+        );
+        assert_eq!(plain.canonicalize().unwrap(), real);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_are_kept() {
+        assert_eq!(without_verbatim(Path::new("/a/b")), PathBuf::from("/a/b"));
+    }
 
     #[test]
     fn files_live_under_home() {

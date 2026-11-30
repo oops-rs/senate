@@ -33,7 +33,7 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Val
 
 use senate_core::Locale;
 
-use super::{HOOK_TIMEOUT_SECS, HOOKS, shell_quote};
+use super::{HOOK_TIMEOUT_SECS, HOOKS, command_word, shell_quote};
 use crate::mcp::SERVER_NAME;
 
 /// The `[mcp_servers.senate]` key that lets Senate's tools run unasked.
@@ -145,7 +145,7 @@ pub fn merge(doc: &mut DocumentMut, exe: &str) -> Result<Vec<String>, String> {
             .collect()
     });
     let want_args = ["mcp", "--runtime", "codex"];
-    let want = format!("{} mcp --runtime codex", shell_quote(exe));
+    let want = format!("{} mcp --runtime codex", command_word(exe));
     if command.as_deref() != Some(exe)
         || args.as_deref() != Some(&want_args.map(str::to_string)[..])
     {
@@ -321,7 +321,13 @@ pub(super) fn absolute_home(home: &Path) -> std::io::Result<PathBuf> {
     let absolute = std::path::absolute(home)?;
     for parent in absolute.ancestors() {
         match parent.canonicalize() {
-            Ok(real) => return Ok(real.join(absolute.strip_prefix(parent).expect("ancestor"))),
+            // Codex's own CODEX_HOME carries no Windows verbatim prefix, and
+            // its hooks' trust keys start with that path.
+            Ok(real) => {
+                return Ok(crate::paths::without_verbatim(
+                    &real.join(absolute.strip_prefix(parent).expect("ancestor")),
+                ));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         }

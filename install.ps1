@@ -120,7 +120,7 @@ try {
 
     $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {
-        throw "SHA-256 mismatch for $archiveName: expected $expected, got $actual"
+        throw "SHA-256 mismatch for ${archiveName}: expected $expected, got $actual"
     }
     Write-Info "verified SHA-256 ($actual)"
 

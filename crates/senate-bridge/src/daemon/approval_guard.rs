@@ -521,6 +521,8 @@ pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
 
 /// Guidance shown when refusing a hosted-session caller for a person-only or
 /// Speaker-level request.
+// The macOS app's confirmation path and debug builds' caller checks ask this.
+#[cfg(any(target_os = "macos", debug_assertions))]
 pub(crate) fn agent_refusal_guidance(request: &Request) -> &'static str {
     person_only(request).unwrap_or_else(|| {
         if request_effect(request) == RequestEffect::Presence {
@@ -602,6 +604,8 @@ pub(crate) fn person_confirmed_for_agent(request: &Request) -> bool {
 /// Whether `request` is a high-stakes execution authorization / proxy / unsafe
 /// toggle that ALWAYS requires Touch ID / `app_confirmation` on macOS, even
 /// if `approvals_require_touch` is off or the caller is the signed app.
+// Only the macOS app's confirmation path asks this (and its tests).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn always_requires_touch(request: &Request) -> bool {
     matches!(
         request,

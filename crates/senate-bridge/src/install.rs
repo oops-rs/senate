@@ -342,19 +342,57 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
+/// One word of a command a coding agent runs through its shell (or one
+/// shown to the person): usually the program's path. On Unix:
+/// [`shell_quote`]. On Windows, where that
+/// shell may be cmd.exe, PowerShell or Git Bash: no verbatim prefix and
+/// forward slashes, which all three take; bare unless the path needs
+/// quoting, then in double quotes (cmd.exe and Git Bash; PowerShell would
+/// need `&`). POSIX single quotes quote nothing to cmd.exe or PowerShell.
+pub fn command_word(exe: &str) -> String {
+    if cfg!(windows) {
+        windows_command_word(exe)
+    } else {
+        shell_quote(exe)
+    }
+}
+
+/// [`command_word`]'s Windows form, on every platform for its tests.
+fn windows_command_word(exe: &str) -> String {
+    let plain = crate::paths::without_verbatim(Path::new(exe))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let plain = plain.strip_prefix("//?/").unwrap_or(&plain).to_owned();
+    if !plain.is_empty()
+        && plain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:=@,".contains(c))
+    {
+        plain
+    } else {
+        format!("\"{plain}\"")
+    }
+}
+
 pub fn hook_command(exe: &str, subcommand: &str) -> String {
-    format!("{} hook {subcommand}", shell_quote(exe))
+    format!("{} hook {subcommand}", command_word(exe))
 }
 
 /// Whether `command` runs one of our binaries: `senate`, or `senate-bridge`
 /// as an install before the rename wrote it, at any path.
 pub(crate) fn runs_senate(command: &str) -> bool {
-    let program = command
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .trim_matches(|c| c == '\'' || c == '"');
-    let name = program.rsplit('/').next().unwrap_or(program);
+    // A quoted program may hold spaces (`"C:/Program Files/…"`).
+    let command = command.trim_start();
+    let program = match command.chars().next() {
+        Some(quote @ ('\'' | '"')) => command[1..].split(quote).next().unwrap_or_default(),
+        _ => command.split_whitespace().next().unwrap_or_default(),
+    };
+    // Windows paths take either separator and end in `.exe`.
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name);
     name == "senate" || name == "senate-bridge"
 }
 
@@ -565,17 +603,18 @@ pub fn plan(opts: &InstallOptions) -> anyhow::Result<InstallPlan> {
 
 fn display_cli(opts: &InstallOptions, args: &[String]) -> String {
     let mut out = String::new();
+    // Shown to the person, so in their platform's quoting.
     if let Some(dir) = &opts.config_dir_env {
         let _ = write!(
             out,
             "CLAUDE_CONFIG_DIR={} ",
-            shell_quote(&dir.to_string_lossy())
+            command_word(&dir.to_string_lossy())
         );
     }
-    out.push_str(&shell_quote(&opts.claude_bin.to_string_lossy()));
+    out.push_str(&command_word(&opts.claude_bin.to_string_lossy()));
     for a in args {
         out.push(' ');
-        out.push_str(&shell_quote(a));
+        out.push_str(&command_word(a));
     }
     out
 }
@@ -997,6 +1036,42 @@ mod tests {
         assert_eq!(shell_quote("/usr/bin/x"), "/usr/bin/x");
         assert_eq!(shell_quote("/a b/x"), "'/a b/x'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    /// What Windows hooks run: no verbatim prefix, forward slashes (cmd.exe,
+    /// PowerShell and Git Bash all take them), double quotes only when the
+    /// path needs them, never POSIX single quotes.
+    #[test]
+    fn windows_commands_have_plain_paths_and_windows_quoting() {
+        assert_eq!(
+            windows_command_word(r"\\?\C:\Users\pc\.cargo\bin\senate.exe"),
+            "C:/Users/pc/.cargo/bin/senate.exe"
+        );
+        assert_eq!(
+            windows_command_word(r"C:\Users\pc\.cargo\bin\senate.exe"),
+            "C:/Users/pc/.cargo/bin/senate.exe"
+        );
+        assert_eq!(
+            windows_command_word(r"\\?\C:\Program Files\Senate\senate.exe"),
+            "\"C:/Program Files/Senate/senate.exe\""
+        );
+        for exe in [r"C:\a b\senate.exe", r"C:\Users\Zoë\senate.exe"] {
+            let word = windows_command_word(exe);
+            assert!(
+                word.starts_with('"') && word.ends_with('"') && !word.contains('\''),
+                "{word}"
+            );
+        }
+        // Earlier installs' Windows hooks are ours, so they are replaced.
+        assert!(runs_senate(
+            r"'\\?\D:\x\target\debug\senate.exe' hook session-start --runtime codex"
+        ));
+        assert!(runs_senate(
+            "C:/Users/pc/.cargo/bin/senate.exe hook stop --runtime codex"
+        ));
+        assert!(runs_senate(r#""C:\a b\senate.exe" hook stop"#));
+        assert!(runs_senate("'/a b/senate' hook stop"));
+        assert!(!runs_senate(r"C:\tools\senators.exe hook stop"));
     }
 
     #[test]
