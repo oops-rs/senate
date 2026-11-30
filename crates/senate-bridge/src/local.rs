@@ -52,13 +52,17 @@ mod windows {
     const CONNECT_PATIENCE: Duration = Duration::from_secs(2);
 
     /// The pipe a socket path names. Windows paths are case-insensitive
-    /// and take either separator, so the name is too.
+    /// and take either separator, so the name is too. Strip `\\?\` verbatim
+    /// prefixes so canonicalized and non-canonicalized home paths hash alike.
     pub fn pipe_name(path: &Path) -> String {
-        let normal = path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase();
+        let plain = crate::paths::without_verbatim(path);
+        let normal = plain.to_string_lossy().replace('/', "\\");
+        let normal = if let Some(unc) = normal.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            normal.strip_prefix(r"\\?\").unwrap_or(&normal).to_owned()
+        };
+        let normal = normal.trim_end_matches('\\').to_lowercase();
         let digest = hex::encode(Sha256::digest(normal.as_bytes()));
         format!(r"\\.\pipe\senate-{}", &digest[..32])
     }
@@ -353,6 +357,10 @@ mod windows {
             assert_eq!(
                 pipe_name(Path::new(r"C:\Users\P\.senate\bridge.sock")),
                 pipe_name(Path::new("c:/users/p/.senate/bridge.sock"))
+            );
+            assert_eq!(
+                pipe_name(Path::new(r"\\?\C:\a\bridge.sock")),
+                pipe_name(Path::new(r"C:\a\bridge.sock"))
             );
             assert_ne!(
                 pipe_name(Path::new(r"C:\a\bridge.sock")),

@@ -664,7 +664,9 @@ pub fn fast_timing() -> Timing {
 }
 
 pub async fn start_fixture_bridge(options: DaemonOptions) -> DaemonHandle {
-    let host_binary = std::env::current_exe().unwrap().with_file_name("senate");
+    let host_binary = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
     daemon::start_with_host_binary(options, host_binary)
         .await
         .unwrap()

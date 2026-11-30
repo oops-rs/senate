@@ -942,6 +942,34 @@ pub(crate) fn any_job_contains_pid<'a>(
     Ok(false)
 }
 
+/// Terminates process `pid` with `exit_code`. Returns `Ok(())` if the process
+/// has already exited.
+pub(crate) fn terminate_pid(pid: u32, exit_code: u32) -> io::Result<()> {
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        // ERROR_INVALID_PARAMETER (87): process already exited on Windows.
+        if error.raw_os_error() == Some(87) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let handle = Owned(handle);
+    let ok =
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(handle.0, exit_code) };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::PermissionDenied && super::session::pid_alive(pid) {
+            return Err(error);
+        }
+        if !super::session::pid_alive(pid) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

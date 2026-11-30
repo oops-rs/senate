@@ -342,22 +342,13 @@ impl AppServer {
             transport: transport.clone(),
         };
         let (ws, child) = match transport {
-            // Codex's own control socket is AF_UNIX on Windows too, which
-            // tokio does not offer there: Windows reaches the daemon
-            // through `codex app-server proxy` only.
-            #[cfg(windows)]
-            Transport::Unix(_) => {
-                return Err(connect_error(
-                    "codex.listen needs a Unix socket; on Windows remove it and use the managed daemon"
-                        .into(),
-                ));
-            }
-            #[cfg(unix)]
             Transport::Unix(path) => {
-                let stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
+                let stream = crate::local::Stream::connect(path).await.map_err(|e| {
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::BrokenPipe
                     ) {
                         down()
                     } else {

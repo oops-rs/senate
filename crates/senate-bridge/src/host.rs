@@ -1,11 +1,8 @@
 //! A detached terminal owner. The daemon records the session's identity, but
 //! only this process holds the master PTY and its child.
 
-// Hosted terminals run on Unix PTYs; on Windows only the host's records
-// (none exist there) and its refusals are used, the rest is not.
-#![cfg_attr(windows, allow(dead_code, unused_imports, unused_variables))]
-
 pub(crate) mod activity;
+pub(crate) mod conpty;
 pub(crate) mod control;
 pub(crate) mod diagnostics;
 mod emulation;
@@ -15,8 +12,8 @@ pub(crate) mod keys;
 pub(crate) mod look;
 #[cfg(unix)]
 pub(crate) mod paste;
-/// Pastes and uploads go into a host's directory, which no host has on
-/// Windows.
+/// Pastes and uploads go into a host's directory, which has no local unix drop
+/// directory implementation on Windows yet.
 #[cfg(windows)]
 pub(crate) mod paste {
     use std::ffi::OsStr;
@@ -66,8 +63,6 @@ use crate::local::{Listener as UnixListener, Stream as UnixStream};
 use anyhow::{Context, bail, ensure};
 #[cfg(unix)]
 use pty_process::{OwnedWritePty, Size};
-#[cfg(unix)]
-use rustix::fs::{FlockOperation, flock};
 use senate_core::EventId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
@@ -81,7 +76,9 @@ use crate::host_approval::observed_at;
 use crate::ipc::{self, HostedModel, HostedRuntime, Request};
 pub(crate) mod codex_backend;
 
-use crate::paths::{HOME_ENV, Paths, SOCKET_PATH_LIMIT};
+#[cfg(unix)]
+use crate::paths::SOCKET_PATH_LIMIT;
+use crate::paths::{HOME_ENV, Paths};
 
 use emulation::{Colors, Emulation, Scheme};
 pub use picker::{Choice, pick, pick_session};
@@ -93,9 +90,11 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const IO_CHUNK: usize = 8192;
 /// The host's greeting. A host from before terminal colours greets with
 /// [`ATTACHED_PLAIN`] and takes only resize and key frames.
+#[cfg_attr(windows, allow(dead_code))]
 const ATTACHED: u8 = 2;
 /// The viewer uses its main screen and sends its size before the snapshot.
 const ATTACHED_NATIVE: u8 = 3;
+#[cfg_attr(windows, allow(dead_code))]
 const ATTACHED_PLAIN: u8 = 1;
 const BUSY: u8 = 0;
 pub(crate) const RESIZE: u8 = 1;
@@ -103,11 +102,87 @@ pub(crate) const KEYS: u8 = 2;
 /// What the viewer's terminal says about its colours, as JSON.
 pub(crate) const COLORS: u8 = 3;
 
+pub(in crate::host) struct PtyWriter {
+    kind: PtyWriterKind,
+}
+
+enum PtyWriterKind {
+    #[cfg(unix)]
+    Unix(OwnedWritePty),
+    #[cfg(windows)]
+    Windows(conpty::WriteHalf),
+    #[cfg(test)]
+    Test(Arc<Mutex<Vec<u8>>>),
+}
+
+#[cfg(unix)]
+impl From<OwnedWritePty> for PtyWriter {
+    fn from(inner: OwnedWritePty) -> Self {
+        Self {
+            kind: PtyWriterKind::Unix(inner),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl From<conpty::WriteHalf> for PtyWriter {
+    fn from(inner: conpty::WriteHalf) -> Self {
+        Self {
+            kind: PtyWriterKind::Windows(inner),
+        }
+    }
+}
+
+impl PtyWriter {
+    #[cfg(test)]
+    fn test_sink() -> (Self, Arc<Mutex<Vec<u8>>>) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                kind: PtyWriterKind::Test(Arc::clone(&buf)),
+            },
+            buf,
+        )
+    }
+
+    async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.kind {
+            #[cfg(unix)]
+            PtyWriterKind::Unix(inner) => inner.write_all(bytes).await,
+            #[cfg(windows)]
+            PtyWriterKind::Windows(inner) => inner.write_all(bytes).await,
+            #[cfg(test)]
+            PtyWriterKind::Test(buf) => {
+                buf.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    fn resize(&self, rows: u16, cols: u16) -> anyhow::Result<()> {
+        match &self.kind {
+            #[cfg(unix)]
+            PtyWriterKind::Unix(inner) => {
+                inner.resize(Size::new(rows, cols))?;
+                Ok(())
+            }
+            #[cfg(windows)]
+            PtyWriterKind::Windows(inner) => {
+                inner.resize(rows, cols)?;
+                Ok(())
+            }
+            #[cfg(test)]
+            PtyWriterKind::Test(_) => Ok(()),
+        }
+    }
+}
+
 /// The TUI's side of the PTY, shared by the output pump, which answers for
 /// an absent viewer, and the relay of an attached one.
-#[cfg(unix)]
 struct Tty {
-    write: tokio::sync::Mutex<OwnedWritePty>,
+    write: tokio::sync::Mutex<PtyWriter>,
     emulation: Mutex<Emulation>,
     output_gate: tokio::sync::Mutex<()>,
     attached: AtomicBool,
@@ -118,11 +193,10 @@ struct Tty {
     find: tokio::sync::Notify,
 }
 
-#[cfg(unix)]
 impl Tty {
-    fn new(write: OwnedWritePty, scheme: Scheme, rows: u16, cols: u16) -> Self {
+    fn new(write: impl Into<PtyWriter>, scheme: Scheme, rows: u16, cols: u16) -> Self {
         Self {
-            write: tokio::sync::Mutex::new(write),
+            write: tokio::sync::Mutex::new(write.into()),
             emulation: Mutex::new(Emulation::new(scheme)),
             output_gate: tokio::sync::Mutex::new(()),
             attached: AtomicBool::new(false),
@@ -155,7 +229,7 @@ impl Tty {
     async fn resize(&self, rows: u16, cols: u16) -> anyhow::Result<()> {
         let write = self.write.lock().await;
         if self.screen.size() != (rows, cols) {
-            write.resize(Size::new(rows, cols))?;
+            write.resize(rows, cols)?;
             self.screen.resize(rows, cols);
         }
         Ok(())
@@ -807,6 +881,7 @@ pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::
         crate::testenv::confined(&socket),
         "terminal host socket is outside the test directory"
     );
+    #[cfg(unix)]
     ensure!(
         socket.as_os_str().len() <= SOCKET_PATH_LIMIT,
         "host socket path is too long: {}; use a shorter {HOME_ENV}",
@@ -866,14 +941,17 @@ pub(crate) fn start(
     session: &SessionCommand<'_>,
     before_spawn: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<(Child, File)> {
-    if cfg!(windows) {
-        bail!(HOSTED_UNSUPPORTED);
-    }
     let dir = directory(paths, id);
     #[cfg(target_os = "linux")]
     let mut command = crate::linux_scope::command(host_binary, id);
     #[cfg(not(target_os = "linux"))]
     let mut command = Command::new(host_binary);
+    #[cfg(windows)]
+    {
+        // Background `senate session-host` owns a ConPTY, not the caller's console.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .arg("session-host")
         .arg(id.to_string())
@@ -938,6 +1016,7 @@ pub(crate) fn start(
 }
 
 /// Why a hosted session cannot start on this machine.
+#[cfg(windows)]
 pub(crate) const HOSTED_UNSUPPORTED: &str =
     "hosted sessions are not supported on Windows yet: run the coding agent in your own terminal";
 
@@ -950,17 +1029,101 @@ impl Drop for RemoveDirectory {
 }
 
 #[cfg(windows)]
-pub async fn run(
-    _paths: &Paths,
-    _id: &EventId,
-    _runtime: HostedRuntime,
-    _cwd: &Path,
-    _session: &SessionCommand<'_>,
-) -> anyhow::Result<()> {
-    bail!(HOSTED_UNSUPPORTED)
+struct StdinPublication(tokio::sync::mpsc::Receiver<io::Result<u8>>);
+
+#[cfg(windows)]
+impl StdinPublication {
+    fn open() -> Self {
+        use std::io::Read as _;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        std::thread::Builder::new()
+            .name("senate-host-pub".into())
+            .spawn(move || {
+                let mut byte = [0u8; 1];
+                let res = std::io::stdin().read_exact(&mut byte).map(|()| byte[0]);
+                let _ = tx.blocking_send(res);
+            })
+            .ok();
+        Self(rx)
+    }
+
+    async fn read_u8(&mut self) -> io::Result<u8> {
+        self.0
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stdin closed")))
+    }
+}
+
+struct HostedChild {
+    #[cfg(unix)]
+    inner: Child,
+    #[cfg(unix)]
+    pid: Pid,
+    #[cfg(windows)]
+    inner: conpty::Child,
+}
+
+impl HostedChild {
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.inner.try_wait()
+    }
+
+    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.inner.wait().await
+    }
+
+    async fn stop_group(&mut self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            stop_group(&mut self.inner, self.pid).await
+        }
+        #[cfg(windows)]
+        {
+            self.inner
+                .terminate_group()
+                .await
+                .context("stop the coding TUI job")
+        }
+    }
+}
+
+struct PtyReader {
+    #[cfg(unix)]
+    inner: pty_process::OwnedReadPty,
+    #[cfg(windows)]
+    inner: conpty::ReadHalf,
+}
+
+impl PtyReader {
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf).await
+    }
 }
 
 #[cfg(unix)]
+async fn shutdown_signal() -> anyhow::Result<tokio::sync::mpsc::Receiver<()>> {
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        if sigterm.recv().await.is_some() {
+            let _ = tx.send(()).await;
+        }
+    });
+    Ok(rx)
+}
+
+#[cfg(windows)]
+async fn shutdown_signal() -> anyhow::Result<tokio::sync::mpsc::Receiver<()>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = tx.send(()).await;
+        }
+    });
+    Ok(rx)
+}
+
 pub async fn run(
     paths: &Paths,
     id: &EventId,
@@ -968,7 +1131,7 @@ pub async fn run(
     cwd: &Path,
     session: &SessionCommand<'_>,
 ) -> anyhow::Result<()> {
-    let daemon = DaemonIdentity::capture(std::os::unix::process::parent_id())
+    let daemon = DaemonIdentity::capture(crate::kernel_process::parent_id())
         .context("bind the terminal host to its launching daemon")?;
     let admission = Arc::new(Admission {
         paths: paths.clone(),
@@ -976,13 +1139,17 @@ pub async fn run(
         daemon,
         tickets: Mutex::default(),
     });
+    #[cfg(unix)]
     if let Err(error) = crate::fd::cap_host_limit() {
         tracing::warn!(%error, "could not lower the terminal host file descriptor limit");
     }
+    #[cfg(unix)]
     let mut publication = tokio::net::unix::pipe::Receiver::from_owned_fd(
         rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3)?,
     )
     .context("open the daemon publication pipe")?;
+    #[cfg(windows)]
+    let mut publication = StdinPublication::open();
     let dir = directory(paths, id);
     let mut backend_lease = match session.codex_lease {
         Some(path) => {
@@ -993,10 +1160,24 @@ pub async fn run(
         }
         None => None,
     };
-    let file = open_lock(&dir).context("own the host directory")?;
-    // A liveness reader may have opened the file just before we locked it.
-    flock(&file, FlockOperation::LockExclusive)?;
+    #[cfg(windows)]
+    let codex_grant = if let Some(lease) = &mut backend_lease {
+        Some(
+            codex_backend::read_lease_endpoint(lease)
+                .await
+                .context("read dedicated Codex WebSocket credentials")?,
+        )
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let codex_grant: Option<codex_backend::LeaseEndpoint> = None;
+    // Declare cleanup before opening/locking `owner` so Rust drops `file`
+    // before removing the host directory (required on Windows).
     let cleanup = RemoveDirectory(dir.clone());
+    let file = open_lock(&dir).context("own the host directory")?;
+    file.lock().context("lock the host directory")?;
+    #[cfg(unix)]
     rustix::process::setsid().context("detach the Senate terminal host")?;
     // As session leader the host leads its own process group, under its pid.
     std::fs::write(dir.join(HOST_PID), std::process::id().to_string())
@@ -1012,9 +1193,10 @@ pub async fn run(
         &process,
     )?;
     write_protocol(paths, id, &admission.daemon.process)?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    let mut terminate = shutdown_signal().await?;
     let socket = socket(paths, id);
     let listener = UnixListener::bind(&socket).context("listen for terminal attachments")?;
+    #[cfg(unix)]
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     // The control socket has the same path length as the checked tty socket.
     let controls = control::listen(paths, id).context("listen for terminal stop requests")?;
@@ -1025,39 +1207,81 @@ pub async fn run(
         draft: input::Draft::default(),
     });
     Viewer::lock(&viewer).record();
-    let (pty, pts) = pty_process::open()?;
     let (rows, cols) = (24, 80);
-    pty.resize(Size::new(rows, cols))?;
     let scheme = emulation::system_scheme().await;
-    let mut child = runtime_command(runtime, cwd, session, id, &dir)?
-        .spawn(pts)
-        .context("start coding TUI on its PTY")?;
+    let codex_override = codex_grant
+        .as_ref()
+        .map(|grant| (grant.ws_url.as_str(), grant.token.as_str()));
 
-    let pid = child
-        .id()
-        .and_then(|pid| i32::try_from(pid).ok())
-        .and_then(Pid::from_raw)
-        .context("the coding TUI has no process ID")?;
+    #[cfg(unix)]
+    let (mut child, mut pty_read, pty_write, pid_raw) = {
+        let (pty, pts) = pty_process::open()?;
+        pty.resize(Size::new(rows, cols))?;
+        let child = runtime_command(runtime, cwd, session, id, &dir, codex_override)?
+            .spawn(pts)
+            .context("start coding TUI on its PTY")?;
+        let pid_raw = child.id().context("the coding TUI has no process ID")?;
+        let pid = i32::try_from(pid_raw)
+            .ok()
+            .and_then(Pid::from_raw)
+            .context("the coding TUI has an invalid process ID")?;
+        let (pty_read, pty_write) = pty.into_split();
+        (
+            HostedChild { inner: child, pid },
+            PtyReader { inner: pty_read },
+            PtyWriter::from(pty_write),
+            pid_raw,
+        )
+    };
+    #[cfg(windows)]
+    let (mut child, mut pty_read, pty_write, pid_raw) = {
+        let program = match runtime {
+            HostedRuntime::Codex => {
+                crate::delivery::codex::native_program(session.program.to_path_buf())
+            }
+            _ => session.program.to_path_buf(),
+        };
+        let cmd = configure_runtime_command(
+            conpty::Command::new(&program),
+            runtime,
+            cwd,
+            session,
+            id,
+            &dir,
+            codex_override,
+        )?;
+        let job_name = crate::win_scope::host_job_name(paths.home(), &id.to_string());
+        let (pty_read, pty_write, child) = conpty::spawn(&cmd, rows, cols, Some(&job_name))
+            .context("start coding TUI on its ConPTY")?;
+        let pid_raw = child.id().context("the coding TUI has no process ID")?;
+        (
+            HostedChild { inner: child },
+            PtyReader { inner: pty_read },
+            PtyWriter::from(pty_write),
+            pid_raw,
+        )
+    };
+
     if let Some(lease) = &mut backend_lease {
         lease
-            .write_u32(pid.as_raw_pid() as u32)
+            .write_u32(pid_raw)
             .await
             .context("register the dedicated Codex TUI")?;
     }
-    if let Ok(owner) = crate::kernel_process::inspect(pid.as_raw_pid() as u32)
+    if let Ok(owner) = crate::kernel_process::inspect(pid_raw)
         .and_then(|process| crate::kernel_process::BoundProcess::capture(process.identity))
     {
         std::fs::write(dir.join("actor"), serde_json::to_vec(&owner)?)
             .context("record the terminal actor's process identity")?;
     }
-    let mut startup_pid = file.try_clone()?;
-    writeln!(startup_pid, "{pid}")?;
-    drop(startup_pid);
-    let (mut pty_read, pty_write) = pty.into_split();
+    std::fs::write(dir.join(CHILD_PID), pid_raw.to_string())
+        .context("record the coding TUI's process ID")?;
+    writeln!(&file, "{pid_raw}")?;
     let tty = Arc::new(Tty::new(pty_write, scheme, rows, cols));
     // Watchers come and go beside the one viewer; see `watch`.
     let watch_socket = dir.join(watch::SOCKET);
     let watchers = UnixListener::bind(&watch_socket).context("listen for terminal watchers")?;
+    #[cfg(unix)]
     std::fs::set_permissions(&watch_socket, std::fs::Permissions::from_mode(0o600))?;
     // A slow or disconnected viewer must never stop the PTY being drained.
     let (output, _) = broadcast::channel(64);
@@ -1094,8 +1318,8 @@ pub async fn run(
             bail!("the coding TUI exited during startup ({}): {}", status?, detail.trim());
         }
         _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-        _ = terminate.recv() => return stop_group(&mut child, pid).await,
-        _ = vanished(&dir) => return stop_group(&mut child, pid).await,
+        _ = terminate.recv() => return child.stop_group().await,
+        _ = vanished(&dir) => return child.stop_group().await,
     }
     drop(startup_output);
     if let Some(status) = child.try_wait().context("check coding TUI startup")? {
@@ -1107,7 +1331,7 @@ pub async fn run(
         stdout.write_all(&[READY]).and_then(|()| stdout.flush())
     };
     if let Err(error) = ready {
-        stop_group(&mut child, pid).await?;
+        child.stop_group().await?;
         return Err(error).context("report host readiness");
     }
     let published = tokio::select! {
@@ -1118,7 +1342,7 @@ pub async fn run(
         _ = vanished(&dir) => false,
     };
     if !published {
-        stop_group(&mut child, pid).await?;
+        child.stop_group().await?;
         bail!("the daemon did not acknowledge publication");
     }
     // This is a host-local record for a restarted daemon. Failure to remove
@@ -1139,10 +1363,10 @@ pub async fn run(
             ensure!(status.success(), "the coding TUI exited with {status}");
             Ok(())
         }),
-        _ = terminate.recv() => stop_group(&mut child, pid).await,
+        _ = terminate.recv() => child.stop_group().await,
         _ = vanished(&dir) => {
             tracing::warn!(dir = %dir.display(), "the host's directory is gone; stopping its TUI");
-            stop_group(&mut child, pid).await
+            child.stop_group().await
         }
         served = serve(&listener, &tty, &viewer, &admission) => served,
         served = watch::serve(&watchers, &tty.screen, &admission) => served,
@@ -1151,7 +1375,7 @@ pub async fn run(
         fitted = tty.fit() => fitted,
         peer = control::next_stop(&controls, &viewer, &tty, paths, id, &admission) => {
             stop = Some(peer);
-            stop_group(&mut child, pid).await
+            child.stop_group().await
         }
     };
     pump.abort();
@@ -1184,8 +1408,9 @@ pub async fn run(
     }
     if let Some(peer) = stop {
         // Returning from stop means the owner lock and capacity are free.
-        drop(cleanup);
+        // Drop the file lock before removing the directory (required on Windows).
         drop(file);
+        drop(cleanup);
         control::acknowledge(peer, result.is_ok(), recorded).await;
     }
     result
@@ -1286,38 +1511,119 @@ impl HostedModel {
     }
 }
 
+trait HostCommand: Sized {
+    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self;
+    fn args<I, S>(self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>;
+    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self;
+    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self;
+    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self;
+}
+
 #[cfg(unix)]
-fn runtime_command(
+impl HostCommand for pty_process::Command {
+    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self {
+        Self::arg(self, arg)
+    }
+
+    fn args<I, S>(self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        Self::args(self, args)
+    }
+
+    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self {
+        Self::current_dir(self, dir)
+    }
+
+    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self {
+        Self::env(self, key, val)
+    }
+
+    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self {
+        Self::env_remove(self, key)
+    }
+}
+
+#[cfg(windows)]
+impl HostCommand for conpty::Command {
+    fn arg<S: AsRef<std::ffi::OsStr>>(self, arg: S) -> Self {
+        Self::arg(self, arg)
+    }
+
+    fn args<I, S>(self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        Self::args(self, args)
+    }
+
+    fn current_dir<P: AsRef<Path>>(self, dir: P) -> Self {
+        Self::current_dir(self, dir)
+    }
+
+    fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(self, key: K, val: V) -> Self {
+        Self::env(self, key, val)
+    }
+
+    fn env_remove<K: AsRef<std::ffi::OsStr>>(self, key: K) -> Self {
+        Self::env_remove(self, key)
+    }
+}
+
+const CODEX_WS_TOKEN_ENV: &str = "SENATE_CODEX_WS_TOKEN";
+
+fn configure_runtime_command<C: HostCommand>(
+    cmd: C,
     runtime: HostedRuntime,
     cwd: &Path,
     session: &SessionCommand<'_>,
     id: &EventId,
     dir: &Path,
-) -> anyhow::Result<pty_process::Command> {
+    codex_override: Option<(&str, &str)>,
+) -> anyhow::Result<C> {
     let command = match runtime {
-        HostedRuntime::Codex => pty_process::Command::new(session.program)
-            .args([
-                "resume",
-                "--remote",
-                session
-                    .codex_remote
-                    .context("missing Codex app-server address")?,
-            ])
-            .arg("--cd")
-            .arg(cwd)
-            .args(session.model.runtime_args(runtime))
-            .arg("--")
-            .arg(session.session_id),
+        HostedRuntime::Codex => {
+            let (remote, token) = match codex_override {
+                Some((ws_url, token)) => (ws_url, Some(token)),
+                None => (
+                    session
+                        .codex_remote
+                        .context("missing Codex app-server address")?,
+                    None,
+                ),
+            };
+            let cmd = cmd.args(["resume", "--remote", remote]);
+            let cmd = match token {
+                Some(token) => cmd
+                    .args(["--remote-auth-token-env", CODEX_WS_TOKEN_ENV])
+                    .env(CODEX_WS_TOKEN_ENV, token),
+                None => cmd,
+            };
+            cmd.arg("--cd")
+                .arg(cwd)
+                .args(session.model.runtime_args(runtime))
+                .arg("--")
+                .arg(session.session_id)
+        }
         HostedRuntime::Claude => {
             // Claude merges this overlay with its other settings. Only a
             // Senate-hosted Claude session runs these observer hooks.
             let settings = dir.join("approval-hooks.json");
             let exe = std::env::current_exe()?;
+            let hook_cmd = crate::install::hook_command(&exe.to_string_lossy(), "hosted-approval");
+            #[cfg(unix)]
+            let hook_cmd = format!("{hook_cmd} >/dev/null 2>&1 || :");
             let hook = |matcher: &str| {
                 serde_json::json!([{
                     "matcher": matcher, "hooks": [{
                         "type": "command", "timeout": 4,
-                    "command": format!("{} >/dev/null 2>&1 || :", crate::install::hook_command(&exe.to_string_lossy(), "hosted-approval"))
+                        "command": hook_cmd
                     }]
                 }])
             };
@@ -1333,7 +1639,7 @@ fn runtime_command(
             } else {
                 "--session-id"
             };
-            let command = pty_process::Command::new(session.program)
+            let command = cmd
                 .arg(format!("{flag}={}", session.session_id))
                 .arg("--settings")
                 .arg(settings)
@@ -1349,12 +1655,11 @@ fn runtime_command(
         // from Senate's seed prompt and names itself to the daemon through
         // its first hook; a restored one resumes by its ID.
         HostedRuntime::Agy => {
-            let command = pty_process::Command::new(session.program);
             let command = match crate::session::Runtime::Agy.native_id(session.session_id) {
                 Some(conversation) if session.resume => {
-                    command.arg(format!("--conversation={conversation}"))
+                    cmd.arg(format!("--conversation={conversation}"))
                 }
-                _ => command.arg(format!("--prompt-interactive={AGY_SEED}")),
+                _ => cmd.arg(format!("--prompt-interactive={AGY_SEED}")),
             };
             let settings = dir.join("agy-settings.json");
             std::fs::write(&settings, serde_json::to_vec(&agy_settings(cwd))?)?;
@@ -1375,7 +1680,7 @@ fn runtime_command(
             .env_remove(HOSTED_CLAUDE_ENV)
             .env_remove(HOSTED_AGY_ENV),
     };
-    let command = command
+    Ok(command
         .current_dir(cwd)
         .env("TERM", "xterm-256color")
         // The daemon's own environment has no terminal in it (launchd gives
@@ -1393,9 +1698,28 @@ fn runtime_command(
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove(crate::agent::AGENT_ENV)
         .env_remove(crate::companion::ENV_COMPANION)
-        .env_remove(crate::companion::ENV_SESSION)
-        .kill_on_drop(true);
-    Ok(command)
+        .env_remove(crate::companion::ENV_SESSION))
+}
+
+#[cfg(unix)]
+fn runtime_command(
+    runtime: HostedRuntime,
+    cwd: &Path,
+    session: &SessionCommand<'_>,
+    id: &EventId,
+    dir: &Path,
+    codex_override: Option<(&str, &str)>,
+) -> anyhow::Result<pty_process::Command> {
+    let command = configure_runtime_command(
+        pty_process::Command::new(session.program),
+        runtime,
+        cwd,
+        session,
+        id,
+        dir,
+        codex_override,
+    )?;
+    Ok(command.kill_on_drop(true))
 }
 
 /// A hosted agy's settings for its session only, never saved by agy: the
@@ -1610,6 +1934,9 @@ pub(crate) fn clear_context_reports(paths: &Paths, id: &EventId) {
 /// The file in a host's directory naming the host's own process (and
 /// process group) ID.
 const HOST_PID: &str = "host-pid";
+/// Separate from `owner` (which holds an OS mandatory byte-range lock on
+/// Windows) so monitoring readers never contend with the exclusive lock.
+const CHILD_PID: &str = "child-pid";
 
 #[cfg(unix)]
 fn recorded_pid(dir: &Path, file: &str) -> Option<Pid> {
@@ -1624,9 +1951,24 @@ fn recorded_pid(dir: &Path, file: &str) -> Option<Pid> {
 /// groups if it is still running after `grace`. Nothing to do for a host
 /// that is not running.
 #[cfg(windows)]
-pub(crate) async fn terminate(paths: &Paths, id: &EventId, _grace: Duration) -> io::Result<()> {
-    // No host runs on Windows (start refuses), so none is left to end.
-    let _ = running(paths, id)?;
+pub(crate) async fn terminate(paths: &Paths, id: &EventId, grace: Duration) -> io::Result<()> {
+    if !running(paths, id)? {
+        return Ok(());
+    }
+    let job_name = crate::win_scope::host_job_name(paths.home(), &id.to_string());
+    if let Ok(job) = crate::win::JobObject::open(&job_name) {
+        let _ = job.terminate(1);
+    }
+    if let Some(pid) = host_pid(paths, id) {
+        let _ = crate::win::terminate_pid(pid, 1);
+    }
+    let deadline = tokio::time::Instant::now() + grace;
+    while running(paths, id)? {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     Ok(())
 }
 
@@ -1660,7 +2002,26 @@ pub(crate) async fn terminate(paths: &Paths, id: &EventId, grace: Duration) -> i
 /// calls it when dropped, even when the test panics), not for a person's
 /// sessions, which `senate session stop` ends.
 #[cfg(windows)]
-pub fn kill_all(_paths: &Paths) {}
+pub fn kill_all(paths: &Paths) {
+    let Ok(entries) = std::fs::read_dir(hosts(paths)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        if !running(paths, &id).unwrap_or(false) {
+            continue;
+        }
+        let job_name = crate::win_scope::host_job_name(paths.home(), &id.to_string());
+        if let Ok(job) = crate::win::JobObject::open(&job_name) {
+            let _ = job.terminate(1);
+        }
+        if let Some(pid) = host_pid(paths, &id) {
+            let _ = crate::win::terminate_pid(pid, 1);
+        }
+    }
+}
 
 #[cfg(unix)]
 pub fn kill_all(paths: &Paths) {
@@ -1701,8 +2062,10 @@ pub(crate) fn host_pid(paths: &Paths, id: &EventId) -> Option<u32> {
 }
 
 pub(crate) fn child_pid(paths: &Paths, id: &EventId) -> Option<u32> {
-    std::fs::read_to_string(directory(paths, id).join("owner"))
-        .ok()?
+    let dir = directory(paths, id);
+    std::fs::read_to_string(dir.join(CHILD_PID))
+        .ok()
+        .or_else(|| std::fs::read_to_string(dir.join("owner")).ok())?
         .trim()
         .parse()
         .ok()
@@ -1720,7 +2083,6 @@ async fn accept(listener: &UnixListener) -> UnixStream {
     }
 }
 
-#[cfg(unix)]
 async fn serve(
     listener: &UnixListener,
     tty: &Tty,
@@ -1764,7 +2126,12 @@ async fn serve(
                         let Some(ticket) = admission.viewer(&mut other, true).await else {
                             continue;
                         };
-                        let replied = other.try_write(&[BUSY]).is_ok_and(|written| written == 1);
+                        let replied = tokio::time::timeout(
+                            Duration::from_millis(50),
+                            other.write_all(&[BUSY]),
+                        )
+                        .await
+                        .is_ok_and(|result| result.is_ok());
                         if let Some(id) = ticket.attempt_id {
                             diagnostics::Trace::new(&admission.paths, id, "host").event("reply", serde_json::json!({
                                 "reply": "BUSY", "outcome": "busy", "sent": replied,
@@ -1795,7 +2162,6 @@ async fn serve(
     }
 }
 
-#[cfg(unix)]
 async fn relay(
     mut stream: UnixStream,
     tty: &Tty,
@@ -2027,7 +2393,6 @@ async fn relay(
     result
 }
 
-#[cfg(unix)]
 async fn attachment_size(
     input: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> anyhow::Result<(u16, u16)> {
@@ -2037,7 +2402,6 @@ async fn attachment_size(
     Ok((rows, cols))
 }
 
-#[cfg(unix)]
 async fn forward_keys(
     tty: &Tty,
     viewer: &Mutex<Viewer>,
@@ -2615,7 +2979,7 @@ mod tests {
         let dir = directory(&paths, &id);
         std::fs::create_dir_all(&dir).unwrap();
         let owner = open_lock(&dir).unwrap();
-        flock(&owner, FlockOperation::NonBlockingLockExclusive).unwrap();
+        owner.try_lock().unwrap();
 
         let dead = directory(&paths, &EventId::new());
         std::fs::create_dir_all(&dead).unwrap();
@@ -2627,13 +2991,96 @@ mod tests {
         assert!(!dead.exists());
         // Other tests can be forking while we run. Unlock explicitly so
         // a descriptor inherited briefly before exec cannot delay release.
-        flock(&owner, FlockOperation::Unlock).unwrap();
-        flock(&owner, FlockOperation::LockShared).unwrap();
+        owner.unlock().unwrap();
+        owner.lock_shared().unwrap();
         assert!(
             !running(&paths, &id).unwrap(),
             "concurrent readers are not a live owner"
         );
-        flock(&owner, FlockOperation::Unlock).unwrap();
+        owner.unlock().unwrap();
         assert!(running_ids(&paths).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    async fn test_pair() -> (UnixStream, UnixStream) {
+        #[cfg(unix)]
+        {
+            UnixStream::pair().unwrap()
+        }
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("relay.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (server, client) = tokio::join!(listener.accept(), UnixStream::connect(&sock));
+            (server.unwrap().0, client.unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_sends_initial_screen_resizes_and_forwards_keys() {
+        let (sink, written) = PtyWriter::test_sink();
+        let tty = Tty::new(sink, Scheme::Light, 24, 80);
+        tty.screen.output(b"banner");
+        let viewer = Mutex::new(Viewer {
+            path: PathBuf::new(),
+            activity: ViewerActivity::default(),
+            dirty: false,
+            draft: input::Draft::default(),
+        });
+        let (server, mut client) = test_pair().await;
+
+        let client_task = async {
+            assert_eq!(client.read_u8().await.unwrap(), ATTACHED_NATIVE);
+            let mut init = Vec::new();
+            init.push(RESIZE);
+            init.extend_from_slice(&30u16.to_be_bytes());
+            init.extend_from_slice(&100u16.to_be_bytes());
+            client.write_all(&init).await.unwrap();
+
+            let mut initial = [0u8; 512];
+            let mut got = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(100), client.read(&mut initial))
+                    .await
+                {
+                    Ok(Ok(n)) if n > 0 => {
+                        got.extend_from_slice(&initial[..n]);
+                        if got.windows(6).any(|w| w == b"banner") {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                got.windows(6).any(|w| w == b"banner"),
+                "initial screen did not include banner: {got:?}"
+            );
+
+            let keys = b"hello";
+            let mut frame = vec![KEYS];
+            frame.extend_from_slice(&(keys.len() as u16).to_be_bytes());
+            frame.extend_from_slice(keys);
+            client.write_all(&frame).await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if written.lock().unwrap().as_slice() == keys {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(written.lock().unwrap().as_slice(), keys);
+            drop(client);
+        };
+
+        let (res, ()) = tokio::join!(relay(server, &tty, &viewer, None), client_task);
+        res.unwrap();
     }
 }

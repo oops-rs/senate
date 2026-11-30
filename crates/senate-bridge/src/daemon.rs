@@ -851,7 +851,8 @@ pub async fn run(options: DaemonOptions) -> anyhow::Result<()> {
 }
 
 pub async fn start(options: DaemonOptions) -> anyhow::Result<DaemonHandle> {
-    let host_binary = std::env::current_exe()?.with_file_name("senate");
+    let host_binary =
+        std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
     start_bridge(options, host_binary, false, None, None, false, None).await
 }
 
@@ -862,7 +863,8 @@ pub async fn start_in_process(
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     local: crate::client::LocalTransport,
 ) -> anyhow::Result<DaemonHandle> {
-    let host_binary = std::env::current_exe()?.with_file_name("senate");
+    let host_binary =
+        std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
     start_bridge(
         options,
         host_binary,
@@ -884,7 +886,8 @@ pub async fn start_in_process_fixture(
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
     local: crate::client::LocalTransport,
 ) -> anyhow::Result<DaemonHandle> {
-    let host_binary = std::env::current_exe()?.with_file_name("senate");
+    let host_binary =
+        std::env::current_exe()?.with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
     start_bridge(
         options,
         host_binary,
@@ -1036,7 +1039,9 @@ async fn start_bridge(
         owned_codex_backends: scope.is_some(),
         #[cfg(target_os = "linux")]
         owned_codex_backends: crate::linux_scope::available(),
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        owned_codex_backends: true,
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         owned_codex_backends: false,
         #[cfg(target_os = "macos")]
         protected_hosting: scope.is_some() || fixture,

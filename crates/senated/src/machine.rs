@@ -943,7 +943,8 @@ impl Component for DeveloperMachine {
                 .await?
             }
         } else if self.fixture {
-            let host_binary = std::env::current_exe()?.with_file_name("senate");
+            let host_binary = std::env::current_exe()?
+                .with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
             daemon::start_with_host_binary(options, host_binary).await?
         } else {
             daemon::start(options).await?

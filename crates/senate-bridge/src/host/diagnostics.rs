@@ -40,7 +40,6 @@ impl<'a> Trace<'a> {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn paths(self) -> &'a Paths {
         self.path
     }
