@@ -171,9 +171,34 @@ Senates can nest hierarchically without synchronizing raw event histories:
 
 ## 🚀 Quick Start
 
-Requires **Rust 1.95+** (Rust Edition 2024).
+### Install Prebuilt Binaries (Recommended — No Rust Toolchain Needed)
 
-### Install
+**macOS, Linux, and WSL:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oops-rs/senate/main/install.sh | sh
+# Installs into ~/.local/bin (override with SENATE_INSTALL_DIR or --dir,
+# pin a version with SENATE_VERSION=v0.15.0 or --version v0.15.0):
+#   senate   (developer CLI & bridge tool)
+#   senated  (daemon: your machine's, or a team server)
+```
+
+**Windows (PowerShell, x86_64):**
+
+```powershell
+irm https://raw.githubusercontent.com/oops-rs/senate/main/install.ps1 | iex
+# Installs into %LOCALAPPDATA%\Programs\senate\bin (adds it to your User PATH):
+#   senate.exe
+#   senated.exe
+```
+
+Both installers verify the archive's SHA-256 checksum against the GitHub Release's
+`SHA256SUMS.txt` before installing. Prebuilt archives (`aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`x86_64-pc-windows-msvc`) are built automatically on every `v*` tag via
+`.github/workflows/release.yml`.
+
+### Install from Crates.io (Requires Rust 1.95+, Edition 2024)
 
 ```sh
 cargo install senate senated

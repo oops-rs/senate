@@ -1,0 +1,237 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and attach binaries to (defaults to ref name when dispatched on a tag)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve release tag
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Determine tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            echo "error: dispatch this workflow on a v* tag or provide the 'tag' input" >&2
+            exit 1
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "error: release tag must start with 'v' (got '$TAG')" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: tar.gz
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-15
+            archive: tar.gz
+            cross: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            archive: zip
+            cross: false
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout ${{ needs.prepare.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Verify Cargo.toml version matches tag
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          expected="${TAG#v}"
+          actual="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "error: Cargo.toml workspace version ($actual) does not match tag $TAG ($expected)" >&2
+            exit 1
+          fi
+
+      - name: Install Linux aarch64 cross-toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build senate and senated
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export SDKROOT="$(xcrun --show-sdk-path)"
+          fi
+          cargo build --locked --release --target "${{ matrix.target }}" \
+            -p senate-bridge -p senated \
+            --bin senate --bin senated
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          CROSS: ${{ matrix.cross }}
+        run: |
+          set -euo pipefail
+          bin_dir="target/${TARGET}/release"
+          stage="dist/senate-${TAG}-${TARGET}"
+          mkdir -p "$stage"
+          cp "${bin_dir}/senate" "${stage}/senate"
+          cp "${bin_dir}/senated" "${stage}/senated"
+          cp README.md "${stage}/README.md"
+          chmod 755 "${stage}/senate" "${stage}/senated"
+
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --force --sign - "${stage}/senate"
+            codesign --force --sign - "${stage}/senated"
+          fi
+
+          if [ "$CROSS" = "false" ]; then
+            "${stage}/senate" --version
+            "${stage}/senated" --version
+          fi
+
+          archive="dist/senate-${TAG}-${TARGET}.tar.gz"
+          tar -C dist -czf "$archive" "senate-${TAG}-${TARGET}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
+          else
+            (cd dist && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
+          fi
+          rm -rf "$stage"
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = "target\$env:TARGET\release"
+          $name = "senate-$env:TAG-$env:TARGET"
+          $stage = "dist\$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "$binDir\senate.exe" "$stage\senate.exe"
+          Copy-Item "$binDir\senated.exe" "$stage\senated.exe"
+          Copy-Item "README.md" "$stage\README.md"
+
+          & "$stage\senate.exe" --version
+          & "$stage\senated.exe" --version
+
+          $archive = "dist\$name.zip"
+          Compress-Archive -Path $stage -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -Path "$archive.sha256" -NoNewline -Encoding ascii
+          Add-Content -Path "$archive.sha256" -Value "`n" -NoNewline -Encoding ascii
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt \
+              --title "Senate $TAG" \
+              --generate-notes
+          fi
