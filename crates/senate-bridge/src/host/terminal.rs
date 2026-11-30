@@ -406,16 +406,82 @@ async fn attach_socket(_path: &Path, _label: &str, _trace: Trace<'_>) -> anyhow:
 }
 
 #[cfg(unix)]
+const IMMEDIATE_REATTACH_WINDOW: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const HOST_EXIT_SETTLE: Duration = Duration::from_millis(50);
+
+#[cfg(unix)]
+struct Detach {
+    reason: &'static str,
+    elapsed: Duration,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostCloseAction {
+    CleanExit,
+    Reattach,
+    Fail,
+}
+
+#[cfg(unix)]
+fn host_close_action(elapsed: Duration, retried: bool, host_alive: bool) -> HostCloseAction {
+    if !host_alive {
+        HostCloseAction::CleanExit
+    } else if !retried && elapsed < IMMEDIATE_REATTACH_WINDOW {
+        HostCloseAction::Reattach
+    } else {
+        HostCloseAction::Fail
+    }
+}
+
+#[cfg(unix)]
 async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Result<()> {
     ensure!(
         crate::testenv::confined(path),
         "terminal socket is outside the test directory"
     );
     let drops = super::paste::drop_directory(trace.paths(), path).ok();
-    let stream = super::open_viewer(path, true, Some(trace))
-        .await
-        .with_context(|| format!("connect to {label}'s terminal host"))?;
-    drive(stream, label, drops, UnixStream::into_split, trace).await
+    for attempt in 0..=1u8 {
+        let stream = super::open_viewer(path, true, Some(trace))
+            .await
+            .with_context(|| format!("connect to {label}'s terminal host"))?;
+        let detach = drive(
+            stream,
+            label,
+            drops.clone(),
+            attempt == 0,
+            UnixStream::into_split,
+            trace,
+        )
+        .await?;
+        if detach.reason != "host_closed" {
+            return Ok(());
+        }
+        // Let a genuinely exiting host finish tearing down before deciding
+        // whether EOF was an unexpected drop while still running.
+        tokio::time::sleep(HOST_EXIT_SETTLE).await;
+        let host_alive = super::viewer_address(path)
+            .ok()
+            .and_then(|(paths, id)| super::running(&paths, &id).ok())
+            .unwrap_or(false);
+        match host_close_action(detach.elapsed, attempt > 0, host_alive) {
+            HostCloseAction::CleanExit => return Ok(()),
+            HostCloseAction::Reattach => {
+                trace.event(
+                    "reattach",
+                    json!({"reason": "host_closed", "attempt": attempt + 1}),
+                );
+            }
+            HostCloseAction::Fail => {
+                return Err(anyhow::anyhow!(
+                    "{label}'s terminal host closed the connection unexpectedly"
+                )
+                .context(Failure("host_closed")));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn attach_remote(
@@ -430,7 +496,9 @@ pub(crate) async fn attach_remote(
             trace.event("socket_connected", Value::Null);
             #[cfg(unix)]
             {
-                drive(stream, label, None, tokio::io::split, trace).await
+                drive(stream, label, None, true, tokio::io::split, trace)
+                    .await
+                    .map(|_| ())
             }
             #[cfg(windows)]
             {
@@ -458,9 +526,10 @@ async fn drive<S, R, W>(
     mut stream: S,
     label: &str,
     drops: Option<std::path::PathBuf>,
+    show_separator: bool,
     split: impl FnOnce(S) -> (R, W),
     trace: Trace<'_>,
-) -> anyhow::Result<()>
+) -> anyhow::Result<Detach>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -506,7 +575,7 @@ where
         .await
         .context(Failure("tty_open_failed"))?;
     trace.event("tty_open", Value::Null);
-    if native {
+    if native && show_separator {
         let (_, cols) = terminal.window().context(Failure("tty_size_failed"))?;
         terminal
             .draw(attach_separator(label, cols).as_bytes())
@@ -642,13 +711,14 @@ where
     let mut reset = reset_display(native, &probe);
     reset.extend_from_slice(super::title::RESTORE);
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&reset)).await;
+    let elapsed = started.elapsed();
     if let Ok(reason) = result {
         trace.event(
             "detach",
-            json!({"reason": reason, "elapsed_ms": started.elapsed().as_millis()}),
+            json!({"reason": reason, "elapsed_ms": elapsed.as_millis()}),
         );
     }
-    result.map(drop)
+    result.map(|reason| Detach { reason, elapsed })
 }
 
 fn reset_display(native: bool, probe: &TerminalProbe) -> Vec<u8> {
@@ -738,5 +808,25 @@ mod tests {
         assert_eq!(split_input(b"\x1b[93;5:1u"), (0, true));
         assert_eq!(split_input(b"hello\x1b[93;"), (5, false));
         assert_eq!(split_input(b"\x1b[D"), (3, false));
+    }
+
+    #[test]
+    fn host_close_action_retries_once_on_immediate_drop_and_fails_when_still_alive() {
+        assert_eq!(
+            host_close_action(Duration::from_millis(180), false, false),
+            HostCloseAction::CleanExit
+        );
+        assert_eq!(
+            host_close_action(Duration::from_millis(180), false, true),
+            HostCloseAction::Reattach
+        );
+        assert_eq!(
+            host_close_action(Duration::from_millis(180), true, true),
+            HostCloseAction::Fail
+        );
+        assert_eq!(
+            host_close_action(Duration::from_secs(5), false, true),
+            HostCloseAction::Fail
+        );
     }
 }

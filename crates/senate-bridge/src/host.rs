@@ -1944,12 +1944,10 @@ async fn relay(
                         .await??;
                     continue;
                 }
-                change = output.recv() => change?,
+                change = output.recv() => change,
             };
-            // An incomplete escape stream cannot be resumed. A lagging
-            // viewer reconnects and gets one new bounded history replay.
             match change {
-                watch::Change::Output(bytes) => {
+                Ok(watch::Change::Output(bytes)) => {
                     cursor
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
@@ -1960,7 +1958,35 @@ async fn relay(
                 }
                 // The terminal already resized itself. The TUI gets the
                 // PTY resize signal and paints what changed.
-                watch::Change::Size(..) => {}
+                Ok(watch::Change::Size(..)) => {}
+                // A burst outpaced the broadcast buffer (for example a TUI's
+                // resize repaint). Resync the live viewport in place instead
+                // of dropping the viewer.
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    if let Some(trace) = trace {
+                        trace.event("viewer_lagged", serde_json::json!({"skipped": skipped}));
+                    }
+                    titles = title::TitleFilter::default();
+                    *cursor.lock().unwrap_or_else(|error| error.into_inner()) =
+                        input::CursorQueries::default();
+                    let (mirror, fresh, modes, keyboard) = {
+                        let _gate = tty.output_gate.lock().await;
+                        let mut emulation = tty.emulation();
+                        let (mirror, output) = tty.screen.join();
+                        let modes = emulation.resync();
+                        let keyboard = emulation.keyboard_preamble();
+                        (mirror, output, modes, keyboard)
+                    };
+                    output = fresh;
+                    let snapshot = mirror.resync_snapshot();
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        screen.write_all(&modes).await?;
+                        screen.write_all(&snapshot).await?;
+                        screen.write_all(&keyboard).await
+                    })
+                    .await??;
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
         }
     };
@@ -2456,12 +2482,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lagging_attachment_gets_one_fresh_history_replay_on_reconnect() {
+    async fn a_lagging_attachment_resyncs_in_place_without_disconnecting() {
         let (pty, _pts) = pty_process::open().unwrap();
         let (_read, write) = pty.into_split();
         let tty = Tty::new(write, Scheme::Light, 3, 40);
         tty.output(b"opening").await;
         let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let trace_id = diagnostics::AttemptId::new();
+        let trace = diagnostics::Trace::new(&paths, trace_id, "host");
         let activity = Mutex::new(Viewer {
             path: dir.path().join("viewer.json"),
             activity: ViewerActivity::default(),
@@ -2472,26 +2501,18 @@ mod tests {
         let lag = async {
             begin_viewer(&mut viewer, 3, 40).await;
             viewer_output(&mut viewer, b"opening").await;
-            // The attachment cannot drain these until this task yields.
-            for row in 0..600 {
-                tty.output(format!("\r\nrow-{row:03}").as_bytes()).await;
+            // Enter synchronized output before the burst, then leave it during
+            // the skipped gap so resync must clear stale modes.
+            tty.output(b"\x1b[?2026h\x1b[?1000h").await;
+            // Exceed BACKLOG (2048) synchronously so relay cannot drain the
+            // broadcast queue before lagging.
+            for row in 0..2500 {
+                tty.screen.output(format!("\r\nrow-{row:04}").as_bytes());
             }
-        };
-        let (result, ()) = tokio::join!(relay(host, &tty, &activity, None), lag);
-        assert!(matches!(
-            result.unwrap_err().downcast_ref(),
-            Some(broadcast::error::RecvError::Lagged(_))
-        ));
-
-        let (host, mut viewer) = UnixStream::pair().unwrap();
-        let reattach = async {
-            begin_viewer(&mut viewer, 3, 40).await;
-            let output = viewer_output(&mut viewer, b"row-599").await;
-            assert!(!output.windows(7).any(|row| row == b"row-000"));
-            assert_eq!(
-                output.windows(7).filter(|row| *row == b"row-123").count(),
-                1
-            );
+            tty.output(b"\x1b[?1000l\x1b[?2026l\r\nrow-final").await;
+            let output = viewer_output(&mut viewer, b"row-final").await;
+            assert!(output.windows(8).any(|w| w == b"\x1b[?2026l"));
+            assert!(!output.windows(8).any(|w| w == b"row-0000"));
             tty.output(b"\r\ncontinued").await;
             assert!(
                 viewer_output(&mut viewer, b"continued")
@@ -2500,8 +2521,19 @@ mod tests {
             );
             viewer.shutdown().await.unwrap();
         };
-        let (result, ()) = tokio::join!(relay(host, &tty, &activity, None), reattach);
+        let (result, ()) = tokio::join!(relay(host, &tty, &activity, Some(trace)), lag);
         result.unwrap();
+
+        let log = std::fs::read_to_string(paths.home().join("viewer-diagnostics.jsonl")).unwrap();
+        assert!(
+            log.lines().any(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                entry["attempt_id"] == trace_id.to_string()
+                    && entry["phase"] == "viewer_lagged"
+                    && entry["detail"]["skipped"].as_u64().is_some_and(|n| n > 0)
+            }),
+            "expected viewer_lagged diagnostic event in {log}"
+        );
     }
 
     #[tokio::test]

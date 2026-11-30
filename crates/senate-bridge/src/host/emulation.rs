@@ -499,6 +499,20 @@ impl Emulation {
         preamble
     }
 
+    /// Reset terminal modes after a skipped output gap, then replay the
+    /// currently active reporting and synchronized-output modes.
+    pub(super) fn resync(&mut self) -> Vec<u8> {
+        // CAN (0x18) aborts any half-transmitted escape sequence, END_SYNC
+        // closes any cut-off synchronized update, CSI =0u clears keyboard
+        // flags before resync_snapshot switches screens, and the mode reset
+        // clears any reporting modes turned off during the gap.
+        let mut preamble =
+            b"\x18\x1b[?2026l\x1b[=0u\x1b[?9;1000;1001;1002;1003;1005;1006;1015;1016;1004;2004;2031l"
+                .to_vec();
+        preamble.extend_from_slice(&self.attach());
+        preamble
+    }
+
     /// Keyboard flags apply after the snapshot selects its screen.
     pub(super) fn keyboard_preamble(&self) -> Vec<u8> {
         self.keyboard.preamble()

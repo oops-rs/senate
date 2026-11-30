@@ -81,9 +81,9 @@ const MAX_FIT: u16 = 1000;
 /// The most a host is believed about its screen: a watcher reads the
 /// length from the socket before the bytes.
 const MAX_SCREEN: usize = 8 << 20;
-/// Changes a watcher may fall behind by before it is sent the screen
-/// again instead.
-const BACKLOG: usize = 256;
+/// Changes a watcher or attached viewer may fall behind by before it is
+/// resynced from the host's screen snapshot instead.
+const BACKLOG: usize = 2048;
 const HISTORY: usize = 512;
 
 /// The file name of a host's watch socket, in its directory. As long as
@@ -549,6 +549,30 @@ impl Mirror {
         }
         // Reporting modes are replayed separately by Emulation. The keypad
         // and cursor modes come from the screen emulator.
+        self.append_terminal_modes(&mut output);
+        output
+    }
+
+    /// Repaint the live viewport after a viewer lagged behind the output
+    /// stream, without replaying scrollback into the terminal's history.
+    pub(super) fn resync_snapshot(&self) -> Vec<u8> {
+        let screen = self.screen();
+        let mut output = b"\x1b[?1049;1047;47l\x1b[?6l\x1b[r\x1b[?7h\x1b[0m".to_vec();
+        if screen.alternate_screen() {
+            output.extend_from_slice(b"\x1b[?1049h");
+        }
+        output.extend_from_slice(screen.contents_formatted().as_bytes());
+        output.extend_from_slice(if screen.hide_cursor() {
+            b"\x1b[?25l"
+        } else {
+            b"\x1b[?25h"
+        });
+        self.append_terminal_modes(&mut output);
+        output
+    }
+
+    fn append_terminal_modes(&self, output: &mut Vec<u8>) {
+        let screen = self.screen();
         output.extend_from_slice(if screen.application_keypad() {
             b"\x1b="
         } else {
@@ -570,7 +594,6 @@ impl Mirror {
         };
         output.extend_from_slice(format!("\x1b[{style} q").as_bytes());
         output.extend_from_slice(self.vt.modes_formatted());
-        output
     }
 
     /// The screen as escape codes, and the modes [`Vt`] keeps beyond it.
@@ -1143,5 +1166,33 @@ mod tests {
         };
         let (result, ()) = tokio::join!(watch(host, &screen), check);
         result.unwrap();
+    }
+
+    #[test]
+    fn resync_snapshot_repaints_live_screen_without_duplicating_scrollback() {
+        let screen = Screen::new(3, 20);
+        screen.output(b"old-1\r\nold-2\r\nold-3\r\nlive-1\r\nlive-2\r\nlive-3");
+        let (mirror, _) = screen.join();
+        let bytes = mirror.resync_snapshot();
+
+        // Simulate a viewer that already had history and was cut off mid-CSI
+        // before receiving CAN + resync_snapshot().
+        let mut viewer = vt100::Parser::new(dimension(3), dimension(20), 100);
+        viewer.process(b"kept-1\r\nkept-2\r\nkept-3\r\nstale-a\r\nstale-b\r\nstale-c\x1b[38;2;");
+        viewer.process(b"\x18");
+        viewer.process(&bytes);
+        assert_eq!(screen_rows(viewer.screen()), ["live-1", "live-2", "live-3"]);
+        // Existing scrollback is preserved without pushing old-1..old-3 again.
+        assert_eq!(viewer.screen().scrollback_len(), 3);
+        assert!(!bytes.windows(5).any(|w| w == b"old-1"));
+
+        // Alternate screen resync switches back into alternate and hides cursor
+        // when the TUI hid it.
+        screen.output(b"\x1b[?1049h\x1b[?25lalt-row");
+        let (mirror, _) = screen.join();
+        viewer.process(&mirror.resync_snapshot());
+        assert!(viewer.screen().alternate_screen());
+        assert!(viewer.screen().hide_cursor());
+        assert_eq!(screen_rows(viewer.screen())[0], "alt-row");
     }
 }
