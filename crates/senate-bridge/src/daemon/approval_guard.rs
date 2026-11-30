@@ -972,6 +972,7 @@ impl Front {
         }
         // The person's own grant is shown, and sealed, as exactly what it
         // authorizes.
+        let mut grant_detail: Option<String> = None;
         let grant_plan = match &request {
             Request::Authorize {
                 session,
@@ -985,7 +986,9 @@ impl Front {
                     .await
                 {
                     Ok(super::execution_auth::Planned::Confirm(plan)) => {
-                        reason = format!("{} — requested by {requester}", plan.reason());
+                        reason = plan.reason(self.primary().locale);
+                        grant_detail =
+                            Some(format!("Requested by: {requester}\n{}", plan.detail()));
                         Some(plan)
                     }
                     Ok(super::execution_auth::Planned::Done(done)) => return Reply::ok(&done),
@@ -1004,7 +1007,11 @@ impl Front {
                     .authenticate_helper(home, request, &reason)
                     .await);
             }
-            match self.app_confirmations.enqueue(request.clone(), &reason) {
+            match self.app_confirmations.enqueue_with_detail(
+                request.clone(),
+                &reason,
+                grant_detail.as_deref(),
+            ) {
                 Ok(mut ticket) => Ok((&mut ticket.reply).await.ok().flatten()),
                 Err(EnqueueError::AppUnavailable) => Ok(self
                     .app_confirmations
@@ -1236,14 +1243,19 @@ impl Front {
             tracing::warn!(%act, pid = requester, "refused an agent-initiated confirmation: the requester is behind SSH or unreadable");
             return Err(refusal(APP_CONFIRMATION));
         }
-        let reason = plan.reason();
+        let reason = plan.reason(self.primary().locale);
+        let detail = plan.detail();
         let lifetime = *self
             .confirmation_lifetime
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         tracing::info!(%act, pid = requester, "execution authorization confirmation enqueued");
         let wait = async {
-            match self.app_confirmations.enqueue(request.clone(), &reason) {
+            match self.app_confirmations.enqueue_with_detail(
+                request.clone(),
+                &reason,
+                Some(&detail),
+            ) {
                 Ok(mut ticket) => match (&mut ticket.reply).await {
                     Ok(Some(_)) => Outcome::Approved,
                     Ok(None) => Outcome::Declined,

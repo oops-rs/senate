@@ -47,7 +47,12 @@ pub(super) enum Subject {
         seq: Seq,
         item_id: EventId,
         digest: String,
+        /// Exact canonical destination (`committee::senator::<primary>`) used
+        /// for post-confirmation TOCTOU revalidation and audit logs.
         destination: String,
+        /// Compact trusted recipient label (`committee::<alias|short_name>`)
+        /// shown in the system Touch ID dialog.
+        display_destination: String,
         origin: Option<String>,
         summary: String,
     },
@@ -57,7 +62,10 @@ pub(super) enum Subject {
         root: Seq,
         root_id: EventId,
         digest: String,
+        /// Canonical assignee list for detail/audit views.
         assignees: String,
+        /// Compact trusted assignee label(s) shown in the system Touch ID dialog.
+        display_assignees: String,
         origin: String,
         summary: String,
     },
@@ -70,33 +78,57 @@ pub(super) enum Planned {
 }
 
 impl PersonAuthPlan {
-    /// What the person is shown: who asks, what exactly, where it goes.
+    /// Short, natural action phrase shown in macOS Touch ID (`localizedReason`).
+    ///
+    /// macOS prepends `"Senate is trying to "` (EN) / `"Senate 正试图"` (ZH),
+    /// so this phrase starts with a lowercase verb in English and stays short:
+    /// exact task reference, trusted compact recipient, and one-time semantics,
+    /// without raw UUIDs, URLs, long summaries, or redundant notes.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) fn reason(&self) -> String {
-        // "Desk secretary [senator::x] asks to forward ..." or, the
-        // person's own, "Forward ...".
-        let asks = |verb: &str| {
-            self.secretary.as_ref().map_or_else(
-                || {
-                    let mut chars = verb.chars();
-                    chars
-                        .next()
-                        .map(|c| c.to_uppercase().chain(chars).collect())
-                        .unwrap_or_default()
-                },
-                |secretary| {
-                    format!(
-                        "Desk secretary {} asks to {verb}",
-                        Address::senator(secretary).in_text()
-                    )
-                },
-            )
-        };
-        let note = self
-            .note
-            .as_deref()
-            .map(|note| format!(" Note: {}.", one_line(note, SUMMARY_CHARS)))
-            .unwrap_or_default();
+    pub(super) fn reason(&self, locale: Locale) -> String {
+        match &self.subject {
+            Subject::Forward {
+                committee,
+                seq,
+                display_destination,
+                ..
+            } => match locale {
+                Locale::En => format!(
+                    "forward and authorize {committee} #{seq} for {display_destination} once"
+                ),
+                Locale::Zh => {
+                    format!("一次性转发并授权 {committee} #{seq} 给 {display_destination}")
+                }
+            },
+            Subject::Grant {
+                committee,
+                root,
+                display_assignees,
+                ..
+            } => match locale {
+                Locale::En => format!(
+                    "authorize already-forwarded {committee} #{root} for {display_assignees} once"
+                ),
+                Locale::Zh => {
+                    format!("一次性补授权已转发的 {committee} #{root} 给 {display_assignees}")
+                }
+            },
+        }
+    }
+
+    /// Verbose approval detail preserved in `Prompt.display` (never dumped into
+    /// the short Touch ID `localizedReason`). Deduplicates `origin` when it
+    /// names the same seat as the requesting secretary.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn detail(&self) -> String {
+        let mut lines = Vec::new();
+        let secretary_text = self
+            .secretary
+            .as_ref()
+            .map(|s| Address::senator(s).in_text());
+        if let Some(secretary) = &secretary_text {
+            lines.push(format!("Secretary: {secretary}"));
+        }
         match &self.subject {
             Subject::Forward {
                 committee,
@@ -104,16 +136,23 @@ impl PersonAuthPlan {
                 destination,
                 origin,
                 summary,
+                digest,
                 ..
             } => {
-                let from = origin
-                    .as_deref()
-                    .map(|origin| format!(" (from {origin})"))
-                    .unwrap_or_default();
-                format!(
-                    "{} request {committee} #{seq}{from} to {destination} with your direct execution authorization, once: \"{summary}\".{note}",
-                    asks("forward")
-                )
+                lines.push(format!("Task: {committee} #{seq}"));
+                if let Some(origin) = origin.as_deref().filter(|o| !o.is_empty())
+                    && secretary_text.as_deref() != Some(origin)
+                {
+                    lines.push(format!("Origin: {origin}"));
+                }
+                lines.push(format!("Recipient: {destination}"));
+                if !summary.is_empty() {
+                    lines.push(format!("Summary: {summary}"));
+                }
+                if let Some(note) = self.note.as_deref() {
+                    lines.push(format!("Note: {}", one_line(note, SUMMARY_CHARS)));
+                }
+                lines.push(format!("Seal: {digest}"));
             }
             Subject::Grant {
                 committee,
@@ -121,12 +160,24 @@ impl PersonAuthPlan {
                 assignees,
                 origin,
                 summary,
+                digest,
                 ..
-            } => format!(
-                "{} execution of the already-forwarded request {committee} #{root} (from {origin}) for {assignees}, in its existing thread, once: \"{summary}\".{note}",
-                asks("authorize")
-            ),
+            } => {
+                lines.push(format!("Task: {committee} #{root} (already forwarded)"));
+                if !origin.is_empty() && secretary_text.as_deref() != Some(origin.as_str()) {
+                    lines.push(format!("Origin: {origin}"));
+                }
+                lines.push(format!("Recipients: {assignees}"));
+                if !summary.is_empty() {
+                    lines.push(format!("Summary: {summary}"));
+                }
+                if let Some(note) = self.note.as_deref() {
+                    lines.push(format!("Note: {}", one_line(note, SUMMARY_CHARS)));
+                }
+                lines.push(format!("Seal: {digest}"));
+            }
         }
+        lines.join("\n")
     }
 
     /// The act, for the daemon's audit log.
@@ -142,6 +193,57 @@ impl PersonAuthPlan {
                 committee, root, ..
             } => format!("grant {committee}#{root}"),
         }
+    }
+}
+
+/// Format one recipient seat compactly for the Touch ID dialog using trusted
+/// committee aliases, falling back to `senate_core::alias::short_name` (never a
+/// raw 36-char UUID).
+pub(super) fn compact_seat(
+    committee: &CommitteeId,
+    address: &Address,
+    aliases: Option<&senate_core::alias::KnownAliases>,
+) -> String {
+    match address {
+        Address::Senator(primary) => {
+            let label = match aliases {
+                Some(senate_core::alias::KnownAliases::Scoped(table)) => table
+                    .alias_of(committee, primary)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| senate_core::alias::short_name(primary)),
+                Some(senate_core::alias::KnownAliases::Unscoped(map)) => map
+                    .iter()
+                    .find_map(|(alias, target)| (target == primary).then(|| alias.to_string()))
+                    .unwrap_or_else(|| senate_core::alias::short_name(primary)),
+                None => senate_core::alias::short_name(primary),
+            };
+            format!("{committee}::{label}")
+        }
+        Address::Chair => format!("{committee}::chair"),
+        Address::Speaker => format!("{committee}::speaker"),
+        other => format!("{committee}::{other}"),
+    }
+}
+
+/// Format a list of recipient seats compactly for the Touch ID dialog (at most 2
+/// named seats, then ` +N` so broadcasts stay concise).
+fn compact_assignees(
+    committee: &CommitteeId,
+    addresses: &[Address],
+    aliases: Option<&senate_core::alias::KnownAliases>,
+) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    for address in addresses {
+        let label = compact_seat(committee, address, aliases);
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    match labels.as_slice() {
+        [] => committee.to_string(),
+        [only] => only.clone(),
+        [first, second] => format!("{first}, {second}"),
+        [first, second, rest @ ..] => format!("{first}, {second} +{}", rest.len()),
     }
 }
 
@@ -265,6 +367,15 @@ impl Shared {
         }
         let (me, actor) = self.person_at_desk().await?;
         let destination = self.desk_destination(&event).await?;
+        self.refresh_display_aliases().await;
+        let aliases = lock(&self.display_aliases)
+            .as_ref()
+            .map(|(_, aliases)| aliases.clone());
+        let display_destination = compact_seat(
+            &destination.committee,
+            &destination.address,
+            aliases.as_ref(),
+        );
         Ok(PersonAuthPlan {
             person: me.person,
             actor,
@@ -276,6 +387,7 @@ impl Shared {
                 item_id: event.id.clone(),
                 digest: digest(&event),
                 destination: destination.name(),
+                display_destination,
                 origin: Some(
                     event
                         .on_behalf_of
@@ -535,6 +647,10 @@ impl Shared {
             return Ok(Planned::Done(Self::authorized(&existing, true)));
         }
         let (me, actor) = self.person_at_desk().await?;
+        self.refresh_display_aliases().await;
+        let aliases = lock(&self.display_aliases)
+            .as_ref()
+            .map(|(_, aliases)| aliases.clone());
         let origin = Origin::of(&root)
             .map(|origin| format!("{} #{}", origin.locator, origin.thread))
             .unwrap_or_default();
@@ -544,6 +660,7 @@ impl Shared {
             .map(|to| format!("{}::{to}", root.committee))
             .collect::<Vec<_>>()
             .join(", ");
+        let display_assignees = compact_assignees(&root.committee, &root.to, aliases.as_ref());
         Ok(Planned::Confirm(PersonAuthPlan {
             person: me.person,
             actor,
@@ -555,6 +672,7 @@ impl Shared {
                 root_id: root.id.clone(),
                 digest: digest(&root),
                 assignees,
+                display_assignees,
                 origin,
                 summary: one_line(&root.body, SUMMARY_CHARS),
             },
@@ -649,47 +767,140 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_names_who_asks_what_and_where() {
+    fn the_prompt_is_concise_and_natural_in_en_and_zh() {
+        let sec_uuid: SenatorName = "codex-01a216b1-b0ed-7db1-903e-c2bb26c6da70"
+            .parse()
+            .unwrap();
+        let dst_uuid: SenatorName = "claude-4a3592c6-f1cf-4820-af7a-f402d689e181"
+            .parse()
+            .unwrap();
+        let long_url = "https://github.com/oops-rs/lama-ludo-ios/pull/23?very_long_query=1234567890abcdef1234567890abcdef";
         let plan = |subject| PersonAuthPlan {
             person: Name::new("wendell").unwrap(),
             actor: "wendell".parse().unwrap(),
-            secretary: Some("secretary".parse().unwrap()),
-            note: Some("logs\nonly".into()),
+            secretary: Some(sec_uuid.clone()),
+            note: Some("redundant long scope note that should stay in detail".into()),
             subject,
         };
         let forward = plan(Subject::Forward {
             committee: CommitteeId::new("office").unwrap(),
-            seq: Seq(228),
+            seq: Seq(272),
             item_id: EventId::new(),
-            digest: String::new(),
-            destination: "senate::senator::codex".into(),
-            origin: Some("[senator::secretary]".into()),
-            summary: "Fix the diagnostic logging".into(),
+            digest: "deadbeef".into(),
+            destination: format!("lama-ludo-ios::senator::{dst_uuid}"),
+            display_destination: "lama-ludo-ios::main".into(),
+            origin: Some(Address::senator(&sec_uuid).in_text()),
+            summary: format!("Review {long_url}"),
         });
+
+        let en = forward.reason(Locale::En);
         assert_eq!(
-            forward.reason(),
-            "Desk secretary [senator::secretary] asks to forward request office #228 (from [senator::secretary]) to senate::senator::codex with your direct execution authorization, once: \"Fix the diagnostic logging\". Note: logs."
+            en,
+            "forward and authorize office #272 for lama-ludo-ios::main once"
         );
+        assert!(en.chars().next().is_some_and(char::is_lowercase));
+        assert!(!en.contains(sec_uuid.as_str()));
+        assert!(!en.contains(dst_uuid.as_str()));
+        assert!(!en.contains("https://"));
+        assert!(!en.contains("redundant"));
+        assert_eq!(
+            forward.reason(Locale::Zh),
+            "一次性转发并授权 office #272 给 lama-ludo-ios::main"
+        );
+
+        // Verbose detail retains full context and deduplicates origin == secretary.
+        let detail = forward.detail();
+        assert!(detail.contains(&format!("Secretary: [senator::{sec_uuid}]")));
+        assert!(
+            !detail.contains("Origin:"),
+            "duplicate origin should be omitted: {detail}"
+        );
+        assert!(detail.contains(&format!("Recipient: lama-ludo-ios::senator::{dst_uuid}")));
+        assert!(detail.contains("Summary: Review https://"));
+        assert!(detail.contains("Note: redundant long scope note"));
+        assert!(detail.contains("Seal: deadbeef"));
         assert_eq!(
             forward.subject_line(),
-            "forward office#228 -> senate::senator::codex"
+            format!("forward office#272 -> lama-ludo-ios::senator::{dst_uuid}")
         );
+
+        // Already-forwarded grant wording is distinct from forward-and-authorize.
         let grant = PersonAuthPlan {
-            secretary: None,
-            note: None,
+            secretary: Some(sec_uuid.clone()),
+            note: Some("logs only".into()),
             ..plan(Subject::Grant {
                 committee: CommitteeId::new("senate").unwrap(),
                 root: Seq(267),
                 root_id: EventId::new(),
-                digest: String::new(),
-                assignees: "senate::senator::codex".into(),
-                origin: "/x::office::senator::secretary #228".into(),
-                summary: "Fix the diagnostic logging".into(),
+                digest: "cafebabe".into(),
+                assignees: format!("senate::senator::{dst_uuid}"),
+                display_assignees: "senate::main".into(),
+                origin: "/x::office::senator::other #228".into(),
+                summary: format!("Inspect {long_url}"),
             })
         };
         assert_eq!(
-            grant.reason(),
-            "Authorize execution of the already-forwarded request senate #267 (from /x::office::senator::secretary #228) for senate::senator::codex, in its existing thread, once: \"Fix the diagnostic logging\"."
+            grant.reason(Locale::En),
+            "authorize already-forwarded senate #267 for senate::main once"
+        );
+        assert_eq!(
+            grant.reason(Locale::Zh),
+            "一次性补授权已转发的 senate #267 给 senate::main"
+        );
+        assert_ne!(
+            grant.reason(Locale::En).split_whitespace().next(),
+            forward.reason(Locale::En).split_whitespace().next()
+        );
+        let grant_detail = grant.detail();
+        assert!(grant_detail.contains("Origin: /x::office::senator::other #228"));
+        assert!(grant_detail.contains("Task: senate #267 (already forwarded)"));
+    }
+
+    #[test]
+    fn compact_seat_prefers_trusted_alias_and_shortens_uuid_fallback() {
+        let committee = CommitteeId::new("lama-ludo-ios").unwrap();
+        let primary: SenatorName = "claude-4a3592c6-f1cf-4820-af7a-f402d689e181"
+            .parse()
+            .unwrap();
+        let addr = Address::senator(&primary);
+
+        // Without aliases: unambiguous 8-hex runtime prefix, never full 36-char UUID.
+        assert_eq!(
+            compact_seat(&committee, &addr, None),
+            "lama-ludo-ios::claude-4a3592c6"
+        );
+
+        // With a committee alias: trusted compact alias.
+        let mut table = senate_core::alias::CommitteeAliases::default();
+        table
+            .set(&committee, "main".parse().unwrap(), primary.clone())
+            .unwrap();
+        let known = senate_core::alias::KnownAliases::Scoped(table);
+        assert_eq!(
+            compact_seat(&committee, &addr, Some(&known)),
+            "lama-ludo-ios::main"
+        );
+
+        // Role addresses stay concise.
+        assert_eq!(
+            compact_seat(&committee, &Address::Chair, Some(&known)),
+            "lama-ludo-ios::chair"
+        );
+
+        // Multiple assignees stay compact (+N after two).
+        let s1: SenatorName = "claude-11111111-1111-1111-1111-111111111111"
+            .parse()
+            .unwrap();
+        let s2: SenatorName = "codex-22222222-2222-2222-2222-222222222222"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            compact_assignees(
+                &committee,
+                &[addr, Address::senator(&s1), Address::senator(&s2)],
+                Some(&known),
+            ),
+            "lama-ludo-ios::main, lama-ludo-ios::claude-11111111 +1"
         );
     }
 

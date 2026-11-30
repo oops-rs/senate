@@ -98,10 +98,20 @@ mod queue {
                 .then_some(ConfirmedRequest(request))
         }
 
+        #[cfg(test)]
         pub(crate) fn enqueue(
             self: &Arc<Self>,
             request: Request,
             reason: &str,
+        ) -> Result<Ticket, EnqueueError> {
+            self.enqueue_with_detail(request, reason, None)
+        }
+
+        pub(crate) fn enqueue_with_detail(
+            self: &Arc<Self>,
+            request: Request,
+            reason: &str,
+            detail: Option<&str>,
         ) -> Result<Ticket, EnqueueError> {
             let value =
                 serde_json::to_value(&request).map_err(|_| EnqueueError::RequestTooLarge)?;
@@ -116,7 +126,20 @@ mod queue {
                     escaped.extend(ch.escape_unicode());
                 }
             }
-            let display = format!("{reason}\n\n{escaped}");
+            let display = match detail.filter(|text| !text.is_empty()) {
+                Some(extra) => {
+                    let mut escaped_extra = String::with_capacity(extra.len());
+                    for ch in extra.chars() {
+                        if ch.is_ascii() {
+                            escaped_extra.push(ch);
+                        } else {
+                            escaped_extra.extend(ch.escape_unicode());
+                        }
+                    }
+                    format!("{reason}\n\n{escaped_extra}\n\n{escaped}")
+                }
+                None => format!("{reason}\n\n{escaped}"),
+            };
             // The request dump is detail for an app that shows it; the reason
             // is what the person approves. A request too large to show (a
             // cleanup plan of a whole Senate) is shown by its reason alone,
@@ -294,6 +317,27 @@ mod queue {
             assert!(matches!(
                 ticket.reply.try_recv(),
                 Ok(Some(ConfirmedRequest(Request::SetCard { .. })))
+            ));
+        }
+
+        #[test]
+        fn enqueue_with_detail_keeps_reason_short_and_preserves_detail_in_display() {
+            let queue = Arc::new(Queue::default());
+            queue.poll();
+            let reason = "forward and authorize office #272 for lama-ludo-ios::main once";
+            let detail = "Secretary: [senator::codex-01a216b1]\nSummary: https://example.com/pr/23";
+            let mut ticket = queue
+                .enqueue_with_detail(Request::Ping, reason, Some(detail))
+                .expect("prompt queued");
+            let prompt = queue.poll().pop().expect("the app sees it");
+            assert_eq!(prompt.reason, reason);
+            assert!(!prompt.reason.contains("https://"));
+            assert!(prompt.display.starts_with(reason));
+            assert!(prompt.display.contains("https://example.com/pr/23"));
+            assert!(queue.respond(&ticket.id, true));
+            assert!(matches!(
+                ticket.reply.try_recv(),
+                Ok(Some(ConfirmedRequest(Request::Ping)))
             ));
         }
     }

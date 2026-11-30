@@ -2409,15 +2409,10 @@ async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirma
     );
     let forwarded = forwarded.unwrap();
     let reason = reason.expect("a prompt for the person");
-    for shown in [
-        "[senator::claude]",
-        &format!("ledger #{item}"),
-        "refund-v2::senator::copilot",
-        "Fix the diagnostic logging",
-        "logging only",
-    ] {
-        assert!(reason.contains(shown), "{shown}: {reason}");
-    }
+    assert_eq!(
+        reason,
+        format!("forward and authorize ledger #{item} for refund-v2::copilot once")
+    );
     let root = hub
         .get(&committee(), forwarded.posted.seq)
         .await
@@ -2556,7 +2551,7 @@ async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirma
     let _: senate_core::api::ChairInfo = desk.ipc(set_chair("claude")).await;
     let (result, reason) = tokio::join!(call, app.answer_next(true));
     assert!(
-        reason.is_some_and(|r| r.contains("refund-v2::senator::copilot")),
+        reason.is_some_and(|r| r.contains("refund-v2::copilot")),
         "the person was shown the seat it resolved to then"
     );
     let error = result.unwrap_err().to_string();
@@ -2605,11 +2600,10 @@ async fn an_already_forwarded_request_is_authorized_in_its_thread_without_redeli
     );
     let granted = granted.unwrap();
     let reason = reason.expect("a prompt for the person");
-    assert!(
-        reason.contains(&format!("already-forwarded request refund-v2 #{root_seq}")),
-        "{reason}"
+    assert_eq!(
+        reason,
+        format!("authorize already-forwarded refund-v2 #{root_seq} for refund-v2::copilot once")
     );
-    assert!(reason.contains("[senator::claude]"), "{reason}");
     assert_eq!(granted.root, root_seq);
     assert_eq!(granted.posted.committee, committee());
     assert_eq!(granted.posted.thread, Some(root_seq));
