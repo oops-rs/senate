@@ -1,7 +1,71 @@
 //! Process instance data supplied by the kernel.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Whether two executable paths name the same binary. On Windows,
+/// `QueryFullProcessImageNameW` returns plain drive paths (`C:\...`) while
+/// `Path::canonicalize` returns verbatim paths (`\\?\C:\...`) and paths are
+/// case-insensitive.
+pub(crate) fn same_executable(actual: &Path, expected: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        same_windows_executable(actual, expected)
+    }
+    #[cfg(not(windows))]
+    {
+        actual == expected
+    }
+}
+
+#[cfg(any(windows, test))]
+fn same_windows_executable(actual: &Path, expected: &Path) -> bool {
+    let normalize = |path: &Path| {
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let plain = crate::paths::without_verbatim(&resolved)
+            .to_string_lossy()
+            .replace('/', "\\");
+        if let Some(unc) = plain.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(disk) = plain.strip_prefix(r"\\?\") {
+            disk.to_owned()
+        } else {
+            plain
+        }
+    };
+    normalize(actual).eq_ignore_ascii_case(&normalize(expected))
+}
+
+/// Whether a kernel-reported process name belongs to `runtime` (for example
+/// `"codex"` or the official Windows target-triple binary name
+/// `"codex-x86_64-pc-windows-msvc"` that `winget` symlinks from `codex.exe`).
+pub(crate) fn matches_runtime_name(process_name: &str, runtime: &str) -> bool {
+    if process_name == runtime {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches_windows_runtime_name(process_name, runtime)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn matches_windows_runtime_name(process_name: &str, runtime: &str) -> bool {
+    let name = process_name
+        .strip_suffix(".exe")
+        .or_else(|| process_name.strip_suffix(".EXE"))
+        .unwrap_or(process_name);
+    if name.eq_ignore_ascii_case(runtime) {
+        return true;
+    }
+    runtime.eq_ignore_ascii_case("codex")
+        && (name.eq_ignore_ascii_case("codex-x86_64-pc-windows-msvc")
+            || name.eq_ignore_ascii_case("codex-aarch64-pc-windows-msvc"))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProcessIdentity {
@@ -457,5 +521,45 @@ mod tests {
             assert_eq!(ancestors(pid, 1)?, [inspect(parent)?.identity]);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+
+    #[test]
+    fn windows_executable_comparison_ignores_verbatim_prefix_and_case() {
+        assert!(same_windows_executable(
+            Path::new(
+                r"C:\Users\PC\AppData\Local\Microsoft\WinGet\Packages\OpenAI.Codex\codex-x86_64-pc-windows-msvc.exe"
+            ),
+            Path::new(
+                r"\\?\c:\users\pc\appdata\local\microsoft\winget\packages\openai.codex\codex-x86_64-pc-windows-msvc.exe"
+            ),
+        ));
+        assert!(!same_windows_executable(
+            Path::new(r"C:\Users\PC\codex.exe"),
+            Path::new(r"\\?\C:\Users\PC\other.exe"),
+        ));
+    }
+
+    #[test]
+    fn windows_runtime_name_matches_codex_target_triple_binaries_only() {
+        assert!(matches_windows_runtime_name("codex", "codex"));
+        assert!(matches_windows_runtime_name("Codex.EXE", "codex"));
+        assert!(matches_windows_runtime_name(
+            "codex-x86_64-pc-windows-msvc",
+            "codex"
+        ));
+        assert!(matches_windows_runtime_name(
+            "codex-aarch64-pc-windows-msvc",
+            "codex"
+        ));
+        assert!(!matches_windows_runtime_name("codex-helper", "codex"));
+        assert!(!matches_windows_runtime_name(
+            "codex-x86_64-pc-windows-msvc",
+            "claude"
+        ));
     }
 }

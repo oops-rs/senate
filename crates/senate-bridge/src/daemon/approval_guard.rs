@@ -1397,7 +1397,8 @@ impl Front {
         let owner = chain.iter().find_map(|(pid, name)| {
             agents.get(pid).cloned().or_else(|| {
                 RUNTIMES
-                    .contains(&name.as_str())
+                    .iter()
+                    .any(|runtime| kernel_process::matches_runtime_name(name, runtime))
                     .then(|| format!("a `{name}` process (pid {pid})"))
             })
         });

@@ -327,7 +327,7 @@ impl Front {
         let Ok(executable) = kernel_process::executable(pid) else {
             return Ok(None);
         };
-        if executable != expected {
+        if !kernel_process::same_executable(&executable, &expected) {
             return Ok(None);
         }
         #[cfg(target_os = "macos")]
@@ -419,7 +419,8 @@ impl Front {
                     .native_runtime_path(report.runtime)
                     .ok_or_else(no_owner)?;
                 ancestry.into_iter().find(|candidate| {
-                    kernel_process::executable(candidate.pid).is_ok_and(|path| path == expected)
+                    kernel_process::executable(candidate.pid)
+                        .is_ok_and(|path| kernel_process::same_executable(&path, &expected))
                         && kernel_process::inspect(candidate.pid)
                             .is_ok_and(|process| process.identity == *candidate)
                 })
@@ -428,9 +429,18 @@ impl Front {
                     .ok()
                     .map(|process| process.identity)
             } else {
+                let expected = self.native_runtime_path(report.runtime);
                 ancestry.into_iter().find(|candidate| {
                     kernel_process::inspect(candidate.pid).is_ok_and(|process| {
-                        process.identity == *candidate && process.name == report.runtime.as_str()
+                        process.identity == *candidate
+                            && (expected.as_ref().is_some_and(|expected| {
+                                kernel_process::executable(candidate.pid).is_ok_and(|path| {
+                                    kernel_process::same_executable(&path, expected)
+                                })
+                            }) || kernel_process::matches_runtime_name(
+                                &process.name,
+                                report.runtime.as_str(),
+                            ))
                     })
                 })
             };
