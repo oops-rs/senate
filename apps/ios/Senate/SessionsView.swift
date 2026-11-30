@@ -1,0 +1,340 @@
+import SenateCore
+import SwiftUI
+
+/// The sessions by committee: who works, who waits for the person, who is
+/// paused or stopped. A session opens to its conversation.
+struct SessionsView: View {
+    @Environment(CoreStore.self) private var store
+    @Environment(Router.self) private var router
+    @State private var spawning = false
+
+    var body: some View {
+        @Bindable var router = router
+        Group {
+            if let state = store.state, state.online {
+                List {
+                    ForEach(state.groups, id: \.title) { group in
+                        Section {
+                            ForEach(group.sessions, id: \.sessionId) { line in
+                                NavigationLink(value: line.sessionId) { SessionRow(line: line) }
+                            }
+                        } header: {
+                            HStack {
+                                Text(group.title)
+                                Spacer()
+                                if group.waiting > 0 { Tag(String(localized: "\(group.waiting) waiting"), tint: .orange) }
+                            }
+                        }
+                    }
+                }
+                .refreshable { store.refresh() }
+            } else {
+                OfflineNotice()
+            }
+        }
+        .navigationTitle(String(localized: "Sessions"))
+        .navigationDestination(for: String.self) { SessionDetailView(sessionId: $0) }
+        .navigationDestination(item: $router.session) { SessionDetailView(sessionId: $0) }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button(String(localized: "New session"), systemImage: "plus") { spawning = true }
+                    .disabled(!store.canControl || !store.online)
+            }
+        }
+        .sheet(isPresented: $spawning) { NavigationStack { SpawnView() } }
+    }
+}
+
+struct SessionRow: View {
+    let line: SessionLine
+
+    var body: some View {
+        HStack(spacing: 10) {
+            StatusDot(status: line.status)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(line.displayName).font(.headline)
+                    if line.chair { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
+                    if line.unread > 0 { Tag("\(line.unread)", tint: .blue) }
+                }
+                Text(line.title ?? line.statusLabel).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(line.runtime)
+                    if let model = line.model { Text("· \(model)") }
+                    if let branch = line.branch { Text("· \(branch)") }
+                }
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            Spacer()
+            Text(line.lastActivity, style: .relative).font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct StatusDot: View {
+    let status: SessionStatus
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: 10, height: 10)
+            .accessibilityLabel(String(describing: status))
+    }
+
+    private var color: Color {
+        switch status {
+        case .needsYou: .orange
+        case .notResponding: .red
+        case .working: .green
+        case .unread: .blue
+        case .idle: .gray
+        case .paused: .yellow
+        case .stopped: .secondary
+        }
+    }
+}
+
+/// A session's conversation, a composer to say or ask something, and its
+/// lifecycle and terminal.
+struct SessionDetailView: View {
+    @Environment(CoreStore.self) private var store
+    let sessionId: String
+
+    @State private var timeline = TimelineModel()
+    @State private var text = ""
+    @State private var asking = false
+    @State private var terminal: TerminalMode?
+    @State private var mentions = false
+
+    private var line: SessionLine? {
+        store.state?.groups.lazy.flatMap(\.sessions).first { $0.sessionId == sessionId }
+    }
+
+    var body: some View {
+        ConversationView(timeline: timeline, committee: line?.committee)
+            .ignoresSafeArea(edges: .bottom)
+            .safeAreaInset(edge: .top) {
+                if let hosted = line?.hosted, hosted.promptAnswerable {
+                    PromptRow(session: hosted)
+                        .padding()
+                        .background(.orange.opacity(0.12))
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 0) {
+                    Picker(String(localized: "Kind"), selection: $asking) {
+                        Text("Say").tag(false)
+                        Text("Ask").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.top, 6)
+                    Composer(text: $text, placeholder: asking ? String(localized: "Ask \(line?.displayName ?? "")")
+                        : String(localized: "Say to \(line?.displayName ?? "")"), canSend: store.canControl) {
+                        let body = text
+                        let question = asking
+                        let ok = await store.control("say") { core in
+                            _ = question ? try await core.askSession(sessionId: sessionId, body: body)
+                                : try await core.say(sessionId: sessionId, body: body)
+                        }
+                        if ok { text = "" }
+                    }
+                }
+                .background(.bar)
+            }
+            .navigationTitle(line?.displayName ?? "")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { toolbar }
+            .task(id: sessionId) {
+                guard let core = store.core else { return }
+                await timeline.follow(sessionId, core: core)
+            }
+            .onDisappear { timeline.stop() }
+            .sheet(item: $terminal) { mode in
+                TerminalSheet(sessionId: sessionId, title: line?.displayName ?? "", mode: mode)
+            }
+            .sheet(isPresented: $mentions) {
+                MentionPicker { mention in
+                    text += (text.isEmpty || text.hasSuffix(" ") ? "" : " ") + mention + " "
+                    mentions = false
+                }
+            }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button(String(localized: "Mention"), systemImage: "at") { mentions = true }
+            Menu {
+                if let hosted = line?.hosted {
+                    Section(String(localized: "Terminal")) {
+                        Button(String(localized: "Watch"), systemImage: "eye") { terminal = .watch }
+                            .disabled(!store.canWatch || !hosted.running)
+                        Button(String(localized: "Attach"), systemImage: "keyboard") { terminal = .attach }
+                            .disabled(!store.canAttach || !hosted.running)
+                    }
+                    Section {
+                        if hosted.paused {
+                            lifecycle(String(localized: "Resume"), "play") { try await $0.resumeSession(label: hosted.label) }
+                        } else if hosted.running {
+                            lifecycle(String(localized: "Pause"), "pause") { try await $0.pauseSession(label: hosted.label) }
+                        }
+                        if hosted.running || hosted.paused {
+                            lifecycle(String(localized: "Stop"), "stop", role: .destructive) {
+                                try await $0.stopSession(label: hosted.label)
+                            }
+                        } else {
+                            lifecycle(String(localized: "Restore"), "arrow.clockwise") {
+                                try await $0.restoreSession(label: hosted.label)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+        }
+    }
+
+    private func lifecycle(_ title: String, _ symbol: String, role: ButtonRole? = nil,
+                           _ op: @escaping (any AppCoreProtocol) async throws -> Void) -> some View {
+        Button(title, systemImage: symbol, role: role) {
+            Task { await store.control(sessionId, op) }
+        }
+        .disabled(!store.canControl)
+    }
+}
+
+/// Who can be mentioned: the senators on the session's committee, the
+/// Speaker, the committee.
+struct MentionPicker: View {
+    @Environment(CoreStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let pick: (String) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.state?.groups ?? [], id: \.title) { group in
+                    Section(group.title) {
+                        ForEach(group.sessions, id: \.sessionId) { line in
+                            Button {
+                                pick(line.mention)
+                            } label: {
+                                LabeledContent(line.displayName, value: line.mention)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(String(localized: "Mention"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "Cancel")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+/// A new hosted session on the Mac: a launch profile or a runtime, a
+/// committee, a directory there, a name and a first prompt.
+struct SpawnView: View {
+    @Environment(CoreStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var profiles: [LaunchProfileView] = []
+    @State private var profile = ""
+    @State private var runtime = "claude"
+    @State private var committee = ""
+    @State private var cwd = ""
+    @State private var alias = ""
+    @State private var prompt = ""
+    @State private var starting = false
+
+    private var committees: [String] {
+        Array(Set((store.state?.groups ?? []).compactMap(\.committee))).sorted()
+    }
+
+    private var directories: [String] {
+        Array(Set((store.state?.sessions ?? []).map(\.dir))).sorted()
+    }
+
+    var body: some View {
+        Form {
+            Section(String(localized: "How")) {
+                Picker(String(localized: "Profile"), selection: $profile) {
+                    Text("None").tag("")
+                    ForEach(profiles, id: \.name) { p in
+                        Text("\(p.name) · \(p.runtime)").tag(p.name)
+                    }
+                }
+                if profile.isEmpty {
+                    Picker(String(localized: "Runtime"), selection: $runtime) {
+                        Text("Claude Code").tag("claude")
+                        Text("Codex").tag("codex")
+                        Text("Antigravity").tag("agy")
+                    }
+                } else if let note = profiles.first(where: { $0.name == profile })?.note, !note.isEmpty {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section(String(localized: "Where")) {
+                Picker(String(localized: "Committee"), selection: $committee) {
+                    ForEach(committees, id: \.self) { Text($0).tag($0) }
+                }
+                TextField(String(localized: "Directory on the Mac"), text: $cwd)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.body.monospaced())
+                if !directories.isEmpty {
+                    Menu(String(localized: "Recent directories")) {
+                        ForEach(directories, id: \.self) { dir in Button(dir) { cwd = dir } }
+                    }
+                }
+            }
+            Section(String(localized: "Optional")) {
+                TextField(String(localized: "Name (alias)"), text: $alias)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField(String(localized: "First prompt"), text: $prompt, axis: .vertical)
+                    .lineLimit(2...6)
+            }
+        }
+        .navigationTitle(String(localized: "New session"))
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(String(localized: "Cancel")) { dismiss() }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                if starting {
+                    ProgressView()
+                } else {
+                    Button(String(localized: "Start")) { start() }
+                        .disabled(committee.isEmpty || cwd.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+        .task {
+            if committee.isEmpty { committee = committees.first ?? "" }
+            if cwd.isEmpty { cwd = directories.first ?? "" }
+            if let core = store.core { profiles = (try? await core.launchProfiles()) ?? [] }
+        }
+    }
+
+    private func start() {
+        starting = true
+        Task {
+            let ok = await store.control("spawn") { core in
+                _ = try await core.spawnSession(
+                    committee: committee, profile: profile.isEmpty ? nil : profile,
+                    runtime: profile.isEmpty ? runtime : nil, cwd: cwd,
+                    alias: alias.isEmpty ? nil : alias, prompt: prompt.isEmpty ? nil : prompt)
+            }
+            starting = false
+            if ok { dismiss() }
+        }
+    }
+}

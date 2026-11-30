@@ -676,6 +676,8 @@ pub enum Action {
         committee: CommitteeId,
         to: SenatorName,
         body: String,
+        /// Asks for an answer, rather than only saying something.
+        question: bool,
     },
 }
 
@@ -775,6 +777,7 @@ impl Action {
                 committee,
                 to,
                 body,
+                question,
             } => {
                 let body = body.trim().to_string();
                 if body.is_empty() {
@@ -783,7 +786,11 @@ impl Action {
                 Request::Say {
                     session,
                     committee: Some(committee),
-                    kind: senate_bridge::ipc::SayKind::Note,
+                    kind: if question {
+                        senate_bridge::ipc::SayKind::Question
+                    } else {
+                        senate_bridge::ipc::SayKind::Note
+                    },
                     to: vec![senate_core::Address::senator(&to)],
                     at: None,
                     body,

@@ -1,0 +1,226 @@
+{
+  "default-configuration": "Release",
+  "configurations": [
+    "Debug",
+    "Release",
+  ],
+  "localizations": {
+    "development": "en",
+    "supported": [
+      "Base",
+    ],
+  },
+  "packages": [
+    {
+      "kind": "remote",
+      "repository": "https://github.com/migueldeicaza/SwiftTerm",
+      "version": {
+        "version": "1.99.3",
+      },
+    },
+  ],
+  "files": [
+    {
+      "kind": "group",
+      "name": "Products",
+      "children": [
+        {
+          "path": "<PRODUCTS>/SenateCore.framework",
+          "id": "B725B9EB30BDE63F003594AC",
+          "type": "wrapper.framework",
+          "index": false,
+          "target-membership": [
+            "Senate/frameworks",
+            { "build-phase": "Senate/copy/Embed Frameworks", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" },
+          ],
+        },
+        { "path": "<PRODUCTS>/Senate.app", "id": "B73EA5C830BDE647003BBB1E", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/SenateTests.xctest", "id": "B78ACECC30BDE65D00B50774", "type": "wrapper.cfbundle", "index": false },
+      ],
+    }, {
+      "kind": "group",
+      "path": "Generated",
+      "children": [
+        { "path": "senate_app_core.swift", "target-membership": [ "SenateCore/compile-sources" ] },
+        { "path": "SenateCore.xcframework", "target-membership": [ "SenateCore/frameworks" ] },
+      ],
+    }, {
+      "kind": "folder",
+      "path": "Senate",
+      "target-membership": [
+        "Senate",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "Senate",
+          "exclusions": [
+            "Info.plist",
+          ],
+        },
+      ],
+    }, {
+      "kind": "group",
+      "path": "../shared",
+      "name": "Shared",
+      "children": [
+        {
+          "kind": "group",
+          "path": "web",
+          "children": [
+            { "path": "conversation.html", "target-membership": [ "Senate/resources" ] },
+            { "path": "conversation.css", "target-membership": [ "Senate/resources" ] },
+            { "path": "conversation.js", "target-membership": [ "Senate/resources" ] },
+            { "path": "style-senate.css", "target-membership": [ "Senate/resources" ] },
+          ],
+        }, {
+          "kind": "group",
+          "path": "swift",
+          "children": [
+            { "path": "ConversationRows.swift", "target-membership": [ "Senate/compile-sources" ] },
+          ],
+        },
+      ],
+    },
+    { "kind": "folder", "path": "SenateTests", "target-membership": [ "SenateTests" ] },
+  ],
+  "targets": [
+    {
+      "name": "RustCore",
+      "id": "B722519930BDE63E00E947BA",
+      "kind": "aggregate",
+      "build-phases": [
+        {
+          "kind": "script",
+          "name": "Build Rust core",
+          "output-paths": [
+            "$(PROJECT_DIR)/Generated/senate_app_core.swift",
+            "$(PROJECT_DIR)/Generated/SenateCore.xcframework",
+          ],
+          "shell": "/bin/sh",
+          "script": "\"$PROJECT_DIR/scripts/build-core.sh\"",
+        },
+      ],
+    }, {
+      "name": "SenateCore",
+      "id": "B725B9EA30BDE63F003594AC",
+      "product": "Products/SenateCore.framework",
+      "product-type": "framework",
+      "dependencies": [
+        "RustCore",
+      ],
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+      ],
+      "build-settings": {
+        "DEFINES_MODULE": "YES",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "OTHER_LDFLAGS": [
+          "-liconv",
+          "-framework",
+          "Security",
+          "-framework",
+          "SystemConfiguration",
+          "-framework",
+          "CoreFoundation",
+        ],
+        "PRODUCT_BUNDLE_IDENTIFIER": "dev.senate.ios.core",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SKIP_INSTALL": "YES",
+      },
+    }, {
+      "name": "Senate",
+      "id": "B73EA5C730BDE647003BBB1E",
+      "product": "Products/Senate.app",
+      "product-type": "application",
+      "dependencies": [
+        "SenateCore",
+      ],
+      "build-phases": [
+        "compile-sources",
+        "resources",
+        "frameworks",
+        {
+          "kind": "copy",
+          "name": "Embed Frameworks",
+          "bundle-base-path": "frameworks-directory",
+        },
+      ],
+      "package-product-members": [
+        {
+          "package": "SwiftTerm",
+          "product-name": "SwiftTerm",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_FILE": "Senate/Info.plist",
+        "INFOPLIST_KEY_UIApplicationSceneManifest_Generation": "YES",
+        "INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents": "YES",
+        "INFOPLIST_KEY_UILaunchScreen_Generation": "YES",
+        "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad": "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
+        "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone": "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "$(inherited)",
+          "@executable_path/Frameworks",
+        ],
+        "PRODUCT_BUNDLE_IDENTIFIER": "dev.senate.ios",
+        "PRODUCT_NAME": "Senate",
+        "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
+        "SWIFT_DEFAULT_ACTOR_ISOLATION": "MainActor",
+        "SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT": "YES",
+      },
+    }, {
+      "name": "SenateTests",
+      "id": "B78ACECB30BDE65D00B50774",
+      "product": "Products/SenateTests.xctest",
+      "product-type": "bundle.unit-test",
+      "dependencies": [
+        "Senate",
+      ],
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+      ],
+      "build-settings": {
+        "BUNDLE_LOADER": "$(TEST_HOST)",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "dev.senate.ios.tests",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
+        "SWIFT_DEFAULT_ACTOR_ISOLATION": "MainActor",
+        "SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT": "YES",
+        "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/Senate.app/Senate",
+      },
+    },
+  ],
+  "build-settings": {
+    "ALWAYS_SEARCH_USER_PATHS": "NO",
+    "ARCHS": "arm64",
+    "CODE_SIGN_STYLE": "Automatic",
+    "CURRENT_PROJECT_VERSION": "1",
+    "DEAD_CODE_STRIPPING": "YES",
+    "DEBUG_INFORMATION_FORMAT[config=Debug]": "dwarf",
+    "DEBUG_INFORMATION_FORMAT[config=Release]": "dwarf-with-dsym",
+    "ENABLE_TESTABILITY[config=Debug]": "YES",
+    "ENABLE_USER_SCRIPT_SANDBOXING": "NO",
+    "GCC_OPTIMIZATION_LEVEL[config=Debug]": "0",
+    "IPHONEOS_DEPLOYMENT_TARGET": "27.2",
+    "LOCALIZATION_PREFERS_STRING_CATALOGS": "YES",
+    "MARKETING_VERSION": "0.16.2",
+    "ONLY_ACTIVE_ARCH[config=Debug]": "YES",
+    "SDKROOT": "iphoneos",
+    "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator",
+    "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "DEBUG",
+    "SWIFT_COMPILATION_MODE[config=Release]": "wholemodule",
+    "SWIFT_EMIT_LOC_STRINGS": "YES",
+    "SWIFT_OPTIMIZATION_LEVEL[config=Debug]": "-Onone",
+    "SWIFT_OPTIMIZATION_LEVEL[config=Release]": "-O",
+    "SWIFT_STRICT_CONCURRENCY": "complete",
+    "SWIFT_VERSION": "6.0",
+    "TARGETED_DEVICE_FAMILY": "1,2",
+    "VALIDATE_PRODUCT[config=Release]": "YES",
+  },
+}

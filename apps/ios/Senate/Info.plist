@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Senate</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Senate connects to your Mac's Senate on this network and finds it again when its address changes.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_senate._tcp</string>
+	</array>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Senate asks for Face ID before a Speaker decision, an approval or an execution authorization.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Senate reads the pairing QR code your Mac shows.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.senate.ios.link</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>senate</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

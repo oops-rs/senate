@@ -945,6 +945,27 @@ impl AppCore {
     /// to it in its committee's log (`senate tell`), which the daemon
     /// delivers to the session. Nothing is typed into its terminal.
     pub async fn say(&self, session_id: String, body: String) -> Result<SentNote, CoreError> {
+        self.say_as(session_id, body, false).await
+    }
+
+    /// [`Self::say`] as a question: the session is asked for an answer,
+    /// which comes back to the person in their inbox.
+    pub async fn ask_session(
+        &self,
+        session_id: String,
+        body: String,
+    ) -> Result<SentNote, CoreError> {
+        self.say_as(session_id, body, true).await
+    }
+}
+
+impl AppCore {
+    async fn say_as(
+        &self,
+        session_id: String,
+        body: String,
+        question: bool,
+    ) -> Result<SentNote, CoreError> {
         let (to, committee) = {
             let driver = self.driver()?;
             let model = driver.model();
@@ -976,6 +997,7 @@ impl AppCore {
                         committee,
                         to,
                         body,
+                        question,
                     })
                     .await
             })
@@ -989,7 +1011,10 @@ impl AppCore {
             seq: posted.seq.0,
         })
     }
+}
 
+#[uniffi::export]
+impl AppCore {
     /// Stage one attachment for a running hosted session, returning the
     /// path that can be included in a note. This does not post the note.
     pub async fn session_drop(

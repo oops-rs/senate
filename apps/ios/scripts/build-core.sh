@@ -24,10 +24,16 @@ lib=libsenate_app_core.a
 # proc-macros. The C in the dependencies (ring, sqlite) gets the app's
 # minimum through per-target CFLAGS instead.
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-unset SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET
+unset SDKROOT SDK_DIR MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET
 min_ios=27.0
-export CFLAGS_aarch64_apple_ios="-miphoneos-version-min=$min_ios"
-export CFLAGS_aarch64_apple_ios_sim="-mios-simulator-version-min=$min_ios"
+# Each slice's C names its SDK itself: under Xcode the environment does
+# not lead the cc crate to it.
+ios_sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+sim_sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+export CFLAGS_aarch64_apple_ios="-isysroot $ios_sdk -miphoneos-version-min=$min_ios"
+export CFLAGS_aarch64_apple_ios_sim="-isysroot $sim_sdk -mios-simulator-version-min=$min_ios"
+# And the host's (the bindings generator, build scripts): macOS.
+export CFLAGS_aarch64_apple_darwin="-isysroot $(xcrun --sdk macosx --show-sdk-path)"
 
 profile=debug
 if [[ "${1:-}" == "--release" || "${CONFIGURATION:-}" == "Release" ]]; then

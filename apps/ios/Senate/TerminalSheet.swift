@@ -1,0 +1,284 @@
+import SenateCore
+import SwiftTerm
+import SwiftUI
+import UIKit
+
+enum TerminalMode: String, Identifiable {
+    case watch, attach
+    var id: String { rawValue }
+}
+
+/// A hosted session's terminal on the Mac, drawn here by SwiftTerm.
+/// Watch shows the session's own screen at its size and types nothing.
+/// Attach drives it: keys from the keyboard (a hardware one too) and the
+/// key bar, its size following this view's (rotation, a Duo folding or
+/// unfolding); the Mac asks its person to allow an attach first.
+struct TerminalSheet: View {
+    @Environment(CoreStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let sessionId: String
+    let title: String
+    @State var mode: TerminalMode
+    @State private var controller = TerminalController()
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                TerminalRepresentable(controller: controller)
+                    .background(Color.black)
+                    .overlay {
+                        if let status = controller.status {
+                            Text(status)
+                                .font(.callout)
+                                .padding()
+                                .background(.regularMaterial, in: .rect(cornerRadius: 12))
+                                .padding()
+                        }
+                    }
+                if mode == .attach {
+                    KeyBar { controller.send($0) }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "Done")) { dismiss() }
+                }
+                ToolbarItem(placement: .principal) {
+                    Picker(String(localized: "Mode"), selection: $mode) {
+                        Text("Watch").tag(TerminalMode.watch)
+                        Text("Attach").tag(TerminalMode.attach).disabled(!store.canAttach)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 220)
+                }
+            }
+        }
+        .task(id: mode) {
+            guard let core = store.core else { return }
+            controller.open(core: core, sessionId: sessionId, mode: mode)
+        }
+        .onDisappear { controller.close() }
+    }
+}
+
+/// Feeds the terminal view from a `TerminalStream` and sends what is
+/// typed back.
+@Observable
+final class TerminalController {
+    var status: String?
+    @ObservationIgnored weak var view: TerminalView?
+    @ObservationIgnored private var stream: TerminalStream?
+    @ObservationIgnored private var events: Task<Void, Never>?
+    @ObservationIgnored private var mode: TerminalMode = .watch
+    @ObservationIgnored private var size: (rows: UInt16, cols: UInt16) = (24, 80)
+
+    func open(core: any AppCoreProtocol, sessionId: String, mode: TerminalMode) {
+        close()
+        self.mode = mode
+        let (stream, continuation) = AsyncStream<TerminalEvent>.makeStream()
+        let listener = TerminalEvents(continuation)
+        do {
+            switch mode {
+            case .watch:
+                status = String(localized: "Connecting…")
+                self.stream = try core.openWatch(sessionId: sessionId, listener: listener)
+            case .attach:
+                status = String(localized: "Allow the attach on the Mac…")
+                self.stream = try core.openAttach(sessionId: sessionId, rows: size.rows, cols: size.cols, listener: listener)
+            }
+        } catch {
+            status = (error as? CoreError).map { "\($0)" } ?? error.localizedDescription
+            return
+        }
+        view?.resetToInitialState()
+        events = Task { [weak self] in
+            for await event in stream {
+                self?.receive(event)
+            }
+        }
+    }
+
+    func close() {
+        events?.cancel()
+        events = nil
+        stream?.close()
+        stream = nil
+    }
+
+    private func receive(_ event: TerminalEvent) {
+        guard let view else { return }
+        switch event {
+        case let .size(rows, cols):
+            // A watch shows the session at its own size.
+            status = nil
+            view.resize(cols: Int(cols), rows: Int(rows))
+        case let .screen(bytes):
+            status = nil
+            view.resetToInitialState()
+            view.feed(byteArray: bytes[...])
+        case let .output(bytes):
+            status = nil
+            view.feed(byteArray: bytes[...])
+        case let .end(error):
+            status = error ?? String(localized: "The terminal closed.")
+        }
+    }
+
+    /// Keys typed into the view or on the key bar (attached only).
+    func send(_ bytes: [UInt8]) {
+        guard mode == .attach else { return }
+        _ = stream?.sendKeys(bytes: Data(bytes))
+    }
+
+    /// The view's size changed: the attached session follows it.
+    func resized(cols: Int, rows: Int) {
+        guard cols > 0, rows > 0 else { return }
+        size = (UInt16(clamping: rows), UInt16(clamping: cols))
+        if mode == .attach { _ = stream?.resize(rows: size.rows, cols: size.cols) }
+    }
+}
+
+nonisolated enum TerminalEvent: Sendable {
+    case size(UInt16, UInt16)
+    case screen([UInt8])
+    case output([UInt8])
+    case end(String?)
+}
+
+nonisolated final class TerminalEvents: TerminalListener {
+    private let continuation: AsyncStream<TerminalEvent>.Continuation
+
+    init(_ continuation: AsyncStream<TerminalEvent>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func onSize(rows: UInt16, cols: UInt16) { continuation.yield(.size(rows, cols)) }
+    func onScreen(bytes: Data) { continuation.yield(.screen([UInt8](bytes))) }
+    func onOutput(bytes: Data) { continuation.yield(.output([UInt8](bytes))) }
+    func onEnd(error: String?) {
+        continuation.yield(.end(error))
+        continuation.finish()
+    }
+}
+
+/// SwiftTerm's view, with pinch to change the font size.
+struct TerminalRepresentable: UIViewRepresentable {
+    let controller: TerminalController
+
+    func makeCoordinator() -> Coordinator { Coordinator(controller: controller) }
+
+    func makeUIView(context: Context) -> TerminalView {
+        let view = TerminalView(frame: .zero, font: UIFont.monospacedSystemFont(ofSize: Coordinator.defaultSize, weight: .regular))
+        view.terminalDelegate = context.coordinator
+        view.nativeBackgroundColor = .black
+        view.nativeForegroundColor = .white
+        view.optionAsMetaKey = true
+        // The key bar below the view replaces SwiftTerm's own accessory.
+        view.inputAccessoryView = nil
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinched(_:)))
+        view.addGestureRecognizer(pinch)
+        controller.view = view
+        return view
+    }
+
+    func updateUIView(_: TerminalView, context _: Context) {}
+
+    final class Coordinator: NSObject, TerminalViewDelegate {
+        static let defaultSize: CGFloat = 12
+        let controller: TerminalController
+        private var startSize: CGFloat = defaultSize
+
+        init(controller: TerminalController) {
+            self.controller = controller
+        }
+
+        @objc func pinched(_ pinch: UIPinchGestureRecognizer) {
+            guard let view = pinch.view as? TerminalView else { return }
+            if pinch.state == .began { startSize = view.font.pointSize }
+            let size = min(28, max(7, startSize * pinch.scale))
+            if abs(size - view.font.pointSize) >= 0.5 {
+                view.font = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+            }
+        }
+
+        func sizeChanged(source _: TerminalView, newCols: Int, newRows: Int) {
+            controller.resized(cols: newCols, rows: newRows)
+        }
+
+        func send(source _: TerminalView, data: ArraySlice<UInt8>) {
+            controller.send(Array(data))
+        }
+
+        func setTerminalTitle(source _: TerminalView, title _: String) {}
+        func hostCurrentDirectoryUpdate(source _: TerminalView, directory _: String?) {}
+        func scrolled(source _: TerminalView, position _: Double) {}
+        func requestOpenLink(source _: TerminalView, link: String, params _: [String: String]) {
+            guard let url = URL(string: link), ["http", "https"].contains(url.scheme ?? "") else { return }
+            UIApplication.shared.open(url)
+        }
+        func bell(source _: TerminalView) {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        func clipboardCopy(source _: TerminalView, content: Data) {
+            UIPasteboard.general.string = String(data: content, encoding: .utf8)
+        }
+        func clipboardRead(source _: TerminalView) -> Data? { nil }
+        func iTermContent(source _: TerminalView, content _: ArraySlice<UInt8>) {}
+        func rangeChanged(source _: TerminalView, startY _: Int, endY _: Int) {}
+    }
+}
+
+/// The keys a phone's keyboard lacks: Esc, Tab, Ctrl (sticky, for the
+/// next key), the arrows, Ctrl-C, and Ctrl-] (which detaches on the Mac).
+struct KeyBar: View {
+    let send: ([UInt8]) -> Void
+    @State private var control = false
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                key("esc") { send([0x1B]) }
+                key("tab") { send([0x09]) }
+                Button { control.toggle() } label: {
+                    Text("ctrl").font(.footnote.monospaced())
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(control ? Color.accentColor : Color.secondary.opacity(0.2), in: .rect(cornerRadius: 6))
+                        .foregroundStyle(control ? .white : .primary)
+                }
+                .accessibilityLabel(String(localized: "Control"))
+                ForEach([("←", "D"), ("↑", "A"), ("↓", "B"), ("→", "C")], id: \.0) { label, code in
+                    key(label) { send([0x1B, 0x5B, Character(code).asciiValue!]) }
+                }
+                key("^C") { send([0x03]) }
+                key("^]") { send([0x1D]) }
+                ForEach(["|", "~", "/", "-", "_"], id: \.self) { ch in
+                    key(ch) { type(Array(ch.utf8)) }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+        .background(.bar)
+    }
+
+    private func key(_ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(.footnote.monospaced())
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.2), in: .rect(cornerRadius: 6))
+        }
+        .foregroundStyle(.primary)
+    }
+
+    /// A printable key, as Ctrl plus it when Ctrl is held.
+    private func type(_ bytes: [UInt8]) {
+        if control, let b = bytes.first {
+            send([b & 0x1F])
+            control = false
+        } else {
+            send(bytes)
+        }
+    }
+}

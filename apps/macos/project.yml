@@ -68,6 +68,8 @@ targets:
       - path: ../shared/web
         type: group
         buildPhase: resources
+      # Swift shared with the iOS app (Foundation and SenateCore only).
+      - path: ../shared/swift
     info:
       path: Senate/Info.plist
       properties:

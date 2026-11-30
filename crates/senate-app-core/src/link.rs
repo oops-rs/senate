@@ -181,7 +181,7 @@ impl Link {
             | Request::ConferenceAdjourn { .. } => WRITE_TIMEOUT,
             // It waits for the agent's checkpoint (90 s at most).
             Request::Pause { .. } => PAUSE_TIMEOUT,
-            Request::EnsureSecretary => SPAWN_TIMEOUT,
+            Request::EnsureSecretary | Request::Spawn { .. } => SPAWN_TIMEOUT,
             _ => READ_TIMEOUT,
         };
         if senate_bridge::app_confirmation::required(request) {

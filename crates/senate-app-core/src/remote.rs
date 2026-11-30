@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use senate_bridge::Paths;
+use senate_bridge::ipc::{HostedRuntime, Request, SpawnProfile, SpawnReply};
 use senate_bridge::remote::{self, Credentials, viewer};
 use senate_core::Name;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -371,6 +372,123 @@ impl AppCore {
             task: Mutex::new(Some(task)),
         }))
     }
+}
+
+/// A launch profile from the Mac's `senate.toml` (`[profiles.<name>]`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LaunchProfileView {
+    pub name: String,
+    /// `claude`, `codex` or `agy`.
+    pub runtime: String,
+    pub model: Option<String>,
+    pub note: String,
+}
+
+/// A session just started.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SpawnedSession {
+    pub session_id: String,
+    pub senator: String,
+    pub committee: String,
+    pub display_name: Option<String>,
+    pub model_warning: Option<String>,
+}
+
+#[uniffi::export]
+impl AppCore {
+    /// The launch profiles the daemon's machine has.
+    pub async fn launch_profiles(&self) -> Result<Vec<LaunchProfileView>, CoreError> {
+        let profiles: std::collections::BTreeMap<String, senate_bridge::config::LaunchProfile> =
+            self.on_runtime(|driver| async move { driver.read(&Request::Profiles).await })
+                .await?;
+        Ok(profiles
+            .into_iter()
+            .map(|(name, profile)| LaunchProfileView {
+                name,
+                runtime: runtime_name(profile.runtime),
+                model: profile.model.model,
+                note: profile.note,
+            })
+            .collect())
+    }
+
+    /// Start a hosted session on `committee` in `cwd` (a directory on the
+    /// daemon's machine), as the person: with a launch `profile`, or a
+    /// `runtime` (`claude`, `codex`, `agy`), and optionally an `alias` and a
+    /// first `prompt`. It may take as long as the runtime takes to start.
+    pub async fn spawn_session(
+        &self,
+        committee: String,
+        profile: Option<String>,
+        runtime: Option<String>,
+        cwd: String,
+        alias: Option<String>,
+        prompt: Option<String>,
+    ) -> Result<SpawnedSession, CoreError> {
+        let committee = self.committee_id(&committee)?;
+        let runtime = runtime
+            .filter(|r| !r.trim().is_empty())
+            .map(|r| {
+                serde_json::from_value::<HostedRuntime>(serde_json::Value::String(r.clone()))
+                    .map_err(|_| CoreError::Invalid {
+                        message: format!("runtime {r:?}: claude, codex or agy"),
+                    })
+            })
+            .transpose()?;
+        let alias = alias
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| {
+                a.trim().parse().map_err(|e| CoreError::Invalid {
+                    message: format!("alias {a:?}: {e}"),
+                })
+            })
+            .transpose()?;
+        let cwd = cwd.trim().to_string();
+        if cwd.is_empty() {
+            return Err(CoreError::Invalid {
+                message: "a working directory on the Mac".into(),
+            });
+        }
+        let request = Request::Spawn {
+            attempt_id: None,
+            session: Default::default(),
+            runtime,
+            profile: profile
+                .filter(|p| !p.trim().is_empty())
+                .map(|name| SpawnProfile {
+                    name,
+                    runtime: None,
+                }),
+            committee,
+            chair: false,
+            secretary: false,
+            alias,
+            cwd: cwd.into(),
+            prompt: prompt.filter(|p| !p.trim().is_empty()),
+            model: Default::default(),
+        };
+        let reply: SpawnReply = self
+            .on_runtime(move |driver| async move {
+                let reply = driver.read(&request).await?;
+                driver.refresh(crate::model::Refresh::Sessions).await;
+                Ok(reply)
+            })
+            .await?;
+        Ok(SpawnedSession {
+            session_id: reply.session_id,
+            senator: reply.senator.to_string(),
+            committee: reply.committee.to_string(),
+            display_name: reply.display_name,
+            model_warning: reply.model_warning,
+        })
+    }
+}
+
+fn runtime_name(runtime: HostedRuntime) -> String {
+    serde_json::to_value(runtime)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 impl AppCore {

@@ -105,6 +105,14 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
 
     // A paired device's core only; this one is the Mac's own.
     func isRemote() -> Bool { false }
+    func askSession(sessionId: String, body: String) async throws -> SentNote {
+        try record("ask \(sessionId) \(body)")
+        return SentNote(committee: "refund-v2", seq: 1)
+    }
+    func launchProfiles() async throws -> [LaunchProfileView] { [] }
+    func spawnSession(committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?) async throws -> SpawnedSession {
+        throw CoreError.Invalid(message: "local core")
+    }
     func updateEndpoint(at: String) throws -> Bool { false }
     func restartConnection() {}
     func openWatch(sessionId: String, listener: TerminalListener) throws -> TerminalStream {
