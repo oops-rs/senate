@@ -101,6 +101,8 @@ x group include SenateCore.xcframework --group Generated --target SenateCore --p
 set_settings --target SenateCore <<SETTINGS
 PRODUCT_BUNDLE_IDENTIFIER dev.senate.ios.core
 SKIP_INSTALL YES
+DYLIB_INSTALL_NAME_BASE @rpath
+LD_RUNPATH_SEARCH_PATHS \$(inherited) @executable_path/Frameworks @loader_path/Frameworks
 DEFINES_MODULE YES
 OTHER_LDFLAGS -liconv -framework Security -framework SystemConfiguration -framework CoreFoundation
 SETTINGS

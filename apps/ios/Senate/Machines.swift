@@ -121,7 +121,7 @@ final class MachineStore {
     }
 
     /// Forget a Mac and this device's key for it. Revoking the grant is
-    /// the Mac's (`senate remote revoke`).
+    /// the Mac's (`senate setup remote revoke`).
     func remove(_ id: String) {
         keychain.delete(id)
         machines.removeAll { $0.id == id }

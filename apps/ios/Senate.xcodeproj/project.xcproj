@@ -26,7 +26,7 @@
       "children": [
         {
           "path": "<PRODUCTS>/SenateCore.framework",
-          "id": "B725B9EB30BDE63F003594AC",
+          "id": "B7AD5B0630BDE89900E73ECB",
           "type": "wrapper.framework",
           "index": false,
           "target-membership": [
@@ -34,8 +34,8 @@
             { "build-phase": "Senate/copy/Embed Frameworks", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" },
           ],
         },
-        { "path": "<PRODUCTS>/Senate.app", "id": "B73EA5C830BDE647003BBB1E", "type": "wrapper.application", "index": false },
-        { "path": "<PRODUCTS>/SenateTests.xctest", "id": "B78ACECC30BDE65D00B50774", "type": "wrapper.cfbundle", "index": false },
+        { "path": "<PRODUCTS>/Senate.app", "id": "B7CC232130BDE8A200EFAB7C", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/SenateTests.xctest", "id": "B71F5ED130BDE8B90071EACB", "type": "wrapper.cfbundle", "index": false },
       ],
     }, {
       "kind": "group",
@@ -86,7 +86,7 @@
   "targets": [
     {
       "name": "RustCore",
-      "id": "B722519930BDE63E00E947BA",
+      "id": "B7A8B03A30BDE89800CF765B",
       "kind": "aggregate",
       "build-phases": [
         {
@@ -102,7 +102,7 @@
       ],
     }, {
       "name": "SenateCore",
-      "id": "B725B9EA30BDE63F003594AC",
+      "id": "B7AD5B0530BDE89900E73ECB",
       "product": "Products/SenateCore.framework",
       "product-type": "framework",
       "dependencies": [
@@ -114,7 +114,13 @@
       ],
       "build-settings": {
         "DEFINES_MODULE": "YES",
+        "DYLIB_INSTALL_NAME_BASE": "@rpath",
         "GENERATE_INFOPLIST_FILE": "YES",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "$(inherited)",
+          "@executable_path/Frameworks",
+          "@loader_path/Frameworks",
+        ],
         "OTHER_LDFLAGS": [
           "-liconv",
           "-framework",
@@ -130,7 +136,7 @@
       },
     }, {
       "name": "Senate",
-      "id": "B73EA5C730BDE647003BBB1E",
+      "id": "B7CC232030BDE8A200EFAB7C",
       "product": "Products/Senate.app",
       "product-type": "application",
       "dependencies": [
@@ -174,7 +180,7 @@
       },
     }, {
       "name": "SenateTests",
-      "id": "B78ACECB30BDE65D00B50774",
+      "id": "B71F5ED030BDE8B90071EACB",
       "product": "Products/SenateTests.xctest",
       "product-type": "bundle.unit-test",
       "dependencies": [

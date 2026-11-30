@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Senate on iPhone and iPad: the Senate app for a Mac paired over the
-/// local network (`senate remote pair --ios --qr` on the Mac).
+/// local network (`senate setup remote pair --ios --qr` on the Mac).
 @main
 struct SenateApp: App {
     @State private var machines = MachineStore()
@@ -19,6 +19,18 @@ struct SenateApp: App {
                 .environment(router)
                 .onOpenURL { router.open($0) }
                 .task {
+                    #if DEBUG
+                    // A live check's pairing: the code a test machine offers,
+                    // straight into the pairing sheet (and paired at once).
+                    if let code = ProcessInfo.processInfo.environment["SENATE_PAIR_CODE"] {
+                        router.pairingCode = code
+                        router.autoPair = ProcessInfo.processInfo.environment["SENATE_PAIR_AUTO"] == "1"
+                        router.pairing = true
+                    }
+                    if let link = ProcessInfo.processInfo.environment["SENATE_OPEN"], let url = URL(string: link) {
+                        router.open(url)
+                    }
+                    #endif
                     store.notifier?.requestAuthorization()
                     store.notifier?.opened = { router.open($0) }
                     if let machine = machines.selected { store.connect(machine) }

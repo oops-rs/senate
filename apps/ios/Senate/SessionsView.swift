@@ -13,7 +13,7 @@ struct SessionsView: View {
         Group {
             if let state = store.state, state.online {
                 List {
-                    ForEach(state.groups, id: \.title) { group in
+                    ForEach(state.groups.filter { !$0.sessions.isEmpty }, id: \.title) { group in
                         Section {
                             ForEach(group.sessions, id: \.sessionId) { line in
                                 NavigationLink(value: line.sessionId) { SessionRow(line: line) }
@@ -100,6 +100,7 @@ struct StatusDot: View {
 /// lifecycle and terminal.
 struct SessionDetailView: View {
     @Environment(CoreStore.self) private var store
+    @Environment(Router.self) private var router
     let sessionId: String
 
     @State private var timeline = TimelineModel()
@@ -115,6 +116,12 @@ struct SessionDetailView: View {
     var body: some View {
         ConversationView(timeline: timeline, committee: line?.committee)
             .ignoresSafeArea(edges: .bottom)
+            .overlay {
+                if let why = timeline.unavailable {
+                    ContentUnavailableView(String(localized: "No conversation to show"), systemImage: "text.bubble",
+                                           description: Text(why.isEmpty ? String(localized: "Senate cannot read this session's transcript.") : why))
+                }
+            }
             .safeAreaInset(edge: .top) {
                 if let hosted = line?.hosted, hosted.promptAnswerable {
                     PromptRow(session: hosted)
@@ -152,6 +159,12 @@ struct SessionDetailView: View {
                 await timeline.follow(sessionId, core: core)
             }
             .onDisappear { timeline.stop() }
+            .onAppear {
+                if router.session == sessionId, let mode = router.terminal {
+                    router.terminal = nil
+                    terminal = mode
+                }
+            }
             .sheet(item: $terminal) { mode in
                 TerminalSheet(sessionId: sessionId, title: line?.displayName ?? "", mode: mode)
             }

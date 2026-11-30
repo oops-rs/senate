@@ -879,3 +879,156 @@ async fn remote_agent_child() {
         );
     }
 }
+
+/// A paired-machine fixture for a live check of the iOS app on the
+/// simulator: an isolated daemon with its remote listener on loopback, a
+/// hosted session, and a pairing offer with the iOS grant (Speaker
+/// included) whose enrollment it approves itself. It writes the pairing
+/// code to `$SENATE_IOS_FIXTURE_DIR/code` and serves for
+/// `$SENATE_IOS_FIXTURE_SECS` (default 300) seconds.
+#[tokio::test]
+#[ignore = "a live check's machine; run by hand (apps/ios/README.md)"]
+async fn ios_fixture() {
+    let out = std::env::var("SENATE_IOS_FIXTURE_DIR").expect("SENATE_IOS_FIXTURE_DIR");
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child.args([
+        "--exact",
+        "remote_machines::ios_fixture_child",
+        "--ignored",
+        "--nocapture",
+    ]);
+    testenv::isolate_async(&mut child, temp.path());
+    child
+        .env("TMPDIR", temp.path())
+        .env("SENATE_IOS_FIXTURE_DIR", out)
+        .kill_on_drop(true);
+    assert!(child.status().await.unwrap().success());
+}
+
+#[tokio::test]
+#[ignore = "called by ios_fixture"]
+async fn ios_fixture_child() {
+    use base64::Engine;
+    assert!(std::env::var_os(testenv::CONFINE_ENV).is_some());
+    let out = std::path::PathBuf::from(std::env::var("SENATE_IOS_FIXTURE_DIR").unwrap());
+    let secs: u64 = std::env::var("SENATE_IOS_FIXTURE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let mut target = Harness::with_committees(&["refund-v2"]).await;
+    let project = target.workdir("project", None);
+    let program = target.dir.path().join("fixture");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf 'terminal fixture on the Mac\\r\\n'\n\
+         while IFS= read -r line; do printf 'got:%s\\r\\n' \"$line\"; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        target.paths.config(),
+        format!(
+            "[remote]\nexperimental = true\nlisten = \"127.0.0.1:0\"\n[companion]\nclaude_bin = {:?}\n",
+            program.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    target.start().await;
+    let enable: String = control(
+        &target,
+        Control::PrepareEnable {
+            listen: "127.0.0.1:0".parse().unwrap(),
+        },
+    )
+    .await;
+    admin(&target, &["enable", &enable], "enable");
+    target.stop().await;
+    target.daemon = Some(
+        start_with_host_binary(
+            DaemonOptions {
+                paths: target.paths.clone(),
+                config: target.config.clone(),
+                timing: fast_timing(),
+                desktop: target.desktop.clone(),
+            },
+            BIN.into(),
+        )
+        .await
+        .unwrap(),
+    );
+    let _: SpawnReply = request(
+        &target,
+        &Request::Spawn {
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Claude),
+            profile: None,
+            committee: committee(),
+            alias: Some(path("main")),
+            cwd: project,
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: Default::default(),
+        },
+    )
+    .await;
+    let code: String = control(
+        &target,
+        Control::Pair {
+            scopes: Scopes {
+                watch: true,
+                attach: true,
+                app_read: true,
+                app_control: true,
+                app_speaker: true,
+            },
+            valid_secs: 3600,
+        },
+    )
+    .await;
+    std::fs::write(
+        out.join("code"),
+        format!("{}{code}", senate_bridge::remote::PAIRING_LINK),
+    )
+    .unwrap();
+    println!("ios fixture: pairing code written; waiting for the device");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let enrolled = loop {
+        assert!(tokio::time::Instant::now() < deadline, "no device paired");
+        if let Ok(request) = ipc::request::<String>(
+            &target.socket(),
+            &Request::RemoteControl {
+                command: Control::PrepareEnroll,
+            },
+            WAIT,
+            WAIT,
+        )
+        .await
+        {
+            break request;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    // The administrator's step, with the comparison code computed here
+    // rather than read off the device.
+    let decoded: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&enrolled)
+            .unwrap(),
+    )
+    .unwrap();
+    let device: Device = serde_json::from_value(decoded["request"]["device"].clone()).unwrap();
+    let host_pin = decoded["request"]["policy"]["listener"]["host_pin"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let comparison = senate_remote_admin::comparison(&host_pin, &device).unwrap();
+    admin(&target, &["enroll", &enrolled], &comparison);
+    println!("ios fixture: paired {}", device.name);
+    std::fs::write(out.join("paired"), &device.name).unwrap();
+    tokio::time::sleep_until(deadline).await;
+    target.stop().await;
+}

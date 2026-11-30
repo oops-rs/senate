@@ -52,7 +52,7 @@ const MAX_REPLY: usize = crate::ipc::MAX_LINE + 4096;
 pub use senate_remote_admin::{Device, Scopes};
 
 /// The `senate://` link a phone's camera opens the app with: a pairing
-/// code, as `senate remote pair --qr` shows it.
+/// code, as `senate setup remote pair --qr` shows it.
 pub const PAIRING_LINK: &str = "senate://pair?code=";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

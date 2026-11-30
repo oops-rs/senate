@@ -2,7 +2,7 @@ import SenateCore
 import SwiftUI
 import UIKit
 
-/// Pairing with a Mac: scan the QR code `senate remote pair --ios --qr`
+/// Pairing with a Mac: scan the QR code `senate setup remote pair --ios --qr`
 /// shows there (or paste its code), then show the comparison code while
 /// the Mac's administrator types it there. The device's key is made here
 /// and kept in the keychain.
@@ -46,7 +46,7 @@ struct PairingView: View {
                 } header: {
                     Text("Pair with a Mac")
                 } footer: {
-                    Text("On the Mac, run senate remote pair --ios --qr (add --app-speaker for desk decisions and approvals). Both devices must be on the same network.")
+                    Text("On the Mac, run senate setup remote pair --ios --qr (add --app-speaker for desk decisions and approvals). Both devices must be on the same network.")
                 }
                 if let offer {
                     Section(String(localized: "The Mac")) {
@@ -81,8 +81,15 @@ struct PairingView: View {
             }
         }
         .onChange(of: code) { inspect() }
-        .onAppear {
-            if let initialCode, code.isEmpty { code = initialCode }
+        // A link opened (or scanned by the camera app) while this shows.
+        .task(id: router.pairingCode ?? initialCode) {
+            if let link = router.pairingCode ?? initialCode, code.isEmpty || link != code { code = link }
+        }
+        .task(id: offer?.hostPin) {
+            if router.autoPair, offer != nil, pairing == nil, comparison == nil {
+                router.autoPair = false
+                start()
+            }
         }
         .sheet(isPresented: $scanning) {
             NavigationStack {

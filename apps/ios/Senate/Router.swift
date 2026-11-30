@@ -21,12 +21,16 @@ final class Router {
     var section: Section = .inbox
     var thread: ThreadRef?
     var session: String?
+    /// The session's terminal to open with it (`?terminal=watch|attach`).
+    var terminal: TerminalMode?
     /// A pairing code from a scanned link, waiting for the pairing sheet.
     var pairingCode: String?
     var pairing = false
+    /// Pair with `pairingCode` without waiting for a tap (a live check).
+    var autoPair = false
 
     /// `senate://pair?code=…`, `senate://thread/<committee>/<root>`,
-    /// `senate://session/<id>`, `senate://approvals`.
+    /// `senate://session/<id>`, `senate://<section>` (`approvals`, …).
     func open(_ url: URL) {
         guard url.scheme?.lowercased() == "senate" else { return }
         let parts = url.pathComponents.filter { $0 != "/" }
@@ -42,8 +46,12 @@ final class Router {
             guard let id = parts.first else { return }
             section = .sessions
             session = id
-        case "approvals":
-            section = .approvals
+            terminal = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "terminal" }?.value.flatMap(TerminalMode.init(rawValue:))
+        case let host?:
+            // `senate://<section>`: inbox, sessions, docket, approvals, …
+            guard let target = Section(rawValue: host) else { return }
+            section = target
         default:
             return
         }

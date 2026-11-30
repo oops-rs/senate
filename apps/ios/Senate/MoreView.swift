@@ -261,7 +261,7 @@ struct MachinesView: View {
             } header: {
                 Text("On this network")
             } footer: {
-                Text("A Mac lists here while its remote listener is on. Pair it with senate remote pair --ios --qr there.")
+                Text("A Mac lists here while its remote listener is on. Pair it with senate setup remote pair --ios --qr there.")
             }
         }
         .navigationTitle(String(localized: "Macs"))

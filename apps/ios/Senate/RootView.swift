@@ -22,7 +22,8 @@ struct RootView: View {
                 TabShell()
             }
         }
-        .sheet(isPresented: $router.pairing) {
+        // With no Mac yet, pairing is the whole screen, not a sheet over it.
+        .sheet(isPresented: machines.machines.isEmpty ? .constant(false) : $router.pairing) {
             NavigationStack { PairingView(initialCode: router.pairingCode) }
         }
         .overlay(alignment: .top) { Banner() }

@@ -1,7 +1,7 @@
 //! The app on a phone or tablet: a paired Mac over the local network.
 //!
 //! Pairing ([`enroll_remote`]) makes a device key in memory and enrolls it
-//! with the pairing code the Mac shows (`senate remote pair --ios --qr`):
+//! with the pairing code the Mac shows (`senate setup remote pair --ios --qr`):
 //! the device shows a comparison code, the Mac's administrator types it
 //! there, and the app gets a [`RemoteConfig`] to keep in its keychain. A
 //! core made with [`AppCore::new_remote`] then reaches that Mac's daemon
