@@ -70,10 +70,10 @@ use super::IO_CHUNK;
 use super::vt::Vt;
 
 /// The host's greeting on the watch socket.
-const WATCHING: u8 = 1;
-const SIZE: u8 = 1;
-const OUTPUT: u8 = 2;
-const SCREEN: u8 = 3;
+pub(crate) const WATCHING: u8 = 1;
+pub(crate) const SIZE: u8 = 1;
+pub(crate) const OUTPUT: u8 = 2;
+pub(crate) const SCREEN: u8 = 3;
 /// The one frame a watcher sends: fit the session to rows × columns.
 const FIT: u8 = 1;
 /// The largest side a fit request is believed for.

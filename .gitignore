@@ -16,3 +16,6 @@ __pycache__/
 .grapha
 # The standalone `senate` package builds on its own.
 /shim/senate/target
+# The iOS app: scripts/build-core.sh and xcodebuild write these.
+/apps/ios/Generated/
+/apps/ios/build/

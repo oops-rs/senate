@@ -247,14 +247,50 @@ pub trait TimelineListener: Send + Sync {
 #[derive(uniffi::Object)]
 pub struct AppCore {
     paths: Paths,
+    /// Where the daemon is: this machine's socket, or a paired Mac.
+    pub(crate) link: Link,
     runtime: Mutex<Option<Runtime>>,
-    handle: Handle,
+    pub(crate) handle: Handle,
     locale: Mutex<Locale>,
     driver: OnceLock<Arc<Driver<ListenerSink>>>,
     /// The timeline watches running, by session id.
     watches: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     activity_watches: Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>,
     next_activity_watch: AtomicU64,
+}
+
+impl AppCore {
+    /// A core reaching the daemon through `link`. Starts the runtime;
+    /// connects nothing until [`AppCore::start`].
+    pub(crate) fn with_link(
+        paths: Paths,
+        link: Link,
+        language: Option<String>,
+    ) -> Result<Arc<Self>, CoreError> {
+        init_logging();
+        crate::perf::start();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("senate-core")
+            .enable_all()
+            .build()
+            .map_err(|e| CoreError::Setup {
+                message: format!("starting the runtime: {e}"),
+            })?;
+        let locale = locale_of(language.as_deref());
+        names::update(|n| n.locale = locale);
+        Ok(Arc::new(Self {
+            paths,
+            link,
+            handle: runtime.handle().clone(),
+            runtime: Mutex::new(Some(runtime)),
+            locale: Mutex::new(locale),
+            driver: OnceLock::new(),
+            watches: Mutex::default(),
+            activity_watches: Mutex::default(),
+            next_activity_watch: AtomicU64::new(1),
+        }))
+    }
 }
 
 #[uniffi::export]
@@ -270,34 +306,14 @@ impl AppCore {
         senate_home: Option<String>,
         language: Option<String>,
     ) -> Result<Arc<Self>, CoreError> {
-        init_logging();
-        crate::perf::start();
         let paths = match senate_home.filter(|h| !h.trim().is_empty()) {
             Some(home) => Paths::new(home),
             None => Paths::from_env().map_err(|e| CoreError::Setup {
                 message: e.to_string(),
             })?,
         };
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("senate-core")
-            .enable_all()
-            .build()
-            .map_err(|e| CoreError::Setup {
-                message: format!("starting the runtime: {e}"),
-            })?;
-        let locale = locale_of(language.as_deref());
-        names::update(|n| n.locale = locale);
-        Ok(Arc::new(Self {
-            paths,
-            handle: runtime.handle().clone(),
-            runtime: Mutex::new(Some(runtime)),
-            locale: Mutex::new(locale),
-            driver: OnceLock::new(),
-            watches: Mutex::default(),
-            activity_watches: Mutex::default(),
-            next_activity_watch: AtomicU64::new(1),
-        }))
+        let link = Link::new(paths.socket());
+        Self::with_link(paths, link, language)
     }
 
     /// The Senate home in use.
@@ -323,7 +339,7 @@ impl AppCore {
     /// follows within a moment.
     pub fn start(&self, listener: Arc<dyn CoreListener>) -> Result<(), CoreError> {
         let driver = Driver::new(
-            Link::new(self.paths.socket()),
+            self.link.clone(),
             ListenerSink::new(listener),
             Backoff::default(),
             self.locale(),
@@ -437,11 +453,22 @@ impl AppCore {
     /// Answer an approval request. The first answer wins across the TUI,
     /// the app and any chat platform; a late one fails with the daemon's
     /// reason.
-    pub async fn approve(&self, id: String, decision: ApprovalDecision) -> Result<(), CoreError> {
-        self.act(Action::Approve {
-            id,
-            decision: decision.into(),
-        })
+    /// `user_verified`: the person verified themselves on this device just
+    /// now (Face ID, Touch ID); a paired Mac needs it for this.
+    #[uniffi::method(default(user_verified = false))]
+    pub async fn approve(
+        &self,
+        id: String,
+        decision: ApprovalDecision,
+        user_verified: bool,
+    ) -> Result<(), CoreError> {
+        self.act_as(
+            user_verified,
+            Action::Approve {
+                id,
+                decision: decision.into(),
+            },
+        )
         .await
     }
 
@@ -535,6 +562,7 @@ impl AppCore {
 
     /// A missing reason forwards the item. A present reason refuses it.
     /// Kept for the app until it moves to [`Self::desk_decide`].
+    #[uniffi::method(default(user_verified = false))]
     pub async fn decide_desk_item(
         &self,
         committee: String,
@@ -542,17 +570,19 @@ impl AppCore {
         item_id: String,
         id: String,
         reason: Option<String>,
+        user_verified: bool,
     ) -> Result<DeskOutcomeView, CoreError> {
         let decision = reason.map_or(crate::reads::DeskChoice::Forward, |reason| {
             crate::reads::DeskChoice::Refuse { reason }
         });
-        self.desk_decide(committee, seq, item_id, id, decision)
+        self.desk_decide(committee, seq, item_id, id, decision, user_verified)
             .await
     }
 
     /// Decide a desk item: forward, refuse with a reason, answer as the
     /// Speaker, or close it ([`crate::reads::DeskChoice`]); what is allowed
-    /// is the item's `actions`.
+    /// is the item's `actions`. `user_verified` as for [`Self::approve`].
+    #[uniffi::method(default(user_verified = false))]
     pub async fn desk_decide(
         &self,
         committee: String,
@@ -560,6 +590,7 @@ impl AppCore {
         item_id: String,
         id: String,
         decision: crate::reads::DeskChoice,
+        user_verified: bool,
     ) -> Result<DeskOutcomeView, CoreError> {
         let committee = self.committee_id(&committee)?;
         let event_id = |value: &str| {
@@ -580,7 +611,7 @@ impl AppCore {
             decision,
         };
         let outcome: DeskOutcome = self
-            .on_runtime(move |driver| async move {
+            .on_runtime_as(user_verified, move |driver| async move {
                 let outcome = driver.read(&request).await?;
                 tokio::spawn(async move { driver.refresh_desk().await });
                 Ok(outcome)
@@ -602,18 +633,26 @@ impl AppCore {
     /// (none yet), resume it (paused) or restore it (its terminal ended).
     /// It may take as long as a spawn. Refused, with the daemon's message,
     /// when it was stopped on purpose or its seat is someone else's.
-    pub async fn ensure_secretary(&self) -> Result<SecretaryView, CoreError> {
+    #[uniffi::method(default(user_verified = false))]
+    pub async fn ensure_secretary(&self, user_verified: bool) -> Result<SecretaryView, CoreError> {
         let s: DefaultSecretary = self
-            .on_runtime(|driver| async move { driver.read(&Request::EnsureSecretary).await })
+            .on_runtime_as(user_verified, |driver| async move {
+                driver.read(&Request::EnsureSecretary).await
+            })
             .await?;
         Ok(s.into())
     }
 
     /// Enable or disable the local `[desk].unsafe_ignore_execution_auth` opt-in
     /// receiver bypass (enabling requires Touch ID / confirmed app call).
-    pub async fn set_unsafe_ignore_execution_auth(&self, enabled: bool) -> Result<bool, CoreError> {
+    #[uniffi::method(default(user_verified = false))]
+    pub async fn set_unsafe_ignore_execution_auth(
+        &self,
+        enabled: bool,
+        user_verified: bool,
+    ) -> Result<bool, CoreError> {
         let reply: senate_bridge::ipc::UnsafeModeReply = self
-            .on_runtime(move |driver| async move {
+            .on_runtime_as(user_verified, move |driver| async move {
                 let reply = driver.read(&Request::SetUnsafeMode { enabled }).await?;
                 tokio::spawn(async move { driver.refresh_status().await });
                 Ok(reply)
@@ -869,16 +908,21 @@ impl AppCore {
     /// always (`AllowForSession`) or deny. The daemon answers it as they
     /// would at the terminal and notes it in the committee log; it refuses
     /// a prompt it only saw on the screen, which is answered by attaching.
+    #[uniffi::method(default(user_verified = false))]
     pub async fn approve_session(
         &self,
         label: String,
         decision: ApprovalDecision,
+        user_verified: bool,
     ) -> Result<(), CoreError> {
         let senator = self.session_label(&label)?;
-        self.act(Action::ApproveSession {
-            senator,
-            decision: decision.into(),
-        })
+        self.act_as(
+            user_verified,
+            Action::ApproveSession {
+                senator,
+                decision: decision.into(),
+            },
+        )
         .await
     }
 
@@ -1300,6 +1344,10 @@ impl AppCore {
         self.driver.get().ok_or(CoreError::NotStarted)
     }
 
+    pub(crate) fn started(&self) -> Result<&Arc<Driver<ListenerSink>>, CoreError> {
+        self.driver()
+    }
+
     fn session_label(&self, label: &str) -> Result<AliasName, CoreError> {
         label.parse().map_err(|e| CoreError::Invalid {
             message: match self.locale() {
@@ -1355,9 +1403,17 @@ impl AppCore {
     }
 
     async fn act(&self, action: Action) -> Result<(), CoreError> {
-        self.on_runtime(move |driver| async move { driver.act(action).await })
-            .await
-            .map(drop)
+        self.act_as(false, action).await
+    }
+
+    /// [`Self::act`], the person having verified themselves on this device
+    /// or not ([`crate::link::USER_VERIFIED`]).
+    async fn act_as(&self, user_verified: bool, action: Action) -> Result<(), CoreError> {
+        self.on_runtime_as(user_verified, move |driver| async move {
+            driver.act(action).await
+        })
+        .await
+        .map(drop)
     }
 
     /// Run `op` with the driver on the core's runtime (the caller's
@@ -1368,10 +1424,25 @@ impl AppCore {
         F: FnOnce(Arc<Driver<ListenerSink>>) -> Fut,
         Fut: std::future::Future<Output = Result<T, Failure>> + Send + 'static,
     {
+        self.on_runtime_as(false, op).await
+    }
+
+    /// [`Self::on_runtime`], with the requests `op` makes marked as made
+    /// after the person verified themselves on this device, or not.
+    pub(crate) async fn on_runtime_as<T, F, Fut>(
+        &self,
+        user_verified: bool,
+        op: F,
+    ) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Driver<ListenerSink>>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, Failure>> + Send + 'static,
+    {
         let driver = Arc::clone(self.driver()?);
         let locale = self.locale();
         self.handle
-            .spawn(op(driver))
+            .spawn(crate::link::USER_VERIFIED.scope(user_verified, op(driver)))
             .await
             .map_err(|e| CoreError::Failed {
                 message: format!("the action did not finish: {e}"),

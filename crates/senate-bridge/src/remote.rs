@@ -8,9 +8,13 @@ mod app;
 mod audit;
 pub(crate) mod authority;
 mod bonjour;
+#[cfg(feature = "fake-proofs")]
+#[doc(hidden)]
+pub mod fake;
 mod limits;
 mod terminal;
 mod tls;
+pub mod viewer;
 
 use crate::fsmode::DirBuilderExt;
 use std::collections::BTreeMap;

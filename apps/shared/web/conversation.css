@@ -99,3 +99,15 @@ a, img { -webkit-user-drag: none; }
    under it fades out rather than being cut. */
 body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: 14px; z-index: 5; pointer-events: none;
   background: linear-gradient(var(--surface), transparent); }
+/* A phone or tablet: the page fills a narrow window edge to edge (inside
+   the safe area), and what is tapped is a finger's size. */
+@media (max-width: 600px) {
+  main { padding: 4px max(14px, env(safe-area-inset-right)) 16px max(14px, env(safe-area-inset-left)); }
+  .k-user > .typed { margin-left: 40px; }
+}
+@media (pointer: coarse) {
+  html { -webkit-text-size-adjust: 100%; }
+  .tool-head, .thinking-toggle { min-height: 36px; }
+  .code-head button { min-height: 32px; min-width: 44px; }
+  .senate { -webkit-tap-highlight-color: transparent; }
+}

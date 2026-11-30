@@ -126,13 +126,14 @@ async fn the_desk_action_returns_its_receipt_and_preserves_a_daemon_refusal() {
             full.event_id.clone(),
             id.clone(),
             None,
+            false,
         )
         .await
         .unwrap();
     assert_eq!(forwarded.seq, 75);
     assert!(forwarded.delivered);
     assert_eq!(
-        core.decide_desk_item(committee.clone(), 60, full.event_id, id, None)
+        core.decide_desk_item(committee.clone(), 60, full.event_id, id, None, false)
             .await
             .unwrap(),
         forwarded
@@ -147,6 +148,7 @@ async fn the_desk_action_returns_its_receipt_and_preserves_a_daemon_refusal() {
             failed_item.event_id.clone(),
             core.new_desk_action_id(),
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -161,6 +163,7 @@ async fn the_desk_action_returns_its_receipt_and_preserves_a_daemon_refusal() {
             failed_item.event_id,
             core.new_desk_action_id(),
             Some("Outside policy".into()),
+            false,
         )
         .await
         .unwrap();
@@ -208,6 +211,7 @@ async fn the_speaker_answers_or_closes_a_desk_item_through_one_choice() {
             item.event_id.clone(),
             id.clone(),
             answer.clone(),
+            false,
         )
         .await
         .unwrap();
@@ -215,9 +219,16 @@ async fn the_speaker_answers_or_closes_a_desk_item_through_one_choice() {
     assert_eq!(answered.seq, 77);
     assert!(!answered.delivered);
     assert_eq!(
-        core.desk_decide(committee.clone(), 63, item.event_id.clone(), id, answer)
-            .await
-            .unwrap(),
+        core.desk_decide(
+            committee.clone(),
+            63,
+            item.event_id.clone(),
+            id,
+            answer,
+            false
+        )
+        .await
+        .unwrap(),
         answered,
         "a retry with the same id is the same answer"
     );
@@ -234,6 +245,7 @@ async fn the_speaker_answers_or_closes_a_desk_item_through_one_choice() {
             DeskChoice::Close {
                 reason: Some("Settled in chat.".into()),
             },
+            false,
         )
         .await
         .unwrap();
@@ -338,12 +350,12 @@ async fn snapshots_and_actions_through_the_facade() {
     core.close("refund-v2".into(), 131).await.unwrap();
     until(&listener, "closed", |s| s.inbox.is_empty()).await;
 
-    core.approve("019a-thread:7".into(), ApprovalDecision::DenyAndStop)
+    core.approve("019a-thread:7".into(), ApprovalDecision::DenyAndStop, false)
         .await
         .unwrap();
     until(&listener, "approval gone", |s| s.approvals.is_empty()).await;
     let late = core
-        .approve("019a-thread:7".into(), ApprovalDecision::Allow)
+        .approve("019a-thread:7".into(), ApprovalDecision::Allow, false)
         .await
         .unwrap_err();
     assert!(
@@ -548,12 +560,16 @@ async fn hosted_sessions_show_their_waiting_prompt_and_stop_and_restore() {
     // The prompt is a permission prompt: the app may answer it, as the
     // person, through the daemon.
     assert!(lead.prompt_answerable);
-    core.approve_session("refund-v2::lead".into(), ApprovalDecision::AllowForSession)
-        .await
-        .unwrap();
+    core.approve_session(
+        "refund-v2::lead".into(),
+        ApprovalDecision::AllowForSession,
+        false,
+    )
+    .await
+    .unwrap();
     until(&listener, "answered", |s| s.counts.prompts == 0).await;
     assert!(matches!(
-        core.approve_session("refund-v2::lead".into(), ApprovalDecision::Deny).await,
+        core.approve_session("refund-v2::lead".into(), ApprovalDecision::Deny, false).await,
         Err(CoreError::Failed { message }) if message.contains("no permission prompt waiting")
     ));
     assert!(daemon.requests().iter().any(|r| matches!(
@@ -839,7 +855,7 @@ async fn the_default_secretary_is_read_then_ensured_and_a_stopped_one_refused() 
     );
 
     // Ensure: started, then seated where the sidebar finds it.
-    let started = core.ensure_secretary().await.unwrap();
+    let started = core.ensure_secretary(false).await.unwrap();
     assert_eq!(started.state, SecretaryState::Running);
     assert_eq!(started.action.as_deref(), Some("started"));
     assert_eq!(started.senator.as_deref(), Some(common::SECRETARY));
@@ -852,7 +868,11 @@ async fn the_default_secretary_is_read_then_ensured_and_a_stopped_one_refused() 
     })
     .await;
     assert_eq!(
-        core.ensure_secretary().await.unwrap().action.as_deref(),
+        core.ensure_secretary(false)
+            .await
+            .unwrap()
+            .action
+            .as_deref(),
         Some("already_running")
     );
     assert!(daemon.requests().contains(&Request::EnsureSecretary));
@@ -862,7 +882,7 @@ async fn the_default_secretary_is_read_then_ensured_and_a_stopped_one_refused() 
         &mut world.lock().unwrap(),
         senate_bridge::ipc::DefaultSecretaryState::Stopped,
     );
-    match core.ensure_secretary().await {
+    match core.ensure_secretary(false).await {
         Err(e) => assert!(
             e.to_string()
                 .contains("senate session restore office::secretary"),

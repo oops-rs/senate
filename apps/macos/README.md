@@ -313,7 +313,7 @@ SwiftUI views ─► CoreStore (@Observable, main actor) ─► AppCoreProtocol 
     asks for a block's HTML when the block comes near the viewport or in
     idle time, and gets either all of it or, for a growing code block,
     only its new lines. Rendering runs off the main thread, in order. The
-    page (`Web/conversation.html`, `conversation.css`, `style-senate.css`,
+    page (`../shared/web/conversation.html`, `conversation.css`, `style-senate.css`,
     `conversation.js`, 38 KB in all) draws rows, inserts blocks, holds
     what the reader looks at in place, copies, finds.
   - *Safety.* The page and its files come only from the app bundle,

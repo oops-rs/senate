@@ -69,7 +69,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
                             actions: actions, waitsOn: seq == 62 ? "Only the Speaker (wendell) can act on this" : nil)
     }
 
-    func deskDecide(committee: String, seq: UInt64, itemId: String, id: String, decision: DeskChoice) async throws -> DeskOutcomeView {
+    func deskDecide(committee: String, seq: UInt64, itemId: String, id: String, decision: DeskChoice, userVerified: Bool) async throws -> DeskOutcomeView {
         let word: String = switch decision {
         case .forward: "forward"
         case .forwardAndAuthorize: "forward-and-authorize"
@@ -92,21 +92,32 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
                                seq: kind == .answered ? 77 : kind == .closed ? 78 : 75, reason: nil)
     }
     func newDeskActionId() -> String { "desk-test-action" }
-    func setUnsafeIgnoreExecutionAuth(enabled: Bool) async throws -> Bool {
+    func setUnsafeIgnoreExecutionAuth(enabled: Bool, userVerified: Bool) async throws -> Bool {
         try record("set-unsafe \(enabled)")
         return enabled
     }
-    func decideDeskItem(committee: String, seq: UInt64, itemId: String, id: String, reason: String?) async throws -> DeskOutcomeView {
+    func decideDeskItem(committee: String, seq: UInt64, itemId: String, id: String, reason: String?, userVerified: Bool) async throws -> DeskOutcomeView {
         try record("desk-decide \(committee) \(seq) \(id) \(reason ?? "forward")")
         return DeskOutcomeView(kind: reason == nil ? .delivered : .refused, delivered: reason == nil,
                                destination: "payments::senator::ledger", destinationLabel: "ledger in payments",
                                committee: "payments", seq: 75, reason: nil)
     }
 
-    func approve(id: String, decision: ApprovalDecision) async throws {
+    // A paired device's core only; this one is the Mac's own.
+    func isRemote() -> Bool { false }
+    func updateEndpoint(at: String) throws -> Bool { false }
+    func restartConnection() {}
+    func openWatch(sessionId: String, listener: TerminalListener) throws -> TerminalStream {
+        throw CoreError.Invalid(message: "local core")
+    }
+    func openAttach(sessionId: String, rows: UInt16, cols: UInt16, listener: TerminalListener) throws -> TerminalStream {
+        throw CoreError.Invalid(message: "local core")
+    }
+
+    func approve(id: String, decision: ApprovalDecision, userVerified: Bool) async throws {
         try record("approve \(id) \(decision)")
     }
-    func approveSession(label: String, decision: ApprovalDecision) async throws {
+    func approveSession(label: String, decision: ApprovalDecision, userVerified: Bool) async throws {
         try record("approve-session \(label) \(decision)")
     }
     func resumeSession(label: String) async throws {
@@ -221,7 +232,7 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         cards.append(document)
     }
 
-    func ensureSecretary() async throws -> SecretaryView {
+    func ensureSecretary(userVerified: Bool) async throws -> SecretaryView {
         try record("ensure secretary")
         secretary.state = .running
         secretary.senator = "claude-secretary"

@@ -1,10 +1,16 @@
 //! The app's connection to the developer-machine daemon (`senated
-//! --machine`) over `bridge.sock`, and the [`Driver`] that keeps a [`Model`]
-//! current from it.
+//! --machine`), and the [`Driver`] that keeps a [`Model`] current from it.
 //!
-//! Requests use the bridge's own client ([`ipc::request`]). The `watch`
-//! stream is read here: the bridge's client reads one reply per request,
-//! and `watch` answers once and then keeps writing [`WatchEvent`] lines.
+//! A [`Link`] reaches the daemon one of two ways: its socket on this
+//! machine (`bridge.sock`), or a paired Mac over the local network (the
+//! remote listener's protocol v5, mutually authenticated TLS with pinned
+//! keys). Either way the requests and their replies are the bridge's IPC
+//! types, line for line: the Mac serves a paired device's request as the
+//! signed app's own, within the device's grant.
+//!
+//! Requests use the bridge's own clients ([`ipc::request`],
+//! [`remote::Client`]). The streams are read here: `watch` answers once and
+//! then keeps writing [`WatchEvent`] lines.
 //!
 //! Nothing here knows about a UI; the FFI facade (and the tests) are a
 //! [`Sink`].
@@ -20,11 +26,12 @@ use senate_bridge::ipc::{
     WatchEvent,
 };
 use senate_bridge::local::Stream as UnixStream;
+use senate_bridge::remote::{self, AppStream, Credentials};
 use senate_core::alias::KnownAliases;
 use senate_core::{CommitteeId, Locale, SenatorName};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::model::{Action, Effects, Failure, Model, Notice, Offline, ReadOf, Refresh, message};
 
@@ -47,21 +54,115 @@ const PAUSE_TIMEOUT: Duration = Duration::from_secs(senate_bridge::ipc::PAUSE_TI
 const SPAWN_TIMEOUT: Duration =
     Duration::from_secs(senate_bridge::host::REQUEST_TIMEOUT.as_secs() + 15);
 
-/// The daemon's socket.
+tokio::task_local! {
+    /// The person verified themselves on this device (Face ID, Touch ID)
+    /// for the request being made: a paired Mac serves a Speaker-level
+    /// request only so. The local daemon confirms on its own and ignores it.
+    pub static USER_VERIFIED: bool;
+}
+
+/// Where the daemon is.
 #[derive(Debug, Clone)]
-pub struct Link {
-    socket: PathBuf,
+pub enum Link {
+    /// Its socket on this machine.
+    Local(PathBuf),
+    /// A paired Mac over the network.
+    Remote(Arc<RemoteLink>),
+}
+
+/// A paired Mac: its client, whose address can change.
+pub struct RemoteLink {
+    client: Mutex<remote::Client>,
+}
+
+impl std::fmt::Debug for RemoteLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RemoteLink({})", self.client().at())
+    }
+}
+
+impl RemoteLink {
+    pub(crate) fn client(&self) -> remote::Client {
+        self.client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// A remote failure as the local client's: a refusal is the daemon's,
+/// a connection that fails is a daemon not running there.
+fn remote_error(at: std::net::SocketAddr, error: anyhow::Error) -> ClientError {
+    if let Some(refused) = error.downcast_ref::<remote::Refused>() {
+        return ClientError::Remote(ipc::IpcError::new("remote_refused", refused.0.clone()));
+    }
+    if error
+        .chain()
+        .any(|cause| cause.is::<tokio::time::error::Elapsed>())
+    {
+        return ClientError::Timeout;
+    }
+    if let Some(io) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        && matches!(
+            io.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::AddrNotAvailable
+        )
+    {
+        return ClientError::Connect {
+            path: PathBuf::from(at.to_string()),
+            source: std::io::Error::new(io.kind(), io.to_string()),
+        };
+    }
+    ClientError::Protocol(format!("{error:#}"))
 }
 
 impl Link {
+    /// The daemon's socket on this machine.
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self {
-            socket: socket.into(),
+        Self::Local(socket.into())
+    }
+
+    /// A paired Mac, with the keys the app keeps for it.
+    pub fn remote(credentials: &Credentials) -> anyhow::Result<Self> {
+        Ok(Self::Remote(Arc::new(RemoteLink {
+            client: Mutex::new(remote::Client::from_credentials(credentials)?),
+        })))
+    }
+
+    /// The local socket, for a local link.
+    pub fn socket(&self) -> Option<&Path> {
+        match self {
+            Self::Local(socket) => Some(socket),
+            Self::Remote(_) => None,
         }
     }
 
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    /// Where the daemon is, for a log line.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Local(socket) => socket.display().to_string(),
+            Self::Remote(remote) => remote.client().at().to_string(),
+        }
+    }
+
+    /// Reach a paired Mac at another address from now on (found again on
+    /// the network). Its pinned key still decides whether it is the one.
+    /// Nothing for a local link.
+    pub fn update_endpoint(&self, at: std::net::SocketAddr) -> bool {
+        let Self::Remote(remote) = self else {
+            return false;
+        };
+        let mut client = remote.client.lock().unwrap_or_else(|e| e.into_inner());
+        if client.at() == at {
+            return false;
+        }
+        *client = client.with_endpoint(at);
+        true
     }
 
     /// One request on a fresh connection.
@@ -86,7 +187,75 @@ impl Link {
         if senate_bridge::app_confirmation::required(request) {
             timeout += Duration::from_secs(65);
         }
-        ipc::request(&self.socket, request, CONNECT_TIMEOUT, timeout).await
+        match self {
+            Self::Local(socket) => ipc::request(socket, request, CONNECT_TIMEOUT, timeout).await,
+            Self::Remote(remote) => {
+                let client = remote.client();
+                let verified = USER_VERIFIED.try_with(|v| *v).unwrap_or(false);
+                let reply = client
+                    .app_call(request, verified, CONNECT_TIMEOUT + timeout)
+                    .await
+                    .map_err(|e| remote_error(client.at(), e))?;
+                match (reply.ok, reply.result, reply.error) {
+                    (true, result, _) => serde_json::from_value(result.unwrap_or(Value::Null))
+                        .map_err(|e| ClientError::Protocol(e.to_string())),
+                    (false, _, Some(e)) => Err(ClientError::Remote(e)),
+                    (false, _, None) => Err(ClientError::Protocol("error without detail".into())),
+                }
+            }
+        }
+    }
+
+    /// Open a stream: `request` on its own connection, whose lines follow.
+    async fn open(&self, request: &Request) -> Result<WatchStream, ClientError> {
+        let reader: Box<dyn AsyncRead + Send + Unpin> =
+            match self {
+                Self::Local(socket) => {
+                    let mut stream =
+                        match tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(socket))
+                            .await
+                        {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(source)) => {
+                                return Err(ClientError::Connect {
+                                    path: socket.clone(),
+                                    source,
+                                });
+                            }
+                            Err(_) => return Err(ClientError::Timeout),
+                        };
+                    // Through `request_line`, like every other request: the
+                    // daemon serves a stream only to a caller it can identify,
+                    // and that is where the app's proof is attached.
+                    let line = ipc::request_line(socket, request).await?;
+                    stream.write_all(&line).await?;
+                    Box::new(stream)
+                }
+                Self::Remote(remote) => {
+                    let stream = match request {
+                        Request::Watch { .. } => AppStream::Watch,
+                        Request::TimelineWatch { session_id, after } => AppStream::Timeline {
+                            session_id: session_id.clone(),
+                            after: *after,
+                        },
+                        Request::ActivityWatch { committees, after } => AppStream::Activity {
+                            committees: committees.clone(),
+                            after: after.clone(),
+                        },
+                        _ => return Err(ClientError::Protocol("not a stream".into())),
+                    };
+                    let client = remote.client();
+                    Box::new(
+                        client
+                            .app_stream(stream)
+                            .await
+                            .map_err(|e| remote_error(client.at(), e))?,
+                    )
+                }
+            };
+        Ok(WatchStream {
+            reader: BufReader::new(reader),
+        })
     }
 
     pub(crate) async fn session_drop(
@@ -95,7 +264,12 @@ impl Link {
         name: String,
         bytes: &[u8],
     ) -> Result<String, ClientError> {
-        ipc::IpcClient::connect(&self.socket, CONNECT_TIMEOUT)
+        let Self::Local(socket) = self else {
+            return Err(ClientError::Protocol(
+                "attachments are sent from the hosting Mac".into(),
+            ));
+        };
+        ipc::IpcClient::connect(socket, CONNECT_TIMEOUT)
             .await?
             .session_drop(session_id, name, bytes)
             .await
@@ -103,25 +277,7 @@ impl Link {
 
     /// Open a `watch` stream.
     pub async fn watch(&self) -> Result<WatchStream, ClientError> {
-        let stream =
-            match tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.socket)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(source)) => {
-                    return Err(ClientError::Connect {
-                        path: self.socket.clone(),
-                        source,
-                    });
-                }
-                Err(_) => return Err(ClientError::Timeout),
-            };
-        let mut stream = WatchStream {
-            reader: BufReader::new(stream),
-        };
-        // Through `request_line`, like every other request: the daemon serves
-        // a watch only to a caller it can identify, and that is where the
-        // app's proof is attached.
-        let line = ipc::request_line(&self.socket, &Request::Watch { app: true }).await?;
-        stream.reader.get_mut().write_all(&line).await?;
+        let mut stream = self.open(&Request::Watch { app: true }).await?;
         let first = tokio::time::timeout(READ_TIMEOUT, stream.line())
             .await
             .map_err(|_| ClientError::Timeout)??
@@ -145,29 +301,12 @@ impl Link {
         session_id: &str,
         after: u64,
     ) -> Result<TimelineStream, ClientError> {
-        let stream =
-            match tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.socket)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(source)) => {
-                    return Err(ClientError::Connect {
-                        path: self.socket.clone(),
-                        source,
-                    });
-                }
-                Err(_) => return Err(ClientError::Timeout),
-            };
-        let mut lines = WatchStream {
-            reader: BufReader::new(stream),
-        };
-        let line = ipc::request_line(
-            &self.socket,
-            &Request::TimelineWatch {
+        let mut lines = self
+            .open(&Request::TimelineWatch {
                 session_id: session_id.to_string(),
                 after,
-            },
-        )
-        .await?;
-        lines.reader.get_mut().write_all(&line).await?;
+            })
+            .await?;
         let first = tokio::time::timeout(READ_TIMEOUT, lines.line())
             .await
             .map_err(|_| ClientError::Timeout)??
@@ -192,18 +331,7 @@ impl Link {
         &self,
         request: &Request,
     ) -> Result<ActivityStream, ClientError> {
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.socket))
-            .await
-            .map_err(|_| ClientError::Timeout)?
-            .map_err(|source| ClientError::Connect {
-                path: self.socket.clone(),
-                source,
-            })?;
-        let mut lines = WatchStream {
-            reader: BufReader::new(stream),
-        };
-        let line = ipc::request_line(&self.socket, request).await?;
-        lines.reader.get_mut().write_all(&line).await?;
+        let mut lines = self.open(request).await?;
         let first = tokio::time::timeout(READ_TIMEOUT, lines.line())
             .await
             .map_err(|_| ClientError::Timeout)??
@@ -273,7 +401,7 @@ impl TimelineStream {
 
 /// An open `watch` connection.
 pub struct WatchStream {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
 }
 
 impl WatchStream {
@@ -361,6 +489,10 @@ pub struct Driver<S: Sink> {
     link: Link,
     /// Cuts a reconnect's wait short ([`Driver::reconnect_now`]).
     wake: tokio::sync::Notify,
+    /// Drops the stream and connects again at once ([`Driver::restart`]):
+    /// each restart's number, and the wake for a stream being read.
+    restarts: std::sync::atomic::AtomicU64,
+    restart: tokio::sync::Notify,
     /// When the aliases were last read.
     aliases_read: Mutex<Option<Instant>>,
     model: Mutex<Model>,
@@ -391,6 +523,8 @@ impl<S: Sink> Driver<S> {
         Arc::new(Self {
             link,
             wake: tokio::sync::Notify::new(),
+            restarts: std::sync::atomic::AtomicU64::new(0),
+            restart: tokio::sync::Notify::new(),
             aliases_read: Mutex::new(None),
             model: Mutex::new(Model::new(locale)),
             sink,
@@ -421,6 +555,16 @@ impl<S: Sink> Driver<S> {
     /// While offline, try to connect now instead of after the current wait.
     /// Does nothing while connected.
     pub fn reconnect_now(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Drop the stream, if any, and connect again now: the daemon moved
+    /// (a paired Mac's new address), or the connection may be dead without
+    /// a word (a phone back from the background).
+    pub fn restart(&self) {
+        self.restarts
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.restart.notify_waiters();
         self.wake.notify_one();
     }
 
@@ -486,13 +630,22 @@ impl<S: Sink> Driver<S> {
             match self.link.watch().await {
                 Ok(mut stream) => {
                     delay = self.backoff.min;
-                    tracing::info!("watching the daemon on {}", self.link.socket.display());
+                    tracing::info!("watching the daemon on {}", self.link.describe());
                     self.model().connected();
                     // A restarted daemon may serve other names.
                     *self.aliases_read.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     self.changed();
+                    let epoch = self.restarts.load(std::sync::atomic::Ordering::Acquire);
                     let reason = loop {
-                        match stream.next().await {
+                        let restarted = self.restart.notified();
+                        if self.restarts.load(std::sync::atomic::Ordering::Acquire) != epoch {
+                            break Offline::Closed;
+                        }
+                        let next = tokio::select! {
+                            next = stream.next() => next,
+                            () = restarted => break Offline::Closed,
+                        };
+                        match next {
                             Ok(Some(event)) => {
                                 let fx = self.model().apply(event);
                                 // A line that only says what to read again

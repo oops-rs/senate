@@ -93,11 +93,11 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const IO_CHUNK: usize = 8192;
 /// The host's greeting. A host from before terminal colours greets with
 /// [`ATTACHED_PLAIN`] and takes only resize and key frames.
-const ATTACHED: u8 = 2;
+pub(crate) const ATTACHED: u8 = 2;
 /// The viewer uses its main screen and sends its size before the snapshot.
-const ATTACHED_NATIVE: u8 = 3;
-const ATTACHED_PLAIN: u8 = 1;
-const BUSY: u8 = 0;
+pub(crate) const ATTACHED_NATIVE: u8 = 3;
+pub(crate) const ATTACHED_PLAIN: u8 = 1;
+pub(crate) const BUSY: u8 = 0;
 pub(crate) const RESIZE: u8 = 1;
 pub(crate) const KEYS: u8 = 2;
 /// What the viewer's terminal says about its colours, as JSON.

@@ -50,6 +50,7 @@ pub mod names;
 pub mod oslog;
 pub mod perf;
 pub mod reads;
+pub mod remote;
 pub mod scene;
 pub mod state;
 pub mod stats;
@@ -65,6 +66,10 @@ pub use ffi::{
 pub use reads::{
     ConferenceDetailView, DeskAction, DeskChoice, DeskItemView, DeskOutcomeKind, DeskOutcomeView,
     StatusLine, StatusLink, StatusStep, ThreadEvent, ThreadView,
+};
+pub use remote::{
+    EnrollListener, EnrolledDevice, PairingOfferView, RemoteConfig, RemoteScopes, TerminalListener,
+    TerminalStream, enroll_remote, parse_offer_code,
 };
 pub use state::{
     AgentInfo, AppState, ApprovalRequest, ArtifactItem, ChairLine, ChildLine, ChildSeatLine,

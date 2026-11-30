@@ -1,0 +1,386 @@
+//! The app on a phone or tablet: a paired Mac over the local network.
+//!
+//! Pairing ([`enroll_remote`]) makes a device key in memory and enrolls it
+//! with the pairing code the Mac shows (`senate remote pair --ios --qr`):
+//! the device shows a comparison code, the Mac's administrator types it
+//! there, and the app gets a [`RemoteConfig`] to keep in its keychain. A
+//! core made with [`AppCore::new_remote`] then reaches that Mac's daemon
+//! through its remote listener, with the same calls as on the Mac itself,
+//! within the grant the device was given. [`AppCore::update_endpoint`]
+//! follows the Mac to a new address found on Bonjour.
+//!
+//! The terminal of a hosted session is a [`TerminalStream`]: watched
+//! (frames of the session's own screen) or attached (keys and size from
+//! the device, output to draw), its bytes for the app's terminal view.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use senate_bridge::Paths;
+use senate_bridge::remote::{self, Credentials, viewer};
+use senate_core::Name;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use crate::ffi::{AppCore, CoreError};
+use crate::link::Link;
+
+/// A paired Mac, as the app keeps it: where it listens, its pinned
+/// certificate, and this device's certificate and key (base64url DER).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteConfig {
+    /// `address:port`.
+    pub at: String,
+    pub host: String,
+    pub cert: String,
+    pub key: String,
+}
+
+impl RemoteConfig {
+    fn credentials(&self) -> Result<Credentials, CoreError> {
+        Ok(Credentials {
+            at: endpoint(&self.at)?,
+            host: self.host.clone(),
+            cert: self.cert.clone(),
+            key: self.key.clone(),
+        })
+    }
+}
+
+impl From<Credentials> for RemoteConfig {
+    fn from(c: Credentials) -> Self {
+        Self {
+            at: c.at.to_string(),
+            host: c.host,
+            cert: c.cert,
+            key: c.key,
+        }
+    }
+}
+
+fn endpoint(at: &str) -> Result<SocketAddr, CoreError> {
+    at.trim().parse().map_err(|e| CoreError::Invalid {
+        message: format!("address {at:?}: {e}"),
+    })
+}
+
+fn failed(error: impl std::fmt::Display) -> CoreError {
+    CoreError::Failed {
+        message: error.to_string(),
+    }
+}
+
+/// What a pairing code offers, before pairing.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PairingOfferView {
+    /// The Mac's listener, `address:port`.
+    pub at: String,
+    /// Its key pin (64 hex digits); Bonjour names the first 16.
+    pub host_pin: String,
+}
+
+/// What a device was granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteScopes {
+    pub watch: bool,
+    pub attach: bool,
+    pub app_read: bool,
+    pub app_control: bool,
+    pub app_speaker: bool,
+}
+
+impl From<remote::Scopes> for RemoteScopes {
+    fn from(s: remote::Scopes) -> Self {
+        Self {
+            watch: s.watch,
+            attach: s.attach,
+            app_read: s.app_read,
+            app_control: s.app_control,
+            app_speaker: s.app_speaker,
+        }
+    }
+}
+
+/// A finished pairing: what to keep, and what the Mac granted.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EnrolledDevice {
+    pub config: RemoteConfig,
+    /// This device's id on the Mac (its key pin).
+    pub device_id: String,
+    pub name: String,
+    pub host_pin: String,
+    /// When the grant ends, Unix seconds.
+    pub expires: i64,
+    pub scopes: RemoteScopes,
+}
+
+/// Told the comparison code to show while pairing waits for the Mac.
+#[uniffi::export(foreign)]
+pub trait EnrollListener: Send + Sync {
+    /// Show `code` (`XXXX-XXXX-…`); the Mac's administrator types it there.
+    /// `scopes` is what the Mac proposes to grant.
+    fn on_comparison(&self, code: String, scopes: RemoteScopes, expires: i64);
+}
+
+/// A runtime for what runs before there is a core: pairing.
+fn pairing_runtime() -> Result<&'static tokio::runtime::Runtime, CoreError> {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("senate-pairing")
+        .enable_all()
+        .build()
+        .map_err(|e| CoreError::Setup {
+            message: format!("starting the runtime: {e}"),
+        })?;
+    Ok(RUNTIME.get_or_init(|| runtime))
+}
+
+/// Read a pairing code, bare or as a `senate://pair?code=` link.
+#[uniffi::export]
+pub fn parse_offer_code(code: String) -> Result<PairingOfferView, CoreError> {
+    let offer = remote::inspect_pairing_code(&code).map_err(|e| CoreError::Invalid {
+        message: format!("{e:#}"),
+    })?;
+    Ok(PairingOfferView {
+        at: offer.at.to_string(),
+        host_pin: offer.host_pin,
+    })
+}
+
+/// Pair this device with the Mac a pairing code offers, as `device_name`
+/// (lowercase letters, digits and `-`). Returns once the Mac's
+/// administrator confirmed the comparison code (two minutes at most).
+#[uniffi::export]
+pub async fn enroll_remote(
+    code: String,
+    device_name: String,
+    listener: Arc<dyn EnrollListener>,
+) -> Result<EnrolledDevice, CoreError> {
+    let name = Name::new(&device_name).map_err(|e| CoreError::Invalid {
+        message: format!("device name {device_name:?}: {e}"),
+    })?;
+    let task = pairing_runtime()?.spawn(async move {
+        remote::enroll(&code, name, move |comparison, proposed| {
+            listener.on_comparison(
+                comparison.to_string(),
+                proposed.scopes.into(),
+                proposed.expires,
+            );
+        })
+        .await
+    });
+    let (device, credentials) = task
+        .await
+        .map_err(failed)?
+        .map_err(|e| failed(format!("{e:#}")))?;
+    Ok(EnrolledDevice {
+        host_pin: credentials.host_pin().map_err(failed)?,
+        device_id: device.id,
+        name: device.name,
+        expires: device.expires,
+        scopes: device.scopes.into(),
+        config: credentials.into(),
+    })
+}
+
+/// Hears a terminal stream, on the core's threads.
+#[uniffi::export(foreign)]
+pub trait TerminalListener: Send + Sync {
+    /// The session's terminal is `rows` × `cols` now (a watch): draw the
+    /// screen that follows at this size.
+    fn on_size(&self, rows: u16, cols: u16);
+    /// Forget what is shown: these bytes paint the whole screen.
+    fn on_screen(&self, bytes: Vec<u8>);
+    /// What the session wrote next.
+    fn on_output(&self, bytes: Vec<u8>);
+    /// The stream ended: closed, or failed (`error`, in English).
+    fn on_end(&self, error: Option<String>);
+}
+
+/// An open terminal of a hosted session on a paired Mac. Dropping or
+/// closing it ends the stream.
+#[derive(uniffi::Object)]
+pub struct TerminalStream {
+    interactive: bool,
+    input: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[uniffi::export]
+impl TerminalStream {
+    /// Attached (keys reach the session), not only watching.
+    pub fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    /// Type `bytes` into the session; false when watching or ended.
+    pub fn send_keys(&self, bytes: Vec<u8>) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|input| input.send(viewer::keys(&bytes)).is_ok())
+    }
+
+    /// Size the session's terminal to the view (attached only).
+    pub fn resize(&self, rows: u16, cols: u16) -> bool {
+        self.input.as_ref().is_some_and(|input| {
+            rows > 0 && cols > 0 && input.send(viewer::resize(rows, cols)).is_ok()
+        })
+    }
+
+    /// End the stream.
+    pub fn close(&self) {
+        if let Some(task) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for TerminalStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[uniffi::export]
+impl AppCore {
+    /// A core for a paired Mac (from [`enroll_remote`], kept by the app).
+    /// `language` as for [`AppCore::new`]. Connects nothing until
+    /// [`AppCore::start`].
+    #[uniffi::constructor]
+    pub fn new_remote(
+        config: RemoteConfig,
+        language: Option<String>,
+    ) -> Result<Arc<Self>, CoreError> {
+        let link = Link::remote(&config.credentials()?).map_err(|e| CoreError::Setup {
+            message: format!("{e:#}"),
+        })?;
+        // Nothing reads a Senate home on this device.
+        let paths = Paths::new(std::env::temp_dir().join("senate"));
+        Self::with_link(paths, link, language)
+    }
+
+    /// Whether this core reaches a paired Mac over the network.
+    pub fn is_remote(&self) -> bool {
+        matches!(self.link, Link::Remote(_))
+    }
+
+    /// Reach the paired Mac at `at` (`address:port`) from now on, found
+    /// again on the network; reconnects at once when it changed. Its
+    /// pinned key still decides whether it is the one.
+    pub fn update_endpoint(&self, at: String) -> Result<bool, CoreError> {
+        let changed = self.link.update_endpoint(endpoint(&at)?);
+        if changed {
+            self.restart_connection();
+        }
+        Ok(changed)
+    }
+
+    /// Drop the connection and make it again now, reading everything
+    /// afresh: after the app comes back to the foreground, when the
+    /// connection may have died without a word.
+    pub fn restart_connection(&self) {
+        if let Ok(driver) = self.started() {
+            driver.restart();
+        }
+    }
+
+    /// Watch a hosted session's terminal on the paired Mac.
+    pub fn open_watch(
+        &self,
+        session_id: String,
+        listener: Arc<dyn TerminalListener>,
+    ) -> Result<Arc<TerminalStream>, CoreError> {
+        let client = self.remote_client()?;
+        let task = self.handle.spawn(async move {
+            let result = async {
+                let mut stream = BufReader::new(client.stream(session_id, false).await?);
+                viewer::watching(&mut stream).await?;
+                while let Some(frame) = viewer::next_frame(&mut stream).await? {
+                    match frame {
+                        viewer::Frame::Size { rows, cols } => listener.on_size(rows, cols),
+                        viewer::Frame::Screen(bytes) => listener.on_screen(bytes),
+                        viewer::Frame::Output(bytes) => listener.on_output(bytes),
+                    }
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            listener.on_end(result.err().map(|e| format!("{e:#}")));
+        });
+        Ok(Arc::new(TerminalStream {
+            interactive: false,
+            input: None,
+            task: Mutex::new(Some(task)),
+        }))
+    }
+
+    /// Attach to a hosted session's terminal on the paired Mac, sized
+    /// `rows` × `cols`. The Mac asks its person to allow it first (it may
+    /// take a minute); someone else attached ends it at once.
+    pub fn open_attach(
+        &self,
+        session_id: String,
+        rows: u16,
+        cols: u16,
+        listener: Arc<dyn TerminalListener>,
+    ) -> Result<Arc<TerminalStream>, CoreError> {
+        let client = self.remote_client()?;
+        let (input, mut keys) = mpsc::unbounded_channel::<Vec<u8>>();
+        let task = self.handle.spawn(async move {
+            let result = async {
+                let stream = client.stream(session_id, true).await?;
+                let (mut screen, mut out) = tokio::io::split(stream);
+                if viewer::attached(&mut screen).await? == viewer::Attached::Busy {
+                    anyhow::bail!("someone else is attached to this terminal");
+                }
+                out.write_all(&viewer::resize(rows.max(1), cols.max(1)))
+                    .await?;
+                out.flush().await?;
+                let to_host = async {
+                    while let Some(frame) = keys.recv().await {
+                        out.write_all(&frame).await?;
+                        out.flush().await?;
+                    }
+                    anyhow::Ok(())
+                };
+                let from_host = async {
+                    let mut buf = vec![0; 16 * 1024];
+                    loop {
+                        let n = tokio::io::AsyncReadExt::read(&mut screen, &mut buf).await?;
+                        if n == 0 {
+                            return anyhow::Ok(());
+                        }
+                        listener.on_output(buf[..n].to_vec());
+                    }
+                };
+                tokio::select! {
+                    result = to_host => result,
+                    result = from_host => result,
+                }
+            }
+            .await;
+            listener.on_end(result.err().map(|e| format!("{e:#}")));
+        });
+        Ok(Arc::new(TerminalStream {
+            interactive: true,
+            input: Some(input),
+            task: Mutex::new(Some(task)),
+        }))
+    }
+}
+
+impl AppCore {
+    fn remote_client(&self) -> Result<remote::Client, CoreError> {
+        match &self.link {
+            Link::Remote(remote) => Ok(remote.client()),
+            Link::Local(_) => Err(CoreError::Invalid {
+                message: "this core reaches the daemon on this machine; open the terminal here"
+                    .into(),
+            }),
+        }
+    }
+}

@@ -63,6 +63,11 @@ targets:
         excludes:
           - Info.plist
           - Senate.entitlements
+      # The conversation page, shared with the iOS app; its files go to the
+      # bundle's top level (ConversationPage.swift serves them from there).
+      - path: ../shared/web
+        type: group
+        buildPhase: resources
     info:
       path: Senate/Info.plist
       properties:

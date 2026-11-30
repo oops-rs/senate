@@ -12,9 +12,11 @@
 use std::net::SocketAddr;
 
 /// The service type a device browses for.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const SERVICE: &str = "_senate._tcp";
 
 /// The TXT record: `v=` and `host_pin=`, each a length-prefixed string.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn txt(host_pin: &str) -> Vec<u8> {
     let mut record = Vec::new();
     for entry in [

@@ -614,7 +614,7 @@ final class CoreStore {
                 syncTimeline()
             }
             do {
-                secretary = try await core.ensureSecretary()
+                secretary = try await core.ensureSecretary(userVerified: false)
             } catch {
                 secretaryError = describe(error)
                 await refreshSecretary()
@@ -667,7 +667,7 @@ final class CoreStore {
             show(.approvals)
         case let .approve(id, allow):
             await run("approval:\(id)") { core in
-                try await core.approve(id: id, decision: allow ? .allow : .deny)
+                try await core.approve(id: id, decision: allow ? .allow : .deny, userVerified: false)
             }
         case let .openSession(sessionId):
             // That exact session's page; if it has gone, the approvals, and why.
@@ -785,14 +785,14 @@ final class CoreStore {
     /// Speaker, or close. A retry sends the same `id`.
     func decideDeskItem(_ entry: DocketEntry, itemId: String, id: String, choice: DeskChoice) async throws -> DeskOutcomeView {
         guard let core else { throw CoreError.NotStarted }
-        return try await core.deskDecide(committee: entry.committee, seq: entry.seq, itemId: itemId, id: id, decision: choice)
+        return try await core.deskDecide(committee: entry.committee, seq: entry.seq, itemId: itemId, id: id, decision: choice, userVerified: false)
     }
 
     /// Toggle local receiver-side opt-in bypass for unverified cross-committee execution requests.
     func setUnsafeIgnoreExecutionAuth(_ enabled: Bool) async -> Bool {
         guard let core else { return false }
         return await run("unsafe-mode") { core in
-            _ = try await core.setUnsafeIgnoreExecutionAuth(enabled: enabled)
+            _ = try await core.setUnsafeIgnoreExecutionAuth(enabled: enabled, userVerified: false)
         }
     }
 
@@ -919,7 +919,7 @@ final class CoreStore {
 
     func decide(_ approval: ApprovalRequest, _ decision: ApprovalDecision) async {
         await run("approval:\(approval.id)") { core in
-            try await core.approve(id: approval.id, decision: decision)
+            try await core.approve(id: approval.id, decision: decision, userVerified: false)
         }
     }
 
@@ -950,7 +950,7 @@ final class CoreStore {
     /// the committee log.
     func decide(_ session: HostedSession, _ decision: ApprovalDecision) async {
         await run("session:\(session.label)") { core in
-            try await core.approveSession(label: session.label, decision: decision)
+            try await core.approveSession(label: session.label, decision: decision, userVerified: false)
         }
     }
 
