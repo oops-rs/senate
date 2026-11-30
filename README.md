@@ -200,7 +200,7 @@ irm https://raw.githubusercontent.com/oops-rs/senate/main/install.ps1 | iex
 
 Both installers verify the archive's SHA-256 checksum against the GitHub Release's
 `SHA256SUMS.txt` before installing. Prebuilt archives (`aarch64-apple-darwin`,
-`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
 `x86_64-pc-windows-msvc`) are built automatically on every `v*` tag via
 `.github/workflows/release.yml`.
 

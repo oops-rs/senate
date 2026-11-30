@@ -82,9 +82,13 @@ detect_target() {
 
     case "$os" in
         Darwin)
+            # Under Rosetta, uname -m reports x86_64 on Apple silicon.
+            if [ "$arch" = "x86_64" ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+                arch="arm64"
+            fi
             case "$arch" in
                 arm64|aarch64) echo "aarch64-apple-darwin" ;;
-                x86_64|amd64)  echo "x86_64-apple-darwin" ;;
+                x86_64|amd64)  die "Intel macOS (x86_64) prebuilt binaries are not published; install via Cargo: cargo install senate senated" ;;
                 *) die "unsupported macOS architecture: $arch" ;;
             esac
             ;;

@@ -115,7 +115,7 @@ notes (the README's "Remote machines" says why).
 
 ### GitHub Actions release secrets (`.github/workflows/release.yml`)
 
-Pushing a `v*` tag triggers `Release Binaries` for macOS (`aarch64`/`x86_64`),
+Pushing a `v*` tag triggers `Release Binaries` for macOS (`aarch64`),
 Linux (`x86_64`/`aarch64`), and Windows (`x86_64`). Configure these repository
 secrets so macOS releases ship signed binaries (required for `senate spawn` /
 protected hosting on macOS), a signed/notarized `Senate-<version>.dmg`, and an
