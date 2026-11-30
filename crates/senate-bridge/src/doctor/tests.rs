@@ -533,6 +533,33 @@ fn doctor_reports_the_daemons_advisory_person_guard() {
 }
 
 #[test]
+fn doctor_security_checks_warn_when_user_presence_auth_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    std::fs::write(
+        paths.senate_toml(),
+        "person = \"alice\"\n[security]\nuser_presence_auth = false\n",
+    )
+    .unwrap();
+    let checks = security_checks(&paths, EN);
+    let check = by_id(&checks, "security.user_presence_auth");
+    assert_eq!(check.status, Status::Warn);
+    assert!(
+        check.found.contains("user_presence_auth = false"),
+        "{check:?}"
+    );
+
+    std::fs::write(
+        paths.senate_toml(),
+        "person = \"alice\"\n[security]\nuser_presence_auth = true\n",
+    )
+    .unwrap();
+    let checks = security_checks(&paths, EN);
+    let check = by_id(&checks, "security.user_presence_auth");
+    assert_eq!(check.status, Status::Ok);
+}
+
+#[test]
 fn doctor_warns_only_above_half_of_the_daemons_descriptor_limit() {
     for (open, expected) in [(64, Status::Ok), (65, Status::Warn)] {
         let mut live = healthy();

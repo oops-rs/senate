@@ -101,6 +101,18 @@ fn signed_local_daemon() -> bool {
     *SIGNED.get_or_init(|| crate::app_confirmation::macos::signed_daemon(std::process::id()))
 }
 
+pub(crate) fn user_presence_auth_notice(
+    locale: Locale,
+    user_presence_auth: bool,
+) -> Option<&'static str> {
+    (!user_presence_auth).then(|| {
+        locale.pick(
+            "已关闭用户现场认证（[security] user_presence_auth = false）：非 coding-agent 进程树的操作者命令（含 SSH）与 Speaker 级操作无需本机确认，且默认忽略跨委员会执行授权校验（[desk] unsafe_ignore_execution_auth）；coding-agent 进程树仍被拒绝。",
+            "User-presence auth is disabled ([security] user_presence_auth = false): non-agent operator CLI commands (including SSH) and Speaker-level operations run without OS presence confirmation, and cross-committee execution_auth checks are bypassed by default; coding-agent process trees remain blocked.",
+        )
+    })
+}
+
 /// The requests that answer a permission prompt.
 pub(super) fn answers_a_prompt(request: &Request) -> bool {
     matches!(
@@ -521,8 +533,6 @@ pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
 
 /// Guidance shown when refusing a hosted-session caller for a person-only or
 /// Speaker-level request.
-// The macOS app's confirmation path and debug builds' caller checks ask this.
-#[cfg(any(target_os = "macos", debug_assertions))]
 pub(crate) fn agent_refusal_guidance(request: &Request) -> &'static str {
     person_only(request).unwrap_or_else(|| {
         if request_effect(request) == RequestEffect::Presence {
@@ -820,6 +830,20 @@ impl Front {
             }
             peer.operator
         };
+        if !self.user_presence_auth {
+            if session_action
+                && let Some(selector) = session_selector(&request)
+                && let Err(error) = self.verify_selector_owner(peer.session, None, selector)
+            {
+                return Reply::err(error);
+            }
+            return self
+                .dispatch_app_confirmation(
+                    self.app_confirmations.accept_signed_app(request),
+                    peer.session,
+                )
+                .await;
+        }
         let requester_instance = requester_pid
             .and_then(|pid| kernel_process::inspect(pid).ok())
             .and_then(|process| kernel_process::BoundProcess::capture(process.identity).ok());
@@ -1083,17 +1107,29 @@ impl Front {
     pub(super) async fn app_confirmed_dispatch<R: tokio::io::AsyncBufRead + Unpin>(
         self: &Arc<Self>,
         peer: PresencePeer,
-        _request: Request,
+        request: Request,
         _reader: &mut R,
         _shutdown: watch::Receiver<bool>,
     ) -> Reply {
-        let _ = (
-            peer.operator,
-            peer.session,
-            peer.signed_app,
-            peer.remote_operator,
-        );
-        Reply::err(refusal(APP_CONFIRMATION))
+        let _ = (peer.signed_app, peer.remote_operator);
+        if self.user_presence_auth {
+            return Reply::err(refusal(APP_CONFIRMATION));
+        }
+        let session_action =
+            !request_effect(&request).requires_operator() && session_selector(&request).is_some();
+        if session_action {
+            if let Some(selector) = session_selector(&request)
+                && let Err(error) = self.verify_selector_owner(peer.session, None, selector)
+            {
+                return Reply::err(error);
+            }
+        } else {
+            let guidance = agent_refusal_guidance(&request);
+            if let Err(error) = self.refuse_agent_caller(peer.operator, guidance).await {
+                return Reply::err(error);
+            }
+        }
+        Box::pin(self.dispatch_authorized(request)).await
     }
 
     /// A desk worker's request for an execution authorization it cannot
@@ -1383,25 +1419,32 @@ impl Front {
         let chain = match ancestry(peer, process).await {
             Ok(chain) => chain,
             Err(ProcessLookup::Descriptors) => return Err(fd_refusal(peer)),
-            Err(ProcessLookup::Unreadable | ProcessLookup::Foreign) => {
-                tracing::warn!(
-                    peer,
-                    guidance,
-                    "refused person-only IPC: the caller's ancestry is unreadable"
-                );
-                return Err(refusal(
-                    "the daemon could not read the calling process's ancestry",
-                ));
+            Err(error) => {
+                #[cfg(windows)]
+                let fallback = if error == ProcessLookup::Foreign {
+                    windows_snapshot_ancestry(peer).ok()
+                } else {
+                    None
+                };
+                #[cfg(not(windows))]
+                let fallback: Option<Vec<(u32, String)>> = None;
+                let _ = error;
+                match fallback {
+                    Some(chain) => chain,
+                    None => {
+                        tracing::warn!(
+                            peer,
+                            guidance,
+                            "refused person-only IPC: the caller's ancestry is unreadable"
+                        );
+                        return Err(refusal(
+                            "the daemon could not read the calling process's ancestry",
+                        ));
+                    }
+                }
             }
         };
-        let owner = chain.iter().find_map(|(pid, name)| {
-            agents.get(pid).cloned().or_else(|| {
-                RUNTIMES
-                    .iter()
-                    .any(|runtime| kernel_process::matches_runtime_name(name, runtime))
-                    .then(|| format!("a `{name}` process (pid {pid})"))
-            })
-        });
+        let owner = runtime_owner_in_chain(&chain, &agents);
         match owner {
             Some(owner) => {
                 tracing::warn!(peer, %owner, guidance, "refused person-only IPC from inside a coding session's process tree");
@@ -1489,6 +1532,68 @@ fn fd_refusal(peer: u32) -> IpcError {
 async fn process(pid: u32) -> Result<(u32, String), ProcessLookup> {
     let process = kernel_process::inspect(pid)?;
     Ok((process.parent_pid, process.name))
+}
+
+/// Find the first coding-session or runtime process in `chain`.
+fn runtime_owner_in_chain(
+    chain: &[(u32, String)],
+    agents: &BTreeMap<u32, String>,
+) -> Option<String> {
+    chain.iter().find_map(|(pid, name)| {
+        agents.get(pid).cloned().or_else(|| {
+            RUNTIMES
+                .iter()
+                .any(|runtime| kernel_process::matches_runtime_name(name, runtime))
+                .then(|| format!("a `{name}` process (pid {pid})"))
+        })
+    })
+}
+
+/// Walk a Windows process snapshot upward from `start` (up to `DEPTH` steps,
+/// stopping on cycle, missing entry, or `pid <= 1`) when `OpenProcess` on a
+/// same-user High-IL peer fails with `ERROR_ACCESS_DENIED`.
+#[cfg(any(windows, test))]
+fn snapshot_ancestry(
+    start: u32,
+    entries: &[crate::win_scope::ProcessSnapshotEntry],
+) -> Result<Vec<(u32, String)>, ProcessLookup> {
+    let mut chain = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pid = start;
+    for _ in 0..DEPTH {
+        if pid <= 1 || !seen.insert(pid) {
+            break;
+        }
+        let Some(entry) = entries.iter().find(|entry| entry.pid == pid) else {
+            break;
+        };
+        let name = entry
+            .name
+            .strip_suffix(".exe")
+            .or_else(|| entry.name.strip_suffix(".EXE"))
+            .unwrap_or(&entry.name)
+            .to_owned();
+        chain.push((pid, name));
+        pid = entry.parent;
+    }
+    if chain.is_empty() {
+        Err(ProcessLookup::Unreadable)
+    } else {
+        Ok(chain)
+    }
+}
+
+#[cfg(windows)]
+fn windows_snapshot_ancestry(peer: u32) -> Result<Vec<(u32, String)>, ProcessLookup> {
+    let entries: Vec<crate::win_scope::ProcessSnapshotEntry> = crate::win::processes()?
+        .into_iter()
+        .map(|entry| crate::win_scope::ProcessSnapshotEntry {
+            pid: entry.pid,
+            parent: entry.parent,
+            name: entry.name,
+        })
+        .collect();
+    snapshot_ancestry(peer, &entries)
 }
 
 /// `start` and every process above it up to pid 1, each with its name, or
@@ -2285,5 +2390,331 @@ mod tests {
         assert_eq!(request_effect(&own), RequestEffect::Presence);
         assert!(always_requires_touch(&own));
         assert!(crate::app_confirmation::required(&own));
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    async fn test_front(
+        dir: &std::path::Path,
+        user_presence_auth: Option<bool>,
+        locale: Locale,
+    ) -> Arc<Front> {
+        let paths = Paths::new(dir);
+        paths.ensure_home().unwrap();
+        let mut config =
+            crate::BridgeConfig::new("http://127.0.0.1:1", "tok", "alice".parse().unwrap());
+        config.locale = locale;
+        config.security.user_presence_auth = user_presence_auth;
+        let toml = toml::to_string(&config).unwrap();
+        std::fs::write(paths.senate_toml(), toml).unwrap();
+
+        let timing = Timing::default();
+        let (watch, _) = broadcast::channel(WATCH_CAPACITY);
+        let codex = CodexAppServerAdapter {
+            transport: crate::delivery::codex::Transport::Proxy {
+                program: PathBuf::from("codex"),
+            },
+            routes: Default::default(),
+            lookup: None,
+            timeout: CODEX_PUSH_TIMEOUT,
+        };
+        let relay = Arc::new(Relay::new(
+            codex.transport.clone(),
+            (timing.backoff_base, timing.backoff_max),
+            watch.clone(),
+        ));
+        let common = Common {
+            scope_fixture: false,
+            local: None,
+            owned_codex_backends: false,
+            #[cfg(target_os = "macos")]
+            protected_hosting: false,
+            observe: None,
+            host_binary: PathBuf::from("senate"),
+            timing,
+            codex,
+            relay: relay.clone(),
+            watch: watch.clone(),
+            notifications: None,
+            companion_config: CompanionConfig::default(),
+            home: paths.home().to_path_buf(),
+            codex_sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let shared = Shared::open(config, &paths.state_db(), 0, &common, true).unwrap();
+        Arc::new(Front::new(shared, relay, watch, Arc::default()))
+    }
+
+    #[cfg(unix)]
+    struct ReparentedChild(u32);
+
+    #[cfg(unix)]
+    impl ReparentedChild {
+        async fn spawn() -> Self {
+            let out = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $!"])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let pid: u32 = String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if kernel_process::inspect(pid).is_ok_and(|p| p.parent_pid <= 1) {
+                    return Self(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("reparented child {pid} never detached to init/launchd");
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReparentedChild {
+        fn drop(&mut self) {
+            if let Ok(pid) = i32::try_from(self.0) {
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn user_presence_auth_false_dispatches_operator_and_ssh_while_blocking_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+
+        // 1. Defaults unsafe_ignore_execution_auth = true and emits status warning.
+        let status = front.status().unwrap();
+        assert!(status.unsafe_ignore_execution_auth);
+        let advisory = status
+            .person_guard_advisory
+            .expect("status emits user_presence_auth = false warning");
+        assert!(
+            advisory.contains("user_presence_auth = false"),
+            "{advisory}"
+        );
+
+        // Zh warning also populated.
+        let dir_zh = tempfile::tempdir().unwrap();
+        let front_zh = test_front(dir_zh.path(), Some(false), Locale::Zh).await;
+        let zh_advisory = front_zh.status().unwrap().person_guard_advisory.unwrap();
+        assert!(
+            zh_advisory.contains("user_presence_auth = false"),
+            "{zh_advisory}"
+        );
+
+        // 2. Register a live coding-agent process in the store.
+        let mut agent_child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let agent_pid = agent_child.id().unwrap();
+        front
+            .primary()
+            .store
+            .upsert_session(&crate::state::SessionUpsert {
+                session_id: "agent-guard-test".into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: Some(agent_pid),
+                transcript_path: None,
+                ancestor_pids: Vec::new(),
+                runtime: Runtime::Claude,
+                agent: "claude".parse().unwrap(),
+                agent_source: crate::agent::AgentSource::Session,
+            })
+            .unwrap();
+
+        let non_agent = ReparentedChild::spawn().await;
+        let (_tx, rx) = watch::channel(false);
+
+        // 3. app_confirmed_dispatch refuses missing operator (hosted scope) and agent process trees.
+        for blocked_pid in [None, Some(agent_pid)] {
+            let mut reader = tokio::io::BufReader::new(tokio::io::empty());
+            let reply = VERIFIED_ORIGIN
+                .scope(
+                    "person-terminal",
+                    front.app_confirmed_dispatch(
+                        PresencePeer {
+                            operator: blocked_pid,
+                            session: None,
+                            signed_app: false,
+                            remote_operator: false,
+                        },
+                        Request::SetUnsafeMode { enabled: false },
+                        &mut reader,
+                        rx.clone(),
+                    ),
+                )
+                .await;
+            assert!(!reply.ok, "expected refusal for {blocked_pid:?}");
+            assert_eq!(
+                reply.error.as_ref().map(|e| e.code.as_str()),
+                Some(codes::NOT_A_PERSON)
+            );
+        }
+
+        // 4. Non-agent operator (including remote_operator = true / SSH) dispatches
+        //    without Touch ID and can toggle unsafe_ignore_execution_auth via senate desk unsafe.
+        for (remote_operator, enabled) in [(true, false), (false, true)] {
+            let mut reader = tokio::io::BufReader::new(tokio::io::empty());
+            let reply = VERIFIED_ORIGIN
+                .scope(
+                    "person-terminal",
+                    front.app_confirmed_dispatch(
+                        PresencePeer {
+                            operator: Some(non_agent.0),
+                            session: None,
+                            signed_app: false,
+                            remote_operator,
+                        },
+                        Request::SetUnsafeMode { enabled },
+                        &mut reader,
+                        rx.clone(),
+                    ),
+                )
+                .await;
+            assert!(reply.ok, "expected dispatch to succeed: {reply:?}");
+            assert_eq!(
+                front.status().unwrap().unsafe_ignore_execution_auth,
+                enabled
+            );
+        }
+
+        // Persisted [desk].unsafe_ignore_execution_auth can be disabled and survives reload.
+        let mut reader = tokio::io::BufReader::new(tokio::io::empty());
+        let reply = VERIFIED_ORIGIN
+            .scope(
+                "person-terminal",
+                front.app_confirmed_dispatch(
+                    PresencePeer {
+                        operator: Some(non_agent.0),
+                        session: None,
+                        signed_app: false,
+                        remote_operator: true,
+                    },
+                    Request::SetUnsafeMode { enabled: false },
+                    &mut reader,
+                    rx.clone(),
+                ),
+            )
+            .await;
+        assert!(reply.ok, "{reply:?}");
+        let reloaded = crate::BridgeConfig::load(&Paths::new(dir.path()).senate_toml()).unwrap();
+        assert!(!reloaded.effective_unsafe_ignore_execution_auth());
+
+        // 5. When user_presence_auth = true, remote_operator = true is still refused.
+        let dir_strict = tempfile::tempdir().unwrap();
+        let strict = test_front(dir_strict.path(), Some(true), Locale::En).await;
+        let strict_status = strict.status().unwrap();
+        assert!(!strict_status.unsafe_ignore_execution_auth);
+        assert!(
+            strict_status
+                .person_guard_advisory
+                .as_deref()
+                .is_none_or(|msg| !msg.contains("user_presence_auth = false"))
+        );
+        let mut reader = tokio::io::BufReader::new(tokio::io::empty());
+        let refused = VERIFIED_ORIGIN
+            .scope(
+                "person-terminal",
+                strict.app_confirmed_dispatch(
+                    PresencePeer {
+                        operator: Some(non_agent.0),
+                        session: None,
+                        signed_app: false,
+                        remote_operator: true,
+                    },
+                    Request::SetUnsafeMode { enabled: true },
+                    &mut reader,
+                    rx,
+                ),
+            )
+            .await;
+        assert!(!refused.ok);
+        assert_eq!(
+            refused.error.as_ref().map(|e| e.code.as_str()),
+            Some(codes::NOT_A_PERSON)
+        );
+        let _ = agent_child.kill().await;
+    }
+
+    #[test]
+    fn snapshot_ancestry_fallback_refuses_codex_and_admits_ssh_shell() {
+        use crate::win_scope::ProcessSnapshotEntry;
+
+        let agents = BTreeMap::new();
+        let codex_tree = vec![
+            ProcessSnapshotEntry {
+                pid: 500,
+                parent: 450,
+                name: "senate.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 450,
+                parent: 300,
+                name: "codex.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 300,
+                parent: 200,
+                name: "powershell.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 200,
+                parent: 100,
+                name: "sshd.exe".into(),
+            },
+        ];
+        let chain = snapshot_ancestry(500, &codex_tree).unwrap();
+        assert_eq!(
+            chain,
+            vec![
+                (500, "senate".into()),
+                (450, "codex".into()),
+                (300, "powershell".into()),
+                (200, "sshd".into()),
+            ]
+        );
+        let owner = runtime_owner_in_chain(&chain, &agents).expect("codex detected");
+        assert!(owner.contains("codex") && owner.contains("450"), "{owner}");
+
+        // High-IL human shell under OpenSSH (with missing parent above sshd.exe) is admitted.
+        let ssh_shell = vec![
+            ProcessSnapshotEntry {
+                pid: 400,
+                parent: 300,
+                name: "senate.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 300,
+                parent: 200,
+                name: "powershell.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 200,
+                parent: 999,
+                name: "sshd.exe".into(),
+            },
+        ];
+        let chain = snapshot_ancestry(400, &ssh_shell).unwrap();
+        assert_eq!(runtime_owner_in_chain(&chain, &agents), None);
+
+        // Missing peer pid still fails closed.
+        assert_eq!(
+            snapshot_ancestry(9999, &ssh_shell),
+            Err(ProcessLookup::Unreadable)
+        );
     }
 }

@@ -230,7 +230,9 @@ mod windows {
             let server = std::mem::replace(&mut *next, fresh);
             drop(next);
             let peer = win::pipe_client(server.as_raw_handle())?;
-            if win::process_user(peer)? != self.me {
+            if win::pipe_client_user(server.as_raw_handle()).or_else(|_| win::process_user(peer))?
+                != self.me
+            {
                 return Err(denied("a pipe client runs as another user"));
             }
             Ok((

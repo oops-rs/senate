@@ -245,10 +245,20 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
         .ok()
         .or_else(|| BridgeConfig::load_unchecked(&paths.config()).ok());
     let roles = config.as_ref().and_then(|c| offline_roles(paths, c));
+    let locale = config
+        .as_ref()
+        .map_or_else(|| BridgeConfig::locale_at(&paths.config()), |c| c.locale);
+    let user_presence_auth = config.as_ref().map_or_else(
+        || BridgeConfig::user_presence_auth_at(&paths.config()),
+        BridgeConfig::user_presence_auth,
+    );
+    let person_guard_advisory =
+        crate::daemon::approval_guard::user_presence_auth_notice(locale, user_presence_auth)
+            .map(str::to_owned);
     let mut view = StatusView {
         aliases: None,
         daemon: None,
-        person_guard_advisory: None,
+        person_guard_advisory,
         socket: paths.socket(),
         person: config
             .as_ref()
@@ -271,9 +281,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
         delivery: Default::default(),
         dropped_hooks: None,
         queue: QueueCounts::default(),
-        locale: config
-            .as_ref()
-            .map_or_else(|| BridgeConfig::locale_at(&paths.config()), |c| c.locale),
+        locale,
         speaker: None,
         roles,
         secretary_problems: secretary_problems(paths),
@@ -1509,5 +1517,32 @@ mod tests {
                 "{narrow}"
             );
         }
+    }
+
+    #[test]
+    fn offline_reports_user_presence_auth_advisory_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        std::fs::write(
+            paths.senate_toml(),
+            "person = \"alice\"\n[security]\nuser_presence_auth = false\n",
+        )
+        .unwrap();
+        let view = offline(&paths).unwrap();
+        let advisory = view
+            .person_guard_advisory
+            .expect("user_presence_auth = false emits warning in offline status");
+        assert!(
+            advisory.contains("user_presence_auth = false"),
+            "{advisory}"
+        );
+
+        std::fs::write(
+            paths.senate_toml(),
+            "person = \"alice\"\n[security]\nuser_presence_auth = true\n",
+        )
+        .unwrap();
+        let view = offline(&paths).unwrap();
+        assert_eq!(view.person_guard_advisory, None);
     }
 }

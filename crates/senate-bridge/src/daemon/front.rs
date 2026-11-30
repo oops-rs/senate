@@ -40,6 +40,9 @@ pub(crate) struct Front {
     relay: Arc<Relay>,
     #[cfg(target_os = "macos")]
     pub(super) scope: Option<Arc<crate::mac_scope::Scope>>,
+    #[cfg(windows)]
+    pub(super) scope: Option<Arc<crate::win_scope::Scope>>,
+    pub(super) user_presence_auth: bool,
     pub(super) scope_fixture: bool,
     pub(super) process_checks: tokio::sync::Semaphore,
     #[cfg(target_os = "macos")]
@@ -60,6 +63,7 @@ impl Front {
         watch: broadcast::Sender<WatchEvent>,
         app_clients: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
+        let user_presence_auth = senate.config.user_presence_auth();
         Self {
             observe: None,
             #[cfg(target_os = "macos")]
@@ -69,6 +73,9 @@ impl Front {
             relay,
             #[cfg(target_os = "macos")]
             scope: None,
+            #[cfg(windows)]
+            scope: None,
+            user_presence_auth,
             scope_fixture: false,
             process_checks: tokio::sync::Semaphore::new(4),
             #[cfg(target_os = "macos")]
@@ -341,6 +348,12 @@ impl Front {
                 .scope
                 .as_ref()
                 .is_some_and(|scope| scope.contains_process(pid));
+        #[cfg(windows)]
+        let hosted = hosted
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.contains_process(pid).unwrap_or(false));
         let details = NativeAuthorityDetails {
             approval,
             pid,
@@ -502,7 +515,8 @@ impl Front {
     }
 
     pub(crate) async fn dispatch(self: &Arc<Self>, request: Request) -> Reply {
-        if crate::app_confirmation::required(&request)
+        if self.user_presence_auth
+            && crate::app_confirmation::required(&request)
             && !approval_guard::advisory_host_action(&request)
             && (!self.scope_fixture
                 || crate::app_confirmation::fixture_requires_confirmation(&request))
@@ -515,7 +529,7 @@ impl Front {
         Box::pin(self.dispatch_authorized(request)).await
     }
 
-    async fn dispatch_authorized(self: &Arc<Self>, request: Request) -> Reply {
+    pub(super) async fn dispatch_authorized(self: &Arc<Self>, request: Request) -> Reply {
         match request {
             Request::NativeAuthorityCandidate { session_id } => {
                 wrap(self.pending_native_details(&session_id))

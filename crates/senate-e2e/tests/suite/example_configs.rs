@@ -149,6 +149,7 @@ fn the_local_example_is_what_init_writes() {
         speaker: None,
         locale: Locale::En,
         listen: senate_bridge::init::DEFAULT_LOCAL_LISTEN.into(),
+        user_presence_auth: None,
     }
     .to_toml();
     let as_written: BridgeConfig = toml::from_str(&written).unwrap();

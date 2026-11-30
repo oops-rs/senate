@@ -1,0 +1,475 @@
+//! Windows Job Object containment and OpenSSH ancestry checks.
+//!
+//! Hosted sessions on Windows run inside per-host Win32 Job Objects with
+//! breakaway disabled (`crate::win::JobObject`). Because Job Object membership
+//! is inherited across child spawning and reparenting without Administrator
+//! privileges, `Scope::contains_process` reliably identifies whether an IPC
+//! named-pipe peer belongs to a hosted agent tree via `IsProcessInJob`.
+
+#[cfg(windows)]
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(windows)]
+use std::io;
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
+
+#[cfg(windows)]
+use crate::Paths;
+#[cfg(windows)]
+use crate::host;
+#[cfg(windows)]
+use crate::kernel_process;
+#[cfg(windows)]
+use crate::win::{self, JobObject, OwnerOnly};
+
+/// Deterministic per-home, per-host kernel Job Object name (`Local\senate-host-…`).
+pub(crate) fn host_job_name(home: &Path, host_id: &str) -> String {
+    let canonical = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let home_text = canonical.to_string_lossy();
+    let digest = Sha256::digest(home_text.as_bytes());
+    format!(
+        "Local\\senate-host-{}-{host_id}",
+        hex::encode(&digest[..12])
+    )
+}
+
+/// Whether an executable file name (with or without `.exe`) belongs to OpenSSH
+/// (`sshd` or `sshd-session`).
+pub(crate) fn is_sshd_name(name: &str) -> bool {
+    let base = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name);
+    base.eq_ignore_ascii_case("sshd") || base.eq_ignore_ascii_case("sshd-session")
+}
+
+/// Snapshot entry used by `ssh_in_snapshot` so Windows SSH ancestry logic can
+/// be unit-tested across platforms.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProcessSnapshotEntry {
+    pub pid: u32,
+    pub parent: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ParentLink {
+    /// Both child and parent are readable and `parent_birth < child_birth`.
+    Verified,
+    /// Parent is owned by another user / `SYSTEM` (`ERROR_ACCESS_DENIED`).
+    Foreign,
+    /// Parent is gone, unreadable, or recycled (`parent_birth >= child_birth`).
+    Invalid,
+}
+
+/// Determine whether `pid` (with kernel-verified user-owned `verified_ancestors`)
+/// runs beneath an OpenSSH `sshd` / `sshd-session` process.
+///
+/// On Windows, `sshd.exe` commonly runs as `NT AUTHORITY\SYSTEM`, which causes
+/// `OpenProcess` on `sshd.exe` to fail with `ERROR_ACCESS_DENIED` (`Foreign`).
+/// `CreateToolhelp32Snapshot` still exposes the parent PID and image name
+/// (`sshd.exe` / `sshd-session.exe`) across that privilege boundary.
+pub(crate) fn ssh_in_snapshot<F>(
+    pid: u32,
+    verified_ancestors: &[u32],
+    entries: &[ProcessSnapshotEntry],
+    mut parent_link: F,
+) -> bool
+where
+    F: FnMut(u32, u32) -> ParentLink,
+{
+    let name_of = |target: u32| -> Option<&str> {
+        entries
+            .iter()
+            .find(|entry| entry.pid == target)
+            .map(|entry| entry.name.as_str())
+    };
+    if std::iter::once(pid)
+        .chain(verified_ancestors.iter().copied())
+        .any(|p| name_of(p).is_some_and(is_sshd_name))
+    {
+        return true;
+    }
+    let mut cur = verified_ancestors.last().copied().unwrap_or(pid);
+    let mut seen = HashSet::new();
+    for _ in 0..16 {
+        if !seen.insert(cur) {
+            break;
+        }
+        let Some(entry) = entries.iter().find(|entry| entry.pid == cur) else {
+            break;
+        };
+        if entry.parent <= 1 {
+            break;
+        }
+        let Some(parent) = entries
+            .iter()
+            .find(|candidate| candidate.pid == entry.parent)
+        else {
+            break;
+        };
+        match parent_link(cur, parent.pid) {
+            ParentLink::Verified => {
+                if is_sshd_name(&parent.name) {
+                    return true;
+                }
+                cur = parent.pid;
+            }
+            ParentLink::Foreign => {
+                return is_sshd_name(&parent.name);
+            }
+            ParentLink::Invalid => break,
+        }
+    }
+    false
+}
+
+/// Walk `entries` upward from `pid` (up to 64 hops, stopping on cycles,
+/// missing entries, or `pid <= 1`) checking `is_sshd_name`. Used as a
+/// fallback when `OpenProcess` on a higher-IL peer returns `ERROR_ACCESS_DENIED`.
+pub(crate) fn ssh_by_snapshot_walk(pid: u32, entries: &[ProcessSnapshotEntry]) -> bool {
+    let mut cur = pid;
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        if cur <= 1 || !seen.insert(cur) {
+            break;
+        }
+        let Some(entry) = entries.iter().find(|entry| entry.pid == cur) else {
+            break;
+        };
+        if is_sshd_name(&entry.name) {
+            return true;
+        }
+        cur = entry.parent;
+    }
+    false
+}
+
+/// Whether `pid` runs under a Windows OpenSSH (`sshd` / `sshd-session`) login.
+/// Returns `None` when `pid`'s user-owned ancestry cannot be read.
+#[cfg(windows)]
+pub(crate) fn behind_ssh(pid: u32) -> Option<bool> {
+    let ancestors = match kernel_process::ancestors(pid, 64) {
+        Ok(ancestors) => ancestors,
+        Err(error) if win::foreign(&error) => {
+            let snapshot: Vec<ProcessSnapshotEntry> = win::processes()
+                .ok()?
+                .into_iter()
+                .map(|entry| ProcessSnapshotEntry {
+                    pid: entry.pid,
+                    parent: entry.parent,
+                    name: entry.name,
+                })
+                .collect();
+            return Some(ssh_by_snapshot_walk(pid, &snapshot));
+        }
+        Err(_) => return None,
+    };
+    let ancestor_pids: Vec<u32> = ancestors.iter().map(|process| process.pid).collect();
+    if ancestors.iter().any(|process| {
+        kernel_process::inspect(process.pid)
+            .ok()
+            .is_some_and(|info| is_sshd_name(&info.name))
+    }) || kernel_process::inspect(pid)
+        .ok()
+        .is_some_and(|process| is_sshd_name(&process.name))
+    {
+        return Some(true);
+    }
+    let snapshot: Vec<ProcessSnapshotEntry> = win::processes()
+        .ok()?
+        .into_iter()
+        .map(|entry| ProcessSnapshotEntry {
+            pid: entry.pid,
+            parent: entry.parent,
+            name: entry.name,
+        })
+        .collect();
+    Some(ssh_in_snapshot(
+        pid,
+        &ancestor_pids,
+        &snapshot,
+        |child, parent| match (win::birth(child), win::birth(parent)) {
+            (Ok(child_birth), Ok(parent_birth)) if parent_birth < child_birth => {
+                ParentLink::Verified
+            }
+            (_, Err(error)) if win::foreign(&error) => ParentLink::Foreign,
+            _ => ParentLink::Invalid,
+        },
+    ))
+}
+
+/// Active hosted Job Objects tracked by the daemon on Windows.
+#[cfg(windows)]
+pub(crate) struct Scope {
+    home: PathBuf,
+    jobs: Mutex<HashMap<String, Arc<JobObject>>>,
+}
+
+#[cfg(windows)]
+impl Scope {
+    /// Start a Windows scope tracker for `home`, adopting any surviving named
+    /// host Job Objects currently recorded under `home`.
+    pub(crate) fn start(home: &Path) -> Arc<Self> {
+        let scope = Arc::new(Self {
+            home: home.to_path_buf(),
+            jobs: Mutex::new(HashMap::new()),
+        });
+        scope.sync_running_hosts();
+        scope
+    }
+
+    /// Return the kernel Job Object name for `host_id` under this home.
+    pub(crate) fn job_name(&self, host_id: &str) -> String {
+        host_job_name(&self.home, host_id)
+    }
+
+    /// Create and track a named, owner-only Job Object for `host_id` with
+    /// breakaway disabled.
+    #[allow(dead_code)]
+    pub(crate) fn create_host_job(
+        &self,
+        host_id: &str,
+        kill_on_close: bool,
+    ) -> io::Result<Arc<JobObject>> {
+        let security = OwnerOnly::current()?;
+        let job = Arc::new(JobObject::create_named(
+            &self.job_name(host_id),
+            &security,
+            kill_on_close,
+        )?);
+        self.register_job(host_id.to_owned(), job.clone());
+        Ok(job)
+    }
+
+    /// Track an active Job Object handle under `id`.
+    pub(crate) fn register_job(&self, id: impl Into<String>, job: Arc<JobObject>) {
+        self.jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.into(), job);
+    }
+
+    /// Stop tracking the Job Object for `id` (e.g. after host exit).
+    #[allow(dead_code)]
+    pub(crate) fn unregister(&self, id: &str) -> Option<Arc<JobObject>> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id)
+    }
+
+    /// Return the tracked Job Object for `id`, if any.
+    #[allow(dead_code)]
+    pub(crate) fn get(&self, id: &str) -> Option<Arc<JobObject>> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
+    }
+
+    /// Open any named Job Objects for live hosts recorded on disk that are not
+    /// yet tracked in memory (for example after a daemon restart).
+    pub(crate) fn sync_running_hosts(&self) {
+        let paths = Paths::new(&self.home);
+        let Ok(ids) = host::running_ids(&paths) else {
+            return;
+        };
+        let missing: Vec<String> = {
+            let guard = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ids.into_iter()
+                .map(|id| id.to_string())
+                .filter(|id| !guard.contains_key(id))
+                .collect()
+        };
+        for id in missing {
+            if let Ok(job) = JobObject::open_query(&self.job_name(&id)) {
+                self.register_job(id, Arc::new(job));
+            }
+        }
+    }
+
+    /// Whether `pid` is contained in any active hosted Job Object.
+    pub(crate) fn contains_process(&self, pid: u32) -> io::Result<bool> {
+        self.sync_running_hosts();
+        let jobs: Vec<Arc<JobObject>> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        win::any_job_contains_pid(jobs.iter().map(Arc::as_ref), pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_job_name_is_local_and_home_scoped() {
+        let a = host_job_name(Path::new("/tmp/senate-a"), "host-1");
+        let b = host_job_name(Path::new("/tmp/senate-b"), "host-1");
+        assert!(a.starts_with("Local\\senate-host-"), "{a}");
+        assert!(a.ends_with("-host-1"), "{a}");
+        assert_ne!(a, b);
+        assert_eq!(a, host_job_name(Path::new("/tmp/senate-a"), "host-1"));
+    }
+
+    #[test]
+    fn is_sshd_name_matches_windows_openssh_binaries() {
+        for name in [
+            "sshd",
+            "sshd.exe",
+            "SSHD.EXE",
+            "sshd-session.exe",
+            "sshd-session",
+        ] {
+            assert!(is_sshd_name(name), "{name}");
+        }
+        for other in ["powershell.exe", "cmd.exe", "sshd-helper.exe", "codex.exe"] {
+            assert!(!is_sshd_name(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn ssh_in_snapshot_detects_foreign_system_sshd_and_rejects_pid_reuse() {
+        let entries = vec![
+            ProcessSnapshotEntry {
+                pid: 400,
+                parent: 300,
+                name: "senate.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 300,
+                parent: 200,
+                name: "powershell.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 200,
+                parent: 100,
+                name: "sshd-session.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 100,
+                parent: 4,
+                name: "sshd.exe".into(),
+            },
+        ];
+        assert!(ssh_in_snapshot(400, &[300], &entries, |child, parent| {
+            match (child, parent) {
+                (300, 200) => ParentLink::Foreign,
+                _ => ParentLink::Verified,
+            }
+        }));
+        // Direct user-owned sshd-session in verified ancestry.
+        assert!(ssh_in_snapshot(300, &[200, 100], &entries, |_, _| {
+            ParentLink::Verified
+        }));
+        // PID reuse at the parent link blocks false attribution.
+        assert!(!ssh_in_snapshot(400, &[300], &entries, |child, parent| {
+            match (child, parent) {
+                (300, 200) => ParentLink::Invalid,
+                _ => ParentLink::Verified,
+            }
+        }));
+        // Normal Windows Terminal -> PowerShell -> senate.exe is not SSH.
+        let local = vec![
+            ProcessSnapshotEntry {
+                pid: 400,
+                parent: 300,
+                name: "senate.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 300,
+                parent: 200,
+                name: "powershell.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 200,
+                parent: 100,
+                name: "WindowsTerminal.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 100,
+                parent: 4,
+                name: "explorer.exe".into(),
+            },
+        ];
+        assert!(!ssh_in_snapshot(400, &[300, 200, 100], &local, |_, _| {
+            ParentLink::Verified
+        }));
+    }
+
+    #[test]
+    fn ssh_by_snapshot_walk_detects_sshd_and_stops_on_missing_or_cycle() {
+        let entries = vec![
+            ProcessSnapshotEntry {
+                pid: 400,
+                parent: 300,
+                name: "senate.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 300,
+                parent: 200,
+                name: "powershell.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 200,
+                parent: 100,
+                name: "sshd.exe".into(),
+            },
+        ];
+        assert!(ssh_by_snapshot_walk(400, &entries));
+        assert!(!ssh_by_snapshot_walk(999, &entries));
+
+        let cycle = vec![
+            ProcessSnapshotEntry {
+                pid: 10,
+                parent: 20,
+                name: "a.exe".into(),
+            },
+            ProcessSnapshotEntry {
+                pid: 20,
+                parent: 10,
+                name: "b.exe".into(),
+            },
+        ];
+        assert!(!ssh_by_snapshot_walk(10, &cycle));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scope_tracks_job_objects_and_detects_contained_processes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scope = Scope::start(dir.path());
+        let me = std::process::id();
+        assert!(!scope.contains_process(me)?);
+
+        let job = scope.create_host_job("host-test", true)?;
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 10 127.0.0.1 >nul"])
+            .spawn()?;
+        job.assign_pid(child.id())?;
+
+        assert!(scope.contains_process(child.id())?);
+        assert!(!scope.contains_process(me)?);
+
+        scope.unregister("host-test");
+        assert!(!scope.contains_process(child.id())?);
+        drop(job);
+        let _ = child.wait()?;
+        Ok(())
+    }
+}

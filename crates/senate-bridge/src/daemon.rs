@@ -948,6 +948,11 @@ async fn start_bridge(
     if let Some(notice) = approval_guard::advisory_notice(config.locale) {
         tracing::warn!("{notice}");
     }
+    if let Some(notice) =
+        approval_guard::user_presence_auth_notice(config.locale, config.user_presence_auth())
+    {
+        tracing::warn!("{notice}");
+    }
     paths.check_socket(config.locale)?;
     paths
         .ensure_home()
@@ -1021,6 +1026,8 @@ async fn start_bridge(
             tracing::warn!(%error, "macOS person requests and protected hosting are unavailable");
         }).ok()
     });
+    #[cfg(windows)]
+    let win_scope = crate::win_scope::Scope::start(paths.home());
     let fixture = debug_scope_fixture(paths.home(), fixture_bootstrap);
     let common = Common {
         local,
@@ -1064,6 +1071,10 @@ async fn start_bridge(
     {
         front.scope = scope.as_ref().map(|(scope, _)| scope.clone());
         front.set_observe_consent(observe_consent);
+    }
+    #[cfg(windows)]
+    {
+        front.scope = Some(win_scope);
     }
     front.scope_fixture = fixture;
     front.observe = observe;
@@ -1236,7 +1247,7 @@ impl Shared {
             store: store.clone(),
             home: common.home.clone(),
         });
-        let unsafe_ignore_execution_auth = config.desk.unsafe_ignore_execution_auth;
+        let unsafe_ignore_execution_auth = config.effective_unsafe_ignore_execution_auth();
         Ok(Arc::new(Shared {
             scope_fixture: common.scope_fixture,
             #[cfg(target_os = "macos")]
@@ -4574,16 +4585,30 @@ impl Shared {
                 "{legacy} session(s) started before this version are identified the old, advisory way until restarted: senate session restart --all-outdated for hosted ones; restart native ones yourself."
             ),
         });
-        let guard = crate::app_confirmation::security_status(&Paths::new(&self.home)).1.or_else(|| approval_guard::advisory_notice(self.locale).or_else(|| {
-                shared_codex.then(|| self.locale.pick(
-                    "共享 Codex app-server 的托管会话仅受提示性守卫保护。",
-                    "Hosted Codex sessions on the shared app-server have advisory process protection.",
-                ))
-            }).map(str::to_owned));
-        let person_guard_advisory = match (guard, legacy) {
-            (Some(guard), Some(legacy)) => Some(format!("{guard} {legacy}")),
-            (guard, legacy) => guard.or(legacy),
-        };
+        let mut guard_parts = Vec::new();
+        if let Some(notice) = crate::app_confirmation::security_status(&Paths::new(&self.home)).1 {
+            guard_parts.push(notice);
+        } else if let Some(notice) = approval_guard::advisory_notice(self.locale) {
+            guard_parts.push(notice.to_owned());
+        } else if shared_codex {
+            guard_parts.push(
+                self.locale
+                    .pick(
+                        "共享 Codex app-server 的托管会话仅受提示性守卫保护。",
+                        "Hosted Codex sessions on the shared app-server have advisory process protection.",
+                    )
+                    .to_owned(),
+            );
+        }
+        if let Some(notice) =
+            approval_guard::user_presence_auth_notice(self.locale, self.config.user_presence_auth())
+        {
+            guard_parts.push(notice.to_owned());
+        }
+        if let Some(legacy) = legacy {
+            guard_parts.push(legacy);
+        }
+        let person_guard_advisory = (!guard_parts.is_empty()).then(|| guard_parts.join(" "));
         Ok(StatusReply {
             descriptors: Some(crate::fd::snapshot()),
             person_guard_advisory,
@@ -7744,8 +7769,19 @@ async fn serve_connection(
                             attested.is_some_and(|(_, kind)| kind == ProofKind::RemoteOperator),
                         )
                     } else {
-                        let permitted = peer.filter(|_| fixture);
-                        (line.as_str(), permitted, permitted, false, false)
+                        let permitted = peer.filter(|_| {
+                            fixture || (shared.scope.is_none() && !shared.user_presence_auth)
+                        });
+                        let remote_operator = permitted
+                            .and_then(crate::mac_scope::behind_ssh)
+                            .unwrap_or(false);
+                        (
+                            line.as_str(),
+                            permitted,
+                            peer.filter(|_| fixture),
+                            false,
+                            remote_operator,
+                        )
                     }
                 };
                 // A request without any proof: from a client that predates
@@ -7756,7 +7792,7 @@ async fn serve_connection(
                 #[cfg(not(target_os = "macos"))]
                 let unproven: Option<u32> = None;
                 #[cfg(target_os = "linux")]
-                let (line, person_peer, session_peer) = {
+                let (line, person_peer, session_peer, signed_app, remote_operator) = {
                     let known = if crate::linux_scope::available() {
                         linux_peer
                             .as_ref()
@@ -7768,19 +7804,35 @@ async fn serve_connection(
                         line.as_str(),
                         known.filter(|(_, hosted)| !hosted).map(|(pid, _)| pid),
                         known.map(|(pid, _)| pid),
+                        false,
+                        false,
                     )
                 };
-                // Windows: the peer may bind a session's claims to its own
-                // process, but nothing proves a person, so person-only
-                // requests are refused. Ancestry alone never stands in
-                // for that proof.
+                // Windows: named-pipe peers outside hosted Job Objects are
+                // eligible as person_peer after refuse_agent_caller ancestry
+                // checks; OpenSSH (`sshd`) ancestry sets remote_operator.
                 #[cfg(windows)]
-                let (line, person_peer, session_peer) =
-                    (line.as_str(), peer.filter(|_| fixture), peer);
+                let (line, person_peer, session_peer, signed_app, remote_operator) = {
+                    if fixture {
+                        (line.as_str(), peer, peer, false, false)
+                    } else {
+                        let hosted = shared.scope.as_ref().is_some_and(|scope| {
+                            peer.is_some_and(|pid| scope.contains_process(pid).unwrap_or(true))
+                        });
+                        let candidate = peer.filter(|_| !hosted);
+                        let (person_peer, remote_operator) = match candidate {
+                            Some(pid) => match crate::win_scope::behind_ssh(pid) {
+                                Some(is_ssh) => (Some(pid), is_ssh),
+                                None => (None, false),
+                            },
+                            None => (None, false),
+                        };
+                        (line.as_str(), person_peer, peer, false, remote_operator)
+                    }
+                };
                 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-                let (line, person_peer, session_peer) = (line.as_str(), peer, peer);
-                #[cfg(not(target_os = "macos"))]
-                let (signed_app, remote_operator) = (false, false);
+                let (line, person_peer, session_peer, signed_app, remote_operator) =
+                    (line.as_str(), peer, peer, false, false);
                 let mut decoded = serde_json::from_str::<Request>(line);
                 #[cfg(target_os = "macos")]
                 let person_peer = if decoded
@@ -7878,7 +7930,9 @@ async fn serve_connection(
                 match decoded {
                     Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
                     Ok(request)
-                        if remote_operator && approval_guard::refused_behind_ssh(&request) =>
+                        if shared.user_presence_auth
+                            && remote_operator
+                            && approval_guard::refused_behind_ssh(&request) =>
                     {
                         if let Some(trace) = viewer_trace {
                             trace.event("authorization", serde_json::json!({"outcome": "auth_refused", "reason": "ssh"}));

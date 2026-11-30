@@ -119,6 +119,12 @@ person = "alice"
 # [notify]
 # desktop = false   # default true
 
+# Optional, startup-only: interactive user-presence authentication (Touch ID /
+# SSH write refusal / execution-auth confirmation). Defaults to true on macOS,
+# false on Linux and Windows. Coding-agent process trees stay blocked either way.
+# [security]
+# user_presence_auth = false
+
 # Optional: a machine under a parent. With [local], this machine hosts its
 # own Senate (`senated --machine`, on loopback, its log under
 # senates/top/) and registers it with the team's Senate above as a child,

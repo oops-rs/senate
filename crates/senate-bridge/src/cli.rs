@@ -1359,6 +1359,11 @@ enum SetupCmd {
         /// The loopback address the local Senate serves on.
         #[arg(long, default_value = init::DEFAULT_LOCAL_LISTEN)]
         listen: String,
+        /// Disable interactive user-presence authentication in `[security]`
+        /// (`user_presence_auth = false`) for headless/server deployments.
+        /// Coding-agent process trees remain blocked.
+        #[arg(long)]
+        no_user_presence_auth: bool,
     },
     /// Set up Claude Code, Codex and agy. Dry run without --yes.
     ///
@@ -1922,8 +1927,17 @@ fn watch_leaves_out_paused_and_stopped_sessions_unless_all() {
     assert!(all[1].dim && all[1].title.ends_with("paused"));
 }
 
+fn will_prompt_authentication_at(config: Option<&std::path::Path>, request: &Request) -> bool {
+    let user_presence_auth = config.map_or(
+        cfg!(target_os = "macos"),
+        BridgeConfig::user_presence_auth_at,
+    );
+    cfg!(target_os = "macos") && user_presence_auth && crate::app_confirmation::required(request)
+}
+
 fn will_prompt_authentication(request: &Request) -> bool {
-    cfg!(target_os = "macos") && crate::app_confirmation::required(request)
+    let config = Paths::from_env().ok().map(|paths| paths.config());
+    will_prompt_authentication_at(config.as_deref(), request)
 }
 
 pub(super) fn announce_authentication(request: &Request) -> bool {
@@ -5241,6 +5255,7 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
             speaker,
             locale,
             listen,
+            no_user_presence_auth,
         } => {
             if !local {
                 anyhow::bail!(
@@ -5264,6 +5279,7 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
                     .map_err(anyhow::Error::msg)?,
                 locale,
                 listen,
+                user_presence_auth: no_user_presence_auth.then_some(false),
             };
             let path = init::init_local(&paths, &profile)?;
             println!("{}", path.display());
@@ -5965,4 +5981,39 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
             "CLI authentication notice mismatch for {request:?}"
         );
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("senate.toml");
+    std::fs::write(&cfg, "[security]\nuser_presence_auth = false\n").unwrap();
+    for request in &speaker_level {
+        assert!(
+            !will_prompt_authentication_at(Some(&cfg), request),
+            "CLI must not print Touch ID prompt when user_presence_auth = false for {request:?}"
+        );
+    }
+}
+
+#[test]
+fn setup_init_parses_no_user_presence_auth_flag() {
+    use clap::Parser as _;
+    let cli = Cli::try_parse_from([
+        "senate",
+        "setup",
+        "init",
+        "--local",
+        "--person",
+        "alice",
+        "--no-user-presence-auth",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Cmd::Setup {
+            command: SetupCmd::Init {
+                local: true,
+                no_user_presence_auth: true,
+                ..
+            }
+        })
+    ));
 }

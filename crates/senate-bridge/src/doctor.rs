@@ -217,6 +217,7 @@ pub fn worktree_checks(live: &Live, install: Option<&InstallOptions>, l: Locale)
 pub fn local(m: &Local<'_>) -> Vec<Check> {
     let l = m.locale;
     let mut checks = Vec::new();
+    checks.extend(security_checks(m.paths, l));
     if let Some(spec) = m.service {
         checks.extend(service_checks(spec, m.senated, m.manager, l));
     }
@@ -239,6 +240,25 @@ pub fn local(m: &Local<'_>) -> Vec<Check> {
         checks.extend(wsl::checks(wsl, m.service, l));
     }
     checks
+}
+
+/// Startup-only user-presence authentication check from `senate.toml`.
+pub fn security_checks(paths: &Paths, l: Locale) -> Vec<Check> {
+    let enabled = crate::BridgeConfig::user_presence_auth_at(&paths.config());
+    let check = if let Some(notice) =
+        crate::daemon::approval_guard::user_presence_auth_notice(l, enabled)
+    {
+        Check::warn("security.user_presence_auth", notice, None::<String>)
+    } else {
+        Check::ok(
+            "security.user_presence_auth",
+            l.pick(
+                "已启用用户现场认证",
+                "user-presence authentication is enabled",
+            ),
+        )
+    };
+    vec![check]
 }
 
 // ---- the service -----------------------------------------------------------

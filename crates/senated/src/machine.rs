@@ -1202,7 +1202,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let paths = Paths::new(dir.path().join("senate"));
-        let config = toml::from_str("person = \"alice\"\n")?;
+        let config = toml::from_str("person = \"alice\"\n[security]\nuser_presence_auth = true\n")?;
         let hosted = toml::from_str("[local]\nname = \"observe-test\"\n")?;
         let machine = Machine::start_with(paths.clone(), config, hosted, quiet()).await?;
         let top = machine

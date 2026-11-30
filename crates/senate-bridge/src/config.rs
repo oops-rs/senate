@@ -199,6 +199,9 @@ pub struct BridgeConfig {
     /// Receiver-side desk preferences (for cross-committee execution auth).
     #[serde(default, skip_serializing_if = "DeskConfig::is_empty")]
     pub desk: DeskConfig,
+    /// Startup-only security preferences (`[security]`, never mutable via agent IPC).
+    #[serde(default, skip_serializing_if = "SecurityConfig::is_empty")]
+    pub security: SecurityConfig,
     /// Named launch settings for hosted coding sessions on this machine.
     #[serde(
         default,
@@ -220,15 +223,15 @@ pub struct BridgeConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeskConfig {
     /// Explicit opt-in receiver bypass for cross-committee execution authorization.
-    /// Default is `false`: forwarded cross-committee requests without valid
-    /// `meta::EXECUTION_AUTH` keep the user-confirmation gate.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unsafe_ignore_execution_auth: bool,
+    /// When `None`, defaults to `false` if `user_presence_auth` is enabled, or
+    /// `true` if `user_presence_auth` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsafe_ignore_execution_auth: Option<bool>,
 }
 
 impl DeskConfig {
     pub fn is_empty(&self) -> bool {
-        !self.unsafe_ignore_execution_auth
+        self.unsafe_ignore_execution_auth.is_none()
     }
 
     /// Persist `[desk].unsafe_ignore_execution_auth` into `path` while preserving formatting.
@@ -241,23 +244,47 @@ impl DeskConfig {
         let mut doc: toml_edit::DocumentMut = text
             .parse()
             .map_err(|e: toml_edit::TomlError| format!("parsing {}: {e}", path.display()))?;
-        if enabled {
-            if !doc.contains_table("desk") {
-                doc["desk"] = toml_edit::Item::Table(toml_edit::Table::new());
-            }
-            doc["desk"]["unsafe_ignore_execution_auth"] = toml_edit::value(true);
-        } else if let Some(table) = doc.get_mut("desk").and_then(|item| item.as_table_mut()) {
-            table.remove("unsafe_ignore_execution_auth");
-            if table.is_empty() {
-                doc.remove("desk");
-            }
+        if !doc.contains_table("desk") {
+            doc["desk"] = toml_edit::Item::Table(toml_edit::Table::new());
         }
+        doc["desk"]["unsafe_ignore_execution_auth"] = toml_edit::value(enabled);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("creating {}: {e}", parent.display()))?;
         }
         std::fs::write(path, doc.to_string())
             .map_err(|e| format!("writing {}: {e}", path.display()))
+    }
+}
+
+/// `[security]` in `senate.toml`: startup-only user-presence authentication
+/// settings (never mutable via agent IPC).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    /// Whether interactive user-presence authentication (Touch ID, signed app
+    /// confirmation, and SSH write refusal) is required for Speaker-level and
+    /// operator writes.
+    ///
+    /// Absent (`None`): defaults to `true` on macOS, and `false` on Linux and
+    /// Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_presence_auth: Option<bool>,
+}
+
+impl SecurityConfig {
+    pub fn is_empty(&self) -> bool {
+        self.user_presence_auth.is_none()
+    }
+
+    /// Effective `user_presence_auth` setting on the current OS (`true` on
+    /// macOS, `false` on Linux and Windows when unset).
+    pub fn user_presence_auth_enabled(&self) -> bool {
+        self.user_presence_auth_for(cfg!(target_os = "macos"))
+    }
+
+    /// Effective `user_presence_auth` setting given an explicit platform default.
+    pub fn user_presence_auth_for(&self, platform_default: bool) -> bool {
+        self.user_presence_auth.unwrap_or(platform_default)
     }
 }
 
@@ -444,6 +471,7 @@ impl fmt::Debug for BridgeConfig {
             .field("agents", &self.agents)
             .field("agent", &self.agent)
             .field("desk", &self.desk)
+            .field("security", &self.security)
             .field("profiles", &self.profiles)
             .field("uplink", &self.uplink)
             .finish()
@@ -906,6 +934,7 @@ impl BridgeConfig {
             agents: AgentNames::default(),
             agent: AgentDefaults::default(),
             desk: DeskConfig::default(),
+            security: SecurityConfig::default(),
             profiles: BTreeMap::new(),
             uplink: None,
         }
@@ -987,6 +1016,42 @@ impl BridgeConfig {
             .and_then(|text| toml::from_str::<OnlyLocale>(&text).ok())
             .map(|f| f.locale)
             .unwrap_or_default()
+    }
+
+    /// Effective `user_presence_auth` from `path` (defaults to `true` on macOS,
+    /// `false` on Linux and Windows when unset or unreadable).
+    pub fn user_presence_auth_at(path: &Path) -> bool {
+        #[derive(Deserialize)]
+        struct OnlySecurity {
+            #[serde(default)]
+            security: SecurityConfig,
+        }
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<OnlySecurity>(&text).ok())
+            .map_or_else(
+                || SecurityConfig::default().user_presence_auth_enabled(),
+                |f| f.security.user_presence_auth_enabled(),
+            )
+    }
+
+    /// Whether interactive user-presence authentication is enabled at startup.
+    pub fn user_presence_auth(&self) -> bool {
+        self.security.user_presence_auth_enabled()
+    }
+
+    /// Effective `unsafe_ignore_execution_auth` setting: explicit `[desk]` value
+    /// when set, else `false` when `user_presence_auth` is enabled and `true`
+    /// when `user_presence_auth` is `false`.
+    pub fn effective_unsafe_ignore_execution_auth(&self) -> bool {
+        self.effective_unsafe_ignore_execution_auth_for(cfg!(target_os = "macos"))
+    }
+
+    /// Platform-parameterized variant of [`Self::effective_unsafe_ignore_execution_auth`].
+    pub fn effective_unsafe_ignore_execution_auth_for(&self, platform_default: bool) -> bool {
+        self.desk
+            .unsafe_ignore_execution_auth
+            .unwrap_or_else(|| !self.security.user_presence_auth_for(platform_default))
     }
 
     /// The Senate's address is an http(s) URL, and the token is set.
@@ -1528,6 +1593,9 @@ note = "Use for diagnosis."
             toml::from_str("server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n").unwrap();
         let default_toml = toml::to_string(&default_cfg).unwrap();
         assert!(!default_toml.contains("unsafe_ignore_execution_auth"));
+        assert_eq!(default_cfg.desk.unsafe_ignore_execution_auth, None);
+        assert!(!default_cfg.effective_unsafe_ignore_execution_auth_for(true));
+        assert!(default_cfg.effective_unsafe_ignore_execution_auth_for(false));
 
         let unsafe_cfg: BridgeConfig = toml::from_str(
             "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n[desk]\nunsafe_ignore_execution_auth = true\n",
@@ -1538,20 +1606,74 @@ note = "Use for diagnosis."
             roundtrip.contains("unsafe_ignore_execution_auth = true"),
             "{roundtrip}"
         );
+        assert!(unsafe_cfg.effective_unsafe_ignore_execution_auth_for(true));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("senate.toml");
         std::fs::write(
             &path,
-            "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n",
+            "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n[security]\nuser_presence_auth = false\n",
         )
         .unwrap();
-        DeskConfig::set_unsafe_ignore_execution_auth(&path, true).unwrap();
         let loaded = BridgeConfig::load(&path).unwrap();
-        assert!(loaded.desk.unsafe_ignore_execution_auth);
-        assert_eq!(loaded.token, "t");
+        assert_eq!(loaded.security.user_presence_auth, Some(false));
+        assert!(
+            loaded.effective_unsafe_ignore_execution_auth(),
+            "user_presence_auth = false defaults unsafe_ignore_execution_auth = true"
+        );
         DeskConfig::set_unsafe_ignore_execution_auth(&path, false).unwrap();
         let loaded = BridgeConfig::load(&path).unwrap();
-        assert!(!loaded.desk.unsafe_ignore_execution_auth);
+        assert_eq!(loaded.desk.unsafe_ignore_execution_auth, Some(false));
+        assert!(
+            !loaded.effective_unsafe_ignore_execution_auth(),
+            "explicit false persists even when user_presence_auth = false"
+        );
+        DeskConfig::set_unsafe_ignore_execution_auth(&path, true).unwrap();
+        let loaded = BridgeConfig::load(&path).unwrap();
+        assert_eq!(loaded.desk.unsafe_ignore_execution_auth, Some(true));
+        assert!(loaded.effective_unsafe_ignore_execution_auth());
+        assert_eq!(loaded.token, "t");
+    }
+
+    #[test]
+    fn security_user_presence_auth_defaults_and_overrides_by_platform() {
+        let default_cfg: BridgeConfig =
+            toml::from_str("server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n").unwrap();
+        assert_eq!(default_cfg.security.user_presence_auth, None);
+        assert!(default_cfg.security.user_presence_auth_for(true));
+        assert!(!default_cfg.security.user_presence_auth_for(false));
+        assert_eq!(default_cfg.user_presence_auth(), cfg!(target_os = "macos"));
+
+        let disabled: BridgeConfig = toml::from_str(
+            "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n[security]\nuser_presence_auth = false\n",
+        )
+        .unwrap();
+        assert_eq!(disabled.security.user_presence_auth, Some(false));
+        assert!(!disabled.security.user_presence_auth_for(true));
+        assert!(!disabled.security.user_presence_auth_for(false));
+        assert!(!disabled.user_presence_auth());
+        assert!(disabled.effective_unsafe_ignore_execution_auth_for(true));
+
+        let enabled: BridgeConfig = toml::from_str(
+            "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n[security]\nuser_presence_auth = true\n",
+        )
+        .unwrap();
+        assert_eq!(enabled.security.user_presence_auth, Some(true));
+        assert!(enabled.security.user_presence_auth_for(true));
+        assert!(enabled.security.user_presence_auth_for(false));
+        assert!(enabled.user_presence_auth());
+        assert!(!enabled.effective_unsafe_ignore_execution_auth_for(false));
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        assert_eq!(
+            BridgeConfig::user_presence_auth_at(&missing),
+            cfg!(target_os = "macos")
+        );
+        let file = dir.path().join("senate.toml");
+        std::fs::write(&file, "[security]\nuser_presence_auth = false\n").unwrap();
+        assert!(!BridgeConfig::user_presence_auth_at(&file));
+        std::fs::write(&file, "[security]\nuser_presence_auth = true\n").unwrap();
+        assert!(BridgeConfig::user_presence_auth_at(&file));
     }
 }

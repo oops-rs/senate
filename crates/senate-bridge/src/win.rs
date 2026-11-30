@@ -23,16 +23,24 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, OpenJobObjectW,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+};
+use windows_sys::Win32::System::Pipes::{
+    GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
+};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
+    OpenThreadToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW,
 };
 
 /// A handle closed on drop.
@@ -117,19 +125,15 @@ pub(crate) fn current_default_owner() -> io::Result<Sid> {
     token_sid(unsafe { GetCurrentProcess() }, TokenOwner)
 }
 
-/// A SID-valued token field, TokenUser or TokenOwner: both structures
-/// start with a pointer to the SID, which lies in the same buffer.
-fn token_sid(
-    process: HANDLE,
+/// A SID-valued token field, TokenUser or TokenOwner, read from an already-open
+/// token handle.
+fn token_sid_from_token(
+    token: HANDLE,
     class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
 ) -> io::Result<Sid> {
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: `process` is a live process handle with query access.
-    check(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })?;
-    let token = Owned(token);
     let mut needed = 0u32;
     // SAFETY: a size query with no buffer.
-    let ok = unsafe { GetTokenInformation(token.0, class, std::ptr::null_mut(), 0, &mut needed) };
+    let ok = unsafe { GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut needed) };
     if ok == 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
@@ -141,7 +145,7 @@ fn token_sid(
     // SAFETY: the buffer holds `needed` bytes.
     check(unsafe {
         GetTokenInformation(
-            token.0,
+            token,
             class,
             buffer.as_mut_ptr().cast(),
             needed,
@@ -157,6 +161,48 @@ fn token_sid(
     let len = 8 + 4 * usize::from(unsafe { *sid.add(1) });
     // SAFETY: `len` bytes of the SID are inside `buffer`.
     Ok(Sid(unsafe { std::slice::from_raw_parts(sid, len) }.to_vec()))
+}
+
+/// A SID-valued token field, TokenUser or TokenOwner: both structures
+/// start with a pointer to the SID, which lies in the same buffer.
+fn token_sid(
+    process: HANDLE,
+    class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+) -> io::Result<Sid> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `process` is a live process handle with query access.
+    check(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })?;
+    let token = Owned(token);
+    token_sid_from_token(token.0, class)
+}
+
+/// Reverts thread impersonation when dropped; strictly synchronous and never
+/// held across `.await`.
+struct ImpersonationGuard;
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with a successful `ImpersonateNamedPipeClient` on the
+        // current OS thread, with no `.await` while live.
+        let _ = unsafe { RevertToSelf() };
+    }
+}
+
+/// The user behind a connected named-pipe client, read via kernel pipe
+/// impersonation (`ImpersonateNamedPipeClient` + `OpenThreadToken` with
+/// `OpenAsSelf = TRUE`). Succeeds even when the client runs at High Integrity
+/// (OpenSSH / elevated terminal) and the server runs at Medium Integrity.
+pub(crate) fn pipe_client_user(pipe: RawHandle) -> io::Result<Sid> {
+    // SAFETY: `pipe` is a connected server named-pipe handle owned by caller.
+    check(unsafe { ImpersonateNamedPipeClient(pipe) })?;
+    let _guard = ImpersonationGuard;
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentThread()` returns a pseudo-handle needing no close;
+    // `OpenAsSelf = 1` queries the impersonation token using the server's own
+    // security context.
+    check(unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) })?;
+    let token = Owned(token);
+    token_sid_from_token(token.0, TokenUser)
 }
 
 /// The user this process runs as.
@@ -300,7 +346,13 @@ pub(crate) fn pipe_server(handle: RawHandle) -> io::Result<u32> {
 /// A process's creation time (FILETIME, 100 ns since 1601): together with
 /// its pid, the process instance.
 pub(crate) fn birth(pid: u32) -> io::Result<u64> {
-    let process = open(pid)?;
+    let process = match open(pid) {
+        Ok(process) => process,
+        // `LeastPrivilege` (Medium IL) cannot `OpenProcess` an elevated
+        // High-IL same-user peer; read `CreateTime` from the kernel table.
+        Err(error) if foreign(&error) => return birth_from_system_info(pid),
+        Err(error) => return Err(error),
+    };
     let zero = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -538,6 +590,308 @@ pub(crate) fn boot_id() -> io::Result<String> {
     Ok(format!("windows-boot-{}", info.boot_time))
 }
 
+#[repr(C)]
+#[allow(dead_code)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct SystemProcessInfo {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+}
+
+fn birth_from_system_info(pid: u32) -> io::Result<u64> {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "process id 0 has no birth time",
+        ));
+    }
+    let mut bytes = 128 * 1024_usize;
+    let mut returned = 0u32;
+    let buffer = loop {
+        let mut buffer = vec![0u64; bytes.div_ceil(std::mem::size_of::<u64>())];
+        let buf_len = u32::try_from(buffer.len() * std::mem::size_of::<u64>())
+            .map_err(|_| io::Error::other("system process buffer overflow"))?;
+        // SAFETY: `buffer` is 8-byte aligned and `buf_len` bytes long.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                buf_len,
+                &mut returned,
+            )
+        };
+        if status == 0 {
+            break buffer;
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH && bytes < 64 * 1024 * 1024 {
+            let needed = (returned as usize).saturating_add(64 * 1024);
+            bytes = needed.max(bytes.saturating_mul(2));
+            continue;
+        }
+        return Err(io::Error::other(format!(
+            "system process table is unavailable (NTSTATUS {status:#x})"
+        )));
+    };
+    let raw = buffer.as_ptr().cast::<u8>();
+    let cap = buffer.len() * std::mem::size_of::<u64>();
+    let valid_len = if returned == 0 {
+        cap
+    } else {
+        (returned as usize).min(cap)
+    };
+    let mut offset = 0usize;
+    while offset + std::mem::size_of::<SystemProcessInfo>() <= valid_len {
+        // SAFETY: `offset + size_of::<SystemProcessInfo>() <= valid_len` bounds
+        // the read within `buffer`.
+        let entry =
+            unsafe { std::ptr::read_unaligned(raw.add(offset).cast::<SystemProcessInfo>()) };
+        if entry.unique_process_id == pid as usize {
+            return u64::try_from(entry.create_time)
+                .ok()
+                .filter(|&t| t > 0)
+                .ok_or_else(|| io::Error::other("process creation time is unavailable"));
+        }
+        if entry.next_entry_offset == 0 {
+            break;
+        }
+        let Some(next) = offset.checked_add(entry.next_entry_offset as usize) else {
+            break;
+        };
+        offset = next;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("process {pid} not found in system process table"),
+    ))
+}
+
+const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
+const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
+const JOB_OBJECT_QUERY: u32 = 0x0004;
+const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+
+fn configure_job(handle: HANDLE, kill_on_close: bool) -> io::Result<()> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // Leave JOB_OBJECT_LIMIT_BREAKAWAY_OK and JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+    // unset so child processes cannot break out of containment.
+    info.BasicLimitInformation.LimitFlags = if kill_on_close {
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    } else {
+        0
+    };
+    // SAFETY: `handle` is a valid Job Object handle and `info` is the exact
+    // layout for `JobObjectExtendedLimitInformation`.
+    check(unsafe {
+        SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    })
+}
+
+/// A Windows Job Object kernel handle, closed on drop.
+///
+/// Breakaway is disabled on creation so child processes cannot escape the job
+/// with `CREATE_BREAKAWAY_FROM_JOB`. Phase C (`host/conpty.rs`) uses this to
+/// contain spawned ConPTY and Codex processes.
+pub(crate) struct JobObject(HANDLE);
+
+// SAFETY: A Win32 Job Object handle is thread-safe across assign, query,
+// terminate, and close calls.
+unsafe impl Send for JobObject {}
+// SAFETY: A Win32 Job Object handle is thread-safe across assign, query,
+// terminate, and close calls.
+unsafe impl Sync for JobObject {}
+
+impl Drop for JobObject {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned open by CreateJobObjectW or OpenJobObjectW.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+impl JobObject {
+    /// Create an anonymous Job Object with breakaway disabled.
+    ///
+    /// When `kill_on_close` is `true`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is
+    /// set so all assigned processes terminate when the last handle closes.
+    pub(crate) fn create(kill_on_close: bool) -> io::Result<Self> {
+        // SAFETY: null security attributes and null name create a private job.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self(handle);
+        configure_job(job.0, kill_on_close)?;
+        Ok(job)
+    }
+
+    /// Create (or open) a named Job Object protected by `security` with
+    /// breakaway disabled.
+    pub(crate) fn create_named(
+        name: &str,
+        security: &OwnerOnly,
+        kill_on_close: bool,
+    ) -> io::Result<Self> {
+        let name = wide(name);
+        let attrs = security.attributes();
+        // SAFETY: `attrs` points into `security` which outlives this call, and
+        // `name` is NUL-terminated UTF-16.
+        let handle = unsafe { CreateJobObjectW(&raw const attrs, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self(handle);
+        configure_job(job.0, kill_on_close)?;
+        Ok(job)
+    }
+
+    /// Open an existing named Job Object for `IsProcessInJob` membership queries.
+    pub(crate) fn open_query(name: &str) -> io::Result<Self> {
+        let name = wide(name);
+        // SAFETY: `name` is NUL-terminated UTF-16.
+        let handle = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+
+    /// Open an existing named Job Object with assign, query, and terminate rights.
+    pub(crate) fn open(name: &str) -> io::Result<Self> {
+        let name = wide(name);
+        let access = JOB_OBJECT_ASSIGN_PROCESS
+            | JOB_OBJECT_SET_ATTRIBUTES
+            | JOB_OBJECT_QUERY
+            | JOB_OBJECT_TERMINATE;
+        // SAFETY: `name` is NUL-terminated UTF-16.
+        let handle = unsafe { OpenJobObjectW(access, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+
+    /// Assign an already-open process handle (`PROCESS_SET_QUOTA | PROCESS_TERMINATE`)
+    /// to this Job Object. Intended for `CREATE_SUSPENDED` processes before
+    /// `ResumeThread`.
+    pub(crate) fn assign_process_handle(&self, process: RawHandle) -> io::Result<()> {
+        // SAFETY: `self.0` is a valid Job Object handle and `process` is a valid
+        // process handle supplied by the caller.
+        check(unsafe { AssignProcessToJobObject(self.0, process) })
+    }
+
+    /// Assign a running process by PID to this Job Object.
+    pub(crate) fn assign_pid(&self, pid: u32) -> io::Result<()> {
+        // SAFETY: OpenProcess has no memory arguments.
+        let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let process = Owned(handle);
+        self.assign_process_handle(process.0)
+    }
+
+    /// Check whether an open process handle (`PROCESS_QUERY_LIMITED_INFORMATION`)
+    /// belongs to this Job Object (including via nested jobs).
+    pub(crate) fn contains_process_handle(&self, process: RawHandle) -> io::Result<bool> {
+        let mut inside: i32 = 0;
+        // SAFETY: `self.0` is a valid Job Object handle, `process` is a live
+        // process handle, and `inside` is writable.
+        check(unsafe { IsProcessInJob(process, self.0, &mut inside) })?;
+        Ok(inside != 0)
+    }
+
+    /// Check whether `pid` belongs to this Job Object.
+    #[allow(dead_code)]
+    pub(crate) fn contains_pid(&self, pid: u32) -> io::Result<bool> {
+        let process = match open(pid) {
+            Ok(process) => process,
+            // A process the daemon cannot open (High IL / SYSTEM) cannot be
+            // inside the daemon's Medium-IL hosted Job Objects.
+            Err(error) if foreign(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        self.contains_process_handle(process.0)
+    }
+
+    /// Return the current `JOBOBJECT_BASIC_LIMIT_INFORMATION::LimitFlags`.
+    #[allow(dead_code)]
+    pub(crate) fn limit_flags(&self) -> io::Result<u32> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut returned = 0u32;
+        // SAFETY: `self.0` is a valid Job Object handle and `info` matches
+        // `JobObjectExtendedLimitInformation`.
+        check(unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                (&raw mut info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                &mut returned,
+            )
+        })?;
+        Ok(info.BasicLimitInformation.LimitFlags)
+    }
+
+    /// Terminate every process inside this Job Object with `exit_code`.
+    pub(crate) fn terminate(&self, exit_code: u32) -> io::Result<()> {
+        // SAFETY: `self.0` is a valid Job Object handle.
+        check(unsafe { TerminateJobObject(self.0, exit_code) })
+    }
+
+    /// Borrow the underlying raw Win32 handle.
+    #[allow(dead_code)]
+    pub(crate) fn raw_handle(&self) -> RawHandle {
+        self.0
+    }
+}
+
+/// Check whether `pid` is contained in any of `jobs`, opening `pid` once.
+pub(crate) fn any_job_contains_pid<'a>(
+    jobs: impl IntoIterator<Item = &'a JobObject>,
+    pid: u32,
+) -> io::Result<bool> {
+    let mut jobs = jobs.into_iter().peekable();
+    if jobs.peek().is_none() {
+        return Ok(false);
+    }
+    let process = match open(pid) {
+        Ok(process) => process,
+        // A higher-IL/foreign process cannot belong to `senated`'s own
+        // Medium-IL hosted Job Objects.
+        Err(error) if foreign(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for job in jobs {
+        if job.contains_process_handle(process.0)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +909,14 @@ mod tests {
         assert!(birth(entry.parent)? < birth(me)?);
         assert_eq!(executable(me)?, std::env::current_exe()?);
         assert_eq!(boot_id()?, boot_id()?);
+        Ok(())
+    }
+
+    #[test]
+    fn system_info_birth_matches_open_process_birth() -> io::Result<()> {
+        let me = std::process::id();
+        assert_eq!(birth_from_system_info(me)?, birth(me)?);
+        assert!(birth_from_system_info(0).is_err());
         Ok(())
     }
 
@@ -586,6 +948,77 @@ mod tests {
         std::fs::write(home.join("token"), "x")?;
         assert!(admits_only_me(&home.join("token"))?, "inherited");
         assert_eq!(std::fs::read_to_string(home.join("token"))?, "x");
+        Ok(())
+    }
+
+    #[test]
+    fn job_object_contains_child_and_grandchild_and_disables_breakaway() -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        };
+
+        let job = JobObject::create(false)?;
+        let flags = job.limit_flags()?;
+        assert_eq!(flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK, 0);
+        assert_eq!(flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, 0);
+        assert_eq!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+        assert!(!job.contains_pid(std::process::id())?);
+
+        let mut child = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "ping -n 2 127.0.0.1 >nul && ping -n 10 127.0.0.1 >nul",
+            ])
+            .spawn()?;
+        job.assign_pid(child.id())?;
+        assert!(job.contains_pid(child.id())?);
+
+        // Wait for the second ping (born after assign_pid) to appear as a grandchild.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut grandchild_pid = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(entry) = processes()?.into_iter().find(|entry| {
+                entry.parent == child.id() && entry.name.eq_ignore_ascii_case("ping.exe")
+            }) && job.contains_pid(entry.pid)?
+            {
+                grandchild_pid = Some(entry.pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let grandchild_pid = grandchild_pid.expect("grandchild process observed inside job");
+        assert!(any_job_contains_pid([&job], grandchild_pid)?);
+
+        job.terminate(1)?;
+        let _ = child.wait()?;
+        Ok(())
+    }
+
+    #[test]
+    fn job_object_with_kill_on_close_terminates_children_on_drop() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let job_name = format!(
+            "Local\\senate-test-job-{}-{}",
+            std::process::id(),
+            dir.path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("x")
+        );
+        let job = JobObject::create_named(&job_name, &OwnerOnly::current()?, true)?;
+        assert_ne!(job.limit_flags()? & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+        let observer = JobObject::open_query(&job_name)?;
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 15 127.0.0.1 >nul"])
+            .spawn()?;
+        job.assign_pid(child.id())?;
+        assert!(observer.contains_pid(child.id())?);
+
+        drop(observer);
+        drop(job);
+        let status = child.wait()?;
+        assert!(!status.success() || !alive(child.id()));
         Ok(())
     }
 }
