@@ -113,6 +113,26 @@ Attach the DMG to the release for the tag. The remote administrator helper
 only when the owner says so; when it is, put its checksum in the release
 notes (the README's "Remote machines" says why).
 
+### GitHub Actions release secrets (`.github/workflows/release.yml`)
+
+Pushing a `v*` tag triggers `Release Binaries` for macOS (`aarch64`/`x86_64`),
+Linux (`x86_64`/`aarch64`), and Windows (`x86_64`). Configure these repository
+secrets so macOS releases ship signed binaries (required for `senate spawn` /
+protected hosting on macOS), a signed/notarized `Senate-<version>.dmg`, and an
+updated Homebrew tap:
+
+| Secret | Required for | Notes |
+| :--- | :--- | :--- |
+| `MACOS_CERT_P12_BASE64` | Signed macOS CLI/daemon (`SENATE_PERSON_TEAM_ID`) & `Senate-<version>.dmg` | Base64-encoded `.p12` holding the `Developer ID Application` cert + key (`base64 -i cert.p12 \| tr -d '\n'`). Team ID is extracted automatically from `subject.OU`. |
+| `MACOS_CERT_PASSWORD` | Signed macOS builds | Password protecting `MACOS_CERT_P12_BASE64`. |
+| `APPLE_ID` | Apple notarization (optional) | Apple ID for `xcrun notarytool`. |
+| `APPLE_APP_SPECIFIC_PASSWORD` | Apple notarization (optional) | App-specific password from `appleid.apple.com`. |
+| `HOMEBREW_TAP_TOKEN` | Automatic `oops-rs/homebrew-tap` update (optional) | Fine-grained PAT with `contents: write` on `oops-rs/homebrew-tap`. |
+
+Without `MACOS_CERT_P12_BASE64`, macOS tarballs fall back to ad-hoc signatures
+without `SENATE_PERSON_TEAM_ID` (native sessions still work, hosted sessions on
+macOS do not) and the `Senate-<version>.dmg` job is skipped.
+
 ## 7. Installing
 
 Installing the new version on a machine that is in use is its own step, and

@@ -113,6 +113,67 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
+      - name: Import macOS signing certificate
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERT_P12_BASE64" ]; then
+            echo "::warning::MACOS_CERT_P12_BASE64 is not configured; macOS binaries will be ad-hoc signed without SENATE_PERSON_TEAM_ID (hosted sessions require a signed build on macOS)."
+            exit 0
+          fi
+          if [ -z "$MACOS_CERT_PASSWORD" ]; then
+            echo "error: MACOS_CERT_PASSWORD must be set when MACOS_CERT_P12_BASE64 is configured" >&2
+            exit 1
+          fi
+
+          keychain="$RUNNER_TEMP/senate-signing.keychain-db"
+          keychain_pass="$(uuidgen)"
+          echo "::add-mask::$keychain_pass"
+          p12="$RUNNER_TEMP/senate-cert.p12"
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$p12"
+
+          security create-keychain -p "$keychain_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pass" "$keychain"
+          security import "$p12" -k "$keychain" -f pkcs12 -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain" >/dev/null
+          existing_keychains="$(security list-keychains -d user | tr -d '"' | xargs)"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain" $existing_keychains
+          security default-keychain -d user -s "$keychain"
+
+          match="$(security find-identity -v -p codesigning "$keychain" | grep -F 'Developer ID Application' | head -1 || true)"
+          if [ -z "$match" ]; then
+            echo "error: no Developer ID Application identity found in MACOS_CERT_P12_BASE64" >&2
+            exit 1
+          fi
+          identity="$(awk '{print $2}' <<<"$match")"
+          team="$(security find-certificate -a -Z -p "$keychain" \
+            | awk -v want="$identity" '
+                /^SHA-1 hash:/ { keep = ($3 == want) }
+                keep && /BEGIN CERTIFICATE/ { pem = 1 }
+                keep && pem { print }
+                keep && /END CERTIFICATE/ { exit }' \
+            | openssl x509 -noout -subject -nameopt multiline 2>/dev/null \
+            | sed -n 's/^ *organizationalUnitName *= *//p' | head -1)"
+          if [ -z "$team" ]; then
+            echo "error: could not extract Apple Team ID (subject.OU) from signing certificate $identity" >&2
+            exit 1
+          fi
+
+          echo "Imported Developer ID Application identity $identity (team $team)"
+          {
+            echo "SIGN_KEYCHAIN=$keychain"
+            echo "SIGN_IDENTITY=$identity"
+            echo "TEAM_ID=$team"
+            echo "SENATE_PERSON_TEAM_ID=$team"
+          } >> "$GITHUB_ENV"
+
       - name: Build senate and senated
         shell: bash
         env:
@@ -136,6 +197,8 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
           CROSS: ${{ matrix.cross }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           set -euo pipefail
           bin_dir="target/${TARGET}/release"
@@ -147,8 +210,34 @@ jobs:
           chmod 755 "${stage}/senate" "${stage}/senated"
 
           if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign --force --sign - "${stage}/senate"
-            codesign --force --sign - "${stage}/senated"
+            if [ -n "${SIGN_IDENTITY:-}" ]; then
+              codesign --force --options runtime --identifier dev.senate.cli \
+                --sign "$SIGN_IDENTITY" --timestamp "${stage}/senate"
+              codesign --force --options runtime --identifier dev.senate.daemon \
+                --sign "$SIGN_IDENTITY" --timestamp "${stage}/senated"
+              codesign --verify --strict \
+                -R "=anchor apple generic and identifier \"dev.senate.cli\" and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
+                "${stage}/senate"
+              codesign --verify --strict \
+                -R "=anchor apple generic and identifier \"dev.senate.daemon\" and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
+                "${stage}/senated"
+
+              if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
+                notary_zip="$RUNNER_TEMP/senate-${TAG}-${TARGET}-notary.zip"
+                ditto -c -k --keepParent "$stage" "$notary_zip"
+                xcrun notarytool submit "$notary_zip" \
+                  --apple-id "$APPLE_ID" \
+                  --team-id "$TEAM_ID" \
+                  --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                  --wait
+                rm -f "$notary_zip"
+              else
+                echo "::warning::APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD not configured; signed macOS CLI binaries were not notarized."
+              fi
+            else
+              codesign --force --sign - "${stage}/senate"
+              codesign --force --sign - "${stage}/senated"
+            fi
           fi
 
           if [ "$CROSS" = "false" ]; then
@@ -164,6 +253,13 @@ jobs:
             (cd dist && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
           fi
           rm -rf "$stage"
+
+      - name: Clean up macOS signing keychain
+        if: always() && runner.os == 'macOS' && env.SIGN_KEYCHAIN != ''
+        shell: bash
+        run: |
+          security delete-keychain "$SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/senate-cert.p12"
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -201,9 +297,141 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  build-macos-app:
+    name: Build macOS Senate.app DMG
+    needs: prepare
+    runs-on: macos-15
+    env:
+      MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Skip when macOS signing certificate is unavailable
+        if: ${{ env.MACOS_CERT_P12_BASE64 == '' }}
+        run: echo "MACOS_CERT_P12_BASE64 is not configured; skipping signed Senate.app DMG build"
+
+      - name: Checkout ${{ needs.prepare.outputs.tag }}
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install Rust toolchain and xcodegen
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-app
+
+      - name: Install xcodegen
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        run: brew install xcodegen
+
+      - name: Import macOS signing certificate and notary profile
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERT_PASSWORD" ]; then
+            echo "error: MACOS_CERT_PASSWORD must be set when MACOS_CERT_P12_BASE64 is configured" >&2
+            exit 1
+          fi
+
+          keychain="$RUNNER_TEMP/senate-app-signing.keychain-db"
+          keychain_pass="$(uuidgen)"
+          echo "::add-mask::$keychain_pass"
+          p12="$RUNNER_TEMP/senate-app-cert.p12"
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$p12"
+
+          security create-keychain -p "$keychain_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pass" "$keychain"
+          security import "$p12" -k "$keychain" -f pkcs12 -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security -T /usr/bin/productbuild
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain" >/dev/null
+          existing_keychains="$(security list-keychains -d user | tr -d '"' | xargs)"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain" $existing_keychains
+          security default-keychain -d user -s "$keychain"
+
+          match="$(security find-identity -v -p codesigning "$keychain" | grep -F 'Developer ID Application' | head -1 || true)"
+          if [ -z "$match" ]; then
+            echo "error: no Developer ID Application identity found in MACOS_CERT_P12_BASE64" >&2
+            exit 1
+          fi
+          identity="$(awk '{print $2}' <<<"$match")"
+          team="$(security find-certificate -a -Z -p "$keychain" \
+            | awk -v want="$identity" '
+                /^SHA-1 hash:/ { keep = ($3 == want) }
+                keep && /BEGIN CERTIFICATE/ { pem = 1 }
+                keep && pem { print }
+                keep && /END CERTIFICATE/ { exit }' \
+            | openssl x509 -noout -subject -nameopt multiline 2>/dev/null \
+            | sed -n 's/^ *organizationalUnitName *= *//p' | head -1)"
+          if [ -z "$team" ]; then
+            echo "error: could not extract Apple Team ID (subject.OU) from signing certificate $identity" >&2
+            exit 1
+          fi
+
+          notarize=0
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
+            xcrun notarytool store-credentials senate-notary \
+              --apple-id "$APPLE_ID" \
+              --team-id "$team" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --keychain "$keychain"
+            notarize=1
+          fi
+
+          {
+            echo "SIGN_KEYCHAIN=$keychain"
+            echo "SIGN_IDENTITY=$identity"
+            echo "NOTARIZE=$notarize"
+          } >> "$GITHUB_ENV"
+
+      - name: Build, sign, and package Senate.app DMG
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "${NOTARIZE:-0}" != "1" ]; then
+            args+=(--no-notarize)
+          fi
+          SENATE_SIGN_IDENTITY="$SIGN_IDENTITY" apps/macos/scripts/release.sh "${args[@]}"
+          version="${TAG#v}"
+          dmg="apps/macos/build/release/Senate-${version}.dmg"
+          mkdir -p dist
+          cp "$dmg" "dist/Senate-${version}.dmg"
+          (cd dist && shasum -a 256 "Senate-${version}.dmg" > "Senate-${version}.dmg.sha256")
+
+      - name: Upload macOS DMG artifact
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-dmg
+          path: |
+            dist/*.dmg
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Clean up macOS signing keychain
+        if: always() && env.SIGN_KEYCHAIN != ''
+        shell: bash
+        run: |
+          security delete-keychain "$SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/senate-app-cert.p12"
+
   publish:
     name: Publish GitHub Release
-    needs: [prepare, build]
+    needs: [prepare, build, build-macos-app]
     runs-on: ubuntu-22.04
     steps:
       - name: Download build artifacts
@@ -228,11 +456,13 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*.tar.gz dist/*.zip dist/*.dmg dist/*.sha256 dist/SHA256SUMS.txt)
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" --repo "$GH_REPO" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" --repo "$GH_REPO" "${assets[@]}" --clobber
           else
             gh release create "$TAG" --repo "$GH_REPO" \
-              dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt \
+              "${assets[@]}" \
               --title "Senate $TAG" \
               --generate-notes
           fi
