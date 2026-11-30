@@ -269,6 +269,7 @@ fn manager_default_path(platform: service::Platform) -> &'static str {
     match platform {
         service::Platform::Macos => "/usr/bin:/bin:/usr/sbin:/sbin",
         service::Platform::Linux => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        service::Platform::Windows => r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem",
     }
 }
 
@@ -337,7 +338,7 @@ pub fn service_checks(
 ) -> Vec<Check> {
     let mut checks = Vec::new();
     let file = spec.file();
-    let installed = std::fs::read_to_string(&file).ok();
+    let installed = service::read_service_file(spec.platform, &file).ok();
     match (senated, &installed) {
         (None, _) => checks.push(Check::fail(
             "service.file",
@@ -364,7 +365,7 @@ pub fn service_checks(
         (Some(senated), Some(now)) => checks.push(file_check(spec, senated, now, l)),
     }
     if let (Some(senated), Some(now)) = (senated, &installed)
-        && now.contains(&*spec.managed_senated().to_string_lossy())
+        && service::file_runs_managed_copy(spec, now)
     {
         checks.push(copy_check(spec, senated, l));
     }

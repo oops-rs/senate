@@ -72,6 +72,56 @@ fn wide_path(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let Ok(len_in) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    // SAFETY: `bytes.as_ptr()` is readable for `len_in` bytes; with `cchwidechar == 0`
+    // Windows returns the required UTF-16 code unit count without writing.
+    let needed = unsafe {
+        windows_sys::Win32::Globalization::MultiByteToWideChar(
+            codepage,
+            0,
+            bytes.as_ptr(),
+            len_in,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` is allocated for `needed` code units.
+    let written = unsafe {
+        windows_sys::Win32::Globalization::MultiByteToWideChar(
+            codepage,
+            0,
+            bytes.as_ptr(),
+            len_in,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
+}
+
+/// Decode console/CLI output bytes (e.g. `schtasks /Query`) as UTF-8 when valid,
+/// otherwise using the Windows OEM code page (`CP_OEMCP`, e.g. CP936 on Chinese
+/// Windows) with lossy UTF-8 fallback.
+pub(crate) fn decode_oem_or_utf8(bytes: &[u8]) -> String {
+    decode_codepage(windows_sys::Win32::Globalization::CP_OEMCP, bytes)
+}
+
 /// A security identifier, copied out of a token.
 #[derive(Clone)]
 pub(crate) struct Sid(Vec<u8>);
