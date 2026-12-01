@@ -29,6 +29,15 @@ struct InstalledScene: Identifiable, Hashable, Sendable {
     /// The name its grant is issued under: the scene's label, then its tag.
     var grantName: String { "\(String(manifest.name.prefix(48))) · \(grantTag)" }
 
+    /// Display name for UI: capitalizes a lowercase leading character (e.g.
+    /// `"town"` -> `"Town"`) without mutating `manifest.name` or bundle digests.
+    var displayName: String { Self.displayName(for: manifest.name) }
+
+    static func displayName(for raw: String) -> String {
+        guard let first = raw.first, first.isLowercase else { return raw }
+        return String(first).uppercased() + raw.dropFirst()
+    }
+
     static func validID(_ id: String) -> Bool {
         id.utf8.count == 32 && id.unicodeScalars.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
     }

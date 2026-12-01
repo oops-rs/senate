@@ -65,7 +65,7 @@ struct MainWindow: View {
         case .secretary:
             return L("secretary.title")
         case let .scene(id):
-            return store.scenes.scene(id)?.manifest.name ?? L("scenes.title")
+            return store.scenes.scene(id)?.displayName ?? L("scenes.title")
         case .scenes:
             return L("scenes.title")
         case let .threads(committee):
@@ -121,10 +121,10 @@ struct MainWindow: View {
             case .section(.history): HistoryView(store: store)
             case let .past(id): PastSessionPage(store: store, sessionId: id)
             case .item, .section(.inbox): InboxView(store: store)
-            case .section(.commissions): CommissionsView(store: store)
+            case .section(.commissions): InboxView(store: store, initialFilter: .commissions)
             case .section(.conferences): ConferencesView(store: store)
             case let .conference(id): ConferenceRoomView(store: store, id: id).id(id)
-            case .section(.approvals): ApprovalsView(store: store)
+            case .section(.approvals): InboxView(store: store, initialFilter: .approvals)
             case let .desk(item): DeskEntryDetail(store: store, item: item).id(item.id)
             case .section(.senates): SenatesView(store: store)
             case .unavailable: EmptyState(text: L("link.unavailable"), detail: L("link.unavailable_detail"))
@@ -134,8 +134,8 @@ struct MainWindow: View {
     }
 }
 
-/// ⌘1 Inbox, ⌘2 Approvals, ⌘3 your profile; ⌘⌥↑ and ⌘⌥↓ move between sessions; ⌘R reads
-/// everything again, or tries the daemon now while it cannot be reached.
+/// ⌘1 Inbox, ⌘2 Secretary, ⌘3 Committees; ⌘⌥↑ and ⌘⌥↓ move between sessions;
+/// ⌘R reads everything again, or tries the daemon now while it cannot be reached.
 /// (⌘, is the store's: SwiftUI keeps that key for the Settings scene's own
 /// menu item, which a menu-bar-only app has no menu bar to reach.)
 /// Invisible buttons: the app has no menu bar of its own (it lives in the
@@ -145,13 +145,15 @@ private struct Shortcuts: View {
 
     var body: some View {
         ZStack {
-            // ⌘1 Inbox, ⌘2 Approvals, ⌘3 your profile, ⌘R: the View menu's
+            // ⌘1 Inbox, ⌘2 Secretary, ⌘3 Committees, ⌘R: the View menu's
             // while Senate is in the Dock; these buttons' in the menu bar only.
             if !store.showInDock {
-                ForEach(Array(CoreStore.Section.allCases.enumerated()), id: \.element) { index, section in
-                    Button(section.title) { store.select(.section(section)) }
-                        .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
-                }
+                Button(CoreStore.Section.inbox.title) { store.select(.section(.inbox)) }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button(L("sidebar.secretary")) { store.select(.secretary) }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button(L("sidebar.committees")) { store.focusCommittees() }
+                    .keyboardShortcut("3", modifiers: .command)
                 Button(L("nav.back")) { store.back() }
                     .keyboardShortcut("[")
                     .disabled(!store.canGoBack)
@@ -160,9 +162,9 @@ private struct Shortcuts: View {
                 }
                 .keyboardShortcut("r")
             }
-            Button(L("sidebar.previous_session")) { store.moveSession(-1) }
+            Button(L("sidebar.previous_session")) { store.moveSidebarSession(-1) }
                 .keyboardShortcut(.upArrow, modifiers: [.command, .option])
-            Button(L("sidebar.next_session")) { store.moveSession(1) }
+            Button(L("sidebar.next_session")) { store.moveSidebarSession(1) }
                 .keyboardShortcut(.downArrow, modifiers: [.command, .option])
         }
         .opacity(0)
@@ -187,6 +189,7 @@ private struct Sidebar: View {
     /// one inserts its rows.
     @State private var opened: Set<String> = []
     @FocusState private var searchFocused: Bool
+    @FocusState private var listFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -236,24 +239,24 @@ private struct Sidebar: View {
             }
         }
         .onChange(of: store.searchRequests) { openSearch() }
+        .onChange(of: store.committeeFocusRequests) { listFocused = true }
     }
 
     private var list: some View {
         List(selection: place) {
             Section {
-                // Pinned: the machine's default secretary, always here.
+                // 1. Inbox (⌘1): merged Inbox + Approvals + Commissions.
+                let inboxCount = store.state.online ? store.count(.inbox) : 0
+                FixedRow(title: CoreStore.Section.inbox.title, count: inboxCount > 0 ? inboxCount : nil) {
+                    FixedSymbol(name: CoreStore.Section.inbox.symbol)
+                }
+                .tag(CoreStore.Place.section(.inbox))
+                // 2. Secretary (⌘2): the machine's default secretary.
                 SecretaryRow(store: store)
                     .tag(CoreStore.Place.secretary)
-                ForEach(store.sections, id: \.self) { section in
-                    let count = store.state.online ? store.count(section) : 0
-                    FixedRow(title: section.title, count: count > 0 ? count : nil) {
-                        FixedSymbol(name: section.symbol)
-                    }
-                    .tag(CoreStore.Place.section(section))
-                }
-                // Each installed scene; with none, one quiet row to the Scenes place.
+                // 3. Installed scenes (Town, etc.); with none, one quiet row to Scenes.
                 ForEach(store.scenes.scenes) { scene in
-                    FixedRow(title: scene.manifest.name) { FixedSymbol(name: "square.stack.3d.up") }
+                    FixedRow(title: scene.displayName) { FixedSymbol(name: "square.stack.3d.up") }
                         .tag(CoreStore.Place.scene(scene.id))
                         .contextMenu {
                             Button(L("scenes.manage")) { store.select(.scenes) }
@@ -267,12 +270,17 @@ private struct Sidebar: View {
             // Offline, nothing is known: say nothing rather than "no sessions".
             if store.state.online {
                 let groups = shown
+                let conferences = store.sidebarConferences
                 Section {
                     ForEach(groups) { group in
                         CommitteeGroup(store: store, group: group, open: opened.contains(group.id),
                                        searching: !store.query.isEmpty)
                     }
-                    if groups.isEmpty {
+                    ForEach(conferences) { conf in
+                        ConferenceSidebarRow(conference: conf)
+                            .tag(CoreStore.Place.conference(conf.id))
+                    }
+                    if groups.isEmpty && conferences.isEmpty {
                         Text(verbatim: store.query.isEmpty ? L("sidebar.no_sessions") : L("sidebar.no_matches"))
                             .font(Theme.Fonts.row)
                             .foregroundStyle(Theme.onSurfaceVariant)
@@ -299,16 +307,18 @@ private struct Sidebar: View {
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
-        .onChange(of: store.shownGroups, initial: true) { catchUp() }
+        .focused($listFocused)
+        .onChange(of: store.sidebarGroups, initial: true) { catchUp() }
         .onChange(of: store.folded) { catchUp() }
         .onChange(of: store.query.isEmpty) { catchUp() }
         .environment(\.defaultMinListRowHeight, Theme.rowHeight)
         // The archived committees: read when asked for, and on reconnecting.
         .task(id: store.showArchived && store.state.online) { await store.loadArchived() }
-        // The committees' threads, followed while online.
-        .task(id: "\(store.state.online) \(store.showInactive) \(store.state.groups.compactMap(\.committee))") {
+        // The committees' threads, followed while online (loaded for CommitteePage).
+        .task(id: "\(store.state.online) \(store.showInactive) \(store.state.groups.compactMap(\.committee)) \(store.secretaryCommittee)") {
             if store.state.online {
-                await store.threads.start(committees: store.state.groups.compactMap(\.committee), archived: store.showInactive)
+                let committees = store.state.groups.compactMap(\.committee).filter { $0 != store.secretaryCommittee }
+                await store.threads.start(committees: committees, archived: store.showInactive)
             } else {
                 store.threads.stop()
             }
@@ -344,7 +354,7 @@ private struct Sidebar: View {
     /// Bring the list to the store's committees, a step a turn of the run
     /// loop (`SidebarStaging`).
     private func catchUp() {
-        let target = store.shownGroups
+        let target = store.sidebarGroups
         let searching = !store.query.isEmpty
         let wantOpen = Set(target.map(\.id).filter { searching || !store.folded.contains($0) })
         let (next, nextOpen) = SidebarStaging.step(shown: shown, opened: opened, target: target, wantOpen: wantOpen)
@@ -388,23 +398,9 @@ private struct CommitteeGroup: View {
     var body: some View {
         DisclosureGroup(isExpanded: expanded) {
             ForEach(group.sessions) { session in
-                SessionRow(session: session)
+                SessionRow(session: session, committee: group.committee)
                     .tag(CoreStore.Place.session(session.sessionId))
                     .contextMenu { SessionMenu(store: store, session: session) }
-            }
-            // Its threads: what its senators are saying to one another,
-            // newest first; "Show all" past the first few.
-            if let committee = group.committee {
-                let threads = store.threads.threads(committee)
-                ForEach(threads.prefix(ThreadsModel.shown), id: \.root) { thread in
-                    SidebarThreadRow(store: store, thread: thread)
-                        .tag(CoreStore.Place.thread(ThreadsModel.key(thread)))
-                }
-                if threads.count > ThreadsModel.shown || store.threads.more.contains(committee) {
-                    FixedRow(title: L("sidebar.threads_all")) { FixedSymbol(name: "ellipsis") }
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                        .tag(CoreStore.Place.threads(committee))
-                }
             }
         } label: {
             HStack(spacing: 6) {
@@ -441,15 +437,68 @@ private struct CommitteeGroup: View {
     }
 }
 
-/// One session: its status, its name, its runtime, and how long since it
+/// An active (or adjourned, with Show inactive) conference shown alongside
+/// Committees in the sidebar, opening its conference room directly.
+private struct ConferenceSidebarRow: View {
+    let conference: ConferenceSummaryView
+
+    private var symbol: String {
+        switch conference.state {
+        case "in_session": "person.3.fill"
+        case "convening": "person.3"
+        default: "archivebox"
+        }
+    }
+
+    private var tint: Color {
+        switch conference.state {
+        case "in_session": Theme.primary
+        case "convening": Theme.attention
+        default: Theme.onSurfaceVariant
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol)
+                .font(.system(size: 13))
+                .foregroundStyle(tint)
+                .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
+            Text(verbatim: conference.topic)
+                .font(Theme.Fonts.row.weight(.semibold))
+                .foregroundStyle(conference.state == "adjourned" ? Theme.onSurfaceVariant : Theme.onSurface)
+                .lineLimit(1)
+            Spacer(minLength: Theme.Space.xs)
+            if conference.state != "adjourned" {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+            }
+        }
+        .help("\(conference.topic) · \(conference.stateLabel)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityLabel(conference.topic)
+        .accessibilityValue("\(L("tab.conferences")), \(conference.stateLabel)")
+    }
+}
+
+/// One session: its status, its short name, its runtime, and how long since it
 /// last did something. Its title and directory are in the tooltip.
 private struct SessionRow: View {
     let session: SessionLine
+    let committee: String?
+
+    private var shownName: String {
+        session.shortDisplayName(in: committee)
+    }
 
     var body: some View {
         HStack(spacing: 7) {
             SessionMark(runtime: session.runtime, status: session.status)
-            Text(verbatim: session.displayName)
+            Text(verbatim: shownName)
                 .font(Theme.Fonts.row.weight(session.status == .unread || session.status == .needsYou ? .semibold : .regular))
                 .foregroundStyle(session.active ? Theme.onSurface : Theme.onSurfaceVariant)
                 .lineLimit(1)
@@ -467,7 +516,7 @@ private struct SessionRow: View {
         // name, then its state, runtime and how long since it did anything.
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isStaticText)
-        .accessibilityLabel(session.displayName)
+        .accessibilityLabel(shownName)
         .accessibilityValue(accessibilityStatus)
     }
 
@@ -477,7 +526,7 @@ private struct SessionRow: View {
     }
 
     private var tooltip: String {
-        var lines = [session.title.map { "\($0) · \(session.runtime)" } ?? "\(session.displayName) · \(session.runtime)"]
+        var lines = [session.title.map { "\($0) · \(session.runtime)" } ?? "\(shownName) · \(session.runtime)"]
         var place = session.dir
         if let branch = session.branch { place += " · \(branch)" }
         lines.append(place)
@@ -597,7 +646,7 @@ private struct AccountRow: View {
     var body: some View {
         let state = store.state
         let name = store.profile.name(state.person)
-        let selected = store.place == .section(.senates)
+        let selected = store.place == .section(.senates) || store.place == .section(.history)
         Button {
             showing.toggle()
         } label: {
@@ -657,8 +706,11 @@ private struct AccountPopover: View {
     private var actions: [Action] {
         let state = store.state
         return [
-            Action(title: L("account.profile"), symbol: "person.crop.circle", shortcut: "⌘3", enabled: state.online) {
+            Action(title: L("account.profile"), symbol: "person.crop.circle", shortcut: nil, enabled: state.online) {
                 store.select(.section(.senates))
+            },
+            Action(title: L("tab.history"), symbol: "clock.arrow.circlepath", shortcut: nil, enabled: state.online) {
+                store.select(.section(.history))
             },
             Action(title: L("sessions.watch"), symbol: "rectangle.split.3x1", shortcut: nil,
                    enabled: state.online && state.sessions.contains { $0.running }) {
@@ -983,46 +1035,6 @@ private struct ArchivedRow: View {
         .accessibilityLabel(committee)
         .accessibilityValue(L("sidebar.archived"))
         .accessibilityIdentifier("archived-\(committee)")
-    }
-}
-
-/// A committee's thread in the sidebar: how it stands, its title, who is
-/// talking to whom, and a dot when something was said since it was opened.
-private struct SidebarThreadRow: View {
-    let store: CoreStore
-    let thread: CommitteeThread
-
-    var body: some View {
-        let t = thread
-        let unread = store.threads.unread(t)
-        HStack(spacing: 7) {
-            ThreadStateMark(state: t.state, waiting: t.waitsOn != nil || t.escalatedTo != nil)
-                .frame(width: 20, height: 20)
-            Text(verbatim: Mentions.shared.plain(t.title, committee: t.committee))
-                .font(Theme.Fonts.row.weight(unread ? .semibold : .regular))
-                .foregroundStyle(t.state == "archived" ? Theme.onSurfaceVariant : Theme.onSurface)
-                .lineLimit(1)
-            Spacer(minLength: Theme.Space.xs)
-            // Who to whom keeps its room; the title is cut first.
-            Text(verbatim: ThreadParties.line(t))
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(Theme.onSurfaceVariant)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 120, alignment: .trailing)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-            if unread {
-                Circle().fill(Theme.primary).frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-            }
-        }
-        .help(Mentions.shared.plain(t.title, committee: t.committee))
-        .accessibilityElement(children: .ignore)
-        .accessibilityAddTraits(.isStaticText)
-        .accessibilityLabel(Mentions.shared.plain(t.title, committee: t.committee))
-        .accessibilityValue([ThreadParties.line(t), ThreadStateMark.label(t.state, waiting: t.waitsOn != nil),
-                             unread ? L("a11y.unread") : nil].compactMap { $0 }.joined(separator: ", "))
     }
 }
 

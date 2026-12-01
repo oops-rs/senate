@@ -20,8 +20,9 @@ private struct ChairLine: View {
     }
 }
 
-/// One committee: its chair, what waits on you there, its sessions on this
-/// machine, the threads your agents are working on there, and its members.
+/// One committee: its chair, what waits on you there (including terminal
+/// prompts & Codex approvals), its sessions on this machine, its threads
+/// (moved out of the sidebar, with quick Archive/Close actions), and its members.
 /// The page of no committee lists the sessions on none.
 struct CommitteePage: View {
     @Bindable var store: CoreStore
@@ -31,8 +32,18 @@ struct CommitteePage: View {
         let roster = store.roster.first { $0.committee == name }
         let group = store.state.groups.first { ($0.committee ?? "") == name }
         let sessions = (group?.sessions ?? []).filter { store.showInactive || $0.active }
+        let committeeName = name.isEmpty ? nil : name
+        let prompts = committeeName.map { c in store.prompts.filter { $0.committee == c } } ?? []
+        let approvals = committeeName.map { c in
+            store.permissionsWaiting.compactMap { item -> ApprovalRequest? in
+                guard item.committee == c, case let .approval(a) = item.kind else { return nil }
+                return a
+            }
+        } ?? []
         let waiting = store.waitingByCommittee.first { $0.committee == name }?.items ?? []
+        let committeeThreads = committeeName.map { store.threads.threads($0) } ?? []
         let working = store.agentThreads.filter { $0.committee == name }
+
         ReadingColumn(spacing: Theme.Space.xs) {
             PageHeading(text: name.isEmpty ? L("sidebar.no_committee") : name)
             if let roster {
@@ -45,12 +56,25 @@ struct CommitteePage: View {
                 .padding(.leading, Theme.Space.xs)
             }
             Color.clear.frame(height: Theme.Space.m)
-            if !waiting.isEmpty {
+
+            if !prompts.isEmpty || !approvals.isEmpty || !waiting.isEmpty {
                 SectionHeader(L("sidebar.waiting"))
+                ForEach(prompts, id: \.sessionId) { session in
+                    TerminalPromptCard(store: store, session: session)
+                }
+                ForEach(approvals) { approval in
+                    ApprovalCard(store: store, approval: approval)
+                }
                 ForEach(waiting) { item in
                     WaitingRow(store: store, item: item)
+                        .contextMenu {
+                            if case let .thread(t) = item.kind {
+                                InboxThreadContextMenu(store: store, thread: t)
+                            }
+                        }
                 }
             }
+
             if !sessions.isEmpty {
                 HStack(alignment: .bottom) {
                     SectionHeader(L("committees.sessions"))
@@ -59,16 +83,39 @@ struct CommitteePage: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(sessions) { session in
-                        SessionLink(store: store, session: session)
+                        SessionLink(store: store, session: session, committee: committeeName)
                     }
                 }
             }
-            if !working.isEmpty {
+
+            if let committeeName, !committeeThreads.isEmpty {
+                HStack(alignment: .bottom) {
+                    SectionHeader(L("threads.title"))
+                    Spacer(minLength: Theme.Space.m)
+                    if committeeThreads.count > ThreadsModel.shown || store.threads.more.contains(committeeName) {
+                        Button(L("sidebar.threads_all")) {
+                            store.place = .threads(committeeName)
+                        }
+                        .buttonStyle(.plain)
+                        .font(Theme.Fonts.row)
+                        .foregroundStyle(Theme.primary)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(committeeThreads.prefix(ThreadsModel.shown), id: \.root) { thread in
+                        CommitteeThreadRow(store: store, thread: thread)
+                    }
+                }
+            } else if !working.isEmpty {
                 SectionHeader(L("committees.threads"))
                 ForEach(working) { thread in
                     WaitingRow(store: store, item: Waiting(kind: .thread(thread)))
+                        .contextMenu {
+                            InboxThreadContextMenu(store: store, thread: thread)
+                        }
                 }
             }
+
             if let roster {
                 let members = roster.members
                     .filter { store.showInactive || $0.active }
@@ -104,16 +151,26 @@ struct CommitteePage: View {
                 .card()
             }
         }
-        .environment(\.mentionCommittee, name.isEmpty ? nil : name)
+        .environment(\.mentionCommittee, committeeName)
+        .task(id: name) {
+            if let committeeName, store.state.online {
+                await store.threads.loadIfNeeded(committeeName)
+            }
+        }
     }
 }
 
-/// A session on the committee's page: its status, name, title and age;
+/// A session on the committee's page: its status, short name, title and age;
 /// it opens the session.
 private struct SessionLink: View {
     let store: CoreStore
     let session: SessionLine
+    let committee: String?
     @State private var hovered = false
+
+    private var shownName: String {
+        session.shortDisplayName(in: committee)
+    }
 
     var body: some View {
         Button {
@@ -121,7 +178,7 @@ private struct SessionLink: View {
         } label: {
             HStack(spacing: Theme.Space.s) {
                 SessionMark(runtime: session.runtime, status: session.status)
-                Text(verbatim: session.displayName)
+                Text(verbatim: shownName)
                     .font(Theme.Fonts.text.weight(.medium))
                     .foregroundStyle(Theme.onSurface)
                 if let title = session.title {
@@ -147,7 +204,7 @@ private struct SessionLink: View {
         .onHover { hovered = $0 }
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(session.displayName)
+        .accessibilityLabel(shownName)
         .accessibilityValue("\(session.statusLabel), \(session.title ?? "")")
     }
 }

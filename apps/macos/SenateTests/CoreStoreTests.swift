@@ -179,9 +179,9 @@ import SenateCore
         #expect(Dock.showsInDock(defaults))
     }
 
-    @Test func theSidebarHeadsWithInboxApprovalsAndHistory() async throws {
+    @Test func theSidebarHeadsWithUnifiedInboxOnly() async throws {
         let store = store()
-        #expect(store.sections == [.inbox, .commissions, .conferences, .approvals, .history])
+        #expect(store.sections == [.inbox])
     }
 
     @Test func conferencesOpenPostStartAndAdjournWithDeepLinks() async throws {
@@ -1274,5 +1274,117 @@ extension CoreStoreTests {
         #expect(opened.isEmpty)
         (shown, opened) = SidebarStaging.step(shown: shown, opened: opened, target: full, wantOpen: all)
         #expect(opened.count == 1)
+    }
+}
+
+extension CoreStoreTests {
+    @Test func secretaryCommitteeIsHiddenAndShortNamesStripPrefix() async throws {
+        let store = store()
+        var state = online()
+        state.groups = groups([
+            sessionLine("office::secretary", committee: "office"),
+            sessionLine("commons::main", committee: "commons"),
+            sessionLine("scratch", committee: nil),
+        ])
+        core.push(state)
+        try await until(store) { $0.state.groups.count == 3 }
+
+        #expect(store.secretaryCommittee == "office")
+        #expect(store.sidebarGroups.map(\.committee) == ["commons", nil])
+        #expect(store.sidebarSessions.map { $0.shortDisplayName(in: $0.committee) } == ["main", "scratch"])
+
+        // ⌘⌥↓ moves only across visible sidebar sessions, skipping the hidden secretary committee.
+        store.moveSidebarSession(1)
+        #expect(store.place == .session("s-commons::main"))
+        store.moveSidebarSession(1)
+        #expect(store.place == .session("s-scratch"))
+
+        // ⌘3 focuses and unfolds the active/first visible committee.
+        store.folded = ["commons"]
+        store.place = .section(.inbox)
+        store.focusCommittees()
+        #expect(store.place == .committee("commons"))
+        #expect(!store.folded.contains("commons"))
+        #expect(store.committeeFocusRequests == 1)
+    }
+
+    @Test func activeConferencesAppearInSidebarAndRespectInactiveAndSearch() async throws {
+        let store = store()
+        let activeConf = ConferenceSummaryView(
+            id: "conf-active", topic: "Release readiness", convener: "[senator::alice]",
+            state: "in_session", stateLabel: "In Session", seats: [],
+            linkedThreadsCount: 0, round: 1, agentHopsRemaining: 1,
+            createdAt: Date(), adjournedAt: nil, report: nil
+        )
+        let adjournedConf = ConferenceSummaryView(
+            id: "conf-old", topic: "Old sync", convener: "[senator::alice]",
+            state: "adjourned", stateLabel: "Adjourned", seats: [],
+            linkedThreadsCount: 0, round: 2, agentHopsRemaining: 0,
+            createdAt: Date(), adjournedAt: Date(), report: nil
+        )
+        var state = online()
+        state.conferences = [activeConf, adjournedConf]
+        core.push(state)
+        try await until(store) { $0.state.conferences.count == 2 }
+
+        #expect(store.sidebarConferences.map(\.id) == ["conf-active"])
+        store.showInactive = true
+        #expect(store.sidebarConferences.map(\.id) == ["conf-active", "conf-old"])
+        store.search = "Release"
+        #expect(store.sidebarConferences.map(\.id) == ["conf-active"])
+    }
+
+    @Test func mergedInboxDeduplicatesWaitingAndCommissionsAndSupportsQuickActions() async throws {
+        let store = store()
+        var state = online([
+            thread(10, "Approve rollout?", committee: "payments"),
+            thread(11, "Escalate to Speaker", committee: "payments", escalated: true),
+            thread(12, "Agent working", committee: "payments", forPerson: false),
+        ])
+        state.sessions = [prompting("lead", waited: 30)]
+        state.approvals = [approval("a1", "run: git status", command: "git status")]
+        state.docket = docket([docketEntry(40, "Who signs?", committee: "payments")])
+        state.commissions = [
+            CommissionThread(
+                committee: "payments", root: 10, updated: 10, title: "Approve rollout?",
+                bucket: "pending_acceptance", bucketLabel: "Pending acceptance",
+                state: "active", stateLabel: "Active", owner: nil, summaryLine: "Ready",
+                unread: true, since: Date(), originLabel: nil, phase: nil, artifacts: [],
+                nextOwner: nil, awaitingAcceptance: true, linkedDownstream: nil
+            ),
+            CommissionThread(
+                committee: "refund-v2", root: 25, updated: 28, title: "Completed report",
+                bucket: "completed_unread", bucketLabel: "Completed",
+                state: "active", stateLabel: "Active", owner: nil, summaryLine: "All green",
+                unread: true, since: Date(), originLabel: nil, phase: nil, artifacts: [],
+                nextOwner: nil, awaitingAcceptance: false, linkedDownstream: nil
+            ),
+        ]
+        core.push(state)
+        try await until(store) { $0.state.commissions.count == 2 }
+
+        let allModel = InboxModel.build(store: store, filter: .all)
+        #expect(allModel.approvalsCount == 4) // 1 prompt + 1 approval + 1 deskThread + 1 docket
+        #expect(allModel.threads.map(\.root) == [10])
+        // Thread 10 appears in Waiting, so All mode deduplicates it out of Commissions.
+        #expect(allModel.commissions.map(\.root) == [25])
+        #expect(allModel.totalAllCount == 6)
+        #expect(store.count(.inbox) == 6) // 5 waitingCount + 1 deduplicated actionable commission
+
+        // Switching specifically to Commissions shows all commissions without changing the All pill count.
+        let commissionsModel = InboxModel.build(store: store, filter: .commissions)
+        #expect(commissionsModel.commissions.map(\.root) == [10, 25])
+        #expect(commissionsModel.pillCount(for: .all) == allModel.pillCount(for: .all))
+        #expect(InboxModel.build(store: store, filter: .approvals).pillCount(for: .all) == allModel.pillCount(for: .all))
+        #expect(InboxModel.build(store: store, filter: .threads).pillCount(for: .all) == allModel.pillCount(for: .all))
+
+        // Quick Done / Archive actions call core markRead and close.
+        let doneOk = await store.markRead(committee: "refund-v2", root: 25, seen: 28)
+        #expect(doneOk)
+        #expect(core.calls.contains("read refund-v2 25 28"))
+
+        let closeOk = await store.close(committee: "payments", root: 10)
+        #expect(closeOk)
+        #expect(core.calls.contains("close payments 10"))
     }
 }

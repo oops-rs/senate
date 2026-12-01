@@ -32,29 +32,7 @@ struct ApprovalsView: View {
                 if !prompts.isEmpty {
                     SectionHeader(L("approvals.terminals"))
                     ForEach(prompts, id: \.sessionId) { session in
-                        VStack(alignment: .leading, spacing: Theme.Space.m) {
-                            HStack(spacing: 6) {
-                                Button {
-                                    store.place = .session(session.sessionId)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        MentionText(session.mention)
-                                            .font(Theme.Fonts.heading)
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(Theme.onSurfaceVariant)
-                                            .accessibilityHidden(true)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .help(L("approvals.open_session"))
-                                if let committee = session.committee { Chip(text: committee) }
-                                Chip(text: session.runtime)
-                            }
-                            PromptBlock(store: store, session: session)
-                        }
-                        .card()
-                        .environment(\.mentionCommittee, session.committee)
+                        TerminalPromptCard(store: store, session: session)
                     }
                     Text(verbatim: L("approvals.terminals_note"))
                         .font(Theme.Fonts.meta)
@@ -83,9 +61,41 @@ struct ApprovalsView: View {
     }
 }
 
+/// A hosted terminal waiting at a permission prompt, shown as a card.
+struct TerminalPromptCard: View {
+    let store: CoreStore
+    let session: HostedSession
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            HStack(spacing: 6) {
+                Button {
+                    store.place = .session(session.sessionId)
+                } label: {
+                    HStack(spacing: 4) {
+                        MentionText(session.mention)
+                            .font(Theme.Fonts.heading)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(L("approvals.open_session"))
+                if let committee = session.committee { Chip(text: committee) }
+                Chip(text: session.runtime)
+            }
+            PromptBlock(store: store, session: session)
+        }
+        .card()
+        .environment(\.mentionCommittee, session.committee)
+    }
+}
+
 /// Something put to you: an escalation, a request or a decision waiting on
 /// you. It opens its thread, where you answer.
-private struct DeskCard: View {
+struct DeskCard: View {
     let store: CoreStore
     let thread: InboxThread
     @State private var hovered = false
@@ -135,7 +145,7 @@ private struct DeskCard: View {
 /// committees): the same card as what is put to you, opening the item,
 /// where it is answered, forwarded or refused, or read when it waits on
 /// someone else.
-private struct EntryCard: View {
+struct EntryCard: View {
     let store: CoreStore
     let item: DocketEntry
     @State private var hovered = false
@@ -562,7 +572,7 @@ struct PromptBlock: View {
 }
 
 /// One Codex approval request.
-private struct ApprovalCard: View {
+struct ApprovalCard: View {
     let store: CoreStore
     let approval: ApprovalRequest
 
