@@ -24,6 +24,96 @@ func machine(pin: String = String(repeating: "ab", count: 32), name: String = "s
     ), name: name)
 }
 
+func makeSessionLine(
+    id: String = "s-1",
+    displayName: String = "commons::main",
+    committee: String? = "commons",
+    active: Bool = true,
+    mention: String = "[senator::main]"
+) -> SessionLine {
+    SessionLine(
+        sessionId: id,
+        displayName: displayName,
+        mention: mention,
+        committee: committee,
+        chair: false,
+        runtime: "claude",
+        model: nil,
+        dir: "/tmp/repo",
+        branch: "main",
+        title: nil,
+        status: active ? .idle : .stopped,
+        statusLabel: active ? "idle" : "stopped",
+        working: false,
+        unread: 0,
+        lastActivity: .now,
+        active: active,
+        hosted: nil,
+        readable: true
+    )
+}
+
+func makeInboxThread(
+    committee: String = "commons",
+    root: UInt64 = 1,
+    title: String = "Thread",
+    forPerson: Bool = true,
+    toDecide: Bool = false
+) -> InboxThread {
+    InboxThread(
+        committee: committee, root: root, updated: root, title: title,
+        kind: "question", kindLabel: "Question", state: "suspended", stateLabel: "waiting",
+        from: "[senator::main]", onBehalfOf: nil, to: [], since: .now, owner: nil,
+        triage: nil, triageLabel: nil, reason: nil, escalatedTo: nil, takeover: nil,
+        answered: false, forPerson: forPerson, asker: "[senator::main]", forAgents: [],
+        escalated: toDecide, toDecide: toDecide, unread: true,
+        newsFrom: nil, newsKind: nil, newsKindLabel: nil, newsLine: nil,
+        phase: nil, artifacts: [], nextOwner: nil, awaitingAcceptance: false, linkedDownstream: nil
+    )
+}
+
+func makeCommission(
+    committee: String = "commons",
+    root: UInt64 = 1,
+    title: String = "Commission"
+) -> CommissionThread {
+    CommissionThread(
+        committee: committee, root: root, updated: root, title: title,
+        bucket: "in_progress", bucketLabel: "In progress", state: "processing", stateLabel: "in progress",
+        owner: nil, summaryLine: nil, unread: false, since: .now,
+        originLabel: nil, phase: nil, artifacts: [], nextOwner: nil,
+        awaitingAcceptance: false, linkedDownstream: nil
+    )
+}
+
+func makeConference(id: String, state: String) -> ConferenceSummaryView {
+    ConferenceSummaryView(
+        id: id, topic: "Topic \(id)", convener: "[senator::chair]",
+        state: state, stateLabel: state, seats: [], linkedThreadsCount: 0,
+        round: 1, agentHopsRemaining: 2, createdAt: .now, adjournedAt: nil, report: nil
+    )
+}
+
+func makeAppState(
+    inbox: [InboxThread] = [],
+    commissions: [CommissionThread] = [],
+    approvals: [ApprovalRequest] = [],
+    docket: [DocketSenate] = [],
+    groups: [SessionGroup] = [],
+    conferences: [ConferenceSummaryView] = []
+) -> AppState {
+    AppState(
+        online: true, offlineReason: nil, person: "wendell", senates: [], agents: [],
+        menu: MenuState(title: "", tooltip: "", pending: "", lines: [], docket: nil, prompts: nil, badge: nil),
+        inbox: inbox, commissions: commissions, approvals: approvals, codex: [],
+        docket: docket, sessions: [], groups: groups,
+        counts: Counts(threads: UInt32(inbox.count), approvals: UInt32(approvals.count), codex: 0,
+                       docket: 0, prompts: 0, forPerson: UInt32(inbox.filter(\.forPerson).count),
+                       pending: UInt32(inbox.filter(\.forPerson).count + approvals.count)),
+        unsafeIgnoreExecutionAuth: false, conferences: conferences, lastError: nil
+    )
+}
+
 @MainActor
 struct MachineStoreTests {
     @Test func pairingAddsSelectsAndRemembersTheMac() throws {
@@ -66,10 +156,23 @@ struct MachineStoreTests {
 nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var _calls: [String] = []
+    private var listener: CoreListener?
     var calls: [String] { lock.withLock { _calls } }
     private func record(_ call: String) { lock.withLock { _calls.append(call) } }
 
-    func start(listener _: CoreListener) throws {}
+    var secretaryToReturn = SecretaryView(
+        committee: "office", alias: "secretary", senator: "secretary",
+        state: .notRecorded, action: nil
+    )
+    var stateOnEnsure: AppState?
+
+    func emitState(_ state: AppState) {
+        listener?.onState(state: state)
+    }
+
+    func start(listener: CoreListener) throws {
+        lock.withLock { self.listener = listener }
+    }
     func snapshot() -> AppState { fatalError("not used") }
     func restartConnection() { record("restart") }
     func updateEndpoint(at: String) throws -> Bool { record("endpoint \(at)"); return true }
@@ -78,6 +181,19 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         record("approve \(id) verified=\(userVerified)")
     }
     func reply(committee: String, thread: UInt64, body: String) async throws { record("reply \(body)") }
+    func defaultSecretary() async throws -> SecretaryView { secretaryToReturn }
+    func ensureSecretary(userVerified: Bool) async throws -> SecretaryView {
+        record("ensureSecretary verified=\(userVerified)")
+        let running = SecretaryView(committee: "office", alias: "secretary", senator: "secretary",
+                                    state: .running, action: "started")
+        secretaryToReturn = running
+        if let stateOnEnsure { listener?.onState(state: stateOnEnsure) }
+        return running
+    }
+    func say(sessionId: String, body: String) async throws -> SentNote {
+        record("say \(sessionId):\(body)")
+        return SentNote(committee: "office", seq: 1)
+    }
 
     // Not used by these tests.
     func observeHistorySession(id _: String) async throws -> String? { nil }
@@ -96,10 +212,8 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func conferenceDetail(id _: String) async throws -> ConferenceDetailView { fatalError() }
     func conveneConference(topic _: String, seats _: [String]) async throws -> ConferenceSummaryView { fatalError() }
     func decideDeskItem(committee _: String, seq _: UInt64, itemId _: String, id _: String, reason _: String?, userVerified _: Bool) async throws -> DeskOutcomeView { fatalError() }
-    func defaultSecretary() async throws -> SecretaryView { fatalError() }
     func deskDecide(committee _: String, seq _: UInt64, itemId _: String, id _: String, decision _: DeskChoice, userVerified _: Bool) async throws -> DeskOutcomeView { fatalError() }
     func deskItem(committee _: String, seq _: UInt64) async throws -> DeskItemView { fatalError() }
-    func ensureSecretary(userVerified _: Bool) async throws -> SecretaryView { fatalError() }
     func forgetSession(sessionId _: String) async throws {}
     func history(committee _: String?, before _: String?, limit _: UInt32) async throws -> HistoryPage { fatalError() }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
@@ -118,7 +232,6 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func refresh() throws {}
     func restoreSession(label _: String) async throws {}
     func resumeSession(label _: String) async throws {}
-    func say(sessionId _: String, body _: String) async throws -> SentNote { fatalError() }
     func searchSessions(query _: String, committee _: String?, cursor _: String?, limit _: UInt32) async throws -> SearchPage { fatalError() }
     func senateHome() -> String { "" }
     func sessionDrop(sessionId _: String, name _: String, bytes _: Data) async throws -> String { "" }
@@ -147,7 +260,12 @@ struct SpeakerGateTests {
 
     func store(speaker: Bool, control: Bool = true, verify: @escaping CoreStore.VerifyUser) -> (CoreStore, FakeCore) {
         let core = FakeCore()
-        let store = CoreStore(makeCore: { _ in core }, verifyUser: verify, notifier: nil)
+        let store = CoreStore(
+            makeCore: { _ in core },
+            verifyUser: verify,
+            notifier: nil,
+            defaults: UserDefaults(suiteName: "store-tests-\(UUID())")!
+        )
         store.connect(machine(speaker: speaker, control: control))
         return (store, core)
     }
@@ -185,21 +303,59 @@ struct SpeakerGateTests {
         #expect(core.calls == ["restart", "endpoint 10.0.0.9:9443"])
         #expect(store.machine?.at == "10.0.0.9:9443")
     }
+
+    @Test func startingSecretaryVerifiesUserThenSaysMessage() async {
+        var asked: [String] = []
+        let (store, core) = store(speaker: true) { asked.append($0) }
+        let seat = makeSessionLine(id: "s-sec", displayName: "office::secretary", committee: "office", mention: "[senator::secretary]")
+        core.stateOnEnsure = makeAppState(groups: [
+            SessionGroup(committee: "office", title: "office", waiting: 0, status: .idle, active: true, sessions: [seat]),
+        ])
+        store.secretaryDraft = "Check status"
+        await store.askSecretary()
+        #expect(!asked.isEmpty)
+        #expect(core.calls.contains("ensureSecretary verified=true"))
+        #expect(core.calls.contains("say s-sec:Check status"))
+        #expect(store.secretaryDraft.isEmpty)
+    }
 }
 
 @MainActor
 struct LinkTests {
     @Test func linksOpenWhereTheySay() {
         let router = Router()
+        #expect(Router.Section.allCases == [.inbox, .secretary, .committees])
+
         router.open(URL(string: "senate://thread/refund-v2/118")!)
         #expect(router.thread == Router.ThreadRef(committee: "refund-v2", root: 118))
         #expect(router.section == .inbox)
+
         router.open(URL(string: "senate://session/s-claude")!)
-        #expect(router.session == "s-claude" && router.section == .sessions)
+        #expect(router.session == "s-claude" && router.section == .committees)
+
+        router.open(URL(string: "senate://secretary")!)
+        #expect(router.section == .secretary)
+
+        router.open(URL(string: "senate://approvals")!)
+        #expect(router.section == .inbox && router.inboxFilter == .approvals)
+
+        router.open(URL(string: "senate://commissions")!)
+        #expect(router.section == .inbox && router.inboxFilter == .commissions)
+
+        router.open(URL(string: "senate://committee/commons")!)
+        #expect(router.section == .committees && router.committee == Router.CommitteeRef(name: "commons"))
+
+        router.open(URL(string: "senate://conference/conf-1")!)
+        #expect(router.section == .committees && router.conference == Router.ConferenceRef(id: "conf-1"))
+
+        router.open(URL(string: "senate://machines")!)
+        #expect(router.showingAccount)
+
         router.open(URL(string: "senate://pair?code=abc")!)
         #expect(router.pairing && router.pairingCode == "senate://pair?code=abc")
+
         router.open(URL(string: "https://example.com/thread/x/1")!)
-        #expect(router.section == .sessions)
+        #expect(router.section == .committees)
     }
 
     @Test func aScannedCodeIsOnlyAPairingCode() {
@@ -226,6 +382,82 @@ struct LinkTests {
         #expect(!ConversationPage.isBlockId("12:"))
         #expect(!ConversationPage.isBlockId("a:3"))
         #expect(!ConversationPage.isBlockId("1:2:3"))
+    }
+}
+
+struct RedesignModelTests {
+    @Test func shortSessionNameStripsCommitteePrefix() {
+        let prefixed = makeSessionLine(displayName: "commons::main", committee: "commons")
+        #expect(prefixed.shortName == "main")
+
+        let plain = makeSessionLine(displayName: "reviewer", committee: "commons")
+        #expect(plain.shortName == "reviewer")
+
+        let noCommittee = makeSessionLine(displayName: "commons::main", committee: nil)
+        #expect(noCommittee.shortName == "commons::main")
+    }
+
+    @Test func visibleGroupsHidesOfficeAndFiltersInactive() {
+        let office = SessionGroup(committee: "office", title: "office", waiting: 0, status: .idle, active: true,
+                                  sessions: [makeSessionLine(id: "sec", displayName: "office::secretary", committee: "office")])
+        let commons = SessionGroup(committee: "commons", title: "commons", waiting: 0, status: .idle, active: true,
+                                   sessions: [
+                                       makeSessionLine(id: "s1", displayName: "commons::main", committee: "commons", active: true),
+                                       makeSessionLine(id: "s2", displayName: "commons::old", committee: "commons", active: false),
+                                   ])
+        let dormant = SessionGroup(committee: "dormant", title: "dormant", waiting: 0, status: .stopped, active: false,
+                                   sessions: [makeSessionLine(id: "s3", displayName: "dormant::bot", committee: "dormant", active: false)])
+        let state = makeAppState(
+            groups: [office, commons, dormant],
+            conferences: [makeConference(id: "c1", state: "in_session"), makeConference(id: "c2", state: "adjourned")]
+        )
+
+        let activeOnly = state.visibleGroups(excluding: "office", showInactive: false)
+        #expect(activeOnly.map(\.committee) == ["commons"])
+        #expect(activeOnly.first?.sessions.map(\.shortName) == ["main"])
+
+        let withInactive = state.visibleGroups(excluding: "office", showInactive: true)
+        #expect(withInactive.map(\.committee) == ["commons", "dormant"])
+        #expect(withInactive.first?.sessions.map(\.shortName) == ["main", "old"])
+
+        #expect(state.activeConferences.map(\.id) == ["c1"])
+        #expect(state.adjournedConferences.map(\.id) == ["c2"])
+    }
+
+    @Test func mergedInboxDeduplicatesAndFiltersCleanly() {
+        let approval = ApprovalRequest(id: "ap-1", thread: "t1", kind: "command", summary: "Run test",
+                                       command: "cargo test", cwd: "/tmp", reason: nil, files: [], receivedAt: .now)
+        let desk = makeInboxThread(committee: "commons", root: 10, title: "Escalate", forPerson: true, toDecide: true)
+        let waiting = makeInboxThread(committee: "commons", root: 20, title: "Question", forPerson: true, toDecide: false)
+        let agentOnly = makeInboxThread(committee: "commons", root: 30, title: "Agent work", forPerson: false, toDecide: false)
+        let overlappingCommission = makeCommission(committee: "commons", root: 20, title: "Question")
+        let distinctCommission = makeCommission(committee: "senate", root: 40, title: "Build iOS")
+
+        let state = makeAppState(
+            inbox: [desk, waiting, agentOnly],
+            commissions: [overlappingCommission, distinctCommission],
+            approvals: [approval]
+        )
+
+        let all = InboxSections.build(state: state, filter: .all)
+        #expect(all.approvals.map(\.id) == ["ap-1"])
+        #expect(all.deskThreads.map(\.root) == [10])
+        #expect(all.waitingThreads.map(\.root) == [20])
+        #expect(all.commissions.map(\.root) == [40])
+        #expect(all.approvalsCount == 2)
+        #expect(all.threadsCount == 1)
+        #expect(all.commissionsCount == 2)
+
+        let approvals = InboxSections.build(state: state, filter: .approvals)
+        #expect(approvals.approvals.count == 1 && approvals.deskThreads.count == 1)
+        #expect(approvals.waitingThreads.isEmpty && approvals.commissions.isEmpty)
+
+        let threads = InboxSections.build(state: state, filter: .threads)
+        #expect(threads.isApprovalsEmpty && threads.waitingThreads.map(\.root) == [20] && threads.commissions.isEmpty)
+
+        let commissions = InboxSections.build(state: state, filter: .commissions)
+        #expect(commissions.isApprovalsEmpty && commissions.waitingThreads.isEmpty)
+        #expect(commissions.commissions.map(\.root) == [20, 40])
     }
 }
 

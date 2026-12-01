@@ -2,7 +2,7 @@ import SenateCore
 import SwiftUI
 
 /// One thread, root first, read as the person (which marks it seen), with
-/// a reply box and the thread's actions.
+/// a compact header + info popover and a reply box.
 struct ThreadDetailView: View {
     @Environment(CoreStore.self) private var store
     let ref: Router.ThreadRef
@@ -10,14 +10,12 @@ struct ThreadDetailView: View {
     @State private var view: ThreadView?
     @State private var problem: String?
     @State private var reply = ""
+    @State private var showInfo = false
 
     var body: some View {
         ScrollViewReader { proxy in
             List {
                 if let view {
-                    Section {
-                        ThreadHeader(view: view)
-                    }
                     ForEach(view.events, id: \.seq) { event in
                         EventRow(event: event, committee: view.committee).id(event.seq)
                     }
@@ -47,7 +45,33 @@ struct ThreadDetailView: View {
         .navigationTitle(view?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 1) {
+                    Text(view.map { MentionText.plain($0.title, committee: $0.committee) } ?? "#\(ref.root)")
+                        .font(.headline)
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(ref.committee).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        if let state = view?.stateLabel {
+                            Tag(state, tint: .gray)
+                        }
+                        if let phase = view?.phase {
+                            Tag(phase, tint: .blue)
+                        }
+                        if view?.awaitingAcceptance == true {
+                            Tag(String(localized: "to accept"), tint: .orange)
+                        }
+                    }
+                }
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
+                if let view {
+                    Button(String(localized: "Info"), systemImage: "info.circle") { showInfo = true }
+                        .popover(isPresented: $showInfo) {
+                            ThreadInfoPopover(view: view)
+                                .presentationCompactAdaptation(.popover)
+                        }
+                }
                 Menu {
                     Button(String(localized: "Take"), systemImage: "hand.raised") {
                         Task {
@@ -88,25 +112,46 @@ struct ThreadDetailView: View {
     }
 }
 
-struct ThreadHeader: View {
+private struct ThreadInfoPopover: View {
     let view: ThreadView
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(view.title).font(.title3.weight(.semibold))
-            HStack(spacing: 6) {
-                Text(view.kindLabel)
-                if let state = view.stateLabel { Tag(state, tint: .gray) }
-                if let phase = view.phase { Tag(phase, tint: .blue) }
-                if view.awaitingAcceptance { Tag(String(localized: "awaiting acceptance"), tint: .orange) }
+        VStack(alignment: .leading, spacing: 10) {
+            Text(MentionText.plain(view.title, committee: view.committee)).font(.headline)
+            Divider()
+            LabeledContent(String(localized: "Thread"), value: "#\(view.root)")
+                .font(.caption.monospaced())
+            LabeledContent(String(localized: "Committee"), value: view.committee)
+                .font(.caption.monospaced())
+            LabeledContent(String(localized: "Kind"), value: view.kindLabel)
+                .font(.caption)
+            if let state = view.stateLabel {
+                LabeledContent(String(localized: "State"), value: state)
+                    .font(.caption)
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            Text(view.committee).font(.caption.monospaced()).foregroundStyle(.secondary)
+            if let phase = view.phase {
+                LabeledContent(String(localized: "Phase"), value: phase)
+                    .font(.caption)
+            }
             if let next = view.nextOwner {
-                Text(String(localized: "Next: \(next)")).font(.caption)
+                LabeledContent(String(localized: "Next"), value: MentionText.plain(next, committee: view.committee))
+                    .font(.caption)
             }
+            if !view.artifacts.isEmpty {
+                Divider()
+                ForEach(view.artifacts, id: \.self) { artifact in
+                    LabeledContent(artifact.label, value: artifact.value)
+                        .font(.caption.monospaced())
+                }
+            }
+            Divider()
+            Button(String(localized: "Copy thread ref"), systemImage: "doc.on.doc") {
+                UIPasteboard.general.string = "\(view.committee)#\(view.root)"
+            }
+            .font(.subheadline)
         }
+        .padding()
+        .frame(minWidth: 250, maxWidth: 340)
     }
 }
 
@@ -187,7 +232,7 @@ enum MentionText {
     }
 }
 
-/// A text box and a send button, kept above the keyboard.
+/// A text box and a clean send button without shortcut hints, kept above the keyboard.
 struct Composer: View {
     @Binding var text: String
     let placeholder: String
@@ -220,7 +265,6 @@ struct Composer: View {
             }
             .disabled(!canSend || sending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel(String(localized: "Send"))
-            .keyboardShortcut(.return, modifiers: .command)
         }
         .padding(.horizontal)
         .padding(.vertical, 8)

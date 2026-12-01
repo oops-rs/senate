@@ -2,9 +2,9 @@ import SenateCore
 import SwiftUI
 
 /// The app's shell. Pairing first, when there is no Mac yet. Then, folded
-/// (an iPhone, or an iPhone Duo closed: compact width) a tab bar of Inbox,
-/// Sessions, Docket and More; unfolded (a Duo open, an iPad: regular
-/// width) a sidebar of every section beside its content.
+/// (an iPhone, or an iPhone Duo closed: compact width) a 3-tab bar of
+/// Inbox, Secretary and Committees; unfolded (a Duo open, an iPad: regular
+/// width) a sidebar mirroring macOS beside its content.
 struct RootView: View {
     @Environment(MachineStore.self) private var machines
     @Environment(CoreStore.self) private var store
@@ -26,91 +26,238 @@ struct RootView: View {
         .sheet(isPresented: machines.machines.isEmpty ? .constant(false) : $router.pairing) {
             NavigationStack { PairingView(initialCode: router.pairingCode) }
         }
+        .sheet(isPresented: $router.showingAccount) {
+            NavigationStack { AccountSheet() }
+        }
         .overlay(alignment: .top) { Banner() }
     }
 }
 
-/// Compact width: four tabs, the rest under More.
+/// Compact width: three bottom tabs — Inbox, Secretary, Committees.
 struct TabShell: View {
     @Environment(Router.self) private var router
     @Environment(CoreStore.self) private var store
 
     var body: some View {
         @Bindable var router = router
-        TabView(selection: tabSelection) {
-            Tab(String(localized: "Inbox"), systemImage: "tray", value: Router.Section.inbox) {
-                NavigationStack { InboxView() }
+        TabView(selection: $router.section) {
+            Tab(Router.Section.inbox.title, systemImage: Router.Section.inbox.symbol, value: Router.Section.inbox) {
+                NavigationStack {
+                    InboxView()
+                        .navigationDestination(for: Router.ThreadRef.self) { ThreadDetailView(ref: $0) }
+                        .navigationDestination(for: Router.DeskRef.self) { DeskItemDetail(ref: $0) }
+                        .navigationDestination(item: $router.thread) { ThreadDetailView(ref: $0) }
+                        .navigationDestination(item: $router.deskItem) { DeskItemDetail(ref: $0) }
+                }
             }
-            .badge(Int(store.state?.counts.threads ?? 0))
-            Tab(String(localized: "Sessions"), systemImage: "terminal", value: Router.Section.sessions) {
-                NavigationStack { SessionsView() }
-            }
-            .badge(Int(store.state?.counts.prompts ?? 0))
-            Tab(String(localized: "Docket"), systemImage: "list.bullet.rectangle", value: Router.Section.docket) {
-                NavigationStack { DocketView() }
-            }
-            .badge(Int(store.state?.counts.docket ?? 0))
-            Tab(String(localized: "More"), systemImage: "ellipsis.circle", value: Router.Section.machines) {
-                NavigationStack { MoreView() }
-            }
-            .badge(Int(store.state?.counts.approvals ?? 0))
-        }
-    }
+            .badge(Int(store.state?.counts.pending ?? 0))
 
-    /// Sections beyond the four tabs open under More.
-    private var tabSelection: Binding<Router.Section> {
-        Binding {
-            switch router.section {
-            case .inbox, .sessions, .docket: router.section
-            default: .machines
+            Tab(Router.Section.secretary.title, systemImage: Router.Section.secretary.symbol, value: Router.Section.secretary) {
+                NavigationStack {
+                    SecretaryPage()
+                        .navigationDestination(for: Router.ThreadRef.self) { ThreadDetailView(ref: $0) }
+                }
             }
-        } set: { router.section = $0 }
+
+            Tab(Router.Section.committees.title, systemImage: Router.Section.committees.symbol, value: Router.Section.committees) {
+                NavigationStack {
+                    CommitteesView()
+                        .navigationDestination(for: Router.CommitteeRef.self) { CommitteeDetailView(committee: $0.name) }
+                        .navigationDestination(for: String.self) { SessionDetailView(sessionId: $0) }
+                        .navigationDestination(for: Router.ConferenceRef.self) { ConferenceDetail(id: $0.id) }
+                        .navigationDestination(for: Router.ThreadRef.self) { ThreadDetailView(ref: $0) }
+                        .navigationDestination(item: $router.committee) { CommitteeDetailView(committee: $0.name) }
+                        .navigationDestination(item: $router.session) { SessionDetailView(sessionId: $0) }
+                        .navigationDestination(item: $router.conference) { ConferenceDetail(id: $0.id) }
+                }
+            }
+        }
     }
 }
 
-/// Regular width: every section in a sidebar, its list, and what is open.
+/// Regular width: streamlined sidebar mirroring macOS (Inbox, Secretary,
+/// Committees + active Conferences), with Machines / Settings / Account in
+/// the top-bar profile button.
 struct SplitShell: View {
+    enum SidebarSelection: Hashable {
+        case inbox
+        case secretary
+        case committee(String)
+        case session(String)
+        case conference(String)
+    }
+
     @Environment(Router.self) private var router
     @Environment(CoreStore.self) private var store
+    @State private var selection: SidebarSelection? = .inbox
+    @State private var spawning = false
+
+    private var visibleGroups: [SessionGroup] {
+        store.state?.visibleGroups(excluding: store.secretaryCommittee, showInactive: store.showInactive) ?? []
+    }
+
+    private var shownConferences: [ConferenceSummaryView] {
+        guard let state = store.state else { return [] }
+        return store.showInactive ? state.conferences : state.activeConferences
+    }
 
     var body: some View {
         @Bindable var router = router
         NavigationSplitView {
-            List(selection: Binding($router.section)) {
+            List(selection: $selection) {
                 Section {
-                    ForEach(Router.Section.allCases) { section in
-                        Label(section.title, systemImage: section.symbol)
-                            .badge(badge(section))
-                            .tag(section)
+                    Label(Router.Section.inbox.title, systemImage: Router.Section.inbox.symbol)
+                        .badge(Int(store.state?.counts.pending ?? 0))
+                        .tag(SidebarSelection.inbox)
+
+                    HStack(spacing: 8) {
+                        Label(Router.Section.secretary.title, systemImage: Router.Section.secretary.symbol)
+                        Spacer()
+                        if store.secretaryStarting {
+                            ProgressView().controlSize(.small)
+                        } else if let line = store.secretarySession {
+                            StatusDot(status: line.status)
+                        }
+                    }
+                    .tag(SidebarSelection.secretary)
+                }
+
+                if let state = store.state, state.online {
+                    Section {
+                        ForEach(visibleGroups, id: \.title) { group in
+                            if let committee = group.committee {
+                                HStack {
+                                    Label(committee, systemImage: "person.3")
+                                    Spacer()
+                                    if group.waiting > 0 {
+                                        Tag("\(group.waiting)", tint: .orange)
+                                    }
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .tag(SidebarSelection.committee(committee))
+                            } else {
+                                Text(group.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            ForEach(group.sessions, id: \.sessionId) { line in
+                                SidebarSessionRow(line: line)
+                                    .padding(.leading, group.committee == nil ? 0 : 12)
+                                    .tag(SidebarSelection.session(line.sessionId))
+                            }
+                        }
+
+                        ForEach(shownConferences, id: \.id) { conf in
+                            HStack(spacing: 8) {
+                                Image(systemName: "bubble.left.and.bubble.right")
+                                    .foregroundStyle(conf.state == "adjourned" ? Color.secondary : Color.accentColor)
+                                Text(conf.topic)
+                                    .lineLimit(1)
+                                Spacer()
+                                Tag(conf.stateLabel, tint: conf.state == "adjourned" ? .gray : .blue)
+                            }
+                            .tag(SidebarSelection.conference(conf.id))
+                        }
+                    } header: {
+                        Text(Router.Section.committees.title)
                     }
                 }
-                Section { MachineSwitcher() }
             }
             .navigationTitle(store.machine?.name ?? "Senate")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ProfileAvatarButton()
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button(String(localized: "New session"), systemImage: "plus") { spawning = true }
+                        .disabled(!store.canControl || !store.online)
+                }
+            }
+            .sheet(isPresented: $spawning) { NavigationStack { SpawnView() } }
         } detail: {
             NavigationStack {
-                switch router.section {
-                case .inbox: InboxView()
-                case .sessions: SessionsView()
-                case .docket: DocketView()
-                case .approvals: ApprovalsView()
-                case .commissions: CommissionsView()
-                case .committees: CommitteesView()
-                case .conferences: ConferencesView()
-                case .machines: MachinesView()
-                }
+                detailRoot
+                    .navigationDestination(for: Router.ThreadRef.self) { ThreadDetailView(ref: $0) }
+                    .navigationDestination(for: Router.DeskRef.self) { DeskItemDetail(ref: $0) }
+                    .navigationDestination(for: Router.CommitteeRef.self) { CommitteeDetailView(committee: $0.name) }
+                    .navigationDestination(for: String.self) { SessionDetailView(sessionId: $0) }
+                    .navigationDestination(for: Router.ConferenceRef.self) { ConferenceDetail(id: $0.id) }
+                    .navigationDestination(item: $router.thread) { ThreadDetailView(ref: $0) }
+                    .navigationDestination(item: $router.deskItem) { DeskItemDetail(ref: $0) }
+            }
+        }
+        .onChange(of: router.section) { _, newSection in
+            syncFromRouter(newSection)
+        }
+        .onChange(of: router.session) { _, sessionId in
+            if let sessionId {
+                selection = .session(sessionId)
+                router.session = nil
+            }
+        }
+        .onChange(of: router.committee) { _, committeeRef in
+            if let committeeRef {
+                selection = .committee(committeeRef.name)
+                router.committee = nil
+            }
+        }
+        .onChange(of: router.conference) { _, confRef in
+            if let confRef {
+                selection = .conference(confRef.id)
+                router.conference = nil
             }
         }
     }
 
-    private func badge(_ section: Router.Section) -> Int {
-        guard let counts = store.state?.counts else { return 0 }
-        return switch section {
-        case .inbox: Int(counts.threads)
-        case .sessions: Int(counts.prompts)
-        case .docket: Int(counts.docket)
-        case .approvals: Int(counts.approvals)
-        default: 0
+    @ViewBuilder
+    private var detailRoot: some View {
+        switch selection {
+        case .inbox, .none:
+            InboxView(showsProfileButton: false)
+        case .secretary:
+            SecretaryPage(showsProfileButton: false)
+        case let .committee(name):
+            CommitteeDetailView(committee: name)
+        case let .session(sessionId):
+            SessionDetailView(sessionId: sessionId)
+        case let .conference(id):
+            ConferenceDetail(id: id)
+        }
+    }
+
+    private func syncFromRouter(_ section: Router.Section) {
+        switch section {
+        case .inbox:
+            if selection != .inbox { selection = .inbox }
+        case .secretary:
+            if selection != .secretary { selection = .secretary }
+        case .committees:
+            if let first = visibleGroups.compactMap(\.committee).first,
+               case .inbox = selection ?? .inbox {
+                selection = .committee(first)
+            }
+        }
+    }
+}
+
+private struct SidebarSessionRow: View {
+    let line: SessionLine
+
+    var body: some View {
+        HStack(spacing: 8) {
+            StatusDot(status: line.status)
+            Text(line.shortName)
+                .lineLimit(1)
+            if line.chair {
+                Image(systemName: "star.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.yellow)
+            }
+            Spacer()
+            if line.unread > 0 {
+                Tag("\(line.unread)", tint: .blue)
+            }
         }
     }
 }
@@ -119,26 +266,16 @@ extension Router.Section {
     var title: String {
         switch self {
         case .inbox: String(localized: "Inbox")
-        case .sessions: String(localized: "Sessions")
-        case .docket: String(localized: "Docket")
-        case .approvals: String(localized: "Approvals")
-        case .commissions: String(localized: "Commissions")
+        case .secretary: String(localized: "Secretary")
         case .committees: String(localized: "Committees")
-        case .conferences: String(localized: "Conferences")
-        case .machines: String(localized: "Macs")
         }
     }
 
     var symbol: String {
         switch self {
         case .inbox: "tray"
-        case .sessions: "terminal"
-        case .docket: "list.bullet.rectangle"
-        case .approvals: "checkmark.shield"
-        case .commissions: "briefcase"
+        case .secretary: "person.crop.circle"
         case .committees: "person.3"
-        case .conferences: "bubble.left.and.bubble.right"
-        case .machines: "desktopcomputer"
         }
     }
 }
