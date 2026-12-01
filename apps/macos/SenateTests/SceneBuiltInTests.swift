@@ -130,4 +130,15 @@ import Testing
         #expect(!SceneVersion.newer("1.0.0", than: "1.0.0"))
         #expect(!SceneVersion.newer("0.9.9", than: "1.0.0"))
     }
+
+    @Test func lowercaseSceneNamesCapitalizeForDisplayWithoutMutatingManifest() throws {
+        try ship("town", manifest: SceneFixture.manifest(["name": "town"]))
+        let library = launch()
+        let scene = try #require(library.scenes.first)
+        #expect(scene.manifest.name == "town")
+        #expect(scene.displayName == "Town")
+        #expect(InstalledScene.displayName(for: "town") == "Town")
+        #expect(InstalledScene.displayName(for: "Town") == "Town")
+        #expect(InstalledScene.displayName(for: "myScene") == "MyScene")
+    }
 }

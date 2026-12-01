@@ -79,6 +79,18 @@ final class ThreadsModel {
         reload?.cancel()
     }
 
+    /// Load a committee's first page of threads if not yet read.
+    func loadIfNeeded(_ committee: String) async {
+        guard !committee.isEmpty, rows[committee] == nil else { return }
+        await read(committee)
+    }
+
+    /// Re-read a committee's first page of threads (e.g. after closing a thread).
+    func refresh(_ committee: String) async {
+        guard !committee.isEmpty else { return }
+        await read(committee)
+    }
+
     private func read(_ committee: String) async {
         guard let core = store?.core else { return }
         guard let page = try? await core.committeeThreads(

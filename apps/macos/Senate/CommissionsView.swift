@@ -9,20 +9,7 @@ struct CommissionsView: View {
     private var filtered: [CommissionThread] {
         let q = store.query
         guard !q.isEmpty else { return store.state.commissions }
-        return store.state.commissions.filter { item in
-            item.title.localizedCaseInsensitiveContains(q)
-                || item.committee.localizedCaseInsensitiveContains(q)
-                || (item.phase?.localizedCaseInsensitiveContains(q) ?? false)
-                || (item.nextOwner?.localizedCaseInsensitiveContains(q) ?? false)
-                || (item.summaryLine?.localizedCaseInsensitiveContains(q) ?? false)
-                || (item.originLabel?.localizedCaseInsensitiveContains(q) ?? false)
-                || (item.owner?.localizedCaseInsensitiveContains(q) ?? false)
-                || item.artifacts.contains {
-                    $0.label.localizedCaseInsensitiveContains(q)
-                        || $0.value.localizedCaseInsensitiveContains(q)
-                }
-                || "\(item.root)" == q
-        }
+        return store.state.commissions.filter { $0.matchesQuery(q) }
     }
 
     var body: some View {
@@ -62,11 +49,27 @@ struct CommissionsView: View {
     }
 }
 
-private extension CommissionThread {
+extension CommissionThread {
     var commissionKey: String { "\(committee):\(root)" }
+
+    func matchesQuery(_ q: String) -> Bool {
+        guard !q.isEmpty else { return true }
+        return title.localizedCaseInsensitiveContains(q)
+            || committee.localizedCaseInsensitiveContains(q)
+            || (phase?.localizedCaseInsensitiveContains(q) ?? false)
+            || (nextOwner?.localizedCaseInsensitiveContains(q) ?? false)
+            || (summaryLine?.localizedCaseInsensitiveContains(q) ?? false)
+            || (originLabel?.localizedCaseInsensitiveContains(q) ?? false)
+            || (owner?.localizedCaseInsensitiveContains(q) ?? false)
+            || artifacts.contains {
+                $0.label.localizedCaseInsensitiveContains(q)
+                    || $0.value.localizedCaseInsensitiveContains(q)
+            }
+            || "\(root)" == q
+    }
 }
 
-private struct CommissionRow: View {
+struct CommissionRow: View {
     let store: CoreStore
     let item: CommissionThread
     @State private var hovered = false
@@ -194,13 +197,39 @@ private struct CommissionRow: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(Mentions.shared.plain(item.title, committee: item.committee))
 
-            if item.awaitingAcceptance {
-                Button(L("commissions.accept_close")) {
-                    Task { await store.accept(committee: item.committee, root: item.root) }
+            HStack(spacing: Theme.Space.xs) {
+                if item.awaitingAcceptance {
+                    Button(L("commissions.accept_close")) {
+                        Task { await store.accept(committee: item.committee, root: item.root) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(busy || !store.state.online)
+                } else if item.unread || item.bucket == "completed_unread" {
+                    Button {
+                        Task { await store.markRead(committee: item.committee, root: item.root, seen: item.updated) }
+                    } label: {
+                        Label(L("inbox.done"), systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(.pill)
+                    .controlSize(.small)
+                    .help(L("inbox.done_help"))
+                    .disabled(busy || !store.state.online)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(busy || !store.state.online)
+                if hovered || busy {
+                    Button {
+                        Task { await store.close(committee: item.committee, root: item.root) }
+                    } label: {
+                        Image(systemName: "archivebox")
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("inbox.archive_help"))
+                    .accessibilityLabel(L("inbox.archive"))
+                    .disabled(busy || !store.state.online)
+                }
             }
         }
         .padding(.horizontal, Theme.Space.m)
@@ -211,5 +240,23 @@ private struct CommissionRow: View {
             in: RoundedRectangle(cornerRadius: Theme.Radius.card)
         )
         .onHover { hovered = $0 }
+        .contextMenu {
+            if item.awaitingAcceptance {
+                Button(L("commissions.accept_close")) {
+                    Task { await store.accept(committee: item.committee, root: item.root) }
+                }
+                .disabled(busy || !store.state.online)
+            }
+            if item.unread || item.bucket == "completed_unread" {
+                Button(L("inbox.done")) {
+                    Task { await store.markRead(committee: item.committee, root: item.root, seen: item.updated) }
+                }
+                .disabled(busy || !store.state.online)
+            }
+            Button(L("inbox.archive"), role: .destructive) {
+                Task { await store.close(committee: item.committee, root: item.root) }
+            }
+            .disabled(busy || !store.state.online)
+        }
     }
 }

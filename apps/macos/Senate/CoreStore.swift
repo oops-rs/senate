@@ -157,6 +157,8 @@ final class CoreStore {
     @ObservationIgnored private var applyDock = false
     /// Asks the sidebar to open its search (the View menu's Find).
     var searchRequests = 0
+    /// Asks the sidebar to focus the Committees list (⌘3).
+    var committeeFocusRequests = 0
     /// Reply drafts by thread key. They outlive the app.
     var drafts: [String: String] = [:] {
         didSet { defaults.set(drafts, forKey: Self.draftsKey) }
@@ -502,13 +504,101 @@ final class CoreStore {
     }
 
     /// The fixed pages at the head of the sidebar.
-    var sections: [Section] { [.inbox, .commissions, .conferences, .approvals, .history] }
+    var sections: [Section] { [.inbox] }
 
-    /// What waits in a section, for its badge: the threads for you (not
-    /// those to decide), sponsored commissions needing attention or unread, and everything waiting for a yes or a no.
+    /// The committee that hosts the machine's default secretary (`"office"` by
+    /// default), hidden from the sidebar's Committees list because Secretary
+    /// lives in its own top row.
+    var secretaryCommittee: String {
+        secretary?.committee ?? secretarySession?.committee ?? "office"
+    }
+
+    /// Committees shown in the sidebar: active committees excluding the
+    /// Secretary's underlying committee.
+    var sidebarGroups: [SessionGroup] {
+        let hidden = secretaryCommittee
+        return shownGroups.filter { $0.committee != hidden }
+    }
+
+    /// Active (or all, with Show inactive) conferences shown alongside
+    /// Committees in the sidebar, narrowed by the sidebar search.
+    var sidebarConferences: [ConferenceSummaryView] {
+        let q = query
+        return state.conferences.filter { conf in
+            (showInactive || conf.state != "adjourned")
+                && (q.isEmpty
+                    || conf.topic.localizedCaseInsensitiveContains(q)
+                    || conf.id.localizedCaseInsensitiveContains(q)
+                    || conf.convener.localizedCaseInsensitiveContains(q)
+                    || conf.seats.contains {
+                        $0.target.localizedCaseInsensitiveContains(q)
+                            || ($0.participant?.localizedCaseInsensitiveContains(q) ?? false)
+                    })
+        }
+    }
+
+    /// Every session visible in the sidebar's Committees list, top to bottom.
+    var sidebarSessions: [SessionLine] {
+        sidebarGroups.flatMap(\.sessions)
+    }
+
+    /// Focus and open Committees (⌘3): selects the current committee or first
+    /// visible committee, unfolds it, and focuses the sidebar list.
+    func focusCommittees() {
+        let currentCommittee: String? = switch place {
+        case let .committee(name): name
+        case let .session(id): session(id)?.committee
+        case let .threads(name): name
+        case let .thread(key): key.split(separator: ":").first.map(String.init)
+        default: nil
+        }
+        let hidden = secretaryCommittee
+        if let currentCommittee, currentCommittee != hidden,
+           sidebarGroups.contains(where: { ($0.committee ?? "") == currentCommittee }) {
+            folded.remove(currentCommittee)
+            select(.committee(currentCommittee))
+        } else if let first = sidebarGroups.first(where: { $0.committee != nil }) ?? sidebarGroups.first {
+            folded.remove(first.id)
+            select(.committee(first.committee ?? ""))
+        } else if let firstRoster = roster.first(where: { $0.committee != hidden && isActive($0) })
+                    ?? roster.first(where: { $0.committee != hidden }) {
+            select(.committee(firstRoster.committee))
+        } else if let firstConf = sidebarConferences.first {
+            select(.conference(firstConf.id))
+        }
+        committeeFocusRequests += 1
+    }
+
+    /// The session above (`-1`) or below (`+1`) the open one in the sidebar's
+    /// visible Committees list; from anywhere else, the first or the last.
+    func moveSidebarSession(_ step: Int) {
+        let all = sidebarSessions
+        guard !all.isEmpty else { return }
+        if case let .session(id) = place, let i = all.firstIndex(where: { $0.sessionId == id }) {
+            let j = min(max(i + step, 0), all.count - 1)
+            place = .session(all[j].sessionId)
+        } else {
+            place = .session((step > 0 ? all.first : all.last)!.sessionId)
+        }
+        if let key = all.first(where: { if case let .session(id) = place { $0.sessionId == id } else { false } })?.committee {
+            folded.remove(key)
+        }
+    }
+
+    /// Actionable commissions not already counted in `personThreads`.
+    var deduplicatedActionableCommissionsCount: Int {
+        let waitingKeys = Set(personThreads.map(\.key))
+        return state.commissions.filter {
+            $0.bucket != "in_progress" && !waitingKeys.contains("\($0.committee):\($0.root)")
+        }.count
+    }
+
+    /// What waits in a section, for its badge: the merged Inbox count (all
+    /// waiting prompts, approvals, docket, waiting threads, plus deduplicated
+    /// actionable commissions), and section-specific counts.
     func count(_ section: Section) -> Int {
         switch section {
-        case .inbox: inboxThreads.count
+        case .inbox: waitingCount + deduplicatedActionableCommissionsCount
         case .commissions: state.commissions.filter { $0.bucket != "in_progress" }.count
         case .conferences: state.conferences.filter { $0.state != "adjourned" }.count
         case .approvals: approvalsCount
@@ -857,9 +947,25 @@ final class CoreStore {
     }
 
     func close(_ thread: InboxThread) async {
-        await run(thread.key) { core in
-            try await core.close(committee: thread.committee, thread: thread.root)
+        await close(committee: thread.committee, root: thread.root)
+    }
+
+    @discardableResult
+    func close(committee: String, root: UInt64) async -> Bool {
+        let ok = await run("\(committee):\(root)") { core in
+            try await core.close(committee: committee, thread: root)
         }
+        if ok { await threads.refresh(committee) }
+        return ok
+    }
+
+    @discardableResult
+    func markRead(committee: String, root: UInt64, seen: UInt64) async -> Bool {
+        let ok = await run("\(committee):\(root)") { core in
+            try await core.markRead(committee: committee, thread: root, seen: seen)
+        }
+        if ok { threads.markSeen("\(committee):\(root)") }
+        return ok
     }
 
     func accept(_ thread: InboxThread) async {
@@ -1214,6 +1320,26 @@ extension RosterMember: @retroactive Identifiable {
 
 extension SeatLine: @retroactive Identifiable {
     public var id: String { agent }
+}
+
+extension SessionLine {
+    /// Short session name inside a committee section (e.g. `main` instead of
+    /// `commons::main` when inside `commons`; falls back to `displayName` if
+    /// there is no committee or no matching prefix).
+    var shortDisplayName: String {
+        shortDisplayName(in: committee)
+    }
+
+    func shortDisplayName(in groupCommittee: String?) -> String {
+        guard let committee = groupCommittee ?? self.committee, !committee.isEmpty else {
+            return displayName
+        }
+        let prefix = "\(committee)::"
+        if displayName.hasPrefix(prefix), displayName.count > prefix.count {
+            return String(displayName.dropFirst(prefix.count))
+        }
+        return displayName
+    }
 }
 
 /// A note sent to a session from the app, until its conversation shows it.

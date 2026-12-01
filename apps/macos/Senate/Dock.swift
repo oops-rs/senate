@@ -124,13 +124,21 @@ struct SenateCommands: Commands {
             Button(L("menu.about")) { About.show() }
         }
         CommandGroup(before: .sidebar) {
-            ForEach(Array(CoreStore.Section.allCases.enumerated()), id: \.element) { index, section in
-                Button(section.title) {
-                    store.select(.section(section))
-                    store.showWindow()
-                }
-                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+            Button(CoreStore.Section.inbox.title) {
+                store.select(.section(.inbox))
+                store.showWindow()
             }
+            .keyboardShortcut("1", modifiers: .command)
+            Button(L("sidebar.secretary")) {
+                store.select(.secretary)
+                store.showWindow()
+            }
+            .keyboardShortcut("2", modifiers: .command)
+            Button(L("sidebar.committees")) {
+                store.focusCommittees()
+                store.showWindow()
+            }
+            .keyboardShortcut("3", modifiers: .command)
             Divider()
             Button(L("nav.back")) { store.back() }
                 .keyboardShortcut("[")
