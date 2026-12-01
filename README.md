@@ -84,12 +84,12 @@ Senate operates across developer machines and team servers through a resilient s
  │ └──────────────────┬───────────────────┘ │      │ └─────┬───────────────────┬────────────────────┬─────┘ │
  │                    │                     │      │       │                   │                    │       │
  │                    ▼                     │      │       ▼                   ▼                    ▼       │
- │ ┌──────────────────────────────────────┐ │      │ ┌───────────┐      ┌─────────────┐      ┌────────────┐ │
+ │ ┌──────────────────────────────────────┐ │      │ ┌───────────┐      ┌──────────────┐     ┌────────────┐ │
  │ │ The machine's Senate                 │ │      │ │senate-log │      │senate-speaker│     │senate-work │ │
  │ │                                      │ │      │ │(Postgres /│      │(built-in     │     │(Docker Run,│ │
  │ │ • senates/top/ (one per machine)     │ │      │ │ SQLite /  │      │ session:     │     │ GhForge)   │ │
  │ │ • child of team Senate, if connected │ │      │ │ Memory)   │      │ secretary)   │     └────────────┘ │
- │ │ (Loopback SQLite, private token)     │ │      │ └───────────┘      └──────┬──────┘                     │
+ │ │ (Loopback SQLite, private token)     │ │      │ └───────────┘      └──────┬───────┘                    │
  │ └──────────────────────────────────────┘ │      │                           │                            │
  └──────────────────────────────────────────┘      │                           ▼                            │
         ▲                      ▲                   │                    ┌─────────────┐                     │
@@ -103,6 +103,7 @@ Senate operates across developer machines and team servers through a resilient s
 ### Component Flow
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#EEF2FF', 'primaryBorderColor': '#6366F1', 'primaryTextColor': '#1E1B4B', 'lineColor': '#6366F1' }}}%%
 graph TD
     subgraph Server["Team Server (senated --config)"]
         API[senate-server: HTTP / SSE API]
@@ -145,17 +146,17 @@ Senates can nest hierarchically without synchronizing raw event histories:
 
 ```text
  TEAM SENATE /acme (team server, built-in session as secretary)
- ┌──────────────────────────────────────────────────────────────┐
+ ┌───────────────────────────────────────────────────────────────┐
  │ Principals: alice, bob     Speaker: senator::alice            │
  │ Children:   alice-desk (Speaker alice), bob-desk (Speaker bob)│
- └──────────────────────────────┬───────────────────────────────┘
+ └──────────────────────────────┬────────────────────────────────┘
                                 │ alice-desk::ledger::speaker
                                 ▼
  CHILD SENATE /acme/alice-desk (alice's workstation)
- ┌──────────────────────────────────────────────────────────────┐
+ ┌───────────────────────────────────────────────────────────────┐
  │ Speaker: /acme::senator::alice   secretaries: claude          │
  │ Agents:  claude, codex           (never seated above)         │
- └──────────────────────────────────────────────────────────────┘
+ └───────────────────────────────────────────────────────────────┘
 ```
 
 - **Independent event logs:** Each Senate maintains its own isolated database.
