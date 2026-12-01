@@ -51,13 +51,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-#[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::scroll::{self, Mouse};
-use super::terminal::{RESET_DISPLAY, RawTerminal, split_input};
+use super::terminal::{RESET_DISPLAY, RawTerminal, Signals, split_input};
 use super::watch::{Mirror, SyncFrames, Watch};
 use crate::paths::Paths;
 
@@ -1260,14 +1258,6 @@ enum Left {
     Attach(Session, Trigger),
 }
 
-/// Opening the raw terminal fails on Windows (`RawTerminal`), before any
-/// signal is waited for.
-#[cfg(windows)]
-async fn stay(_viewer: &mut Viewer, _relist: Option<&mut GridListing<'_>>) -> anyhow::Result<Left> {
-    RawTerminal::open(true).await.map(|_| Left::Quit)
-}
-
-#[cfg(unix)]
 async fn stay(
     viewer: &mut Viewer,
     mut relist: Option<&mut GridListing<'_>>,
@@ -1275,10 +1265,7 @@ async fn stay(
     let terminal = RawTerminal::open(true).await?;
     let (widths, typed) = Widths::measure(&terminal).await;
     viewer.widths = widths;
-    let mut winch = signal(SignalKind::window_change())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut signals = Signals::new()?;
     let mut listing = tokio::time::interval(RELIST);
     let mut pending = typed;
     let mut input = [0u8; 256];
@@ -1330,7 +1317,7 @@ async fn stay(
         tokio::select! {
             () = viewer.changed.notified(), if !dirty => dirty = true,
             () = tokio::time::sleep(FRAME), if std::mem::take(&mut stuck) => {}
-            _ = winch.recv() => dirty = true,
+            () = terminal.resized() => dirty = true,
             _ = listing.tick(), if relist.is_some() => {
                 if let Some(relist) = relist.as_mut()
                     && let Ok(sessions) = (relist.fetch)().await
@@ -1368,9 +1355,7 @@ async fn stay(
                     break leave;
                 }
             }
-            _ = hup.recv() => break Left::Quit,
-            _ = term.recv() => break Left::Quit,
-            _ = interrupt.recv() => break Left::Quit,
+            _ = signals.terminated() => break Left::Quit,
         }
     };
     let cleanup = [b"\x18\x1b[?2026l".as_slice(), RESET_DISPLAY].concat();
@@ -1511,7 +1496,6 @@ async fn watch_grid(
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
     use super::*;
 
@@ -2489,7 +2473,10 @@ mod tests {
     #[tokio::test]
     async fn nothing_typed_in_the_grid_or_the_finder_reaches_a_session() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        #[cfg(unix)]
         let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let dir = tempfile::tempdir().unwrap();
         let listener =
             crate::local::Listener::bind(dir.path().join(super::super::watch::SOCKET)).unwrap();
         let host = tokio::spawn(async move {

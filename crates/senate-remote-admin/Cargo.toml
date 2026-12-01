@@ -19,9 +19,19 @@ sha2.workspace = true
 subtle = "2"
 tempfile.workspace = true
 
-# The store's ownership checks and sudo. See the `os` module.
+# The store's ownership checks and sudo on Unix; SID DACL ownership checks on Windows.
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

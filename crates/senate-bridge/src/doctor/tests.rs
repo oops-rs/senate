@@ -69,6 +69,7 @@ fn spec(home: &Path, path: &str) -> Spec {
         user_home: home.to_owned(),
         senate_home: home.join(".senate"),
         uid: 501,
+        windows_user: None,
         path: Some(path.to_owned()),
         config: home.join(".senate/senate.toml"),
     }
@@ -530,6 +531,33 @@ fn doctor_reports_the_daemons_advisory_person_guard() {
     let check = by_id(&checks, "daemon.person_guard");
     assert_eq!(check.status, Status::Warn);
     assert_eq!(check.found, notice);
+}
+
+#[test]
+fn doctor_security_checks_warn_when_user_presence_auth_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    std::fs::write(
+        paths.senate_toml(),
+        "person = \"alice\"\n[security]\nuser_presence_auth = false\n",
+    )
+    .unwrap();
+    let checks = security_checks(&paths, EN);
+    let check = by_id(&checks, "security.user_presence_auth");
+    assert_eq!(check.status, Status::Warn);
+    assert!(
+        check.found.contains("user_presence_auth = false"),
+        "{check:?}"
+    );
+
+    std::fs::write(
+        paths.senate_toml(),
+        "person = \"alice\"\n[security]\nuser_presence_auth = true\n",
+    )
+    .unwrap();
+    let checks = security_checks(&paths, EN);
+    let check = by_id(&checks, "security.user_presence_auth");
+    assert_eq!(check.status, Status::Ok);
 }
 
 #[test]
@@ -1009,4 +1037,68 @@ fn a_service_copy_behind_the_installed_senated_says_both_versions() {
         "{copy:?}"
     );
     assert_eq!(copy.fix.as_deref(), Some(SERVICE_INSTALL));
+}
+
+#[test]
+fn windows_service_checks_read_utf16_task_xml_and_check_binary_and_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin = home.join("cargo");
+    std::fs::create_dir_all(&bin).unwrap();
+    let senated = bin.join("senated.exe");
+    let senate = bin.join("senate.exe");
+    std::fs::write(&senated, b"v1").unwrap();
+    std::fs::write(&senate, b"v1").unwrap();
+
+    let win_spec = Spec {
+        platform: Platform::Windows,
+        user_home: home.to_owned(),
+        senate_home: home.join(".senate"),
+        uid: u32::MAX,
+        windows_user: Some("S-1-5-21-1-2-3-1001".into()),
+        path: Some(bin.to_string_lossy().into_owned()),
+        config: home.join(".senate/senate.toml"),
+    };
+    let plan = service::plan_install(&win_spec, &senated);
+    service::apply_install(
+        &plan,
+        &senated,
+        &Says("Status:         Running\nLast Result:    267009\n"),
+    )
+    .unwrap();
+
+    let checks = service_checks(
+        &win_spec,
+        Some(&senated),
+        &Says("Status:         Running\nLast Result:    267009\n"),
+        EN,
+    );
+    assert_eq!(
+        by_id(&checks, "service.file").status,
+        Status::Ok,
+        "{checks:#?}"
+    );
+    assert_eq!(
+        by_id(&checks, "service.binary").status,
+        Status::Ok,
+        "{checks:#?}"
+    );
+    assert_eq!(
+        by_id(&checks, "service.running").status,
+        Status::Ok,
+        "{checks:#?}"
+    );
+
+    // Stale copy warns on service.binary, stopped task fails service.running.
+    std::fs::write(&senated, b"v2").unwrap();
+    let checks = service_checks(
+        &win_spec,
+        Some(&senated),
+        &Says("Status:         Ready\nLast Result:    1\n"),
+        EN,
+    );
+    assert_eq!(by_id(&checks, "service.binary").status, Status::Warn);
+    let running = by_id(&checks, "service.running");
+    assert_eq!(running.status, Status::Fail);
+    assert!(running.found.contains("Last Result: 1"), "{running:?}");
 }

@@ -38,6 +38,9 @@ pub struct LocalProfile {
     pub locale: Locale,
     /// A loopback address.
     pub listen: String,
+    /// Optional `[security].user_presence_auth` override (`Some(false)` when
+    /// initialized with `--no-user-presence-auth`).
+    pub user_presence_auth: Option<bool>,
 }
 
 impl LocalProfile {
@@ -55,6 +58,15 @@ impl LocalProfile {
     /// configuration's comments are for whoever edits it, like the
     /// examples in `config/`).
     pub fn to_toml(&self) -> String {
+        let security_section = match self.user_presence_auth {
+            Some(enabled) => format!(
+                "\n# Startup-only user-presence auth (Touch ID / SSH write refusal / execution auth).\n\
+                 # Coding-agent process trees stay blocked either way.\n\
+                 [security]\n\
+                 user_presence_auth = {enabled}\n"
+            ),
+            None => String::new(),
+        };
         format!(
             r#"# Senate alone on this machine, written by `senate setup init --local`.
 #
@@ -111,12 +123,13 @@ speaker = "{speaker}"
 # secretary_profile = "review"
 # Loopback only.
 listen = "{listen}"
-"#,
+{security}"#,
             name = crate::config::default_desk_name(&self.person),
             person = self.person,
             locale = self.locale,
             speaker = self.speaker_id(),
             listen = self.listen,
+            security = security_section,
         )
     }
 }
@@ -235,7 +248,26 @@ mod tests {
             speaker: None,
             locale: Locale::Zh,
             listen: DEFAULT_LOCAL_LISTEN.into(),
+            user_presence_auth: None,
         }
+    }
+
+    #[test]
+    fn no_user_presence_auth_writes_security_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("senate"));
+        let mut p = profile();
+        p.user_presence_auth = Some(false);
+        let path = init_local(&paths, &p).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("[security]\nuser_presence_auth = false"),
+            "{text}"
+        );
+        let config: BridgeConfig = toml::from_str(&text).unwrap();
+        assert_eq!(config.security.user_presence_auth, Some(false));
+        assert!(!config.user_presence_auth());
+        assert!(config.effective_unsafe_ignore_execution_auth());
     }
 
     #[test]

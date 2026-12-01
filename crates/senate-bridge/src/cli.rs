@@ -947,6 +947,8 @@ enum ServiceCmd {
     },
     /// Show whether the service is installed, loaded and running, and where it logs.
     Status,
+    /// Restart the installed service.
+    Restart,
     /// Record the daemon and app code pins in the Senate home, as install
     /// does, without touching any service: for a staged home
     /// (deploy/stage-check.sh).
@@ -1390,6 +1392,11 @@ enum SetupCmd {
         /// The loopback address the local Senate serves on.
         #[arg(long, default_value = init::DEFAULT_LOCAL_LISTEN)]
         listen: String,
+        /// Disable interactive user-presence authentication in `[security]`
+        /// (`user_presence_auth = false`) for headless/server deployments.
+        /// Coding-agent process trees remain blocked.
+        #[arg(long)]
+        no_user_presence_auth: bool,
     },
     /// Set up Claude Code, Codex and agy. Dry run without --yes.
     ///
@@ -1431,7 +1438,8 @@ enum SetupCmd {
     /// Keep the daemon running in the background, from login.
     ///
     /// Runs `senated --machine` without a terminal: a launchd user agent on
-    /// macOS, a systemd user unit on Linux.
+    /// macOS, a systemd user unit on Linux, or a Task Scheduler logon task on
+    /// Windows.
     #[command(after_help = "Examples:
   senate setup service install --yes
   senate setup service status
@@ -1953,8 +1961,17 @@ fn watch_leaves_out_paused_and_stopped_sessions_unless_all() {
     assert!(all[1].dim && all[1].title.ends_with("paused"));
 }
 
+fn will_prompt_authentication_at(config: Option<&std::path::Path>, request: &Request) -> bool {
+    let user_presence_auth = config.map_or(
+        cfg!(target_os = "macos"),
+        BridgeConfig::user_presence_auth_at,
+    );
+    cfg!(target_os = "macos") && user_presence_auth && crate::app_confirmation::required(request)
+}
+
 fn will_prompt_authentication(request: &Request) -> bool {
-    cfg!(target_os = "macos") && crate::app_confirmation::required(request)
+    let config = Paths::from_env().ok().map(|paths| paths.config());
+    will_prompt_authentication_at(config.as_deref(), request)
 }
 
 pub(super) fn announce_authentication(request: &Request) -> bool {
@@ -3561,8 +3578,9 @@ fn speak_new(
 }
 
 fn service_spec() -> anyhow::Result<(service::Spec, Locale)> {
-    let platform = service::Platform::current()
-        .context("`senate setup service` supports macOS (launchd) and Linux (systemd)")?;
+    let platform = service::Platform::current().context(
+        "`senate setup service` supports macOS (launchd), Linux (systemd), and Windows (Task Scheduler)",
+    )?;
     let user_home = dirs::home_dir().context("cannot find the home directory")?;
     let paths = Paths::from_env()?;
     let senate_home = std::path::absolute(paths.home()).context("resolving the Senate home")?;
@@ -3573,6 +3591,7 @@ fn service_spec() -> anyhow::Result<(service::Spec, Locale)> {
             user_home,
             senate_home,
             uid: service::current_uid(),
+            windows_user: service::current_windows_user(),
             // In WSL, without the Windows directories: the daemon must find
             // the Linux `git`, `claude` and `codex`, never a Windows one.
             path: crate::wsl::setup_path(std::env::var("PATH").ok().filter(|p| !p.is_empty())),
@@ -3634,7 +3653,7 @@ fn run_doctor(json: bool) -> anyhow::Result<()> {
     checks.extend(crate::app_confirmation::macos::app_copies_doctor(
         paths.home(),
     ));
-    checks.extend(crate::remote::authority::installation_checks());
+    checks.extend(crate::remote::authority::installation_checks(&paths));
     if let Some(line) = crate::remote::authority::latest_history(&paths) {
         checks.push(crate::doctor::Check::ok("remote.last_administration", line));
     }
@@ -3845,6 +3864,21 @@ fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result<()> {
                 let _ = (senated, app);
                 anyhow::bail!("code pins are macOS only");
             }
+        }
+        ServiceCmd::Restart => {
+            service::restart(&spec, &service::SystemManager)?;
+            let paths = Paths::new(&spec.senate_home);
+            if !runtime(false)?.block_on(wait_for_service(&paths, Duration::from_secs(5))) {
+                anyhow::bail!(
+                    "{} {}",
+                    locale.pick(
+                        "服务已重启，但守护进程未在 5 秒内响应。套接字：",
+                        "Service restarted, but the daemon did not answer within 5 seconds on"
+                    ),
+                    paths.socket().display()
+                );
+            }
+            println!("{}", locale.pick("服务已重启。", "Service restarted."));
         }
         ServiceCmd::Status => {
             let status = service::status(&spec, &service::SystemManager);
@@ -5360,6 +5394,7 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
             speaker,
             locale,
             listen,
+            no_user_presence_auth,
         } => {
             if !local {
                 anyhow::bail!(
@@ -5383,6 +5418,7 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
                     .map_err(anyhow::Error::msg)?,
                 locale,
                 listen,
+                user_presence_auth: no_user_presence_auth.then_some(false),
             };
             let path = init::init_local(&paths, &profile)?;
             println!("{}", path.display());
@@ -6084,6 +6120,41 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
             "CLI authentication notice mismatch for {request:?}"
         );
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("senate.toml");
+    std::fs::write(&cfg, "[security]\nuser_presence_auth = false\n").unwrap();
+    for request in &speaker_level {
+        assert!(
+            !will_prompt_authentication_at(Some(&cfg), request),
+            "CLI must not print Touch ID prompt when user_presence_auth = false for {request:?}"
+        );
+    }
+}
+
+#[test]
+fn setup_init_parses_no_user_presence_auth_flag() {
+    use clap::Parser as _;
+    let cli = Cli::try_parse_from([
+        "senate",
+        "setup",
+        "init",
+        "--local",
+        "--person",
+        "alice",
+        "--no-user-presence-auth",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Cmd::Setup {
+            command: SetupCmd::Init {
+                local: true,
+                no_user_presence_auth: true,
+                ..
+            }
+        })
+    ));
 }
 
 #[cfg(test)]

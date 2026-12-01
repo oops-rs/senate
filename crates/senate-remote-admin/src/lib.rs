@@ -208,12 +208,19 @@ impl Default for Profile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreKind {
+    System,
+    UserOwned,
+    Isolated,
+}
+
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
     uid: u32,
     owner: u32,
-    isolated: bool,
+    kind: StoreKind,
     gid: Option<u32>,
 }
 
@@ -223,7 +230,18 @@ impl Store {
             dir: SYSTEM_DIR.into(),
             uid,
             owner: 0,
-            isolated: false,
+            kind: StoreKind::System,
+            gid: None,
+        }
+    }
+
+    pub fn user_owned(dir: &Path) -> Self {
+        let uid = os::current_uid();
+        Self {
+            dir: dir.to_path_buf(),
+            uid,
+            owner: uid,
+            kind: StoreKind::UserOwned,
             gid: None,
         }
     }
@@ -235,17 +253,34 @@ impl Store {
             dir: root.join("authorization"),
             uid,
             owner: uid,
-            isolated: true,
+            kind: StoreKind::Isolated,
             gid: None,
         }
     }
 
+    pub fn is_user_owned(&self) -> bool {
+        self.kind == StoreKind::UserOwned
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn is_isolated(&self) -> bool {
+        self.kind == StoreKind::Isolated
+    }
+
     fn directory(&self, create: bool) -> anyhow::Result<PathBuf> {
-        if self.isolated {
+        if self.kind != StoreKind::System {
             if create {
                 create_dir(&self.dir, 0o700)?;
             }
-            verify_node(&fs::symlink_metadata(&self.dir)?, self.owner, true)?;
+            verify_node(
+                &fs::symlink_metadata(&self.dir)?,
+                &self.dir,
+                self.owner,
+                true,
+            )?;
             return Ok(self.dir.clone());
         }
         let etc = Path::new("/etc").canonicalize()?;
@@ -256,7 +291,7 @@ impl Store {
             if create {
                 create_dir(&path, 0o755)?;
             }
-            verify_node(&fs::symlink_metadata(&path)?, 0, true)?;
+            verify_node(&fs::symlink_metadata(&path)?, &path, 0, true)?;
         }
         Ok(path)
     }
@@ -275,34 +310,38 @@ impl Store {
     }
 
     fn read_at(&self, dir: &Path) -> anyhow::Result<Profile> {
+        let profile_path = self.profile_path(dir);
         let file = match OpenOptions::new()
             .read(true)
             .no_follow()
-            .open(self.profile_path(dir))
+            .open(&profile_path)
         {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Profile::default()),
             Err(error) => return Err(error.into()),
         };
         let meta = file.metadata()?;
-        verify_node(&meta, self.owner, false)?;
+        verify_node(&meta, &profile_path, self.owner, false)?;
         ensure!(
             meta.len() <= STORE_LIMIT,
             "oversized remote authority store"
         );
         let value: Profile = serde_json::from_reader(file)?;
-        value.validate(self.isolated)?;
+        value.validate(self.is_isolated())?;
         Ok(value)
     }
 
     fn transaction(&self, command: Command, tty: &mut impl Terminal) -> anyhow::Result<()> {
         let previous = self.read()?;
-        let _ = previous.clone().apply(&command, self.isolated, now())?;
+        let _ = previous
+            .clone()
+            .apply(&command, self.is_isolated(), now())?;
         let approved = authorize(&command, &previous, tty)?;
         if !approved && !matches!(command, Command::Enroll(_)) {
             bail!("authorization cancelled");
         }
         let dir = self.directory(true)?;
+        let lock_path = dir.join(format!("{}.lock", self.uid));
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -310,8 +349,8 @@ impl Store {
             .write(true)
             .private()
             .no_follow()
-            .open(dir.join(format!("{}.lock", self.uid)))?;
-        verify_node(&lock.metadata()?, self.owner, false)?;
+            .open(&lock_path)?;
+        verify_node(&lock.metadata()?, &lock_path, self.owner, false)?;
         lock.lock()?;
         let current = self.read_at(&dir)?;
         ensure!(
@@ -322,7 +361,7 @@ impl Store {
         let updated = if let (false, Command::Enroll(enrollment)) = (approved, &command) {
             current.failed_confirmation(enrollment, now())?
         } else {
-            current.apply(&command, self.isolated, now())?
+            current.apply(&command, self.is_isolated(), now())?
         };
         let bytes = serde_json::to_vec(&updated)?;
         ensure!(
@@ -333,20 +372,20 @@ impl Store {
         if let Some(gid) = self.gid {
             os::set_group(file.as_file(), gid)?;
         }
-        os::set_mode(file.as_file(), 0o640)?;
+        os::set_mode(file.as_file(), file.path(), 0o640)?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
         file.persist(self.profile_path(&dir))?;
         if matches!(command, Command::Enable(_)) {
             let legacy = dir.join(format!("{}.json", self.uid));
             if fs::symlink_metadata(&legacy)
-                .is_ok_and(|meta| verify_node(&meta, self.owner, false).is_ok())
+                .is_ok_and(|meta| verify_node(&meta, &legacy, self.owner, false).is_ok())
                 && let Err(error) = fs::remove_file(legacy)
             {
                 writeln!(tty, "Could not remove the old profile: {error}").ok();
             }
         }
-        if let Err(error) = File::open(dir).and_then(|dir| dir.sync_all()) {
+        if let Err(error) = os::sync_dir(&dir) {
             writeln!(
                 tty,
                 "Authorization committed. Could not sync the directory: {error}"
@@ -378,28 +417,27 @@ fn create_dir(path: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
-fn verify_node(meta: &fs::Metadata, uid: u32, directory: bool) -> anyhow::Result<()> {
+fn verify_node(meta: &fs::Metadata, path: &Path, uid: u32, directory: bool) -> anyhow::Result<()> {
     ensure!(
         os::SUPPORTED,
         "remote authority needs a root-owned store and sudo, which this platform does not have"
     );
     ensure!(
-        (if directory {
+        if directory {
             meta.is_dir()
         } else {
             meta.is_file()
-        }) && os::owner(meta) == Some(uid)
-            && os::mode(meta) & 0o022 == 0,
+        },
         "remote authority requires trusted ownership and no group or other write access"
     );
-    Ok(())
+    os::verify_private(meta, path, uid)
 }
 
 fn verify_system_chain(path: &Path, directory: bool) -> anyhow::Result<()> {
     ensure!(path.is_absolute(), "remote authority path must be absolute");
-    verify_node(&fs::symlink_metadata(path)?, 0, directory)?;
+    verify_node(&fs::symlink_metadata(path)?, path, 0, directory)?;
     for parent in path.ancestors().skip(1) {
-        verify_node(&fs::symlink_metadata(parent)?, 0, true)?;
+        verify_node(&fs::symlink_metadata(parent)?, parent, 0, true)?;
     }
     Ok(())
 }
@@ -829,9 +867,9 @@ pub fn verify_sudoers_drop_in() -> anyhow::Result<()> {
     let etc = Path::new("/etc").canonicalize()?;
     let path = etc.join("sudoers.d/99-senate-remote-admin");
     verify_system_chain(&path, false).context("verify the helper's sudoers drop-in")?;
-    let file = OpenOptions::new().read(true).no_follow().open(path)?;
+    let file = OpenOptions::new().read(true).no_follow().open(&path)?;
     let meta = file.metadata()?;
-    verify_node(&meta, 0, false)?;
+    verify_node(&meta, &path, 0, false)?;
     ensure!(
         os::mode(&meta) & 0o7777 == 0o440,
         "helper sudoers drop-in mode must be 0440"
@@ -874,12 +912,61 @@ pub fn check_store() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verify a user-owned remote authority store (used on Windows).
+pub fn check_user_store(dir: &Path) -> anyhow::Result<()> {
+    let store = Store::user_owned(dir);
+    store.read_at(&store.directory(false)?)?;
+    Ok(())
+}
+
+/// Execute a remote authorization command against a user-owned store
+/// (used on Windows, where no `sudo` helper exists).
+pub fn run_user(store: Store, args: &[String]) -> anyhow::Result<()> {
+    ensure!(
+        store.is_user_owned(),
+        "expected a user-owned remote authority store"
+    );
+    ensure!(
+        os::SUPPORTED,
+        "user-owned remote authority is not supported on this platform"
+    );
+    struct StdioTerminal;
+    impl Write for StdioTerminal {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            io::stdout().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            io::stdout().flush()
+        }
+    }
+    impl Terminal for StdioTerminal {
+        fn answer(&mut self) -> io::Result<String> {
+            if io::stdin().is_terminal() {
+                os::flush_stdin();
+            }
+            let mut answer = String::new();
+            BufReader::new(io::stdin().lock())
+                .take(256)
+                .read_line(&mut answer)?;
+            Ok(answer)
+        }
+    }
+    let command = parse(args.iter().cloned())?;
+    let mut tty = StdioTerminal;
+    store.transaction(command, &mut tty)
+}
+
 #[doc(hidden)]
 pub fn test_authorize(store: Store, args: &[String], answer: &str) -> anyhow::Result<String> {
     ensure!(
-        cfg!(debug_assertions) && store.isolated,
+        cfg!(debug_assertions) && store.is_isolated(),
         "test authority is available only in an isolated debug build"
     );
+    authorize_with_answer(store, args, answer)
+}
+
+fn authorize_with_answer(store: Store, args: &[String], answer: &str) -> anyhow::Result<String> {
     struct Console {
         answer: String,
         output: Vec<u8>,
@@ -953,7 +1040,7 @@ mod os {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
-    pub(super) fn set_mode(file: &File, mode: u32) -> io::Result<()> {
+    pub(super) fn set_mode(file: &File, _path: &Path, mode: u32) -> io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(mode))
     }
 
@@ -963,6 +1050,22 @@ mod os {
 
     pub(super) fn mode(meta: &fs::Metadata) -> u32 {
         meta.mode()
+    }
+
+    pub(super) fn verify_private(
+        meta: &fs::Metadata,
+        _path: &Path,
+        uid: u32,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            owner(meta) == Some(uid) && mode(meta) & 0o022 == 0,
+            "remote authority requires trusted ownership and no group or other write access"
+        );
+        Ok(())
+    }
+
+    pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+        File::open(dir)?.sync_all()
     }
 
     #[allow(unsafe_code)]
@@ -1012,6 +1115,8 @@ mod os {
         }
     }
 
+    pub(super) fn flush_stdin() {}
+
     #[allow(unsafe_code)]
     pub(super) fn current_uid() -> u32 {
         // SAFETY: getuid has no arguments and touches no caller memory.
@@ -1019,9 +1124,395 @@ mod os {
     }
 }
 
+/// User-owned remote authority store on Windows protected by an OwnerOnly SID DACL.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod os {
+    use std::fs::{self, DirBuilder, File, OpenOptions};
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::path::Path;
+
+    use anyhow::ensure;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+        GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_INFORMATION_CLASS,
+        TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::System::Console::{
+        FlushConsoleInputBuffer, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub(super) const SUPPORTED: bool = true;
+
+    struct Owned(HANDLE);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was opened by OpenProcessToken and is closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn check(ok: i32) -> io::Result<()> {
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wide_str(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    #[derive(Clone)]
+    struct Sid(Vec<u8>);
+
+    impl Sid {
+        fn ptr(&self) -> *mut core::ffi::c_void {
+            self.0.as_ptr().cast_mut().cast()
+        }
+
+        fn string(&self) -> io::Result<String> {
+            let mut text: *mut u16 = std::ptr::null_mut();
+            // SAFETY: `self.ptr()` is a valid SID copied from GetTokenInformation.
+            check(unsafe { ConvertSidToStringSidW(self.ptr(), &mut text) })?;
+            let mut len = 0;
+            // SAFETY: OS wrote a NUL-terminated UTF-16 string.
+            while unsafe { *text.add(len) } != 0 {
+                len += 1;
+            }
+            // SAFETY: `len` code units precede the NUL terminator.
+            let value = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+            // SAFETY: allocated by ConvertSidToStringSidW.
+            unsafe { LocalFree(text.cast()) };
+            Ok(value)
+        }
+    }
+
+    impl PartialEq for Sid {
+        fn eq(&self, other: &Self) -> bool {
+            // SAFETY: both are valid SIDs copied from tokens or security descriptors.
+            unsafe { EqualSid(self.ptr(), other.ptr()) != 0 }
+        }
+    }
+
+    fn token_sid(class: TOKEN_INFORMATION_CLASS) -> io::Result<Sid> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: pseudo-handle of the current process requires no closing.
+        check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
+        let token = Owned(token);
+        let mut needed = 0u32;
+        // SAFETY: size query with null buffer.
+        let ok =
+            unsafe { GetTokenInformation(token.0, class, std::ptr::null_mut(), 0, &mut needed) };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+                return Err(error);
+            }
+        }
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY: `buffer` holds `needed` bytes.
+        check(unsafe {
+            GetTokenInformation(
+                token.0,
+                class,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        })?;
+        // SAFETY: `TOKEN_USER.User.Sid` / `TOKEN_OWNER.Owner` points into `buffer`.
+        let sid = if class == TokenOwner {
+            unsafe { (*buffer.as_ptr().cast::<TOKEN_OWNER>()).Owner }
+        } else {
+            unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+        .cast::<u8>();
+        // SAFETY: byte 1 counts sub-authorities.
+        let len = 8 + 4 * usize::from(unsafe { *sid.add(1) });
+        // SAFETY: `len` bytes of the SID lie inside `buffer`.
+        Ok(Sid(unsafe { std::slice::from_raw_parts(sid, len) }.to_vec()))
+    }
+
+    fn current_user() -> io::Result<Sid> {
+        token_sid(TokenUser)
+    }
+
+    /// The owner a process gives what it creates: its user, or for an
+    /// elevated administrator the Administrators group.
+    fn current_default_owner() -> io::Result<Sid> {
+        token_sid(TokenOwner)
+    }
+
+    pub(super) struct OwnerOnly {
+        descriptor: PSECURITY_DESCRIPTOR,
+        owner: Option<Sid>,
+    }
+
+    impl OwnerOnly {
+        pub(super) fn from_sddl(sddl: &str) -> io::Result<Self> {
+            let sddl = wide_str(sddl);
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: NUL-terminated SDDL string; descriptor freed on drop.
+            check(unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            })?;
+            Ok(Self {
+                descriptor,
+                owner: None,
+            })
+        }
+
+        pub(super) fn current() -> io::Result<Self> {
+            let user = current_user()?;
+            let mut security = Self::from_sddl(&format!("D:P(A;OICI;GA;;;{})", user.string()?))?;
+            security.owner = Some(user);
+            Ok(security)
+        }
+
+        fn dacl(&self) -> io::Result<*mut ACL> {
+            let (mut present, mut defaulted) = (0, 0);
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            // SAFETY: `self.descriptor` is a valid security descriptor.
+            check(unsafe {
+                GetSecurityDescriptorDacl(self.descriptor, &mut present, &mut dacl, &mut defaulted)
+            })?;
+            if present == 0 || dacl.is_null() {
+                return Err(io::Error::other("owner-only descriptor has no DACL"));
+            }
+            Ok(dacl)
+        }
+
+        pub(super) fn apply(&self, path: &Path) -> io::Result<()> {
+            let dacl = self.dacl()?;
+            let path = wide_path(path);
+            let mut info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+            let owner = match &self.owner {
+                Some(owner) => {
+                    info |= OWNER_SECURITY_INFORMATION;
+                    owner.ptr()
+                }
+                None => std::ptr::null_mut(),
+            };
+            // SAFETY: `path` is NUL-terminated and `dacl`/`owner` live inside `self`.
+            let status = unsafe {
+                SetNamedSecurityInfoW(
+                    path.as_ptr(),
+                    SE_FILE_OBJECT,
+                    info,
+                    owner,
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null(),
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(status as i32))
+            }
+        }
+    }
+
+    impl Drop for OwnerOnly {
+        fn drop(&mut self) {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe { LocalFree(self.descriptor) };
+        }
+    }
+
+    fn file_owner(path: &Path) -> io::Result<Sid> {
+        let wide = wide_path(path);
+        let mut owner: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; descriptor freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        // SAFETY: `owner` points to a valid SID inside `descriptor`.
+        let len = unsafe { GetLengthSid(owner) } as usize;
+        // SAFETY: `len` bytes of the SID are readable.
+        let sid = Sid(unsafe { std::slice::from_raw_parts(owner.cast::<u8>(), len) }.to_vec());
+        // SAFETY: allocated by GetNamedSecurityInfoW.
+        unsafe { LocalFree(descriptor) };
+        Ok(sid)
+    }
+
+    pub(super) fn admits_only_me(path: &Path) -> io::Result<bool> {
+        const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+        let me = current_user()?;
+        let wide = wide_path(path);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; descriptor freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let mut only_me = !dacl.is_null();
+        if only_me {
+            // SAFETY: `dacl` points inside `descriptor`.
+            let count = unsafe { (*dacl).AceCount };
+            for index in 0..u32::from(count) {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: `index` is below `count`.
+                if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                    only_me = false;
+                    break;
+                }
+                // SAFETY: every ACE begins with `ACE_HEADER`.
+                let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                    if header.AceType == 1 {
+                        continue;
+                    }
+                    only_me = false;
+                    break;
+                }
+                // SAFETY: `ACCESS_ALLOWED_ACE.SidStart` begins the SID.
+                let sid = unsafe {
+                    (&raw const (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast::<u8>()
+                };
+                // SAFETY: byte 1 of a SID counts sub-authorities.
+                let len = 8 + 4 * usize::from(unsafe { *sid.add(1) });
+                // SAFETY: the SID lies inside `ace`.
+                let sid = Sid(unsafe { std::slice::from_raw_parts(sid, len) }.to_vec());
+                if sid != me {
+                    only_me = false;
+                    break;
+                }
+            }
+        }
+        // SAFETY: allocated by GetNamedSecurityInfoW.
+        unsafe { LocalFree(descriptor) };
+        Ok(only_me)
+    }
+
+    pub(super) fn no_follow(options: &mut OpenOptions) {
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    pub(super) fn private(_options: &mut OpenOptions) {}
+
+    pub(super) fn dir_mode(_builder: &mut DirBuilder, _mode: u32) {}
+
+    pub(super) fn set_path_mode(path: &Path, _mode: u32) -> io::Result<()> {
+        OwnerOnly::current()?.apply(path)
+    }
+
+    pub(super) fn set_mode(_file: &File, path: &Path, _mode: u32) -> io::Result<()> {
+        OwnerOnly::current()?.apply(path)
+    }
+
+    pub(super) fn mode(_meta: &fs::Metadata) -> u32 {
+        0
+    }
+
+    pub(super) fn verify_private(
+        _meta: &fs::Metadata,
+        path: &Path,
+        _uid: u32,
+    ) -> anyhow::Result<()> {
+        let owner = file_owner(path)?;
+        ensure!(
+            (owner == current_user()? || owner == current_default_owner()?)
+                && admits_only_me(path)?,
+            "remote authority requires an OwnerOnly SID DACL with no other user access"
+        );
+        Ok(())
+    }
+
+    pub(super) fn sync_dir(_dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn set_group(_file: &File, _gid: u32) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn check_sudo() -> anyhow::Result<(u32, u32)> {
+        anyhow::bail!(
+            "senate-remote-admin sudo helper is Unix-only; on Windows use `senate setup remote`"
+        )
+    }
+
+    pub(super) fn set_private_umask() {}
+
+    pub(super) fn flush_input(_tty: &File) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn flush_stdin() {
+        // SAFETY: `GetStdHandle` and `GetConsoleMode` take scalar arguments.
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut mode = 0u32;
+        // SAFETY: `handle` is valid and `mode` is initialized.
+        if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+            // SAFETY: `handle` is a console input handle.
+            let _ = unsafe { FlushConsoleInputBuffer(handle) };
+        }
+    }
+
+    pub(super) fn current_uid() -> u32 {
+        0
+    }
+}
+
 /// No root-owned store and no sudo: every check fails closed, so no remote
 /// device is ever authorized and the administrator command refuses to run.
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 mod os {
     use std::fs::{self, DirBuilder, File, OpenOptions};
     use std::io;
@@ -1041,16 +1532,20 @@ mod os {
         Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
     }
 
-    pub(super) fn set_mode(_: &File, _: u32) -> io::Result<()> {
+    pub(super) fn set_mode(_: &File, _: &Path, _: u32) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
-    }
-
-    pub(super) fn owner(_: &fs::Metadata) -> Option<u32> {
-        None
     }
 
     pub(super) fn mode(_: &fs::Metadata) -> u32 {
         0o7777
+    }
+
+    pub(super) fn verify_private(_: &fs::Metadata, _: &Path, _: u32) -> anyhow::Result<()> {
+        anyhow::bail!(UNSUPPORTED)
+    }
+
+    pub(super) fn sync_dir(_: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
     }
 
     pub(super) fn set_group(_: &File, _: u32) -> io::Result<()> {
@@ -1066,6 +1561,8 @@ mod os {
     pub(super) fn flush_input(_: &File) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
     }
+
+    pub(super) fn flush_stdin() {}
 
     pub(super) fn current_uid() -> u32 {
         u32::MAX
@@ -1159,9 +1656,9 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     #[test]
-    fn remote_authority_fails_closed_without_unix_ownership() -> anyhow::Result<()> {
+    fn remote_authority_fails_closed_without_unix_or_windows_ownership() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::isolated(root.path());
         assert!(store.directory(true).is_err());
@@ -1196,7 +1693,6 @@ mod tests {
         })
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_changed_generation_requires_confirmation_again() -> anyhow::Result<()> {
         struct ChangingConsole {
@@ -1232,7 +1728,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn administrator_transaction_requires_confirmation_and_removes_grants() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -1309,7 +1804,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn three_wrong_confirmations_are_audited_and_require_a_new_offer() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -1356,6 +1850,88 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn user_owned_store_supports_lan_listener_crud_and_history() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store_dir = root.path().join("remote-authority");
+        let store = Store::user_owned(&store_dir);
+        assert!(store.is_user_owned());
+        assert!(check_user_store(&store_dir).is_err());
+
+        let lan = Listener {
+            at: "192.168.1.42:9443".parse()?,
+            host_pin: "a".repeat(64),
+        };
+        authorize_with_answer(store.clone(), &["enable".into(), encode(&lan)?], "enable")?;
+        check_user_store(&store_dir)?;
+        let profile = store.read()?;
+        assert_eq!(
+            profile.policy.as_ref().map(|p| p.listener.clone()),
+            Some(lan)
+        );
+
+        let device = Device {
+            id: "b".repeat(64),
+            name: "mac-laptop".into(),
+            scopes: Scopes {
+                watch: true,
+                attach: true,
+                ..Default::default()
+            },
+            expires: now() + 120,
+            deadline: now() + 60,
+        };
+        let enroll = Enrollment {
+            policy: profile.policy.context("enabled policy")?,
+            device: device.clone(),
+        };
+        let code = comparison(&enroll.policy.listener.host_pin, &device)?;
+        authorize_with_answer(store.clone(), &["enroll".into(), encode(&enroll)?], &code)?;
+        assert_eq!(store.read()?.devices.get(&device.id), Some(&device));
+
+        authorize_with_answer(
+            store.clone(),
+            &["revoke".into(), device.id.clone()],
+            "revoke",
+        )?;
+        assert!(store.read()?.devices.is_empty());
+
+        authorize_with_answer(store.clone(), &["disable".into()], "disable")?;
+        let final_profile = store.read()?;
+        assert!(final_profile.policy.is_none());
+        let actions: Vec<&str> = final_profile
+            .history
+            .iter()
+            .map(|h| h.action.as_str())
+            .collect();
+        assert_eq!(actions, ["enable", "enroll", "revoke", "disable"]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_user_owned_store_enforces_owner_only_sid_dacl() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store_dir = root.path().join("remote-authority");
+        let store = Store::user_owned(&store_dir);
+        let lan = Listener {
+            at: "10.0.0.8:9443".parse()?,
+            host_pin: "a".repeat(64),
+        };
+        authorize_with_answer(store.clone(), &["enable".into(), encode(&lan)?], "enable")?;
+        assert!(os::admits_only_me(&store_dir)?);
+        let profile_path = store.profile_path(&store_dir);
+        assert!(os::admits_only_me(&profile_path)?);
+        check_user_store(&store_dir)?;
+
+        // Granting Everyone (WD) access must cause DACL verification to fail closed.
+        os::OwnerOnly::from_sddl("D:(A;;GA;;;WD)")?.apply(&profile_path)?;
+        assert!(!os::admits_only_me(&profile_path)?);
+        assert!(store.read().is_err());
+        assert!(check_user_store(&store_dir).is_err());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn authority_rejects_untrusted_modes_and_expiry() -> anyhow::Result<()> {
@@ -1367,7 +1943,15 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&Profile::default())?)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
         assert!(store.read().is_err());
-        assert!(verify_node(&fs::metadata(&path)?, store.owner.wrapping_add(1), false).is_err());
+        assert!(
+            verify_node(
+                &fs::metadata(&path)?,
+                &path,
+                store.owner.wrapping_add(1),
+                false
+            )
+            .is_err()
+        );
 
         let wall = now();
         let profile = Profile::default().apply(&Command::Enable(listener()?), true, wall)?;

@@ -163,12 +163,14 @@ pub(crate) fn parse(keys: &str) -> Result<Vec<Key>, String> {
 
 impl Key {
     /// xterm's modifier parameter: one more than the sum of the modifiers.
+    #[cfg_attr(windows, allow(dead_code))]
     fn modifier(self) -> u8 {
         1 + u8::from(self.shift) + 2 * u8::from(self.alt) + 4 * u8::from(self.ctrl)
     }
 
     /// Append what a terminal sends for this key. `application_cursor` is
     /// whether the program asked for application cursor keys (DECCKM).
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn encode(self, application_cursor: bool, out: &mut Vec<u8>) {
         let modifier = self.modifier();
         match self.base {
@@ -231,6 +233,7 @@ impl Key {
 }
 
 /// The bytes typing `text` sends: each line end is Enter.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn text_bytes(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
 }

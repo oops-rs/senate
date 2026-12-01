@@ -14,6 +14,7 @@ fn senate(home: &Path, senate_home: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(BIN);
     senate_bridge::testenv::isolate(&mut cmd, home);
     cmd.env("HOME", home)
+        .env("USERPROFILE", home)
         .env("SENATE_HOME", senate_home)
         .args(args)
         .output()
@@ -49,10 +50,17 @@ fn install_is_a_dry_run_that_shows_the_file_and_the_commands() {
     ));
     assert!(out.contains("/opt/my tools/senated"), "{out}");
     assert!(out.contains("--machine"), "{out}");
-    assert!(
-        out.contains("SENATE_HOME"),
-        "a non-default home is passed: {out}"
-    );
+    if cfg!(windows) {
+        assert!(
+            out.contains("--home"),
+            "a non-default home is passed: {out}"
+        );
+    } else {
+        assert!(
+            out.contains("SENATE_HOME"),
+            "a non-default home is passed: {out}"
+        );
+    }
     assert!(out.contains("senated.log"), "{out}");
     assert!(
         out.contains("would write:") && out.contains("dry run"),
@@ -63,11 +71,13 @@ fn install_is_a_dry_run_that_shows_the_file_and_the_commands() {
             home.join("Library/LaunchAgents/dev.senate.senated.plist"),
             "launchctl bootstrap",
         )
-    } else {
+    } else if cfg!(target_os = "linux") {
         (
             home.join(".config/systemd/user/senated.service"),
             "systemctl --user enable --now",
         )
+    } else {
+        (senate_home.join("senated.task.xml"), "schtasks /Create")
     };
     assert!(out.contains(&file.display().to_string()), "{out}");
     assert!(out.contains(steps), "{out}");
@@ -89,7 +99,10 @@ fn the_default_home_passes_no_environment_and_the_report_follows_the_locale() {
         &senate_home,
         &["setup", "service", "install", "--senated", "/x/senated"],
     ));
-    assert!(!out.contains("SENATE_HOME"), "{out}");
+    assert!(
+        !out.contains("SENATE_HOME") && !out.contains("--home"),
+        "{out}"
+    );
     assert!(
         out.contains("将写入：") && out.contains("加 --yes"),
         "{out}"

@@ -1,10 +1,10 @@
 //! `senate setup service`: keep `senated --machine` running without a terminal.
 //!
 //! On macOS a launchd user agent (`~/Library/LaunchAgents/dev.senate.senated.plist`),
-//! on Linux a systemd user unit (`~/.config/systemd/user/senated.service`).
-//! Both run `senated --machine`, start when the user logs in, restart it
-//! when it dies, and write stdout and stderr to `senated.log` in the Senate
-//! home.
+//! on Linux a systemd user unit (`~/.config/systemd/user/senated.service`),
+//! on Windows a per-user Task Scheduler logon task (`~/.senate/senated.task.xml`).
+//! Each runs `senated --machine`, starts when the user logs in, restarts it
+//! when it dies, and writes logs to `senated.log` in the Senate home.
 //!
 //! The service runs Senate's own copy of the programs, in `bin/` of the
 //! Senate home, never the `senated` that was found (next to the running
@@ -49,6 +49,10 @@ use senate_core::Locale;
 pub const LABEL: &str = "dev.senate.senated";
 /// The systemd user unit's name.
 pub const UNIT: &str = "senated.service";
+/// The Windows Task Scheduler task file in the Senate home.
+pub const WINDOWS_TASK_FILE: &str = "senated.task.xml";
+/// The default Windows Task Scheduler task path.
+pub const WINDOWS_TASK: &str = r"\Senate\senated";
 /// The log file in the Senate home.
 pub const LOG_FILE: &str = "senated.log";
 
@@ -59,6 +63,8 @@ pub enum Platform {
     Macos,
     /// systemd, a user unit.
     Linux,
+    /// Windows Task Scheduler, a per-user logon task.
+    Windows,
 }
 
 impl Platform {
@@ -69,6 +75,8 @@ impl Platform {
             Some(Self::Macos)
         } else if cfg!(target_os = "linux") {
             Some(Self::Linux)
+        } else if cfg!(target_os = "windows") {
+            Some(Self::Windows)
         } else {
             None
         }
@@ -78,6 +86,7 @@ impl Platform {
         match self {
             Self::Macos => "launchd",
             Self::Linux => "systemd (user)",
+            Self::Windows => "Task Scheduler",
         }
     }
 }
@@ -92,6 +101,9 @@ pub struct Spec {
     pub senate_home: PathBuf,
     /// The user's numeric id, for launchd's `gui/<uid>` domain.
     pub uid: u32,
+    /// The Windows user identity (SID string or `DOMAIN\User`) for Task
+    /// Scheduler's `<UserId>`. `None` on Unix.
+    pub windows_user: Option<String>,
     /// The `PATH` the daemon runs with. A service manager starts a program
     /// with a minimal `PATH`, and the daemon runs `git` and the coding
     /// agents' own programs, so the one in effect at install time is kept.
@@ -111,6 +123,7 @@ impl Spec {
                 .join("Library/LaunchAgents")
                 .join(format!("{LABEL}.plist")),
             Platform::Linux => self.user_home.join(".config/systemd/user").join(UNIT),
+            Platform::Windows => self.senate_home.join(WINDOWS_TASK_FILE),
         }
     }
 
@@ -121,7 +134,11 @@ impl Spec {
 
     /// The `senated` the service runs: Senate's copy.
     pub fn managed_senated(&self) -> PathBuf {
-        self.bin_dir().join("senated")
+        let name = match self.platform {
+            Platform::Windows => "senated.exe",
+            Platform::Macos | Platform::Linux => "senated",
+        };
+        self.bin_dir().join(name)
     }
 
     /// Where the daemon's output goes.
@@ -134,9 +151,30 @@ impl Spec {
         (self.senate_home != self.user_home.join(".senate")).then_some(self.senate_home.as_path())
     }
 
-    /// launchd's name for the service.
+    /// The Windows Task Scheduler task path: `\Senate\senated` for the default
+    /// home, or `\Senate\senated-<hash>` when `SENATE_HOME` is non-default.
+    pub fn windows_task_name(&self) -> String {
+        match self.home_override() {
+            None => WINDOWS_TASK.to_owned(),
+            Some(home) => {
+                use sha2::{Digest, Sha256};
+                let normal = home
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_lowercase();
+                let digest = hex::encode(Sha256::digest(normal.as_bytes()));
+                format!(r"{WINDOWS_TASK}-{}", &digest[..12])
+            }
+        }
+    }
+
+    /// The manager's target name for the service.
     fn target(&self) -> String {
-        format!("gui/{}/{LABEL}", self.uid)
+        match self.platform {
+            Platform::Windows => self.windows_task_name(),
+            Platform::Macos | Platform::Linux => format!("gui/{}/{LABEL}", self.uid),
+        }
     }
 
     fn domain(&self) -> String {
@@ -290,11 +328,162 @@ pub fn systemd_unit(spec: &Spec, senated: &Path) -> String {
     out
 }
 
+/// Quote a Windows path or argument for Task Scheduler `<Command>` / `<Arguments>`
+/// when it is empty or contains whitespace or double quotes, stripping any
+/// Windows verbatim prefix (`\\?\`).
+fn windows_task_quote(s: &str) -> String {
+    let plain = crate::paths::without_verbatim(Path::new(s))
+        .to_string_lossy()
+        .into_owned();
+    let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain);
+    if !plain.is_empty() && !plain.chars().any(|c| c.is_whitespace() || c == '"') {
+        plain.to_owned()
+    } else {
+        format!("\"{}\"", plain.replace('"', "\\\""))
+    }
+}
+
+/// The Windows Task Scheduler task XML (written on disk as UTF-16LE with BOM).
+pub fn windows_task_xml(spec: &Spec, senated: &Path) -> String {
+    let mut args = String::from("--machine");
+    if let Some(home) = spec.home_override() {
+        let _ = write!(args, " --home {}", windows_task_quote(&text(home)));
+    }
+    let _ = write!(
+        args,
+        " --log-file {}",
+        windows_task_quote(&text(&spec.log()))
+    );
+    let command = xml(&windows_task_quote(&text(senated)));
+    let arguments = xml(&args);
+    let user_element = spec
+        .windows_user
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("      <UserId>{}</UserId>\n", xml(u)))
+        .unwrap_or_default();
+
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n");
+    out.push_str(
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n",
+    );
+    out.push_str("  <RegistrationInfo>\n");
+    out.push_str(
+        "    <Description>Senate daemon for this machine (senated --machine)</Description>\n",
+    );
+    out.push_str("  </RegistrationInfo>\n");
+    out.push_str("  <Triggers>\n");
+    out.push_str("    <LogonTrigger>\n");
+    out.push_str("      <Enabled>true</Enabled>\n");
+    out.push_str(&user_element);
+    out.push_str("    </LogonTrigger>\n");
+    out.push_str("  </Triggers>\n");
+    out.push_str("  <Principals>\n");
+    out.push_str("    <Principal id=\"Author\">\n");
+    out.push_str(&user_element);
+    out.push_str("      <LogonType>InteractiveToken</LogonType>\n");
+    out.push_str("      <RunLevel>LeastPrivilege</RunLevel>\n");
+    out.push_str("    </Principal>\n");
+    out.push_str("  </Principals>\n");
+    out.push_str("  <Settings>\n");
+    out.push_str("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n");
+    out.push_str("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n");
+    out.push_str("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n");
+    out.push_str("    <AllowHardTerminate>true</AllowHardTerminate>\n");
+    out.push_str("    <StartWhenAvailable>true</StartWhenAvailable>\n");
+    out.push_str("    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n");
+    out.push_str("    <IdleSettings>\n");
+    out.push_str("      <StopOnIdleEnd>false</StopOnIdleEnd>\n");
+    out.push_str("      <RestartOnIdle>false</RestartOnIdle>\n");
+    out.push_str("    </IdleSettings>\n");
+    out.push_str("    <AllowStartOnDemand>true</AllowStartOnDemand>\n");
+    out.push_str("    <Enabled>true</Enabled>\n");
+    out.push_str("    <Hidden>true</Hidden>\n");
+    out.push_str("    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n");
+    out.push_str("    <WakeToRun>false</WakeToRun>\n");
+    out.push_str("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n");
+    out.push_str("    <Priority>7</Priority>\n");
+    out.push_str("    <RestartOnFailure>\n");
+    out.push_str("      <Interval>PT1M</Interval>\n");
+    out.push_str("      <Count>99</Count>\n");
+    out.push_str("    </RestartOnFailure>\n");
+    out.push_str("  </Settings>\n");
+    out.push_str("  <Actions Context=\"Author\">\n");
+    out.push_str("    <Exec>\n");
+    let _ = writeln!(out, "      <Command>{command}</Command>");
+    let _ = writeln!(out, "      <Arguments>{arguments}</Arguments>");
+    out.push_str("    </Exec>\n");
+    out.push_str("  </Actions>\n");
+    out.push_str("</Task>\n");
+    out
+}
+
+const UTF16_LE_BOM: [u8; 2] = [0xFF, 0xFE];
+
+/// Encode `text` as UTF-16LE with a `0xFF 0xFE` BOM, as Windows Task Scheduler
+/// expects for XML files declaring `encoding="UTF-16"`.
+pub fn encode_utf16_le_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&UTF16_LE_BOM);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// Decode UTF-16LE bytes starting with the `0xFF 0xFE` BOM.
+pub fn decode_utf16_le_bom(bytes: &[u8]) -> io::Result<String> {
+    let body = bytes.strip_prefix(&UTF16_LE_BOM).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected UTF-16LE BOM (0xFF 0xFE)",
+        )
+    })?;
+    if !body.len().is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "odd byte count in UTF-16LE data",
+        ));
+    }
+    let units: Vec<u16> = body
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    String::from_utf16(&units).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Encode a service file for disk: UTF-16LE BOM on Windows, UTF-8 elsewhere.
+pub fn encode_service_file(platform: Platform, contents: &str) -> Vec<u8> {
+    match platform {
+        Platform::Windows => encode_utf16_le_bom(contents),
+        Platform::Macos | Platform::Linux => contents.as_bytes().to_vec(),
+    }
+}
+
+/// Decode a service file's raw bytes for `platform`.
+pub fn decode_service_file(platform: Platform, bytes: &[u8]) -> io::Result<String> {
+    match platform {
+        Platform::Windows => decode_utf16_le_bom(bytes),
+        Platform::Macos | Platform::Linux => String::from_utf8(bytes.to_vec())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
+}
+
+/// Read and decode a service file for `platform`.
+pub fn read_service_file(platform: Platform, path: &Path) -> io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    decode_service_file(platform, &bytes)
+}
+
 /// The file's contents for the platform.
 pub fn service_file_contents(spec: &Spec, senated: &Path) -> String {
     match spec.platform {
         Platform::Macos => launchd_plist(spec, senated),
         Platform::Linux => systemd_unit(spec, senated),
+        Platform::Windows => windows_task_xml(spec, senated),
     }
 }
 
@@ -340,6 +529,7 @@ pub fn path_in_file(platform: Platform, contents: &str) -> Option<String> {
             }
             out.strip_prefix("PATH=").map(str::to_owned)
         }),
+        Platform::Windows => None,
     }
 }
 
@@ -372,6 +562,9 @@ impl Cmd {
 }
 
 /// The commands that load the service after its file is written.
+///
+/// On Windows, the first step stops any running task so locked `.exe` files
+/// under `bin/` can be replaced before `/Create` and `/Run`.
 pub fn install_steps(spec: &Spec) -> Vec<Cmd> {
     let file = text(&spec.file());
     match spec.platform {
@@ -387,6 +580,18 @@ pub fn install_steps(spec: &Spec) -> Vec<Cmd> {
             // The unit file may have changed under a running daemon.
             Cmd::new("systemctl", &["--user", "restart", UNIT], false),
         ],
+        Platform::Windows => {
+            let task = spec.windows_task_name();
+            vec![
+                Cmd::new("schtasks", &["/End", "/TN", &task], true),
+                Cmd::new(
+                    "schtasks",
+                    &["/Create", "/TN", &task, "/XML", &file, "/F"],
+                    false,
+                ),
+                Cmd::new("schtasks", &["/Run", "/TN", &task], false),
+            ]
+        }
     }
 }
 
@@ -399,14 +604,40 @@ pub fn uninstall_steps(spec: &Spec) -> Vec<Cmd> {
             &["--user", "disable", "--now", UNIT],
             true,
         )],
+        Platform::Windows => {
+            let task = spec.windows_task_name();
+            vec![
+                Cmd::new("schtasks", &["/End", "/TN", &task], true),
+                Cmd::new("schtasks", &["/Delete", "/TN", &task, "/F"], true),
+            ]
+        }
     }
 }
 
 /// What runs after the file is removed.
 pub fn after_uninstall_steps(spec: &Spec) -> Vec<Cmd> {
     match spec.platform {
-        Platform::Macos => Vec::new(),
+        Platform::Macos | Platform::Windows => Vec::new(),
         Platform::Linux => vec![Cmd::new("systemctl", &["--user", "daemon-reload"], true)],
+    }
+}
+
+/// The commands that restart an installed service.
+pub fn restart_steps(spec: &Spec) -> Vec<Cmd> {
+    match spec.platform {
+        Platform::Macos => vec![Cmd::new(
+            "launchctl",
+            &["kickstart", "-k", &spec.target()],
+            false,
+        )],
+        Platform::Linux => vec![Cmd::new("systemctl", &["--user", "restart", UNIT], false)],
+        Platform::Windows => {
+            let task = spec.windows_task_name();
+            vec![
+                Cmd::new("schtasks", &["/End", "/TN", &task], true),
+                Cmd::new("schtasks", &["/Run", "/TN", &task], false),
+            ]
+        }
     }
 }
 
@@ -427,7 +658,16 @@ pub fn status_command(spec: &Spec) -> Cmd {
             ],
             true,
         ),
+        Platform::Windows => windows_status_command(&spec.windows_task_name()),
     }
+}
+
+fn windows_status_command(task: &str) -> Cmd {
+    Cmd::new(
+        "schtasks",
+        &["/Query", "/TN", task, "/FO", "LIST", "/V"],
+        true,
+    )
 }
 
 /// What a command printed and whether it succeeded.
@@ -445,9 +685,15 @@ pub trait Manager {
     fn run(&self, cmd: &Cmd) -> io::Result<Ran>;
     /// Wait between tries; a fake returns at once.
     fn sleep(&self, d: Duration);
+    /// Whether an executable at `program` is still alive in the process
+    /// table (Windows `schtasks /End` updates task status to `Ready` before
+    /// the process finishes exiting). Fakes default to `false`.
+    fn program_running(&self, _program: &Path) -> bool {
+        false
+    }
 }
 
-/// The real thing: runs `launchctl` or `systemctl`.
+/// The real thing: runs `launchctl`, `systemctl`, or `schtasks`.
 pub struct SystemManager;
 
 impl Manager for SystemManager {
@@ -456,15 +702,52 @@ impl Manager for SystemManager {
             .args(&cmd.args)
             .stdin(std::process::Stdio::null())
             .output()?;
+        #[cfg(windows)]
+        let (stdout, stderr) = (
+            crate::win::decode_oem_or_utf8(&out.stdout),
+            crate::win::decode_oem_or_utf8(&out.stderr),
+        );
+        #[cfg(not(windows))]
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        );
         Ok(Ran {
             ok: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            stdout,
+            stderr,
         })
     }
 
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
+    }
+
+    fn program_running(&self, program: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let Some(file_name) = program.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let want = crate::paths::without_verbatim(program);
+            let Ok(entries) = crate::win::processes() else {
+                return false;
+            };
+            entries.into_iter().any(|entry| {
+                entry.name.eq_ignore_ascii_case(file_name)
+                    && crate::win::alive(entry.pid)
+                    && crate::win::executable(entry.pid).is_ok_and(|exe| {
+                        crate::paths::without_verbatim(&exe)
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&want.to_string_lossy())
+                    })
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = program;
+            false
+        }
     }
 }
 
@@ -667,15 +950,19 @@ impl ProgramCopy {
 /// (`current_exe().with_file_name("senate")`).
 pub fn program_copies(spec: &Spec, senated: &Path) -> Vec<ProgramCopy> {
     let dir = spec.bin_dir();
+    let (senated_name, senate_name) = match spec.platform {
+        Platform::Windows => ("senated.exe", "senate.exe"),
+        Platform::Macos | Platform::Linux => ("senated", "senate"),
+    };
     let mut copies = vec![ProgramCopy {
         from: senated.to_path_buf(),
-        to: dir.join("senated"),
+        to: dir.join(senated_name),
     }];
-    let senate = senated.with_file_name("senate");
+    let senate = senated.with_file_name(senate_name);
     if senate.is_file() {
         copies.push(ProgramCopy {
             from: senate,
-            to: dir.join("senate"),
+            to: dir.join(senate_name),
         });
     }
     copies
@@ -714,8 +1001,11 @@ fn replace_program(copy: &ProgramCopy) -> anyhow::Result<()> {
         file.write_all(&bytes)?;
         crate::fsmode::set_mode(&staged, 0o755)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&staged, &copy.to)
             .with_context(|| format!("replacing {}", copy.to.display()))?;
+        // A directory cannot be opened as a file on Windows, nor synced.
+        #[cfg(unix)]
         std::fs::File::open(dir)?.sync_all()?;
         Ok(())
     })();
@@ -750,10 +1040,17 @@ pub fn stale_copies(spec: &Spec, senated: &Path) -> Vec<ProgramCopy> {
         .collect()
 }
 
+/// Whether the decoded service file `contents` runs Senate's copy of `senated`.
+pub fn file_runs_managed_copy(spec: &Spec, contents: &str) -> bool {
+    let managed = text(&spec.managed_senated());
+    contents.contains(&*managed)
+        || (spec.platform == Platform::Windows && contents.contains(&xml(&managed)))
+}
+
 /// Whether the installed service runs Senate's copy of the programs.
 pub fn runs_managed_copy(spec: &Spec) -> bool {
-    std::fs::read_to_string(spec.file())
-        .is_ok_and(|file| file.contains(&*text(&spec.managed_senated())))
+    read_service_file(spec.platform, &spec.file())
+        .is_ok_and(|file| file_runs_managed_copy(spec, &file))
 }
 
 /// What to tell someone who upgraded Senate while the service runs an
@@ -813,7 +1110,7 @@ pub fn plan_install(spec: &Spec, senated: &Path) -> InstallPlan {
     let file = spec.file();
     InstallPlan {
         copies: program_copies(spec, senated),
-        unchanged: std::fs::read_to_string(&file).is_ok_and(|t| t == contents),
+        unchanged: read_service_file(spec.platform, &file).is_ok_and(|t| t == contents),
         file,
         contents,
         steps: install_steps(spec),
@@ -918,6 +1215,46 @@ fn record_programs(plan: &InstallPlan) -> anyhow::Result<()> {
         .with_context(|| format!("writing {}", plan.config.display()))
 }
 
+const WINDOWS_STOP_POLLS: usize = 100;
+
+/// Stop the Windows scheduled task and wait for both Task Scheduler and the
+/// `senated.exe` process itself to finish exiting (`schtasks /End` flips task
+/// status to `Ready` before the process releases its binary and pipe).
+fn stop_windows_task(
+    manager: &dyn Manager,
+    stop_cmd: &Cmd,
+    task: &str,
+    program: &Path,
+) -> anyhow::Result<()> {
+    let stopped = match manager.run(stop_cmd) {
+        Ok(r) => r.ok,
+        Err(e) if stop_cmd.may_fail => {
+            tracing::debug!("{}: {e}", stop_cmd.display());
+            false
+        }
+        Err(e) => anyhow::bail!("could not run `{}`: {e}", stop_cmd.display()),
+    };
+    if stopped {
+        let query = windows_status_command(task);
+        for _ in 0..BOOTOUT_POLLS {
+            let ran = manager.run(&query);
+            if matches!(parse_windows_status(&ran), (_, Some(true))) {
+                manager.sleep(BOOTOUT_POLL);
+            } else {
+                break;
+            }
+        }
+    }
+    for _ in 0..WINDOWS_STOP_POLLS {
+        if manager.program_running(program) {
+            manager.sleep(BOOTOUT_POLL);
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Write the file and load the service.
 pub fn apply_install(
     plan: &InstallPlan,
@@ -932,25 +1269,52 @@ pub fn apply_install(
     if let Some(dir) = plan.file.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    // launchd and systemd open the log file themselves, in a directory that
-    // must exist.
+    // launchd, systemd and `senated --log-file` open the log file in a
+    // directory that must exist.
     if let Some(dir) = plan.log.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    // On Windows, running executables cannot be replaced in place: stop the
+    // scheduled task before copying `senate.exe` / `senated.exe` into `bin/`.
+    let remaining_steps = match (plan.platform, plan.steps.as_slice()) {
+        (Platform::Windows, [stop, rest @ ..]) => {
+            stop_windows_task(manager, stop, &plan.target, &plan.program)?;
+            rest
+        }
+        _ => plan.steps.as_slice(),
+    };
     // Each install makes new files: launchd (re)starts the daemon from a
     // file nothing has written into since it was signed.
     for copy in &plan.copies {
         replace_program(copy)?;
     }
-    std::fs::write(&plan.file, &plan.contents)
+    let encoded = encode_service_file(plan.platform, &plan.contents);
+    std::fs::write(&plan.file, &encoded)
         .with_context(|| format!("writing {}", plan.file.display()))?;
     // Before the daemon (re)starts: it reads them when it starts.
     record_programs(plan)?;
-    match (plan.platform, plan.steps.as_slice()) {
+    match (plan.platform, remaining_steps) {
         (Platform::Macos, [bootout, bootstrap]) => {
             load_launchd(manager, bootout, bootstrap, &plan.target, &plan.program)
         }
-        _ => run_all(manager, &plan.steps),
+        _ => run_all(manager, remaining_steps),
+    }
+}
+
+/// Restart the installed service through `manager`.
+pub fn restart(spec: &Spec, manager: &dyn Manager) -> anyhow::Result<()> {
+    let steps = restart_steps(spec);
+    match (spec.platform, steps.as_slice()) {
+        (Platform::Windows, [stop, rest @ ..]) => {
+            stop_windows_task(
+                manager,
+                stop,
+                &spec.windows_task_name(),
+                &spec.managed_senated(),
+            )?;
+            run_all(manager, rest)
+        }
+        _ => run_all(manager, &steps),
     }
 }
 
@@ -1047,6 +1411,26 @@ pub fn parse_last_exit(platform: Platform, stdout: &str) -> Option<LastExit> {
                     .collect(),
             }
         }
+        Platform::Windows => {
+            let result = stdout.lines().find_map(|line| {
+                let (k, v) = line.split_once(':').or_else(|| line.split_once('：'))?;
+                let key = k.trim();
+                (key.eq_ignore_ascii_case("Last Result") || key == "上次结果")
+                    .then_some(v.trim())
+                    .filter(|v| !v.is_empty())
+            });
+            match result {
+                Some(v)
+                    if !matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "0" | "267009" | "0x41301" | "267011" | "0x41303"
+                    ) =>
+                {
+                    vec![format!("Last Result: {v}")]
+                }
+                _ => Vec::new(),
+            }
+        }
     };
     if parts.is_empty() {
         return None;
@@ -1056,6 +1440,29 @@ pub fn parse_last_exit(platform: Platform, stdout: &str) -> Option<LastExit> {
         codesigning: detail.contains("CODESIGNING"),
         detail,
     })
+}
+
+fn parse_windows_status(ran: &io::Result<Ran>) -> (Option<bool>, Option<bool>) {
+    let Ok(ran) = ran else {
+        return (None, None);
+    };
+    if !ran.ok {
+        return (Some(false), Some(false));
+    }
+    let status = ran.stdout.lines().find_map(|line| {
+        let (k, v) = line.split_once(':').or_else(|| line.split_once('：'))?;
+        let key = k.trim();
+        (key.eq_ignore_ascii_case("Status") || key == "状态" || key == "模式")
+            .then_some(v.trim())
+            .filter(|v| !v.is_empty())
+    });
+    match status {
+        Some(s) => {
+            let running = s.eq_ignore_ascii_case("Running") || s == "正在运行" || s == "运行";
+            (Some(true), Some(running))
+        }
+        None => (None, None),
+    }
 }
 
 /// Read what the manager reports. Pure given the command's output.
@@ -1086,6 +1493,7 @@ pub fn parse_status(spec: &Spec, ran: &io::Result<Ran>) -> (Option<bool>, Option
                 _ => (None, None),
             }
         }
+        Platform::Windows => parse_windows_status(&Ok(ran.clone())),
     }
 }
 
@@ -1144,7 +1552,11 @@ pub fn render_install(plan: &InstallPlan, platform: Platform, applied: bool, l: 
             )
         );
     }
-    if !plan.copies.iter().any(|c| c.to.ends_with("senate")) {
+    let senate_copy_name = match platform {
+        Platform::Windows => "senate.exe",
+        Platform::Macos | Platform::Linux => "senate",
+    };
+    if !plan.copies.iter().any(|c| c.to.ends_with(senate_copy_name)) {
         let _ = writeln!(
             out,
             "   {}",
@@ -1433,8 +1845,8 @@ pub fn render_status(s: &Status, l: Locale) -> String {
     out
 }
 
-/// No numeric user ids on Windows. Nothing uses one there: the service
-/// spec and the remote store are refused before.
+/// No numeric user ids on Windows. Nothing uses one there: the Task
+/// Scheduler task uses [`current_windows_user`] instead.
 #[cfg(windows)]
 pub fn current_uid() -> u32 {
     u32::MAX
@@ -1447,6 +1859,26 @@ pub fn current_uid() -> u32 {
     // SAFETY: getuid(2) takes no arguments, cannot fail and touches no
     // memory of ours.
     unsafe { libc::getuid() }
+}
+
+/// The current Windows user identity (SID string, falling back to
+/// `DOMAIN\User`) for Task Scheduler `<UserId>`; `None` on Unix.
+pub fn current_windows_user() -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Ok(sid) = crate::win::current_user().and_then(|s| s.string()) {
+            return Some(sid);
+        }
+        let user = std::env::var("USERNAME").ok().filter(|s| !s.is_empty())?;
+        match std::env::var("USERDOMAIN").ok().filter(|s| !s.is_empty()) {
+            Some(domain) => Some(format!(r"{domain}\{user}")),
+            None => Some(user),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1488,6 +1920,7 @@ mod tests {
             user_home: user.into(),
             senate_home: home.into(),
             uid: 501,
+            windows_user: None,
             path: None,
             config: Path::new(home).join("config.toml"),
         }
@@ -1895,6 +2328,7 @@ mod tests {
             user_home: dir.join("user home"),
             senate_home: dir.join("user home/.senate"),
             uid: 501,
+            windows_user: None,
             path: None,
             config: dir.join("user home/.senate/config.toml"),
         }
@@ -2302,5 +2736,432 @@ mod tests {
             un.contains("would remove") && un.contains("it was not there"),
             "{un}"
         );
+    }
+}
+
+#[cfg(test)]
+mod windows_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    fn win_spec(user_home: &str, senate_home: &str) -> Spec {
+        Spec {
+            platform: Platform::Windows,
+            user_home: user_home.into(),
+            senate_home: senate_home.into(),
+            uid: u32::MAX,
+            windows_user: Some("S-1-5-21-1000-2000-3000-1001".into()),
+            path: None,
+            config: Path::new(senate_home).join("senate.toml"),
+        }
+    }
+
+    #[derive(Default)]
+    struct MockManager {
+        script: RefCell<VecDeque<(&'static str, bool, String)>>,
+        alive: RefCell<VecDeque<bool>>,
+        calls: RefCell<Vec<Vec<String>>>,
+        slept: RefCell<Vec<Duration>>,
+    }
+
+    impl MockManager {
+        fn scripted(steps: Vec<(&'static str, bool, String)>) -> Self {
+            Self {
+                script: RefCell::new(steps.into()),
+                alive: RefCell::default(),
+                calls: RefCell::default(),
+                slept: RefCell::default(),
+            }
+        }
+
+        fn with_alive(mut self, alive: Vec<bool>) -> Self {
+            self.alive = RefCell::new(alive.into());
+            self
+        }
+
+        fn done(&self) {
+            assert!(self.script.borrow().is_empty(), "left: {:?}", self.script);
+            assert!(
+                self.alive.borrow().is_empty(),
+                "alive left: {:?}",
+                self.alive
+            );
+        }
+    }
+
+    impl Manager for MockManager {
+        fn run(&self, cmd: &Cmd) -> io::Result<Ran> {
+            let mut argv = vec![cmd.program.clone()];
+            argv.extend(cmd.args.iter().cloned());
+            self.calls.borrow_mut().push(argv.clone());
+            let joined = argv.join(" ");
+            let (want, ok, out) = self
+                .script
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unscripted `{joined}`"));
+            assert!(
+                joined.starts_with(want),
+                "ran `{joined}`, expected `{want}`"
+            );
+            Ok(Ran {
+                ok,
+                stdout: if ok { out.clone() } else { String::new() },
+                stderr: if ok { String::new() } else { out },
+            })
+        }
+
+        fn sleep(&self, d: Duration) {
+            self.slept.borrow_mut().push(d);
+        }
+
+        fn program_running(&self, _program: &Path) -> bool {
+            self.alive.borrow_mut().pop_front().unwrap_or(false)
+        }
+    }
+
+    #[test]
+    fn windows_task_xml_for_default_and_custom_senate_home() {
+        let user_home = Path::new(r"C:\Users\alice");
+        let default_home = user_home.join(".senate");
+        let default = Spec {
+            platform: Platform::Windows,
+            user_home: user_home.to_path_buf(),
+            senate_home: default_home.clone(),
+            uid: u32::MAX,
+            windows_user: Some("S-1-5-21-1000-2000-3000-1001".into()),
+            path: None,
+            config: default_home.join("senate.toml"),
+        };
+        assert_eq!(default.file(), default_home.join("senated.task.xml"));
+        assert_eq!(default.windows_task_name(), r"\Senate\senated");
+        let xml_default = windows_task_xml(
+            &default,
+            Path::new(r"D:\Application\senate\bin\senated.exe"),
+        );
+        assert!(xml_default.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"));
+        assert!(xml_default.contains("<LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>S-1-5-21-1000-2000-3000-1001</UserId>"));
+        assert!(xml_default.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml_default.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml_default.contains("<RestartOnFailure>"));
+        assert!(xml_default.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(
+            xml_default.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>")
+        );
+        assert!(xml_default.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml_default.contains("<Hidden>true</Hidden>"));
+        assert!(xml_default.contains(r"<Command>D:\Application\senate\bin\senated.exe</Command>"));
+        assert!(xml_default.contains(&format!(
+            "<Arguments>--machine --log-file {}</Arguments>",
+            default.log().display()
+        )));
+        assert!(!xml_default.contains("--home"), "{xml_default}");
+
+        let custom = win_spec(r"C:\Users\alice", r"D:\Senate Home\work");
+        assert_ne!(custom.windows_task_name(), r"\Senate\senated");
+        assert!(custom.windows_task_name().starts_with(r"\Senate\senated-"));
+        let same_custom = win_spec(r"C:\Users\alice", r"d:/senate home/work/");
+        assert_eq!(custom.windows_task_name(), same_custom.windows_task_name());
+        let xml_custom =
+            windows_task_xml(&custom, Path::new(r"D:\Application\senate\bin\senated.exe"));
+        assert!(
+            xml_custom.contains(&format!(
+                "<Arguments>--machine --home &quot;D:\\Senate Home\\work&quot; --log-file &quot;{}&quot;</Arguments>",
+                custom.log().display()
+            )),
+            "{xml_custom}"
+        );
+    }
+
+    #[test]
+    fn windows_task_xml_quotes_paths_with_spaces_and_markup() {
+        let user_home = Path::new(r"C:\Users\Al & Ice");
+        let senate_home = user_home.join(".senate");
+        let s = Spec {
+            platform: Platform::Windows,
+            user_home: user_home.to_path_buf(),
+            senate_home: senate_home.clone(),
+            uid: u32::MAX,
+            windows_user: Some("S-1-5-21-1000-2000-3000-1001".into()),
+            path: None,
+            config: senate_home.join("senate.toml"),
+        };
+        let xml = windows_task_xml(
+            &s,
+            Path::new(r"\\?\D:\Application Files\senate\bin\senated.exe"),
+        );
+        assert!(
+            xml.contains(
+                r"<Command>&quot;D:\Application Files\senate\bin\senated.exe&quot;</Command>"
+            ),
+            "{xml}"
+        );
+        let escaped_log = super::xml(&s.log().to_string_lossy());
+        assert!(
+            xml.contains(&format!(
+                "<Arguments>--machine --log-file &quot;{escaped_log}&quot;</Arguments>"
+            )),
+            "{xml}"
+        );
+        assert!(file_runs_managed_copy(
+            &s,
+            &windows_task_xml(&s, &s.managed_senated())
+        ));
+    }
+
+    #[test]
+    fn utf16_le_bom_round_trips_and_rejects_malformed_input() {
+        let sample = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<!-- 议会 🚀 -->\n";
+        let bytes = encode_utf16_le_bom(sample);
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        assert_eq!(decode_utf16_le_bom(&bytes).unwrap(), sample);
+        assert!(decode_utf16_le_bom(sample.as_bytes()).is_err());
+        assert!(decode_utf16_le_bom(&[0xFF, 0xFE, 0x41]).is_err());
+        // Lone UTF-16 high surrogate (0xD800) in LE.
+        assert!(decode_utf16_le_bom(&[0xFF, 0xFE, 0x00, 0xD8]).is_err());
+    }
+
+    #[test]
+    fn windows_install_stops_task_copies_exes_writes_utf16_and_runs_schtasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_home = dir.path().join("alice");
+        let senate_home = user_home.join(".senate");
+        let cargo_bin = dir.path().join("cargo bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let senated = cargo_bin.join("senated.exe");
+        let senate = cargo_bin.join("senate.exe");
+        std::fs::write(&senated, b"senated-v1").unwrap();
+        std::fs::write(&senate, b"senate-v1").unwrap();
+
+        let spec = Spec {
+            platform: Platform::Windows,
+            user_home,
+            senate_home: senate_home.clone(),
+            uid: u32::MAX,
+            windows_user: Some("S-1-5-21-1-2-3-1001".into()),
+            path: None,
+            config: senate_home.join("senate.toml"),
+        };
+
+        let plan = plan_install(&spec, &senated);
+        assert!(!plan.unchanged);
+        assert_eq!(
+            plan.copies.iter().map(|c| c.to.clone()).collect::<Vec<_>>(),
+            vec![
+                spec.bin_dir().join("senated.exe"),
+                spec.bin_dir().join("senate.exe"),
+            ]
+        );
+        let dry = render_install(&plan, Platform::Windows, false, Locale::En);
+        assert!(!dry.contains("no `senate` beside `senated`"), "{dry}");
+        assert!(dry.contains("Task Scheduler"), "{dry}");
+
+        // First install: /End fails (task does not exist yet), so no query polling.
+        let first = MockManager::scripted(vec![
+            (
+                "schtasks /End /TN \\Senate\\senated",
+                false,
+                "ERROR: The system cannot find the file specified.".into(),
+            ),
+            (
+                "schtasks /Create /TN \\Senate\\senated /XML",
+                true,
+                String::new(),
+            ),
+            ("schtasks /Run /TN \\Senate\\senated", true, String::new()),
+        ]);
+        apply_install(&plan, &senated, &first).unwrap();
+        first.done();
+
+        let raw = std::fs::read(spec.file()).unwrap();
+        assert_eq!(&raw[..2], &[0xFF, 0xFE]);
+        assert_eq!(decode_utf16_le_bom(&raw).unwrap(), plan.contents);
+        assert_eq!(
+            std::fs::read(spec.bin_dir().join("senated.exe")).unwrap(),
+            b"senated-v1"
+        );
+        assert_eq!(
+            std::fs::read(spec.bin_dir().join("senate.exe")).unwrap(),
+            b"senate-v1"
+        );
+        assert!(plan_install(&spec, &senated).unchanged);
+        assert!(runs_managed_copy(&spec));
+
+        // Upgrade: /End succeeds, polls while Status: Running, then copies new exes.
+        std::fs::write(&senated, b"senated-v2").unwrap();
+        std::fs::write(&senate, b"senate-v2").unwrap();
+        let upgrade = MockManager::scripted(vec![
+            ("schtasks /End /TN \\Senate\\senated", true, String::new()),
+            (
+                "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+                true,
+                "Status:         Running\n".into(),
+            ),
+            (
+                "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+                true,
+                "Status:         Ready\n".into(),
+            ),
+            (
+                "schtasks /Create /TN \\Senate\\senated /XML",
+                true,
+                String::new(),
+            ),
+            ("schtasks /Run /TN \\Senate\\senated", true, String::new()),
+        ]);
+        let plan2 = plan_install(&spec, &senated);
+        apply_install(&plan2, &senated, &upgrade).unwrap();
+        upgrade.done();
+        assert_eq!(*upgrade.slept.borrow(), vec![BOOTOUT_POLL]);
+        assert_eq!(
+            std::fs::read(spec.bin_dir().join("senated.exe")).unwrap(),
+            b"senated-v2"
+        );
+        assert_eq!(
+            std::fs::read(spec.bin_dir().join("senate.exe")).unwrap(),
+            b"senate-v2"
+        );
+    }
+
+    #[test]
+    fn windows_status_restart_and_uninstall_use_schtasks_seam() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = win_spec(
+            &dir.path().to_string_lossy(),
+            &dir.path().join(".senate").to_string_lossy(),
+        );
+        std::fs::create_dir_all(&spec.senate_home).unwrap();
+        std::fs::write(spec.file(), encode_utf16_le_bom("task")).unwrap();
+
+        let running = MockManager::scripted(vec![(
+            "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+            true,
+            "TaskName:       \\Senate\\senated\nStatus:         Running\nLast Result:    267009\n"
+                .into(),
+        )]);
+        let st = status(&spec, &running);
+        running.done();
+        assert_eq!((st.loaded, st.running), (Some(true), Some(true)));
+        assert_eq!(st.last_exit, None);
+        assert!(
+            render_status_brief(&st, Locale::En, None)
+                .contains("running (Task Scheduler, starts at login)")
+        );
+
+        let failed = MockManager::scripted(vec![(
+            "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+            true,
+            "Status:         Ready\nLast Result:    1\n".into(),
+        )]);
+        let st_fail = status(&spec, &failed);
+        failed.done();
+        assert_eq!((st_fail.loaded, st_fail.running), (Some(true), Some(false)));
+        assert_eq!(st_fail.last_exit.unwrap().detail, "Last Result: 1");
+
+        let missing = MockManager::scripted(vec![(
+            "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+            false,
+            "ERROR: The system cannot find the file specified.".into(),
+        )]);
+        let st_missing = status(&spec, &missing);
+        missing.done();
+        assert_eq!(
+            (st_missing.loaded, st_missing.running),
+            (Some(false), Some(false))
+        );
+
+        let restarter = MockManager::scripted(vec![
+            ("schtasks /End /TN \\Senate\\senated", true, String::new()),
+            (
+                "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+                true,
+                "Status:         Running\n".into(),
+            ),
+            (
+                "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+                true,
+                "Status:         Ready\n".into(),
+            ),
+            ("schtasks /Run /TN \\Senate\\senated", true, String::new()),
+        ]);
+        restart(&spec, &restarter).unwrap();
+        restarter.done();
+        assert_eq!(*restarter.slept.borrow(), vec![BOOTOUT_POLL]);
+
+        let uninstaller = MockManager::scripted(vec![
+            ("schtasks /End /TN \\Senate\\senated", true, String::new()),
+            (
+                "schtasks /Delete /TN \\Senate\\senated /F",
+                true,
+                String::new(),
+            ),
+        ]);
+        let uplan = plan_uninstall(&spec);
+        assert!(uplan.exists);
+        apply_uninstall(&uplan, &uninstaller).unwrap();
+        uninstaller.done();
+        assert!(!spec.file().exists());
+    }
+
+    #[test]
+    fn windows_stop_waits_for_senated_process_even_after_schtasks_reports_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = win_spec(
+            &dir.path().to_string_lossy(),
+            &dir.path().join(".senate").to_string_lossy(),
+        );
+        // `schtasks /End` flips Status to `Ready` immediately, while the old
+        // `senated.exe` process still takes two polls before exiting.
+        let restarter = MockManager::scripted(vec![
+            ("schtasks /End /TN \\Senate\\senated", true, String::new()),
+            (
+                "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+                true,
+                "Status:         Ready\nLast Result:    267014\n".into(),
+            ),
+            ("schtasks /Run /TN \\Senate\\senated", true, String::new()),
+        ])
+        .with_alive(vec![true, true, false]);
+        restart(&spec, &restarter).unwrap();
+        restarter.done();
+        assert_eq!(*restarter.slept.borrow(), vec![BOOTOUT_POLL, BOOTOUT_POLL]);
+    }
+
+    #[test]
+    fn windows_status_parses_chinese_schtasks_output() {
+        let spec = win_spec(r"C:\Users\Yuanliao", r"C:\Users\Yuanliao\.senate");
+        #[cfg(windows)]
+        let cp936 = crate::win::decode_codepage(
+            936,
+            b"\xd7\xb4\xcc\xac: \xd5\xfd\xd4\xda\xd4\xcb\xd0\xd0\r\n",
+        );
+        #[cfg(not(windows))]
+        let cp936 = "状态: 正在运行\r\n".to_owned();
+        assert_eq!(cp936, "状态: 正在运行\r\n");
+
+        let running = Ok(Ran {
+            ok: true,
+            stdout: format!("任务名: \\Senate\\senated\r\n{cp936}"),
+            stderr: String::new(),
+        });
+        assert_eq!(parse_status(&spec, &running), (Some(true), Some(true)));
+
+        let short_running = Ok(Ran {
+            ok: true,
+            stdout: "状态: 运行\r\n".into(),
+            stderr: String::new(),
+        });
+        assert_eq!(
+            parse_status(&spec, &short_running),
+            (Some(true), Some(true))
+        );
+
+        let mode_running = Ok(Ran {
+            ok: true,
+            stdout: "任务名:       \\Senate\\senated\r\n模式:         正在运行\r\n".into(),
+            stderr: String::new(),
+        });
+        assert_eq!(parse_status(&spec, &mode_running), (Some(true), Some(true)));
     }
 }

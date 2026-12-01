@@ -12,7 +12,6 @@ use super::{Check, SERVICE_INSTALL};
 use crate::client::ApiClient;
 use crate::config::Hosted;
 use crate::delivery::codex::DAEMON_BOOTSTRAP;
-#[cfg(not(windows))]
 use crate::delivery::codex::{AppServer, CodexConfig, Transport};
 use crate::ipc::{
     self, Registration, Request, ServerHealthReply, SessionsReply, StatusReply, UplinkStatus,
@@ -80,14 +79,6 @@ pub enum CodexProbe {
 }
 
 /// Connect to the Codex app-server and `initialize`, if there is one to ask.
-#[cfg(windows)]
-async fn probe_codex(_paths: &Paths) -> Option<Result<(), CodexProbe>> {
-    // Hosted Codex sessions are not supported on Windows.
-    None
-}
-
-/// Connect to the Codex app-server and `initialize`, if there is one to ask.
-#[cfg(not(windows))]
 async fn probe_codex(paths: &Paths) -> Option<Result<(), CodexProbe>> {
     let config = CodexConfig::load(&paths.config()).ok()?;
     let transport = config.transport().ok()?;

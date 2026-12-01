@@ -223,6 +223,7 @@ impl Screen {
 
     /// Whether the program asked for application cursor keys, which
     /// changes what an arrow key sends ([`super::keys`]).
+    #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn application_cursor(&self) -> bool {
         self.parser().screen().application_cursor()
     }
@@ -796,9 +797,23 @@ async fn read_frame(from: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Optio
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
     use super::*;
+
+    async fn test_pair() -> (UnixStream, UnixStream) {
+        #[cfg(unix)]
+        {
+            UnixStream::pair().unwrap()
+        }
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("watch.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (server, client) = tokio::join!(listener.accept(), UnixStream::connect(&sock));
+            (server.unwrap().0, client.unwrap())
+        }
+    }
 
     /// Read frames until the mirror shows `text`.
     async fn until(from: &mut UnixStream, mirror: &mut Mirror, text: &str) {
@@ -818,7 +833,7 @@ mod tests {
         let screen = Screen::new(3, 20);
         screen.output(b"historic-0\r\nhistoric-1\r\nhistoric-2\r\nlive-0\r\nlive-1\r\nlive-2");
         screen.output(b"\x1b[?1049halternate");
-        let (host, mut watcher) = UnixStream::pair().unwrap();
+        let (host, mut watcher) = test_pair().await;
         let check = async {
             assert_eq!(watcher.read_u8().await.unwrap(), WATCHING);
             let mut mirror = Mirror::default();
@@ -837,7 +852,7 @@ mod tests {
             screen.output(b"\r\nnew-output");
             until(&mut watcher, &mut mirror, "new-output").await;
             assert_eq!(mirror.screen().scrollback(), 0);
-            watcher.shutdown().await.unwrap();
+            drop(watcher);
         };
         let (result, ()) = tokio::join!(watch(host, &screen), check);
         result.unwrap();
@@ -848,7 +863,7 @@ mod tests {
         let screen = Arc::new(Screen::new(5, 20));
         // Painted before anyone watched, in colour, the cursor left mid-line.
         screen.output(b"\x1b[2J\x1b[H\x1b[31mready\x1b[m\r\n> ");
-        let (host, mut watcher) = UnixStream::pair().unwrap();
+        let (host, mut watcher) = test_pair().await;
         let serving = tokio::spawn({
             let screen = screen.clone();
             async move { watch(host, &screen).await }
@@ -1004,16 +1019,18 @@ mod tests {
     #[tokio::test]
     async fn the_latest_fit_wins_and_leaves_with_its_watcher() {
         let screen = Arc::new(Screen::new(24, 80));
-        let open = |screen: &Arc<Screen>| {
-            let (host, watcher) = UnixStream::pair().unwrap();
+        async fn open(
+            screen: &Arc<Screen>,
+        ) -> (tokio::task::JoinHandle<anyhow::Result<()>>, UnixStream) {
+            let (host, watcher) = test_pair().await;
             let screen = screen.clone();
             (
                 tokio::spawn(async move { watch(host, &screen).await }),
                 watcher,
             )
-        };
-        let (first, mut one) = open(&screen);
-        let (second, mut two) = open(&screen);
+        }
+        let (first, mut one) = open(&screen).await;
+        let (second, mut two) = open(&screen).await;
         assert_eq!(one.read_u8().await.unwrap(), WATCHING);
         assert_eq!(two.read_u8().await.unwrap(), WATCHING);
         assert_eq!(screen.wanted_fit(), None, "watching alone asks nothing");
@@ -1036,7 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn a_watcher_that_fell_behind_is_sent_the_screen_again() {
         let screen = Arc::new(Screen::new(4, 20));
-        let (host, mut watcher) = UnixStream::pair().unwrap();
+        let (host, mut watcher) = test_pair().await;
         let serving = tokio::spawn({
             let screen = screen.clone();
             async move { watch(host, &screen).await }
@@ -1111,7 +1128,7 @@ mod tests {
         ];
         let screen = Screen::new(8, 20);
         screen.output(format!("\x1b[H\x1b[2J{}", agy_frame(&lines)).as_bytes());
-        let (host, mut watcher) = UnixStream::pair().unwrap();
+        let (host, mut watcher) = test_pair().await;
         let check = async {
             assert_eq!(watcher.read_u8().await.unwrap(), WATCHING);
             let mut mirror = Mirror::default();
@@ -1128,7 +1145,7 @@ mod tests {
             assert_eq!(screen_rows(screen.parser().screen()), expected);
             assert_eq!(screen_rows(mirror.screen()), expected);
             assert_eq!(screen.parser().screen().cursor_position(), (7, 2));
-            watcher.shutdown().await.unwrap();
+            drop(watcher);
         };
         let (result, ()) = tokio::join!(watch(host, &screen), check);
         result.unwrap();
@@ -1140,7 +1157,7 @@ mod tests {
     async fn a_watcher_joining_while_autowrap_is_off_is_told_so() {
         let screen = Screen::new(3, 20);
         screen.output(b"\x1b[?7labc");
-        let (host, mut watcher) = UnixStream::pair().unwrap();
+        let (host, mut watcher) = test_pair().await;
         let check = async {
             assert_eq!(watcher.read_u8().await.unwrap(), WATCHING);
             let mut mirror = Mirror::default();
@@ -1157,12 +1174,16 @@ mod tests {
             );
             // A terminal that attaches now is told too, and only then.
             screen.output(b"\x1b[?7l");
-            let (mirror, _) = screen.join();
-            assert!(mirror.attach_snapshot().ends_with(b"\x1b[?7l"));
+            let (joined, _) = screen.join();
+            assert!(joined.attach_snapshot().ends_with(b"\x1b[?7l"));
             screen.output(b"\x1b[?7h");
-            let (mirror, _) = screen.join();
-            assert!(!mirror.attach_snapshot().ends_with(b"\x1b[?7l"));
-            watcher.shutdown().await.unwrap();
+            let (joined, _) = screen.join();
+            assert!(!joined.attach_snapshot().ends_with(b"\x1b[?7l"));
+            // Emit a visible sentinel and wait for it so the named pipe has
+            // flushed both autowrap frames before dropping `watcher`.
+            screen.output(b"done");
+            until(&mut watcher, &mut mirror, "done").await;
+            drop(watcher);
         };
         let (result, ()) = tokio::join!(watch(host, &screen), check);
         result.unwrap();

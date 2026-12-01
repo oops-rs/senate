@@ -8,13 +8,13 @@ use anyhow::{Context, Result, ensure};
 use senate_core::EventId;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-#[cfg(unix)]
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::TcpStream;
 use tokio::process::{ChildStdin, Command};
 
 use crate::Paths;
 use crate::delivery::codex::Transport;
 use crate::kernel_process::{self, BoundProcess};
+use crate::local::{Listener, Stream};
 
 const READY: Duration = Duration::from_secs(8);
 const HOST_LEASE: Duration = Duration::from_secs(90);
@@ -26,6 +26,27 @@ pub(crate) struct Unpublished {
     pub transport: Transport,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(unix, allow(dead_code))]
+pub(super) struct LeaseEndpoint {
+    pub ws_url: String,
+    pub token: String,
+}
+
+#[cfg(windows)]
+pub(super) async fn read_lease_endpoint(lease: &mut Stream) -> Result<LeaseEndpoint> {
+    let mut reader = BufReader::new(lease);
+    let mut line = String::new();
+    let len = tokio::time::timeout(READY, reader.read_line(&mut line))
+        .await
+        .context("timed out waiting for Codex WebSocket endpoint from backend")??;
+    ensure!(
+        len != 0,
+        "Codex backend closed lease before sending endpoint"
+    );
+    serde_json::from_str(line.trim()).context("invalid Codex backend lease endpoint")
+}
+
 pub(crate) fn socket(paths: &Paths, id: &EventId) -> PathBuf {
     directory(paths, id).join("rpc")
 }
@@ -34,21 +55,18 @@ fn directory(paths: &Paths, id: &EventId) -> PathBuf {
     paths.home().join("cx").join(id.to_string())
 }
 
-impl Unpublished {
-    /// The TUI reaches its backend over a Unix socket of Senate's
-    /// (`--remote unix://…`): hosted Codex is Unix only.
+fn background_command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
-    pub(crate) async fn start(
-        _paths: &Paths,
-        _id: &EventId,
-        _bridge: &Path,
-        _program: &Path,
-        _cwd: &Path,
-    ) -> Result<Self> {
-        anyhow::bail!(super::HOSTED_UNSUPPORTED)
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd
+}
 
-    #[cfg(unix)]
+impl Unpublished {
     pub(crate) async fn start(
         paths: &Paths,
         id: &EventId,
@@ -62,6 +80,7 @@ impl Unpublished {
             crate::testenv::confined(&rpc),
             "Codex backend socket is outside the test home"
         );
+        #[cfg(unix)]
         ensure!(
             lease.as_os_str().len() <= crate::paths::SOCKET_PATH_LIMIT,
             "hosted Codex socket path is too long"
@@ -69,7 +88,7 @@ impl Unpublished {
         #[cfg(target_os = "linux")]
         let mut launcher = crate::linux_scope::command(bridge, id);
         #[cfg(not(target_os = "linux"))]
-        let mut launcher = Command::new(bridge);
+        let mut launcher = background_command(bridge);
         let mut child = launcher
             .arg("session-codex-backend")
             .arg(id.to_string())
@@ -90,7 +109,7 @@ impl Unpublished {
                 if let Some(status) = child.try_wait()? {
                     anyhow::bail!("dedicated Codex backend stopped before launch ({status})");
                 }
-                if UnixStream::connect(&rpc).await.is_ok() && lease.exists() {
+                if Stream::connect(&rpc).await.is_ok() && lease.exists() {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -121,17 +140,37 @@ impl Drop for BackendDirectory {
     }
 }
 
-#[cfg(windows)]
-pub(crate) async fn supervise(
-    _paths: &Paths,
-    _id: &EventId,
-    _program: &Path,
-    _cwd: &Path,
-) -> Result<()> {
-    anyhow::bail!(super::HOSTED_UNSUPPORTED)
+#[cfg(unix)]
+fn open_publication() -> Result<tokio::net::unix::pipe::Receiver> {
+    Ok(tokio::net::unix::pipe::Receiver::from_owned_fd(
+        rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3)?,
+    )?)
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+struct StdinPublicationClosed(tokio::sync::mpsc::Receiver<()>);
+
+#[cfg(windows)]
+impl StdinPublicationClosed {
+    fn open() -> Self {
+        use std::io::Read as _;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        std::thread::Builder::new()
+            .name("senate-codex-pub".into())
+            .spawn(move || {
+                let mut byte = [0u8; 1];
+                let _ = std::io::stdin().read(&mut byte);
+                let _ = tx.blocking_send(());
+            })
+            .ok();
+        Self(rx)
+    }
+
+    async fn closed(&mut self) {
+        let _ = self.0.recv().await;
+    }
+}
+
 pub(crate) async fn supervise(
     paths: &Paths,
     id: &EventId,
@@ -159,7 +198,8 @@ pub(crate) async fn supervise(
     getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("{error}"))?;
     let token = hex::encode(secret);
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
-    let mut backend = Command::new(program)
+    let program = crate::delivery::codex::native_program(program.to_path_buf());
+    let mut backend = background_command(&program)
         .args([
             "app-server",
             "--listen",
@@ -176,7 +216,14 @@ pub(crate) async fn supervise(
         .kill_on_drop(true)
         .spawn()
         .context("start authenticated dedicated Codex app-server")?;
-    let owner = bind_process(backend.id().context("dedicated Codex backend pid")?)?;
+    let backend_pid = backend.id().context("dedicated Codex backend pid")?;
+    #[cfg(windows)]
+    let _backend_job = {
+        let job = crate::win::JobObject::create(true)?;
+        job.assign_pid(backend_pid)?;
+        job
+    };
+    let owner = bind_process(backend_pid)?;
     let mut report = BufReader::new(backend.stderr.take().context("Codex startup report pipe")?);
     let upstream = tokio::time::timeout(READY, startup_address(&mut report))
         .await
@@ -186,26 +233,44 @@ pub(crate) async fn supervise(
     });
     std::fs::write(dir.join("owner"), serde_json::to_vec(&owner)?)?;
     let rpc = private_listener(&socket(paths, id))?;
-    let mut publication = tokio::net::unix::pipe::Receiver::from_owned_fd(
-        rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3)?,
-    )?;
+    #[cfg(unix)]
+    let mut publication = open_publication()?;
+    #[cfg(windows)]
+    let mut publication = StdinPublicationClosed::open();
     let (host_tx, host_rx) = tokio::sync::watch::channel(None);
     let (tui_tx, tui_rx) = tokio::sync::watch::channel(None);
     let broker = serve_rpc(
         paths, &rpc, &daemon, &owner, upstream, &token, host_rx, tui_rx,
     );
     tokio::pin!(broker);
-    let mut byte = [0];
+    #[cfg(unix)]
+    let wait_publication_close = async {
+        let mut byte = [0];
+        let _ = publication.read(&mut byte).await;
+    };
+    #[cfg(windows)]
+    let wait_publication_close = publication.closed();
     let (mut attached, host) = tokio::select! {
         biased;
         result = tokio::time::timeout(HOST_LEASE, accept_host(&lease, &daemon.process, &executable)) => {
             result.context("terminal host did not acquire its Codex backend")??
         }
-        _ = publication.read(&mut byte) => return Ok(()),
+        _ = wait_publication_close => return Ok(()),
         result = &mut broker => return result,
         status = backend.wait() => anyhow::bail!("dedicated Codex app-server exited ({})", status?),
     };
     host_tx.send_replace(Some(host.clone()));
+    #[cfg(windows)]
+    {
+        let mut line = serde_json::to_vec(&LeaseEndpoint {
+            ws_url: format!("ws://{upstream}"),
+            token: token.clone(),
+        })?;
+        line.push(b'\n');
+        tokio::time::timeout(READY, attached.write_all(&line))
+            .await
+            .context("timed out sending Codex endpoint to terminal host")??;
+    }
     let tui = tokio::select! {
         result = tokio::time::timeout(READY, attached.read_u32()) => result.context("terminal host did not identify its TUI")??,
         result = &mut broker => return result,
@@ -216,6 +281,7 @@ pub(crate) async fn supervise(
         "Codex TUI is not a child of the terminal host"
     );
     tui_tx.send_replace(Some(bind_process(tui)?));
+    let mut byte = [0];
     tokio::select! {
         _ = attached.read(&mut byte) => { backend.kill().await?; }
         result = &mut broker => result?,
@@ -224,43 +290,40 @@ pub(crate) async fn supervise(
     Ok(())
 }
 
-#[cfg(unix)]
-fn private_listener(path: &Path) -> Result<UnixListener> {
-    let listener = UnixListener::bind(path)?;
+fn private_listener(path: &Path) -> Result<Listener> {
+    let listener = Listener::bind(path)?;
+    #[cfg(unix)]
     crate::fsmode::set_mode(path, 0o600)?;
     Ok(listener)
 }
 
-#[cfg(unix)]
 fn bind_process(pid: u32) -> std::io::Result<BoundProcess> {
     BoundProcess::capture(kernel_process::inspect(pid)?.identity)
 }
 
-#[cfg(unix)]
 fn is_child(pid: u32, parent: &BoundProcess) -> bool {
     parent.live()
         && kernel_process::inspect(pid)
             .is_ok_and(|process| process.parent_pid == parent.pid && parent.contains(pid, 2))
 }
 
-#[cfg(unix)]
 async fn accept_host(
-    listener: &UnixListener,
+    listener: &Listener,
     daemon: &BoundProcess,
     executable: &Path,
-) -> Result<(UnixStream, BoundProcess)> {
+) -> Result<(Stream, BoundProcess)> {
     loop {
         let (stream, _) = listener.accept().await?;
         if let Some(pid) = super::Admission::peer(&stream)
             && is_child(pid, daemon)
-            && kernel_process::executable(pid).is_ok_and(|path| path == executable)
+            && kernel_process::executable(pid)
+                .is_ok_and(|path| kernel_process::same_executable(&path, executable))
         {
             return Ok((stream, bind_process(pid)?));
         }
     }
 }
 
-#[cfg(unix)]
 async fn startup_address(
     report: &mut BufReader<impl tokio::io::AsyncRead + Unpin>,
 ) -> Result<SocketAddrV4> {
@@ -283,10 +346,9 @@ async fn startup_address(
 type OwnerWatch = tokio::sync::watch::Receiver<Option<BoundProcess>>;
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(unix)]
 async fn serve_rpc(
     paths: &Paths,
-    listener: &UnixListener,
+    listener: &Listener,
     daemon: &super::DaemonIdentity,
     backend: &BoundProcess,
     upstream: SocketAddrV4,
@@ -323,9 +385,8 @@ async fn serve_rpc(
     }
 }
 
-#[cfg(unix)]
 async fn relay(
-    mut local: UnixStream,
+    mut local: Stream,
     address: SocketAddrV4,
     token: &str,
     backend: &BoundProcess,
@@ -366,7 +427,6 @@ async fn relay(
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
     use super::*;
 
@@ -377,5 +437,72 @@ mod tests {
         assert_eq!(startup_address(&mut good).await.unwrap().port(), 45_700);
         let mut public = BufReader::new(&b"listening on: ws://0.0.0.0:45700\n"[..]);
         assert!(startup_address(&mut public).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_injects_bearer_token_and_rejects_client_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("rpc");
+        let listener = Listener::bind(&sock).unwrap();
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = match upstream.local_addr().unwrap() {
+            std::net::SocketAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let me = bind_process(std::process::id()).unwrap();
+
+        let accept_upstream = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(req).unwrap()
+        });
+
+        let relay_task = tokio::spawn({
+            let me = me.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                relay(stream, addr, "secret-token", &me).await
+            }
+        });
+
+        let mut client = Stream::connect(&sock).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = client.read(&mut resp).await.unwrap();
+        assert!(std::str::from_utf8(&resp[..n]).unwrap().contains("101"));
+        drop(client);
+
+        let forwarded = accept_upstream.await.unwrap();
+        assert!(forwarded.contains("Authorization: Bearer secret-token\r\n"));
+        relay_task.await.unwrap().unwrap();
+
+        // Client attempting to supply its own Authorization header is rejected.
+        let sock2 = dir.path().join("rpc2");
+        let listener2 = Listener::bind(&sock2).unwrap();
+        let reject_task = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            relay(stream, addr, "secret-token", &me).await
+        });
+        let mut bad_client = Stream::connect(&sock2).await.unwrap();
+        bad_client
+            .write_all(b"GET / HTTP/1.1\r\nAuthorization: Bearer evil\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(reject_task.await.unwrap().is_err());
     }
 }

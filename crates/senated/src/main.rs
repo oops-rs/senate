@@ -64,6 +64,9 @@ struct Cli {
     /// The Senate home for --machine (default: $SENATE_HOME, else ~/.senate).
     #[arg(long, value_name = "DIR", requires = "machine")]
     home: Option<PathBuf>,
+    /// Write daemon logs to this file (appending) instead of stderr.
+    #[arg(long, value_name = "PATH")]
+    log_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -146,15 +149,8 @@ async fn main() -> anyhow::Result<()> {
         return senate_bridge::app_confirmation::run_presence_helper();
     }
 
-    tracing_subscriber::fmt()
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    init_tracing(cli.log_file.as_deref())?;
     match cli.command {
         Some(Command::FlattenLog { database_url }) => return flatten_log(&database_url).await,
         Some(Command::Doctor {
@@ -320,4 +316,59 @@ fn load_secretary(
             senated::config::load_secretary_home(paths.home(), &data_dir)?
         }
     })
+}
+
+/// Configure tracing to write either to `--log-file` (plain text, appended) or
+/// to stderr.
+fn init_tracing(log_file: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    match log_file {
+        Some(path) => {
+            if let Some(dir) = path.parent()
+                && !dir.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating log directory {}", dir.display()))?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("opening log file {}", path.display()))?;
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .with_env_filter(filter)
+                .init();
+        }
+        None => {
+            tracing_subscriber::fmt()
+                .with_ansi(std::io::stderr().is_terminal())
+                .with_writer(std::io::stderr)
+                .with_env_filter(filter)
+                .init();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_accepts_home_and_log_file_flags() {
+        let cli = Cli::try_parse_from([
+            "senated",
+            "--machine",
+            "--home",
+            "/tmp/senate",
+            "--log-file",
+            "/tmp/senate/senated.log",
+        ])
+        .expect("parse --machine --home --log-file");
+        assert!(cli.machine);
+        assert_eq!(cli.home, Some(PathBuf::from("/tmp/senate")));
+        assert_eq!(cli.log_file, Some(PathBuf::from("/tmp/senate/senated.log")));
+    }
 }

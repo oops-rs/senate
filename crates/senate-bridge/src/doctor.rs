@@ -217,6 +217,7 @@ pub fn worktree_checks(live: &Live, install: Option<&InstallOptions>, l: Locale)
 pub fn local(m: &Local<'_>) -> Vec<Check> {
     let l = m.locale;
     let mut checks = Vec::new();
+    checks.extend(security_checks(m.paths, l));
     if let Some(spec) = m.service {
         checks.extend(service_checks(spec, m.senated, m.manager, l));
     }
@@ -241,6 +242,25 @@ pub fn local(m: &Local<'_>) -> Vec<Check> {
     checks
 }
 
+/// Startup-only user-presence authentication check from `senate.toml`.
+pub fn security_checks(paths: &Paths, l: Locale) -> Vec<Check> {
+    let enabled = crate::BridgeConfig::user_presence_auth_at(&paths.config());
+    let check = if let Some(notice) =
+        crate::daemon::approval_guard::user_presence_auth_notice(l, enabled)
+    {
+        Check::warn("security.user_presence_auth", notice, None::<String>)
+    } else {
+        Check::ok(
+            "security.user_presence_auth",
+            l.pick(
+                "已启用用户现场认证",
+                "user-presence authentication is enabled",
+            ),
+        )
+    };
+    vec![check]
+}
+
 // ---- the service -----------------------------------------------------------
 
 /// The `PATH` launchd or systemd starts a service with when its file sets
@@ -249,6 +269,7 @@ fn manager_default_path(platform: service::Platform) -> &'static str {
     match platform {
         service::Platform::Macos => "/usr/bin:/bin:/usr/sbin:/sbin",
         service::Platform::Linux => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        service::Platform::Windows => r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem",
     }
 }
 
@@ -317,7 +338,7 @@ pub fn service_checks(
 ) -> Vec<Check> {
     let mut checks = Vec::new();
     let file = spec.file();
-    let installed = std::fs::read_to_string(&file).ok();
+    let installed = service::read_service_file(spec.platform, &file).ok();
     match (senated, &installed) {
         (None, _) => checks.push(Check::fail(
             "service.file",
@@ -344,7 +365,7 @@ pub fn service_checks(
         (Some(senated), Some(now)) => checks.push(file_check(spec, senated, now, l)),
     }
     if let (Some(senated), Some(now)) = (senated, &installed)
-        && now.contains(&*spec.managed_senated().to_string_lossy())
+        && service::file_runs_managed_copy(spec, now)
     {
         checks.push(copy_check(spec, senated, l));
     }

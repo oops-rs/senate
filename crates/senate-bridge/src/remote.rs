@@ -289,13 +289,16 @@ fn random() -> anyhow::Result<String> {
 
 fn create_private_dir(path: &Path) -> anyhow::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
+        Ok(()) => {
+            #[cfg(windows)]
+            crate::win::OwnerOnly::current()?.apply(path)?;
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
     let metadata = std::fs::symlink_metadata(path)?;
     ensure!(
-        metadata.is_dir() && crate::fsmode::owner_only(&metadata),
+        metadata.is_dir() && crate::fsmode::private(path, &metadata),
         "remote state directory must be private"
     );
     Ok(())
@@ -320,29 +323,35 @@ fn test_root_for(
         "remote test mode is disabled in release builds"
     );
     let root = PathBuf::from(root).canonicalize()?;
+    #[cfg(unix)]
     let tmp = Path::new("/tmp").canonicalize()?;
+    #[cfg(windows)]
+    let tmp = std::env::temp_dir().canonicalize()?;
     let metadata = root.metadata()?;
     ensure!(
         root.parent() == Some(tmp.as_path())
             && metadata.is_dir()
-            && owned_by_me(&metadata)
-            && crate::fsmode::owner_only(&metadata)
+            && owned_by_me(&root, &metadata)
+            && crate::fsmode::private(&root, &metadata)
             && crate::testenv::confined(paths.home()),
-        "remote test requires a private /tmp home and loopback"
+        "remote test requires a private temp home and loopback"
     );
     Ok(Some(root))
 }
 
 #[cfg(unix)]
-fn owned_by_me(metadata: &std::fs::Metadata) -> bool {
+fn owned_by_me(_path: &Path, metadata: &std::fs::Metadata) -> bool {
     std::os::unix::fs::MetadataExt::uid(metadata) == crate::service::current_uid()
 }
 
-/// Remote access needs Unix ownership checks (and senate-remote-admin's
-/// root-owned store): refused on Windows.
 #[cfg(windows)]
-fn owned_by_me(_: &std::fs::Metadata) -> bool {
-    false
+fn owned_by_me(path: &Path, _metadata: &std::fs::Metadata) -> bool {
+    crate::win::file_owner(path)
+        .and_then(|owner| {
+            Ok(owner == crate::win::current_user()?
+                || owner == crate::win::current_default_owner()?)
+        })
+        .unwrap_or(false)
 }
 
 fn state_dir(paths: &Paths) -> PathBuf {
@@ -353,7 +362,7 @@ fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     let file = crate::fsmode::no_follow(std::fs::OpenOptions::new().read(true)).open(path)?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && crate::fsmode::owner_only(&meta),
+        meta.is_file() && crate::fsmode::private(path, &meta),
         "remote state file must be private"
     );
     Ok(serde_json::from_reader(file)?)
@@ -487,18 +496,41 @@ pub(crate) fn experimental_notice(paths: &Paths) -> Option<&'static str> {
     }
     Some(match authority_for(paths).and_then(|store| store.read()) {
         Ok(profile) if profile.policy.is_some() => {
-            "Remote access is experimental. An administrator policy is installed."
+            if cfg!(windows) {
+                "Remote access is experimental. Advisory user-owned Windows remote authority policy is installed (warn: weaker than Unix root-owned /etc/senate)."
+            } else {
+                "Remote access is experimental. An administrator policy is installed."
+            }
         }
         Ok(_) => "Remote access is experimental and disabled until an administrator enables it.",
         Err(_) => "Remote access is disabled because its administrator policy could not be read.",
     })
 }
 
-fn authority_for(paths: &Paths) -> anyhow::Result<authority::Store> {
+pub(crate) fn authority_for(paths: &Paths) -> anyhow::Result<authority::Store> {
     Ok(match test_root(paths)? {
         Some(root) => authority::Store::isolated(&root),
-        None => authority::Store::system(crate::service::current_uid()),
+        None => {
+            #[cfg(windows)]
+            {
+                authority::Store::user_owned(&authority::store_dir(paths))
+            }
+            #[cfg(not(windows))]
+            {
+                authority::Store::system(crate::service::current_uid())
+            }
+        }
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn authorize_user(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
+    paths.ensure_home()?;
+    let store = match test_root(paths)? {
+        Some(root) => authority::Store::isolated(&root),
+        None => authority::Store::user_owned(&authority::store_dir(paths)),
+    };
+    authority::run_user(store, args)
 }
 
 #[doc(hidden)]
@@ -537,6 +569,7 @@ pub(crate) fn prepare_enable(paths: &Paths, at: SocketAddr) -> anyhow::Result<St
             },
         "remote listen needs an exact unicast address and nonzero port"
     );
+    paths.ensure_home()?;
     let identity = host_identity(&state_dir(paths), isolated)?;
     let host_pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
     authority::encode(authority::Listener { at, host_pin })
@@ -1733,6 +1766,25 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<Envelope>(r#"{"version":4,"call":{"op":"list"}}"#).is_ok());
+    }
+
+    #[test]
+    fn prepare_enable_creates_private_host_identity_in_custom_home() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path().join("custom-home"));
+        let req = prepare_enable(&paths, "192.168.1.42:9443".parse()?)?;
+        assert!(!req.is_empty());
+        let host_dir = state_dir(&paths);
+        assert!(crate::fsmode::private(
+            &host_dir,
+            &std::fs::symlink_metadata(&host_dir)?
+        ));
+        let host_json = host_dir.join("host.json");
+        assert!(crate::fsmode::private(
+            &host_json,
+            &std::fs::symlink_metadata(&host_json)?
+        ));
+        Ok(())
     }
 }
 

@@ -2014,7 +2014,9 @@ impl Harness {
                 timing,
                 desktop: self.desktop.clone(),
             },
-            std::env::current_exe().unwrap().with_file_name("senate"),
+            std::env::current_exe()
+                .unwrap()
+                .with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX)),
         )
         .await
         .unwrap();

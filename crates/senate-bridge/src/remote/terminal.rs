@@ -101,7 +101,6 @@ async fn attach_input(
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
     use super::*;
 
@@ -114,6 +113,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn an_idle_terminal_stream_closes() -> anyhow::Result<()> {
         let (wire, _peer) = tokio::io::duplex(1);

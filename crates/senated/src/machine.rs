@@ -943,7 +943,8 @@ impl Component for DeveloperMachine {
                 .await?
             }
         } else if self.fixture {
-            let host_binary = std::env::current_exe()?.with_file_name("senate");
+            let host_binary = std::env::current_exe()?
+                .with_file_name(format!("senate{}", std::env::consts::EXE_SUFFIX));
             daemon::start_with_host_binary(options, host_binary).await?
         } else {
             daemon::start(options).await?
@@ -1202,7 +1203,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let paths = Paths::new(dir.path().join("senate"));
-        let config = toml::from_str("person = \"alice\"\n")?;
+        let config = toml::from_str("person = \"alice\"\n[security]\nuser_presence_auth = true\n")?;
         let hosted = toml::from_str("[local]\nname = \"observe-test\"\n")?;
         let machine = Machine::start_with(paths.clone(), config, hosted, quiet()).await?;
         let top = machine

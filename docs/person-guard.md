@@ -31,6 +31,17 @@ keeps its own authentication and operation allowlist.
   `/sys/fs/cgroup/senate-hosted`. The launcher enters the per-host scope and
   drops elevated credentials before executing the host. The daemon never
   installs it.
+- **Windows.** Local IPC uses owner-only named pipes (`OwnerOnly` SID DACL),
+  reporting the client PID via `GetNamedPipeClientProcessId`. Hosted sessions
+  run inside per-host Win32 Job Objects (`CreateJobObjectW`,
+  `SetInformationJobObject` with breakaway disabled and optional
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `AssignProcessToJobObject`) tracked by
+  `win_scope::Scope` so any pipe peer is tested via `IsProcessInJob` across
+  child spawning and reparenting without Administrator privileges. Named-pipe
+  peers outside hosted Job Objects are eligible as operator callers after
+  `refuse_agent_caller` ancestry checks against native `claude`, `codex`, and
+  `agy` runtimes, and Windows OpenSSH (`sshd` / `sshd-session`) ancestry sets
+  `remote_operator`.
 
 Lineage covers processes born in the hosted scope. An independent system
 scheduler or a person-owned server can start a process in its own scope. On
@@ -45,15 +56,31 @@ commands—including timelines, history, search, committee threads, session
 lifecycle, aliases, seats, and local attach—use the terminal-origin proof
 without an authentication prompt. From an SSH login the routine person
 writes among them (writable attach, session lifecycle, aliases, seats,
-cards, revocations, secretary removal) stay refused, as they were on the
-presence path; reads and the read-only viewer remain available.
+cards, revocations, secretary removal) stay refused when
+`user_presence_auth` is enabled; reads and the read-only viewer remain
+available.
+
+**Startup-only `[security] user_presence_auth`.** Headless/server deployments
+(macOS, Linux, or Windows) can configure `[security] user_presence_auth` in
+`senate.toml` (read only at daemon startup, never mutable via agent IPC;
+`senate setup init --local --no-user-presence-auth` writes `false`). It
+defaults to `true` on macOS and initially `false` on Linux and Windows. When
+`user_presence_auth = false`: `app_confirmed_dispatch` still enforces
+`refuse_agent_caller` (blocking hosted and native coding-agent process trees)
+and dispatches Speaker-level commands without OS presence prompts; non-agent
+operator CLI writes over SSH (`remote_operator`) are permitted;
+`[desk].unsafe_ignore_execution_auth` defaults to `true` (still inspectable
+and toggleable via `senate desk unsafe`); and `senated` startup logs,
+`senate status`, and `senate setup doctor` emit explicit warnings.
 
 | Policy target | Hosted lineage | Routine caller checks | Speaker-level requests | Hooks |
 | --- | --- | --- | --- | --- |
-| macOS GUI login | Inherited across reparenting | Signed origin plus ancestry. Person-owned deputies remain possible. | LocalAuthentication or explicit action by the pinned app | Verified process binding and native role reauthorization |
-| macOS SSH or headless | Inherited across reparenting | Known system SSH remains eligible for reads | Refused without an interactive local path | Verified process binding and native role reauthorization |
-| Linux/WSL with protected scope | Inherited inside cgroup | Scoped process handle plus advisory ancestry | Refused | Privileged claims require a verified process |
-| Linux/WSL without protected scope | Advisory | Advisory ancestry | Refused | Privileged claims require a verified process |
+| macOS GUI login (`user_presence_auth = true`) | Inherited across reparenting | Signed origin plus ancestry. Person-owned deputies remain possible. | LocalAuthentication or explicit action by the pinned app | Verified process binding and native role reauthorization |
+| macOS SSH or headless (`user_presence_auth = true`) | Inherited across reparenting | Known system SSH remains eligible for reads | Refused without an interactive local path | Verified process binding and native role reauthorization |
+| Headless / `[security] user_presence_auth = false` (macOS, Linux, Windows) | Platform scope (`mac_scope`, cgroup v2, or Windows Job Object) | Platform scope plus `refuse_agent_caller` ancestry (including SSH outside agent trees) | Permitted outside coding-agent trees without OS prompt (warned) | Verified process binding and native role reauthorization |
+| Linux/WSL with protected scope (`user_presence_auth = true`) | Inherited inside cgroup | Scoped process handle plus advisory ancestry | Refused | Privileged claims require a verified process |
+| Linux/WSL without protected scope (`user_presence_auth = true`) | Advisory | Advisory ancestry | Refused | Privileged claims require a verified process |
+| Windows (`user_presence_auth = true`) | Inherited inside Win32 Job Object (`IsProcessInJob`) | Job Object containment plus `refuse_agent_caller` ancestry; SSH writes refused | Refused without OS presence path | Verified process binding and native role reauthorization |
 
 The macOS bridge binds each operator proof to the exact request digest and
 Mach sender's process generation for five seconds and consumes it once.

@@ -34,6 +34,8 @@
 //! installer or a failing test printed last is usually what the reader
 //! wants. How the program ended is in the `exit` file.
 
+#![cfg_attr(windows, allow(unused_imports))]
+
 use crate::fsmode::{DirBuilderExt, OpenOptionsExt};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -83,6 +85,7 @@ pub const MAX_TEXT: usize = 16 * 1024;
 const DONE: u8 = 1;
 const HELD: u8 = 2;
 const EXITED: u8 = 3;
+#[cfg_attr(windows, allow(dead_code))]
 const REFUSED: u8 = 4;
 const HANDSHAKE: Duration = Duration::from_secs(2);
 /// How long the program has to take what was typed.

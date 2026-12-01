@@ -13,7 +13,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::directory;
 use super::prompt::{self, NoChoice, PermissionChoice};
-#[cfg(unix)]
 use super::{Tty, Viewer, accept, observed_at};
 use crate::ipc::{self, IpcError, codes};
 use crate::paths::Paths;
@@ -158,7 +157,6 @@ pub(super) fn listen(paths: &Paths, id: &EventId) -> io::Result<UnixListener> {
 }
 
 /// Serves nudges until a stop request is accepted, and returns its stream.
-#[cfg(unix)]
 pub(super) async fn next_stop(
     listener: &UnixListener,
     viewer: &Mutex<Viewer>,
@@ -269,7 +267,6 @@ struct GrantViewer {
     viewer: super::ViewTicket,
 }
 
-#[cfg(unix)]
 pub(super) async fn try_grant_viewer(
     line: &str,
     stream: &mut UnixStream,
@@ -336,7 +333,6 @@ pub(crate) async fn grant_viewer(
 /// Whether the screen shows something a typed Enter would answer: a
 /// prompt or choice as [`prompt::looks_like_prompt`] sees it, or a choice
 /// whose options are spread out by long descriptions.
-#[cfg(unix)]
 fn prompt_on_screen(tty: &Tty) -> bool {
     let rows = tty.screen.rows();
     prompt::looks_like_prompt(&rows) || prompt::may_be_choice(&rows)
@@ -348,7 +344,6 @@ fn prompt_on_screen(tty: &Tty) -> bool {
 /// within `quiet` of a viewer typing, or within `quiet` of the TUI writing
 /// to its terminal (a turn is running: [`super::activity`]). A watcher
 /// records no input, so watching never holds a wake back.
-#[cfg(unix)]
 async fn wake_once(
     stream: &mut UnixStream,
     viewer: &Mutex<Viewer>,
@@ -424,7 +419,6 @@ async fn wake_once(
 /// Type the key that makes `choice` in the permission dialog on screen, as
 /// a person at the terminal would, and wait for the TUI to redraw. Never
 /// types when the screen shows no such dialog or option.
-#[cfg(unix)]
 async fn answer_once(stream: &mut UnixStream, tty: &Tty, choice: PermissionChoice) {
     let before = tty.screen.rows();
     let key = match prompt::permission_key(&before, choice) {
@@ -695,7 +689,6 @@ pub(crate) async fn begin_stop(
     }
 }
 
-#[cfg(unix)]
 pub(super) async fn acknowledge(mut stream: UnixStream, stopped: bool, recorded: bool) {
     let reply = match (stopped, recorded) {
         (false, _) => FAILED,

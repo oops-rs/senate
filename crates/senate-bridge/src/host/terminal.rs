@@ -1,28 +1,30 @@
 //! The person attaches through their controlling terminal. Reads and writes
 //! are cancellable so detaching never strands a blocking stdin reader.
 
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, IsTerminal as _, Read as _, Write as _};
+use std::io;
+#[cfg(unix)]
+use std::io::{IsTerminal as _, Read as _, Write as _};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::time::Duration;
 
-#[cfg(unix)]
-use crate::local::Stream as UnixStream;
-#[cfg(windows)]
-use anyhow::bail;
+use crate::local::Stream as LocalStream;
 use anyhow::{Context, ensure};
 #[cfg(unix)]
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 #[cfg(unix)]
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
-use tokio::io::{AsyncReadExt, Interest, unix::AsyncFd};
+use tokio::io::{Interest, unix::AsyncFd};
 #[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
+#[cfg(windows)]
+use self::win_paste::WinPastes as Pastes;
 use super::diagnostics::{AttemptId, Failure, Trace, category};
 use super::emulation::{Colors, Scheme};
 use super::keyboard;
@@ -31,6 +33,9 @@ use super::paste::Pastes;
 use super::{ATTACHED, ATTACHED_NATIVE, ATTACHED_PLAIN, BUSY, COLORS, IO_CHUNK, KEYS, RESIZE};
 use crate::paths::Paths;
 use serde_json::{Value, json};
+
+#[cfg(any(windows, test))]
+mod win_console;
 
 // Ctrl-] in the legacy and Kitty keyboard encodings. Kitty can also
 // include the event type when the terminal reports key presses separately.
@@ -190,27 +195,31 @@ async fn send_keys(out: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> anyhow:
     Ok(())
 }
 
-/// No raw console on Windows yet: opening one fails, so the viewers that
-/// need it (attach, watch, the picker) say so and stop.
 #[cfg(windows)]
-pub(super) struct RawTerminal(());
+pub(super) struct RawTerminal(win_console::WinConsole);
 
 #[cfg(windows)]
 impl RawTerminal {
-    pub(super) async fn open(_alternate_screen: bool) -> anyhow::Result<Self> {
-        bail!("an interactive terminal view is not supported on Windows yet")
+    pub(super) async fn open(alternate_screen: bool) -> anyhow::Result<Self> {
+        win_console::WinConsole::open(alternate_screen)
+            .await
+            .map(Self)
     }
 
-    pub(super) async fn read(&self, _buf: &mut [u8]) -> io::Result<usize> {
-        Ok(0)
+    pub(super) async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).await
     }
 
     pub(super) fn window(&self) -> anyhow::Result<(u16, u16)> {
-        bail!("an interactive terminal view is not supported on Windows yet")
+        self.0.window()
     }
 
-    pub(super) async fn draw(&self, _bytes: &[u8]) -> io::Result<()> {
-        Ok(())
+    pub(super) async fn draw(&self, bytes: &[u8]) -> io::Result<()> {
+        self.0.draw(bytes).await
+    }
+
+    pub(super) async fn resized(&self) {
+        self.0.resized().await;
     }
 }
 
@@ -219,6 +228,7 @@ pub(super) struct RawTerminal {
     input: AsyncFd<NonblockingFile>,
     output: AsyncFd<NonblockingFile>,
     original: Termios,
+    winch: tokio::sync::Mutex<Signal>,
 }
 
 #[cfg(unix)]
@@ -276,40 +286,18 @@ impl RawTerminal {
         let mut raw = original.clone();
         raw.make_raw();
         tcsetattr(&input.get_ref().file, OptionalActions::Now, &raw)?;
+        let winch = tokio::sync::Mutex::new(signal(SignalKind::window_change())?);
 
         let terminal = Self {
             input,
             output,
             original,
+            winch,
         };
         if alternate_screen {
             terminal.draw(b"\x1b[?1049h\x1b[2J\x1b[H").await?;
         }
         Ok(terminal)
-    }
-
-    /// What this terminal says its colours are, and what the person typed
-    /// while it was being asked.
-    async fn colors(&self) -> (TerminalProbe, Vec<u8>, bool) {
-        let mut answers = Vec::new();
-        if self.draw(ASK_COLORS).await.is_ok() {
-            let mut chunk = [0u8; 256];
-            let read = async {
-                while let Ok(n @ 1..) = self
-                    .input
-                    .async_io(Interest::READABLE, |fd| (&fd.file).read(&mut chunk))
-                    .await
-                {
-                    answers.extend_from_slice(&chunk[..n]);
-                    if read_colors(&answers).2 {
-                        break;
-                    }
-                }
-            };
-            // A terminal that answers nothing at all must not hold us up.
-            let _ = tokio::time::timeout(Duration::from_millis(300), read).await;
-        }
-        read_colors(&answers)
     }
 
     /// Read what was typed into `buf`; 0 when the terminal is gone.
@@ -343,15 +331,40 @@ impl RawTerminal {
         Ok(())
     }
 
+    pub(super) async fn resized(&self) {
+        let mut winch = self.winch.lock().await;
+        if winch.recv().await.is_none() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl RawTerminal {
+    /// What this terminal says its colours are, and what the person typed
+    /// while it was being asked.
+    async fn colors(&self) -> (TerminalProbe, Vec<u8>, bool) {
+        let mut answers = Vec::new();
+        if self.draw(ASK_COLORS).await.is_ok() {
+            let mut chunk = [0u8; 256];
+            let read = async {
+                while let Ok(n @ 1..) = self.read(&mut chunk).await {
+                    answers.extend_from_slice(&chunk[..n]);
+                    if read_colors(&answers).2 {
+                        break;
+                    }
+                }
+            };
+            // A terminal that answers nothing at all must not hold us up.
+            let _ = tokio::time::timeout(Duration::from_millis(300), read).await;
+        }
+        read_colors(&answers)
+    }
+
     async fn size(&self, out: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
-        let size = tcgetwinsize(&self.input.get_ref().file)?;
-        ensure!(
-            size.ws_row > 0 && size.ws_col > 0,
-            "cannot read terminal size"
-        );
+        let (rows, cols) = self.window()?;
         out.write_u8(RESIZE).await?;
-        out.write_u16(size.ws_row).await?;
-        out.write_u16(size.ws_col).await?;
+        out.write_u16(rows).await?;
+        out.write_u16(cols).await?;
         Ok(())
     }
 }
@@ -364,6 +377,67 @@ impl Drop for RawTerminal {
             OptionalActions::Now,
             &self.original,
         );
+    }
+}
+
+pub(super) struct Signals {
+    #[cfg(unix)]
+    hup: Signal,
+    #[cfg(unix)]
+    term: Signal,
+    #[cfg(unix)]
+    interrupt: Signal,
+    #[cfg(windows)]
+    ctrl_close: tokio::signal::windows::CtrlClose,
+    #[cfg(windows)]
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
+}
+
+async fn wait_signal(recv: Option<()>) {
+    if recv.is_none() {
+        std::future::pending::<()>().await;
+    }
+}
+
+impl Signals {
+    pub(super) fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                hup: signal(SignalKind::hangup())?,
+                term: signal(SignalKind::terminate())?,
+                interrupt: signal(SignalKind::interrupt())?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                ctrl_close: tokio::signal::windows::ctrl_close()?,
+                ctrl_break: tokio::signal::windows::ctrl_break()?,
+                ctrl_shutdown: tokio::signal::windows::ctrl_shutdown()?,
+            })
+        }
+    }
+
+    pub(super) async fn terminated(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                r = self.hup.recv() => { wait_signal(r).await; "tty_hangup" }
+                r = self.term.recv() => { wait_signal(r).await; "terminated" }
+                r = self.interrupt.recv() => { wait_signal(r).await; "interrupted" }
+            }
+        }
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                r = self.ctrl_close.recv() => { wait_signal(r).await; "tty_hangup" }
+                r = self.ctrl_break.recv() => { wait_signal(r).await; "terminated" }
+                r = self.ctrl_shutdown.recv() => { wait_signal(r).await; "terminated" }
+            }
+        }
     }
 }
 
@@ -387,6 +461,11 @@ fn own_tty() -> Option<String> {
         .and_then(|name| name.into_string().ok())
 }
 
+#[cfg(windows)]
+fn own_tty() -> Option<String> {
+    None
+}
+
 /// Attach until Ctrl-], the person closes the terminal, or the host exits.
 pub async fn attach(path: &Path, paths: &Paths, label: &str) -> anyhow::Result<()> {
     let trace = Trace::new(paths, AttemptId::new(), "client");
@@ -400,23 +479,14 @@ pub(crate) async fn attach_local(path: &Path, label: &str, trace: Trace<'_>) -> 
     result
 }
 
-#[cfg(windows)]
-async fn attach_socket(_path: &Path, _label: &str, _trace: Trace<'_>) -> anyhow::Result<()> {
-    bail!(super::HOSTED_UNSUPPORTED)
-}
-
-#[cfg(unix)]
 const IMMEDIATE_REATTACH_WINDOW: Duration = Duration::from_secs(2);
-#[cfg(unix)]
 const HOST_EXIT_SETTLE: Duration = Duration::from_millis(50);
 
-#[cfg(unix)]
 struct Detach {
     reason: &'static str,
     elapsed: Duration,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostCloseAction {
     CleanExit,
@@ -424,7 +494,6 @@ enum HostCloseAction {
     Fail,
 }
 
-#[cfg(unix)]
 fn host_close_action(elapsed: Duration, retried: bool, host_alive: bool) -> HostCloseAction {
     if !host_alive {
         HostCloseAction::CleanExit
@@ -435,7 +504,6 @@ fn host_close_action(elapsed: Duration, retried: bool, host_alive: bool) -> Host
     }
 }
 
-#[cfg(unix)]
 async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Result<()> {
     ensure!(
         crate::testenv::confined(path),
@@ -451,7 +519,7 @@ async fn attach_socket(path: &Path, label: &str, trace: Trace<'_>) -> anyhow::Re
             label,
             drops.clone(),
             attempt == 0,
-            UnixStream::into_split,
+            LocalStream::into_split,
             trace,
         )
         .await?;
@@ -494,17 +562,9 @@ pub(crate) async fn attach_remote(
     let result = match client.stream(session, true).await {
         Ok(stream) => {
             trace.event("socket_connected", Value::Null);
-            #[cfg(unix)]
-            {
-                drive(stream, label, None, true, tokio::io::split, trace)
-                    .await
-                    .map(|_| ())
-            }
-            #[cfg(windows)]
-            {
-                let _ = (stream, label);
-                Err(anyhow::anyhow!(super::HOSTED_UNSUPPORTED))
-            }
+            drive(stream, label, None, true, tokio::io::split, trace)
+                .await
+                .map(|_| ())
         }
         Err(error) => Err(error).context(Failure("remote_stream_failed")),
     };
@@ -518,10 +578,8 @@ fn report_result(trace: Trace<'_>, result: &anyhow::Result<()>) {
     }
 }
 
-#[cfg(unix)]
 const ATTACH_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[cfg(unix)]
 async fn drive<S, R, W>(
     mut stream: S,
     label: &str,
@@ -567,10 +625,7 @@ where
         _ => return Err(Failure("unexpected_startup_reply").into()),
     };
 
-    let mut winch = signal(SignalKind::window_change())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut signals = Signals::new()?;
     let terminal = RawTerminal::open(!native)
         .await
         .context(Failure("tty_open_failed"))?;
@@ -638,7 +693,7 @@ where
                     send_keys(&mut keys, &pastes.flush_key()).await?;
                     continue;
                 }
-                _ = winch.recv() => {
+                () = terminal.resized() => {
                     terminal.size(&mut keys).await?;
                     continue;
                 }
@@ -702,9 +757,7 @@ where
     let result = tokio::select! {
         result = to_host => result,
         result = to_screen => result,
-        _ = hup.recv() => Ok("tty_hangup"),
-        _ = term.recv() => Ok("terminated"),
-        _ = interrupt.recv() => Ok("interrupted"),
+        reason = signals.terminated() => Ok(reason),
     };
     // draw handles partial writes and waits for writable readiness. Bound
     // cleanup in case the attached terminal has disappeared.
@@ -745,10 +798,118 @@ fn reset_display(native: bool, probe: &TerminalProbe) -> Vec<u8> {
     reset
 }
 
+#[cfg(any(windows, test))]
+mod win_paste {
+    use std::path::Path;
+
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+
+    #[derive(Default)]
+    pub(super) struct WinPastes {
+        pending: Vec<u8>,
+        in_paste: bool,
+    }
+
+    impl WinPastes {
+        pub(super) fn waiting_for_key(&self) -> bool {
+            !self.in_paste && (1..=2).contains(&self.pending.len())
+        }
+
+        pub(super) fn flush_key(&mut self) -> Vec<u8> {
+            if !self.in_paste {
+                std::mem::take(&mut self.pending)
+            } else {
+                Vec::new()
+            }
+        }
+
+        pub(super) async fn feed(
+            &mut self,
+            bytes: &[u8],
+            _drops: Option<&Path>,
+        ) -> (Vec<u8>, bool) {
+            self.pending.extend_from_slice(bytes);
+            let mut output = Vec::new();
+            loop {
+                let marker = if self.in_paste { END } else { START };
+                let found = self.pending.windows(marker.len()).position(|w| w == marker);
+                let mut send = self.pending.len();
+                if !self.in_paste {
+                    let (keys, detach) = super::split_input(&self.pending[..found.unwrap_or(send)]);
+                    if detach {
+                        plain_keys(&mut output, &self.pending[..keys]);
+                        return (output, true);
+                    }
+                    send = keys;
+                }
+                if let Some(at) = found {
+                    let part: Vec<_> = self.pending.drain(..at + marker.len()).collect();
+                    if self.in_paste {
+                        output.extend_from_slice(&part);
+                    } else {
+                        plain_keys(&mut output, &part[..at]);
+                        output.extend_from_slice(START);
+                    }
+                    self.in_paste = !self.in_paste;
+                } else {
+                    let tail = (1..marker.len().min(self.pending.len() + 1))
+                        .rev()
+                        .find(|&n| marker.starts_with(&self.pending[self.pending.len() - n..]))
+                        .unwrap_or(0);
+                    let send = send.min(self.pending.len() - tail);
+                    if self.in_paste {
+                        output.extend(self.pending.drain(..send));
+                    } else {
+                        plain_keys(&mut output, &self.pending[..send]);
+                        self.pending.drain(..send);
+                    }
+                    break;
+                }
+            }
+            (output, false)
+        }
+    }
+
+    fn plain_keys(output: &mut Vec<u8>, mut bytes: &[u8]) {
+        use super::super::keyboard::{SHIFT_ENTER, XTERM_SHIFT_ENTER};
+        while let Some(at) = bytes
+            .windows(XTERM_SHIFT_ENTER.len())
+            .position(|window| window == XTERM_SHIFT_ENTER)
+        {
+            output.extend_from_slice(&bytes[..at]);
+            output.extend_from_slice(SHIFT_ENTER);
+            bytes = &bytes[at + XTERM_SHIFT_ENTER.len()..];
+        }
+        output.extend_from_slice(bytes);
+    }
+}
+
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn win_pastes_protects_detach_inside_paste_and_maps_shift_enter() {
+        let mut pastes = win_paste::WinPastes::default();
+        let (out, detach) = pastes.feed(b"\x1b[27;2;13~hi\x1b[20", None).await;
+        assert_eq!(out, b"\x1b[13;2uhi");
+        assert!(!detach);
+        let (out, detach) = pastes.feed(b"0~ctrl-]\x1dtext\x1b[201", None).await;
+        assert_eq!(out, b"\x1b[200~ctrl-]\x1dtext");
+        assert!(!detach);
+        assert!(!pastes.waiting_for_key());
+        let (out, detach) = pastes.feed(b"~bye\x1d", None).await;
+        assert_eq!(out, b"\x1b[201~bye");
+        assert!(detach);
+
+        let mut bare_esc = win_paste::WinPastes::default();
+        let (out, detach) = bare_esc.feed(b"\x1b", None).await;
+        assert!(out.is_empty() && !detach);
+        assert!(bare_esc.waiting_for_key());
+        assert_eq!(bare_esc.flush_key(), b"\x1b");
+        assert!(!bare_esc.waiting_for_key());
+    }
 
     #[test]
     fn keyboard_probe_is_not_input_and_detach_restores_inherited_flags() {
