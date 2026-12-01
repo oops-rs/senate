@@ -9,6 +9,16 @@ struct ConferenceRoomView: View {
     @Bindable var store: CoreStore
     let id: String
 
+    var body: some View {
+        ConferenceRoomContent(store: store, id: id)
+            .id(id)
+    }
+}
+
+private struct ConferenceRoomContent: View {
+    @Bindable var store: CoreStore
+    let id: String
+
     @State private var showAdjournSheet = false
     @State private var adjournSummary = ""
     @State private var adjournDecisions = ""

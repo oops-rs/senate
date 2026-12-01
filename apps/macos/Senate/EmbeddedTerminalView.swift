@@ -105,6 +105,7 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
     }
 
     private(set) var state: State = .idle
+    private(set) var viewGeneration = 0
     @ObservationIgnored private var terminalView: LocalProcessTerminalView?
     @ObservationIgnored private var activeLabel: String?
 
@@ -157,7 +158,6 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
 
     func reconnect(core: (any AppCoreProtocol)?, label: String) {
         terminate()
-        terminalView?.resetToInitialState()
         ensureStarted(core: core, label: label)
         setFocused(true)
     }
@@ -176,9 +176,13 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
     func terminate() {
         let wasRunning = state == .running
         activeLabel = nil
+        let view = terminalView
+        view?.processDelegate = nil
+        terminalView = nil
         if wasRunning {
-            terminalView?.terminate()
+            view?.terminate()
         }
+        viewGeneration &+= 1
         state = .idle
     }
 
@@ -215,6 +219,7 @@ struct EmbeddedTerminalView: View {
         ZStack {
             Self.terminalBackground
             EmbeddedTerminalRepresentable(controller: controller, isActive: isActive)
+                .id(controller.viewGeneration)
                 .padding(.horizontal, Theme.Space.xs)
                 .padding(.vertical, Theme.Space.xs)
 

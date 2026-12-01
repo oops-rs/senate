@@ -928,7 +928,7 @@ extension CoreStoreTests {
 }
 
 extension CoreStoreTests {
-    /// Return sends only something to send, once, online, and never while an
+    /// ⌘↩ sends only something to send, once, online, and never while an
     /// input method is composing.
     @Test func theComposerSendsOnlyWhenItShould() {
         #expect(MessageComposer.canSend("hello", busy: false, online: true, composing: false))

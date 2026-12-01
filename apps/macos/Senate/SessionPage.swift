@@ -1,26 +1,31 @@
 import SwiftUI
 import SenateCore
 
-extension SessionLine {
-    /// Short display name with any leading `committee::` qualifier stripped
-    /// (e.g. `commons::main` -> `main`).
-    nonisolated var shortDisplayName: String {
-        if let committee, displayName.hasPrefix("\(committee)::") {
-            return String(displayName.dropFirst(committee.count + 2))
-        }
-        if let range = displayName.range(of: "::"),
-           !displayName[..<range.lowerBound].isEmpty,
-           !displayName[range.upperBound...].isEmpty {
-            return String(displayName[range.upperBound...])
-        }
-        return displayName
-    }
-}
-
 /// One session on this machine: who and where it is, what can be done with
 /// it, and its conversation as the runtime's transcript has it, followed
 /// live, or its embedded terminal for hosted sessions.
 struct SessionPage: View {
+    @Bindable var store: CoreStore
+    let session: SessionLine
+
+    /// Short display name with any leading `committee::` qualifier stripped
+    /// (e.g. `commons::main` -> `main`), keeping `displayName` when `committee == nil`.
+    nonisolated static func shortName(for session: SessionLine) -> String {
+        guard let committee = session.committee else { return session.displayName }
+        let prefix = "\(committee)::"
+        if session.displayName.hasPrefix(prefix) {
+            return String(session.displayName.dropFirst(prefix.count))
+        }
+        return session.displayName
+    }
+
+    var body: some View {
+        SessionPageContent(store: store, session: session)
+            .id(session.sessionId)
+    }
+}
+
+private struct SessionPageContent: View {
     @Bindable var store: CoreStore
     let session: SessionLine
 
@@ -62,7 +67,7 @@ struct SessionPage: View {
                                 set: { store.sessionDrafts[session.sessionId] = $0.isEmpty ? nil : $0 }
                             ),
                             label: L("session.say"),
-                            placeholder: L("session.say_placeholder", session.shortDisplayName),
+                            placeholder: L("session.say_placeholder", SessionPage.shortName(for: session)),
                             hint: L("session.saying_as", store.state.person ?? "?", session.committee ?? ""),
                             attachments: Binding(
                                 get: { store.sessionAttachments[session.sessionId] ?? [] },
@@ -97,7 +102,6 @@ struct SessionPage: View {
                 SessionSummaryPanel(session: session, isPresented: $showSummary)
             }
         }
-        .id(session.sessionId)
         .environment(\.mentionCommittee, session.committee)
         .toolbar {
             SessionToolbar(
@@ -487,7 +491,7 @@ struct SessionToolbar: ToolbarContent {
                 }
                 SessionMark(runtime: s.runtime, status: s.status)
                 VStack(alignment: .leading, spacing: 0) {
-                    SenatorName(name: s.shortDisplayName, id: Mentions.id(s.mention))
+                    SenatorName(name: SessionPage.shortName(for: s), id: Mentions.id(s.mention))
                         .font(.headline)
                         .lineLimit(1)
                     Text(verbatim: s.statusLabel)

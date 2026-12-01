@@ -11,6 +11,16 @@ import SenateCore
 struct ThreadPage: View {
     @Bindable var store: CoreStore
     let row: InboxThread
+
+    var body: some View {
+        ThreadPageContent(store: store, row: row)
+            .id(row.key)
+    }
+}
+
+private struct ThreadPageContent: View {
+    @Bindable var store: CoreStore
+    let row: InboxThread
     @State private var confirmClose = false
     @State private var showSummary = false
 
@@ -38,7 +48,6 @@ struct ThreadPage: View {
                 ThreadSummaryPanel(store: store, row: row, isPresented: $showSummary)
             }
         }
-        .id(row.key)
         .environment(\.mentionCommittee, row.committee)
         // Read again when something new is said in it.
         .task(id: "\(row.key)@\(row.updated)") { await store.loadThread(row) }

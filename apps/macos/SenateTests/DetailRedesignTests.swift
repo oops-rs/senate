@@ -38,7 +38,7 @@ struct DetailRedesignTests {
             hosted: nil,
             readable: true
         )
-        #expect(qualified.shortDisplayName == "main")
+        #expect(SessionPage.shortName(for: qualified) == "main")
 
         let alreadyShort = SessionLine(
             sessionId: "s2",
@@ -60,7 +60,7 @@ struct DetailRedesignTests {
             hosted: nil,
             readable: true
         )
-        #expect(alreadyShort.shortDisplayName == "main")
+        #expect(SessionPage.shortName(for: alreadyShort) == "main")
 
         let ungroupedAlias = SessionLine(
             sessionId: "s3",
@@ -82,7 +82,7 @@ struct DetailRedesignTests {
             hosted: nil,
             readable: true
         )
-        #expect(ungroupedAlias.shortDisplayName == "helper")
+        #expect(SessionPage.shortName(for: ungroupedAlias) == "other::helper")
     }
 
     @Test func embeddedTerminalCommandResolvesAbsoluteAndFallbackPaths() {
@@ -151,6 +151,14 @@ struct DetailRedesignTests {
         // Calling ensureStarted again for the same active label stays alive without re-attaching.
         controller.ensureStarted(core: core, label: "commons::main")
         #expect(core.calls.filter { $0 == "attach commons::main" }.count == attachCallsAfterStart)
+
+        let genBeforeReconnect = controller.viewGeneration
+        let oldTerminalView = controller.makeOrReuseTerminalView()
+        controller.reconnect(core: core, label: "commons::main")
+        #expect(controller.state == .running)
+        #expect(controller.viewGeneration == genBeforeReconnect + 1)
+        #expect(oldTerminalView.processDelegate == nil)
+        #expect(controller.makeOrReuseTerminalView() !== oldTerminalView)
 
         controller.terminate()
         #expect(controller.state == .idle)
