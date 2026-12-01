@@ -1598,6 +1598,7 @@ fn configure_runtime_command<C: HostCommand>(
                     None,
                 ),
             };
+            let canonical_cwd = codex_backend::canonical_plain_path(cwd);
             let cmd = cmd.args(["resume", "--remote", remote]);
             let cmd = match token {
                 Some(token) => cmd
@@ -1605,8 +1606,9 @@ fn configure_runtime_command<C: HostCommand>(
                     .env(CODEX_WS_TOKEN_ENV, token),
                 None => cmd,
             };
-            cmd.arg("--cd")
-                .arg(cwd)
+            cmd.args(["-c", "check_for_update_on_startup=false"])
+                .arg("--cd")
+                .arg(&canonical_cwd)
                 .args(session.model.runtime_args(runtime))
                 .arg("--")
                 .arg(session.session_id)
@@ -3082,5 +3084,171 @@ mod relay_tests {
 
         let (res, ()) = tokio::join!(relay(server, &tty, &viewer, None), client_task);
         res.unwrap();
+    }
+
+    #[derive(Default)]
+    struct RecordedCommand {
+        args: Vec<String>,
+        current_dir: Option<PathBuf>,
+        envs: std::collections::BTreeMap<String, Option<String>>,
+    }
+
+    impl HostCommand for RecordedCommand {
+        fn arg<S: AsRef<std::ffi::OsStr>>(mut self, arg: S) -> Self {
+            self.args.push(arg.as_ref().to_string_lossy().into_owned());
+            self
+        }
+
+        fn args<I, S>(mut self, args: I) -> Self
+        where
+            I: IntoIterator<Item = S>,
+            S: AsRef<std::ffi::OsStr>,
+        {
+            for arg in args {
+                self.args.push(arg.as_ref().to_string_lossy().into_owned());
+            }
+            self
+        }
+
+        fn current_dir<P: AsRef<Path>>(mut self, dir: P) -> Self {
+            self.current_dir = Some(dir.as_ref().to_path_buf());
+            self
+        }
+
+        fn env<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
+            mut self,
+            key: K,
+            val: V,
+        ) -> Self {
+            self.envs.insert(
+                key.as_ref().to_string_lossy().into_owned(),
+                Some(val.as_ref().to_string_lossy().into_owned()),
+            );
+            self
+        }
+
+        fn env_remove<K: AsRef<std::ffi::OsStr>>(mut self, key: K) -> Self {
+            self.envs
+                .insert(key.as_ref().to_string_lossy().into_owned(), None);
+            self
+        }
+    }
+
+    #[test]
+    fn codex_tui_command_suppresses_update_prompt_and_canonicalizes_cd() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".senate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = codex_backend::canonical_plain_path(&dir);
+        let model = HostedModel::default();
+        let session = SessionCommand {
+            program: Path::new("codex"),
+            session_id: "thread-123",
+            name: Some("reviewer"),
+            resume: true,
+            codex_remote: Some("unix:///tmp/codex.sock"),
+            codex_lease: None,
+            model: &model,
+            prompt_quiet: Duration::from_secs(1),
+            test_owner: None,
+        };
+        let id = EventId::new();
+
+        // Unix PTY path (socket remote, no bearer token override)
+        let unix_cmd = configure_runtime_command(
+            RecordedCommand::default(),
+            HostedRuntime::Codex,
+            &dir,
+            &session,
+            &id,
+            temp.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            unix_cmd.args,
+            vec![
+                "resume",
+                "--remote",
+                "unix:///tmp/codex.sock",
+                "-c",
+                "check_for_update_on_startup=false",
+                "--cd",
+                &canonical.to_string_lossy(),
+                "--",
+                "thread-123",
+            ]
+        );
+
+        // Windows ConPTY path (ws:// remote + bearer token env + verbatim \\?\ prefix stripped)
+        let win_raw = Path::new(r"\\?\C:\Users\alice\.senate");
+        let win_cmd = configure_runtime_command(
+            RecordedCommand::default(),
+            HostedRuntime::Codex,
+            win_raw,
+            &session,
+            &id,
+            temp.path(),
+            Some(("ws://127.0.0.1:45700", "ws-secret")),
+        )
+        .unwrap();
+        assert_eq!(
+            win_cmd.args,
+            vec![
+                "resume",
+                "--remote",
+                "ws://127.0.0.1:45700",
+                "--remote-auth-token-env",
+                CODEX_WS_TOKEN_ENV,
+                "-c",
+                "check_for_update_on_startup=false",
+                "--cd",
+                r"C:\Users\alice\.senate",
+                "--",
+                "thread-123",
+            ]
+        );
+        assert_eq!(
+            win_cmd
+                .envs
+                .get(CODEX_WS_TOKEN_ENV)
+                .and_then(Option::as_deref),
+            Some("ws-secret")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_tui_command_resolves_symlinked_cwd_for_cd() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real-proj");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = temp.path().join("sym-proj");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical = codex_backend::canonical_plain_path(&real);
+        let model = HostedModel::default();
+        let session = SessionCommand {
+            program: Path::new("codex"),
+            session_id: "thread-sym",
+            name: None,
+            resume: false,
+            codex_remote: Some("unix:///tmp/codex.sock"),
+            codex_lease: None,
+            model: &model,
+            prompt_quiet: Duration::from_secs(1),
+            test_owner: None,
+        };
+        let cmd = configure_runtime_command(
+            RecordedCommand::default(),
+            HostedRuntime::Codex,
+            &link,
+            &session,
+            &EventId::new(),
+            temp.path(),
+            None,
+        )
+        .unwrap();
+        let cd_pos = cmd.args.iter().position(|a| a == "--cd").unwrap();
+        assert_eq!(cmd.args[cd_pos + 1], canonical.to_string_lossy());
     }
 }
