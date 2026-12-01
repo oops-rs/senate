@@ -92,7 +92,7 @@ final class TerminalController {
             status = (error as? CoreError).map { "\($0)" } ?? error.localizedDescription
             return
         }
-        view?.resetToInitialState()
+        view?.getTerminal().resetToInitialState()
         events = Task { [weak self] in
             for await event in stream {
                 self?.receive(event)
@@ -116,7 +116,7 @@ final class TerminalController {
             view.resize(cols: Int(cols), rows: Int(rows))
         case let .screen(bytes):
             status = nil
-            view.resetToInitialState()
+            view.getTerminal().resetToInitialState()
             view.feed(byteArray: bytes[...])
         case let .output(bytes):
             status = nil

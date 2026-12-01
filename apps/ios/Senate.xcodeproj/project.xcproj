@@ -15,7 +15,7 @@
       "kind": "remote",
       "repository": "https://github.com/migueldeicaza/SwiftTerm",
       "version": {
-        "version": "1.99.3",
+        "version": "1.20.0",
       },
     },
   ],
@@ -26,7 +26,7 @@
       "children": [
         {
           "path": "<PRODUCTS>/SenateCore.framework",
-          "id": "B7AD5B0630BDE89900E73ECB",
+          "id": "B792C6D830BEC8F20092D1BE",
           "type": "wrapper.framework",
           "index": false,
           "target-membership": [
@@ -34,8 +34,8 @@
             { "build-phase": "Senate/copy/Embed Frameworks", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" },
           ],
         },
-        { "path": "<PRODUCTS>/Senate.app", "id": "B7CC232130BDE8A200EFAB7C", "type": "wrapper.application", "index": false },
-        { "path": "<PRODUCTS>/SenateTests.xctest", "id": "B71F5ED130BDE8B90071EACB", "type": "wrapper.cfbundle", "index": false },
+        { "path": "<PRODUCTS>/Senate.app", "id": "B7AF500B30BEC8FB0066FB87", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/SenateTests.xctest", "id": "B7034E5730BEC9110010F5EA", "type": "wrapper.cfbundle", "index": false },
       ],
     }, {
       "kind": "group",
@@ -86,7 +86,7 @@
   "targets": [
     {
       "name": "RustCore",
-      "id": "B7A8B03A30BDE89800CF765B",
+      "id": "B78E00D830BEC8F10009CD20",
       "kind": "aggregate",
       "build-phases": [
         {
@@ -102,7 +102,7 @@
       ],
     }, {
       "name": "SenateCore",
-      "id": "B7AD5B0530BDE89900E73ECB",
+      "id": "B792C6D730BEC8F20092D1BE",
       "product": "Products/SenateCore.framework",
       "product-type": "framework",
       "dependencies": [
@@ -136,7 +136,7 @@
       },
     }, {
       "name": "Senate",
-      "id": "B7CC232030BDE8A200EFAB7C",
+      "id": "B7AF500A30BEC8FB0066FB87",
       "product": "Products/Senate.app",
       "product-type": "application",
       "dependencies": [
@@ -180,7 +180,7 @@
       },
     }, {
       "name": "SenateTests",
-      "id": "B71F5ED030BDE8B90071EACB",
+      "id": "B7034E5630BEC9110010F5EA",
       "product": "Products/SenateTests.xctest",
       "product-type": "bundle.unit-test",
       "dependencies": [

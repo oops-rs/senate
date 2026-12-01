@@ -25,7 +25,7 @@ settings:
 packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
-    exactVersion: 1.99.3
+    exactVersion: 1.20.0
 targets:
   # The Rust core's UniFFI bindings, as their own module. Kept apart from
   # the app because the app's code is MainActor by default and the bindings

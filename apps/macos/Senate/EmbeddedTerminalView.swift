@@ -199,11 +199,6 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         activeLabel = nil
         state = .exited(exitCode)
     }
-
-    func processFailedToStart(source: TerminalView, error: LocalProcessError) {
-        activeLabel = nil
-        state = .failed(error.localizedDescription)
-    }
 }
 
 /// Embedded terminal pane shown inside `SessionPage` for hosted sessions.

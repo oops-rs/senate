@@ -128,7 +128,7 @@ x group include ConversationRows.swift --group /Shared/swift --target Senate --p
 x target add-dependency Senate SenateCore
 x group include SenateCore.framework --group Products --target Senate --phase 3
 x group include SenateCore.framework --group Products --target Senate --phase 4
-xcrun xcodeproj pkg add https://github.com/migueldeicaza/SwiftTerm --exact 1.99.3 \
+xcrun xcodeproj pkg add https://github.com/migueldeicaza/SwiftTerm --exact 1.20.0 \
   --product SwiftTerm --target Senate >/dev/null
 set_settings --target Senate <<SETTINGS
 PRODUCT_BUNDLE_IDENTIFIER dev.senate.ios

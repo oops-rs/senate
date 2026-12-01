@@ -409,14 +409,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! grep -q '^ *ARCHS:' apps/macos/project.yml; then
-            python3 -c '
-          from pathlib import Path
-          p = Path("apps/macos/project.yml")
-          s = p.read_text()
-          p.write_text(s.replace("    MACOSX_DEPLOYMENT_TARGET: \"26.0\"\n", "    MACOSX_DEPLOYMENT_TARGET: \"26.0\"\n    ARCHS: arm64\n", 1))
-          '
-          fi
           if [ "${NOTARIZE:-0}" = "1" ]; then
             SENATE_SIGN_IDENTITY="$SIGN_IDENTITY" apps/macos/scripts/release.sh
           else
