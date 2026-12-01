@@ -1371,9 +1371,12 @@ extension CoreStoreTests {
         #expect(allModel.totalAllCount == 6)
         #expect(store.count(.inbox) == 6) // 5 waitingCount + 1 deduplicated actionable commission
 
-        // Switching specifically to Commissions shows all commissions.
+        // Switching specifically to Commissions shows all commissions without changing the All pill count.
         let commissionsModel = InboxModel.build(store: store, filter: .commissions)
         #expect(commissionsModel.commissions.map(\.root) == [10, 25])
+        #expect(commissionsModel.pillCount(for: .all) == allModel.pillCount(for: .all))
+        #expect(InboxModel.build(store: store, filter: .approvals).pillCount(for: .all) == allModel.pillCount(for: .all))
+        #expect(InboxModel.build(store: store, filter: .threads).pillCount(for: .all) == allModel.pillCount(for: .all))
 
         // Quick Done / Archive actions call core markRead and close.
         let doneOk = await store.markRead(committee: "refund-v2", root: 25, seen: 28)

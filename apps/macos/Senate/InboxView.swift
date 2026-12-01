@@ -268,6 +268,7 @@ struct InboxModel {
     let threads: [InboxThread]
     let working: [InboxThread]
     let allCommissions: [CommissionThread]
+    let deduplicatedCommissions: [CommissionThread]
     let commissions: [CommissionThread]
 
     var approvalsCount: Int {
@@ -283,7 +284,7 @@ struct InboxModel {
     }
 
     var totalAllCount: Int {
-        approvalsCount + threads.count + commissions.count
+        approvalsCount + threads.count + deduplicatedCommissions.count
     }
 
     var isAllEmpty: Bool {
@@ -340,13 +341,9 @@ struct InboxModel {
         let working = store.agentThreads.filter { shownKeys.contains($0.key) }
 
         let allCommissions = store.state.commissions.filter { $0.matchesQuery(q) }
-        let commissions: [CommissionThread]
-        if filter == .all {
-            let waitingKeys = Set(desk.map(\.key) + threads.map(\.key))
-            commissions = allCommissions.filter { !waitingKeys.contains($0.commissionKey) }
-        } else {
-            commissions = allCommissions
-        }
+        let waitingKeys = Set(desk.map(\.key) + threads.map(\.key))
+        let deduplicatedCommissions = allCommissions.filter { !waitingKeys.contains($0.commissionKey) }
+        let commissions = filter == .all ? deduplicatedCommissions : allCommissions
 
         return InboxModel(
             prompts: prompts,
@@ -356,6 +353,7 @@ struct InboxModel {
             threads: threads,
             working: working,
             allCommissions: allCommissions,
+            deduplicatedCommissions: deduplicatedCommissions,
             commissions: commissions
         )
     }
