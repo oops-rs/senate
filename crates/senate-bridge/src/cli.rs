@@ -54,7 +54,7 @@ use crate::ipc::{
 };
 use crate::session::Runtime;
 use crate::terminal::Terminal;
-use crate::{BridgeConfig, Paths, init, install, mcp, person, preside, service, speak, status};
+use crate::{BridgeConfig, Paths, init, install, mcp, person, service, speak, status};
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use senate_core::alias::{AliasMatch, AliasName, KnownAliases, QualifiedAlias};
@@ -141,6 +141,22 @@ enum CommitteesCmd {
 
 /// `senate memory forget|correct`.
 #[derive(Subcommand)]
+enum InboxCmd {
+    /// Archive/close a settled thread in your name.
+    #[command(visible_alias = "archive")]
+    Close {
+        /// The thread's root seq.
+        thread: u64,
+        /// The committee (default: the one `senate where` shows for this directory).
+        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
+        committee: Option<CommitteeId>,
+        /// Optional reason recorded when archiving the thread.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum MemoryCmd {
     /// Delete points (by seq) from what the committee knows.
     Forget {
@@ -186,7 +202,8 @@ enum Cmd {
   senate open committee/senate          A committee's page
   senate open thread/senate/42          A thread
   senate open session/senate::claude    A session's page (never attaches)
-  senate open inbox                     Inbox, approvals, desk, history, profile
+  senate open conference/conf-01abc     A conference room
+  senate open inbox                     Unified inbox (approvals, threads)
   senate open 'senate://open/v1/desk'   A full link, as Observe gives it
   senate open --print thread/senate/42  Print the canonical link")]
     Open(cli_open::Open),
@@ -325,27 +342,41 @@ enum Cmd {
     },
     /// Show what waits for you; with --follow, as it arrives.
     ///
-    /// First what was said to you that you have not seen (an answer, a
-    /// note, an escalation with its reason), then open task threads on a
-    /// committee for your agents or escalated to you, and what awaits the
-    /// Speaker of every Senate one of your agents presides over here.
+    /// Default view presents the unified Inbox: Approvals & Prompts (hosted
+    /// terminal prompts, Codex approvals, Speaker desk/docket), Waiting
+    /// Threads, and My Commissions (deduplicated against Waiting Threads).
     ///
     /// With --follow it stays in the foreground and prints answers, notes,
     /// questions and escalations (with their reason) as they arrive, on the
-    /// committees this machine's sessions are on, or the one named. Not
-    /// what is put to the Speaker: that is the agent's docket. Following
+    /// committees this machine's sessions are on, or the one named. Following
     /// marks nothing as read.
-    #[command(after_help = "Examples:
-  senate inbox                Open threads on this directory's committee
-  senate inbox --all          Also answered threads and idle seats
-  senate inbox --mark-read    List, then mark what was new as read
-  senate inbox --follow       Print what is addressed to you as it arrives
-  senate inbox --follow --global --json
-  senate thread 12            Read one of the threads listed")]
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "Examples:
+  senate inbox                  Unified inbox (approvals, desk, threads)
+  senate inbox --approvals      Approvals, terminal prompts, and Speaker desk
+  senate inbox --threads        Only threads waiting on you
+  senate inbox --commissions    All sponsored commissions
+  senate inbox --all            Also settled threads and idle seats
+  senate inbox --mark-read      List, then mark what was new as read
+  senate inbox close 12         Archive/close a settled thread
+  senate inbox --follow         Print what is addressed to you live"
+    )]
     Inbox {
+        #[command(subcommand)]
+        action: Option<InboxCmd>,
         /// The committee (default: the one `senate where` shows for this directory).
         #[arg(long, add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
+        /// Show only approvals, hosted terminal prompts, and Speaker desk items.
+        #[arg(long, conflicts_with_all = ["follow", "threads", "commissions"])]
+        approvals: bool,
+        /// Show only threads waiting on you.
+        #[arg(long, conflicts_with_all = ["follow", "approvals", "commissions"])]
+        threads: bool,
+        /// Show all sponsored commissions.
+        #[arg(long, conflicts_with_all = ["follow", "approvals", "threads"])]
+        commissions: bool,
         /// Also list threads whose last word is an answer (they wait on no
         /// one) and seated senators with nothing going on.
         #[arg(long, conflicts_with = "follow")]
@@ -3216,6 +3247,7 @@ fn launch(request: &Request, output: Output, attach: bool) -> anyhow::Result<()>
 async fn inbox(
     paths: &Paths,
     committee: Option<CommitteeId>,
+    filter: person::InboxViewFilter,
     all: bool,
     mark_read: bool,
     locale: Locale,
@@ -3244,11 +3276,57 @@ async fn inbox(
             .await
             .ok()
     };
-    let mut out = if verbose {
-        person::render_inbox(&threads, locale, mcp::ShowAll::Flag)
+    let approvals_reply: ipc::ApprovalsReply = daemon_call(paths, &Request::Approvals)
+        .await
+        .unwrap_or(ipc::ApprovalsReply {
+            approvals: Vec::new(),
+        });
+    let sessions_reply: ipc::SessionsReply = daemon_call(paths, &Request::Sessions)
+        .await
+        .unwrap_or_default();
+    let mut docket: DocketReply = daemon_call(
+        paths,
+        &Request::Docket {
+            session: SessionSelector::default(),
+            committee: Some(committee.clone()),
+        },
+    )
+    .await?;
+    let awaiting: usize = docket
+        .senates
+        .iter()
+        .flat_map(|senate| &senate.pages)
+        .map(|page| page.items.len())
+        .sum();
+    let idle = if all || docket.senates.is_empty() {
+        0
     } else {
-        person::render_named_inbox(&threads, locale, aliases.as_ref())
+        drop_idle_seats(&mut docket)
     };
+    let mut out = person::render_unified_inbox(
+        &threads,
+        &approvals_reply.approvals,
+        &sessions_reply.rows,
+        Some(&docket),
+        awaiting > 0,
+        filter,
+        all,
+        locale,
+        aliases.as_ref(),
+        verbose,
+    );
+    if matches!(
+        filter,
+        person::InboxViewFilter::All | person::InboxViewFilter::Approvals
+    ) && idle > 0
+        && awaiting > 0
+    {
+        out.push('\n');
+        out.push_str(&locale.pick(
+            format!("另有 {idle} 个不活跃席位；--all 会列出。"),
+            format!("{idle} inactive seat(s) hidden. Use --all to list them."),
+        ));
+    }
     if mark_read {
         let marks = person::unread_marks(&threads);
         if !marks.is_empty() {
@@ -3264,39 +3342,49 @@ async fn inbox(
         out.push('\n');
         out.push_str(&person::render_marked(marks.len(), locale));
     }
-    let mut docket: DocketReply = daemon_call(
-        paths,
-        &Request::Docket {
-            session: SessionSelector::default(),
-            committee: Some(committee.clone()),
-        },
-    )
-    .await?;
-    let awaiting: usize = docket
-        .senates
-        .iter()
-        .flat_map(|senate| &senate.pages)
-        .map(|page| page.items.len())
-        .sum();
-    if !docket.senates.is_empty() && !all && awaiting == 0 {
-        // The roster is available via `senate committees`.
-        out.push('\n');
-        out.push_str(locale.pick("没有等待 Speaker 的事项。", "Nothing awaits the Speaker."));
-    } else if !docket.senates.is_empty() {
-        let idle = if all { 0 } else { drop_idle_seats(&mut docket) };
-        out.push_str("\n\n");
-        out.push_str(&preside::render_docket(&docket, locale));
-        if idle > 0 {
-            out.push_str(&locale.pick(
-                format!("另有 {idle} 个不活跃席位；--all 会列出。\n"),
-                format!("{idle} inactive seat(s) hidden. Use --all to list them.\n"),
-            ));
-        }
-    }
     if !verbose {
         out = crate::format::display_bylines(&out, aliases.as_ref(), Some(&committee));
     }
     Ok(out)
+}
+
+async fn inbox_close(
+    paths: &Paths,
+    thread: u64,
+    committee: Option<CommitteeId>,
+    reason: Option<String>,
+    locale: Locale,
+) -> anyhow::Result<String> {
+    let committee = committee_here(committee).await?;
+    let locale = match daemon_call::<ipc::Pong>(paths, &Request::Ping).await {
+        Ok(pong) => pong.locale,
+        Err(_) => locale,
+    };
+    let mut status = senate_core::StatusPayload::new(senate_core::StatusState::Archived);
+    status.reason = reason;
+    let posted: Posted = daemon_call(
+        paths,
+        &Request::Task {
+            session: SessionSelector::default(),
+            thread: Seq(thread),
+            status,
+            id: Some(EventId::new()),
+            committee: Some(committee),
+            agent: None,
+            as_person: true,
+        },
+    )
+    .await?;
+    Ok(match locale {
+        Locale::Zh => format!(
+            "已关闭 {} 上的 thread {}（seq {}）。",
+            posted.committee, thread, posted.seq
+        ),
+        Locale::En => format!(
+            "Closed thread {} on {} (seq {}).",
+            thread, posted.committee, posted.seq
+        ),
+    })
 }
 
 /// Hide inactive seats while retaining the docket's open tasks.
@@ -4001,6 +4089,23 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Inbox {
+            action:
+                Some(InboxCmd::Close {
+                    thread,
+                    committee,
+                    reason,
+                }),
+            ..
+        } => {
+            let paths = Paths::from_env()?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let text =
+                runtime(false)?.block_on(inbox_close(&paths, thread, committee, reason, locale))?;
+            output.print(&text);
+            Ok(())
+        }
+        Cmd::Inbox {
+            action: None,
             committee,
             follow: true,
             global,
@@ -4014,15 +4119,29 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             })
         }
         Cmd::Inbox {
+            action: None,
             committee,
+            approvals,
+            threads,
+            commissions,
             all,
             mark_read,
             ..
         } => {
+            let filter = if approvals {
+                person::InboxViewFilter::Approvals
+            } else if threads {
+                person::InboxViewFilter::Threads
+            } else if commissions {
+                person::InboxViewFilter::Commissions
+            } else {
+                person::InboxViewFilter::All
+            };
             let paths = Paths::from_env()?;
             let locale = BridgeConfig::locale_at(&paths.config());
-            let text = runtime(false)?
-                .block_on(inbox(&paths, committee, all, mark_read, locale, verbose))?;
+            let text = runtime(false)?.block_on(inbox(
+                &paths, committee, filter, all, mark_read, locale, verbose,
+            ))?;
             output.print(&text);
             Ok(())
         }
@@ -5965,4 +6084,81 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
             "CLI authentication notice mismatch for {request:?}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inbox_supports_unified_filters_and_close_subcommand() {
+    let parsed = Cli::try_parse_from(["senate", "inbox"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Some(Cmd::Inbox {
+            action: None,
+            approvals: false,
+            threads: false,
+            commissions: false,
+            all: false,
+            ..
+        })
+    ));
+
+    let approvals = Cli::try_parse_from(["senate", "inbox", "--approvals"]).unwrap();
+    assert!(matches!(
+        approvals.command,
+        Some(Cmd::Inbox {
+            approvals: true,
+            threads: false,
+            commissions: false,
+            ..
+        })
+    ));
+
+    let threads = Cli::try_parse_from(["senate", "inbox", "--threads"]).unwrap();
+    assert!(matches!(
+        threads.command,
+        Some(Cmd::Inbox {
+            approvals: false,
+            threads: true,
+            commissions: false,
+            ..
+        })
+    ));
+
+    let commissions = Cli::try_parse_from(["senate", "inbox", "--commissions"]).unwrap();
+    assert!(matches!(
+        commissions.command,
+        Some(Cmd::Inbox {
+            approvals: false,
+            threads: false,
+            commissions: true,
+            ..
+        })
+    ));
+
+    // Filter flags are mutually exclusive and conflict with --follow.
+    assert!(Cli::try_parse_from(["senate", "inbox", "--approvals", "--threads"]).is_err());
+    assert!(Cli::try_parse_from(["senate", "inbox", "--commissions", "--follow"]).is_err());
+
+    let close =
+        Cli::try_parse_from(["senate", "inbox", "close", "42", "--committee", "payments"]).unwrap();
+    assert!(matches!(
+        close.command,
+        Some(Cmd::Inbox {
+            action: Some(InboxCmd::Close {
+                thread: 42,
+                committee: Some(_),
+                ..
+            }),
+            ..
+        })
+    ));
+
+    let archive_alias = Cli::try_parse_from(["senate", "inbox", "archive", "99"]).unwrap();
+    assert!(matches!(
+        archive_alias.command,
+        Some(Cmd::Inbox {
+            action: Some(InboxCmd::Close { thread: 99, .. }),
+            ..
+        })
+    ));
 }

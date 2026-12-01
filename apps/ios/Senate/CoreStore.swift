@@ -172,7 +172,7 @@ final class CoreStore {
                 secretarySeat = seat
                 Task { await refreshSecretary() }
             }
-            notifier?.setBadge(Int(s.counts.pending))
+            notifier?.setBadge(Int(s.inboxFeed.counts.actionableBadge))
         case let .approval(a): notifier?.approval(a)
         case let .person(note): notifier?.person(note)
         case let .prompt(session): notifier?.prompt(session)
@@ -317,36 +317,22 @@ final class CoreStore {
 }
 
 extension SessionLine {
-    /// Short display name under a committee, stripping `<committee>::` when present.
+    /// Short display name under a committee, stripping `<committee>::` via `senate-app-core`.
     nonisolated var shortName: String {
-        guard let committee, !committee.isEmpty else { return displayName }
-        let prefix = "\(committee)::"
-        if displayName.hasPrefix(prefix) {
-            return String(displayName.dropFirst(prefix.count))
-        }
-        return displayName
+        shortSessionName(displayName: displayName, committee: committee)
     }
 }
 
 extension AppState {
     /// Committees shown in the Committees tab/sidebar, hiding `excluding` (e.g. `office`)
-    /// and optionally hiding inactive committees/sessions.
+    /// and optionally hiding inactive committees/sessions via `senate-app-core`.
     nonisolated func visibleGroups(excluding hiddenCommittee: String, showInactive: Bool) -> [SessionGroup] {
-        groups.compactMap { group in
-            if group.committee == hiddenCommittee { return nil }
-            let filteredSessions = showInactive ? group.sessions : group.sessions.filter(\.active)
-            if !showInactive && !group.active && filteredSessions.isEmpty {
-                return nil
-            }
-            return SessionGroup(
-                committee: group.committee,
-                title: group.title,
-                waiting: group.waiting,
-                status: group.status,
-                active: group.active,
-                sessions: filteredSessions
-            )
-        }
+        visibleCommitteeGroups(
+            groups: groups,
+            secretaryCommittee: hiddenCommittee,
+            showInactive: showInactive,
+            query: nil
+        )
     }
 
     nonisolated var activeConferences: [ConferenceSummaryView] {

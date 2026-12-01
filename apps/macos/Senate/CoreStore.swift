@@ -514,10 +514,26 @@ final class CoreStore {
     }
 
     /// Committees shown in the sidebar: active committees excluding the
-    /// Secretary's underlying committee.
+    /// Secretary's underlying committee, powered by `senate-app-core`.
     var sidebarGroups: [SessionGroup] {
-        let hidden = secretaryCommittee
-        return shownGroups.filter { $0.committee != hidden }
+        visibleCommitteeGroups(
+            groups: state.groups,
+            secretaryCommittee: secretaryCommittee,
+            showInactive: showInactive,
+            query: query.isEmpty ? nil : query
+        )
+    }
+
+    /// Canonical prioritized, deduplicated unified Inbox projection from `senate-app-core`.
+    var inboxFeed: InboxFeed {
+        if agentFilter == nil && query.isEmpty {
+            return state.inboxFeed
+        }
+        return projectInboxFeed(
+            state: state,
+            agentFilter: agentFilter,
+            query: query.isEmpty ? nil : query
+        )
     }
 
     /// Active (or all, with Show inactive) conferences shown alongside
@@ -585,20 +601,12 @@ final class CoreStore {
         }
     }
 
-    /// Actionable commissions not already counted in `personThreads`.
-    var deduplicatedActionableCommissionsCount: Int {
-        let waitingKeys = Set(personThreads.map(\.key))
-        return state.commissions.filter {
-            $0.bucket != "in_progress" && !waitingKeys.contains("\($0.committee):\($0.root)")
-        }.count
-    }
-
     /// What waits in a section, for its badge: the merged Inbox count (all
     /// waiting prompts, approvals, docket, waiting threads, plus deduplicated
     /// actionable commissions), and section-specific counts.
     func count(_ section: Section) -> Int {
         switch section {
-        case .inbox: waitingCount + deduplicatedActionableCommissionsCount
+        case .inbox: Int(state.inboxFeed.counts.actionableBadge)
         case .commissions: state.commissions.filter { $0.bucket != "in_progress" }.count
         case .conferences: state.conferences.filter { $0.state != "adjourned" }.count
         case .approvals: approvalsCount
@@ -1242,6 +1250,20 @@ extension AppState {
         ),
         inbox: [],
         commissions: [],
+        inboxFeed: InboxFeed(
+            items: [],
+            commissions: [],
+            working: [],
+            counts: InboxCounts(
+                all: 0,
+                approvals: 0,
+                threads: 0,
+                commissions: 0,
+                deduplicatedCommissions: 0,
+                actionableBadge: 0,
+                working: 0
+            )
+        ),
         approvals: [],
         codex: [],
         docket: [],
@@ -1327,18 +1349,11 @@ extension SessionLine {
     /// `commons::main` when inside `commons`; falls back to `displayName` if
     /// there is no committee or no matching prefix).
     var shortDisplayName: String {
-        shortDisplayName(in: committee)
+        shortSessionName(displayName: displayName, committee: committee)
     }
 
     func shortDisplayName(in groupCommittee: String?) -> String {
-        guard let committee = groupCommittee ?? self.committee, !committee.isEmpty else {
-            return displayName
-        }
-        let prefix = "\(committee)::"
-        if displayName.hasPrefix(prefix), displayName.count > prefix.count {
-            return String(displayName.dropFirst(prefix.count))
-        }
-        return displayName
+        shortSessionName(displayName: displayName, committee: groupCommittee ?? committee)
     }
 }
 

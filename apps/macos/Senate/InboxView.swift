@@ -256,25 +256,20 @@ struct InboxView: View {
     }
 }
 
-/// Pure projection of `CoreStore` state for the merged `InboxView`:
-/// builds prioritized sections (`Approvals & Prompts` -> `Threads waiting on you`
-/// -> `My Commissions`), applies search & agent filters, and deduplicates
-/// threads appearing in both Waiting and Commissions in `All` mode.
+/// Pure projection of `CoreStore` state for the merged `InboxView`,
+/// backed directly by `senate-app-core`'s canonical `InboxFeed`
+/// (prioritized sections, deduplicated Waiting vs Commissions, invariant counts).
 struct InboxModel {
+    let feed: InboxFeed
     let prompts: [HostedSession]
     let approvals: [ApprovalRequest]
     let desk: [InboxThread]
     let docket: [DocketEntry]
     let threads: [InboxThread]
     let working: [InboxThread]
-    let allCommissions: [CommissionThread]
-    let deduplicatedCommissions: [CommissionThread]
     let commissions: [CommissionThread]
 
-    var approvalsCount: Int {
-        prompts.count + approvals.count + desk.count + docket.count
-    }
-
+    var approvalsCount: Int { Int(feed.counts.approvals) }
     var hasApprovals: Bool { approvalsCount > 0 }
 
     var threadGroups: [CommitteeWaiting] {
@@ -283,12 +278,10 @@ struct InboxModel {
             .sorted { ($0.items.first?.since ?? .now, $0.committee) < ($1.items.first?.since ?? .now, $1.committee) }
     }
 
-    var totalAllCount: Int {
-        approvalsCount + threads.count + deduplicatedCommissions.count
-    }
+    var totalAllCount: Int { Int(feed.counts.all) }
 
     var isAllEmpty: Bool {
-        !hasApprovals && threads.isEmpty && working.isEmpty && commissions.isEmpty
+        feed.counts.all == 0 && feed.counts.working == 0
     }
 
     func isSelectedEmpty(for filter: InboxView.Filter) -> Bool {
@@ -302,58 +295,59 @@ struct InboxModel {
 
     func headingCount(for filter: InboxView.Filter) -> Int {
         switch filter {
-        case .all: totalAllCount
-        case .approvals: approvalsCount
-        case .threads: threads.count
-        case .commissions: allCommissions.count
+        case .all: Int(feed.counts.all)
+        case .approvals: Int(feed.counts.approvals)
+        case .threads: Int(feed.counts.threads)
+        case .commissions: Int(feed.counts.commissions)
         }
     }
 
     func pillCount(for filter: InboxView.Filter) -> Int {
         switch filter {
-        case .all: totalAllCount
-        case .approvals: approvalsCount
-        case .threads: threads.count
-        case .commissions: allCommissions.count
+        case .all: Int(feed.counts.all)
+        case .approvals: Int(feed.counts.approvals)
+        case .threads: Int(feed.counts.threads)
+        case .commissions: Int(feed.counts.commissions)
         }
     }
 
     @MainActor
     static func build(store: CoreStore, filter: InboxView.Filter) -> InboxModel {
-        let q = store.query
-        let shownKeys = Set(store.inbox.map(\.key))
-
-        let prompts = store.prompts.filter { s in
-            q.isEmpty || [s.displayName, s.mention, s.committee ?? "", s.promptTool ?? "", s.runtime]
-                .contains { $0.localizedStandardContains(q) }
+        let feed = store.inboxFeed
+        let coreFilter: InboxFilter = switch filter {
+        case .all: .all
+        case .approvals: .approvals
+        case .threads: .threads
+        case .commissions: .commissions
         }
-        let approvals = store.state.approvals.filter { a in
-            q.isEmpty || [a.summary, a.command ?? "", a.cwd ?? "", a.reason ?? "", a.thread]
-                .contains { $0.localizedStandardContains(q) }
-        }
-        let desk = store.deskThreads.filter { shownKeys.contains($0.key) }
-        let docket = store.docketEntries.filter { d in
-            q.isEmpty || [d.body, d.why, d.committee, d.by, String(d.seq)]
-                .contains { $0.localizedStandardContains(q) }
-        }
+        let items = filterInboxItems(feed: feed, filter: coreFilter)
 
-        let threads = store.inboxThreads.filter { shownKeys.contains($0.key) }
-        let working = store.agentThreads.filter { shownKeys.contains($0.key) }
+        var prompts: [HostedSession] = []
+        var approvals: [ApprovalRequest] = []
+        var desk: [InboxThread] = []
+        var docket: [DocketEntry] = []
+        var threads: [InboxThread] = []
+        var commissions: [CommissionThread] = []
 
-        let allCommissions = store.state.commissions.filter { $0.matchesQuery(q) }
-        let waitingKeys = Set(desk.map(\.key) + threads.map(\.key))
-        let deduplicatedCommissions = allCommissions.filter { !waitingKeys.contains($0.commissionKey) }
-        let commissions = filter == .all ? deduplicatedCommissions : allCommissions
+        for item in items {
+            switch item.payload {
+            case let .prompt(session): prompts.append(session)
+            case let .approval(approval): approvals.append(approval)
+            case let .deskThread(thread): desk.append(thread)
+            case let .docket(_, entry): docket.append(entry)
+            case let .waitingThread(thread): threads.append(thread)
+            case let .commission(commission): commissions.append(commission)
+            }
+        }
 
         return InboxModel(
+            feed: feed,
             prompts: prompts,
             approvals: approvals,
             desk: desk,
             docket: docket,
             threads: threads,
-            working: working,
-            allCommissions: allCommissions,
-            deduplicatedCommissions: deduplicatedCommissions,
+            working: feed.working,
             commissions: commissions
         )
     }

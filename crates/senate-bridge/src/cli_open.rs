@@ -51,9 +51,9 @@ fn canonical(target: &str) -> anyhow::Result<AppLink> {
         anyhow::anyhow!(
             "not a Senate app link or route: {target}\n\
              Try a link such as senate://open/v1/inbox, or a route such as \
-             committee/<name>, thread/<committee>/<seq>, session/<committee>::<alias>, \
-             senator/<name>, desk, desk/<committee>/<seq>, approvals, inbox, history, \
-             history/<session-id> or profile."
+             inbox, approvals, desk, desk/<committee>/<seq>, committee/<name>, \
+             thread/<committee>/<seq>, session/<committee>::<alias>, \
+             conference/<id>, senator/<name>, history, history/<session-id> or profile."
         )
     })
 }
@@ -89,14 +89,15 @@ fn routes() -> Vec<CompletionCandidate> {
         "inbox",
         "approvals",
         "desk",
-        "history",
-        "profile",
         "committee/",
         "thread/",
         "session/",
+        "conference/",
         "senator/",
         "desk/",
+        "history",
         "history/",
+        "profile",
     ];
     words
         .into_iter()

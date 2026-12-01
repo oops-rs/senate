@@ -61,7 +61,8 @@ pub mod tree;
 pub use app_link::{AppLinkRoute, AppRoute, parse_app_link};
 pub use ffi::{
     AppCore, ApprovalDecision, CoreError, CoreListener, MentionKind, TerminalCommand, TextPart,
-    TimelineListener, split_mentions,
+    TimelineListener, filter_inbox_items, is_secretary_committee, non_secretary_committees,
+    project_inbox_feed, short_session_name, split_mentions, visible_committee_groups,
 };
 pub use reads::{
     ConferenceDetailView, DeskAction, DeskChoice, DeskItemView, DeskOutcomeKind, DeskOutcomeView,
@@ -75,12 +76,13 @@ pub use state::{
     AgentInfo, AppState, ApprovalRequest, ArtifactItem, ChairLine, ChildLine, ChildSeatLine,
     CodexThreadInfo, CommissionThread, CommitteeLine, ConferenceActionItemView,
     ConferenceReportView, ConferenceSeatView, ConferenceSummaryView, Counts, DocketCommittee,
-    DocketEntry, DocketSenate, HostedSession, InboxThread, LinkedDownstreamView, MenuState,
-    RosterCommittee, RosterMember, SeatLine, SenateInfo,
+    DocketEntry, DocketSenate, HostedSession, InboxCategory, InboxCounts, InboxFeed, InboxFilter,
+    InboxItem, InboxItemPayload, InboxThread, LinkedDownstreamView, MenuState, RosterCommittee,
+    RosterMember, SeatLine, SenateInfo,
 };
 pub use timeline::{
     EntryBody, SenateLine, TimelineDelta, TimelineEntry, TimelinePage, TodoLine, ToolCall,
 };
-pub use tree::{SessionGroup, SessionLine, SessionStatus};
+pub use tree::{DEFAULT_SECRETARY_COMMITTEE, SessionGroup, SessionLine, SessionStatus};
 
 uniffi::setup_scaffolding!();
