@@ -504,7 +504,7 @@ jobs:
       - name: Commit and push updated formula
         if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
         run: |
-          if git -C tap diff --quiet -- Formula; then
+          if [ -z "$(git -C tap status --porcelain -- Formula)" ]; then
             echo "senate formula already up to date"
             exit 0
           fi
