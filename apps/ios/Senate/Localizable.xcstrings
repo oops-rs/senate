@@ -51,6 +51,16 @@
         }
       }
     },
+    "%u active": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%u 位活跃"
+          }
+        }
+      }
+    },
     "%u waiting": {
       "localizations": {
         "zh-Hans": {
@@ -91,6 +101,36 @@
         }
       }
     },
+    "Account": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "账户"
+          }
+        }
+      }
+    },
+    "Account & Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "账户与设置"
+          }
+        }
+      }
+    },
+    "Active members": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活跃成员"
+          }
+        }
+      }
+    },
     "Address": {
       "localizations": {
         "zh-Hans": {
@@ -107,6 +147,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "代理无需已授予的授权即可执行。仅限 Speaker。"
+          }
+        }
+      }
+    },
+    "All": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部"
           }
         }
       }
@@ -211,6 +261,36 @@
         }
       }
     },
+    "Approvals & Prompts": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "审批与提示"
+          }
+        }
+      }
+    },
+    "Archived": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档"
+          }
+        }
+      }
+    },
+    "As %@, in %@; your first message starts it": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以 %1$@ 的身份，在 %2$@；你的第一条消息会启动它"
+          }
+        }
+      }
+    },
     "Ask": {
       "localizations": {
         "zh-Hans": {
@@ -281,12 +361,42 @@
         }
       }
     },
+    "Branch": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分支"
+          }
+        }
+      }
+    },
     "Cancel": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "取消"
+          }
+        }
+      }
+    },
+    "Chair": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主席"
+          }
+        }
+      }
+    },
+    "Chair: %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主席：%@"
           }
         }
       }
@@ -401,12 +511,42 @@
         }
       }
     },
+    "Convener": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "召集人"
+          }
+        }
+      }
+    },
     "Copy": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "复制"
+          }
+        }
+      }
+    },
+    "Copy session ID": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制会话 ID"
+          }
+        }
+      }
+    },
+    "Copy thread ref": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制议题引用"
           }
         }
       }
@@ -437,6 +577,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "办公桌事项"
+          }
+        }
+      }
+    },
+    "Directory": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目录"
           }
         }
       }
@@ -531,6 +681,16 @@
         }
       }
     },
+    "Grant until": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权有效期至"
+          }
+        }
+      }
+    },
     "Grant until %@": {
       "localizations": {
         "zh-Hans": {
@@ -547,6 +707,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "方式"
+          }
+        }
+      }
+    },
+    "ID": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ID"
           }
         }
       }
@@ -571,6 +741,16 @@
         }
       }
     },
+    "Info": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "详情"
+          }
+        }
+      }
+    },
     "Key": {
       "localizations": {
         "zh-Hans": {
@@ -587,6 +767,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "类型"
+          }
+        }
+      }
+    },
+    "Last activity": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近活动"
           }
         }
       }
@@ -631,6 +821,26 @@
         }
       }
     },
+    "Manage Macs": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理 Mac"
+          }
+        }
+      }
+    },
+    "Members": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成员"
+          }
+        }
+      }
+    },
     "Mention": {
       "localizations": {
         "zh-Hans": {
@@ -661,6 +871,16 @@
         }
       }
     },
+    "My Commissions": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我的委派"
+          }
+        }
+      }
+    },
     "Name (alias)": {
       "localizations": {
         "zh-Hans": {
@@ -677,6 +897,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "新会话"
+          }
+        }
+      }
+    },
+    "Next": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一步"
           }
         }
       }
@@ -707,6 +937,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "此网络上没有开启远程访问的 Mac。"
+          }
+        }
+      }
+    },
+    "No active committees": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无活跃委员会"
           }
         }
       }
@@ -747,6 +987,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有可显示的对话"
+          }
+        }
+      }
+    },
+    "No threads in this committee.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该委员会暂无议题。"
+          }
+        }
+      }
+    },
+    "No threads waiting.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无等待中的议题。"
           }
         }
       }
@@ -901,6 +1161,36 @@
         }
       }
     },
+    "Pending": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待处理"
+          }
+        }
+      }
+    },
+    "Person": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成员"
+          }
+        }
+      }
+    },
+    "Phase": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "阶段"
+          }
+        }
+      }
+    },
     "Post": {
       "localizations": {
         "zh-Hans": {
@@ -937,6 +1227,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "最近的目录"
+          }
+        }
+      }
+    },
+    "Reconnect": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新连接"
           }
         }
       }
@@ -1001,6 +1301,16 @@
         }
       }
     },
+    "Round": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "轮次"
+          }
+        }
+      }
+    },
     "Runtime": {
       "localizations": {
         "zh-Hans": {
@@ -1051,6 +1361,26 @@
         }
       }
     },
+    "Seats": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "席位"
+          }
+        }
+      }
+    },
+    "Secretary": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "秘书"
+          }
+        }
+      }
+    },
     "Senate cannot read this session's transcript.": {
       "localizations": {
         "zh-Hans": {
@@ -1071,6 +1401,16 @@
         }
       }
     },
+    "Session ID": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话 ID"
+          }
+        }
+      }
+    },
     "Sessions": {
       "localizations": {
         "zh-Hans": {
@@ -1081,12 +1421,32 @@
         }
       }
     },
+    "Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置"
+          }
+        }
+      }
+    },
     "Show earlier": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "显示更早的"
+          }
+        }
+      }
+    },
+    "Show inactive sessions & committees": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示非活跃会话与委员会"
           }
         }
       }
@@ -1107,6 +1467,56 @@
           "stringUnit": {
             "state": "translated",
             "value": "开始"
+          }
+        }
+      }
+    },
+    "Start a session or enable inactive items in Settings.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发起一个会话，或在设置中开启显示非活跃项。"
+          }
+        }
+      }
+    },
+    "Start your secretary": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动你的秘书"
+          }
+        }
+      }
+    },
+    "Starting the secretary requires the Speaker grant (--app-speaker).": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动秘书需要议长授权（--app-speaker）。"
+          }
+        }
+      }
+    },
+    "Starting your secretary…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启动你的秘书…"
+          }
+        }
+      }
+    },
+    "State": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "状态"
           }
         }
       }
@@ -1201,6 +1611,16 @@
         }
       }
     },
+    "The seat office::secretary has no session on this machine: it is someone else's, or it runs on another Mac.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "office::secretary 这个席位在本机上没有会话：它属于别人，或在另一台 Mac 上运行。"
+          }
+        }
+      }
+    },
     "The terminal closed.": {
       "localizations": {
         "zh-Hans": {
@@ -1217,6 +1637,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "思考"
+          }
+        }
+      }
+    },
+    "This conference is adjourned.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此会议已休会。"
           }
         }
       }
@@ -1301,6 +1731,16 @@
         }
       }
     },
+    "Threads": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "议题"
+          }
+        }
+      }
+    },
     "To": {
       "localizations": {
         "zh-Hans": {
@@ -1351,6 +1791,16 @@
         }
       }
     },
+    "Waiting Threads": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待中的议题"
+          }
+        }
+      }
+    },
     "Waiting at a prompt": {
       "localizations": {
         "zh-Hans": {
@@ -1381,12 +1831,82 @@
         }
       }
     },
+    "What are you working on?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在做什么？"
+          }
+        }
+      }
+    },
     "Where": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "位置"
+          }
+        }
+      }
+    },
+    "Write a message first.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先输入消息。"
+          }
+        }
+      }
+    },
+    "Your secretary is paused. Your next message resumes it where it was.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的秘书已暂停。你的下一条消息会让它从原处继续。"
+          }
+        }
+      }
+    },
+    "Your secretary isn't running yet. Tell it what you're working on and it starts: it opens a committee for each project, gives each chair a brief, and follows up through the chairs.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的秘书还没有运行。告诉它你在做什么，它就会启动：为每个项目开一个委员会，给每位主席一份简报，并通过主席跟进。"
+          }
+        }
+      }
+    },
+    "Your secretary started, but its session hasn't appeared here yet. Try again in a moment.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的秘书已启动，但它的会话还没有出现在这里。请稍后再试。"
+          }
+        }
+      }
+    },
+    "Your secretary was stopped on purpose, so a message won't start it. Restore it to talk to it again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的秘书是被有意停止的，所以消息不会启动它。恢复它就能再次和它说话。"
+          }
+        }
+      }
+    },
+    "Your secretary's terminal ended (a restart, perhaps). Your next message brings it back.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的秘书的终端已结束（也许是因为重启）。你的下一条消息会让它恢复。"
           }
         }
       }

@@ -1,59 +1,16 @@
 import SenateCore
 import SwiftUI
 
-/// The sessions by committee: who works, who waits for the person, who is
-/// paused or stopped. A session opens to its conversation.
-struct SessionsView: View {
-    @Environment(CoreStore.self) private var store
-    @Environment(Router.self) private var router
-    @State private var spawning = false
-
-    var body: some View {
-        @Bindable var router = router
-        Group {
-            if let state = store.state, state.online {
-                List {
-                    ForEach(state.groups.filter { !$0.sessions.isEmpty }, id: \.title) { group in
-                        Section {
-                            ForEach(group.sessions, id: \.sessionId) { line in
-                                NavigationLink(value: line.sessionId) { SessionRow(line: line) }
-                            }
-                        } header: {
-                            HStack {
-                                Text(group.title)
-                                Spacer()
-                                if group.waiting > 0 { Tag(String(localized: "\(group.waiting) waiting"), tint: .orange) }
-                            }
-                        }
-                    }
-                }
-                .refreshable { store.refresh() }
-            } else {
-                OfflineNotice()
-            }
-        }
-        .navigationTitle(String(localized: "Sessions"))
-        .navigationDestination(for: String.self) { SessionDetailView(sessionId: $0) }
-        .navigationDestination(item: $router.session) { SessionDetailView(sessionId: $0) }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button(String(localized: "New session"), systemImage: "plus") { spawning = true }
-                    .disabled(!store.canControl || !store.online)
-            }
-        }
-        .sheet(isPresented: $spawning) { NavigationStack { SpawnView() } }
-    }
-}
-
 struct SessionRow: View {
     let line: SessionLine
+    var shortName = false
 
     var body: some View {
         HStack(spacing: 10) {
             StatusDot(status: line.status)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Text(line.displayName).font(.headline)
+                    Text(shortName ? line.shortName : line.displayName).font(.headline)
                     if line.chair { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow) }
                     if line.unread > 0 { Tag("\(line.unread)", tint: .blue) }
                 }
@@ -96,21 +53,36 @@ struct StatusDot: View {
     }
 }
 
-/// A session's conversation, a composer to say or ask something, and its
-/// lifecycle and terminal.
+/// A session's conversation, compact header, info popover, and composer.
 struct SessionDetailView: View {
+    let sessionId: String
+
+    var body: some View {
+        SessionDetailBody(sessionId: sessionId)
+    }
+}
+
+/// Shared session conversation body used by both `SessionDetailView` and `SecretaryView`.
+struct SessionDetailBody: View {
     @Environment(CoreStore.self) private var store
     @Environment(Router.self) private var router
     let sessionId: String
+    var titleOverride: String? = nil
+    var showsProfileButton = false
 
     @State private var timeline = TimelineModel()
     @State private var text = ""
     @State private var asking = false
     @State private var terminal: TerminalMode?
     @State private var mentions = false
+    @State private var showInfo = false
 
     private var line: SessionLine? {
         store.state?.groups.lazy.flatMap(\.sessions).first { $0.sessionId == sessionId }
+    }
+
+    private var shownTitle: String {
+        titleOverride ?? line?.shortName ?? ""
     }
 
     var body: some View {
@@ -118,8 +90,11 @@ struct SessionDetailView: View {
             .ignoresSafeArea(edges: .bottom)
             .overlay {
                 if let why = timeline.unavailable {
-                    ContentUnavailableView(String(localized: "No conversation to show"), systemImage: "text.bubble",
-                                           description: Text(why.isEmpty ? String(localized: "Senate cannot read this session's transcript.") : why))
+                    ContentUnavailableView(
+                        String(localized: "No conversation to show"),
+                        systemImage: "text.bubble",
+                        description: Text(why.isEmpty ? String(localized: "Senate cannot read this session's transcript.") : why)
+                    )
                 }
             }
             .safeAreaInset(edge: .top) {
@@ -138,8 +113,13 @@ struct SessionDetailView: View {
                     .pickerStyle(.segmented)
                     .padding(.horizontal)
                     .padding(.top, 6)
-                    Composer(text: $text, placeholder: asking ? String(localized: "Ask \(line?.displayName ?? "")")
-                        : String(localized: "Say to \(line?.displayName ?? "")"), canSend: store.canControl) {
+                    Composer(
+                        text: $text,
+                        placeholder: asking
+                            ? String(localized: "Ask \(shownTitle)")
+                            : String(localized: "Say to \(shownTitle)"),
+                        canSend: store.canControl
+                    ) {
                         let body = text
                         let question = asking
                         let ok = await store.control("say") { core in
@@ -151,7 +131,7 @@ struct SessionDetailView: View {
                 }
                 .background(.bar)
             }
-            .navigationTitle(line?.displayName ?? "")
+            .navigationTitle(shownTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
             .task(id: sessionId) {
@@ -166,7 +146,7 @@ struct SessionDetailView: View {
                 }
             }
             .sheet(item: $terminal) { mode in
-                TerminalSheet(sessionId: sessionId, title: line?.displayName ?? "", mode: mode)
+                TerminalSheet(sessionId: sessionId, title: shownTitle, mode: mode)
             }
             .sheet(isPresented: $mentions) {
                 MentionPicker { mention in
@@ -178,7 +158,39 @@ struct SessionDetailView: View {
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
+        if showsProfileButton {
+            ToolbarItem(placement: .topBarLeading) {
+                ProfileAvatarButton()
+            }
+        }
+        ToolbarItem(placement: .principal) {
+            VStack(spacing: 1) {
+                HStack(spacing: 5) {
+                    if let line { StatusDot(status: line.status) }
+                    Text(shownTitle).font(.headline).lineLimit(1)
+                    if line?.chair == true {
+                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
+                    }
+                }
+                if let line {
+                    HStack(spacing: 4) {
+                        if let committee = line.committee, titleOverride == nil {
+                            Text(committee).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            Text("·").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Text(line.statusLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            }
+        }
         ToolbarItemGroup(placement: .primaryAction) {
+            if let line {
+                Button(String(localized: "Info"), systemImage: "info.circle") { showInfo = true }
+                    .popover(isPresented: $showInfo) {
+                        SessionInfoPopover(line: line)
+                            .presentationCompactAdaptation(.popover)
+                    }
+            }
             Button(String(localized: "Mention"), systemImage: "at") { mentions = true }
             Menu {
                 if let hosted = line?.hosted {
@@ -220,6 +232,51 @@ struct SessionDetailView: View {
     }
 }
 
+/// Lower-frequency session metadata shown on demand in an info popover.
+private struct SessionInfoPopover: View {
+    let line: SessionLine
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                StatusDot(status: line.status)
+                Text(line.displayName).font(.headline)
+            }
+            if let title = line.title, !title.isEmpty {
+                Text(title).font(.subheadline).foregroundStyle(.secondary)
+            }
+            if let warning = line.hosted?.hostWarning {
+                Text(warning).font(.caption).foregroundStyle(.orange)
+            }
+            Divider()
+            LabeledContent(String(localized: "Directory"), value: line.dir)
+                .font(.caption.monospaced())
+            if let branch = line.branch {
+                LabeledContent(String(localized: "Branch"), value: branch)
+                    .font(.caption.monospaced())
+            }
+            let runtimeModel = [line.runtime, line.model].compactMap { $0 }.joined(separator: " · ")
+            LabeledContent(String(localized: "Runtime"), value: runtimeModel)
+                .font(.caption.monospaced())
+            if let committee = line.committee {
+                LabeledContent(String(localized: "Committee"), value: committee)
+                    .font(.caption.monospaced())
+            }
+            LabeledContent(String(localized: "Session ID"), value: line.sessionId)
+                .font(.caption.monospaced())
+            LabeledContent(String(localized: "Last activity"), value: line.lastActivity.formatted(date: .omitted, time: .shortened))
+                .font(.caption)
+            Divider()
+            Button(String(localized: "Copy session ID"), systemImage: "doc.on.doc") {
+                UIPasteboard.general.string = line.sessionId
+            }
+            .font(.subheadline)
+        }
+        .padding()
+        .frame(minWidth: 260, maxWidth: 340)
+    }
+}
+
 /// Who can be mentioned: the senators on the session's committee, the
 /// Speaker, the committee.
 struct MentionPicker: View {
@@ -236,7 +293,7 @@ struct MentionPicker: View {
                             Button {
                                 pick(line.mention)
                             } label: {
-                                LabeledContent(line.displayName, value: line.mention)
+                                LabeledContent(line.shortName, value: line.mention)
                             }
                         }
                     }
@@ -257,6 +314,7 @@ struct MentionPicker: View {
 struct SpawnView: View {
     @Environment(CoreStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    var initialCommittee: String? = nil
 
     @State private var profiles: [LaunchProfileView] = []
     @State private var profile = ""
@@ -268,7 +326,9 @@ struct SpawnView: View {
     @State private var starting = false
 
     private var committees: [String] {
-        Array(Set((store.state?.groups ?? []).compactMap(\.committee))).sorted()
+        let all = Array(Set((store.state?.groups ?? []).compactMap(\.committee))).sorted()
+        let nonOffice = all.filter { $0 != store.secretaryCommittee }
+        return nonOffice.isEmpty ? all : nonOffice
     }
 
     private var directories: [String] {
@@ -331,7 +391,7 @@ struct SpawnView: View {
             }
         }
         .task {
-            if committee.isEmpty { committee = committees.first ?? "" }
+            if committee.isEmpty { committee = initialCommittee ?? committees.first ?? "" }
             if cwd.isEmpty { cwd = directories.first ?? "" }
             if let core = store.core { profiles = (try? await core.launchProfiles()) ?? [] }
         }

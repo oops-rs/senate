@@ -1,67 +1,36 @@
 import SenateCore
 import SwiftUI
 
-/// The Speaker's docket: what waits at the desk, by Senate and committee.
-/// An item opens to its decision: forward, forward and authorize, refuse,
-/// answer as the Speaker, or close; each a Speaker-level act behind Face ID.
-struct DocketView: View {
-    @Environment(CoreStore.self) private var store
-
-    var body: some View {
-        Group {
-            if let state = store.state, state.online {
-                List {
-                    if state.docket.isEmpty {
-                        Text("The desk is clear.").foregroundStyle(.secondary)
-                    }
-                    ForEach(state.docket, id: \.senate) { senate in
-                        ForEach(senate.committees, id: \.committee) { committee in
-                            Section("\(senate.title) · \(committee.committee)") {
-                                ForEach(committee.items, id: \.seq) { item in
-                                    NavigationLink(value: DeskRef(committee: item.committee, seq: item.seq)) {
-                                        DocketRow(item: item)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .refreshable { store.refresh() }
-            } else {
-                OfflineNotice()
-            }
-        }
-        .navigationTitle(String(localized: "Docket"))
-        .navigationDestination(for: DeskRef.self) { DeskItemDetail(ref: $0) }
-    }
-}
-
-struct DeskRef: Hashable {
-    let committee: String
-    let seq: UInt64
-}
-
 struct DocketRow: View {
     let item: DocketEntry
+    var senateTitle: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(item.kindLabel).font(.caption.weight(.semibold))
-                Text(MentionText.plain(item.by, committee: item.committee)).font(.caption)
+            HStack(spacing: 6) {
+                Tag(item.kindLabel, tint: .purple)
+                Text(item.committee).font(.caption2.monospaced())
+                if let senateTitle, !senateTitle.isEmpty {
+                    Text("· \(senateTitle)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
                 Spacer()
                 Text(item.since, style: .relative).font(.caption2).foregroundStyle(.secondary)
             }
             Text(MentionText.plain(item.body, committee: item.committee)).lineLimit(3)
-            Text(item.why).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            Text(MentionText.plain(item.why, committee: item.committee))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
         }
+        .padding(.vertical, 2)
     }
 }
 
+/// One item on the Speaker's desk: forward, forward and authorize, refuse,
+/// answer as the Speaker, or close; each a Speaker-level act behind Face ID.
 struct DeskItemDetail: View {
     @Environment(CoreStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
-    let ref: DeskRef
+    let ref: Router.DeskRef
 
     @State private var item: DeskItemView?
     @State private var problem: String?

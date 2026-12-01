@@ -40,20 +40,37 @@ final class CoreStore {
     /// An action running, by what it is about (a button shows progress).
     private(set) var busy: Set<String> = []
 
+    /// Whether inactive committees, stopped sessions, and adjourned conferences are shown.
+    var showInactive: Bool {
+        didSet { defaults.set(showInactive, forKey: Self.showInactiveKey) }
+    }
+    private static let showInactiveKey = "showInactive"
+
+    // MARK: Default Secretary
+    private(set) var secretary: SecretaryView?
+    private(set) var secretaryStarting = false
+    private(set) var secretaryError: String?
+    var secretaryDraft = ""
+    @ObservationIgnored private var secretarySeat = ""
+
     @ObservationIgnored private(set) var core: (any AppCoreProtocol)?
     @ObservationIgnored private var events: Task<Void, Never>?
     @ObservationIgnored private let makeCore: MakeCore
     @ObservationIgnored private let verifyUser: VerifyUser
+    @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored let notifier: Notifier?
 
     init(
         makeCore: @escaping MakeCore = CoreStore.remoteCore,
         verifyUser: @escaping VerifyUser = { try await BiometricAuth.verify(reason: $0) },
-        notifier: Notifier? = Notifier()
+        notifier: Notifier? = Notifier(),
+        defaults: UserDefaults = .standard
     ) {
         self.makeCore = makeCore
         self.verifyUser = verifyUser
         self.notifier = notifier
+        self.defaults = defaults
+        self.showInactive = defaults.bool(forKey: Self.showInactiveKey)
     }
 
     nonisolated static func remoteCore(_ machine: Machine) throws -> any AppCoreProtocol {
@@ -67,6 +84,32 @@ final class CoreStore {
     var canSpeak: Bool { machine?.scopes.appSpeaker ?? false }
     var canWatch: Bool { machine?.scopes.watch ?? false }
     var canAttach: Bool { machine?.scopes.attach ?? false }
+
+    /// The committee hosting the default secretary (`office` by default), hidden from Committees.
+    var secretaryCommittee: String { secretary?.committee ?? "office" }
+    var secretaryAlias: String { secretary?.alias ?? "secretary" }
+
+    /// The secretary's active session on the paired Mac, if seated.
+    var secretarySession: SessionLine? {
+        guard let state else { return nil }
+        return secretaryLine(in: state)
+    }
+
+    private func secretaryLine(in state: AppState) -> SessionLine? {
+        guard secretary?.state != .elsewhere else { return nil }
+        let committee = secretaryCommittee
+        let alias = secretaryAlias
+        for group in state.groups where group.committee == committee {
+            if let line = group.sessions.first(where: { line in
+                (secretary?.senator.map { line.mention.contains($0) } ?? false)
+                    || line.shortName == alias
+                    || line.displayName == alias
+            }) {
+                return line
+            }
+        }
+        return nil
+    }
 
     // MARK: Connection
 
@@ -100,6 +143,10 @@ final class CoreStore {
         state = nil
         machine = nil
         busy = []
+        secretary = nil
+        secretaryStarting = false
+        secretaryError = nil
+        secretarySeat = ""
     }
 
     /// Back in front: the connection may have died without a word while
@@ -120,11 +167,89 @@ final class CoreStore {
         switch event {
         case let .state(s):
             state = s
+            let seat = secretaryLine(in: s).map { "\($0.sessionId) \($0.status)" } ?? "none"
+            if s.online, seat != secretarySeat || secretary == nil {
+                secretarySeat = seat
+                Task { await refreshSecretary() }
+            }
             notifier?.setBadge(Int(s.counts.pending))
         case let .approval(a): notifier?.approval(a)
         case let .person(note): notifier?.person(note)
         case let .prompt(session): notifier?.prompt(session)
         }
+    }
+
+    // MARK: Secretary
+
+    func refreshSecretary() async {
+        guard let core, online else { return }
+        if let read = try? await core.defaultSecretary() {
+            secretary = read
+        }
+    }
+
+    /// Ask the secretary what the person wrote: starts or resumes it first if not running,
+    /// waits briefly for its session to appear, then sends the note.
+    /// Starting via `ensureSecretary` requires Speaker authorization on remote iOS.
+    func askSecretary() async {
+        let body = secretaryDraft
+        guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            banner = String(localized: "Write a message first.")
+            return
+        }
+        guard core != nil else {
+            banner = String(localized: "Not connected to a Mac.")
+            return
+        }
+        secretaryError = nil
+        if secretary?.state != .running || secretarySession == nil {
+            secretaryStarting = true
+            defer { secretaryStarting = false }
+            if let hosted = secretarySession?.hosted, hosted.paused {
+                let ok = await control("secretary") { try await $0.resumeSession(label: hosted.label) }
+                if !ok {
+                    await refreshSecretary()
+                    return
+                }
+            } else {
+                var started: SecretaryView?
+                let ok = await speaker("secretary", reason: String(localized: "Start your secretary")) { core in
+                    started = try await core.ensureSecretary(userVerified: true)
+                }
+                if let started { secretary = started }
+                if !ok {
+                    secretaryError = banner
+                    await refreshSecretary()
+                    return
+                }
+            }
+            for _ in 0..<150 where secretarySession == nil {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        guard let line = secretarySession else {
+            secretaryError = String(localized: "Your secretary started, but its session hasn't appeared here yet. Try again in a moment.")
+            return
+        }
+        let ok = await control("say:\(line.sessionId)") { core in
+            _ = try await core.say(sessionId: line.sessionId, body: body)
+        }
+        if ok {
+            secretaryDraft = ""
+            await refreshSecretary()
+        }
+    }
+
+    /// Bring back a secretary stopped on purpose.
+    func restoreSecretary() async {
+        secretaryError = nil
+        if let hosted = secretarySession?.hosted {
+            await control("session:\(hosted.label)") { try await $0.restoreSession(label: hosted.label) }
+        } else {
+            let label = "\(secretaryCommittee)::\(secretaryAlias)"
+            await control("session:\(label)") { try await $0.restoreSession(label: label) }
+        }
+        await refreshSecretary()
     }
 
     // MARK: Actions
@@ -188,5 +313,47 @@ final class CoreStore {
             }
         }
         return error.localizedDescription
+    }
+}
+
+extension SessionLine {
+    /// Short display name under a committee, stripping `<committee>::` when present.
+    nonisolated var shortName: String {
+        guard let committee, !committee.isEmpty else { return displayName }
+        let prefix = "\(committee)::"
+        if displayName.hasPrefix(prefix) {
+            return String(displayName.dropFirst(prefix.count))
+        }
+        return displayName
+    }
+}
+
+extension AppState {
+    /// Committees shown in the Committees tab/sidebar, hiding `excluding` (e.g. `office`)
+    /// and optionally hiding inactive committees/sessions.
+    nonisolated func visibleGroups(excluding hiddenCommittee: String, showInactive: Bool) -> [SessionGroup] {
+        groups.compactMap { group in
+            if group.committee == hiddenCommittee { return nil }
+            let filteredSessions = showInactive ? group.sessions : group.sessions.filter(\.active)
+            if !showInactive && !group.active && filteredSessions.isEmpty {
+                return nil
+            }
+            return SessionGroup(
+                committee: group.committee,
+                title: group.title,
+                waiting: group.waiting,
+                status: group.status,
+                active: group.active,
+                sessions: filteredSessions
+            )
+        }
+    }
+
+    nonisolated var activeConferences: [ConferenceSummaryView] {
+        conferences.filter { $0.state != "adjourned" }
+    }
+
+    nonisolated var adjournedConferences: [ConferenceSummaryView] {
+        conferences.filter { $0.state == "adjourned" }
     }
 }
