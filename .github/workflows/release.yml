@@ -397,11 +397,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          args=()
-          if [ "${NOTARIZE:-0}" != "1" ]; then
-            args+=(--no-notarize)
+          if [ "${NOTARIZE:-0}" = "1" ]; then
+            SENATE_SIGN_IDENTITY="$SIGN_IDENTITY" apps/macos/scripts/release.sh
+          else
+            SENATE_SIGN_IDENTITY="$SIGN_IDENTITY" apps/macos/scripts/release.sh --no-notarize
           fi
-          SENATE_SIGN_IDENTITY="$SIGN_IDENTITY" apps/macos/scripts/release.sh "${args[@]}"
           version="${TAG#v}"
           dmg="apps/macos/build/release/Senate-${version}.dmg"
           mkdir -p dist
