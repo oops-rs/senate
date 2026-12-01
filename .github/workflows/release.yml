@@ -330,6 +330,18 @@ jobs:
         if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
         run: brew install xcodegen
 
+      - name: Select Xcode 26
+        if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | grep -E 'Xcode_26\.[0-9]+(\.[0-9]+)?\.app$' | python3 -c 'import sys,re; lines=[l.strip() for l in sys.stdin if l.strip()]; lines.sort(key=lambda s: [int(x) for x in re.findall(r"\d+", s)]); print(lines[-1] if lines else "")' || true)"
+          if [ -n "$xcode" ]; then
+            sudo xcode-select -s "$xcode/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
       - name: Import macOS signing certificate and notary profile
         if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
         shell: bash
