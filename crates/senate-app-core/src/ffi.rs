@@ -216,6 +216,79 @@ pub fn mention_names_version() -> u64 {
     names::version()
 }
 
+/// Canonical short session name inside a committee section (e.g. `main`
+/// instead of `commons::main` when inside `commons`; falls back to
+/// `display_name` when committee-less or when no matching prefix exists).
+#[uniffi::export]
+pub fn short_session_name(display_name: String, committee: Option<String>) -> String {
+    crate::tree::short_session_name(&display_name, committee.as_deref())
+}
+
+/// Whether `committee` is the Secretary's underlying committee (defaults to
+/// `"office"` when `secretary_committee` is `None` or empty).
+#[uniffi::export]
+pub fn is_secretary_committee(
+    committee: Option<String>,
+    secretary_committee: Option<String>,
+) -> bool {
+    crate::tree::is_secretary_committee(committee.as_deref(), secretary_committee.as_deref())
+}
+
+/// Filter out the Secretary's committee from a list of committee names.
+#[uniffi::export]
+pub fn non_secretary_committees(
+    committees: Vec<String>,
+    secretary_committee: Option<String>,
+) -> Vec<String> {
+    crate::tree::filter_non_secretary_committees(&committees, secretary_committee.as_deref())
+}
+
+/// Filter committee groups for the sidebar/Committees list: hides the
+/// Secretary's underlying committee, filters inactive/search-non-matching
+/// sessions, and hides empty inactive or empty committee-less groups.
+#[uniffi::export]
+pub fn visible_committee_groups(
+    groups: Vec<crate::tree::SessionGroup>,
+    secretary_committee: Option<String>,
+    show_inactive: bool,
+    query: Option<String>,
+) -> Vec<crate::tree::SessionGroup> {
+    crate::tree::visible_committee_groups(
+        &groups,
+        secretary_committee.as_deref(),
+        show_inactive,
+        query.as_deref(),
+    )
+}
+
+/// Project a canonical, prioritized, deduplicated [`crate::state::InboxFeed`]
+/// from an [`AppState`] snapshot, optionally narrowed by `agent_filter` and `query`.
+#[uniffi::export]
+pub fn project_inbox_feed(
+    state: AppState,
+    agent_filter: Option<String>,
+    query: Option<String>,
+) -> crate::state::InboxFeed {
+    crate::state::build_inbox_feed(
+        &state.sessions,
+        &state.approvals,
+        &state.inbox,
+        &state.docket,
+        &state.commissions,
+        agent_filter.as_deref(),
+        query.as_deref(),
+    )
+}
+
+/// Return the items of `feed` matching `filter`.
+#[uniffi::export]
+pub fn filter_inbox_items(
+    feed: crate::state::InboxFeed,
+    filter: crate::state::InboxFilter,
+) -> Vec<crate::state::InboxItem> {
+    feed.filtered(filter)
+}
+
 fn kind_of(mention: &Mention, people: &senate_core::People) -> MentionKind {
     match mention {
         Mention::Senator(p) if people.is_person(p) => MentionKind::Senior,

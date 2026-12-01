@@ -317,7 +317,10 @@ private struct Sidebar: View {
         // The committees' threads, followed while online (loaded for CommitteePage).
         .task(id: "\(store.state.online) \(store.showInactive) \(store.state.groups.compactMap(\.committee)) \(store.secretaryCommittee)") {
             if store.state.online {
-                let committees = store.state.groups.compactMap(\.committee).filter { $0 != store.secretaryCommittee }
+                let committees = nonSecretaryCommittees(
+                    committees: store.state.groups.compactMap(\.committee),
+                    secretaryCommittee: store.secretaryCommittee
+                )
                 await store.threads.start(committees: committees, archived: store.showInactive)
             } else {
                 store.threads.stop()

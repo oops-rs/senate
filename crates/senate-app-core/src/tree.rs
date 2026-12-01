@@ -19,6 +19,109 @@ use crate::model::{Model, Waiting};
 use crate::state::HostedSession;
 use crate::text;
 
+/// The committee that hosts the machine's default secretary (`office`),
+/// hidden from the Committees sidebar/tab because Secretary has its own row.
+pub const DEFAULT_SECRETARY_COMMITTEE: &str = senate_bridge::daemon::default_secretary::COMMITTEE;
+
+/// Canonical short session name inside a committee section (e.g. `main`
+/// instead of `commons::main` when inside `commons`; falls back to
+/// `display_name` when committee-less or when no matching prefix exists).
+pub fn short_session_name(display_name: &str, committee: Option<&str>) -> String {
+    let Some(committee) = committee.map(str::trim).filter(|c| !c.is_empty()) else {
+        return display_name.to_string();
+    };
+    let prefix = format!("{committee}::");
+    if let Some(rest) = display_name.strip_prefix(&prefix)
+        && !rest.is_empty()
+    {
+        return rest.to_string();
+    }
+    display_name.to_string()
+}
+
+/// Whether `committee` is the Secretary's underlying committee (defaults to
+/// [`DEFAULT_SECRETARY_COMMITTEE`] when `secretary_committee` is `None` or empty).
+pub fn is_secretary_committee(committee: Option<&str>, secretary_committee: Option<&str>) -> bool {
+    let Some(committee) = committee.map(str::trim).filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    let target = secretary_committee
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(DEFAULT_SECRETARY_COMMITTEE);
+    committee == target
+}
+
+/// Filter out the Secretary's committee from a list of committee names.
+pub fn filter_non_secretary_committees(
+    committees: &[String],
+    secretary_committee: Option<&str>,
+) -> Vec<String> {
+    committees
+        .iter()
+        .filter(|c| !is_secretary_committee(Some(c.as_str()), secretary_committee))
+        .cloned()
+        .collect()
+}
+
+/// Filter committee groups for the sidebar/Committees list: hides the
+/// Secretary's underlying committee, filters inactive/search-non-matching
+/// sessions, and hides empty inactive or empty committee-less groups.
+pub fn visible_committee_groups(
+    groups: &[SessionGroup],
+    secretary_committee: Option<&str>,
+    show_inactive: bool,
+    query: Option<&str>,
+) -> Vec<SessionGroup> {
+    let q = query.map(str::trim).unwrap_or("");
+    let q_lower = (!q.is_empty()).then(|| q.to_lowercase());
+    groups
+        .iter()
+        .filter(|group| !is_secretary_committee(group.committee.as_deref(), secretary_committee))
+        .filter_map(|group| {
+            let sessions: Vec<SessionLine> = group
+                .sessions
+                .iter()
+                .filter(|s| {
+                    (show_inactive || s.active)
+                        && q_lower.as_ref().is_none_or(|ql| {
+                            [
+                                s.display_name.as_str(),
+                                s.title.as_deref().unwrap_or(""),
+                                s.runtime.as_str(),
+                                s.dir.as_str(),
+                                s.branch.as_deref().unwrap_or(""),
+                                group.title.as_str(),
+                            ]
+                            .iter()
+                            .any(|field| field.to_lowercase().contains(ql))
+                        })
+                })
+                .cloned()
+                .collect();
+
+            if let Some(ql) = &q_lower {
+                let title_matches = group.title.to_lowercase().contains(ql);
+                if sessions.is_empty() && !title_matches {
+                    return None;
+                }
+            } else {
+                if !show_inactive && !group.active && sessions.is_empty() {
+                    return None;
+                }
+                if sessions.is_empty() && group.committee.is_none() {
+                    return None;
+                }
+            }
+
+            Some(SessionGroup {
+                sessions,
+                ..group.clone()
+            })
+        })
+        .collect()
+}
+
 /// A session's state in the sidebar, most urgent first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Enum)]
 pub enum SessionStatus {
@@ -108,6 +211,13 @@ pub struct SessionLine {
     /// What can be read of it: `true` when the runtime keeps a transcript
     /// Senate reads (Claude Code, Codex).
     pub readable: bool,
+}
+
+impl SessionLine {
+    /// Canonical short name for display under its committee.
+    pub fn short_name(&self) -> String {
+        short_session_name(&self.display_name, self.committee.as_deref())
+    }
 }
 
 /// The tree: every committee of the primary Senate's roster and every
@@ -355,5 +465,153 @@ mod tests {
         assert_eq!(status_label(st, &idle, Locale::En), "idle");
         assert!(SessionStatus::NeedsYou < SessionStatus::NotResponding);
         assert!(SessionStatus::NotResponding < SessionStatus::Working);
+    }
+
+    fn session(id: &str, display_name: &str, committee: Option<&str>, active: bool) -> SessionLine {
+        SessionLine {
+            session_id: id.to_string(),
+            display_name: display_name.to_string(),
+            mention: format!("[senator::{id}]"),
+            committee: committee.map(str::to_string),
+            chair: false,
+            runtime: "claude".to_string(),
+            model: None,
+            dir: "/tmp/repo".to_string(),
+            branch: Some("main".to_string()),
+            title: None,
+            status: if active {
+                SessionStatus::Idle
+            } else {
+                SessionStatus::Stopped
+            },
+            status_label: if active { "idle" } else { "stopped" }.to_string(),
+            working: false,
+            unread: 0,
+            last_activity: SystemTime::UNIX_EPOCH,
+            active,
+            hosted: None,
+            readable: true,
+        }
+    }
+
+    #[test]
+    fn short_session_name_strips_matching_committee_prefix_with_fallbacks() {
+        assert_eq!(short_session_name("commons::main", Some("commons")), "main");
+        assert_eq!(short_session_name("reviewer", Some("commons")), "reviewer");
+        assert_eq!(
+            short_session_name("other::helper", Some("commons")),
+            "other::helper"
+        );
+        assert_eq!(short_session_name("commons::main", None), "commons::main");
+        assert_eq!(
+            short_session_name("commons::main", Some("")),
+            "commons::main"
+        );
+        assert_eq!(
+            short_session_name("commons::", Some("commons")),
+            "commons::"
+        );
+        assert_eq!(
+            session("s1", "commons::main", Some("commons"), true).short_name(),
+            "main"
+        );
+    }
+
+    #[test]
+    fn secretary_committee_and_visible_groups_filter_consistently() {
+        assert!(is_secretary_committee(Some("office"), None));
+        assert!(!is_secretary_committee(Some("commons"), None));
+        assert!(!is_secretary_committee(None, None));
+        assert!(is_secretary_committee(Some("desk"), Some("desk")));
+        assert!(!is_secretary_committee(Some("office"), Some("desk")));
+
+        assert_eq!(
+            filter_non_secretary_committees(
+                &["office".into(), "commons".into(), "refund-v2".into()],
+                None,
+            ),
+            vec!["commons".to_string(), "refund-v2".to_string()]
+        );
+
+        let groups = vec![
+            SessionGroup {
+                committee: Some("office".into()),
+                title: "office".into(),
+                waiting: 0,
+                status: Some(SessionStatus::Idle),
+                active: true,
+                sessions: vec![session("sec", "office::secretary", Some("office"), true)],
+            },
+            SessionGroup {
+                committee: Some("commons".into()),
+                title: "commons".into(),
+                waiting: 0,
+                status: Some(SessionStatus::Idle),
+                active: true,
+                sessions: vec![
+                    session("s1", "commons::main", Some("commons"), true),
+                    session("s2", "commons::old", Some("commons"), false),
+                ],
+            },
+            SessionGroup {
+                committee: Some("dormant".into()),
+                title: "dormant".into(),
+                waiting: 0,
+                status: Some(SessionStatus::Stopped),
+                active: false,
+                sessions: vec![session("s3", "dormant::bot", Some("dormant"), false)],
+            },
+            SessionGroup {
+                committee: None,
+                title: "No committee".into(),
+                waiting: 0,
+                status: Some(SessionStatus::Stopped),
+                active: false,
+                sessions: vec![session("s4", "scratch", None, false)],
+            },
+        ];
+
+        let active_only = visible_committee_groups(&groups, None, false, None);
+        assert_eq!(
+            active_only
+                .iter()
+                .map(|g| g.committee.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("commons")]
+        );
+        assert_eq!(
+            active_only[0]
+                .sessions
+                .iter()
+                .map(SessionLine::short_name)
+                .collect::<Vec<_>>(),
+            vec!["main"]
+        );
+
+        let with_inactive = visible_committee_groups(&groups, None, true, None);
+        assert_eq!(
+            with_inactive
+                .iter()
+                .map(|g| g.committee.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("commons"), Some("dormant"), None]
+        );
+        assert_eq!(
+            with_inactive[0]
+                .sessions
+                .iter()
+                .map(SessionLine::short_name)
+                .collect::<Vec<_>>(),
+            vec!["main", "old"]
+        );
+
+        let searched = visible_committee_groups(&groups, None, true, Some("dormant"));
+        assert_eq!(
+            searched
+                .iter()
+                .map(|g| g.committee.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("dormant")]
+        );
     }
 }

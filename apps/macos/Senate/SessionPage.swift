@@ -11,12 +11,7 @@ struct SessionPage: View {
     /// Short display name with any leading `committee::` qualifier stripped
     /// (e.g. `commons::main` -> `main`), keeping `displayName` when `committee == nil`.
     nonisolated static func shortName(for session: SessionLine) -> String {
-        guard let committee = session.committee else { return session.displayName }
-        let prefix = "\(committee)::"
-        if session.displayName.hasPrefix(prefix) {
-            return String(session.displayName.dropFirst(prefix.count))
-        }
-        return session.displayName
+        shortSessionName(displayName: session.displayName, committee: session.committee)
     }
 
     var body: some View {

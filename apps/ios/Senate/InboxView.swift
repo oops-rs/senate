@@ -1,7 +1,7 @@
 import SenateCore
 import SwiftUI
 
-/// Pure partitioning and deduplication model for the merged Inbox.
+/// Pure projection of `senate-app-core`'s canonical `InboxFeed` for iOS.
 struct InboxSections {
     struct DocketItem: Identifiable {
         let senateTitle: String
@@ -16,6 +16,7 @@ struct InboxSections {
     let waitingThreads: [InboxThread]
     let commissions: [CommissionThread]
 
+    let allCount: Int
     let approvalsCount: Int
     let threadsCount: Int
     let commissionsCount: Int
@@ -29,40 +30,45 @@ struct InboxSections {
     }
 
     static func build(state: AppState, filter: Router.InboxFilter) -> InboxSections {
-        let approvals = state.approvals
-        let prompts = state.sessions.filter(\.promptAnswerable)
-        let deskThreads = state.inbox.filter { $0.forPerson && $0.toDecide }
-        let docketItems = state.docket.flatMap { senate in
-            senate.committees.flatMap { committee in
-                committee.items.map { DocketItem(senateTitle: senate.title, entry: $0) }
+        let feed = state.inboxFeed
+        let coreFilter: InboxFilter = switch filter {
+        case .all: .all
+        case .approvals: .approvals
+        case .threads: .threads
+        case .commissions: .commissions
+        }
+        let items = filterInboxItems(feed: feed, filter: coreFilter)
+
+        var approvals: [ApprovalRequest] = []
+        var prompts: [HostedSession] = []
+        var deskThreads: [InboxThread] = []
+        var docketItems: [DocketItem] = []
+        var waitingThreads: [InboxThread] = []
+        var commissions: [CommissionThread] = []
+
+        for item in items {
+            switch item.payload {
+            case let .prompt(session): prompts.append(session)
+            case let .approval(approval): approvals.append(approval)
+            case let .deskThread(thread): deskThreads.append(thread)
+            case let .docket(senateTitle, entry):
+                docketItems.append(DocketItem(senateTitle: senateTitle, entry: entry))
+            case let .waitingThread(thread): waitingThreads.append(thread)
+            case let .commission(commission): commissions.append(commission)
             }
         }
-        let waitingThreads = state.inbox.filter { $0.forPerson && !$0.toDecide }
-
-        let seenThreadKeys = Set((deskThreads + waitingThreads).map { "\($0.committee):\($0.root)" })
-        let shownCommissions: [CommissionThread] = switch filter {
-        case .all:
-            state.commissions.filter { !seenThreadKeys.contains("\($0.committee):\($0.root)") }
-        case .commissions:
-            state.commissions
-        case .approvals, .threads:
-            []
-        }
-
-        let approvalsCount = approvals.count + prompts.count + deskThreads.count + docketItems.count
-        let threadsCount = waitingThreads.count
-        let commissionsCount = state.commissions.count
 
         return InboxSections(
-            approvals: (filter == .all || filter == .approvals) ? approvals : [],
-            prompts: (filter == .all || filter == .approvals) ? prompts : [],
-            deskThreads: (filter == .all || filter == .approvals) ? deskThreads : [],
-            docketItems: (filter == .all || filter == .approvals) ? docketItems : [],
-            waitingThreads: (filter == .all || filter == .threads) ? waitingThreads : [],
-            commissions: shownCommissions,
-            approvalsCount: approvalsCount,
-            threadsCount: threadsCount,
-            commissionsCount: commissionsCount
+            approvals: approvals,
+            prompts: prompts,
+            deskThreads: deskThreads,
+            docketItems: docketItems,
+            waitingThreads: waitingThreads,
+            commissions: commissions,
+            allCount: Int(feed.counts.all),
+            approvalsCount: Int(feed.counts.approvals),
+            threadsCount: Int(feed.counts.threads),
+            commissionsCount: Int(feed.counts.commissions)
         )
     }
 }
@@ -179,7 +185,7 @@ private struct InboxFilterBar: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                pill(.all, title: String(localized: "All"), count: nil)
+                pill(.all, title: String(localized: "All"), count: sections.allCount > 0 ? sections.allCount : nil)
                 pill(.approvals, title: String(localized: "Approvals"), count: sections.approvalsCount)
                 pill(.threads, title: String(localized: "Threads"), count: sections.threadsCount)
                 pill(.commissions, title: String(localized: "Commissions"), count: sections.commissionsCount)
@@ -480,16 +486,22 @@ struct PromptRow: View {
             if let since = session.promptSince {
                 Text(since, style: .relative).font(.caption).foregroundStyle(.secondary)
             }
-            HStack {
-                ForEach([(ApprovalDecision.allow, String(localized: "Allow once")),
-                         (.allowForSession, String(localized: "Always")),
-                         (.deny, String(localized: "Deny"))], id: \.1) { decision, title in
-                    SpeakerButton(title, key: session.sessionId,
-                                  reason: String(localized: "\(title) for \(session.displayName)")) { core in
-                        try await core.approveSession(label: session.label, decision: decision, userVerified: true)
+            if session.promptAnswerable {
+                HStack {
+                    ForEach([(ApprovalDecision.allow, String(localized: "Allow once")),
+                             (.allowForSession, String(localized: "Always")),
+                             (.deny, String(localized: "Deny"))], id: \.1) { decision, title in
+                        SpeakerButton(title, key: session.sessionId,
+                                      reason: String(localized: "\(title) for \(session.displayName)")) { core in
+                            try await core.approveSession(label: session.label, decision: decision, userVerified: true)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
                 }
+            } else {
+                Text("Attach on Mac to answer this prompt.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

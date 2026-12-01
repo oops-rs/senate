@@ -50,7 +50,7 @@ struct TabShell: View {
                         .navigationDestination(item: $router.deskItem) { DeskItemDetail(ref: $0) }
                 }
             }
-            .badge(Int(store.state?.counts.pending ?? 0))
+            .badge(Int(store.state?.inboxFeed.counts.actionableBadge ?? 0))
 
             Tab(Router.Section.secretary.title, systemImage: Router.Section.secretary.symbol, value: Router.Section.secretary) {
                 NavigationStack {
@@ -107,7 +107,7 @@ struct SplitShell: View {
             List(selection: $selection) {
                 Section {
                     Label(Router.Section.inbox.title, systemImage: Router.Section.inbox.symbol)
-                        .badge(Int(store.state?.counts.pending ?? 0))
+                        .badge(Int(store.state?.inboxFeed.counts.actionableBadge ?? 0))
                         .tag(SidebarSelection.inbox)
 
                     HStack(spacing: 8) {

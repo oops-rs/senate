@@ -102,16 +102,32 @@ func makeAppState(
     groups: [SessionGroup] = [],
     conferences: [ConferenceSummaryView] = []
 ) -> AppState {
-    AppState(
+    let emptyFeed = InboxFeed(
+        items: [],
+        commissions: [],
+        working: [],
+        counts: InboxCounts(
+            all: 0,
+            approvals: 0,
+            threads: 0,
+            commissions: 0,
+            deduplicatedCommissions: 0,
+            actionableBadge: 0,
+            working: 0
+        )
+    )
+    var state = AppState(
         online: true, offlineReason: nil, person: "wendell", senates: [], agents: [],
         menu: MenuState(title: "", tooltip: "", pending: "", lines: [], docket: nil, prompts: nil, badge: nil),
-        inbox: inbox, commissions: commissions, approvals: approvals, codex: [],
+        inbox: inbox, commissions: commissions, inboxFeed: emptyFeed, approvals: approvals, codex: [],
         docket: docket, sessions: [], groups: groups,
         counts: Counts(threads: UInt32(inbox.count), approvals: UInt32(approvals.count), codex: 0,
                        docket: 0, prompts: 0, forPerson: UInt32(inbox.filter(\.forPerson).count),
                        pending: UInt32(inbox.filter(\.forPerson).count + approvals.count)),
         unsafeIgnoreExecutionAuth: false, conferences: conferences, lastError: nil
     )
+    state.inboxFeed = projectInboxFeed(state: state, agentFilter: nil, query: nil)
+    return state
 }
 
 @MainActor
@@ -457,7 +473,7 @@ struct RedesignModelTests {
 
         let commissions = InboxSections.build(state: state, filter: .commissions)
         #expect(commissions.isApprovalsEmpty && commissions.waitingThreads.isEmpty)
-        #expect(commissions.commissions.map(\.root) == [20, 40])
+        #expect(commissions.commissions.map(\.root) == [40, 20])
     }
 }
 

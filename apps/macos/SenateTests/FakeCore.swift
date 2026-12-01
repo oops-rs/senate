@@ -29,7 +29,11 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
 
     /// As the core does after every change.
     func push(_ state: AppState) {
-        listener?.onState(state: state)
+        var synced = state
+        if synced.online {
+            synced.inboxFeed = projectInboxFeed(state: synced, agentFilter: nil, query: nil)
+        }
+        listener?.onState(state: synced)
     }
 
     func pushNote(_ note: PersonNote) {

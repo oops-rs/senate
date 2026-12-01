@@ -327,7 +327,7 @@ struct SpawnView: View {
 
     private var committees: [String] {
         let all = Array(Set((store.state?.groups ?? []).compactMap(\.committee))).sorted()
-        let nonOffice = all.filter { $0 != store.secretaryCommittee }
+        let nonOffice = nonSecretaryCommittees(committees: all, secretaryCommittee: store.secretaryCommittee)
         return nonOffice.isEmpty ? all : nonOffice
     }
 
