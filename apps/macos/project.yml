@@ -21,6 +21,10 @@ settings:
     DEAD_CODE_STRIPPING: YES
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
+packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    exactVersion: 1.99.3
 targets:
   # The Rust core's UniFFI bindings, as their own module. Kept apart from
   # the app because the app's code is MainActor by default and the bindings
@@ -58,6 +62,7 @@ targets:
     platform: macOS
     dependencies:
       - target: SenateCore
+      - package: SwiftTerm
     sources:
       - path: Senate
         excludes:
