@@ -713,10 +713,7 @@ async fn the_inbox_lists_what_came_back_to_the_person_until_they_read_it() {
         let text = inbox_text(&h, &[]).await;
         let first = text.lines().next().unwrap();
         if zh {
-            assert_eq!(
-                first,
-                "refund-v2 上有 1 个 thread 在等你（[senator::alice]），其中 1 个有新内容："
-            );
+            assert_eq!(first, "审批与提示（1 项）：");
             assert!(text.contains("对你是新的"), "{text}");
             assert!(
                 text.contains("[senator::claude] 把它转给了你：\n      1. which header?\n      2. which table?"),
@@ -724,10 +721,7 @@ async fn the_inbox_lists_what_came_back_to_the_person_until_they_read_it() {
             );
             assert!(text.contains("读：`senate thread "), "{text}");
         } else {
-            assert_eq!(
-                first,
-                "1 thread(s) on refund-v2 wait on you ([senator::alice]); 1 with news:"
-            );
+            assert_eq!(first, "Approvals & Prompts (1):");
             assert!(
                 text.contains(&format!("- thread {root} · The plan · new for you")),
                 "{text}"
@@ -739,7 +733,9 @@ async fn the_inbox_lists_what_came_back_to_the_person_until_they_read_it() {
             assert!(text.contains("read: `senate thread "), "{text}");
         }
         assert!(
-            !text.contains("settled") && !text.contains("Nothing open waits"),
+            !text.contains("answered thread(s) not shown")
+                && !text.contains("Nothing waits on you")
+                && !text.contains("没有在等你的事项"),
             "{text}"
         );
 
@@ -756,16 +752,18 @@ async fn the_inbox_lists_what_came_back_to_the_person_until_they_read_it() {
         let text = inbox_text(&h, &[]).await;
         if zh {
             assert!(
-                !text.contains("对你是新的") && text.contains("你已看过，等你处理"),
+                !text.contains("对你是新的")
+                    && text.contains("你已看过，等你处理")
+                    && text.contains("审批与提示（1 项）："),
                 "{text}"
             );
-            assert!(text.contains("其中 0 个有新内容"), "{text}");
         } else {
             assert!(
-                !text.contains("new for you") && text.contains("seen; it waits until you act"),
+                !text.contains("new for you")
+                    && text.contains("seen; it waits until you act")
+                    && text.contains("Approvals & Prompts (1):"),
                 "{text}"
             );
-            assert!(text.contains("0 with news"), "{text}");
         }
         assert!(text.contains("1. which header?"), "{text}");
 
@@ -961,10 +959,10 @@ async fn request_wait_returns_on_an_answer_or_an_escalation_and_otherwise_times_
         let inbox = inbox_text(&h, &[]).await;
         assert!(
             inbox.contains(if zh {
-                "其中 0 个有新内容"
+                "你已看过，等你处理"
             } else {
-                "0 with news"
-            }),
+                "seen; it waits until you act"
+            }) && !inbox.contains(if zh { "对你是新的" } else { "new for you" }),
             "{inbox}"
         );
     }
