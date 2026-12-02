@@ -262,6 +262,8 @@ pub(crate) struct Emulation {
     viewer: Colors,
     viewer_ready: bool,
     synchronized: bool,
+    osc10_terminator: Option<&'static [u8]>,
+    osc11_terminator: Option<&'static [u8]>,
     carry: Vec<u8>,
 }
 
@@ -274,6 +276,8 @@ impl Emulation {
             viewer: Colors::default(),
             viewer_ready: false,
             synchronized: false,
+            osc10_terminator: None,
+            osc11_terminator: None,
             carry: Vec::new(),
         }
     }
@@ -451,8 +455,14 @@ impl Emulation {
                 };
                 let length = 2 + len + terminator.len();
                 let (code, foreground, observed) = match &body[..len] {
-                    b"10;?" => ("10", true, self.viewer.foreground.as_deref()),
-                    b"11;?" => ("11", false, self.viewer.background.as_deref()),
+                    b"10;?" => {
+                        self.osc10_terminator = Some(terminator);
+                        ("10", true, self.viewer.foreground.as_deref())
+                    }
+                    b"11;?" => {
+                        self.osc11_terminator = Some(terminator);
+                        ("11", false, self.viewer.background.as_deref())
+                    }
                     _ => return Some((length, false)),
                 };
                 // The probe established which replies this viewer can send.
@@ -476,6 +486,8 @@ impl Emulation {
             b'c' => {
                 self.modes.clear();
                 self.keyboard = super::keyboard::Keyboard::default();
+                self.osc10_terminator = None;
+                self.osc11_terminator = None;
                 Some((2, false))
             }
             _ => Some((1, false)),
@@ -485,7 +497,14 @@ impl Emulation {
     /// What a newly attached viewer's terminal has to be told so that it is
     /// in the state the TUI believes its terminal is in.
     pub(crate) fn attach_preamble(&self) -> Vec<u8> {
-        Self::mode_preamble(self.modes.iter().copied())
+        let mut modes = self.modes.clone();
+        // Ask the viewer's terminal for live light/dark notifications when the
+        // TUI tracks theme via OSC 10/11 rather than CSI ? 2031 h, so theme
+        // switches while attached can be translated into OSC colour reports.
+        if self.wants_osc_theme() {
+            modes.insert(THEME_NOTIFY);
+        }
+        Self::mode_preamble(modes.into_iter())
     }
 
     /// Called with the same lock used to subscribe to TUI output, so a
@@ -535,44 +554,97 @@ impl Emulation {
         self.viewer.scheme.or(self.system.scheme)
     }
 
-    fn theme_report(&self) -> &'static [u8] {
-        match self.scheme() {
-            Some(scheme) if self.modes.contains(&THEME_NOTIFY) => scheme.report(),
-            _ => b"",
-        }
+    fn wants_osc_theme(&self) -> bool {
+        !self.modes.contains(&THEME_NOTIFY)
+            && (self.osc10_terminator.is_some() || self.osc11_terminator.is_some())
     }
 
-    pub(crate) fn viewer(&mut self, colors: Colors) -> &'static [u8] {
+    /// Whether live `CSI ? 997 ; 1|2 n` reports from the viewer should be
+    /// translated into OSC 10/11 replies rather than forwarded verbatim.
+    pub(super) fn translates_viewer_scheme(&self) -> bool {
+        self.wants_osc_theme()
+    }
+
+    fn effective_color(&self, foreground: bool) -> Option<&str> {
+        let observed = if foreground {
+            self.viewer.foreground.as_deref()
+        } else {
+            self.viewer.background.as_deref()
+        };
+        observed.or_else(|| {
+            self.scheme().map(|scheme| {
+                let (fg, bg) = scheme.palette();
+                if foreground { fg } else { bg }
+            })
+        })
+    }
+
+    fn osc_report(&self, fg: Option<&str>, bg: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let (Some(terminator), Some(spec)) = (self.osc10_terminator, fg) {
+            out.extend_from_slice(format!("\x1b]10;{spec}").as_bytes());
+            out.extend_from_slice(terminator);
+        }
+        if let (Some(terminator), Some(spec)) = (self.osc11_terminator, bg) {
+            out.extend_from_slice(format!("\x1b]11;{spec}").as_bytes());
+            out.extend_from_slice(terminator);
+        }
+        out
+    }
+
+    fn theme_report(&self) -> Vec<u8> {
+        if self.modes.contains(&THEME_NOTIFY) {
+            return self
+                .scheme()
+                .map_or_else(Vec::new, |scheme| scheme.report().to_vec());
+        }
+        if self.wants_osc_theme() {
+            return self.osc_report(self.effective_color(true), self.effective_color(false));
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn viewer(&mut self, colors: Colors) -> Vec<u8> {
         self.viewer = colors.checked();
         self.theme_report()
     }
 
-    /// The viewer's live report itself is already going to the TUI. Record
-    /// it for any virtual fallback queries that follow that report.
-    pub(super) fn viewer_scheme(&mut self, scheme: Scheme) {
+    /// Record a viewer's live light/dark report. When the TUI uses `CSI ? 2031 h`,
+    /// the report itself is forwarded directly and this returns nothing. When the
+    /// TUI tracks theme via OSC 10/11 instead, this returns the translated OSC
+    /// colour report for the new scheme.
+    pub(super) fn viewer_scheme(&mut self, scheme: Scheme) -> Vec<u8> {
         if self.viewer.scheme != Some(scheme) && !self.forward_viewer_queries() {
             self.viewer.foreground = None;
             self.viewer.background = None;
         }
         self.viewer.scheme = Some(scheme);
         self.viewer.scheme_reporting = true;
+        if self.wants_osc_theme() {
+            let (fg, bg) = scheme.palette();
+            self.osc_report(Some(fg), Some(bg))
+        } else {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn detach(&mut self) -> &'static [u8] {
+    pub(crate) fn detach(&mut self) -> Vec<u8> {
         self.viewer_ready = false;
-        let had_viewer_scheme = self.viewer.scheme.is_some();
+        let had_viewer_colors = self.viewer.scheme.is_some()
+            || self.viewer.foreground.is_some()
+            || self.viewer.background.is_some();
         self.viewer = Colors::default();
         // A terminal may have sent its own theme reports directly during
         // the attachment, so announce the fallback even when it matches.
-        if had_viewer_scheme {
+        if had_viewer_colors {
             self.theme_report()
         } else {
-            b""
+            Vec::new()
         }
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn system(&mut self, scheme: Scheme) -> &'static [u8] {
+    pub(crate) fn system(&mut self, scheme: Scheme) -> Vec<u8> {
         let previous = self.scheme();
         if self.system.scheme != Some(scheme) {
             self.system = Colors::system_palette(scheme);
@@ -580,7 +652,7 @@ impl Emulation {
         if self.scheme() != previous {
             self.theme_report()
         } else {
-            b""
+            Vec::new()
         }
     }
 }
@@ -767,8 +839,11 @@ mod tests {
             b"\x1b]11;rgb:efef/f1f1/f5f5\x1b\\"
         );
         // An ESC where a final byte should be starts the next sequence.
+        // Because the TUI queried OSC 10/11 without enabling 2031, the host
+        // asks attached viewers for 2031 so live theme switches can be
+        // translated into OSC colour reports.
         tui.output(b"\x1b[?12\x1b[?2004h");
-        assert_eq!(tui.attach_preamble(), b"\x1b[?2004h");
+        assert_eq!(tui.attach_preamble(), b"\x1b[?2004;2031h");
         // Other OSC traffic, long or short, is left alone.
         assert!(tui.output(b"\x1b]0;a long window title\x07").is_empty());
         assert!(tui.output(b"\x1b]11;rgb:0000/0000/0000\x07").is_empty());
@@ -833,6 +908,57 @@ mod tests {
             tui.output(b"\x1b]11;?\x07"),
             b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07"
         );
+    }
+
+    #[test]
+    fn osc_only_tui_tracks_viewer_and_system_theme_changes() {
+        // agy (Bubble Tea v2 / Ultraviolet) asks `OSC 11 ; ?` at startup and
+        // never enables `CSI ? 2031 h`, relying on `OSC 11` reports to follow
+        // the terminal's background colour.
+        let mut tui = Emulation::new(Scheme::Dark);
+        assert_eq!(
+            tui.output(b"\x1b]11;?\x07"),
+            b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07"
+        );
+        assert!(tui.translates_viewer_scheme());
+        assert_eq!(tui.attach_preamble(), b"\x1b[?2031h");
+
+        // Attaching from a light terminal pushes its actual background colour.
+        tui.attach();
+        assert_eq!(
+            tui.viewer(Colors {
+                background: Some("rgb:f5f5/f5f5/f7f7".into()),
+                scheme: Some(Scheme::Light),
+                scheme_reporting: true,
+                device_attributes: true,
+                ..Colors::default()
+            }),
+            b"\x1b]11;rgb:f5f5/f5f5/f7f7\x07"
+        );
+
+        // Live theme switch on the attached viewer (`CSI ? 997 ; 1|2 n`) is
+        // translated into an OSC 11 report with the matching terminator.
+        assert_eq!(
+            tui.viewer_scheme(Scheme::Dark),
+            b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07"
+        );
+        assert_eq!(
+            tui.viewer_scheme(Scheme::Light),
+            b"\x1b]11;rgb:efef/f1f1/f5f5\x07"
+        );
+
+        // Detaching restores the host's system scheme colour.
+        assert_eq!(tui.detach(), b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07");
+
+        // System appearance changes while detached update the TUI via OSC 11.
+        assert_eq!(tui.system(Scheme::Light), b"\x1b]11;rgb:efef/f1f1/f5f5\x07");
+        assert!(tui.system(Scheme::Light).is_empty());
+
+        // If the TUI later enables mode 2031, native CSI ? 997 reports take over.
+        tui.output(b"\x1b[?2031h");
+        assert!(!tui.translates_viewer_scheme());
+        assert_eq!(tui.system(Scheme::Dark), b"\x1b[?997;1n");
+        assert!(tui.viewer_scheme(Scheme::Light).is_empty());
     }
 
     #[test]

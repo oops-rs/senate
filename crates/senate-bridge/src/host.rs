@@ -259,8 +259,8 @@ impl Tty {
             let mut write = self.write.lock().await;
             let report = self.emulation().system(scheme);
             if !report.is_empty() {
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(250), write.write_all(report)).await;
+                let _ = tokio::time::timeout(Duration::from_millis(250), write.write_all(&report))
+                    .await;
             }
         }
     }
@@ -2150,8 +2150,8 @@ async fn serve(
             let mut write = tty.write.lock().await;
             let report = tty.emulation().detach();
             if !report.is_empty() {
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(250), write.write_all(report)).await;
+                let _ = tokio::time::timeout(Duration::from_millis(250), write.write_all(&report))
+                    .await;
             }
         }
         // The viewer held the size; what watchers asked for applies again.
@@ -2277,7 +2277,7 @@ async fn relay(
                     let mut write = tty.write.lock().await;
                     let report = tty.emulation().viewer(colors);
                     if !report.is_empty() {
-                        write.write_all(report).await?;
+                        write.write_all(&report).await?;
                     }
                 }
                 KEYS => {
@@ -2433,11 +2433,43 @@ async fn forward_keys(
             viewer.draft.observe(keys);
         }
     }
+    let mut translated = Vec::new();
+    let mut stripped = None;
     if let Some(scheme) = classify.take_viewer_scheme() {
-        tty.emulation().viewer_scheme(scheme);
+        let mut emulation = tty.emulation();
+        if emulation.translates_viewer_scheme() {
+            stripped = Some(strip_scheme_reports(keys));
+        }
+        translated = emulation.viewer_scheme(scheme);
     }
-    write.write_all(keys).await?;
+    let to_write = stripped.as_deref().unwrap_or(keys);
+    if !to_write.is_empty() {
+        write.write_all(to_write).await?;
+    }
+    if !translated.is_empty() {
+        write.write_all(&translated).await?;
+    }
     Ok(())
+}
+
+/// Remove `CSI ? 997 ; 1|2 n` colour-scheme notifications when translating them
+/// into OSC 10/11 replies for a TUI that did not enable mode 2031.
+fn strip_scheme_reports(bytes: &[u8]) -> Vec<u8> {
+    const DARK: &[u8] = b"\x1b[?997;1n";
+    const LIGHT: &[u8] = b"\x1b[?997;2n";
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(DARK) {
+            i += DARK.len();
+        } else if bytes[i..].starts_with(LIGHT) {
+            i += LIGHT.len();
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3250,5 +3282,12 @@ mod relay_tests {
         .unwrap();
         let cd_pos = cmd.args.iter().position(|a| a == "--cd").unwrap();
         assert_eq!(cmd.args[cd_pos + 1], canonical.to_string_lossy());
+    }
+
+    #[test]
+    fn strip_scheme_reports_removes_only_theme_notifications() {
+        assert_eq!(strip_scheme_reports(b"\x1b[?997;2n"), b"");
+        assert_eq!(strip_scheme_reports(b"a\x1b[?997;1nb\x1b[?997;2nc"), b"abc");
+        assert_eq!(strip_scheme_reports(b"\x1b[Ahello"), b"\x1b[Ahello");
     }
 }
