@@ -57,7 +57,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "cleanup",
         ],
     ),
-    ("Set up this machine", &["setup", "desk-worker"]),
+    ("Set up this machine", &["setup", "update", "desk-worker"]),
 ];
 
 const FOOTER: &str = "\

@@ -99,6 +99,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # come from the same version.
 uniffi = "=0.32.2"
 
+# `senate update`: release archives (`.tar.gz` on macOS and Linux, `.zip`
+# on Windows) unpacked in process, and the release tag compared.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+semver = "1"
+
 # Tests.
 tempfile = "3"
 

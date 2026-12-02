@@ -1,0 +1,1359 @@
+//! `senate update`: find the release to install, download its archive for
+//! this platform, check it against the release's `SHA256SUMS.txt`, and put
+//! the new `senate` and `senated` where the running `senate` lives.
+//!
+//! It reads releases exactly as `install.sh` and `install.ps1` do: the
+//! latest tag from the `/releases/latest` redirect (the GitHub API as a
+//! fallback), the archive `senate-<tag>-<target>.<tar.gz|zip>` with a
+//! folder of the same name inside, and `SHA256SUMS.txt` beside it.
+//! `SENATE_REPO` and `SENATE_DOWNLOAD_BASE_URL` mean what they mean there.
+//!
+//! Nothing installed is touched until the archive's checksum matches and
+//! both binaries are out of it. A binary is never rewritten in place
+//! (macOS kills a signed binary whose pages change under it): the new one
+//! is copied beside the old under a temporary name and renamed over it, so
+//! a running `senate` or `senated` keeps the file it started from. On
+//! Windows, where a running `.exe` cannot be replaced, the old one is first
+//! renamed aside to `<name>.old` and removed on a later run.
+
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use semver::Version;
+use senate_core::Locale;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_REPO: &str = "oops-rs/senate";
+const GITHUB: &str = "https://github.com";
+const GITHUB_API: &str = "https://api.github.com";
+const SUMS: &str = "SHA256SUMS.txt";
+/// The binaries every release archive carries, without `.exe`.
+pub const BINARIES: [&str; 2] = ["senate", "senated"];
+
+/// How a release archive is packed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveKind {
+    TarGz,
+    Zip,
+}
+
+impl ArchiveKind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::TarGz => "tar.gz",
+            Self::Zip => "zip",
+        }
+    }
+}
+
+/// A platform releases are built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub triple: &'static str,
+    pub archive: ArchiveKind,
+    /// `.exe` on Windows.
+    pub exe_suffix: &'static str,
+}
+
+impl Target {
+    pub const MACOS_ARM: Self = Self {
+        triple: "aarch64-apple-darwin",
+        archive: ArchiveKind::TarGz,
+        exe_suffix: "",
+    };
+    pub const LINUX_X64: Self = Self {
+        triple: "x86_64-unknown-linux-gnu",
+        archive: ArchiveKind::TarGz,
+        exe_suffix: "",
+    };
+    pub const LINUX_ARM: Self = Self {
+        triple: "aarch64-unknown-linux-gnu",
+        archive: ArchiveKind::TarGz,
+        exe_suffix: "",
+    };
+    pub const WINDOWS_X64: Self = Self {
+        triple: "x86_64-pc-windows-msvc",
+        archive: ArchiveKind::Zip,
+        exe_suffix: ".exe",
+    };
+
+    /// The platform this `senate` was built for.
+    pub fn current(locale: Locale) -> anyhow::Result<Self> {
+        let env = if cfg!(target_env = "gnu") {
+            "gnu"
+        } else if cfg!(target_env = "musl") {
+            "musl"
+        } else if cfg!(target_env = "msvc") {
+            "msvc"
+        } else {
+            ""
+        };
+        Self::for_platform(std::env::consts::OS, std::env::consts::ARCH, env, locale)
+    }
+
+    /// The release target for `os`/`arch`/`env` as `std::env::consts` and
+    /// `target_env` name them; a platform with no prebuilt binaries is
+    /// refused with how to build them instead.
+    pub fn for_platform(os: &str, arch: &str, env: &str, locale: Locale) -> anyhow::Result<Self> {
+        match (os, arch, env) {
+            ("macos", "aarch64", _) => Ok(Self::MACOS_ARM),
+            ("macos", "x86_64", _) => bail!(
+                "{}",
+                locale.pick(
+                    "Intel macOS（x86_64）没有预编译的版本；请用 Cargo 安装：cargo install senate senated",
+                    "Intel macOS (x86_64) prebuilt binaries are not published; install via Cargo: cargo install senate senated",
+                )
+            ),
+            ("linux", "x86_64", "gnu") => Ok(Self::LINUX_X64),
+            ("linux", "aarch64", "gnu") => Ok(Self::LINUX_ARM),
+            ("windows", "x86_64", _) => Ok(Self::WINDOWS_X64),
+            _ => {
+                let platform = if env.is_empty() {
+                    format!("{os}/{arch}")
+                } else {
+                    format!("{os}/{arch}/{env}")
+                };
+                bail!(
+                    "{}",
+                    locale.pick(
+                        format!("{platform} 没有预编译的版本；请用 Cargo 安装：cargo install senate senated"),
+                        format!("no prebuilt binaries are published for {platform}; install via Cargo: cargo install senate senated"),
+                    )
+                )
+            }
+        }
+    }
+
+    /// `senate` or `senate.exe`.
+    pub fn exe(&self, name: &str) -> String {
+        format!("{name}{}", self.exe_suffix)
+    }
+}
+
+/// Where releases come from.
+#[derive(Debug, Clone)]
+pub struct Source {
+    /// `owner/name` on GitHub (`SENATE_REPO`).
+    pub repo: String,
+    /// `https://github.com`, or a test server.
+    pub github: String,
+    /// `https://api.github.com`, or a test server.
+    pub api: String,
+    /// The folder a version's assets are in, in place of
+    /// `<github>/<repo>/releases/download/<tag>` (`SENATE_DOWNLOAD_BASE_URL`).
+    pub download_base: Option<String>,
+}
+
+impl Source {
+    pub fn from_env() -> Self {
+        let var = |key| {
+            std::env::var(key)
+                .ok()
+                .filter(|v: &String| !v.trim().is_empty())
+        };
+        Self {
+            repo: var("SENATE_REPO").unwrap_or_else(|| DEFAULT_REPO.to_owned()),
+            github: GITHUB.to_owned(),
+            api: GITHUB_API.to_owned(),
+            download_base: var("SENATE_DOWNLOAD_BASE_URL"),
+        }
+    }
+
+    fn base(&self, tag: &str) -> String {
+        match &self.download_base {
+            Some(base) => base.trim_end_matches('/').to_owned(),
+            None => format!("{}/{}/releases/download/{tag}", self.github, self.repo),
+        }
+    }
+
+    /// The release's page, where the Senate app's `.dmg` is too.
+    pub fn release_page(&self, tag: &str) -> String {
+        format!("{}/{}/releases/tag/{tag}", self.github, self.repo)
+    }
+}
+
+/// `0.18.0` or `v0.18.0` as the release tag (`v0.18.0`) and its version.
+pub fn normalize_tag(text: &str, locale: Locale) -> anyhow::Result<(String, Version)> {
+    let text = text.trim();
+    let bare = text.strip_prefix('v').unwrap_or(text);
+    let version = Version::parse(bare).map_err(|_| {
+        anyhow::anyhow!(
+            "{}",
+            locale.pick(
+                format!("不是有效的版本号：{text:?}（应形如 0.18.0 或 v0.18.0）"),
+                format!("not a release version: {text:?} (expected e.g. 0.18.0 or v0.18.0)"),
+            )
+        )
+    })?;
+    Ok((format!("v{bare}"), version))
+}
+
+/// Whether `exe` (canonical) is a file Homebrew manages: under a Cellar,
+/// the standard ones or `cellar` (`HOMEBREW_CELLAR`).
+pub fn homebrew_managed(exe: &Path, cellar: Option<&Path>) -> bool {
+    const CELLARS: [&str; 3] = [
+        "/opt/homebrew/Cellar",
+        "/usr/local/Cellar",
+        "/home/linuxbrew/.linuxbrew/Cellar",
+    ];
+    CELLARS
+        .iter()
+        .map(Path::new)
+        .chain(cellar)
+        .any(|cellar| exe.starts_with(cellar))
+}
+
+/// What `senate update` would do, before it downloads anything.
+#[derive(Debug, Clone, Serialize)]
+pub struct Plan {
+    pub repo: String,
+    pub target: &'static str,
+    pub archive_kind: ArchiveKind,
+    pub current_version: String,
+    pub tag: String,
+    pub target_version: String,
+    /// The release is newer than this `senate`.
+    pub update_available: bool,
+    /// What this run installs: newer for the latest release; any other
+    /// version when one was named; anything with `--force`.
+    pub will_install: bool,
+    pub archive_url: String,
+    pub checksums_url: String,
+    pub install_dir: PathBuf,
+    /// The running `senate` is Homebrew's: `brew upgrade senate` updates it.
+    pub homebrew: bool,
+    pub release_page: String,
+}
+
+impl Plan {
+    pub fn archive_name(&self) -> String {
+        format!(
+            "senate-{}-{}.{}",
+            self.tag,
+            self.target,
+            self.archive_kind.extension()
+        )
+    }
+
+    fn stem(&self) -> String {
+        format!("senate-{}-{}", self.tag, self.target)
+    }
+}
+
+/// What was asked of `senate update`.
+#[derive(Debug, Clone, Default)]
+pub struct Want {
+    /// A release named with `--version`; the latest when none.
+    pub version: Option<String>,
+    pub force: bool,
+}
+
+/// The HTTP client releases are read with.
+fn client(redirects: bool) -> anyhow::Result<reqwest::Client> {
+    let policy = if redirects {
+        reqwest::redirect::Policy::limited(10)
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("senate/", env!("CARGO_PKG_VERSION")))
+        .redirect(policy)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()?)
+}
+
+/// The latest release's tag: where `/releases/latest` redirects, else what
+/// the GitHub API says.
+pub async fn latest_tag(source: &Source, locale: Locale) -> anyhow::Result<String> {
+    let url = format!("{}/{}/releases/latest", source.github, source.repo);
+    if let Ok(response) = client(false)?.get(&url).send().await
+        && response.status().is_redirection()
+        && let Some(tag) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(tag_from_location)
+    {
+        return Ok(tag);
+    }
+    #[derive(serde::Deserialize)]
+    struct Latest {
+        tag_name: String,
+    }
+    let api = format!("{}/repos/{}/releases/latest", source.api, source.repo);
+    let latest: Option<Latest> = async {
+        client(true)
+            .ok()?
+            .get(&api)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+    .await;
+    match latest {
+        Some(latest) if !latest.tag_name.trim().is_empty() => Ok(latest.tag_name.trim().to_owned()),
+        _ => bail!(
+            "{}",
+            locale.pick(
+                format!(
+                    "无法从 {}/{}/releases 获取最新版本（用 --version vX.Y.Z 指定版本）",
+                    source.github, source.repo
+                ),
+                format!(
+                    "could not resolve the latest release tag from {}/{}/releases (pass --version vX.Y.Z explicitly)",
+                    source.github, source.repo
+                ),
+            )
+        ),
+    }
+}
+
+/// `v0.18.0` out of `…/releases/tag/v0.18.0` (with any query dropped).
+fn tag_from_location(location: &str) -> Option<String> {
+    let (_, tag) = location.split_once("/releases/tag/")?;
+    let tag = tag.split(['?', '#', '/']).next()?.trim();
+    (!tag.is_empty()).then(|| tag.to_owned())
+}
+
+/// Resolve what to install, for the `senate` at `exe` at `current`.
+pub async fn plan(
+    source: &Source,
+    target: Target,
+    want: &Want,
+    current: &Version,
+    exe: &Path,
+    cellar: Option<&Path>,
+    locale: Locale,
+) -> anyhow::Result<Plan> {
+    let exe = exe
+        .canonicalize()
+        .with_context(|| format!("resolving {}", exe.display()))?;
+    let install_dir = exe
+        .parent()
+        .context("the running senate has no parent directory")?
+        .to_path_buf();
+    let tag = match &want.version {
+        Some(version) => version.clone(),
+        None => latest_tag(source, locale).await?,
+    };
+    let (tag, version) = normalize_tag(&tag, locale)?;
+    let update_available = version > *current;
+    let will_install = want.force
+        || if want.version.is_some() {
+            version != *current
+        } else {
+            update_available
+        };
+    let base = source.base(&tag);
+    let mut plan = Plan {
+        repo: source.repo.clone(),
+        target: target.triple,
+        archive_kind: target.archive,
+        current_version: current.to_string(),
+        target_version: version.to_string(),
+        update_available,
+        will_install,
+        archive_url: String::new(),
+        checksums_url: format!("{base}/{SUMS}"),
+        install_dir,
+        homebrew: homebrew_managed(&exe, cellar),
+        release_page: source.release_page(&tag),
+        tag,
+    };
+    plan.archive_url = format!("{base}/{}", plan.archive_name());
+    Ok(plan)
+}
+
+/// The checksum `SHA256SUMS.txt` lists for `name` (`<hex>  <name>` or
+/// `<hex> *<name>`), lowercased.
+pub fn expected_sum(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let hash = fields.next()?;
+        let file = fields.next()?;
+        let file = file.strip_prefix('*').unwrap_or(file);
+        (file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Check `archive` against the release's checksums.
+pub fn verify(archive: &[u8], sums: &str, name: &str, locale: Locale) -> anyhow::Result<String> {
+    let expected = expected_sum(sums, name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            locale.pick(
+                format!("{SUMS} 中没有 {name} 的校验和"),
+                format!("checksum entry for {name} not found in {SUMS}"),
+            )
+        )
+    })?;
+    let actual = hex::encode(Sha256::digest(archive));
+    if actual != expected {
+        bail!(
+            "{}",
+            locale.pick(
+                format!("{name} 的 SHA-256 不符：应为 {expected}，实为 {actual}；没有改动任何已安装的文件"),
+                format!("SHA-256 mismatch for {name}: expected {expected}, got {actual}; nothing installed was changed"),
+            )
+        );
+    }
+    Ok(actual)
+}
+
+/// Take `names` out of the archive's `stem/` folder into `dir`, and nothing
+/// else; a name missing from it fails.
+pub fn extract(
+    kind: ArchiveKind,
+    archive: &[u8],
+    stem: &str,
+    names: &[String],
+    dir: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let wanted = |path: &str| -> Option<usize> {
+        let path = path.replace('\\', "/");
+        let path = path.strip_prefix("./").unwrap_or(&path);
+        let (folder, file) = path.split_once('/')?;
+        (folder == stem)
+            .then(|| names.iter().position(|name| name == file))
+            .flatten()
+    };
+    let mut found: Vec<Option<PathBuf>> = vec![None; names.len()];
+    let mut write = |index: usize, reader: &mut dyn Read| -> anyhow::Result<()> {
+        let path = dir.join(&names[index]);
+        let mut file = std::fs::File::create(&path)?;
+        std::io::copy(reader, &mut file)?;
+        found[index] = Some(path);
+        Ok(())
+    };
+    match kind {
+        ArchiveKind::TarGz => {
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(archive)));
+            for entry in tar.entries()? {
+                let mut entry = entry?;
+                if !entry.header().entry_type().is_file() {
+                    continue;
+                }
+                let path = entry.path()?.to_string_lossy().into_owned();
+                if let Some(index) = wanted(&path) {
+                    write(index, &mut entry)?;
+                }
+            }
+        }
+        ArchiveKind::Zip => {
+            let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
+            for i in 0..zip.len() {
+                let mut entry = zip.by_index(i)?;
+                if !entry.is_file() {
+                    continue;
+                }
+                let path = entry.name()?.into_owned();
+                if let Some(index) = wanted(&path) {
+                    write(index, &mut entry)?;
+                }
+            }
+        }
+    }
+    names
+        .iter()
+        .zip(found)
+        .map(|(name, path)| path.with_context(|| format!("the archive has no {stem}/{name}")))
+        .collect()
+}
+
+/// Put each `(new, name)` in `dir` as `name`. All are copied in beside
+/// their destinations first; only when every copy is there is any renamed
+/// over the old, so a failure before that leaves the old ones untouched.
+/// `aside`: rename the old one to `<name>.old` first (Windows).
+pub fn replace_binaries(
+    dir: &Path,
+    files: &[(PathBuf, String)],
+    aside: bool,
+) -> anyhow::Result<()> {
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let unstage = |staged: &[(PathBuf, PathBuf)]| {
+        for (tmp, _) in staged {
+            let _ = std::fs::remove_file(tmp);
+        }
+    };
+    for (new, name) in files {
+        let tmp = dir.join(format!(".{name}.new.{pid}"));
+        if let Err(error) = stage(new, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            unstage(&staged);
+            return Err(error).with_context(|| format!("writing {}", tmp.display()));
+        }
+        staged.push((tmp, dir.join(name)));
+    }
+    for (done, (tmp, dest)) in staged.iter().enumerate() {
+        if let Err(error) = swap(tmp, dest, aside) {
+            unstage(&staged[done..]);
+            return Err(error).with_context(|| format!("replacing {}", dest.display()));
+        }
+    }
+    Ok(())
+}
+
+fn stage(new: &Path, tmp: &Path) -> anyhow::Result<()> {
+    std::fs::copy(new, tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Rename `tmp` over `dest`: a new file, never the old one rewritten.
+fn swap(tmp: &Path, dest: &Path, aside: bool) -> anyhow::Result<()> {
+    let old = aside_name(dest);
+    let moved = aside && dest.exists();
+    if moved {
+        // A `.old` an earlier update left may still be running: then this
+        // one goes aside under a name of its own.
+        let old = if std::fs::remove_file(&old).is_ok() || !old.exists() {
+            old
+        } else {
+            let mut name = old.into_os_string();
+            name.push(format!(".{}", std::process::id()));
+            PathBuf::from(name)
+        };
+        std::fs::rename(dest, &old)?;
+        if let Err(error) = std::fs::rename(tmp, dest) {
+            let _ = std::fs::rename(&old, dest);
+            return Err(error.into());
+        }
+        return Ok(());
+    }
+    std::fs::rename(tmp, dest)?;
+    Ok(())
+}
+
+fn aside_name(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".old");
+    PathBuf::from(name)
+}
+
+/// Remove what an earlier update renamed aside in `dir` (`senate.exe.old`
+/// and the like), where nothing runs it any more.
+pub fn remove_aside(dir: &Path, target: Target) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefixes: Vec<String> = BINARIES
+        .iter()
+        .map(|bin| format!("{}.old", target.exe(bin)))
+        .collect();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if prefixes.iter().any(|prefix| {
+            name.strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        }) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// On Windows, as `senate` starts: remove the binaries the last update
+/// renamed aside next to it. Two removals that fail while those still run.
+pub fn remove_aside_beside_self() {
+    if !cfg!(windows) {
+        return;
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        for bin in BINARIES {
+            let _ = std::fs::remove_file(dir.join(format!("{bin}.exe.old")));
+        }
+    }
+}
+
+/// Download, check and install the plan's release. Progress goes to
+/// `progress`. Returns the paths written.
+pub async fn install(
+    plan: &Plan,
+    target: Target,
+    locale: Locale,
+    progress: &mut dyn FnMut(String),
+) -> anyhow::Result<Vec<PathBuf>> {
+    let name = plan.archive_name();
+    let client = client(true)?;
+    let fetch = |url: String| {
+        let client = client.clone();
+        async move {
+            let bytes = client
+                .get(&url)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .with_context(|| format!("downloading {url}"))?
+                .bytes()
+                .await
+                .with_context(|| format!("downloading {url}"))?;
+            anyhow::Ok(bytes)
+        }
+    };
+    progress(locale.pick(
+        format!("正在下载 {name}（{}）…", plan.tag),
+        format!("downloading {name} ({})...", plan.tag),
+    ));
+    let archive = fetch(plan.archive_url.clone()).await.map_err(|error| {
+        error.context(locale.pick(
+            format!("版本 {} 可能没有 {} 的预编译文件", plan.tag, plan.target),
+            format!(
+                "check that release {} has prebuilt binaries for {}",
+                plan.tag, plan.target
+            ),
+        ))
+    })?;
+    let sums = fetch(plan.checksums_url.clone()).await?;
+    let sums = String::from_utf8_lossy(&sums);
+    let digest = verify(&archive, &sums, &name, locale)?;
+    progress(locale.pick(
+        format!("SHA-256 校验通过（{digest}）"),
+        format!("verified SHA-256 ({digest})"),
+    ));
+
+    let unpacked = tempfile::tempdir().context("creating a temporary directory")?;
+    let names: Vec<String> = BINARIES.iter().map(|bin| target.exe(bin)).collect();
+    let extracted = extract(
+        plan.archive_kind,
+        &archive,
+        &plan.stem(),
+        &names,
+        unpacked.path(),
+    )?;
+    let files: Vec<(PathBuf, String)> = extracted.into_iter().zip(names.clone()).collect();
+    replace_binaries(&plan.install_dir, &files, target.exe_suffix == ".exe").map_err(|error| {
+        error.context(locale.pick(
+            format!("无法写入 {}", plan.install_dir.display()),
+            format!("could not install into {}", plan.install_dir.display()),
+        ))
+    })?;
+    Ok(names
+        .iter()
+        .map(|name| plan.install_dir.join(name))
+        .collect())
+}
+
+/// What to run after an install: the service picks up the new `senated`
+/// only when reinstalled, and the Senate app is updated on its own.
+pub fn next_steps(
+    plan: &Plan,
+    service_installed: bool,
+    app_installed: bool,
+    locale: Locale,
+) -> String {
+    let mut out = String::new();
+    out.push_str(locale.pick("\n下一步：\n", "\nNext steps:\n"));
+    if service_installed {
+        out.push_str(locale.pick(
+            "  senate setup service install --yes   让服务运行新的 senated（正在运行的守护进程未被重启）\n",
+            "  senate setup service install --yes   Run the new senated as the service (the running daemon was not restarted)\n",
+        ));
+    } else {
+        out.push_str(locale.pick(
+            "  重启正在运行的 senated，让它运行新版本\n",
+            "  Restart senated if it is running, to run the new version\n",
+        ));
+    }
+    out.push_str(locale.pick(
+        "  senate setup doctor                  检查一切正常\n",
+        "  senate setup doctor                  Check that everything is in order\n",
+    ));
+    if app_installed {
+        out.push_str(&locale.pick(
+            format!(
+                "\n也在用 Senate 应用？在 {} 下载 Senate-{}.dmg。\n",
+                plan.release_page, plan.target_version
+            ),
+            format!(
+                "\nAlso using the Senate app? Senate-{}.dmg is on {}\n",
+                plan.target_version, plan.release_page
+            ),
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    const EN: Locale = Locale::En;
+
+    #[test]
+    fn versions_compare_as_semver_and_take_an_optional_v() {
+        let (tag, v) = normalize_tag("0.18.0", EN).unwrap();
+        assert_eq!(
+            (tag.as_str(), v.to_string().as_str()),
+            ("v0.18.0", "0.18.0")
+        );
+        let (tag, v2) = normalize_tag(" v0.18.0 ", EN).unwrap();
+        assert_eq!(tag, "v0.18.0");
+        assert_eq!(v, v2);
+        assert!(Version::parse("0.17.2").unwrap() < v);
+        assert!(Version::parse("0.9.0").unwrap() < Version::parse("0.10.0").unwrap());
+        assert!(
+            normalize_tag("v0.18.0-rc.1", EN).unwrap().1 < normalize_tag("0.18.0", EN).unwrap().1
+        );
+        for bad in ["latest", "", "v", "0.18", "vv0.18.0"] {
+            assert!(normalize_tag(bad, EN).is_err(), "{bad:?}");
+        }
+        let zh = normalize_tag("nope", Locale::Zh).unwrap_err().to_string();
+        assert!(zh.contains("版本号"), "{zh}");
+    }
+
+    #[test]
+    fn targets_match_the_release_matrix_and_intel_macs_are_sent_to_cargo() {
+        let t = |os, arch, env| Target::for_platform(os, arch, env, EN);
+        assert_eq!(t("macos", "aarch64", "").unwrap(), Target::MACOS_ARM);
+        assert_eq!(t("linux", "x86_64", "gnu").unwrap(), Target::LINUX_X64);
+        assert_eq!(t("linux", "aarch64", "gnu").unwrap(), Target::LINUX_ARM);
+        assert_eq!(t("windows", "x86_64", "msvc").unwrap(), Target::WINDOWS_X64);
+        assert_eq!(Target::WINDOWS_X64.archive, ArchiveKind::Zip);
+        assert_eq!(Target::WINDOWS_X64.exe("senated"), "senated.exe");
+        let intel = t("macos", "x86_64", "").unwrap_err().to_string();
+        assert!(intel.contains("Intel macOS"), "{intel}");
+        assert!(intel.contains("cargo install senate senated"), "{intel}");
+        let musl = t("linux", "x86_64", "musl").unwrap_err().to_string();
+        assert!(musl.contains("linux/x86_64/musl"), "{musl}");
+        assert!(t("freebsd", "x86_64", "").is_err());
+        Target::current(EN).ok();
+    }
+
+    #[test]
+    fn homebrew_cellars_are_recognised() {
+        let brew = |p: &str| homebrew_managed(Path::new(p), None);
+        assert!(brew("/opt/homebrew/Cellar/senate/0.17.2/bin/senate"));
+        assert!(brew("/usr/local/Cellar/senate/0.17.2/bin/senate"));
+        assert!(brew(
+            "/home/linuxbrew/.linuxbrew/Cellar/senate/0.17.2/bin/senate"
+        ));
+        assert!(!brew("/Users/me/.local/bin/senate"));
+        assert!(!brew("/opt/homebrew-not/Cellar/senate"));
+        assert!(!brew("/usr/local/bin/senate"));
+        assert!(homebrew_managed(
+            Path::new("/custom/brew/Cellar/senate/1/bin/senate"),
+            Some(Path::new("/custom/brew/Cellar"))
+        ));
+    }
+
+    #[test]
+    fn checksum_lines_are_read_as_sha256sum_writes_them() {
+        let a = "a".repeat(64);
+        let b = "B".repeat(64);
+        let sums = format!("{a}  senate-v1.0.0-x.tar.gz\n{b} *senate-v1.0.0-y.zip\nbogus line\n");
+        assert_eq!(expected_sum(&sums, "senate-v1.0.0-x.tar.gz"), Some(a));
+        assert_eq!(
+            expected_sum(&sums, "senate-v1.0.0-y.zip"),
+            Some(b.to_lowercase())
+        );
+        assert_eq!(expected_sum(&sums, "senate-v1.0.0"), None);
+        assert_eq!(expected_sum("abc  name\n", "name"), None);
+    }
+
+    #[test]
+    fn tags_come_out_of_the_latest_redirect() {
+        assert_eq!(
+            tag_from_location("https://github.com/oops-rs/senate/releases/tag/v0.18.0").as_deref(),
+            Some("v0.18.0")
+        );
+        assert_eq!(
+            tag_from_location("/o/r/releases/tag/v1.2.3?x=1").as_deref(),
+            Some("v1.2.3")
+        );
+        assert_eq!(tag_from_location("https://github.com/o/r/releases"), None);
+    }
+
+    // Archives as the release workflow packs them.
+
+    fn tar_gz(stem: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (name, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("{stem}/{name}"), *data)
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn zip(stem: &str, files: &[(&str, &[u8])], separator: char) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in files {
+            writer
+                .start_file(format!("{stem}{separator}{name}"), options)
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn sums_for(name: &str, archive: &[u8]) -> String {
+        format!("{}  {name}\n", hex::encode(Sha256::digest(archive)))
+    }
+
+    #[test]
+    fn only_the_two_binaries_come_out_of_either_archive() {
+        let names = vec!["senate.exe".to_owned(), "senated.exe".to_owned()];
+        for separator in ['/', '\\'] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = zip(
+                "senate-v1.0.0-x86_64-pc-windows-msvc",
+                &[
+                    ("senate.exe", b"new senate"),
+                    ("senated.exe", b"new senated"),
+                    ("README.md", b"readme"),
+                ],
+                separator,
+            );
+            let out = extract(
+                ArchiveKind::Zip,
+                &archive,
+                "senate-v1.0.0-x86_64-pc-windows-msvc",
+                &names,
+                dir.path(),
+            )
+            .unwrap();
+            assert_eq!(std::fs::read(&out[1]).unwrap(), b"new senated");
+            assert!(!dir.path().join("README.md").exists());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let archive = tar_gz("s", &[("senate", b"x"), ("nested/senated", b"y")]);
+        let names = vec!["senate".to_owned(), "senated".to_owned()];
+        let error = extract(ArchiveKind::TarGz, &archive, "s", &names, dir.path()).unwrap_err();
+        assert!(error.to_string().contains("s/senated"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binaries_are_replaced_by_a_new_file_never_rewritten_in_place() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("senate"), b"old").unwrap();
+        let before = std::fs::metadata(dir.path().join("senate")).unwrap().ino();
+        // As a running binary holds it.
+        let mut held = std::fs::File::open(dir.path().join("senate")).unwrap();
+        std::fs::write(new.path().join("senate"), b"new").unwrap();
+        std::fs::write(new.path().join("senated"), b"newd").unwrap();
+        replace_binaries(
+            dir.path(),
+            &[
+                (new.path().join("senate"), "senate".into()),
+                (new.path().join("senated"), "senated".into()),
+            ],
+            false,
+        )
+        .unwrap();
+        let meta = std::fs::metadata(dir.path().join("senate")).unwrap();
+        assert_ne!(meta.ino(), before);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(dir.path().join("senate")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.path().join("senated")).unwrap(), b"newd");
+        let mut old = String::new();
+        held.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_running_exe_is_moved_aside_and_removed_on_a_later_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        for bin in ["senate.exe", "senated.exe"] {
+            std::fs::write(dir.path().join(bin), b"old").unwrap();
+            std::fs::write(new.path().join(bin), b"new").unwrap();
+        }
+        // An earlier update's leftover.
+        std::fs::write(dir.path().join("senate.exe.old"), b"older").unwrap();
+        let files: Vec<(PathBuf, String)> = ["senate.exe", "senated.exe"]
+            .iter()
+            .map(|bin| (new.path().join(bin), (*bin).to_owned()))
+            .collect();
+        replace_binaries(dir.path(), &files, true).unwrap();
+        for bin in ["senate.exe", "senated.exe"] {
+            assert_eq!(std::fs::read(dir.path().join(bin)).unwrap(), b"new");
+            assert_eq!(
+                std::fs::read(dir.path().join(format!("{bin}.old"))).unwrap(),
+                b"old"
+            );
+        }
+        std::fs::write(dir.path().join("senate.exe.old.123"), b"x").unwrap();
+        std::fs::write(dir.path().join("senate.exe.older"), b"keep").unwrap();
+        remove_aside(dir.path(), Target::WINDOWS_X64);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["senate.exe", "senate.exe.older", "senated.exe"]);
+    }
+
+    #[test]
+    fn a_failed_staging_leaves_the_old_binaries_and_no_temporaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("senate"), b"old").unwrap();
+        std::fs::write(new.path().join("senate"), b"new").unwrap();
+        let error = replace_binaries(
+            dir.path(),
+            &[
+                (new.path().join("senate"), "senate".into()),
+                (new.path().join("missing"), "senated".into()),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains(".senated.new."), "{error:#}");
+        assert_eq!(std::fs::read(dir.path().join("senate")).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    // A release server: GitHub's `/releases/latest` redirect (or its API),
+    // and a release's assets.
+
+    struct Server {
+        url: String,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Release {
+        tag: &'static str,
+        /// Answer `/releases/latest` with a redirect; else only the API.
+        redirect: bool,
+        assets: Vec<(String, Vec<u8>)>,
+    }
+
+    async fn serve(release: Release) -> Server {
+        use axum::extract::{Path as UrlPath, State};
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::sync::Arc;
+
+        let release = Arc::new(release);
+        let app = axum::Router::new()
+            .route(
+                "/{owner}/{repo}/releases/latest",
+                get(
+                    |State(r): State<Arc<Release>>, UrlPath((o, n)): UrlPath<(String, String)>| async move {
+                        if r.redirect {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, format!("/{o}/{n}/releases/tag/{}", r.tag))],
+                            )
+                                .into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/{owner}/{repo}/releases/latest",
+                get(|State(r): State<Arc<Release>>| async move {
+                    axum::Json(serde_json::json!({ "tag_name": r.tag }))
+                }),
+            )
+            .route(
+                "/{owner}/{repo}/releases/download/{tag}/{file}",
+                get(
+                    |State(r): State<Arc<Release>>,
+                     UrlPath((_, _, tag, file)): UrlPath<(String, String, String, String)>| async move {
+                        match r.assets.iter().find(|(name, _)| *name == file) {
+                            Some((_, body)) if tag == r.tag => body.clone().into_response(),
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    },
+                ),
+            )
+            .with_state(release);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Server { url, task }
+    }
+
+    fn source(server: &Server) -> Source {
+        Source {
+            repo: "oops-rs/senate".into(),
+            github: server.url.clone(),
+            api: server.url.clone(),
+            download_base: None,
+        }
+    }
+
+    /// An install dir with an old `senate` and `senated`; the `senate` path.
+    fn installed(dir: &Path) -> PathBuf {
+        std::fs::write(dir.join("senate"), b"old senate").unwrap();
+        std::fs::write(dir.join("senated"), b"old senated").unwrap();
+        dir.join("senate")
+    }
+
+    fn v(text: &str) -> Version {
+        Version::parse(text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_latest_release_is_read_from_the_redirect_or_the_api() {
+        for redirect in [true, false] {
+            let server = serve(Release {
+                tag: "v0.18.0",
+                redirect,
+                ..Release::default()
+            })
+            .await;
+            assert_eq!(latest_tag(&source(&server), EN).await.unwrap(), "v0.18.0");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_says_whether_the_latest_is_newer() {
+        let server = serve(Release {
+            tag: "v0.18.0",
+            redirect: true,
+            ..Release::default()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let want = Want::default();
+        let plan = |current| {
+            let source = source(&server);
+            let exe = exe.clone();
+            let want = want.clone();
+            async move {
+                plan(
+                    &source,
+                    Target::MACOS_ARM,
+                    &want,
+                    &v(current),
+                    &exe,
+                    None,
+                    EN,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let older = plan("0.17.2").await;
+        assert!(older.update_available && older.will_install);
+        assert_eq!(older.tag, "v0.18.0");
+        assert_eq!(older.target_version, "0.18.0");
+        assert_eq!(older.install_dir, dir.path().canonicalize().unwrap());
+        assert!(!older.homebrew);
+        let same = plan("0.18.0").await;
+        assert!(!same.update_available && !same.will_install);
+        // A build newer than the latest release is not downgraded.
+        let newer = plan("0.19.0").await;
+        assert!(!newer.update_available && !newer.will_install);
+    }
+
+    #[tokio::test]
+    async fn a_named_version_or_force_decides_what_is_installed() {
+        let server = serve(Release::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let mut src = source(&server);
+        let run = |version: &str, force, current: &str, src: Source| {
+            let exe = exe.clone();
+            let want = Want {
+                version: Some(version.into()),
+                force,
+            };
+            let current = v(current);
+            async move {
+                plan(&src, Target::LINUX_X64, &want, &current, &exe, None, EN)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(
+            !run("0.17.2", false, "0.17.2", src.clone())
+                .await
+                .will_install
+        );
+        assert!(
+            run("v0.17.2", true, "0.17.2", src.clone())
+                .await
+                .will_install
+        );
+        let down = run("0.16.0", false, "0.17.2", src.clone()).await;
+        assert!(down.will_install && !down.update_available);
+        assert_eq!(
+            down.archive_url,
+            format!(
+                "{}/oops-rs/senate/releases/download/v0.16.0/senate-v0.16.0-x86_64-unknown-linux-gnu.tar.gz",
+                server.url
+            )
+        );
+        src.download_base = Some("https://mirror.example/senate/".into());
+        let mirrored = run("0.18.0", false, "0.17.2", src).await;
+        assert_eq!(
+            mirrored.archive_url,
+            "https://mirror.example/senate/senate-v0.18.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            mirrored.checksums_url,
+            "https://mirror.example/senate/SHA256SUMS.txt"
+        );
+        assert_eq!(
+            mirrored.release_page,
+            format!("{}/oops-rs/senate/releases/tag/v0.18.0", server.url)
+        );
+    }
+
+    async fn release_with(
+        tag: &'static str,
+        archive: Vec<u8>,
+        sums: String,
+        target: Target,
+    ) -> Server {
+        let name = format!(
+            "senate-{tag}-{}.{}",
+            target.triple,
+            target.archive.extension()
+        );
+        serve(Release {
+            tag,
+            redirect: true,
+            assets: vec![(name, archive), (SUMS.into(), sums.into_bytes())],
+        })
+        .await
+    }
+
+    async fn plan_latest(server: &Server, exe: &Path, target: Target) -> Plan {
+        plan(
+            &source(server),
+            target,
+            &Want::default(),
+            &v("0.17.2"),
+            exe,
+            None,
+            EN,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_update_downloads_verifies_and_replaces_both_binaries() {
+        let target = Target::MACOS_ARM;
+        let stem = format!("senate-v0.18.0-{}", target.triple);
+        let archive = tar_gz(
+            &stem,
+            &[
+                ("senate", b"new senate"),
+                ("senated", b"new senated"),
+                ("README.md", b"readme"),
+            ],
+        );
+        let name = format!("{stem}.tar.gz");
+        let other = "0".repeat(64);
+        let sums = format!(
+            "{other}  senate-v0.18.0-x86_64-unknown-linux-gnu.tar.gz\n{}",
+            sums_for(&name, &archive)
+        );
+        let server = release_with("v0.18.0", archive, sums, target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let plan = plan_latest(&server, &exe, target).await;
+        let mut said = Vec::new();
+        let written = install(&plan, target, EN, &mut |line| said.push(line))
+            .await
+            .unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            written,
+            vec![canonical.join("senate"), canonical.join("senated")]
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new senate");
+        assert_eq!(
+            std::fs::read(dir.path().join("senated")).unwrap(),
+            b"new senated"
+        );
+        assert!(!dir.path().join("README.md").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for bin in ["senate", "senated"] {
+                let mode = std::fs::metadata(dir.path().join(bin))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o755, "{bin}");
+            }
+        }
+        assert!(
+            said.iter().any(|line| line.starts_with("verified SHA-256")),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_windows_zip_installs_with_the_old_exe_moved_aside() {
+        let target = Target::WINDOWS_X64;
+        let stem = format!("senate-v0.18.0-{}", target.triple);
+        let archive = zip(
+            &stem,
+            &[("senate.exe", b"new"), ("senated.exe", b"newd")],
+            '/',
+        );
+        let sums = sums_for(&format!("{stem}.zip"), &archive);
+        let server = release_with("v0.18.0", archive, sums, target).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("senate.exe"), b"old").unwrap();
+        let exe = dir.path().join("senate.exe");
+        let plan = plan_latest(&server, &exe, target).await;
+        install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(dir.path().join("senated.exe")).unwrap(),
+            b"newd"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("senate.exe.old")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_checksum_mismatch_changes_nothing() {
+        let target = Target::MACOS_ARM;
+        let stem = format!("senate-v0.18.0-{}", target.triple);
+        let archive = tar_gz(&stem, &[("senate", b"evil"), ("senated", b"evil")]);
+        let sums = format!("{}  {stem}.tar.gz\n", "ab".repeat(32));
+        let server = release_with("v0.18.0", archive, sums, target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let plan = plan_latest(&server, &exe, target).await;
+        let error = install(&plan, target, EN, &mut |_| {}).await.unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"), "{error:#}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old senate");
+        assert_eq!(
+            std::fs::read(dir.path().join("senated")).unwrap(),
+            b"old senated"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_missing_checksum_or_binary_changes_nothing() {
+        let target = Target::MACOS_ARM;
+        let stem = format!("senate-v0.18.0-{}", target.triple);
+        // No entry for this archive.
+        let archive = tar_gz(&stem, &[("senate", b"new"), ("senated", b"new")]);
+        let sums = sums_for("senate-v0.18.0-other.tar.gz", &archive);
+        let server = release_with("v0.18.0", archive, sums, target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let plan = plan_latest(&server, &exe, target).await;
+        let error = install(&plan, target, EN, &mut |_| {}).await.unwrap_err();
+        assert!(
+            error.to_string().contains("not found in SHA256SUMS.txt"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old senate");
+        drop(server);
+
+        // A checked archive without senated.
+        let archive = tar_gz(&stem, &[("senate", b"new")]);
+        let sums = sums_for(&format!("{stem}.tar.gz"), &archive);
+        let server = release_with("v0.18.0", archive, sums, target).await;
+        let plan = plan_latest(&server, &exe, target).await;
+        let error = install(&plan, target, EN, &mut |_| {}).await.unwrap_err();
+        assert!(format!("{error:#}").contains("senated"), "{error:#}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old senate");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_release_without_this_platform_says_so() {
+        let server = serve(Release {
+            tag: "v0.18.0",
+            redirect: true,
+            ..Release::default()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let plan = plan_latest(&server, &exe, Target::LINUX_ARM).await;
+        let error = install(&plan, Target::LINUX_ARM, EN, &mut |_| {})
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("has prebuilt binaries for aarch64-unknown-linux-gnu"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn next_steps_name_the_service_doctor_and_the_app() {
+        let plan = Plan {
+            repo: DEFAULT_REPO.into(),
+            target: Target::MACOS_ARM.triple,
+            archive_kind: ArchiveKind::TarGz,
+            current_version: "0.17.2".into(),
+            tag: "v0.18.0".into(),
+            target_version: "0.18.0".into(),
+            update_available: true,
+            will_install: true,
+            archive_url: String::new(),
+            checksums_url: String::new(),
+            install_dir: PathBuf::from("/x"),
+            homebrew: false,
+            release_page: "https://github.com/oops-rs/senate/releases/tag/v0.18.0".into(),
+        };
+        let both = next_steps(&plan, true, true, EN);
+        assert!(
+            both.contains("senate setup service install --yes"),
+            "{both}"
+        );
+        assert!(both.contains("senate setup doctor"), "{both}");
+        assert!(both.contains("Senate-0.18.0.dmg"), "{both}");
+        let bare = next_steps(&plan, false, false, EN);
+        assert!(!bare.contains("service install"), "{bare}");
+        assert!(!bare.contains(".dmg"), "{bare}");
+        assert!(next_steps(&plan, true, false, Locale::Zh).contains("下一步"));
+    }
+}

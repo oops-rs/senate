@@ -116,6 +116,7 @@ pub mod terminal;
 pub mod terminal_use;
 pub mod testenv;
 mod timeline;
+pub mod update;
 #[cfg(windows)]
 mod win;
 #[cfg(any(windows, test))]
