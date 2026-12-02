@@ -1960,14 +1960,14 @@ dependencies = [
 
 [[package]]
 name = "senate"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "senate-bridge",
 ]
 
 [[package]]
 name = "senate-bridge"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "senate-core"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "senate-markdown"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "comrak",
  "senate-core",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-client"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "bytes",
  "futures",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-protocol"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "chrono",
  "schemars",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "senate-remote-admin"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "senate-scene"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "hex",
  "rustix",
