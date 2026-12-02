@@ -31,6 +31,8 @@ mod cli_scene;
 mod cli_secretary;
 #[path = "cli_terminal.rs"]
 mod cli_terminal;
+#[path = "cli_update.rs"]
+mod cli_update;
 #[path = "cli_remote.rs"]
 mod remote_cli;
 #[path = "cli_session_role.rs"]
@@ -217,6 +219,23 @@ enum Cmd {
   senate scene pack dist/ -o town.senatescene")]
     #[cfg(unix)]
     Scene(cli_scene::Scene),
+    /// Check for a newer Senate release and install it.
+    ///
+    /// Reads the latest release (or the one --version names) from GitHub,
+    /// as install.sh does, and replaces `senate` and `senated` beside the
+    /// running `senate` once the download matches the release's
+    /// SHA256SUMS.txt. Each is written beside the old one and renamed over
+    /// it, never rewritten in place; a running daemon keeps its version
+    /// until it is restarted, which this never does. A Homebrew install is
+    /// left to `brew upgrade senate`. SENATE_REPO and
+    /// SENATE_DOWNLOAD_BASE_URL choose where releases come from.
+    #[command(after_help = "Examples:
+  senate update --check          Is there a newer release?
+  senate update                  Install it (asks first on a terminal)
+  senate update --yes            Install it without asking
+  senate update --version 0.18.0 Install that release, older ones too
+  senate update --dry-run        Show URLs and install dir, download nothing")]
+    Update(cli_update::Update),
     /// Show your recorded local Senate activity by day.
     Stats {
         /// Number of local calendar days ending today (1d to 366d).
@@ -3948,6 +3967,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Observe(args) => cli_observe::run(args),
         Cmd::Card(args) => cli_observe::run_card(args),
         Cmd::Open(args) => cli_open::run(args),
+        Cmd::Update(args) => cli_update::run(args, cli_locale()),
         #[cfg(unix)]
         Cmd::Scene(args) => cli_scene::run(args),
         Cmd::Setup { command } => run_setup(command, output),
@@ -5582,6 +5602,7 @@ fn describe_error(error: &anyhow::Error) -> String {
 /// the command: the `senate-bridge` and `senate` packages both install a
 /// binary that only calls it.
 pub fn main() -> ExitCode {
+    crate::update::remove_aside_beside_self();
     completion::complete();
     let terminal = Terminal::stdout();
     let cli = cli_help::parse(terminal);
