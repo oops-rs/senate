@@ -1678,6 +1678,7 @@ impl Store {
                         effort: row.get(1)?,
                         speed: row.get(2)?,
                         verification_warning: row.get(3)?,
+                        acp: Default::default(),
                     })
                 },
             )

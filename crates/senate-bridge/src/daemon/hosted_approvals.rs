@@ -172,7 +172,7 @@ impl Shared {
         let Some((id, session)) = self.approval_host(session_id)? else {
             return Ok(());
         };
-        if session.runtime == Runtime::Codex {
+        if relayed(session.runtime) {
             self.edit_approvals(&id, |state| {
                 let applies = |n: &ApprovalNotice| {
                     !n.screen && n.at <= at && request_id.is_none_or(|key| n.prompt == key)
@@ -419,7 +419,7 @@ impl Shared {
             let Some((id, session)) = self.approval_host(&prompt.session_id)? else {
                 continue;
             };
-            if session.runtime != Runtime::Codex {
+            if !relayed(session.runtime) {
                 continue;
             }
             let Some(viewer) = host::viewer_activity(&paths, &id) else {
@@ -542,7 +542,7 @@ impl Shared {
         native: &str,
         notice: &ApprovalNotice,
     ) -> bool {
-        if notice.relay_thread.is_some() && notice.runtime == Runtime::Codex {
+        if notice.relay_thread.is_some() && relayed(notice.runtime) {
             return true;
         }
         if notice.archive.is_some() {
@@ -561,7 +561,7 @@ impl Shared {
                 .flatten()
                 .is_some_and(|(id, _)| &id == host_id)
             && (notice.screen
-                || notice.runtime != Runtime::Codex
+                || !relayed(notice.runtime)
                 || self
                     .relay
                     .hosted_prompts()
@@ -579,7 +579,7 @@ impl Shared {
         let Some(committee) = session.joined_committee.as_ref() else {
             return Ok(());
         };
-        if session.runtime != Runtime::Codex {
+        if !relayed(session.runtime) {
             return Ok(());
         }
         if let Some(thread) = self
@@ -949,7 +949,7 @@ fn observe_input(state: &mut HostApprovalState, at: u64) -> bool {
         // approval outcome.
         notice.at <= at
             && !notice.screen
-            && (notice.runtime != Runtime::Codex || notice.relay_thread.is_none())
+            && (!relayed(notice.runtime) || notice.relay_thread.is_none())
     }) || candidate
 }
 
@@ -1004,6 +1004,12 @@ fn typing_keeps_a_relayed_codex_wait_open_for_its_native_outcome() -> anyhow::Re
     }));
     assert!(state.notices[1].archive.is_some());
     Ok(())
+}
+
+/// Its permission requests come through the approvals relay (Codex's
+/// app-server, a `senate acp` session's own report) rather than hooks.
+fn relayed(runtime: Runtime) -> bool {
+    matches!(runtime, Runtime::Codex | Runtime::Acp)
 }
 
 fn open_notice(

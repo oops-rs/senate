@@ -6,6 +6,7 @@
 //! Codex process without a known PID can exit without reporting Stop or
 //! SessionEnd. The daemon cannot reliably clear its working state then.
 
+mod acp;
 pub(crate) mod agy;
 mod claude;
 mod codex;
@@ -37,11 +38,28 @@ pub(crate) fn path(session: &Session) -> Option<PathBuf> {
     if session.runtime == Runtime::Agy {
         return agy::path(session);
     }
-    if !matches!(session.runtime, Runtime::Claude | Runtime::Codex) {
+    if !matches!(
+        session.runtime,
+        Runtime::Claude | Runtime::Codex | Runtime::Acp
+    ) {
         return None;
     }
     let path = PathBuf::from(session.transcript_path.as_ref()?);
-    (path.is_absolute() && path.extension().is_some_and(|ext| ext == "jsonl")).then_some(path)
+    if !(path.is_absolute() && path.extension().is_some_and(|ext| ext == "jsonl")) {
+        return None;
+    }
+    // `senate acp` writes its own record, at `acp/<native id>.jsonl` in
+    // Senate's home: nothing else is read as one.
+    if session.runtime == Runtime::Acp {
+        let native = session.runtime.native_id(&session.session_id)?;
+        let named = path.file_stem().is_some_and(|stem| stem == native)
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|dir| dir == "acp");
+        return named.then_some(path);
+    }
+    Some(path)
 }
 
 fn open_file(path: &Path) -> io::Result<File> {
@@ -220,6 +238,7 @@ impl Transcript {
                 let events = match self.runtime {
                     Runtime::Claude => claude::events(&record),
                     Runtime::Codex => codex::events(&record, &mut self.codex_context),
+                    Runtime::Acp => acp::events(&record),
                     _ => Vec::new(),
                 };
                 for event in events {
@@ -352,11 +371,17 @@ struct ToolResult {
     failed: bool,
     output: Option<String>,
     exit_code: Option<i64>,
+    /// What the finished call turned out to be, when only its result says
+    /// (an ACP edit's diff arrives with its completion).
+    detail: Option<TimelineToolDetail>,
 }
 
 impl ToolResult {
     fn fold_into(self, item: &mut TimelineItem) {
         if let TimelineKind::ToolCall { status, detail, .. } = &mut item.kind {
+            if let Some(finished) = self.detail {
+                *detail = finished;
+            }
             *status = if self.failed || self.exit_code.is_some_and(|code| code != 0) {
                 TimelineToolStatus::Failed
             } else {

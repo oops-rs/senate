@@ -19,6 +19,7 @@
 #[path = "../support/common.rs"]
 mod common;
 
+mod acp;
 mod agent_mode;
 mod alone;
 mod boundary;

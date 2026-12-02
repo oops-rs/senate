@@ -1039,13 +1039,13 @@ mod tests {
         assert!(Reader::scan(None, "/nonexistent/record.jsonl".into(), Runtime::Claude).is_none());
     }
 
-    /// Which sessions keep a record to look in: Claude Code, Codex and agy.
-    /// An ACP client keeps none Senate reads, whatever path it names, so
-    /// what it took stays `injected` and is never woken for or reported.
+    /// Which sessions keep a record to look in: Claude Code, Codex, agy,
+    /// and `senate acp`, whose record is its own transcript in Senate's
+    /// home: any other path an ACP session names is not read.
     // Unix paths and programs; remote authority is Unix only.
     #[cfg(unix)]
     #[test]
-    fn an_acp_session_has_no_record_to_look_in() {
+    fn an_acp_session_is_read_only_from_its_own_record() {
         let now = chrono::Utc::now();
         let session = |runtime: &str, id: &str| -> Session {
             serde_json::from_value(serde_json::json!({
@@ -1055,7 +1055,15 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(crate::timeline::path(&session("acp", "acp-1")).is_none());
+        let acp = "acp:2b9b4e69-4343-445b-b696-6cf131b893e7";
+        assert!(crate::timeline::path(&session("acp", acp)).is_none());
+        let mut own = session("acp", acp);
+        own.transcript_path =
+            Some("/home/.senate/acp/2b9b4e69-4343-445b-b696-6cf131b893e7.jsonl".into());
+        assert_eq!(
+            crate::timeline::path(&own).as_deref(),
+            own.transcript_path.as_deref().map(Path::new)
+        );
         for runtime in ["claude", "codex"] {
             assert_eq!(
                 crate::timeline::path(&session(runtime, "s-1")).as_deref(),

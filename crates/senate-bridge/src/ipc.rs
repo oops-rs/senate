@@ -412,6 +412,8 @@ pub enum HostedRuntime {
     Claude,
     // The Antigravity CLI.
     Agy,
+    /// Any Agent Client Protocol agent, run by `senate acp`.
+    Acp,
 }
 
 /// A profile lookup at the daemon. Its runtime assertion travels inside
@@ -440,6 +442,43 @@ pub struct HostedModel {
     /// A launch-time mismatch or an unavailable verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_warning: Option<String>,
+    /// ACP only: which agent to run and what it may do unasked.
+    #[serde(flatten)]
+    pub acp: AcpLaunch,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AcpPermissionChange {
+    Opened {
+        /// The tool call's title, one line.
+        summary: String,
+        kind: senate_acp::ToolKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<serde_json::Value>,
+    },
+    Closed,
+}
+
+/// How `senate acp` starts an ACP agent: an explicit command, else a known
+/// agent by name ([`crate::acp::presets`]), else the first one on PATH.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpLaunch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<senate_acp::PermissionMode>,
+    /// Allow calls of Senate's own MCP tools without asking.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trust_senate_tools: bool,
+}
+
+impl AcpLaunch {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 impl From<HostedRuntime> for Runtime {
@@ -448,6 +487,7 @@ impl From<HostedRuntime> for Runtime {
             HostedRuntime::Codex => Self::Codex,
             HostedRuntime::Claude => Self::Claude,
             HostedRuntime::Agy => Self::Agy,
+            HostedRuntime::Acp => Self::Acp,
         }
     }
 }
@@ -1497,6 +1537,14 @@ pub enum Request {
     HostedSessionEnd {
         session_id: String,
         host_id: EventId,
+    },
+    /// From `senate acp`: a permission request of its agent now waits for a
+    /// person, or no longer does. Waiting ones are listed with the other
+    /// approvals and answered through the session's socket.
+    AcpPermission {
+        session_id: String,
+        permission: u64,
+        change: AcpPermissionChange,
     },
     /// An observation from a Claude hook installed by its terminal host.
     HostedClaudeApproval {

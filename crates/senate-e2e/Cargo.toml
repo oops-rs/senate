@@ -15,8 +15,18 @@ path = "../senate-bridge/src/main.rs"
 test = false
 bench = false
 
+# The scripted ACP agent the hosted `senate acp` tests run.
+[[bin]]
+name = "senate-e2e-fake-acp"
+path = "src/bin/fake_acp.rs"
+test = false
+bench = false
+
 [dependencies]
 senate-bridge = { workspace = true }
+senate-acp = { workspace = true, features = ["fake"] }
+anyhow = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "io-std"] }
 
 [dev-dependencies]
 senate-core = { workspace = true }

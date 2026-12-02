@@ -230,13 +230,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<R, W> {
             .entry(session.clone())
             .or_default()
             .push(("user".into(), text.clone()));
-        // A Senate delivery arrives with context before the message itself.
-        let command = text
+        // A Senate delivery wraps the message in context, its body lines
+        // behind `│`: the last line naming a command is the command.
+        const COMMANDS: [&str; 6] = ["hello", "permit", "files", "run", "edit", "wait"];
+        let lines: Vec<&str> = text
             .lines()
+            .map(|line| line.trim().trim_start_matches('│').trim())
+            .filter(|line| !line.is_empty())
+            .collect();
+        let command = lines
+            .iter()
             .rev()
-            .find(|line| !line.trim().is_empty())
+            .find(|line| COMMANDS.contains(&line.split(' ').next().unwrap_or_default()))
+            .or(lines.last())
+            .copied()
             .unwrap_or_default()
-            .trim()
             .to_owned();
         let (word, rest) = command.split_once(' ').unwrap_or((&command, ""));
         let mut stop = "end_turn";

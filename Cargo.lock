@@ -2690,6 +2690,7 @@ dependencies = [
  "rustix",
  "rustls",
  "security-framework",
+ "senate-acp",
  "senate-core",
  "senate-markdown",
  "senate-observe",
@@ -2737,9 +2738,11 @@ dependencies = [
 name = "senate-e2e"
 version = "0.17.2"
 dependencies = [
+ "anyhow",
  "chrono",
  "ractor",
  "reqwest",
+ "senate-acp",
  "senate-bridge",
  "senate-core",
  "senate-log",

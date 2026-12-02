@@ -59,6 +59,7 @@
 //! Every path the bridge touches lives under [`paths::Paths`]
 //! (`~/.senate`, or `$SENATE_HOME`).
 
+pub mod acp;
 pub mod agent;
 pub mod app_confirmation;
 pub mod approvals;
