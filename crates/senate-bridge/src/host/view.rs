@@ -708,7 +708,8 @@ pub(super) enum Key {
 
 /// The keys in `pending`, leaving behind only the start of one that may
 /// still be arriving. Anything that is no key of the viewer is dropped.
-pub(super) fn keys(pending: &mut Vec<u8>) -> Vec<Key> {
+#[cfg(test)]
+fn keys(pending: &mut Vec<u8>) -> Vec<Key> {
     decode_keys(pending, None)
 }
 
