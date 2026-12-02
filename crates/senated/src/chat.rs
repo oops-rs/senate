@@ -965,6 +965,16 @@ impl RecordingSurface {
         Ok(())
     }
 
+    /// Reply progress on a message of a conversation that is not live is
+    /// dropped here (true); one this run no longer holds is refused.
+    fn progress_off_platform(&self, message_ref: &str) -> Result<bool, SurfaceError> {
+        if lock(&self.inner.state).sims.is_offline(message_ref) == Some(true) {
+            return Ok(true);
+        }
+        Self::orphaned_sim_ref(message_ref)?;
+        Ok(false)
+    }
+
     fn orphaned_sim_target(target: &PostTarget) -> Result<(), SurfaceError> {
         match target {
             PostTarget::Reply { message_ref, .. } => Self::orphaned_sim_ref(message_ref),
@@ -1189,6 +1199,55 @@ impl ChatSurface for RecordingSurface {
 
     async fn release_group(&self, group_id: &str) -> Result<bool, SurfaceError> {
         self.inner.surface.release_group(group_id).await
+    }
+
+    // Progress on a simulated message the platform never saw stays off it.
+
+    async fn start_reply_progress(
+        &self,
+        message_ref: &str,
+        label: &str,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        if self.progress_off_platform(message_ref)? {
+            return Ok(());
+        }
+        self.inner
+            .surface
+            .start_reply_progress(message_ref, label, operation_id)
+            .await
+    }
+
+    async fn update_reply_progress(
+        &self,
+        message_ref: &str,
+        label: &str,
+        step_id: Option<&str>,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        if self.progress_off_platform(message_ref)? {
+            return Ok(());
+        }
+        self.inner
+            .surface
+            .update_reply_progress(message_ref, label, step_id, operation_id)
+            .await
+    }
+
+    async fn finish_reply_progress(
+        &self,
+        message_ref: &str,
+        text: &str,
+        completed: bool,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        if self.progress_off_platform(message_ref)? {
+            return Ok(());
+        }
+        self.inner
+            .surface
+            .finish_reply_progress(message_ref, text, completed, operation_id)
+            .await
     }
 }
 

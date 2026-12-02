@@ -1012,6 +1012,24 @@ async fn a_simulated_ref_this_run_no_longer_holds_never_reaches_the_platform() {
     assert!(rejected(
         &mount.surface.adopt_group(orphan).await.map(|_| ())
     ));
+    assert!(rejected(
+        &mount
+            .surface
+            .start_reply_progress(orphan, "working", "op6")
+            .await
+    ));
+    assert!(rejected(
+        &mount
+            .surface
+            .update_reply_progress(orphan, "routed", Some("routed"), "op7")
+            .await
+    ));
+    assert!(rejected(
+        &mount
+            .surface
+            .finish_reply_progress(orphan, "stopped", false, "op8")
+            .await
+    ));
 
     assert_eq!(rig.fake.posts(), [], "nothing posted");
     assert_eq!(rig.fake.card_updates(), []);

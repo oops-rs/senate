@@ -240,6 +240,55 @@ pub trait ChatSurface: Send + Sync + 'static {
     async fn release_group(&self, _group_id: &str) -> Result<bool, SurfaceError> {
         unsupported("group release")
     }
+
+    /// Show that the Speaker is working on the platform message
+    /// `message_ref`, with `label` (in the committee's language) as what it
+    /// is doing. How the surface shows it (a progress card in the message's
+    /// thread, a reaction, a typing indicator) is its own business.
+    ///
+    /// A reply posted to `message_ref` afterwards
+    /// ([`post`](Self::post), [`post_mentioning`](Self::post_mentioning)
+    /// or [`post_card`](Self::post_card) with
+    /// [`PostTarget::Reply`]) closes the progress in place: the Speaker
+    /// sends no [`finish_reply_progress`](Self::finish_reply_progress)
+    /// after its normal reply. Starting progress that is already open is
+    /// not an error.
+    async fn start_reply_progress(
+        &self,
+        _message_ref: &str,
+        _label: &str,
+        _operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        unsupported("reply progress")
+    }
+
+    /// Replace the label of the progress open on `message_ref`. `step_id`,
+    /// when given, is stable for one step of the work (being routed to a
+    /// seat, say). Progress that is no longer open (a reply closed it) is
+    /// not an error: the update is dropped.
+    async fn update_reply_progress(
+        &self,
+        _message_ref: &str,
+        _label: &str,
+        _step_id: Option<&str>,
+        _operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        unsupported("reply progress")
+    }
+
+    /// Close the progress open on `message_ref` without a reply, showing
+    /// `text`. `completed` is false when the Speaker could not finish (its
+    /// model is down, it gave up on this attempt). Progress that is no
+    /// longer open is not an error.
+    async fn finish_reply_progress(
+        &self,
+        _message_ref: &str,
+        _text: &str,
+        _completed: bool,
+        _operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        unsupported("reply progress")
+    }
 }
 
 /// The Speaker was mentioned (or a Speaker post was replied to) in a group
@@ -330,6 +379,22 @@ mod tests {
         ));
         assert!(matches!(
             surface.release_group("backend").await,
+            Err(SurfaceError::Unsupported(_))
+        ));
+        assert!(matches!(
+            surface.start_reply_progress("m-1", "working", "op5").await,
+            Err(SurfaceError::Unsupported(_))
+        ));
+        assert!(matches!(
+            surface
+                .update_reply_progress("m-1", "routed", Some("routed"), "op6")
+                .await,
+            Err(SurfaceError::Unsupported(_))
+        ));
+        assert!(matches!(
+            surface
+                .finish_reply_progress("m-1", "stopped", false, "op7")
+                .await,
             Err(SurfaceError::Unsupported(_))
         ));
     }

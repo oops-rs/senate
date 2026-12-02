@@ -27,7 +27,7 @@ use super::transport::{self, RemoteSurface};
 use crate::{Assembly, ChatGateway, SenatedConfig};
 
 const TOKEN: &str = "conformance-token";
-const EVERY_OP: [&str; 11] = [
+const EVERY_OP: [&str; 14] = [
     "post",
     "post_mentioning",
     "post_card",
@@ -39,6 +39,9 @@ const EVERY_OP: [&str; 11] = [
     "set_announcement",
     "adopt_group",
     "release_group",
+    "start_reply_progress",
+    "update_reply_progress",
+    "finish_reply_progress",
 ];
 
 /// Every call the adapter received, as `(op, args)`.
@@ -363,6 +366,72 @@ async fn an_adapter_with_every_op_serves_every_surface_method() {
         ("release_group".into(), json!({"group_id":"g-bound"}))
     );
 
+    surface
+        .start_reply_progress("m-ask", "Understanding and triaging…", "op-progress")
+        .await
+        .unwrap();
+    assert_eq!(
+        served.last(),
+        (
+            "start_reply_progress".into(),
+            json!({"message_ref":"m-ask","label":"Understanding and triaging…","operation_id":"op-progress"})
+        )
+    );
+    surface
+        .update_reply_progress(
+            "m-ask",
+            "Routed to refund-dev, waiting for reply…",
+            Some("routed"),
+            "op-routed",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        served.last(),
+        (
+            "update_reply_progress".into(),
+            json!({"message_ref":"m-ask","label":"Routed to refund-dev, waiting for reply…","step_id":"routed","operation_id":"op-routed"})
+        )
+    );
+    // No step: the field is left out, not null.
+    surface
+        .update_reply_progress("m-ask", "Still working…", None, "op-relabel")
+        .await
+        .unwrap();
+    assert_eq!(
+        served.last(),
+        (
+            "update_reply_progress".into(),
+            json!({"message_ref":"m-ask","label":"Still working…","operation_id":"op-relabel"})
+        )
+    );
+    surface
+        .finish_reply_progress(
+            "m-ask",
+            "The Speaker's model is unavailable.",
+            false,
+            "op-finish",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        served.last(),
+        (
+            "finish_reply_progress".into(),
+            json!({"message_ref":"m-ask","text":"The Speaker's model is unavailable.","completed":false,"operation_id":"op-finish"})
+        )
+    );
+    // Replayed progress is the same operation; its result is null again.
+    surface
+        .finish_reply_progress(
+            "m-ask",
+            "The Speaker's model is unavailable.",
+            false,
+            "op-finish",
+        )
+        .await
+        .unwrap();
+
     // A retry with the same operation_id is the same operation.
     let again = surface.post_card(root, &card(), "op-card").await.unwrap();
     assert_eq!(again.message_ref, carded.message_ref);
@@ -424,6 +493,17 @@ async fn an_adapter_from_before_the_new_ops_keeps_working() {
         markdown: String::new(),
     };
     unsupported(surface.set_announcement("g-bound", &section, "h").await);
+    unsupported(surface.start_reply_progress("m-1", "working", "i").await);
+    unsupported(
+        surface
+            .update_reply_progress("m-1", "routed", Some("routed"), "j")
+            .await,
+    );
+    unsupported(
+        surface
+            .finish_reply_progress("m-1", "stopped", false, "k")
+            .await,
+    );
     assert_eq!(
         served.calls.lock().unwrap().len(),
         before,

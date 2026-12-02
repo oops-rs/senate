@@ -57,6 +57,40 @@ pub(crate) struct Caps {
     pub(crate) members: bool,
     /// Set the Speaker's section of a group's announcement.
     pub(crate) announcements: bool,
+    /// Show progress under a message the Speaker is working on.
+    pub(crate) progress: bool,
+}
+
+/// One reply-progress call, as the surface received it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProgressCall {
+    Start {
+        message_ref: String,
+        label: String,
+        operation_id: String,
+    },
+    Update {
+        message_ref: String,
+        label: String,
+        step_id: Option<String>,
+        operation_id: String,
+    },
+    Finish {
+        message_ref: String,
+        text: String,
+        completed: bool,
+        operation_id: String,
+    },
+}
+
+impl ProgressCall {
+    pub(crate) fn operation_id(&self) -> &str {
+        match self {
+            Self::Start { operation_id, .. }
+            | Self::Update { operation_id, .. }
+            | Self::Finish { operation_id, .. } => operation_id,
+        }
+    }
 }
 
 impl Default for Caps {
@@ -68,6 +102,7 @@ impl Default for Caps {
             groups: false,
             members: false,
             announcements: true,
+            progress: false,
         }
     }
 }
@@ -80,6 +115,7 @@ impl Caps {
         groups: true,
         members: true,
         announcements: true,
+        progress: true,
     };
 
     /// Everything but group management: an Agent group is adopted.
@@ -127,6 +163,12 @@ struct State {
     /// Every set_announcement call: (group, section, operation id), the
     /// unsupported ones too.
     announcements: Vec<(String, AnnouncementSection, String)>,
+    /// Every progress call that landed (replays excluded).
+    progress: Vec<ProgressCall>,
+    progress_operations: HashSet<String>,
+    /// Calls on a message, in the order they reached the surface:
+    /// `start`, `update`, `finish`, and `reply` for a post replying to it.
+    timeline: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -227,6 +269,45 @@ impl FakeSurface {
         self.lock().invite_attempts.clone()
     }
 
+    /// Every progress call that landed, in order.
+    pub(crate) fn progress(&self) -> Vec<ProgressCall> {
+        self.lock().progress.clone()
+    }
+
+    /// What reached the surface for `message_ref`, in order: `start`,
+    /// `update`, `finish`, `reply`.
+    pub(crate) fn timeline(&self, message_ref: &str) -> Vec<String> {
+        self.lock()
+            .timeline
+            .iter()
+            .filter(|(r, _)| r == message_ref)
+            .map(|(_, what)| what.clone())
+            .collect()
+    }
+
+    fn progress_call(&self, call: ProgressCall) -> Result<(), SurfaceError> {
+        let mut state = self.lock();
+        if !state.caps.progress {
+            return unsupported("reply progress");
+        }
+        if !state
+            .progress_operations
+            .insert(call.operation_id().to_owned())
+        {
+            state.duplicates += 1;
+            return Ok(());
+        }
+        let (message_ref, what) = match &call {
+            ProgressCall::Start { message_ref, .. } => (message_ref, "start"),
+            ProgressCall::Update { message_ref, .. } => (message_ref, "update"),
+            ProgressCall::Finish { message_ref, .. } => (message_ref, "finish"),
+        };
+        let entry = (message_ref.clone(), what.to_owned());
+        state.timeline.push(entry);
+        state.progress.push(call);
+        Ok(())
+    }
+
     pub(crate) fn fail_next(&self, error: SurfaceError) {
         self.lock().faults.push_back(Fault::Fail(error));
     }
@@ -303,6 +384,10 @@ impl FakeSurface {
             });
         }
         let posted = Self::mint(&mut state, &target);
+        if let PostTarget::Reply { message_ref, .. } = &target {
+            let entry = (message_ref.clone(), "reply".to_owned());
+            state.timeline.push(entry);
+        }
         state.operations.insert(
             operation_id.to_owned(),
             (target.clone(), content, posted.clone()),
@@ -530,5 +615,48 @@ impl ChatSurface for FakeSurface {
             .announcement_operations
             .insert(operation_id.to_owned(), payload);
         Ok(())
+    }
+
+    async fn start_reply_progress(
+        &self,
+        message_ref: &str,
+        label: &str,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        self.progress_call(ProgressCall::Start {
+            message_ref: message_ref.to_owned(),
+            label: label.to_owned(),
+            operation_id: operation_id.to_owned(),
+        })
+    }
+
+    async fn update_reply_progress(
+        &self,
+        message_ref: &str,
+        label: &str,
+        step_id: Option<&str>,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        self.progress_call(ProgressCall::Update {
+            message_ref: message_ref.to_owned(),
+            label: label.to_owned(),
+            step_id: step_id.map(str::to_owned),
+            operation_id: operation_id.to_owned(),
+        })
+    }
+
+    async fn finish_reply_progress(
+        &self,
+        message_ref: &str,
+        text: &str,
+        completed: bool,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        self.progress_call(ProgressCall::Finish {
+            message_ref: message_ref.to_owned(),
+            text: text.to_owned(),
+            completed,
+            operation_id: operation_id.to_owned(),
+        })
     }
 }

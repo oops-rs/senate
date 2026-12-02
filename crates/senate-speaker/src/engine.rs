@@ -183,6 +183,7 @@ mod desk;
 mod gone;
 mod memory;
 mod offline;
+mod reply_progress;
 mod route;
 mod takeover;
 mod tasks;
@@ -1143,6 +1144,8 @@ pub(crate) struct Engine {
     takeover_stale: Duration,
     /// Cards were found unsupported (logged once).
     cards_unsupported: AtomicBool,
+    /// Progress open under platform messages the Speaker is working on.
+    reply_progress: reply_progress::ReplyProgress,
     /// The log's epoch, part of every operation id.
     epoch: Option<String>,
     myself: ActorRef<SpeakerMsg>,
@@ -1238,6 +1241,7 @@ impl Engine {
             card_debounce: config.card_debounce(),
             takeover_stale: config.takeover_stale(),
             cards_unsupported: AtomicBool::new(false),
+            reply_progress: reply_progress::ReplyProgress::default(),
             epoch,
             myself,
             committees: HashMap::new(),
@@ -1273,6 +1277,11 @@ impl Engine {
 
     /// Stop every fallback timer and Brain call (the actor is going away).
     pub(crate) fn shutdown(&mut self) {
+        let committees: Vec<CommitteeId> = self.committees.keys().cloned().collect();
+        for committee in &committees {
+            let text = render::progress_stopped(self.locale(committee));
+            self.abandon_reply_progress(committee, text);
+        }
         for state in self.committees.values_mut() {
             for open in state.open.values_mut() {
                 if let Some(timer) = open.timer.take() {
@@ -1419,6 +1428,9 @@ impl Engine {
                     state.seat_picks.retain(|(seq, _, _), _| *seq != event.seq);
                     self.agent_progress.remove(&(committee.clone(), event.seq));
                 }
+                if event.kind == Kind::Chat {
+                    self.settle_reply_progress(&committee, event.seq).await;
+                }
                 if memory::is_discussion(&event) {
                     self.arm_quiet(&committee);
                 }
@@ -1445,6 +1457,10 @@ impl Engine {
 
     fn stall(&mut self, committee: &CommitteeId, stall: &Stall) {
         warn!(%committee, error = %stall, "speaker paused on this committee; retrying shortly");
+        // The retry acts on the decision already taken and does not start
+        // progress again: close this attempt's now rather than leave it.
+        let text = render::progress_retrying(self.locale(committee));
+        self.abandon_reply_progress(committee, text);
         if let Some(state) = self.committees.get_mut(committee) {
             if state.stalled {
                 return;
@@ -1974,6 +1990,8 @@ impl Engine {
         let platform = self.surface.platform().to_owned();
         let operation = self.op_id(committee, seq, &plan.target)?;
         let mut is_card = false;
+        self.before_reply(&plan.to).await;
+        let reply_to = plan.to.clone();
         let posted = match &plan.card {
             Some(card) => match self
                 .call(self.surface.post_card(plan.to.clone(), card, &operation))
@@ -1994,6 +2012,7 @@ impl Engine {
         let Some(posted) = posted else {
             return Ok(());
         };
+        self.replied(&reply_to);
         let message_ref = plan.record_as.unwrap_or(posted.message_ref);
         let mirror = MirrorRef {
             committee: committee.clone(),
@@ -2846,6 +2865,7 @@ impl Engine {
                         locale: l,
                         work: self.does_work(),
                     };
+                    self.start_reply_progress(chat, render::progress_working(l));
                     if self.mode == SpeakerMode::Agent {
                         self.start_conversation(chat, utterance);
                         return Ok(Flow::Await);
@@ -2980,6 +3000,12 @@ impl Engine {
         let (intent, confirm) = match decision {
             Decision::Say(text) => return self.say(chat, &text).await,
             Decision::ModelDown(error) => {
+                let finish = reply_progress::Finish {
+                    text: render::progress_model_down(l).to_owned(),
+                    completed: false,
+                };
+                self.end_reply_progress(&chat.committee, chat.seq, Some(finish))
+                    .await;
                 let text = render::model_unavailable(l, as_command(&chat.body, l).as_deref());
                 let flow = self.say(chat, &text).await?;
                 self.report_model_failure(chat, &error).await?;
@@ -3479,6 +3505,10 @@ impl Engine {
             {
                 stored.push(event);
             }
+        }
+        if !stored.is_empty() {
+            let label = render::progress_routed(l, self.seat_names(), &stored);
+            self.route_reply_progress(chat, label);
         }
         if stored.len() > 1
             && let Some(mirror) = chat
@@ -4114,6 +4144,8 @@ impl Engine {
         text: &str,
         operation_id: &str,
     ) -> Result<Option<Posted>, Stall> {
+        self.before_reply(&target).await;
+        let reply_to = target.clone();
         let result =
             tokio::time::timeout(POST_TIMEOUT, self.surface.post(target, text, operation_id))
                 .await
@@ -4124,7 +4156,10 @@ impl Engine {
                     )))
                 });
         match result {
-            Ok(posted) => Ok(Some(posted)),
+            Ok(posted) => {
+                self.replied(&reply_to);
+                Ok(Some(posted))
+            }
             Err(SurfaceError::Rejected(reason) | SurfaceError::Unsupported(reason)) => {
                 warn!(operation_id, %reason, "the chat surface refused a post; passing it");
                 Ok(None)

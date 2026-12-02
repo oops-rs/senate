@@ -1,0 +1,349 @@
+//! Progress under a message while the Speaker works on it in natural
+//! language: started before the model is asked, relabelled when the message
+//! is routed to a seat, closed by the reply itself (no finish after it), and
+//! finished unfinished when no reply comes (model down, a stall, the Speaker
+//! stopping). Never for simulated chat, a fixed command, or a surface that
+//! cannot show it.
+
+use std::time::Duration;
+
+use senate_core::{Hub, Locale, SurfaceError};
+
+use super::hub::MemoryHub;
+use super::rig::{GROUP, Rig, agent_path, bind_event, config_in, mention, refund};
+use super::surface::{Caps, FakeSurface, ProgressCall};
+use crate::{AgentTurn, BrainError, Intent, RelayKind, ScriptedBrain, SpeakerMode, render};
+
+const ASK: &str = "m_ask";
+const REPLY: &str = "Here is your answer.";
+
+async fn rig_with(mode: SpeakerMode, locale: Locale, caps: Caps) -> Rig {
+    let hub = MemoryHub::new();
+    hub.append(bind_event(&refund(), GROUP))
+        .await
+        .expect("bind");
+    hub.connect(&refund(), &agent_path("alice"));
+    let mut config = config_in(locale);
+    config.mode = mode;
+    Rig::start_config(hub, FakeSurface::with(caps), ScriptedBrain::new(), config).await
+}
+
+async fn rig(mode: SpeakerMode, locale: Locale) -> Rig {
+    rig_with(
+        mode,
+        locale,
+        Caps {
+            progress: true,
+            ..Caps::default()
+        },
+    )
+    .await
+}
+
+fn script(rig: &Rig, mode: SpeakerMode, intent: Intent) {
+    match mode {
+        SpeakerMode::Intent => {
+            rig.brain.interprets(Ok(intent));
+        }
+        SpeakerMode::Agent => {
+            let turn = match intent {
+                Intent::None { reply } => AgentTurn::say(reply),
+                intent => AgentTurn::act("", vec![intent]),
+            };
+            rig.brain.converses(Ok(turn));
+        }
+    }
+}
+
+fn fail(rig: &Rig, mode: SpeakerMode, error: BrainError) {
+    match mode {
+        SpeakerMode::Intent => {
+            rig.brain.interprets(Err(error));
+        }
+        SpeakerMode::Agent => {
+            rig.brain.converses(Err(error));
+        }
+    }
+}
+
+fn start(label: &str) -> impl Fn(&ProgressCall) -> bool + '_ {
+    move |call| matches!(call, ProgressCall::Start { message_ref, label: l, .. } if message_ref == ASK && l == label)
+}
+
+/// Let progress sent without waiting (a stall, the Speaker stopping) land.
+async fn until(rig_surface: &FakeSurface, what: impl Fn(&[ProgressCall]) -> bool) {
+    for _ in 0..400 {
+        if what(&rig_surface.progress()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("progress never got there: {:#?}", rig_surface.progress());
+}
+
+#[tokio::test]
+async fn a_reply_closes_progress_and_no_finish_follows_in_both_modes() {
+    for mode in [SpeakerMode::Intent, SpeakerMode::Agent] {
+        let rig = rig(mode, Locale::En).await;
+        script(
+            &rig,
+            mode,
+            Intent::None {
+                reply: REPLY.into(),
+            },
+        );
+        rig.append(mention("pm", "Can you explain this?", ASK))
+            .await;
+        rig.settle().await;
+
+        let progress = rig.surface.progress();
+        assert_eq!(progress.len(), 1, "{mode:?}: {progress:#?}");
+        assert!(
+            start("Understanding and triaging…")(&progress[0]),
+            "{mode:?}"
+        );
+        assert_eq!(rig.surface.timeline(ASK), ["start", "reply"], "{mode:?}");
+        let posts = rig.surface.posts();
+        assert_eq!(posts.len(), 1, "{mode:?}");
+        assert_eq!(posts[0].markdown, REPLY);
+        // Its own operation id, never one a reply could carry.
+        assert_ne!(posts[0].operation_id, progress[0].operation_id());
+        assert_eq!(rig.surface.conflicts(), 0);
+        rig.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_relay_is_shown_routed_to_its_seat_and_the_acknowledgement_closes_it() {
+    for mode in [SpeakerMode::Intent, SpeakerMode::Agent] {
+        let rig = rig(mode, Locale::En).await;
+        script(
+            &rig,
+            mode,
+            Intent::Relay {
+                targets: vec!["alice".into()],
+                kind: RelayKind::Question,
+                body: "Is the refund limit 30 days?".into(),
+            },
+        );
+        rig.append(mention("pm", "Ask alice's agent about the limit", ASK))
+            .await;
+        rig.settle().await;
+
+        let progress = rig.surface.progress();
+        assert_eq!(progress.len(), 2, "{mode:?}: {progress:#?}");
+        assert!(
+            start("Understanding and triaging…")(&progress[0]),
+            "{mode:?}"
+        );
+        match &progress[1] {
+            ProgressCall::Update {
+                message_ref,
+                label,
+                step_id,
+                ..
+            } => {
+                assert_eq!(message_ref, ASK);
+                assert!(label.starts_with("Routed to "), "{label}");
+                assert!(label.contains("claude"), "names the seat: {label}");
+                assert!(label.ends_with(", waiting for reply…"), "{label}");
+                assert_eq!(step_id.as_deref(), Some("routed"));
+            }
+            other => panic!("{mode:?}: not the routed step: {other:?}"),
+        }
+        // The relay's acknowledgement replies under the message and closes
+        // the progress there: nothing else is sent for it.
+        assert_eq!(
+            rig.surface.timeline(ASK),
+            ["start", "update", "reply"],
+            "{mode:?}"
+        );
+        rig.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn routed_progress_is_in_the_committees_language() {
+    let rig = rig(SpeakerMode::Intent, Locale::Zh).await;
+    script(
+        &rig,
+        SpeakerMode::Intent,
+        Intent::Relay {
+            targets: vec!["alice".into()],
+            kind: RelayKind::Question,
+            body: "退款上限是 30 天吗？".into(),
+        },
+    );
+    rig.append(mention("pm", "问一下 alice 的 agent 退款上限", ASK))
+        .await;
+    rig.settle().await;
+    let progress = rig.surface.progress();
+    assert!(start("正在理解与分诊…")(&progress[0]), "{progress:#?}");
+    let ProgressCall::Update { label, .. } = &progress[1] else {
+        panic!("{progress:#?}");
+    };
+    assert!(label.starts_with("已转交 "), "{label}");
+    assert!(label.ends_with("，等待回复…"), "{label}");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_model_failure_finishes_progress_unfinished_before_the_reply() {
+    for mode in [SpeakerMode::Intent, SpeakerMode::Agent] {
+        let rig = rig(mode, Locale::En).await;
+        fail(
+            &rig,
+            mode,
+            BrainError::Unavailable("private model error".into()),
+        );
+        rig.append(mention("pm", "Can you explain this?", ASK))
+            .await;
+        rig.settle().await;
+
+        let progress = rig.surface.progress();
+        assert_eq!(progress.len(), 2, "{mode:?}: {progress:#?}");
+        assert_eq!(
+            progress[1],
+            ProgressCall::Finish {
+                message_ref: ASK.into(),
+                text: render::progress_model_down(Locale::En).into(),
+                completed: false,
+                operation_id: progress[1].operation_id().into(),
+            },
+            "{mode:?}"
+        );
+        assert!(!progress[1].operation_id().contains("private"));
+        assert_eq!(
+            rig.surface.timeline(ASK),
+            ["start", "finish", "reply"],
+            "{mode:?}"
+        );
+        rig.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_with_nothing_to_say_finishes_progress_as_done() {
+    let rig = rig(SpeakerMode::Intent, Locale::En).await;
+    script(
+        &rig,
+        SpeakerMode::Intent,
+        Intent::None {
+            reply: String::new(),
+        },
+    );
+    rig.append(mention("pm", "ok", ASK)).await;
+    rig.settle().await;
+    let progress = rig.surface.progress();
+    assert_eq!(progress.len(), 2, "{progress:#?}");
+    assert!(matches!(
+        &progress[1],
+        ProgressCall::Finish { text, completed: true, .. } if text == "Done."
+    ));
+    assert!(rig.surface.posts().is_empty());
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_stall_finishes_progress_unfinished_and_the_retry_still_replies() {
+    let rig = rig(SpeakerMode::Intent, Locale::En).await;
+    script(
+        &rig,
+        SpeakerMode::Intent,
+        Intent::None {
+            reply: REPLY.into(),
+        },
+    );
+    rig.surface
+        .fail_next(SurfaceError::Unavailable("gateway restarting".into()));
+    rig.append(mention("pm", "Can you explain this?", ASK))
+        .await;
+    rig.settle().await;
+    until(&rig.surface, |p| p.len() == 2).await;
+    assert!(matches!(
+        &rig.surface.progress()[1],
+        ProgressCall::Finish { completed: false, text, .. }
+            if text == render::progress_retrying(Locale::En)
+    ));
+
+    // The retry acts on the decision already taken: the reply, and no
+    // second progress.
+    for _ in 0..400 {
+        if !rig.surface.posts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    rig.settle().await;
+    assert_eq!(rig.surface.texts(), [REPLY]);
+    assert_eq!(rig.surface.timeline(ASK), ["start", "finish", "reply"]);
+    assert_eq!(rig.brain.utterances().len(), 1, "asked once");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn the_speaker_stopping_finishes_open_progress() {
+    let rig = rig(SpeakerMode::Agent, Locale::En).await;
+    rig.brain
+        .converses_after(Duration::from_secs(3600), Ok(AgentTurn::say(REPLY)));
+    rig.append(mention("pm", "Can you explain this?", ASK))
+        .await;
+    until(&rig.surface, |p| p.len() == 1).await;
+    let surface = rig.surface.clone();
+    rig.stop().await;
+    until(&surface, |p| p.len() == 2).await;
+    assert!(matches!(
+        &surface.progress()[1],
+        ProgressCall::Finish { completed: false, text, .. }
+            if text == render::progress_stopped(Locale::En)
+    ));
+    assert!(surface.posts().is_empty());
+}
+
+#[tokio::test]
+async fn a_surface_without_progress_still_gets_the_reply() {
+    for mode in [SpeakerMode::Intent, SpeakerMode::Agent] {
+        let rig = rig_with(mode, Locale::En, Caps::default()).await;
+        for ask in ["m_one", "m_two"] {
+            script(
+                &rig,
+                mode,
+                Intent::None {
+                    reply: REPLY.into(),
+                },
+            );
+            rig.append(mention("pm", "Can you explain this?", ask))
+                .await;
+            rig.settle().await;
+        }
+        assert!(rig.surface.progress().is_empty());
+        assert_eq!(rig.surface.texts(), [REPLY, REPLY], "{mode:?}");
+        rig.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn simulated_chat_and_fixed_commands_get_no_progress() {
+    for mode in [SpeakerMode::Intent, SpeakerMode::Agent] {
+        let rig = rig(mode, Locale::En).await;
+        script(
+            &rig,
+            mode,
+            Intent::None {
+                reply: REPLY.into(),
+            },
+        );
+        let mut simulated = mention("pm", "Can you explain this?", "m_sim");
+        simulated.source.as_mut().expect("source").simulated = true;
+        rig.append(simulated).await;
+        rig.settle().await;
+        rig.append(mention("pm", "/status", "m_fixed")).await;
+        rig.settle().await;
+        assert!(
+            rig.surface.progress().is_empty(),
+            "{mode:?}: {:#?}",
+            rig.surface.progress()
+        );
+        rig.stop().await;
+    }
+}
