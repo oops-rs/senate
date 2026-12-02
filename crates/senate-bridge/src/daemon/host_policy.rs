@@ -289,7 +289,7 @@ impl Shared {
                 ))
             })?,
         };
-        let model = HostedModel::new(model.model, model.effort, model.speed);
+        let model = HostedModel::new(model.model, model.effort, model.speed).with_acp(model.acp);
         Ok((
             profile.runtime,
             Some(alias),
@@ -325,7 +325,7 @@ impl Shared {
             model,
         } = order;
         // Nothing starts for an effort the runtime would not take.
-        let model = HostedModel::new(model.model, model.effort, model.speed);
+        let model = HostedModel::new(model.model, model.effort, model.speed).with_acp(model.acp);
         model.check(runtime).map_err(IpcError::bad_request)?;
         let prompt = prompt.filter(|p| !p.trim().is_empty());
         let duty = duty
@@ -491,7 +491,7 @@ impl Shared {
             .resolve_restore(senator, auth.committee_scope.as_ref())
             .await?;
         // The record, with what this restore changes of it.
-        let model = HostedModel::new(model.model, model.effort, model.speed);
+        let model = HostedModel::new(model.model, model.effort, model.speed).with_acp(model.acp);
         target
             .model
             .overridden_by(&model)

@@ -70,6 +70,8 @@ pub enum ApprovalKind {
     Patch,
     /// Legacy `execCommandApproval`.
     Exec,
+    /// An ACP agent's other tool call (`session/request_permission`).
+    Tool,
 }
 
 impl ApprovalKind {
@@ -206,6 +208,8 @@ pub fn parse_request(thread: &str, msg: &Value) -> Option<(Value, Approval)> {
             1 => format!("apply a patch to {}", files[0]),
             n => format!("apply a patch to {n} files"),
         },
+        // Never a Codex request.
+        ApprovalKind::Tool => "use a tool".to_string(),
     };
     Some((
         rpc_id.clone(),
@@ -228,8 +232,21 @@ pub fn parse_request(thread: &str, msg: &Value) -> Option<(Value, Approval)> {
 struct Pending {
     approval: Approval,
     hosted: Option<CodexPrompt>,
-    rpc_id: Value,
-    writer: Arc<tokio::sync::Mutex<WsWriter>>,
+    answerer: Answerer,
+}
+
+/// Where an answer goes.
+enum Answerer {
+    /// The Codex app-server connection that asked, and its request's ID.
+    Codex {
+        rpc_id: Value,
+        writer: Arc<tokio::sync::Mutex<WsWriter>>,
+    },
+    /// The `senate acp` process that reported the request, on its socket.
+    Acp {
+        socket: std::path::PathBuf,
+        permission: u64,
+    },
 }
 
 /// The pending approvals of every live Codex session, and the connections
@@ -335,6 +352,89 @@ impl Relay {
         }
     }
 
+    /// A `senate acp` session reports a permission request waiting for a
+    /// person; `socket` is where its answer goes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn acp_opened(
+        &self,
+        session_id: &str,
+        permission: u64,
+        socket: std::path::PathBuf,
+        kind: senate_acp::ToolKind,
+        summary: &str,
+        input: Option<Value>,
+        cwd: Option<String>,
+    ) {
+        let (approval_kind, command) = match kind {
+            senate_acp::ToolKind::Execute => (
+                ApprovalKind::Command,
+                input
+                    .as_ref()
+                    .and_then(|input| input.get("command"))
+                    .and_then(text)
+                    .or_else(|| Some(summary.to_owned())),
+            ),
+            kind if kind.is_edit() => (ApprovalKind::FileChange, None),
+            _ => (ApprovalKind::Tool, None),
+        };
+        let id = format!("{session_id}:acp-{permission}");
+        let approval = Approval {
+            id: id.clone(),
+            session_id: session_id.to_owned(),
+            kind: approval_kind,
+            method: "session/request_permission".into(),
+            summary: tool_label(summary),
+            command,
+            cwd,
+            reason: None,
+            files: Vec::new(),
+            params: input.unwrap_or(Value::Null),
+            received_at: Utc::now(),
+        };
+        let prompt = CodexPrompt {
+            session_id: session_id.to_owned(),
+            request_id: id.clone(),
+            at: observed_at(),
+            tool: tool_label(summary),
+        };
+        let fresh = lock(&self.pending)
+            .insert(
+                id.clone(),
+                Pending {
+                    approval: approval.clone(),
+                    hosted: Some(prompt.clone()),
+                    answerer: Answerer::Acp { socket, permission },
+                },
+            )
+            .is_none();
+        if fresh {
+            tracing::info!(id, summary, "an ACP approval is waiting");
+            if let Some(observer) = &self.hosted {
+                let _ = observer.send(CodexApprovalSignal::Opened(prompt));
+            }
+            self.publish(WatchEvent::ApprovalRequested(Box::new(approval)));
+        }
+    }
+
+    /// The `senate acp` session settled the request itself (its terminal,
+    /// its policy, or a cancelled turn).
+    pub(crate) fn acp_closed(&self, session_id: &str, permission: u64) {
+        let id = format!("{session_id}:acp-{permission}");
+        if lock(&self.pending).remove(&id).is_some() {
+            self.resolved_for_host(
+                session_id,
+                Some(id.clone()),
+                CodexApprovalOutcome::ResolvedElsewhere,
+            );
+            self.publish(WatchEvent::ApprovalResolved {
+                id,
+                session_id: session_id.to_owned(),
+                by: ResolvedBy::Elsewhere,
+                decision: None,
+            });
+        }
+    }
+
     /// Stop every subscriber (daemon shutdown).
     pub fn stop_all(&self) {
         for (_, (_, task)) in lock(&self.subscribers).drain() {
@@ -394,17 +494,33 @@ impl Relay {
                 .remove(id)
                 .ok_or_else(|| format!("no pending approval {id}"))?
         };
-        let response = json!({
-            "jsonrpc": "2.0",
-            "id": pending.rpc_id,
-            "result": decision_value(pending.approval.kind, decision),
-        });
-        let sent = pending
-            .writer
-            .lock()
-            .await
-            .send_text(&response.to_string())
-            .await;
+        let sent = match &pending.answerer {
+            Answerer::Codex { rpc_id, writer } => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": decision_value(pending.approval.kind, decision),
+                });
+                writer
+                    .lock()
+                    .await
+                    .send_text(&response.to_string())
+                    .await
+                    .map_err(|e| format!("the Codex app-server connection failed: {e}"))
+            }
+            Answerer::Acp { socket, permission } => {
+                crate::delivery::acp::answer(
+                    socket,
+                    crate::delivery::acp::RemoteAnswer {
+                        session_id: pending.approval.session_id.clone(),
+                        permission: *permission,
+                        decision,
+                        actor: actor.clone(),
+                    },
+                )
+                .await
+            }
+        };
         match sent {
             Ok(()) => {
                 if pending.hosted.is_some() {
@@ -429,12 +545,13 @@ impl Relay {
                     by: ResolvedBy::Gone,
                     decision: None,
                 });
-                Err(format!("the Codex app-server connection failed: {e}"))
+                Err(e)
             }
         }
     }
 
-    fn drop_session(&self, session: &str) {
+    /// Forget every approval of `session` (it ended).
+    pub(crate) fn drop_session(&self, session: &str) {
         let dropped: Vec<Approval> = {
             let mut pending = lock(&self.pending);
             let ids: Vec<String> = pending
@@ -593,8 +710,10 @@ impl Relay {
                 Pending {
                     approval: approval.clone(),
                     hosted,
-                    rpc_id,
-                    writer: writer.clone(),
+                    answerer: Answerer::Codex {
+                        rpc_id,
+                        writer: writer.clone(),
+                    },
                 },
             );
             // Queue the opening before an IPC answer can remove this request.

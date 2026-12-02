@@ -361,6 +361,7 @@ pub(super) fn approval_tool(kind: crate::approvals::ApprovalKind) -> ApprovalToo
         crate::approvals::ApprovalKind::FileChange | crate::approvals::ApprovalKind::Patch => {
             ApprovalTool::Edit
         }
+        crate::approvals::ApprovalKind::Tool => ApprovalTool::Other,
     }
 }
 

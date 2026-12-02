@@ -348,6 +348,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SessionEnd { .. }
         | Request::HostedSessionEnd { .. }
         | Request::HostedClaudeApproval { .. }
+        | Request::AcpPermission { .. }
         | Request::CatchUp { .. }
         | Request::Join { .. }
         | Request::ArchivedCommittees
@@ -596,7 +597,8 @@ pub(crate) fn session_id_claim(request: &Request) -> Option<&str> {
     match request {
         Request::SessionEnd { session_id, .. }
         | Request::Waiting { session_id }
-        | Request::HostedClaudeApproval { session_id, .. } => Some(session_id),
+        | Request::HostedClaudeApproval { session_id, .. }
+        | Request::AcpPermission { session_id, .. } => Some(session_id),
         _ => None,
     }
 }

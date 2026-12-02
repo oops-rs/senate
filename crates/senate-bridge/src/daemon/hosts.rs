@@ -674,19 +674,25 @@ impl Shared {
             Runtime::Codex => HostedRuntime::Codex,
             Runtime::Claude => HostedRuntime::Claude,
             Runtime::Agy => HostedRuntime::Agy,
-            Runtime::Acp => {
-                return Err(IpcError::bad_request(
-                    "only Codex, Claude Code and agy can be restored",
-                ));
-            }
+            Runtime::Acp => HostedRuntime::Acp,
         };
         let committee = session.committee().cloned().ok_or_else(|| {
             IpcError::bad_request(format!("no committee is recorded for {senator}"))
         })?;
-        let model = self
+        let mut model = self
             .store
             .hosted_model(&session.session_id)
             .map_err(internal)?;
+        if runtime == HostedRuntime::Acp {
+            // How the agent was started is in the session's own record.
+            let paths = Paths::new(&self.home);
+            let record = crate::acp::state::load(&paths, &session.session_id).ok_or_else(|| {
+                IpcError::bad_request(format!(
+                    "{senator} was not started by a Senate that records ACP sessions; spawn it again"
+                ))
+            })?;
+            model.acp = record.launch;
+        }
         Ok(RestoreTarget {
             runtime,
             committee,
@@ -1188,6 +1194,8 @@ impl Shared {
             HostedRuntime::Agy => crate::config::AgyConfig::load(&paths.config())
                 .map_err(IpcError::internal)?
                 .bin(),
+            // `senate acp` runs the agent it is given.
+            HostedRuntime::Acp => self.host_binary.clone(),
         };
         #[cfg(unix)]
         let runnable = self.host_binary.is_file()
@@ -1265,6 +1273,8 @@ impl Shared {
                 }
                 resume.unwrap_or_else(|| Runtime::Agy.session_key(""))
             }
+            HostedRuntime::Acp => resume
+                .unwrap_or_else(|| Runtime::Acp.session_key(&uuid::Uuid::new_v4().to_string())),
             HostedRuntime::Codex => {
                 let connect = || crate::delivery::codex::AppServer::connect(&codex_transport);
                 let mut server = tokio::time::timeout(

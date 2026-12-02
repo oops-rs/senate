@@ -145,6 +145,7 @@ fn result(id: &str, block: &Value, metadata: &Value) -> Event {
             exit_code: metadata["exit_code"]
                 .as_i64()
                 .or_else(|| metadata["exitCode"].as_i64()),
+            detail: None,
         },
     }
 }

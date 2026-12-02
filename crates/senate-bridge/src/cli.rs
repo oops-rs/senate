@@ -696,23 +696,37 @@ stdin.")]
         #[arg(long, value_name = "URL")]
         listen: Option<String>,
     },
-    /// Run a local ACP agent in a Senate-owned terminal session.
-    #[command(
-        hide = true,
-        after_help = "Examples:
-  senate acp -- agy acp"
-    )]
+    /// Run an Agent Client Protocol agent here as a Senate session.
+    ///
+    /// Opens an inline terminal UI: replies stream into the terminal's own
+    /// scrollback, permission requests are answered in place (or from
+    /// `senate session approve` and the app), and Senate's messages arrive
+    /// between turns. Without a command, runs the named --agent or the
+    /// first known ACP agent on PATH. `senate spawn acp` hosts one instead.
+    #[command(after_help = "Examples:
+  senate acp                     The first known ACP agent on PATH
+  senate acp --agent opencode    A known agent (see --list-agents)
+  senate acp -- agy acp          Any ACP agent's command
+  senate acp --permission-mode auto_edits -- gemini --experimental-acp")]
     Acp {
-        /// Command and arguments of the ACP stdio server.
-        #[arg(last = true, required = true, num_args = 1..)]
-        command: Vec<std::ffi::OsString>,
+        #[command(flatten)]
+        launch: AcpArgs,
+        /// List the known ACP agents and whether each is on PATH.
+        #[arg(long)]
+        list_agents: bool,
+        /// The session key a terminal host passes (internal).
+        #[arg(long, hide = true)]
+        session: Option<String>,
+        /// Reopen the recorded session (internal, with --session).
+        #[arg(long, hide = true, requires = "session")]
+        resume: bool,
     },
     /// List this machine's named launch profiles and when to use them.
     Profiles,
     /// Start a coding agent in the background as a senator.
     ///
-    /// Starts the Claude Code, Codex or Antigravity (agy) TUI in a
-    /// Senate-owned terminal,
+    /// Starts the Claude Code, Codex or Antigravity (agy) TUI, or any
+    /// ACP agent under `senate acp`, in a Senate-owned terminal,
     /// seats it on the committee and prints its senator name. Open its
     /// terminal with `--attach` or `senate attach`.
     #[command(after_help = "Examples:
@@ -727,6 +741,8 @@ stdin.")]
   senate spawn codex --speed ultrafast   Codex's service tier for this senator
   senate spawn agy --prompt 'Triage the failing tests'
                                          An Antigravity CLI senator
+  senate spawn acp -- opencode acp       Any Agent Client Protocol agent
+  senate spawn acp --agent gemini --permission-mode auto_edits
   senate attach reviewer                 Open its terminal (Ctrl-] detaches)")]
     Spawn {
         /// Reuse a spawn attempt UUIDv7 with the same arguments, within seven days.
@@ -770,6 +786,8 @@ stdin.")]
         attach: bool,
         #[command(flatten)]
         model: ModelArgs,
+        #[command(flatten)]
+        acp: AcpArgs,
     },
     /// Open a hosted terminal, starting it if needed.
     ///
@@ -823,6 +841,9 @@ stdin.")]
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        /// The ACP launch (JSON) an acp session's `senate acp` is given.
+        #[arg(long)]
+        acp: Option<String>,
         /// See `host::prompt::QUIET`.
         #[arg(long)]
         prompt_quiet_ms: Option<u64>,
@@ -869,6 +890,35 @@ struct ModelArgs {
     /// for standard speed. Codex judges the value.
     #[arg(long, add = ArgValueCandidates::new(completion::speeds))]
     speed: Option<String>,
+}
+
+/// How to start an ACP agent (`senate acp`, `senate spawn acp`).
+#[derive(Args, Debug, Default)]
+struct AcpArgs {
+    /// ACP only: a known agent by name (agy, opencode, gemini, goose, pi).
+    #[arg(long, value_name = "NAME", conflicts_with = "command")]
+    agent: Option<String>,
+    /// ACP only: what the agent may do without asking: ask (default),
+    /// auto_edits, allow_all or read_only.
+    #[arg(long, value_name = "MODE")]
+    permission_mode: Option<senate_acp::PermissionMode>,
+    /// ACP only: allow Senate's own MCP tools without asking.
+    #[arg(long)]
+    trust_senate_tools: bool,
+    /// ACP only: the agent's command and arguments, after --.
+    #[arg(last = true, num_args = 1.., value_name = "COMMAND")]
+    command: Vec<String>,
+}
+
+impl From<AcpArgs> for crate::ipc::AcpLaunch {
+    fn from(args: AcpArgs) -> Self {
+        Self {
+            command: args.command,
+            agent: args.agent,
+            permission_mode: args.permission_mode,
+            trust_senate_tools: args.trust_senate_tools,
+        }
+    }
 }
 
 impl From<ModelArgs> for crate::ipc::HostedModel {
@@ -4364,12 +4414,31 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             });
             Ok(())
         }
-        Cmd::Acp { command } => {
+        Cmd::Acp {
+            launch,
+            list_agents,
+            session,
+            resume,
+        } => {
+            if list_agents {
+                for (name, command, found) in crate::acp::presets::detect() {
+                    let place = found.map_or_else(
+                        || "not on PATH".to_owned(),
+                        |path| path.display().to_string(),
+                    );
+                    println!("{name:<10} {:<28} {place}", command.join(" "));
+                }
+                return Ok(());
+            }
             let paths = Paths::from_env()?;
-            runtime(true)?.block_on(crate::delivery::acp::run(
+            runtime(true)?.block_on(crate::acp::run(
                 &paths,
                 &std::env::current_dir()?,
-                &command,
+                crate::acp::Options {
+                    launch: launch.into(),
+                    session,
+                    resume,
+                },
             ))
         }
         Cmd::Profiles => {
@@ -4408,6 +4477,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             prompt,
             prompt_file,
             model,
+            acp,
             attach,
         } => {
             if harness.is_none() && profile.is_none() {
@@ -4459,7 +4529,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
                     cwd: dir,
                     session: SessionSelector::default(),
                     prompt,
-                    model: model.into(),
+                    model: crate::ipc::HostedModel::from(model).with_acp(acp.into()),
                 },
                 output,
                 attach,
@@ -4533,12 +4603,18 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             name,
             model,
             effort,
+            acp,
             prompt_quiet_ms,
         } => {
             let paths = Paths::from_env()?;
             // Codex's speed goes to its app-server from the daemon; the
             // terminal host passes only command-line settings.
-            let model = crate::ipc::HostedModel::new(model, effort, None);
+            let acp = acp
+                .map(|json| serde_json::from_str(&json))
+                .transpose()
+                .context("--acp is not an ACP launch")?
+                .unwrap_or_default();
+            let model = crate::ipc::HostedModel::new(model, effort, None).with_acp(acp);
             let prompt_quiet = prompt_quiet_ms
                 .map_or(crate::host::prompt::QUIET, std::time::Duration::from_millis);
             runtime(false)?.block_on(crate::host::run(

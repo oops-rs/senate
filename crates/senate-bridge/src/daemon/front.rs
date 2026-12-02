@@ -1183,6 +1183,7 @@ macro_rules! request_selector {
             | Request::SessionEnd { .. }
             | Request::HostedSessionEnd { .. }
             | Request::HostedClaudeApproval { .. }
+            | Request::AcpPermission { .. }
             | Request::OpenCommittee { .. }
             | Request::ArchiveCommittee { .. }
             | Request::ArchivedCommittees

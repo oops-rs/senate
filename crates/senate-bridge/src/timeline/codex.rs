@@ -91,6 +91,7 @@ fn response(payload: &Value, cwd: Option<&str>) -> Vec<Event> {
                     failed,
                     output: text.map(shell_output),
                     exit_code,
+                    detail: None,
                 },
             }]
         }
@@ -202,6 +203,7 @@ fn native_tool(item: &Value, complete: bool) -> Vec<Event> {
                     failed,
                     output: parse::string(item, &["aggregated_output"]),
                     exit_code: item["exit_code"].as_i64(),
+                    detail: None,
                 }),
             }]
         }

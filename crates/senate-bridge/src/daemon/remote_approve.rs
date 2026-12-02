@@ -6,6 +6,9 @@
 //! - Codex asks through its app-server, which the approvals relay hears
 //!   ([`crate::approvals`]); the relay sends the answer on the same
 //!   connection, and the TUI is told the request was resolved.
+//! - An ACP agent asks `senate acp`, which reports what waits to the
+//!   daemon ([`super::acp_approvals`]); the relay sends the answer to that
+//!   process's socket, and its terminal UI shows who answered.
 //! - Claude Code asks in a dialog its hooks tell the daemon of
 //!   ([`super::hosted_approvals`]). The host checks that its screen shows
 //!   Claude Code's permission dialog and types the chosen option's number
@@ -65,7 +68,7 @@ impl Shared {
             .map_err(internal)?
             .ok_or_else(|| IpcError::bad_request("This session has no running hosted terminal"))?;
         let (prompt, tool) = match session.runtime {
-            Runtime::Codex => {
+            Runtime::Codex | Runtime::Acp => {
                 let approval = self
                     .relay
                     .list()
@@ -100,7 +103,7 @@ impl Shared {
                     candidate.confirmation_label.unwrap_or(candidate.tool),
                 )
             }
-            Runtime::Agy | Runtime::Acp => return Err(self.nothing_pending(&host, &session)),
+            Runtime::Agy => return Err(self.nothing_pending(&host, &session)),
         };
         let alias = self.shown_session_name(&session.session_id);
         let subject = session.committee().map_or_else(
@@ -159,7 +162,7 @@ impl Shared {
             .ok_or_else(|| IpcError::bad_request(format!("no committee is recorded for {who}")))?;
         auth.check_target(&committee, false)?;
         let tool = match session.runtime {
-            Runtime::Codex => {
+            Runtime::Codex | Runtime::Acp => {
                 let approval = self
                     .relay
                     .list()
@@ -241,14 +244,14 @@ impl Shared {
                 );
                 Some(candidate.tool)
             }
-            Runtime::Agy | Runtime::Acp => {
+            Runtime::Agy => {
                 return Err(IpcError::bad_request(self.locale.pick(
                     format!(
-                        "Senate 只能回答 Codex 和 Claude Code 的权限请求。请运行 `senate attach {}`。",
+                        "Senate 只能回答 Codex、Claude Code 和 ACP 会话的权限请求。请运行 `senate attach {}`。",
                         session.agent
                     ),
                     format!(
-                        "Senate answers only Codex and Claude Code permission prompts. Run `senate attach {}`.",
+                        "Senate answers only Codex, Claude Code and ACP permission prompts. Run `senate attach {}`.",
                         session.agent
                     ),
                 )));

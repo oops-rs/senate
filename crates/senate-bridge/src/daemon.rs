@@ -167,6 +167,7 @@ use crate::session::{self, Runtime, Session, SessionState};
 use crate::state::{ItemKey, ItemStatus, QueueItem, SessionUpsert, Store, StoreError};
 use crate::stream::{self, CommitteeWorker};
 
+mod acp_approvals;
 mod activity;
 pub(crate) mod approval_guard;
 mod cleanup;
@@ -4018,6 +4019,11 @@ impl Shared {
                 session_id,
                 host_id,
             } => self.sessions_changed(wrap(on_heap(|| self.on_session_end(&session_id, Some(&host_id))).await)),
+            Request::AcpPermission {
+                session_id,
+                permission,
+                change,
+            } => wrap(self.on_acp_permission(&session_id, permission, change)),
             Request::HostedClaudeApproval {
                 session_id,
                 host_id,
@@ -5257,6 +5263,10 @@ impl Shared {
             None => session_id.to_string(),
         };
         let session_id = current.as_str();
+        if Runtime::Acp.native_id(session_id).is_some() {
+            // Its process answered nothing more once it ended.
+            self.relay.drop_session(session_id);
+        }
         let paths = Paths::new(&self.home);
         let registered = self.store.session_host(session_id).map_err(internal)?;
         if let Some(id) = host_id

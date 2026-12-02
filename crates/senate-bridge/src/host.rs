@@ -984,6 +984,12 @@ pub(crate) fn start(
     if let Some(effort) = &session.model.effort {
         command.arg(format!("--effort={effort}"));
     }
+    if !session.model.acp.is_empty() {
+        command.arg(format!(
+            "--acp={}",
+            serde_json::to_string(&session.model.acp)?
+        ));
+    }
     command.arg(format!(
         "--prompt-quiet-ms={}",
         session.prompt_quiet.as_millis()
@@ -1423,6 +1429,8 @@ impl HostedRuntime {
         match self {
             // agy: `agy --help` (1.5.14).
             Self::Claude | Self::Agy => &["low", "medium", "high", "xhigh", "max"],
+            // An ACP agent offers its own settings as session config options.
+            Self::Acp => &[],
             // Shared by every model in the installed Codex CLI catalog.
             // Wire effort values and per-model choices are broader.
             Self::Codex => &["low", "medium", "high", "xhigh"],
@@ -1444,7 +1452,15 @@ impl HostedModel {
             effort: given(effort),
             speed: given(speed),
             verification_warning: None,
+            acp: Default::default(),
         }
+    }
+
+    /// With `acp` as how to start an ACP agent.
+    #[must_use]
+    pub fn with_acp(mut self, acp: crate::ipc::AcpLaunch) -> Self {
+        self.acp = acp;
+        self
     }
 
     /// Refuse an effort `runtime` does not document, naming the ones it
@@ -1452,7 +1468,19 @@ impl HostedModel {
     /// which speeds Codex offers, are the runtime's to judge.
     pub fn check(&self, runtime: HostedRuntime) -> Result<(), String> {
         let name = crate::session::Runtime::from(runtime).as_str();
+        if runtime != HostedRuntime::Acp && !self.acp.is_empty() {
+            return Err(format!(
+                "{name} takes no ACP command, agent or permission mode; only acp does"
+            ));
+        }
+        if runtime == HostedRuntime::Acp && !self.acp.command.is_empty() && self.acp.agent.is_some()
+        {
+            return Err("give an ACP command or an agent name, not both".into());
+        }
         match (&self.effort, &self.speed) {
+            (Some(effort), _) if runtime.efforts().is_empty() => Err(format!(
+                "{name} does not take an effort ({effort:?}); the agent sets its own"
+            )),
             (Some(effort), _) if !runtime.efforts().contains(&effort.as_str()) => Err(format!(
                 "{name} does not take the effort {effort:?}; use one of: {}",
                 runtime.efforts().join(", ")
@@ -1472,6 +1500,11 @@ impl HostedModel {
             effort: other.effort.clone().or_else(|| self.effort.clone()),
             speed: other.speed.clone().or_else(|| self.speed.clone()),
             verification_warning: None,
+            acp: if other.acp.is_empty() {
+                self.acp.clone()
+            } else {
+                other.acp.clone()
+            },
         }
     }
 
@@ -1496,7 +1529,7 @@ impl HostedModel {
     /// Claude and agy take their settings on the command line. Hosted
     /// Codex takes them on the app-server thread, never on its remote TUI.
     fn runtime_args(&self, runtime: HostedRuntime) -> Vec<String> {
-        if runtime == HostedRuntime::Codex {
+        if matches!(runtime, HostedRuntime::Codex | HostedRuntime::Acp) {
             return Vec::new();
         }
         self.model
@@ -1670,6 +1703,29 @@ fn configure_runtime_command<C: HostCommand>(
                 .arg(settings)
                 .args(session.model.runtime_args(runtime))
         }
+        // The program is Senate itself: `senate acp` owns the ACP
+        // connection and draws the terminal UI on this PTY.
+        HostedRuntime::Acp => {
+            let acp = &session.model.acp;
+            let mut command = cmd.arg("acp").arg("--session").arg(session.session_id);
+            if session.resume {
+                command = command.arg("--resume");
+            }
+            if let Some(agent) = &acp.agent {
+                command = command.arg("--agent").arg(agent);
+            }
+            if let Some(mode) = acp.permission_mode {
+                command = command.arg("--permission-mode").arg(mode.as_str());
+            }
+            if acp.trust_senate_tools {
+                command = command.arg("--trust-senate-tools");
+            }
+            if acp.command.is_empty() {
+                command
+            } else {
+                command.arg("--").args(&acp.command)
+            }
+        }
     };
     let command = match runtime {
         HostedRuntime::Claude => command
@@ -1678,7 +1734,7 @@ fn configure_runtime_command<C: HostCommand>(
         HostedRuntime::Agy => command
             .env(HOSTED_AGY_ENV, id.to_string())
             .env_remove(HOSTED_CLAUDE_ENV),
-        HostedRuntime::Codex => command
+        HostedRuntime::Codex | HostedRuntime::Acp => command
             .env_remove(HOSTED_CLAUDE_ENV)
             .env_remove(HOSTED_AGY_ENV),
     };

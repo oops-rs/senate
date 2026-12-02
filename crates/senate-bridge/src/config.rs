@@ -337,7 +337,8 @@ where
                 profile.model.model,
                 profile.model.effort,
                 profile.model.speed,
-            );
+            )
+            .with_acp(profile.model.acp);
             profile
                 .model
                 .check(profile.runtime)
@@ -1168,6 +1169,47 @@ mod tests {
     }
 
     #[test]
+    fn acp_profiles_carry_their_agent_and_permission_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senate.toml");
+        std::fs::write(
+            &path,
+            "[profiles.opencode]\nruntime = \"acp\"\ncommand = [\"opencode\", \"acp\"]\npermission_mode = \"auto_edits\"\nnote = \"OpenCode over ACP.\"",
+        )
+        .unwrap();
+        let profiles = BridgeConfig::profiles_at(&path).unwrap();
+        let profile = &profiles["opencode"];
+        assert_eq!(profile.runtime, HostedRuntime::Acp);
+        assert_eq!(profile.model.acp.command, ["opencode", "acp"]);
+        assert_eq!(
+            profile.model.acp.permission_mode,
+            Some(senate_acp::PermissionMode::AutoEdits)
+        );
+        std::fs::write(
+            &path,
+            "[profiles.p]\nruntime = \"acp\"\nagent = \"gemini\"\ntrust_senate_tools = true\nnote = \"n\"\n",
+        )
+        .unwrap();
+        let profiles = BridgeConfig::profiles_at(&path).unwrap();
+        assert_eq!(profiles["p"].model.acp.agent.as_deref(), Some("gemini"));
+        assert!(profiles["p"].model.acp.trust_senate_tools);
+        // Only acp takes a command.
+        std::fs::write(
+            &path,
+            "[profiles.bad]\nruntime = \"codex\"\ncommand = [\"x\"]\nnote = \"n\"\n",
+        )
+        .unwrap();
+        let error = BridgeConfig::profiles_at(&path).unwrap_err().to_string();
+        assert!(error.contains("only acp"), "{error}");
+        std::fs::write(
+            &path,
+            "[profiles.bad]\nruntime = \"acp\"\npermission_mode = \"yolo\"\nnote = \"n\"\n",
+        )
+        .unwrap();
+        assert!(BridgeConfig::profiles_at(&path).is_err());
+    }
+
+    #[test]
     fn launch_profiles_load_without_a_remote_senate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("senate.toml");
@@ -1238,7 +1280,8 @@ note = "Use for diagnosis."
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("senate.toml");
         for (runtime, setting, expected) in [
-            ("acp", "effort = \"high\"", "unknown variant"),
+            ("bogus", "effort = \"high\"", "unknown variant"),
+            ("acp", "effort = \"high\"", "acp does not take an effort"),
             (
                 "claude",
                 "effort = \"minimal\"",
