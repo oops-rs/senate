@@ -123,6 +123,7 @@ enum Answer {
 }
 
 const TERMINALS: &std::ffi::CStr = c"(\
+(anchor apple generic and identifier \"dev.senate.app\" and certificate leaf[subject.OU] = \"C9389K29F8\") or \
 (anchor apple and identifier \"com.apple.Terminal\") or \
 (anchor apple generic and identifier \"com.mitchellh.ghostty\" and certificate leaf[subject.OU] = \"24VZTF6M5V\") or \
 (anchor apple generic and identifier \"com.googlecode.iterm2\" and certificate leaf[subject.OU] = \"H7V7XYVQ7D\") or \
@@ -289,11 +290,12 @@ fn trusted_origin(
         })?
         .identity;
     let trusted = macos::guest_hash(None, responsible, TERMINALS).is_some()
+        || macos::signed_app(responsible)
         || matches_trusted_terminal(responsible, trusted_terminals);
     if !trusted {
         return Err(Refusal::NoTrustedOrigin {
             detail: format!(
-                "the app responsible for this shell is {}, not a recognized signed terminal (Terminal, Ghostty, iTerm2, Warp, VS Code, Cursor, Zed, JetBrains); run from one of those, or {}",
+                "the app responsible for this shell is {}, not a recognized signed terminal (Senate, Terminal, Ghostty, iTerm2, Warp, VS Code, Cursor, Zed, JetBrains); run from one of those, or {}",
                 describe(responsible),
                 untrusted_terminal_hint(responsible),
             ),

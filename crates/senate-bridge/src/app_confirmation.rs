@@ -898,6 +898,10 @@ pub(crate) mod macos {
         })
     }
 
+    pub(crate) fn signed_app(pid: u32) -> bool {
+        requirement("dev.senate.app").is_some_and(|rule| guest_hash(None, pid, &rule).is_some())
+    }
+
     pub(crate) fn signed_daemon(pid: u32) -> bool {
         requirement("dev.senate.daemon").is_some_and(|rule| guest_hash(None, pid, &rule).is_some())
     }
