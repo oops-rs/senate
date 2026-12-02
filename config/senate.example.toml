@@ -124,10 +124,7 @@ person = "alice"
 # false on Linux and Windows. Coding-agent process trees stay blocked either way.
 # [security]
 # user_presence_auth = false
-# trusted_terminals = [
-#   { identifier = "com.vandyke.SecureCRT" },
-#   { identifier = "com.example.Terminal", team = "TEAMID1234" },
-# ]
+# trusted_terminals = [{ identifier = "com.vandyke.SecureCRT" }, { identifier = "com.example.Terminal", team = "TEAMID1234" }]
 
 # Optional: a machine under a parent. With [local], this machine hosts its
 # own Senate (`senated --machine`, on loopback, its log under
