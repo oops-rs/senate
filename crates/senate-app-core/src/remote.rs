@@ -463,6 +463,7 @@ impl AppCore {
             chair: false,
             secretary: false,
             alias,
+            duty: None,
             cwd: cwd.into(),
             prompt: prompt.filter(|p| !p.trim().is_empty()),
             model: Default::default(),

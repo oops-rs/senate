@@ -454,6 +454,7 @@ done
         profile: None,
         committee: committee(),
         alias,
+        duty: None,
         cwd: project.clone(),
         chair: false,
         secretary: false,
@@ -1366,6 +1367,7 @@ done
                 profile: None,
                 committee: committee(),
                 alias: Some(path("seat-fixture")),
+                duty: None,
                 cwd: project.clone(),
                 chair: false,
                 secretary: false,
@@ -1494,6 +1496,7 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
                 profile: None,
                 committee: committee(),
                 alias: None,
+                duty: None,
                 cwd: fixture.project.clone(),
                 chair: false,
                 secretary: false,
@@ -1598,6 +1601,7 @@ async fn stop_cli_protects_an_attending_viewer_and_releases_the_slot() {
         profile: None,
         committee: committee(),
         alias: None,
+        duty: None,
         cwd: fixture.project.clone(),
         chair: false,
         secretary: false,
@@ -2720,6 +2724,7 @@ async fn one_hosted_session() -> (Harness, PathBuf) {
             profile: None,
             committee: committee(),
             alias: None,
+            duty: None,
             cwd: project,
             chair: false,
             secretary: false,
@@ -2929,6 +2934,7 @@ async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
                 profile: None,
                 committee: committee(),
                 alias: Some(path(alias)),
+                duty: None,
                 cwd: project.clone(),
                 chair: false,
                 secretary: false,
@@ -3899,6 +3905,7 @@ async fn a_spawn_prompt_is_an_ordinary_request_to_the_new_seat() {
             profile: None,
             committee: committee(),
             alias: Some(path("reviewer")),
+            duty: Some("reviews gateway PRs".into()),
             cwd: project.clone(),
             chair: false,
             secretary: false,
@@ -3920,6 +3927,21 @@ async fn a_spawn_prompt_is_an_ordinary_request_to_the_new_seat() {
     assert_eq!(sent.to, vec![senate_core::Address::senator(&reply.senator)]);
     assert_eq!(sent.body, "Review the open PR on the gateway");
     assert!(sent.thread.is_none());
+    let duty_note = h
+        .server
+        .events(committee().as_str())
+        .into_iter()
+        .find_map(|e| {
+            senate_core::DutyPayload::of(&e)
+                .filter(|d| d.senator == reply.senator)
+                .map(|d| (e.seq, d.duty))
+        })
+        .expect("the duty note in the log");
+    assert_eq!(duty_note.1, "reviews gateway PRs");
+    assert!(
+        duty_note.0 < seq,
+        "duty should be recorded before the initial prompt"
+    );
     // The prompt is never typed into its terminal: it is a message, and
     // goes the way of any other. Nor is anything else typed this soon: a
     // wake waits for the terminal to have been quiet, even asked as a
@@ -3948,6 +3970,7 @@ fn tracked_spawn(project: PathBuf, prompt: Option<&str>) -> Request {
         profile: None,
         committee: committee(),
         alias: None,
+        duty: None,
         cwd: project,
         chair: false,
         secretary: false,
@@ -4452,6 +4475,7 @@ async fn joining_a_new_committee_opens_it_so_a_spawn_works() {
         profile: None,
         committee: fresh.clone(),
         alias: Some(path("main")),
+        duty: None,
         cwd: project.clone(),
         chair: false,
         secretary: false,
@@ -4900,6 +4924,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
             profile: None,
             committee: committee(),
             alias: None,
+            duty: None,
             cwd: project.clone(),
             chair: false,
             secretary: false,
@@ -4927,6 +4952,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
             profile: None,
             committee: committee(),
             alias: Some(path("triage")),
+            duty: None,
             cwd: project.clone(),
             chair: false,
             secretary: false,
@@ -5037,6 +5063,7 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
             profile: None,
             committee: committee(),
             alias: None,
+            duty: None,
             cwd: project,
             chair: false,
             secretary: false,
@@ -5165,6 +5192,7 @@ async fn hosted_agy_for_switch() -> (Harness, SpawnReply, PathBuf) {
             profile: None,
             committee: committee(),
             alias: Some(path("switcher")),
+            duty: None,
             cwd: project.clone(),
             chair: false,
             secretary: false,
@@ -5450,6 +5478,7 @@ async fn idle_hosted_agy(alias: &str) -> (Harness, SpawnReply, PathBuf) {
             profile: None,
             committee: committee(),
             alias: Some(path(alias)),
+            duty: None,
             cwd: project.clone(),
             chair: false,
             secretary: false,
@@ -6029,6 +6058,7 @@ async fn a_codex_spawn_without_an_app_server_says_the_daemon_is_not_running() {
         profile: None,
         committee: committee(),
         alias: None,
+        duty: None,
         cwd: project,
         chair: false,
         secretary: false,
@@ -6068,6 +6098,7 @@ async fn replace_hands_the_seat_to_a_fresh_session_and_resumes_after_a_failure()
             profile: None,
             committee: committee(),
             alias: Some(path("reviewer")),
+            duty: Some("reviews gateway PRs".into()),
             cwd: project.clone(),
             chair: false,
             secretary: false,
@@ -6225,6 +6256,7 @@ async fn replace_stops_the_unconnected_session_and_preserves_the_old_seat() {
             profile: None,
             committee: committee(),
             alias: Some(path("reviewer")),
+            duty: None,
             cwd: project,
             chair: false,
             secretary: false,
@@ -6348,6 +6380,7 @@ async fn replace_refuses_an_unknown_seat_and_hands_nothing_over_when_the_spawn_f
             profile: None,
             committee: committee(),
             alias: Some(path("reviewer")),
+            duty: None,
             cwd: project,
             chair: false,
             secretary: false,
@@ -6689,6 +6722,7 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
                 profile: None,
                 committee: committee(),
                 alias: Some(path(alias)),
+                duty: None,
                 cwd: project.clone(),
                 chair: false,
                 secretary: false,
@@ -6908,6 +6942,7 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
                 profile: None,
                 committee: committee(),
                 alias: Some(path(alias)),
+                duty: None,
                 cwd: project.clone(),
                 chair: false,
                 secretary: false,
@@ -7005,6 +7040,7 @@ async fn a_taken_alias_is_refused_before_anything_starts() {
         profile: None,
         committee: committee(),
         alias: Some(path("rev")),
+        duty: None,
         cwd: project.clone(),
         chair: false,
         secretary: false,
@@ -7200,6 +7236,7 @@ async fn the_attached_terminal_keeps_the_sessions_title_and_rings_when_sought() 
             profile: None,
             committee: committee(),
             alias: Some(path("titled")),
+            duty: None,
             cwd: project.clone(),
             chair: false,
             secretary: false,
@@ -7288,6 +7325,7 @@ async fn attaching_a_session_senate_does_not_host_says_what_it_is() {
             profile: None,
             committee: committee(),
             alias: Some(path("main")),
+            duty: None,
             cwd: project.clone(),
             chair: false,
             secretary: false,

@@ -813,6 +813,7 @@ async fn only_the_chair_reads_a_senators_screen_and_no_agent_types_into_one() {
             profile: None,
             committee: committee(),
             alias: Some(path("stuck")),
+            duty: None,
             cwd: project.clone(),
             chair: false,
             secretary: false,

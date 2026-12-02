@@ -871,8 +871,8 @@ pub const HOSTED_AGY_ENV: &str = "SENATE_HOSTED_AGY";
 /// what the senator is asked to do comes as a Senate request, delivered by
 /// its hooks before the model call.
 pub const AGY_SEED: &str = "You are a senator in Senate, started by Senate in a terminal of its own. \
-Read your Senate inbox now (the senate MCP server's inbox tool), set your concise one-line duty \
-with the duty tool once your assignment is clear, and act on what it asks; answer each request in its thread.";
+Read your Senate inbox now (the senate MCP server's inbox tool) and act on what it asks; \
+answer each request in its thread.";
 
 pub(crate) fn preflight(paths: &Paths, id: &EventId, program: &Path) -> anyhow::Result<PathBuf> {
     let dir = directory(paths, id);

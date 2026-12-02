@@ -594,6 +594,9 @@ enum SpawnParams {
         cwd: PathBuf,
         /// A short role alias such as docs or reviewer. Defaults to the profile name if given.
         alias: Option<String>,
+        /// One-line duty for the new senator on the committee, set once seated so the Speaker and chair know what it owns.
+        #[serde(default)]
+        duty: Option<String>,
         /// Appoint the new senator as chair. For the Speaker's office.
         #[serde(default)]
         chair: bool,
@@ -3062,6 +3065,7 @@ impl SenateMcp {
                 committee,
                 cwd,
                 alias,
+                duty,
                 chair,
                 secretary,
                 prompt,
@@ -3078,6 +3082,7 @@ impl SenateMcp {
                     committee: CommitteeId::new(committee.trim())
                         .map_err(|error| error.to_string())?,
                     alias: alias.as_deref().map(parse_senator).transpose()?,
+                    duty,
                     cwd,
                     chair,
                     secretary,
@@ -4351,6 +4356,7 @@ mod tests {
             profile: None,
             committee: "senate".parse().unwrap(),
             alias: None,
+            duty: None,
             cwd: dir.path().into(),
             chair: false,
             secretary: false,

@@ -413,6 +413,7 @@ impl Shared {
             committee: record.committee.clone(),
             alias: None,
             default_alias: false,
+            duty: None,
             cwd: record.cwd.clone(),
             chair: false,
             secretary: false,

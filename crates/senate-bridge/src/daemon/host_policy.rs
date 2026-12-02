@@ -100,6 +100,8 @@ pub(super) struct SpawnInput {
     pub(super) profile: Option<SpawnProfile>,
     pub(super) committee: CommitteeId,
     pub(super) alias: Option<SenatorName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) duty: Option<String>,
     pub(super) cwd: PathBuf,
     pub(super) chair: bool,
     pub(super) secretary: bool,
@@ -114,6 +116,8 @@ pub(super) struct SpawnOrder {
     pub(super) committee: CommitteeId,
     pub(super) alias: Option<SenatorName>,
     pub(super) default_alias: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) duty: Option<String>,
     pub(super) cwd: PathBuf,
     /// Appoint the new senator as the committee's chair.
     pub(super) chair: bool,
@@ -216,6 +220,7 @@ impl Shared {
             committee: input.committee,
             alias,
             default_alias: true,
+            duty: input.duty,
             cwd: input.cwd,
             chair: input.chair,
             secretary: input.secretary,
@@ -312,6 +317,7 @@ impl Shared {
             committee,
             alias,
             default_alias,
+            duty,
             cwd,
             chair: appoint_chair,
             secretary: appoint_secretary,
@@ -322,6 +328,20 @@ impl Shared {
         let model = HostedModel::new(model.model, model.effort, model.speed);
         model.check(runtime).map_err(IpcError::bad_request)?;
         let prompt = prompt.filter(|p| !p.trim().is_empty());
+        let duty = duty
+            .map(|d| senate_core::duty::normalize(&d))
+            .filter(|d| !d.is_empty());
+        if let Some(duty) = &duty {
+            let placeholder: SenatorName = "placeholder"
+                .parse()
+                .map_err(|e| IpcError::internal(format!("placeholder senator: {e}")))?;
+            senate_core::DutyPayload {
+                senator: placeholder,
+                duty: duty.clone(),
+            }
+            .check()
+            .map_err(IpcError::bad_request)?;
+        }
         if appoint_chair && appoint_secretary {
             return Err(IpcError::bad_request("choose either chair or secretary"));
         }
@@ -392,6 +412,38 @@ impl Shared {
         }
         if let Some(desk) = desk {
             self.appoint_hosted_secretary(auth, &reply, desk).await?;
+        }
+        if let Some(duty) = duty {
+            let payload = senate_core::DutyPayload {
+                senator: reply.senator.clone(),
+                duty,
+            };
+            payload.check().map_err(IpcError::bad_request)?;
+            let mut event = payload.note(reply.committee.clone(), auth.sender.clone());
+            if let Some(actor) = &auth.acted_by {
+                event = event.with_meta(meta::ACTED_BY, serde_json::json!(actor));
+            }
+            tokio::time::timeout(AUDIT_TIMEOUT, self.post(event))
+                .await
+                .map_err(|_| {
+                    IpcError::new(
+                        codes::SERVER,
+                        format!(
+                            "{} started, but its duty was not acknowledged",
+                            Address::senator(&reply.senator).in_text()
+                        ),
+                    )
+                })?
+                .map_err(|e| {
+                    IpcError::new(
+                        &e.code,
+                        format!(
+                            "{} started, but its duty was not set: {}",
+                            Address::senator(&reply.senator).in_text(),
+                            e.message
+                        ),
+                    )
+                })?;
         }
         if let Some(prompt) = prompt {
             // The seat is published: an ordinary request reaches it through

@@ -1438,8 +1438,7 @@ fn orientation(
              mcp__senate__catch_up（读你错过的），mcp__senate__search（搜索整个日志），mcp__senate__thread（读一个 thread 的全文），\
              mcp__senate__post（给团队留言），mcp__senate__propose_decision（提议一个决定，由人确认），mcp__senate__duty（设置你在委员会的职责），\
              mcp__senate__checkpoint（留交接记录：保持 .senate/PROGRESS.md、DECISIONS.md 和 \
-             OPEN.md 是最新的）。一旦从初始 prompt 或第一个请求明确了你的职责分工，请先调用 mcp__senate__duty \
-             设置一句简短的职责描述，方便 Speaker 和主席无需查看细节就能了解你的职责并准确路由。你的用户也能在终端里用 `senate ask`、`senate tell`、\
+             OPEN.md 是最新的）。你的用户也能在终端里用 `senate ask`、`senate tell`、\
              `senate reply` 以本人的身份对你们说话。你回答或转给你的用户的内容，会以桌面通知、`senate inbox` \
              和实时的 `senate inbox --follow` 送到他们面前；转给他们的事项会一直留在他们那里，直到他们回复或接管，\
              所以把你需要他们决定的写进 reason。"
@@ -1454,9 +1453,7 @@ fn orientation(
              thread in full), mcp__senate__post (leave a note \
              for the team), mcp__senate__propose_decision (propose a decision for a person to \
              confirm), mcp__senate__duty (set your duty on the committee), mcp__senate__checkpoint (leave a handover note: keep .senate/PROGRESS.md, \
-             DECISIONS.md and OPEN.md current). Once you know your assignment (from your initial \
-             prompt or first request), set a concise one-line duty with mcp__senate__duty first so \
-             the Speaker and chair know what you own without inspecting your session. Your user can also speak to you in their own \
+             DECISIONS.md and OPEN.md current). Your user can also speak to you in their own \
              name from a terminal with `senate ask`, `senate tell` and `senate reply`. What you answer \
              or escalate to your user reaches them as a desktop notification, in `senate inbox` and \
              live in `senate inbox --follow`; an escalation stays with them until they reply or take the \
@@ -3831,6 +3828,7 @@ impl Shared {
                 profile,
                 committee,
                 alias,
+                duty,
                 cwd,
                 chair,
                 secretary,
@@ -3842,6 +3840,7 @@ impl Shared {
                     profile,
                     committee,
                     alias,
+                    duty,
                     cwd,
                     chair,
                     secretary,
@@ -8792,14 +8791,6 @@ mod tests {
         let zh = orientation(&c, &agent, None, None, false, Locale::Zh);
         assert!(
             zh.contains("`senate ask`、`senate tell`、`senate reply`"),
-            "{zh}"
-        );
-        assert!(
-            en.contains("set a concise one-line duty with mcp__senate__duty first"),
-            "{en}"
-        );
-        assert!(
-            zh.contains("先调用 mcp__senate__duty 设置一句简短的职责描述"),
             "{zh}"
         );
     }

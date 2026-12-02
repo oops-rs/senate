@@ -745,6 +745,9 @@ stdin.")]
         /// A role name such as reviewer. Defaults to the profile name or a runtime name and counter.
         #[arg(long)]
         alias: Option<SenatorName>,
+        /// One-line duty for the new senator on the committee (shown in the brief and used by the Speaker to route questions).
+        #[arg(long)]
+        duty: Option<String>,
         /// Appoint the new senator as the committee chair.
         #[arg(long, conflicts_with = "secretary")]
         chair: bool,
@@ -4398,6 +4401,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             profile,
             committee,
             alias,
+            duty,
             chair,
             secretary,
             dir,
@@ -4427,6 +4431,9 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             if prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
                 anyhow::bail!("the prompt is empty");
             }
+            if duty.as_deref().is_some_and(|d| d.trim().is_empty()) {
+                anyhow::bail!("the duty is empty");
+            }
             let dir = std::path::absolute(dir)?;
             let committee = runtime(false)?.block_on(spawn_committee(committee, &dir))?;
             let (runtime, profile) = match profile {
@@ -4448,6 +4455,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
                     chair,
                     secretary,
                     alias,
+                    duty,
                     cwd: dir,
                     session: SessionSelector::default(),
                     prompt,
@@ -6099,6 +6107,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
             chair: true,
             secretary: false,
             alias: None,
+            duty: None,
             cwd: PathBuf::from("/tmp"),
             prompt: None,
             model: ipc::HostedModel::default(),

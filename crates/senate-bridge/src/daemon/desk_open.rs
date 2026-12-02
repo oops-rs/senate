@@ -122,6 +122,7 @@ impl Shared {
             profile: chair.profile,
             committee: committee.clone(),
             alias: chair.alias,
+            duty: None,
             cwd: chair.cwd,
             chair: true,
             secretary: false,

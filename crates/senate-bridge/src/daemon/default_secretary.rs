@@ -168,6 +168,7 @@ impl Shared {
             }),
             committee: committee.clone(),
             alias: Some(alias()),
+            duty: None,
             cwd: dir,
             chair: false,
             secretary: true,

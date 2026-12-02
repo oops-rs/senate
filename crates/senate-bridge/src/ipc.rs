@@ -1299,6 +1299,9 @@ pub enum Request {
         secretary: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<SenatorName>,
+        /// One-line duty for the new seat on the committee, set once seated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duty: Option<String>,
         cwd: PathBuf,
         /// A first instruction for the new seat: sent, once it is seated,
         /// as an ordinary Senate request from whoever spawned it. Never
