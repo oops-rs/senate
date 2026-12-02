@@ -4642,7 +4642,7 @@ async fn attach_without_a_name_picks_from_the_running_sessions() {
     })
     .await
     .unwrap();
-    input.write_all(b"q").await.unwrap();
+    input.write_all(b"\x1b").await.unwrap();
     assert!(
         tokio::time::timeout(TIMEOUT, child.wait())
             .await
