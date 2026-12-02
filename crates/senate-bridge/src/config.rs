@@ -257,9 +257,22 @@ impl DeskConfig {
     }
 }
 
+/// An extra macOS terminal application allowed under `[security].trusted_terminals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedTerminal {
+    /// macOS code-signing bundle identifier (e.g. `"com.vandyke.SecureCRT"`).
+    pub identifier: String,
+    /// Optional Apple Developer Team ID (`subject.OU`). When set, the app must
+    /// satisfy a Developer ID code signature for both `identifier` and `team`.
+    /// When omitted, any app with the matching signing `identifier` is accepted
+    /// (for ad-hoc or unsigned terminals such as Alacritty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+}
+
 /// `[security]` in `senate.toml`: startup-only user-presence authentication
 /// settings (never mutable via agent IPC).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityConfig {
     /// Whether interactive user-presence authentication (Touch ID, signed app
     /// confirmation, and SSH write refusal) is required for Speaker-level and
@@ -269,11 +282,15 @@ pub struct SecurityConfig {
     /// Windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_presence_auth: Option<bool>,
+    /// Additional macOS terminal applications trusted as operator shell origins
+    /// alongside the built-in signed terminals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_terminals: Vec<TrustedTerminal>,
 }
 
 impl SecurityConfig {
     pub fn is_empty(&self) -> bool {
-        self.user_presence_auth.is_none()
+        self.user_presence_auth.is_none() && self.trusted_terminals.is_empty()
     }
 
     /// Effective `user_presence_auth` setting on the current OS (`true` on
@@ -1675,5 +1692,39 @@ note = "Use for diagnosis."
         assert!(!BridgeConfig::user_presence_auth_at(&file));
         std::fs::write(&file, "[security]\nuser_presence_auth = true\n").unwrap();
         assert!(BridgeConfig::user_presence_auth_at(&file));
+    }
+
+    #[test]
+    fn security_trusted_terminals_round_trip() {
+        let cfg: BridgeConfig = toml::from_str(
+            r#"
+server_url = "http://x"
+token = "t"
+person = "a"
+
+[security]
+trusted_terminals = [
+  { identifier = "com.vandyke.SecureCRT" },
+  { identifier = "com.github.wez.wezterm", team = "TEAM123456" },
+]
+"#,
+        )
+        .unwrap();
+        assert!(!cfg.security.is_empty());
+        assert_eq!(cfg.security.trusted_terminals.len(), 2);
+        assert_eq!(
+            cfg.security.trusted_terminals[0],
+            TrustedTerminal {
+                identifier: "com.vandyke.SecureCRT".into(),
+                team: None,
+            }
+        );
+        assert_eq!(
+            cfg.security.trusted_terminals[1],
+            TrustedTerminal {
+                identifier: "com.github.wez.wezterm".into(),
+                team: Some("TEAM123456".into()),
+            }
+        );
     }
 }

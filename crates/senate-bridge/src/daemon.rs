@@ -1026,9 +1026,11 @@ async fn start_bridge(
     tracing::debug!(transport = %codex.transport, "Codex sessions are pushed through the app-server");
     #[cfg(target_os = "macos")]
     let scope = crate::app_confirmation::team().and_then(|_| {
-        crate::mac_scope::Scope::start(paths.home()).map_err(|error| {
-            tracing::warn!(%error, "macOS person requests and protected hosting are unavailable");
-        }).ok()
+        crate::mac_scope::Scope::start(paths.home(), &config.security)
+            .map_err(|error| {
+                tracing::warn!(%error, "macOS person requests and protected hosting are unavailable");
+            })
+            .ok()
     });
     #[cfg(windows)]
     let win_scope = crate::win_scope::Scope::start(paths.home());

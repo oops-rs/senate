@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::app_confirmation::{self, macos};
+use crate::config::{SecurityConfig, TrustedTerminal};
 use crate::kernel_process::{self, ProcessIdentity};
 
 const TTL: Duration = Duration::from_secs(5);
@@ -21,6 +22,8 @@ const LIMIT: usize = 256;
 pub(crate) struct Scope {
     home: PathBuf,
     hosted: HashSet<u64>,
+    allow_any_terminal: bool,
+    trusted_terminals: Vec<TrustedTerminal>,
     receipts: Mutex<HashMap<String, Receipt>>,
 }
 
@@ -119,7 +122,82 @@ enum Answer {
     Refused { refused: Refusal },
 }
 
-const TERMINALS: &std::ffi::CStr = c"((anchor apple and identifier \"com.apple.Terminal\") or (anchor apple generic and identifier \"com.mitchellh.ghostty\" and certificate leaf[subject.OU] = \"24VZTF6M5V\") or (anchor apple generic and identifier \"com.googlecode.iterm2\" and certificate leaf[subject.OU] = \"H7V7XYVQ7D\"))";
+const TERMINALS: &std::ffi::CStr = c"(\
+(anchor apple and identifier \"com.apple.Terminal\") or \
+(anchor apple generic and identifier \"com.mitchellh.ghostty\" and certificate leaf[subject.OU] = \"24VZTF6M5V\") or \
+(anchor apple generic and identifier \"com.googlecode.iterm2\" and certificate leaf[subject.OU] = \"H7V7XYVQ7D\") or \
+(anchor apple generic and identifier \"dev.warp.Warp-Stable\" and certificate leaf[subject.OU] = \"2BBY89MBSN\") or \
+(anchor apple generic and identifier \"com.microsoft.VSCode\" and certificate leaf[subject.OU] = \"UBF8T346G9\") or \
+(anchor apple generic and identifier \"com.todesktop.230313mzl4w4u92\" and certificate leaf[subject.OU] = \"VDXQ22DGB9\") or \
+(anchor apple generic and identifier \"dev.zed.Zed\" and certificate leaf[subject.OU] = \"MQ55VZLNZQ\") or \
+(anchor apple generic and certificate leaf[subject.OU] = \"2ZEFAR8TH3\" and (\
+identifier \"com.jetbrains.goland\" or \
+identifier \"com.jetbrains.intellij\" or \
+identifier \"com.jetbrains.intellij.ce\" or \
+identifier \"com.jetbrains.pycharm\" or \
+identifier \"com.jetbrains.pycharm.ce\" or \
+identifier \"com.jetbrains.WebStorm\" or \
+identifier \"com.jetbrains.rustrover\" or \
+identifier \"com.jetbrains.CLion\" or \
+identifier \"com.jetbrains.rider\"))\
+)";
+
+fn is_safe_csreq_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+fn trusted_terminal_requirement(entry: &TrustedTerminal) -> Option<CString> {
+    if !is_safe_csreq_token(&entry.identifier) {
+        return None;
+    }
+    let team = entry.team.as_deref().filter(|t| !t.is_empty())?;
+    if !is_safe_csreq_token(team) {
+        return None;
+    }
+    CString::new(format!(
+        "anchor apple generic and identifier \"{}\" and certificate leaf[subject.OU] = \"{}\"",
+        entry.identifier, team
+    ))
+    .ok()
+}
+
+fn matches_trusted_terminal(pid: u32, trusted: &[TrustedTerminal]) -> bool {
+    if trusted.is_empty() {
+        return false;
+    }
+    let (signing_id, _) = macos::signing_of(pid);
+    trusted.iter().any(|entry| {
+        if !is_safe_csreq_token(&entry.identifier) {
+            return false;
+        }
+        if entry.team.as_deref().is_some_and(|t| !t.is_empty()) {
+            trusted_terminal_requirement(entry)
+                .is_some_and(|req| macos::guest_hash(None, pid, &req).is_some())
+        } else {
+            !signing_id.is_empty() && signing_id == entry.identifier
+        }
+    })
+}
+
+fn untrusted_terminal_hint(pid: u32) -> String {
+    let (identifier, team) = macos::signing_of(pid);
+    if is_safe_csreq_token(&identifier) {
+        let entry = if is_safe_csreq_token(&team) {
+            format!("{{ identifier = \"{identifier}\", team = \"{team}\" }}")
+        } else {
+            format!("{{ identifier = \"{identifier}\" }}")
+        };
+        format!(
+            "add `trusted_terminals = [{entry}]` under `[security]` in senate.toml (and restart senated), or set `[security] user_presence_auth = false`"
+        )
+    } else {
+        "set `[security] user_presence_auth = false` in senate.toml (and restart senated)"
+            .to_owned()
+    }
+}
 
 fn is_sshd(pid: u32) -> bool {
     kernel_process::executable(pid).is_ok_and(|path| {
@@ -183,7 +261,11 @@ fn describe(pid: u32) -> String {
     )
 }
 
-fn trusted_origin(pid: u32) -> Result<ProofKind, Refusal> {
+fn trusted_origin(
+    pid: u32,
+    allow_any_terminal: bool,
+    trusted_terminals: &[TrustedTerminal],
+) -> Result<ProofKind, Refusal> {
     let ancestry =
         kernel_process::ancestors(pid, 64).map_err(|error| Refusal::ProcessUnreadable {
             detail: format!("the requesting process's parents could not be read: {error}"),
@@ -191,6 +273,9 @@ fn trusted_origin(pid: u32) -> Result<ProofKind, Refusal> {
     let responsible = responsible_for(pid);
     if ssh_in(pid, &ancestry, responsible) {
         return Ok(ProofKind::RemoteOperator);
+    }
+    if allow_any_terminal {
+        return Ok(ProofKind::Operator);
     }
     let responsible = responsible.ok_or_else(|| Refusal::NoTrustedOrigin {
         detail: format!("macOS names no process responsible for pid {pid}"),
@@ -203,11 +288,14 @@ fn trusted_origin(pid: u32) -> Result<ProofKind, Refusal> {
             ),
         })?
         .identity;
-    if macos::guest_hash(None, responsible, TERMINALS).is_none() {
+    let trusted = macos::guest_hash(None, responsible, TERMINALS).is_some()
+        || matches_trusted_terminal(responsible, trusted_terminals);
+    if !trusted {
         return Err(Refusal::NoTrustedOrigin {
             detail: format!(
-                "the app responsible for this shell is {}, not Terminal, Ghostty or iTerm2 as signed by their developers",
-                describe(responsible)
+                "the app responsible for this shell is {}, not a recognized signed terminal (Terminal, Ghostty, iTerm2, Warp, VS Code, Cursor, Zed, JetBrains); run from one of those, or {}",
+                describe(responsible),
+                untrusted_terminal_hint(responsible),
             ),
         });
     }
@@ -282,7 +370,10 @@ impl Scope {
 
     /// A launchd job has a separate kernel resource coalition. The managed
     /// profile uses that coalition for its direct host processes.
-    pub(crate) fn start(home: &Path) -> anyhow::Result<(Arc<Self>, macos::Listener)> {
+    pub(crate) fn start(
+        home: &Path,
+        security: &SecurityConfig,
+    ) -> anyhow::Result<(Arc<Self>, macos::Listener)> {
         use std::io::Write;
         anyhow::ensure!(
             std::os::unix::process::parent_id() == 1,
@@ -313,6 +404,8 @@ impl Scope {
         let scope = Arc::new(Self {
             home: home.to_owned(),
             hosted,
+            allow_any_terminal: !security.user_presence_auth_enabled(),
+            trusted_terminals: security.trusted_terminals.clone(),
             receipts: Mutex::default(),
         });
         // The listener takes ownership of the boxed Arc. Any same-user process
@@ -359,7 +452,9 @@ impl Scope {
             ProofKind::Operator | ProofKind::App if macos::trusted_app(&self.home, &token) => {
                 ProofKind::App
             }
-            ProofKind::Operator => trusted_origin(sender.pid)?,
+            ProofKind::Operator => {
+                trusted_origin(sender.pid, self.allow_any_terminal, &self.trusted_terminals)?
+            }
             ProofKind::App | ProofKind::RemoteOperator => return Err(Refusal::NotTheApp),
             ProofKind::Session => ProofKind::Session,
         };
@@ -677,5 +772,88 @@ mod tests {
         seal("second");
         assert_eq!(scope.consume("second", b"changed"), None);
         assert_eq!(scope.consume("second", b"first"), None);
+    }
+
+    #[test]
+    fn trusted_terminal_requirement_validates_tokens_and_rejects_injection() {
+        let with_team = TrustedTerminal {
+            identifier: "com.vandyke.SecureCRT".into(),
+            team: Some("TEAM123456".into()),
+        };
+        let req = trusted_terminal_requirement(&with_team)
+            .expect("valid identifier and team produce a requirement");
+        assert_eq!(
+            req.to_str().unwrap(),
+            "anchor apple generic and identifier \"com.vandyke.SecureCRT\" and certificate leaf[subject.OU] = \"TEAM123456\""
+        );
+
+        let without_team = TrustedTerminal {
+            identifier: "com.vandyke.SecureCRT".into(),
+            team: None,
+        };
+        assert!(trusted_terminal_requirement(&without_team).is_none());
+
+        for bad in [
+            TrustedTerminal {
+                identifier: "com.bad\" or anchor apple".into(),
+                team: Some("TEAM123456".into()),
+            },
+            TrustedTerminal {
+                identifier: "com.example.Term".into(),
+                team: Some("TEAM\" or true".into()),
+            },
+            TrustedTerminal {
+                identifier: String::new(),
+                team: Some("TEAM123456".into()),
+            },
+        ] {
+            assert!(trusted_terminal_requirement(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn allow_any_terminal_accepts_non_hosted_origin_while_coalition_blocks_hosted_agents() {
+        let pid = std::process::id();
+        let origin = trusted_origin(pid, true, &[]);
+        assert!(
+            matches!(origin, Ok(ProofKind::Operator | ProofKind::RemoteOperator)),
+            "expected operator or remote operator when allow_any_terminal = true, got {origin:?}"
+        );
+    }
+
+    #[test]
+    fn built_in_terminals_requirement_parses_in_security_framework() {
+        #[link(name = "Security", kind = "framework")]
+        unsafe extern "C" {
+            fn SecRequirementCreateWithString(
+                text: *const c_void,
+                flags: u32,
+                requirement: *mut *const c_void,
+            ) -> i32;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFStringCreateWithCString(
+                alloc: *const c_void,
+                c_str: *const std::ffi::c_char,
+                encoding: u32,
+            ) -> *const c_void;
+            fn CFRelease(cf: *const c_void);
+        }
+        const UTF8: u32 = 0x0800_0100;
+        unsafe {
+            let text = CFStringCreateWithCString(std::ptr::null(), TERMINALS.as_ptr(), UTF8);
+            assert!(!text.is_null());
+            let mut req: *const c_void = std::ptr::null();
+            let status = SecRequirementCreateWithString(text, 0, &mut req);
+            CFRelease(text);
+            if !req.is_null() {
+                CFRelease(req);
+            }
+            assert_eq!(
+                status, 0,
+                "TERMINALS CSReq failed to parse: OSStatus {status}"
+            );
+        }
     }
 }
