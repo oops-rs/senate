@@ -352,6 +352,8 @@ impl Engine {
             .principal(person)
             .and_then(|s| s.account_ids(self.surface.platform()).next())
             .map(str::to_owned);
+        self.before_reply(&to).await;
+        let to_replied = to.clone();
         let posted = match platform_id {
             Some(id) => match self
                 .call(
@@ -373,6 +375,7 @@ impl Engine {
             }
         };
         if let Some(posted) = posted {
+            self.replied(&to_replied);
             self.record(event, target, posted).await?;
         }
         Ok(())

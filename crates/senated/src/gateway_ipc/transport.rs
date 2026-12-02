@@ -325,6 +325,47 @@ impl ChatSurface for RemoteSurface {
         self.call("release_group", json!({"group_id":group_id}))
             .await
     }
+
+    async fn start_reply_progress(
+        &self,
+        message_ref: &str,
+        label: &str,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        self.call(
+            "start_reply_progress",
+            json!({"message_ref":message_ref,"label":label,"operation_id":operation_id}),
+        )
+        .await
+    }
+
+    async fn update_reply_progress(
+        &self,
+        message_ref: &str,
+        label: &str,
+        step_id: Option<&str>,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        let mut args = json!({"message_ref":message_ref,"label":label,"operation_id":operation_id});
+        if let Some(step_id) = step_id {
+            args["step_id"] = json!(step_id);
+        }
+        self.call("update_reply_progress", args).await
+    }
+
+    async fn finish_reply_progress(
+        &self,
+        message_ref: &str,
+        text: &str,
+        completed: bool,
+        operation_id: &str,
+    ) -> Result<(), SurfaceError> {
+        self.call(
+            "finish_reply_progress",
+            json!({"message_ref":message_ref,"text":text,"completed":completed,"operation_id":operation_id}),
+        )
+        .await
+    }
 }
 
 /// Removing a disconnected adapter closes its outstanding requests. The

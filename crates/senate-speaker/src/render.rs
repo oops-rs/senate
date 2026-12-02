@@ -1183,6 +1183,57 @@ pub(crate) fn not_understood(l: Locale) -> String {
     }
 }
 
+// ----- reply progress --------------------------------------------------------
+
+/// Progress under a message the Speaker is reading.
+pub(crate) fn progress_working(l: Locale) -> &'static str {
+    l.pick("正在理解与分诊…", "Understanding and triaging…")
+}
+
+/// Progress once the message went to its seats (`stored`, the relays).
+pub(crate) fn progress_routed(l: Locale, names: SeatNames<'_>, stored: &[Event]) -> String {
+    let mut whom: Vec<String> = Vec::new();
+    for name in stored.iter().flat_map(|event| names.recipients(l, event)) {
+        if !whom.contains(&name) {
+            whom.push(name);
+        }
+    }
+    let whom = join(l, whom);
+    match l {
+        Locale::Zh => format!("已转交 {whom}，等待回复…"),
+        Locale::En => format!("Routed to {whom}, waiting for reply…"),
+    }
+}
+
+/// Progress closed when the turn ended with nothing to say.
+pub(crate) fn progress_done(l: Locale) -> &'static str {
+    l.pick("已处理。", "Done.")
+}
+
+/// Progress closed because the model failed.
+pub(crate) fn progress_model_down(l: Locale) -> &'static str {
+    l.pick(
+        "议长的模型暂时不可用，这次没能处理完。",
+        "The Speaker's model is unavailable; this message was not handled.",
+    )
+}
+
+/// Progress closed because this attempt stalled; the Speaker retries.
+pub(crate) fn progress_retrying(l: Locale) -> &'static str {
+    l.pick(
+        "这次没能处理完，议长稍后会重试。",
+        "This attempt did not finish; the Speaker will try again shortly.",
+    )
+}
+
+/// Progress closed because the Speaker is stopping.
+pub(crate) fn progress_stopped(l: Locale) -> &'static str {
+    l.pick(
+        "议长已停止，这条消息没有处理完。",
+        "The Speaker stopped before finishing this message.",
+    )
+}
+
 /// The one line the asker reads when the Speaker's model failed (every
 /// tier: [`crate::ModelSettings::tiers`]) on what they wrote: no usage dump,
 /// since nothing they wrote was wrong. `command` is the fixed-syntax form of

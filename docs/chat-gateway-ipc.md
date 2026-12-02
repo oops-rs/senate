@@ -48,7 +48,7 @@ Each frame is one UTF-8 JSON object followed by LF (`\n`). A frame is at most 1 
 ## Handshake
 
 ```json
-{"type":"hello","version":1,"platform":"chat","token":"<gateway credential>","capabilities":["post","post_mentioning","post_card","update_card","pin","create_group","invite","rename_group","set_announcement","adopt_group","release_group"]}
+{"type":"hello","version":1,"platform":"chat","token":"<gateway credential>","capabilities":["post","post_mentioning","post_card","update_card","pin","create_group","invite","rename_group","set_announcement","adopt_group","release_group","start_reply_progress","update_reply_progress","finish_reply_progress"]}
 {"type":"ready","version":1}
 ```
 
@@ -65,7 +65,7 @@ If any check fails, the connection closes without a reply. One adapter serves a 
 
 A capability is an op name from [Operations](#operations). The adapter advertises the ops it implements. `post` is required and the rest are optional. `senated` ignores names it doesn't know, so an adapter may advertise ops from a later revision of this document.
 
-`senated` never sends a `call` for an op the adapter didn't advertise. Senate answers it locally as `unsupported` and falls back: a plain post instead of a card, the person's name as text instead of a native mention, adopting a group instead of creating one. An adapter written before the full set existed (`post`, `adopt_group`, `release_group`) therefore keeps working unchanged.
+`senated` never sends a `call` for an op the adapter didn't advertise. Senate answers it locally as `unsupported` and falls back: a plain post instead of a card, the person's name as text instead of a native mention, adopting a group instead of creating one, no progress shown while the Speaker works on a message. An adapter written before the full set existed (`post`, `adopt_group`, `release_group`) therefore keeps working unchanged.
 
 The first authenticated connection fixes the capability set for the daemon's lifetime. A reconnect that advertises a different set gets a terminal error before `ready`, and then the socket closes:
 
@@ -168,6 +168,9 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 | `set_announcement` | `group_id`, `section: {"title", "markdown"}`, `operation_id` | null |
 | `adopt_group` | `message_ref` | `{"group_id", "already_granted": bool}` |
 | `release_group` | `group_id` | bool |
+| `start_reply_progress` | `message_ref`, `label`, `operation_id` | null |
+| `update_reply_progress` | `message_ref`, `label`, `step_id` (optional), `operation_id` | null |
+| `finish_reply_progress` | `message_ref`, `text`, `completed: bool`, `operation_id` | null |
 
 - **post**: post `markdown` to `target`.
 - **post_mentioning**: the same as `post`, with a native mention of `user` at the start of the message.
@@ -181,6 +184,8 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 - **adopt_group**: join an existing group because a person bound it: ask the platform to let the bot see and post in this group (unmentioned chat as well as mentions, posts of its own). The group is identified by `message_ref`, a message the adapter delivered from it. Return the group's unchanged `group_id`, and set `already_granted` if the bot was already in the group. Joining twice is not an error.
 - **release_group**: leave a group joined by `adopt_group` or created by `create_group`, once it is bound to nothing. Return whether the bot left anything. Leaving a group the bot is not in returns `false` and is not an error.
 
+- **start_reply_progress**, **update_reply_progress**, **finish_reply_progress**: see [Reply progress](#reply-progress).
+
 `adopt_group`, `release_group` and `already_granted` are historical names, kept on the wire. They mean joining a group, leaving it, and already being in it.
 
 ```json
@@ -193,6 +198,31 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 {"type":"call","id":"s6","op":"set_announcement","args":{"group_id":"g-refund","section":{"title":"Committee refund","markdown":"**Seats**\n- refund-dev (alice-desk) online · duty: refund backend"},"operation_id":"5e21…"}}
 {"type":"result","id":"s6","value":null}
 ```
+
+### Reply progress
+
+While the Speaker works on a platform message addressed to it (understanding it, waiting for a model, routing it to a seat), it can show that it is busy under that message. The three progress ops are optional; an adapter advertises all three or none. An adapter that advertises none of them shows nothing, and the Speaker's reply arrives as before.
+
+```json
+{"type":"call","id":"s8","op":"start_reply_progress","args":{"message_ref":"m-ask","label":"Understanding and triaging…","operation_id":"3c7d…"}}
+{"type":"result","id":"s8","value":null}
+{"type":"call","id":"s9","op":"update_reply_progress","args":{"message_ref":"m-ask","label":"Routed to refund-dev, waiting for reply…","step_id":"routed","operation_id":"a1f0…"}}
+{"type":"result","id":"s9","value":null}
+{"type":"call","id":"s10","op":"post","args":{"target":{"kind":"reply","message_ref":"m-ask","in_thread":true},"markdown":"Relayed to refund-dev.","operation_id":"0b6c…"}}
+{"type":"result","id":"s10","value":{"message_ref":"m-ack","thread_ref":"t-ask","duplicate":false}}
+```
+
+- **start_reply_progress**: open progress on `message_ref`, a message the adapter delivered, showing `label`. How it looks (a card in the message's thread, a reaction, a typing indicator) is the adapter's choice. Starting progress that is already open on `message_ref` is not an error.
+- **update_reply_progress**: replace the label of the progress open on `message_ref`. `step_id`, when present, names one step of the work and stays the same across retries of it (`routed`, say); it is left out when there is none. An update for progress that is not open (never started, or already closed) is dropped and answered `null`.
+- **finish_reply_progress**: close the progress on `message_ref` without a reply, showing `text`. `completed` is `false` when the Speaker could not finish (its model is unavailable, the attempt failed and will be retried, the Speaker stopped) and `true` when it finished with nothing to say. Finishing progress that is not open is dropped and answered `null`.
+
+Labels and texts are already in the committee's language.
+
+**A reply closes the progress.** A `post`, `post_mentioning` or `post_card` whose `target` is a `reply` to `message_ref` closes the progress open on it in place, as completed. The Speaker sends no `finish_reply_progress` after it: a normal reply is the end of the progress. The adapter closes it whether the reply is the Speaker's answer, its acknowledgement that it routed the message to a seat, or a request for confirmation. `finish_reply_progress` is only for a turn that ends without a reply.
+
+Senate sends the ops of one `message_ref` in order, one at a time, and waits for the result of every progress op sent so far before it posts a reply to that message. An update or finish can still arrive after a reply closed the progress (a retry, or a step that was in flight), which is why those are dropped quietly rather than refused. Progress is best effort. Senate does not retry a progress op that failed, sends no more progress for the daemon's lifetime once one is answered `unsupported`, and makes a reply wait at most 30 seconds for progress calls still in flight. A failed progress op never fails the reply.
+
+Senate shows progress only for messages people sent on the platform, never for a message a simulated conversation made up, and only while it handles a message in natural language (not for fixed commands).
 
 ## Errors
 
@@ -218,7 +248,8 @@ A lost reply, a timeout or a dropped connection leaves the outcome unknown. Sena
 
 - `post`, `post_mentioning`, `post_card`: don't post again. Return the original `message_ref` and `thread_ref` with `duplicate: true`.
 - `create_group`: don't create a second group. Return the original `group_id` and `not_added`.
-- `update_card`, `pin`, `invite`, `rename_group`, `set_announcement`: succeed without repeating a visible side effect, or repeat one that is harmless and already idempotent. Re-applying the same card content, pinning a pinned message, inviting members, setting the same name, or setting the same announcement section all count.
+- `start_reply_progress`: don't open a second progress. A start that a reply or a finish already closed stays closed.
+- `update_card`, `pin`, `invite`, `rename_group`, `set_announcement`, `update_reply_progress`, `finish_reply_progress`: succeed without repeating a visible side effect, or repeat one that is harmless and already idempotent. Re-applying the same card content, pinning a pinned message, inviting members, setting the same name, or setting the same announcement section all count.
 
 Keep the `operation_id` table durable, because a retry can arrive after the adapter or `senated` restarts. Pass the `operation_id` through as the platform's own idempotency key where the platform has one. Otherwise record it in the adapter's store.
 
@@ -231,6 +262,7 @@ The `version` in `hello` and `ready` changes only when a frame changes. A new op
 | initial | 1 | frames; ops `post`, `adopt_group`, `release_group` |
 | full surface | 1 | ops `post_mentioning`, `post_card`, `update_card`, `pin`, `create_group`, `invite`, `rename_group` |
 | announcements | 1 | op `set_announcement` |
+| reply progress | 1 | ops `start_reply_progress`, `update_reply_progress`, `finish_reply_progress` |
 
 ## Acceptance
 
