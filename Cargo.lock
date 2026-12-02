@@ -2626,6 +2626,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "senate-acp"
+version = "0.17.2"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "senate-app-core"
 version = "0.17.2"
 dependencies = [
