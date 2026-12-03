@@ -40,16 +40,13 @@ fn same_windows_executable(actual: &Path, expected: &Path) -> bool {
 /// `"codex"` or the official Windows target-triple binary name
 /// `"codex-x86_64-pc-windows-msvc"` that `winget` symlinks from `codex.exe`).
 pub(crate) fn matches_runtime_name(process_name: &str, runtime: &str) -> bool {
-    if process_name == runtime {
-        return true;
-    }
     #[cfg(windows)]
     {
-        matches_windows_runtime_name(process_name, runtime)
+        process_name == runtime || matches_windows_runtime_name(process_name, runtime)
     }
     #[cfg(not(windows))]
     {
-        false
+        process_name == runtime
     }
 }
 

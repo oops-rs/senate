@@ -2556,7 +2556,7 @@ mod tests {
         let paths = Paths::new(home.path());
         let listener = UnixListener::bind(home.path().join("control"))?;
         let start = || {
-            let mut command = Command::new(std::env::current_exe()?);
+            let mut command = tokio::process::Command::new(std::env::current_exe()?);
             command
                 .args(["--exact", "host::tests::replacement_daemon_fixture_process"])
                 .env("SENATE_DAEMON_HANDOFF_FIXTURE", home.path())

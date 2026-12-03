@@ -1407,12 +1407,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// The live region last drawn: how far the cursor is below its top.
+#[cfg(any(unix, test))]
 #[derive(Default)]
 struct Drawn {
     cursor_row: usize,
 }
 
 /// Draw one frame: committed lines into the scrollback, then the live region.
+#[cfg(any(unix, test))]
 fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
     let mut out = String::new();
     // Back to the top of the old live region, and clear it.
@@ -1471,6 +1473,7 @@ mod raw {
     }
 }
 
+#[cfg(unix)]
 fn terminal_size() -> (usize, usize) {
     terminal_size::terminal_size()
         .map(|(w, h)| (usize::from(w.0), usize::from(h.0)))
