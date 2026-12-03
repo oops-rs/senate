@@ -47,6 +47,7 @@ const GROUPS: &[(&str, &[&str])] = &[
         &[
             "spawn",
             "acp",
+            "a2a",
             "profiles",
             "attach",
             "session",

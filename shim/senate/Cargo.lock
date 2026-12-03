@@ -2038,6 +2038,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "senate-a2a"
+version = "0.18.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "eventsource-stream",
+ "futures",
+ "reqwest",
+ "senate-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "senate-acp"
 version = "0.18.1"
 dependencies = [
@@ -2079,6 +2096,7 @@ dependencies = [
  "rustls",
  "security-framework",
  "semver",
+ "senate-a2a",
  "senate-acp",
  "senate-core",
  "senate-markdown",

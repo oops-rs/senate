@@ -5,6 +5,8 @@
 //! daemon itself is `senated` (`senated --machine` on a developer machine).
 
 // These two stay beside this file under their own names.
+#[path = "cli_a2a.rs"]
+mod cli_a2a;
 #[path = "cli_chat.rs"]
 mod cli_chat;
 #[path = "cli_cleanup.rs"]
@@ -740,6 +742,21 @@ stdin.")]
         #[arg(long, hide = true, requires = "session")]
         resume: bool,
     },
+    /// Seat an A2A v1.0 agent (HTTP/SSE) as a senator while this runs.
+    ///
+    /// Reads the agent's card, sits it on the committee under its own
+    /// name with a duty from the card, and turns the questions put to it
+    /// into A2A tasks and their results into answers in the thread. Needs
+    /// no terminal and runs nothing locally. Secrets come from environment
+    /// variables, never from arguments.
+    #[command(after_help = "Examples:
+  senate a2a --url https://agent.example
+                                  That agent, on this directory's committee
+  senate a2a --url https://agent.example --bearer-env TOKEN --alias geo
+  senate a2a --url https://agent.example/card.json --header-env X-Key=KEY_VAR
+  senate a2a --url https://agent.example --server https://senate.example \\
+      --token-env SENATE_TOKEN --committee refund-v2")]
+    A2a(cli_a2a::A2a),
     /// List this machine's named launch profiles and when to use them.
     Profiles,
     /// Start a coding agent in the background as a senator.
@@ -4017,6 +4034,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Observe(args) => cli_observe::run(args),
         Cmd::Card(args) => cli_observe::run_card(args),
         Cmd::Open(args) => cli_open::run(args),
+        Cmd::A2a(args) => cli_a2a::run(args),
         Cmd::Update(args) => cli_update::run(args, cli_locale()),
         #[cfg(unix)]
         Cmd::Scene(args) => cli_scene::run(args),

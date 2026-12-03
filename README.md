@@ -1517,6 +1517,7 @@ The Senate workspace contains 9 tightly scoped crates:
 | Crate | Version | Description |
 | :--- | :--- | :--- |
 | [`senate-core`](crates/senate-core) | `0.18.1` | Core domain types: identifiers, addressing, event envelopes, roster models, and `Hub` seams. |
+| [`senate-a2a`](crates/senate-a2a) | `0.18.1` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread ↔ A2A task mapping (`senate a2a`). |
 | [`senate-log`](crates/senate-log) | `0.18.1` | Append-only log engine supporting `MemoryStore`, `SqliteStore`, and `PgStore` (PostgreSQL). |
 | [`senate-server`](crates/senate-server) | `0.18.1` | Axum-powered HTTP API, Server-Sent Events (SSE) streaming, authentication, and presence leases. |
 | [`senate-speaker`](crates/senate-speaker) | `0.18.1` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |

@@ -1,0 +1,286 @@
+//! The Senate side: what the senator loop needs of a Senate server, and an
+//! implementation over its authenticated HTTP + SSE API
+//! ([`senate_core::api`]).
+//!
+//! [`SenateApi`] is the seam: a host that already holds a client for the
+//! Senate (a daemon with an in-process transport) implements it over that
+//! client; everyone else uses [`HttpSenate`] with a server URL and a
+//! person's token. Either way the server authenticates the person and
+//! checks that the person may act as the senator the loop names.
+
+use std::time::Duration;
+
+use anyhow::{Context as _, anyhow};
+use async_trait::async_trait;
+use eventsource_stream::Eventsource as _;
+use futures::stream::BoxStream;
+use futures::{StreamExt as _, TryStreamExt as _};
+use reqwest::{RequestBuilder, Response, StatusCode};
+use senate_core::api::{
+    self, ApiError, AppendResponse, Cursor, CursorQuery, EventsPage, EventsQuery, Heartbeat, Me,
+    PresencePage, StreamQuery,
+};
+use senate_core::{CommitteeId, Event, NewEvent, SenatorName, Seq};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One message of a committee's stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamItem {
+    Event(Box<Event>),
+    /// The server's keepalive.
+    Ping,
+}
+
+pub type SenateStream = BoxStream<'static, anyhow::Result<StreamItem>>;
+
+/// What the senator loop asks of the Senate.
+#[async_trait]
+pub trait SenateApi: Send + Sync {
+    /// `GET /v1/me`.
+    async fn me(&self) -> anyhow::Result<Me>;
+    /// `POST .../events`; the event as stored.
+    async fn append(&self, event: &NewEvent) -> anyhow::Result<Event>;
+    /// The stored event `seq`, if the committee has it.
+    async fn event(&self, committee: &CommitteeId, seq: Seq) -> anyhow::Result<Option<Event>>;
+    /// `POST .../heartbeat`.
+    async fn heartbeat(&self, committee: &CommitteeId, heartbeat: &Heartbeat)
+    -> anyhow::Result<()>;
+    /// `GET .../presence`: the head and every seat's duty.
+    async fn presence(&self, committee: &CommitteeId) -> anyhow::Result<PresencePage>;
+    /// `senator`'s cursor `name`; [`Seq::ZERO`] when never set.
+    async fn cursor(
+        &self,
+        committee: &CommitteeId,
+        name: &str,
+        senator: &SenatorName,
+    ) -> anyhow::Result<Seq>;
+    async fn put_cursor(
+        &self,
+        committee: &CommitteeId,
+        name: &str,
+        senator: &SenatorName,
+        seq: Seq,
+    ) -> anyhow::Result<()>;
+    /// The committee's stream after `after`, as `senator`'s connection.
+    async fn stream(
+        &self,
+        committee: &CommitteeId,
+        after: Seq,
+        senator: &SenatorName,
+    ) -> anyhow::Result<SenateStream>;
+}
+
+/// The items of a committee's SSE stream: log events and keepalives. Other
+/// message types (the Speaker's office) are skipped, and so is an event
+/// this build cannot read (logged).
+pub fn sse_stream(response: Response) -> SenateStream {
+    response
+        .bytes_stream()
+        .eventsource()
+        .map_err(|e| anyhow!("reading the Senate stream: {e}"))
+        .try_filter_map(|message| async move {
+            Ok(match message.event.as_str() {
+                api::SSE_PING => Some(StreamItem::Ping),
+                api::SSE_EVENT => match serde_json::from_str::<Event>(&message.data) {
+                    Ok(event) => Some(StreamItem::Event(Box::new(event))),
+                    Err(error) => {
+                        tracing::warn!(id = %message.id, %error, "skipping an event this build cannot read");
+                        None
+                    }
+                },
+                _ => None,
+            })
+        })
+        .boxed()
+}
+
+/// A Senate server over HTTP, as one person.
+#[derive(Clone)]
+pub struct HttpSenate {
+    base: String,
+    token: String,
+    http: reqwest::Client,
+    /// No overall timeout: the stream never finishes.
+    streaming: reqwest::Client,
+}
+
+impl std::fmt::Debug for HttpSenate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpSenate")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpSenate {
+    pub fn new(server_url: &str, token: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            base: server_url.trim_end_matches('/').to_owned(),
+            token: token.to_owned(),
+            http: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .build()?,
+            streaming: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build()?,
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn authed(&self, request: RequestBuilder) -> RequestBuilder {
+        request.bearer_auth(&self.token)
+    }
+}
+
+/// The response, or the server's [`ApiError`] as an error.
+async fn checked(response: Response, what: &str) -> anyhow::Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let text = response.text().await.unwrap_or_default();
+    Err(match serde_json::from_str::<ApiError>(&text) {
+        Ok(error) => anyhow!(
+            "{what}: the Senate server answered {status} {}: {}",
+            error.code,
+            error.message
+        ),
+        Err(_) => anyhow!("{what}: the Senate server answered {status}"),
+    })
+}
+
+#[async_trait]
+impl SenateApi for HttpSenate {
+    async fn me(&self) -> anyhow::Result<Me> {
+        let response = self
+            .authed(self.http.get(self.url(api::ME_PATH)))
+            .send()
+            .await
+            .context("reaching the Senate server")?;
+        Ok(checked(response, "GET /v1/me").await?.json().await?)
+    }
+
+    async fn append(&self, event: &NewEvent) -> anyhow::Result<Event> {
+        let response = self
+            .authed(
+                self.http
+                    .post(self.url(&api::events_path(&event.committee))),
+            )
+            .json(event)
+            .send()
+            .await
+            .context("appending to the Senate log")?;
+        let appended: AppendResponse = checked(response, "append").await?.json().await?;
+        Ok(appended.event)
+    }
+
+    async fn event(&self, committee: &CommitteeId, seq: Seq) -> anyhow::Result<Option<Event>> {
+        let Some(after) = seq.0.checked_sub(1) else {
+            return Ok(None);
+        };
+        let response = self
+            .authed(self.http.get(self.url(&api::events_path(committee))))
+            .query(&EventsQuery {
+                after: Seq(after),
+                limit: Some(1),
+            })
+            .send()
+            .await
+            .context("reading the Senate log")?;
+        let page: EventsPage = checked(response, "events").await?.json().await?;
+        Ok(page.events.into_iter().find(|e| e.seq == seq))
+    }
+
+    async fn heartbeat(
+        &self,
+        committee: &CommitteeId,
+        heartbeat: &Heartbeat,
+    ) -> anyhow::Result<()> {
+        let response = self
+            .authed(self.http.post(self.url(&api::heartbeat_path(committee))))
+            .json(heartbeat)
+            .send()
+            .await
+            .context("sending a heartbeat")?;
+        checked(response, "heartbeat").await?;
+        Ok(())
+    }
+
+    async fn presence(&self, committee: &CommitteeId) -> anyhow::Result<PresencePage> {
+        let response = self
+            .authed(self.http.get(self.url(&api::presence_path(committee))))
+            .send()
+            .await
+            .context("reading presence")?;
+        Ok(checked(response, "presence").await?.json().await?)
+    }
+
+    async fn cursor(
+        &self,
+        committee: &CommitteeId,
+        name: &str,
+        senator: &SenatorName,
+    ) -> anyhow::Result<Seq> {
+        let response = self
+            .authed(self.http.get(self.url(&api::cursor_path(committee, name))))
+            .query(&CursorQuery {
+                senator: Some(senator.clone()),
+                peek: false,
+            })
+            .send()
+            .await
+            .context("reading a cursor")?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(Seq::ZERO);
+        }
+        let cursor: Cursor = checked(response, "cursor").await?.json().await?;
+        Ok(cursor.seq)
+    }
+
+    async fn put_cursor(
+        &self,
+        committee: &CommitteeId,
+        name: &str,
+        senator: &SenatorName,
+        seq: Seq,
+    ) -> anyhow::Result<()> {
+        let response = self
+            .authed(self.http.put(self.url(&api::cursor_path(committee, name))))
+            .query(&CursorQuery {
+                senator: Some(senator.clone()),
+                peek: false,
+            })
+            .json(&Cursor { seq })
+            .send()
+            .await
+            .context("writing a cursor")?;
+        checked(response, "cursor").await?;
+        Ok(())
+    }
+
+    async fn stream(
+        &self,
+        committee: &CommitteeId,
+        after: Seq,
+        senator: &SenatorName,
+    ) -> anyhow::Result<SenateStream> {
+        let response = self
+            .authed(self.streaming.get(self.url(&api::stream_path(committee))))
+            .query(&StreamQuery {
+                after,
+                senator: Some(senator.clone()),
+            })
+            .header("Accept", "text/event-stream")
+            .header("Last-Event-ID", after.to_string())
+            .send()
+            .await
+            .context("opening the committee stream")?;
+        Ok(sse_stream(checked(response, "stream").await?))
+    }
+}
