@@ -241,6 +241,14 @@ pub trait ChatSurface: Send + Sync + 'static {
         unsupported("group release")
     }
 
+    /// Platform user ids of people currently in `group_id`.
+    ///
+    /// Used to scope the human roster shown by default in a group chat so
+    /// people who are not members of that group are not listed there.
+    async fn group_members(&self, _group_id: &str) -> Result<Vec<String>, SurfaceError> {
+        unsupported("group members")
+    }
+
     /// Show that the Speaker is working on the platform message
     /// `message_ref`, with `label` (in the committee's language) as what it
     /// is doing. How the surface shows it (a progress card in the message's

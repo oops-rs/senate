@@ -163,6 +163,8 @@ struct State {
     /// Every set_announcement call: (group, section, operation id), the
     /// unsupported ones too.
     announcements: Vec<(String, AnnouncementSection, String)>,
+    /// Optional platform user ids per group for `group_members`.
+    group_members: HashMap<String, Vec<String>>,
     /// Every progress call that landed (replays excluded).
     progress: Vec<ProgressCall>,
     progress_operations: HashSet<String>,
@@ -204,6 +206,13 @@ impl FakeSurface {
     }
 
     /// Every distinct post (replays excluded).
+    pub(crate) fn set_group_members(&self, group_id: &str, members: &[&str]) {
+        self.lock().group_members.insert(
+            group_id.to_owned(),
+            members.iter().map(|s| (*s).to_owned()).collect(),
+        );
+    }
+
     pub(crate) fn posts(&self) -> Vec<Post> {
         self.lock().posts.clone()
     }
@@ -615,6 +624,14 @@ impl ChatSurface for FakeSurface {
             .announcement_operations
             .insert(operation_id.to_owned(), payload);
         Ok(())
+    }
+
+    async fn group_members(&self, group_id: &str) -> Result<Vec<String>, SurfaceError> {
+        let state = self.lock();
+        match state.group_members.get(group_id) {
+            Some(members) => Ok(members.clone()),
+            None => unsupported("group members"),
+        }
     }
 
     async fn start_reply_progress(

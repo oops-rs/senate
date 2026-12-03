@@ -2872,6 +2872,18 @@ impl Engine {
                 Some(parsed) => command_decision(parsed),
                 None => {
                     let context = self.context(&chat.committee, chat.seq).await?;
+                    let seats = self.committee_seats(&chat.committee).await;
+                    let group_id = chat.source.as_ref().map(|s| s.group_id.as_str());
+                    let roster = self
+                        .scoped_group_roster(
+                            Some(&chat.committee),
+                            group_id,
+                            &chat.from,
+                            &context,
+                            &seats,
+                            chat.is_simulated(),
+                        )
+                        .await;
                     let utterance = Utterance {
                         text: chat.body.clone(),
                         speaker: chat.from.clone(),
@@ -2879,8 +2891,8 @@ impl Engine {
                         group,
                         gone_relays: self.gone_relays(&context),
                         context,
-                        roster: self.roster.clone(),
-                        seats: self.committee_seats(&chat.committee).await,
+                        roster,
+                        seats,
                         locale: l,
                         work: self.does_work(),
                     };
@@ -2904,6 +2916,77 @@ impl Engine {
             },
         };
         self.run_bound(chat, decision).await
+    }
+
+    /// Human roster scoped to a group chat:
+    /// - When the surface supports `group_members`, keep only people whose
+    ///   platform account is in the group (plus the current speaker).
+    /// - Otherwise on a bound committee, keep only people who have
+    ///   participated in that committee or own a local seat on it (plus the
+    ///   current speaker).
+    ///
+    /// Committee agent seats (`Utterance::seats`) are built separately and
+    /// stay untouched.
+    async fn scoped_group_roster(
+        &self,
+        committee: Option<&CommitteeId>,
+        group_id: Option<&str>,
+        speaker: &Address,
+        context: &[Event],
+        seats: &[crate::CommitteeSeat],
+        simulated: bool,
+    ) -> Roster {
+        let platform = self.surface.platform();
+        let speaker_handle = speaker.as_senator().map(|s| s.name());
+        if !simulated
+            && let Some(group_id) = group_id
+            && let Ok(Ok(members)) =
+                tokio::time::timeout(POST_TIMEOUT, self.surface.group_members(group_id)).await
+        {
+            let member_set: HashSet<&str> = members.iter().map(String::as_str).collect();
+            return self.roster.filter_principals(|p| {
+                speaker_handle == Some(&p.handle)
+                    || p.account_ids(platform).any(|id| member_set.contains(id))
+            });
+        }
+        let Some(committee) = committee else {
+            return self.roster.clone();
+        };
+        let mut participants: HashSet<Name> = HashSet::new();
+        if let Some(handle) = speaker_handle {
+            participants.insert(handle.clone());
+        }
+        let mut record_event = |event: &Event| {
+            for addr in [Some(&event.from), event.on_behalf_of.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(senator) = addr.as_senator() {
+                    if self.roster.is_person(senator) {
+                        participants.insert(senator.name().clone());
+                    } else if let Some(owner) = self.roster.owner_of(senator) {
+                        participants.insert(owner.clone());
+                    }
+                }
+            }
+        };
+        for event in context {
+            record_event(event);
+        }
+        if let Ok(events) = self.hub.read(committee, Seq::ZERO, 200).await {
+            for event in &events {
+                record_event(event);
+            }
+        }
+        for seat in seats {
+            if let Ok(senator) = seat.target.parse::<SenatorName>()
+                && let Some(owner) = self.roster.owner_of(&senator)
+            {
+                participants.insert(owner.clone());
+            }
+        }
+        self.roster
+            .filter_principals(|p| participants.contains(&p.handle))
     }
 
     /// A reply to a child relay has a destination already. Keep the gateway's
@@ -4017,13 +4100,23 @@ impl Engine {
         match parse_command(&mention.text, l) {
             Some(parsed) => self.run_unbound(&mention, command_decision(parsed)).await,
             None => {
+                let roster = self
+                    .scoped_group_roster(
+                        None,
+                        Some(&mention.group_id),
+                        &mention.sender,
+                        &[],
+                        &[],
+                        false,
+                    )
+                    .await;
                 let utterance = Utterance {
                     text: mention.text.clone(),
                     speaker: mention.sender.clone(),
                     committee: None,
                     group: mention_group(&mention),
                     context: Vec::new(),
-                    roster: self.roster.clone(),
+                    roster,
                     seats: Vec::new(),
                     locale: l,
                     // Work needs a bound committee.

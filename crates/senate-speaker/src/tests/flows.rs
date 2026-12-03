@@ -116,7 +116,9 @@ async fn criterion_1_a_relay_is_acknowledged_and_the_answer_lands_in_the_same_th
     assert_eq!(utterance.committee, Some(refund()));
     assert_eq!(utterance.group.group_id, GROUP);
     assert_eq!(utterance.context.len(), 1, "the binding event");
-    assert_eq!(utterance.roster.principals().len(), 3);
+    // Scoped to committee participants (pm + alice, whose agent sits here),
+    // excluding unrelated global roster members (bob).
+    assert_eq!(utterance.roster.principals().len(), 2);
 
     // The ack, in the human's thread, keyed to the relay's seq.
     let posts = rig.surface.posts();

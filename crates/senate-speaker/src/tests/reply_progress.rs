@@ -510,3 +510,84 @@ async fn simulated_chat_and_fixed_commands_get_no_progress() {
         rig.stop().await;
     }
 }
+
+#[tokio::test]
+async fn group_chat_roster_filters_by_group_members_and_keeps_committee_seats() {
+    let rig = rig(SpeakerMode::Intent, Locale::En).await;
+    // Default test roster has alice (u_alice), bob (u_bob), pm (u_pm).
+    // Only pm and alice are members of GROUP; bob is NOT in GROUP.
+    rig.surface.set_group_members(GROUP, &["u_pm", "u_alice"]);
+    script(
+        &rig,
+        SpeakerMode::Intent,
+        Intent::None {
+            reply: REPLY.into(),
+        },
+    );
+    rig.append(mention("pm", "Who are the senators here?", ASK))
+        .await;
+    rig.settle().await;
+
+    let utterances = rig.brain.utterances();
+    assert_eq!(utterances.len(), 1);
+    let handles: Vec<&str> = utterances[0]
+        .roster
+        .principals()
+        .iter()
+        .map(|p| p.handle.as_str())
+        .collect();
+    assert!(handles.contains(&"alice"), "{handles:?}");
+    assert!(handles.contains(&"pm"), "{handles:?}");
+    assert!(!handles.contains(&"bob"), "non-member leaked: {handles:?}");
+    // Committee seats remain untouched.
+    assert!(
+        utterances[0]
+            .seats
+            .iter()
+            .any(|s| s.target == agent_path("alice").to_string()),
+        "{:?}",
+        utterances[0].seats
+    );
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn group_chat_roster_falls_back_to_committee_participants_when_group_members_unsupported() {
+    let rig = rig(SpeakerMode::Intent, Locale::En).await;
+    // group_members is not configured on FakeSurface -> Unsupported.
+    // pm speaks in GROUP, alice has a connected seat on refund-v2, bob has neither.
+    script(
+        &rig,
+        SpeakerMode::Intent,
+        Intent::None {
+            reply: REPLY.into(),
+        },
+    );
+    rig.append(mention("pm", "Who are the senators here?", ASK))
+        .await;
+    rig.settle().await;
+
+    let utterances = rig.brain.utterances();
+    assert_eq!(utterances.len(), 1);
+    let handles: Vec<&str> = utterances[0]
+        .roster
+        .principals()
+        .iter()
+        .map(|p| p.handle.as_str())
+        .collect();
+    assert!(handles.contains(&"pm"), "{handles:?}");
+    assert!(handles.contains(&"alice"), "{handles:?}");
+    assert!(
+        !handles.contains(&"bob"),
+        "non-participant leaked: {handles:?}"
+    );
+    assert!(
+        utterances[0]
+            .seats
+            .iter()
+            .any(|s| s.target == agent_path("alice").to_string()),
+        "{:?}",
+        utterances[0].seats
+    );
+    rig.stop().await;
+}

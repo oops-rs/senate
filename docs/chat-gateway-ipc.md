@@ -168,6 +168,7 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 | `set_announcement` | `group_id`, `section: {"title", "markdown"}`, `operation_id` | null |
 | `adopt_group` | `message_ref` | `{"group_id", "already_granted": bool}` |
 | `release_group` | `group_id` | bool |
+| `group_members` | `group_id` | `[user ids]` |
 | `start_reply_progress` | `message_ref`, `label`, `operation_id` | null |
 | `update_reply_progress` | `message_ref`, `label`, `step_id` (optional), `operation_id` | null |
 | `finish_reply_progress` | `message_ref`, `text`, `completed: bool`, `operation_id` | null |
@@ -183,6 +184,7 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 - **set_announcement**: replace the Speaker's own section of `group_id`'s announcement (its standing notice) with `section`, adding the section if the announcement has none. Leave the rest of the announcement exactly as it is. How the adapter marks off the Speaker's section, and how the platform stores an announcement, is up to the adapter. If the platform has no announcements, or the bot may not edit this group's, answer `unsupported`. The Speaker then says so once in the group and stops trying until the group is bound again or `senated` restarts. The Speaker sets announcements only in groups bound for people, never in the Agent group, and only when the content changed. Seat membership, availability and recent decisions refresh after the normal debounce. Other changes wait up to an hour.
 - **adopt_group**: join an existing group because a person bound it: ask the platform to let the bot see and post in this group (unmentioned chat as well as mentions, posts of its own). The group is identified by `message_ref`, a message the adapter delivered from it. Return the group's unchanged `group_id`, and set `already_granted` if the bot was already in the group. Joining twice is not an error.
 - **release_group**: leave a group joined by `adopt_group` or created by `create_group`, once it is bound to nothing. Return whether the bot left anything. Leaving a group the bot is not in returns `false` and is not an error.
+- **group_members**: return the platform user ids of people currently in `group_id`. Used to scope the human roster shown by default in group chats so people outside the group are not listed there. Read-only; carries no `operation_id`.
 
 - **start_reply_progress**, **update_reply_progress**, **finish_reply_progress**: see [Reply progress](#reply-progress).
 
@@ -242,7 +244,7 @@ Use `unavailable`, not `unsupported`, for a temporary loss (for example, a bot p
 
 ## Retry and idempotency
 
-Every op except `adopt_group` and `release_group` carries an `operation_id`. These two are idempotent by definition. An `operation_id` names one logical operation. Senate derives it from the log, so it is the same across retries, reconnects and `senated` restarts.
+Every op except `adopt_group`, `release_group` and `group_members` carries an `operation_id`. These three are idempotent by definition. An `operation_id` names one logical operation. Senate derives it from the log, so it is the same across retries, reconnects and `senated` restarts.
 
 A lost reply, a timeout or a dropped connection leaves the outcome unknown. Senate then sends the same op again with the same `operation_id` and the same args. **The same `operation_id` is always safe to retry**, because the adapter must make a repeat of it the same operation:
 

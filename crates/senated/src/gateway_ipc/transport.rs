@@ -326,6 +326,11 @@ impl ChatSurface for RemoteSurface {
             .await
     }
 
+    async fn group_members(&self, group_id: &str) -> Result<Vec<String>, SurfaceError> {
+        self.call("group_members", json!({"group_id":group_id}))
+            .await
+    }
+
     async fn start_reply_progress(
         &self,
         message_ref: &str,

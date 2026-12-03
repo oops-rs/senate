@@ -1201,6 +1201,10 @@ impl ChatSurface for RecordingSurface {
         self.inner.surface.release_group(group_id).await
     }
 
+    async fn group_members(&self, group_id: &str) -> Result<Vec<String>, SurfaceError> {
+        self.inner.surface.group_members(group_id).await
+    }
+
     // Progress on a simulated message the platform never saw stays off it.
 
     async fn start_reply_progress(

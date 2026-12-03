@@ -27,7 +27,7 @@ use super::transport::{self, RemoteSurface};
 use crate::{Assembly, ChatGateway, SenatedConfig};
 
 const TOKEN: &str = "conformance-token";
-const EVERY_OP: [&str; 14] = [
+const EVERY_OP: [&str; 15] = [
     "post",
     "post_mentioning",
     "post_card",
@@ -39,6 +39,7 @@ const EVERY_OP: [&str; 14] = [
     "set_announcement",
     "adopt_group",
     "release_group",
+    "group_members",
     "start_reply_progress",
     "update_reply_progress",
     "finish_reply_progress",
@@ -99,6 +100,7 @@ async fn fake_adapter(path: &Path, capabilities: &[&str], calls: Calls) {
                     }),
                     "adopt_group" => json!({"group_id":"g-bound","already_granted":false}),
                     "release_group" => json!(true),
+                    "group_members" => json!(["u-alice", "u-bob"]),
                     "rename_group" if args["name"] == "" => {
                         let error = json!({"kind":"rejected","detail":"empty name"});
                         let reply = json!({"type":"result","id":frame["id"],"error":error});
@@ -365,6 +367,14 @@ async fn an_adapter_with_every_op_serves_every_surface_method() {
         served.last(),
         ("release_group".into(), json!({"group_id":"g-bound"}))
     );
+    assert_eq!(
+        surface.group_members("g-bound").await.unwrap(),
+        vec!["u-alice", "u-bob"]
+    );
+    assert_eq!(
+        served.last(),
+        ("group_members".into(), json!({"group_id":"g-bound"}))
+    );
 
     surface
         .start_reply_progress("m-ask", "Understanding and triaging…", "op-progress")
@@ -472,6 +482,10 @@ async fn an_adapter_from_before_the_new_ops_keeps_working() {
     let unsupported = |result: Result<(), SurfaceError>| {
         assert!(matches!(result, Err(SurfaceError::Unsupported(_))));
     };
+    assert!(matches!(
+        surface.group_members("g-bound").await,
+        Err(SurfaceError::Unsupported(_))
+    ));
     unsupported(
         surface
             .post_mentioning(reply, "hi", "u-alice", "a")

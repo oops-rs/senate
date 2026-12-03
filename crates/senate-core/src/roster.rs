@@ -597,6 +597,35 @@ impl Roster {
             .unwrap_or_else(|_| unreachable!("one person is a valid roster"))
     }
 
+    /// A view of this roster keeping only the principals matching `keep` and
+    /// the agents owned by them.
+    pub fn filter_principals(&self, keep: impl Fn(&Principal) -> bool) -> Self {
+        let principals: Vec<Principal> = self
+            .principals
+            .iter()
+            .filter(|p| keep(p))
+            .cloned()
+            .collect();
+        let agents: Vec<SeatedAgent> = self
+            .agents
+            .iter()
+            .filter(|a| {
+                a.owner
+                    .as_ref()
+                    .is_some_and(|owner| principals.iter().any(|p| &p.handle == owner))
+            })
+            .cloned()
+            .collect();
+        Self {
+            speaker: self.speaker.clone(),
+            principals,
+            agents,
+            secretaries: self.secretaries.clone(),
+            execution_proxies: self.execution_proxies.clone(),
+            built_in: self.built_in.clone(),
+        }
+    }
+
     /// Name `speaker` this Senate's Speaker, under [`Roster::name_speaker`]'s
     /// rules.
     pub fn with_speaker(mut self, speaker: impl Into<SpeakerName>) -> Result<Self, RosterError> {
