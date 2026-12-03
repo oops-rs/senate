@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format & Version Check
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Check workspace version consistency
+        run: deploy/bump-version.sh --check
+
+  test:
+    name: Build & Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+          - name: macos
+            os: macos-15
+          - name: windows
+            os: windows-2022
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.name }}
+
+      - name: Configure macOS SDKROOT
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Build senate and senated
+        run: cargo build --locked -p senate-bridge -p senated --bin senate --bin senated
+
+      - name: Check shim/senate crate
+        run: cargo check --locked --manifest-path shim/senate/Cargo.toml --target-dir target
+
+      - name: Smoke-test CLI and daemon binaries (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/debug/senate --version
+          ./target/debug/senated --version
+
+      - name: Smoke-test CLI and daemon binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\target\debug\senate.exe --version
+          & .\target\debug\senated.exe --version
+
+      - name: Test workspace
+        # Platform-specific integration suites are gated in-tree with `#![cfg(unix)]`,
+        # Postgres tests skip when SENATE_TEST_DATABASE_URL is unset, and live/hardware
+        # tests are marked `#[ignore]`.
+        run: cargo test --locked --workspace --no-fail-fast
