@@ -10,8 +10,10 @@ use std::time::Duration;
 use senate_core::{Hub, Locale, SurfaceError};
 
 use super::hub::MemoryHub;
-use super::rig::{GROUP, Rig, agent_path, bind_event, config_in, mention, refund};
-use super::surface::{Caps, FakeSurface, ProgressCall};
+use super::rig::{
+    GROUP, Rig, STRANGER, agent_path, bind_event, config_in, mention, name, refund, unbound,
+};
+use super::surface::{Caps, FakeSurface, PLATFORM, ProgressCall};
 use crate::{AgentTurn, BrainError, Intent, RelayKind, ScriptedBrain, SpeakerMode, render};
 
 const ASK: &str = "m_ask";
@@ -589,5 +591,141 @@ async fn group_chat_roster_falls_back_to_committee_participants_when_group_membe
         "{:?}",
         utterances[0].seats
     );
+    rig.stop().await;
+}
+
+// ---- External tools: the turn's context and its progress ---------------
+
+#[tokio::test]
+async fn an_external_tool_reports_steps_under_the_message_before_the_reply() {
+    let rig = rig(SpeakerMode::Agent, Locale::En).await;
+    rig.brain.converses_reporting(
+        Duration::ZERO,
+        vec![
+            ("dial", "Calling @ios/ibot…"),
+            ("dial", "Waiting for @ios/ibot…"),
+        ],
+        Ok(AgentTurn::say(REPLY)),
+    );
+    rig.append(mention("pm", "Ask the iOS bot for the build", ASK))
+        .await;
+    rig.settle().await;
+
+    let progress = rig.surface.progress();
+    assert_eq!(progress.len(), 3, "{progress:#?}");
+    assert!(start("Understanding and triaging…")(&progress[0]));
+    let updates: Vec<(Option<&str>, &str)> = progress[1..]
+        .iter()
+        .map(|call| match call {
+            ProgressCall::Update {
+                message_ref,
+                label,
+                step_id,
+                ..
+            } => {
+                assert_eq!(message_ref, ASK);
+                (step_id.as_deref(), label.as_str())
+            }
+            other => panic!("an update, not {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        updates,
+        [
+            (Some("dial"), "Calling @ios/ibot…"),
+            (Some("dial"), "Waiting for @ios/ibot…"),
+        ]
+    );
+    // In order, and all before the reply that closes the progress.
+    assert_eq!(
+        rig.surface.timeline(ASK),
+        ["start", "update", "update", "reply"]
+    );
+    assert_eq!(rig.surface.duplicates(), 0, "one operation id per report");
+
+    // A context kept past the turn (a background watcher's) reports nothing.
+    let conversations = rig.brain.conversations();
+    conversations[0]
+        .tool_context
+        .report_progress("dial", "Late");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rig.surface.progress().len(), 3);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn the_tool_context_is_who_said_it_from_the_roster_never_the_model() {
+    let rig = rig(SpeakerMode::Agent, Locale::En).await;
+    rig.brain.converses(Ok(AgentTurn::say(REPLY)));
+    rig.brain.converses(Ok(AgentTurn::say(REPLY)));
+    rig.append(mention("pm", "Ask the iOS bot", ASK)).await;
+    rig.settle().await;
+    rig.append(mention(STRANGER, "Ask the iOS bot too", "m_guest"))
+        .await;
+    rig.settle().await;
+
+    let conversations = rig.brain.conversations();
+    assert_eq!(conversations.len(), 2);
+    let person = &conversations[0].tool_context;
+    assert_eq!(person.committee, Some(refund()));
+    assert_eq!(person.group_id.as_deref(), Some(GROUP));
+    assert_eq!(person.message_ref.as_deref(), Some(ASK));
+    assert_eq!(person.principal_handle, Some(name("pm")));
+    assert_eq!(person.platform.as_deref(), Some(PLATFORM));
+    assert_eq!(person.platform_user_id.as_deref(), Some("u_pm"));
+    assert!(!person.is_guest);
+    assert_eq!(person.locale, Locale::En);
+    assert!(person.progress.is_live());
+
+    let stranger = &conversations[1].tool_context;
+    assert_eq!(stranger.message_ref.as_deref(), Some("m_guest"));
+    assert_eq!(stranger.principal_handle, None);
+    assert_eq!(stranger.platform_user_id.as_deref(), Some(STRANGER));
+    assert!(stranger.is_guest);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn the_tool_context_of_an_unbound_mention_has_no_progress() {
+    let rig = rig(SpeakerMode::Agent, Locale::En).await;
+    rig.brain.converses_reporting(
+        Duration::ZERO,
+        vec![("dial", "Calling…")],
+        Ok(AgentTurn::say(REPLY)),
+    );
+    rig.mention_unbound(unbound("alice", "Ask the iOS bot", "m_unbound"))
+        .await;
+    rig.settle().await;
+
+    let conversations = rig.brain.conversations();
+    assert_eq!(conversations.len(), 1);
+    let ctx = &conversations[0].tool_context;
+    assert_eq!(ctx.committee, None);
+    assert_eq!(ctx.group_id.as_deref(), Some("random"));
+    assert_eq!(ctx.message_ref.as_deref(), Some("m_unbound"));
+    assert_eq!(ctx.principal_handle, Some(name("alice")));
+    assert_eq!(ctx.platform_user_id.as_deref(), Some("u_alice"));
+    assert!(!ctx.is_guest);
+    assert!(!ctx.progress.is_live());
+    assert!(rig.surface.progress().is_empty());
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_simulated_sender_is_a_guest_to_external_tools() {
+    let rig = rig(SpeakerMode::Agent, Locale::En).await;
+    rig.brain.converses(Ok(AgentTurn::say(REPLY)));
+    let mut said = mention("pm", "Ask the iOS bot", ASK);
+    if let Some(source) = said.source.as_mut() {
+        source.simulated = true;
+    }
+    rig.append(said).await;
+    rig.settle().await;
+
+    let conversations = rig.brain.conversations();
+    let ctx = &conversations[0].tool_context;
+    assert_eq!(ctx.principal_handle, None);
+    assert_eq!(ctx.platform_user_id, None);
+    assert!(ctx.is_guest);
     rig.stop().await;
 }

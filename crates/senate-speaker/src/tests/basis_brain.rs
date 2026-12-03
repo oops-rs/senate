@@ -828,6 +828,7 @@ fn conversation(fixture: &Fixture, text: &str, turns: Vec<Turn>) -> Conversation
     Conversation {
         utterance: utterance(fixture, text),
         turns,
+        tool_context: Default::default(),
     }
 }
 
@@ -1149,6 +1150,7 @@ async fn the_agent_tools_are_committee_scoped_and_polite_when_unbound() {
             ..utterance(&fixture, "现在怎么样")
         },
         turns: Vec::new(),
+        tool_context: Default::default(),
     };
     fixture.brain.converse(said).await.expect("a turn");
     let results = tool_results(&fixture.model.requests()[3]);
@@ -1751,6 +1753,7 @@ async fn converse_answers_who_is_here_itself_with_the_own_state_rule() {
                 ..utterance(&fixture, WHO_IS_HERE)
             },
             turns: Vec::new(),
+            tool_context: Default::default(),
         })
         .await
         .expect("a turn");
@@ -1809,6 +1812,7 @@ async fn relays_to_a_gone_seat_are_marked_in_the_context() {
         .converse(crate::Conversation {
             utterance: said,
             turns: Vec::new(),
+            tool_context: Default::default(),
         })
         .await
         .expect("turn");
@@ -1848,6 +1852,7 @@ async fn converse_shows_the_seats_and_their_duties_as_context_and_relays_by_duty
                 ..utterance(&fixture, "退款服务是怎么部署的？")
             },
             turns: Vec::new(),
+            tool_context: Default::default(),
         })
         .await
         .expect("a turn");
@@ -2158,4 +2163,324 @@ async fn a_stubborn_model_is_bounded_and_the_pick_falls_back() {
         "the model and its retry, bounded"
     );
     assert_eq!(rejections(&requests[per_tier - 1]).len(), MAX_CORRECTIONS);
+}
+
+// ---- External tools ----------------------------------------------------
+
+mod external {
+    use super::*;
+    use crate::{
+        ExternalToolCall, ExternalToolContext, ExternalToolDef, ExternalToolError,
+        ExternalToolOutcome, ExternalToolProvider, ProgressReporter,
+    };
+
+    const DIAL: &str = "dial_send";
+    const DIAL_LATER: &str = "dial_later";
+    const DIAL_GUARDED: &str = "dial_guarded";
+    const GUIDANCE: &str = "The committee's own seats come first";
+
+    fn def(name: &str) -> ExternalToolDef {
+        ExternalToolDef {
+            name: name.into(),
+            description: format!("{name}: reach a bot outside this Senate."),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "to": { "type": "string" }, "text": { "type": "string" } },
+                "required": ["to", "text"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    /// Answers, hands off, or refuses a guest; records every call.
+    #[derive(Default)]
+    struct FakeDial {
+        calls: Mutex<Vec<(ExternalToolContext, ExternalToolCall)>>,
+    }
+
+    impl FakeDial {
+        fn calls(&self) -> Vec<(ExternalToolContext, ExternalToolCall)> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ExternalToolProvider for FakeDial {
+        fn tools(&self) -> Vec<ExternalToolDef> {
+            vec![
+                def(DIAL),
+                def(DIAL_LATER),
+                def(DIAL_GUARDED),
+                // Left out: the Speaker's own names, an invalid one, a repeat.
+                def(LOG_READ),
+                def(COMMITTEE_BRIEF),
+                def("speaker_turn"),
+                def("bad name"),
+                def(DIAL),
+            ]
+        }
+
+        async fn invoke(
+            &self,
+            ctx: ExternalToolContext,
+            call: ExternalToolCall,
+        ) -> Result<ExternalToolOutcome, ExternalToolError> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push((ctx.clone(), call.clone()));
+            match call.name.as_str() {
+                DIAL => {
+                    ctx.report_progress("dial", "Calling @ios/ibot…");
+                    Ok(ExternalToolOutcome::Immediate(
+                        "ibot: build 1234 is green".into(),
+                    ))
+                }
+                DIAL_LATER => Ok(ExternalToolOutcome::Background {
+                    task_ref: "task-77".into(),
+                    summary: "asked @ios/ibot for the release notes".into(),
+                }),
+                _ if ctx.is_guest => Err(ExternalToolError::Refused(
+                    "guests may not reach bots".into(),
+                )),
+                _ => Ok(ExternalToolOutcome::Immediate("guarded ok".into())),
+            }
+        }
+    }
+
+    async fn fixture_dialing(rounds: Vec<Round>) -> (Fixture, Arc<FakeDial>) {
+        let Fixture {
+            hub,
+            model,
+            brain,
+            dir,
+            log,
+        } = fixture(rounds).await;
+        let dial = Arc::new(FakeDial::default());
+        let brain = brain.with_external_tools(dial.clone());
+        (
+            Fixture {
+                hub,
+                model,
+                brain,
+                dir,
+                log,
+            },
+            dial,
+        )
+    }
+
+    type Reports = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn context(guest: bool) -> (ExternalToolContext, Reports) {
+        let reports: Reports = Arc::default();
+        let sink = Arc::clone(&reports);
+        let ctx = ExternalToolContext {
+            committee: Some(refund()),
+            group_id: Some(GROUP.into()),
+            message_ref: Some("m_ask".into()),
+            principal_handle: (!guest).then(|| name("pm")),
+            platform: Some("chat".into()),
+            platform_user_id: Some(if guest { "u_0123" } else { "u_pm" }.into()),
+            is_guest: guest,
+            locale: Locale::Zh,
+            progress: ProgressReporter::from_fn(move |step, label| {
+                sink.lock().expect("reports").push((step.to_owned(), label));
+            }),
+        };
+        (ctx, reports)
+    }
+
+    fn said(fixture: &Fixture, ctx: ExternalToolContext) -> Conversation {
+        Conversation {
+            tool_context: ctx,
+            ..conversation(fixture, "问一下 iOS 机器人最新构建", Vec::new())
+        }
+    }
+
+    fn reply_only() -> Round {
+        Round::Answer(json!({ "reply": "好的。", "actions": [], "awaiting_reply": false }))
+    }
+
+    #[tokio::test]
+    async fn the_tools_are_offered_beside_the_speakers_own_and_collisions_are_left_out() {
+        let (fixture, _dial) = fixture_dialing(vec![reply_only()]).await;
+        assert_eq!(
+            fixture.brain.external_tool_names(),
+            [DIAL, DIAL_LATER, DIAL_GUARDED]
+        );
+        let (ctx, _) = context(false);
+        fixture
+            .brain
+            .converse(said(&fixture, ctx))
+            .await
+            .expect("a turn");
+
+        let requests = fixture.model.requests();
+        let offered: BTreeSet<String> = requests[0]
+            .tools
+            .iter()
+            .filter(|tool| tool.description.as_deref() != Some(AGENT_TURN_DESCRIPTION))
+            .map(|tool| tool.name.clone())
+            .collect();
+        let mut expected: BTreeSet<String> = AGENT_TOOLS.iter().map(|t| (*t).to_owned()).collect();
+        expected.extend([DIAL, DIAL_LATER, DIAL_GUARDED].map(str::to_owned));
+        assert_eq!(offered, expected);
+        // Each name once: the Speaker's own descriptions, never the provider's.
+        assert_eq!(requests[0].tools.len(), AGENT_TOOLS.len() + 3 + 1);
+        let log_read = requests[0]
+            .tools
+            .iter()
+            .find(|t| t.name == LOG_READ)
+            .expect("log_read");
+        assert!(
+            !log_read
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .contains("outside this Senate"),
+            "{log_read:?}"
+        );
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains(GUIDANCE), "{system}");
+        assert!(
+            system.contains(&format!(
+                "External tools: {DIAL}, {DIAL_LATER}, {DIAL_GUARDED}."
+            )),
+            "{system}"
+        );
+        assert!(
+            system.contains("when no seated senator on this committee covers what is asked"),
+            "{system}"
+        );
+        assert_senate_vocabulary(system);
+    }
+
+    #[tokio::test]
+    async fn without_a_provider_there_is_no_guidance_and_no_external_tool() {
+        let fixture = fixture(vec![reply_only()]).await;
+        assert!(fixture.brain.external_tool_names().is_empty());
+        fixture
+            .brain
+            .converse(conversation(&fixture, "现在怎么样", Vec::new()))
+            .await
+            .expect("a turn");
+        let request = &fixture.model.requests()[0];
+        assert_eq!(request.tools.len(), AGENT_TOOLS.len() + 1);
+        let system = request.system.as_deref().unwrap_or_default();
+        assert!(!system.contains(GUIDANCE), "{system}");
+        assert!(!system.contains("External tools"), "{system}");
+    }
+
+    #[tokio::test]
+    async fn a_call_gets_the_turns_context_and_its_outcome_goes_back_to_the_model() {
+        let (fixture, dial) = fixture_dialing(vec![
+            Round::Call(vec![
+                (DIAL, json!({ "to": "ios/ibot", "text": "latest build?" })),
+                (
+                    DIAL_LATER,
+                    json!({ "to": "ios/ibot", "text": "release notes" }),
+                ),
+                (DIAL_GUARDED, json!({ "to": "ios/ibot", "text": "hi" })),
+            ]),
+            Round::Answer(json!({
+                "reply": "构建 1234 是绿的；发布说明已在后台去问，结果会发到这里。",
+                "actions": [],
+                "awaiting_reply": false
+            })),
+        ])
+        .await;
+        let (ctx, reports) = context(false);
+        let turn = fixture
+            .brain
+            .converse(said(&fixture, ctx.clone()))
+            .await
+            .expect("a turn");
+        assert_eq!(
+            turn,
+            AgentTurn::say("构建 1234 是绿的；发布说明已在后台去问，结果会发到这里。")
+        );
+
+        let calls = dial.calls();
+        let names: Vec<&str> = calls.iter().map(|(_, c)| c.name.as_str()).collect();
+        assert_eq!(names, [DIAL, DIAL_LATER, DIAL_GUARDED]);
+        for (got, call) in &calls {
+            // Exactly the engine's context, whatever the model wrote.
+            assert_eq!(got, &ctx, "{}", call.name);
+        }
+        assert_eq!(calls[0].1.arguments["to"], "ios/ibot");
+        assert_eq!(
+            *reports.lock().expect("reports"),
+            [("dial".to_owned(), "Calling @ios/ibot…".to_owned())]
+        );
+
+        let results = tool_results(&fixture.model.requests()[1]);
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert_eq!(results[0], ("ibot: build 1234 is green".to_owned(), false));
+        let (background, failed) = &results[1];
+        assert!(!failed);
+        for needle in [
+            "task-77",
+            "asked @ios/ibot for the release notes",
+            "do not wait",
+        ] {
+            assert!(background.contains(needle), "{needle} in {background}");
+        }
+        assert_eq!(results[2], ("guarded ok".to_owned(), false));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_the_tools_error_and_the_turn_goes_on() {
+        let (fixture, dial) = fixture_dialing(vec![
+            Round::Call(vec![(
+                DIAL_GUARDED,
+                json!({ "to": "ios/ibot", "text": "hi" }),
+            )]),
+            Round::Answer(json!({
+                "reply": "抱歉，访客不能联系机器人。",
+                "actions": [],
+                "awaiting_reply": false
+            })),
+        ])
+        .await;
+        let (ctx, _) = context(true);
+        let turn = fixture
+            .brain
+            .converse(said(&fixture, ctx))
+            .await
+            .expect("the turn survives a refusal");
+        assert_eq!(turn, AgentTurn::say("抱歉，访客不能联系机器人。"));
+
+        let calls = dial.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].0.is_guest);
+        assert_eq!(calls[0].0.principal_handle, None);
+        let results = tool_results(&fixture.model.requests()[1]);
+        let (text, is_error) = &results[0];
+        assert!(is_error, "{text}");
+        assert!(
+            text.contains("refused: guests may not reach bots"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_runs_are_never_offered_the_tools() {
+        let (fixture, dial) =
+            fixture_dialing(vec![Round::Text("退款上限是 30 天（seq 2）。")]).await;
+        let question = Question {
+            committee: refund(),
+            event: fixture.log[1].clone(),
+            agent: agent_path("alice"),
+            context: fixture.log.clone(),
+            takeover: None,
+            locale: Locale::Zh,
+        };
+        let _ = fixture.brain.answer_on_behalf(question).await;
+        for request in fixture.model.requests() {
+            let names = tool_names(&request);
+            assert!(!names.contains(DIAL), "{names:?}");
+        }
+        assert!(dial.calls().is_empty());
+    }
 }

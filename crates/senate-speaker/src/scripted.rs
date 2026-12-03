@@ -29,6 +29,8 @@ struct Script {
     triages: VecDeque<Step<TriagePayload>>,
     triage_inputs: Vec<TriageInput>,
     turns: VecDeque<Step<AgentTurn>>,
+    /// Progress each queued turn reports, as an external tool in it would.
+    turn_reports: VecDeque<Vec<(String, String)>>,
     conversations: Vec<Conversation>,
     utterances: Vec<Utterance>,
     questions: Vec<Question>,
@@ -142,7 +144,28 @@ impl ScriptedBrain {
     /// Queue the next [`Brain::converse`] result, returned `delay` after the
     /// call.
     pub fn converses_after(&self, delay: Duration, result: Result<AgentTurn, BrainError>) -> &Self {
-        self.lock().turns.push_back(Step { delay, result });
+        self.converses_reporting(delay, Vec::new(), result)
+    }
+
+    /// Queue the next [`Brain::converse`] result, returned `delay` after the
+    /// call, having reported each `(step_id, label)` of `reports` through
+    /// its [`tool_context`](Conversation::tool_context) first, as an external
+    /// tool called in the turn would.
+    pub fn converses_reporting(
+        &self,
+        delay: Duration,
+        reports: Vec<(&str, &str)>,
+        result: Result<AgentTurn, BrainError>,
+    ) -> &Self {
+        let mut script = self.lock();
+        script.turns.push_back(Step { delay, result });
+        script.turn_reports.push_back(
+            reports
+                .into_iter()
+                .map(|(step, label)| (step.to_owned(), label.to_owned()))
+                .collect(),
+        );
+        drop(script);
         self
     }
 
@@ -376,11 +399,14 @@ impl Brain for ScriptedBrain {
     }
 
     async fn converse(&self, conversation: Conversation) -> Result<AgentTurn, BrainError> {
-        let step = {
+        let (step, reports) = {
             let mut script = self.lock();
-            script.conversations.push(conversation);
-            script.turns.pop_front()
+            script.conversations.push(conversation.clone());
+            (script.turns.pop_front(), script.turn_reports.pop_front())
         };
+        for (step_id, label) in reports.unwrap_or_default() {
+            conversation.tool_context.report_progress(&step_id, label);
+        }
         play(step, "no scripted turn").await
     }
 

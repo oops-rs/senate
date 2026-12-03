@@ -29,7 +29,8 @@ use senate_core::{ChatSurface, Hub, Locale, Roster, RosterConfig, SenatorName};
 use senate_log::LogStore;
 use senate_server::{Authenticate, Running, Server, ServerError, ServerHub, redact_url};
 use senate_speaker::{
-    BasisBrain, Brain, ModelCheck, SecretaryConfigs, SpeakerArgs, SpeakerConfig, SpeakerMsg,
+    BasisBrain, Brain, ExternalToolProvider, ModelCheck, SecretaryConfigs, SpeakerArgs,
+    SpeakerConfig, SpeakerMsg,
 };
 use senate_work::{Forge, Runner};
 use tokio::net::TcpListener;
@@ -101,6 +102,8 @@ pub struct Assembly {
     auth: Option<Arc<dyn Authenticate>>,
     roster: Option<Roster>,
     brain: Option<Arc<dyn Brain>>,
+    /// Tools from outside Senate for the built-in Speaker's agent mode.
+    external_tools: Option<Arc<dyn ExternalToolProvider>>,
     hands: Option<Hands>,
     chats: Vec<ChatMount>,
     /// The gateway mounted with [`Assembly::chat_gateway`]: it serves
@@ -127,6 +130,7 @@ impl Assembly {
             auth: None,
             roster: None,
             brain: None,
+            external_tools: None,
             hands: None,
             chats: Vec::new(),
             gateway: None,
@@ -219,6 +223,15 @@ impl Assembly {
         self
     }
 
+    /// Offer `provider`'s tools to the Speaker in agent mode
+    /// ([`BasisBrain::with_external_tools`]). Only the default Brain takes
+    /// them: with [`Assembly::brain`] it is that Brain's own business, and
+    /// these are not used.
+    pub fn external_tools(mut self, provider: Arc<dyn ExternalToolProvider>) -> Self {
+        self.external_tools = Some(provider);
+        self
+    }
+
     /// The Speaker's hands, replacing what `[work]` names. Work also needs
     /// the Speaker's rules, `[speaker.work]`.
     pub fn work(mut self, runner: Arc<dyn Runner>, forge: Option<Arc<dyn Forge>>) -> Self {
@@ -276,6 +289,7 @@ impl Assembly {
             auth,
             roster,
             brain,
+            external_tools,
             hands,
             mut chats,
             gateway,
@@ -402,13 +416,20 @@ impl Assembly {
                     (surface, unbound)
                 }
             };
+            if brain.is_some() && external_tools.is_some() {
+                tracing::warn!("external tools are attached to the default Brain only; not used");
+            }
             let brain = brain.unwrap_or_else(|| {
                 // Once at start, off the critical path: logged, never fatal.
                 tokio::spawn(crate::speaker::log_model_check(BasisBrain::for_probe(
                     secretary.clone(),
                     hub.clone(),
                 )));
-                Arc::new(BasisBrain::on_secretary(secretary.clone(), hub.clone())) as Arc<dyn Brain>
+                let mut basis = BasisBrain::on_secretary(secretary.clone(), hub.clone());
+                if let Some(provider) = external_tools {
+                    basis = basis.with_external_tools(provider);
+                }
+                Arc::new(basis) as Arc<dyn Brain>
             });
             let mut args = SpeakerArgs::new(hub.clone(), surface, brain, speaker_config, unbound)
                 .with_secretary(secretary.clone());

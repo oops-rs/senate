@@ -31,6 +31,15 @@
 //! by the interpret rules) with all seven read-only tools and a larger tool
 //! budget. It plans; it never acts: every action goes back to the engine.
 //!
+//! **External tools.** An embedder may attach an
+//! [`ExternalToolProvider`](crate::ExternalToolProvider)
+//! ([`BasisBrain::with_external_tools`]): its tools are registered on every
+//! workspace, offered to `converse` runs only, and called with the
+//! [`ExternalToolContext`](crate::ExternalToolContext) the engine built for
+//! the turn ([`Conversation::tool_context`]). They are the only tools a
+//! Speaker run may hold that act outside Senate; the persona says when to
+//! use them (`prompt::external_tools`).
+//!
 //! `triage` is a typed turn with no tools at all (`speaker_triage`: three
 //! probabilities and a reason), bounded by `triage_deadline_secs`; the
 //! threshold is applied to its probabilities, not taken from the model.
@@ -95,6 +104,7 @@
 //! transcript in the server's memory for the life of the process.
 
 mod agent_tools;
+mod external_tool;
 pub(crate) mod probe;
 pub(crate) mod prompt;
 mod tools;
@@ -125,6 +135,7 @@ use crate::brain::{
     Question, TriageInput, Utterance,
 };
 use crate::config::SpeakerConfig;
+use crate::external::{ExternalToolProvider, ExternalTools};
 use crate::secretary::{Effective, ModelSettings, SecretaryConfigs, Tier};
 use agent_tools::{Checkpoint, CommitteeBrief, CommitteeStatus, Presence, Tasks};
 pub use probe::{CheckResult, ModelReport, ModelVerdict, QUICK_MEASURE, TierReport};
@@ -191,6 +202,10 @@ pub struct BasisBrain {
     config: Config,
     recipe: ModelRecipe,
     workspaces: Mutex<HashMap<String, Opened>>,
+    /// Tools from outside Senate, offered in `converse` runs.
+    external: Option<ExternalTools>,
+    /// The context of each `converse` run that may call them.
+    runs: external_tool::Runs,
 }
 
 impl BasisBrain {
@@ -268,7 +283,31 @@ impl BasisBrain {
             config: Config::default(),
             recipe,
             workspaces: Mutex::new(HashMap::new()),
+            external: None,
+            runs: external_tool::Runs::default(),
         }
+    }
+
+    /// Offer `provider`'s tools in agent-mode (`converse`) turns, beside the
+    /// Speaker's own. Its tools are read now: one named like a Speaker tool
+    /// ([`is_reserved_tool_name`](crate::is_reserved_tool_name)), named
+    /// invalidly, or named twice is left out with a warning. Attach it before
+    /// the first call: workspaces already open do not get the tools.
+    #[must_use]
+    pub fn with_external_tools(mut self, provider: Arc<dyn ExternalToolProvider>) -> Self {
+        let tools = ExternalTools::new(provider);
+        info!(tools = ?tools.names().collect::<Vec<_>>(), "external tools attached");
+        self.external = Some(tools);
+        self
+    }
+
+    /// The names of the external tools offered, in order.
+    pub fn external_tool_names(&self) -> Vec<String> {
+        self.external
+            .iter()
+            .flat_map(ExternalTools::names)
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The configuration in force for `committee`, as last refreshed.
@@ -331,6 +370,15 @@ impl BasisBrain {
             .with_tool(Tasks::new(Arc::clone(&self.hub), committee.cloned()))
             .with_tool(Checkpoint::new(Arc::clone(&self.hub), committee.cloned()))
             .with_tool(probe::ProbeDigest);
+        if let Some(external) = &self.external {
+            for def in &external.defs {
+                builder = builder.with_tool(external_tool::ExternalTool::new(
+                    def.clone(),
+                    Arc::clone(&external.provider),
+                    self.runs.clone(),
+                ));
+            }
+        }
         if let Some(model) = &model.model {
             builder = builder.with_model(ModelSelector::Id(model.clone()));
         }
@@ -730,24 +778,39 @@ impl BasisBrain {
         let known = self
             .known(committee.as_ref(), &conversation.utterance.text)
             .await;
+        let external = self
+            .external
+            .as_ref()
+            .map_or(&[][..], |e| e.defs.as_slice());
+        let mut persona = prompt::agent_persona(
+            committee.as_ref(),
+            &settings.speaker.bot_name,
+            conversation.utterance.locale,
+            max_actions,
+        );
+        if !external.is_empty() {
+            persona.push_str(&prompt::external_tools(external));
+        }
+        let roster = AGENT_TOOLS
+            .iter()
+            .copied()
+            .chain(external.iter().map(|d| d.name.as_str()));
         let profile = RunProfile::new()
-            .with_tool_roster(ToolRoster::only(AGENT_TOOLS))
+            .with_tool_roster(ToolRoster::only(roster))
             .with_system_prompt(SystemPrompt::Replace(prompt::with_instructions(
-                prompt::agent_persona(
-                    committee.as_ref(),
-                    &settings.speaker.bot_name,
-                    conversation.utterance.locale,
-                    max_actions,
-                ),
+                persona,
                 settings.instructions.as_deref(),
             )));
+        // The external tools find who asked by this run's session name.
+        let guard = (!external.is_empty()).then(|| {
+            self.runs
+                .enter("speaker-converse", conversation.tool_context.clone())
+        });
+        let session = guard
+            .as_ref()
+            .map_or("speaker-converse", external_tool::RunGuard::session_name);
         let spec = self
-            .bounded(
-                RunSpec::default(),
-                "speaker-converse",
-                committee.as_ref(),
-                model,
-            )
+            .bounded(RunSpec::default(), session, committee.as_ref(), model)
             .with_tool_budget(AGENT_TOOL_BUDGET + MAX_CORRECTIONS)
             .with_profile(profile);
         let mut run = workspace

@@ -344,6 +344,11 @@ pub struct Conversation {
     /// The thread's earlier turns, oldest first; empty for a new
     /// conversation. Never includes `utterance` itself.
     pub turns: Vec<Turn>,
+    /// Who said `utterance` and where, as the engine knows it from the chat
+    /// event and the roster, with the progress under its message: what an
+    /// external tool called in this turn is given
+    /// ([`ExternalToolProvider::invoke`](crate::ExternalToolProvider::invoke)).
+    pub tool_context: crate::ExternalToolContext,
 }
 
 /// What the Speaker decided to do on one turn of a conversation.

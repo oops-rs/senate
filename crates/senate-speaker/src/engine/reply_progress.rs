@@ -7,10 +7,14 @@
 //! in order, off the actor. A reply to the message waits (bounded) for that
 //! worker to drain first, so the surface never sees a start after the reply
 //! that closed it.
+//!
+//! An external tool working in the turn may add steps of its own
+//! ([`Engine::progress_reporter`]): they go through the same worker, so they
+//! land in order and before the reply.
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use senate_core::{ChatSurface, CommitteeId, Event, PostTarget, Seq, SurfaceError};
@@ -18,6 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 use super::{Engine, POST_TIMEOUT};
+use crate::external::ProgressReporter;
+use crate::ids::operation_id;
 
 /// Every operation id of a message's progress is keyed to the chat under
 /// this target, which no reply or mirror uses.
@@ -50,7 +56,7 @@ struct Open {
 enum Command {
     Update {
         label: String,
-        step_id: &'static str,
+        step_id: String,
         operation_id: String,
     },
     Finish {
@@ -165,9 +171,43 @@ impl Engine {
         };
         let _ = worker.send(Command::Update {
             label,
-            step_id: ROUTED,
+            step_id: ROUTED.to_owned(),
             operation_id,
         });
+    }
+
+    /// Steps under chat `seq`'s progress from outside the engine (an
+    /// external tool in its turn): each report is one update, after what was
+    /// sent before. Reports stop once the progress is closed (the reply, the
+    /// turn's end); with no progress open they go nowhere.
+    pub(super) fn progress_reporter(&self, committee: &CommitteeId, seq: Seq) -> ProgressReporter {
+        let Some(epoch) = self.epoch.clone() else {
+            return ProgressReporter::none();
+        };
+        let open = self.reply_progress.open();
+        let Some(entry) = ReplyProgress::find(&open, committee, seq).and_then(|r| open.get(&r))
+        else {
+            return ProgressReporter::none();
+        };
+        // Weak: a reporter kept past the turn neither keeps the worker
+        // alive nor reaches a closed progress.
+        let worker = entry.worker.downgrade();
+        let target = format!("{}{TARGET}/tool", entry.group);
+        let committee = committee.clone();
+        let next = AtomicU64::new(0);
+        ProgressReporter::from_fn(move |step_id: &str, label: String| {
+            let Some(worker) = worker.upgrade() else {
+                return;
+            };
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            let operation_id =
+                operation_id(&epoch, &committee, seq, &format!("{target}/{step_id}/{n}"));
+            let _ = worker.send(Command::Update {
+                label,
+                step_id: step_id.to_owned(),
+                operation_id,
+            });
+        })
     }
 
     /// A reply is about to be posted to `target`: it closes the progress
@@ -378,7 +418,7 @@ async fn work(
                     surface.update_reply_progress(
                         &message_ref,
                         &label,
-                        Some(step_id),
+                        Some(&step_id),
                         &operation_id,
                     ),
                 )
