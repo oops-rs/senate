@@ -37,7 +37,7 @@ fn schema_files_match_rust_types() -> TestResult {
     for (generated, checked_in) in cases {
         assert_eq!(
             format!("{}\n", serde_json::to_string_pretty(&generated)?),
-            checked_in
+            checked_in.replace("\r\n", "\n")
         );
     }
     Ok(())

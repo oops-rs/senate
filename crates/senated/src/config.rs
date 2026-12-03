@@ -391,18 +391,19 @@ token = "t"
     #[test]
     fn the_example_config_and_its_optional_sections_parse() {
         const EXAMPLE: &str = include_str!("../../../config/senated.example.toml");
-        let plain = SenatedConfig::from_toml_str(EXAMPLE).expect("the example as shipped");
+        let example = EXAMPLE.replace("\r\n", "\n");
+        let plain = SenatedConfig::from_toml_str(&example).expect("the example as shipped");
         assert!(
             plain.speaker.is_none(),
             "no Speaker unless [speaker] is set"
         );
         assert!(plain.other_sections().is_empty());
 
-        let start = EXAMPLE.find("# [speaker]").expect("a [speaker] example");
+        let start = example.find("# [speaker]").expect("a [speaker] example");
         let full = format!(
             "{}\n{}",
-            &EXAMPLE[..start],
-            uncommented(EXAMPLE, "# [speaker]")
+            &example[..start],
+            uncommented(&example, "# [speaker]")
         );
         let s = SenatedConfig::from_toml_str(&full).expect("the example, uncommented");
         let speaker = s.speaker.expect("[speaker]");
@@ -416,22 +417,22 @@ token = "t"
         assert!(work.hands().1.is_some());
 
         // `[model]` alone, uncommented, with the roster's optional keys.
-        let model_start = EXAMPLE.find("# [model]").expect("a [model] example");
+        let model_start = example.find("# [model]").expect("a [model] example");
         let model_end = model_start
-            + EXAMPLE[model_start..]
+            + example[model_start..]
                 .find("\n# ----")
                 .expect("the section ends");
-        let roster_start = EXAMPLE.find("# [roster]\n").expect("a [roster] example");
+        let roster_start = example.find("# [roster]\n").expect("a [roster] example");
         let roster_end = roster_start
-            + EXAMPLE[roster_start..]
+            + example[roster_start..]
                 .find("\n\n")
                 .expect("the block ends");
         let with_model = format!(
             "{}\n{}\n{}\n{}",
-            &EXAMPLE[..roster_start],
-            uncommented(&EXAMPLE[..roster_end], "# [roster]"),
-            &EXAMPLE[roster_end..model_start],
-            uncommented(&EXAMPLE[..model_end], "# [model]"),
+            &example[..roster_start],
+            uncommented(&example[..roster_end], "# [roster]"),
+            &example[roster_end..model_start],
+            uncommented(&example[..model_end], "# [model]"),
         );
         let m = SenatedConfig::from_toml_str(&with_model).expect("[model], uncommented");
         let model = m.model().expect("[model]");

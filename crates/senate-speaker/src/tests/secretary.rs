@@ -430,11 +430,11 @@ fn an_incomplete_override_falls_back_with_a_report() {
 #[test]
 fn show_names_the_source_of_each_model_key_and_hides_the_key() {
     let home = Home::new();
-    // HOME is set wherever the tests run; its value must never be shown.
-    let secret = std::env::var("HOME").expect("HOME is set");
+    // CARGO_MANIFEST_DIR is always set by Cargo on every platform; its value must never be shown.
+    let secret = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set");
     let committee_file = home.write(
         "refund-v2.secretary.toml",
-        "confirmation_ttl_secs = 30\n[model]\nprovider = \"beta\"\napi_key_env = \"HOME\"\n",
+        "confirmation_ttl_secs = 30\n[model]\nprovider = \"beta\"\napi_key_env = \"CARGO_MANIFEST_DIR\"\n",
     );
     let secretary_file = home.write(
         "secretary.toml",
@@ -458,7 +458,10 @@ fn show_names_the_source_of_each_model_key_and_hides_the_key() {
         Some(Source::File(committee_file.clone()))
     );
     let key = shown.model_value("api_key_env").expect("api_key_env");
-    assert_eq!((key.value.as_str(), key.key_set), ("HOME", Some(true)));
+    assert_eq!(
+        (key.value.as_str(), key.key_set),
+        ("CARGO_MANIFEST_DIR", Some(true))
+    );
     assert_eq!(
         shown
             .value("confirmation_ttl_secs")
@@ -502,8 +505,16 @@ fn show_names_the_source_of_each_model_key_and_hides_the_key() {
             &text.replace(&home.path().display().to_string(), ""),
         );
     }
-    assert!(shown.render(Locale::Zh).contains("HOME（已设置）"));
-    assert!(shown.render(Locale::En).contains("HOME (set)"));
+    assert!(
+        shown
+            .render(Locale::Zh)
+            .contains("CARGO_MANIFEST_DIR（已设置）")
+    );
+    assert!(
+        shown
+            .render(Locale::En)
+            .contains("CARGO_MANIFEST_DIR (set)")
+    );
 }
 
 #[test]

@@ -2294,6 +2294,7 @@ async fn pending_acceptance_and_downstream_mirror_e2e() {
 }
 
 /// The forwarded roots on refund-v2 whose text is `body`: one per delivery.
+#[cfg(all(target_os = "macos", debug_assertions))]
 async fn delivered(desk: &Desk, body: &str) -> Vec<senate_core::Event> {
     desk.senate()
         .daemon

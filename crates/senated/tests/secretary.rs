@@ -205,10 +205,10 @@ fn senated(root: &std::path::Path) -> Command {
 
 #[test]
 fn secretary_show_names_each_source_and_never_the_key() {
-    let secret = std::env::var("HOME").expect("HOME is set");
+    let secret = "sk-never-print-this-secret";
     let (dir, config) = home(
         &format!(
-            "{PEOPLE}\n[model]\nprovider = \"anthropic\"\napi_key_env = \"HOME\"\nmodel = \"m-1\"\n"
+            "{PEOPLE}\n[model]\nprovider = \"anthropic\"\napi_key_env = \"SENATE_TEST_MODEL_KEY\"\nmodel = \"m-1\"\n"
         ),
         &[
             ("secretary.toml", "name = \"clerk\"\nmode = \"agent\"\n"),
@@ -219,6 +219,7 @@ fn secretary_show_names_each_source_and_never_the_key() {
         ],
     );
     let output = senated(config.parent().unwrap())
+        .env("SENATE_TEST_MODEL_KEY", secret)
         .args(["secretary", "show", "--config"])
         .arg(&config)
         .args(["--committee", "refund-v2"])
@@ -226,11 +227,9 @@ fn secretary_show_names_each_source_and_never_the_key() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
-    // The fixture's own paths may lie under HOME (on Windows the temp dir
-    // is C:\Users\<name>\AppData\…): only the rest must not show it.
     let outside = text.replace(&dir.path().display().to_string(), "");
     assert!(
-        !outside.contains(&secret),
+        !outside.contains(secret),
         "the key's value is printed:\n{text}"
     );
     let line_of = |key: &str| {
@@ -241,7 +240,10 @@ fn secretary_show_names_each_source_and_never_the_key() {
     };
     let main = format!("{} [model]", config.display());
     assert!(line_of("provider").contains(&main), "{text}");
-    assert!(line_of("api_key_env").contains("HOME (set)"), "{text}");
+    assert!(
+        line_of("api_key_env").contains("SENATE_TEST_MODEL_KEY (set)"),
+        "{text}"
+    );
     assert!(line_of("api_key_env").contains(&main), "{text}");
     let committee_file = dir.path().join("refund-v2.secretary.toml");
     assert!(

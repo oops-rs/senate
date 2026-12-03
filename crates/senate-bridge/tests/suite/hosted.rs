@@ -5306,7 +5306,6 @@ async fn repair_a_legacy_hosted_agy_split_preserves_each_seats_authority_and_que
         session::{CommitteeSource, Runtime},
         state::SessionUpsert,
     };
-    #[cfg(all(target_os = "macos", debug_assertions))]
     use senate_core::{Address, Kind, NewEvent};
     let (mut h, old, project) = hosted_agy_for_switch().await;
     let before: ipc::SessionsReply = call(&h, &Request::Sessions).await;
@@ -6040,11 +6039,19 @@ async fn a_codex_spawn_without_an_app_server_says_the_daemon_is_not_running() {
     h.dir = tempfile::tempdir_in("/tmp").unwrap();
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
+    let fake_codex = h.dir.path().join("fake-codex");
+    std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::fs::write(
         h.paths.config(),
         format!(
-            "[codex]\nlisten = \"unix://{}\"\n",
-            h.dir.path().join("codex.sock").display()
+            "[codex]\nbin = {:?}\nlisten = {:?}\n",
+            fake_codex.to_str().unwrap(),
+            format!("unix://{}", h.dir.path().join("codex.sock").display()),
         ),
     )
     .unwrap();
