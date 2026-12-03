@@ -153,13 +153,16 @@ pub fn standing(facts: &Facts, scope: &Scope, now: DateTime<Utc>) -> Standing {
     if facts.role && !scope.include_roles {
         return Standing::Role;
     }
-    let quiet = chrono::Duration::seconds(i64::try_from(scope.ended_for_secs).unwrap_or(i64::MAX));
-    // A senator with no sign of it at all has been quiet for ever.
-    if facts
-        .last_active
-        .is_some_and(|last| now.signed_duration_since(last) < quiet)
-    {
-        return Standing::Recent;
+    if scope.ended_for_secs > 0 {
+        let quiet =
+            chrono::Duration::seconds(i64::try_from(scope.ended_for_secs).unwrap_or(i64::MAX));
+        // A senator with no sign of it at all has been quiet for ever.
+        if facts
+            .last_active
+            .is_some_and(|last| now.signed_duration_since(last) < quiet)
+        {
+            return Standing::Recent;
+        }
     }
     Standing::Dead
 }

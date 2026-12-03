@@ -367,7 +367,7 @@ async fn alices_machine(dir: &std::path::Path) -> (Desk, FakeInbox, FakeInbox, F
         dir,
         "alice",
         Locale::En,
-        "[local]\nsecretaries = [\"claude\"]\n",
+        "[local]\nsecretaries = [\"claude\"]\n\n[desk]\nunsafe_ignore_execution_auth = false\n",
     );
     desk.start().await;
     let claude = desk.inbox("s-claude");

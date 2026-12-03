@@ -1126,6 +1126,8 @@ async fn a_plan_made_for_something_else_is_refused_whole() {
         desk.codex_start_with_identity(id, true).await.unwrap();
         desk.wait_connected(&format!("codex-{id}"), true).await;
     }
+    desk.codex_end("dead").await;
+    desk.wait_connected("codex-dead", false).await;
     let asked = append(
         &desk,
         NewEvent::new(
@@ -1137,8 +1139,6 @@ async fn a_plan_made_for_something_else_is_refused_whole() {
         .to(senator("codex-dead")),
     )
     .await;
-    desk.codex_end("dead").await;
-    desk.wait_connected("codex-dead", false).await;
     let plan: Plan = desk.ipc(Request::CleanupPlan { scope: at_once() }).await;
     assert_eq!(of(&plan, &committee()).threads[0].root, asked.seq);
     let events = written(&desk).await;

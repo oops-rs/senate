@@ -334,10 +334,21 @@ async fn watching(stream: UnixStream, screen: &Screen, me: u64) -> anyhow::Resul
             // A watcher has nothing to say but a fit: the rest is dropped,
             // and reading also tells when it is gone.
             n = from.read(&mut said) => {
-                let n = n?;
-                if n == 0 {
-                    return Ok(());
-                }
+                let n = match n {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => n,
+                    // Linux reports ECONNRESET when a watcher closes its socket
+                    // with unread screen bytes still in the receive buffer.
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 pending.extend_from_slice(&said[..n]);
                 if let Some(&(rows, cols)) = fits(&mut pending).last() {
                     screen.ask_fit(me, rows, cols);
