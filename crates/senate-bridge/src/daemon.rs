@@ -1377,6 +1377,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn is_ephemeral_agy_worktree(path: &Path) -> bool {
+    let mut prev: Option<&std::ffi::OsStr> = None;
+    for component in path.components() {
+        let cur = component.as_os_str();
+        if prev == Some(std::ffi::OsStr::new("antigravity-cli"))
+            && cur == std::ffi::OsStr::new("worktrees")
+        {
+            return true;
+        }
+        prev = Some(cur);
+    }
+    false
+}
+
 /// How far `seen` says the person had seen `root`; nothing yet is `0`.
 fn seen_in(seen: &[(Seq, Seq)], root: Seq) -> Seq {
     seen.iter()
@@ -4731,6 +4745,19 @@ impl Shared {
             agent,
             agent_source,
         };
+        // An Antigravity /swarm worker runs inside an ephemeral worktree under
+        // `.gemini/antigravity-cli/worktrees/<conversation-id>/...` and can
+        // fire hooks carrying the parent conversation's session_id. Preserve
+        // the session's real project directory so later restore does not break
+        // after the swarm removes its worktree.
+        if report.runtime == Runtime::Agy
+            && is_ephemeral_agy_worktree(&upsert.cwd)
+            && let Some(existing) = self.store.session(&report.session_id).map_err(internal)?
+            && !is_ephemeral_agy_worktree(&existing.cwd)
+        {
+            upsert.cwd = existing.cwd;
+            upsert.git_root = existing.git_root;
+        }
         // A new hosted agy's first hook names its conversation, once the
         // host's own TUI is among the hook's ancestors.
         if native
@@ -8842,6 +8869,19 @@ mod tests {
         assert!(line(true, Locale::Zh).contains("Speaker 和委员会聊天群里的人会以"));
         assert!(line(false, Locale::Zh).contains("队友的 agent 和 Speaker 会以"));
         assert!(!line(false, Locale::Zh).contains("聊天"));
+    }
+
+    #[test]
+    fn detects_ephemeral_agy_swarm_worktree_paths() {
+        assert!(is_ephemeral_agy_worktree(Path::new(
+            "/Users/alice/.gemini/antigravity-cli/worktrees/442df79f-a565-400b-a774-dbeece66f1e6/swarm-dial-layer-7bd2676c"
+        )));
+        assert!(!is_ephemeral_agy_worktree(Path::new(
+            "/Users/alice/Developer/WeNext/commons"
+        )));
+        assert!(!is_ephemeral_agy_worktree(Path::new(
+            "/private/tmp/senate-worktree"
+        )));
     }
 
     #[test]

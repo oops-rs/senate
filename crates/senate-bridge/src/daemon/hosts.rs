@@ -800,15 +800,21 @@ impl Shared {
     where
         Fut: std::future::Future<Output = Result<(), IpcError>> + Send,
     {
-        let session = target.session;
+        let mut session = target.session;
         self.refuse_running_host(&Paths::new(&self.home), &session.session_id)?;
         if !session.cwd.is_dir() {
-            return Err(IpcError::bad_request(restore_directory_gone(
-                &self.shown_session_name(&session.session_id),
-                &session.cwd,
-                session.branch.as_deref(),
-                self.locale,
-            )));
+            if session.runtime == Runtime::Agy
+                && let Some(root) = session.git_root.as_ref().filter(|p| p.is_dir())
+            {
+                session.cwd = root.clone();
+            } else {
+                return Err(IpcError::bad_request(restore_directory_gone(
+                    &self.shown_session_name(&session.session_id),
+                    &session.cwd,
+                    session.branch.as_deref(),
+                    self.locale,
+                )));
+            }
         }
         if (session.runtime == Runtime::Claude && claude_reachable(&session).await)
             || (session.runtime == Runtime::Agy
