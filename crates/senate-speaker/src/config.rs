@@ -77,6 +77,10 @@ pub struct SpeakerConfig {
     /// Agent mode: the most operations one turn may plan.
     #[serde(default = "default_agent_max_actions")]
     pub agent_max_actions: usize,
+    /// Agent mode: optional override for tool calls allowed in one `converse`
+    /// turn (defaults to 16, or 24 when an external tool provider is mounted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_tool_budget: Option<usize>,
     /// Coding work on request; `None`: the Speaker does no coding work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<WorkConfig>,
@@ -304,6 +308,7 @@ impl SpeakerConfig {
             takeover_stale_hours: default_takeover_stale_hours(),
             mode: SpeakerMode::default(),
             agent_max_actions: default_agent_max_actions(),
+            agent_tool_budget: None,
             work: None,
             locale: Locale::default(),
             locales: BTreeMap::new(),

@@ -2483,4 +2483,34 @@ mod external {
         }
         assert!(dial.calls().is_empty());
     }
+
+    #[tokio::test]
+    async fn converse_degrades_gracefully_to_prose_when_terminal_tool_is_omitted() {
+        let (fixture, dial) = fixture_dialing(vec![
+            Round::Call(vec![(DIAL, json!({ "to": "ios/ibot", "text": "status" }))]),
+            Round::Text("根据检索结果，服务状态正常。"),
+        ])
+        .await;
+        let (ctx, _) = context(false);
+        let turn = fixture
+            .brain
+            .converse(said(&fixture, ctx))
+            .await
+            .expect("prose fallback avoids model-unavailable error");
+        assert_eq!(turn, AgentTurn::say("根据检索结果，服务状态正常。"));
+        assert_eq!(dial.calls().len(), 1);
+    }
+
+    #[test]
+    fn wrap_up_hint_triggers_only_near_budget_limit() {
+        use crate::basis_brain::external_tool::wrap_up_hint;
+        assert_eq!(wrap_up_hint(5), None);
+        assert_eq!(wrap_up_hint(4), None);
+        let near = wrap_up_hint(3).expect("hint at 3 remaining");
+        assert!(near.contains("3 tool calls remain"), "{near}");
+        let last = wrap_up_hint(1).expect("hint at 1 remaining");
+        assert!(last.contains("reached the tool-call limit"), "{last}");
+        let zero = wrap_up_hint(0).expect("hint at 0 remaining");
+        assert!(zero.contains("reached the tool-call limit"), "{zero}");
+    }
 }

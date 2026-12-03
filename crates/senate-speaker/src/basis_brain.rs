@@ -104,7 +104,7 @@
 //! transcript in the server's memory for the life of the process.
 
 mod agent_tools;
-mod external_tool;
+pub(crate) mod external_tool;
 pub(crate) mod probe;
 pub(crate) mod prompt;
 mod tools;
@@ -118,9 +118,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use basis::runtime::FileToolProfile;
 use basis::{
-    AllowAll, Config, ModelSelector, NullSink, OutputAttempt, OutputDecision, OutputSpec,
-    PreparedRun, PromptPart, RunOutcome, RunProfile, RunReport, RunSpec, Runtime, RuntimeBuilder,
-    ShellAccess, SystemPrompt, ToolRoster, TurnOptions, Workspace,
+    AllowAll, Bound, Config, Event as BasisEvent, EventSink, ModelSelector, NullSink,
+    OutputAttempt, OutputDecision, OutputSpec, PreparedRun, PromptPart, RunOutcome, RunProfile,
+    RunReport, RunSpec, Runtime, RuntimeBuilder, ShellAccess, SystemPrompt, ToolRoster,
+    TurnOptions, Workspace,
 };
 use senate_core::{Brief, CommitteeId, Hub, Locale, TriagePayload};
 use serde::de::DeserializeOwned;
@@ -176,6 +177,10 @@ const TOOL_BUDGET: usize = 8;
 /// Tool calls one agent-mode turn may make: it may need the brief, a
 /// checkpoint and a couple of log reads before it plans.
 const AGENT_TOOL_BUDGET: usize = 16;
+/// Tool calls one agent-mode turn may make when an [`ExternalToolProvider`] is
+/// mounted, so external search/read chains have room to converge before the
+/// terminal answering tool.
+const AGENT_EXTERNAL_TOOL_BUDGET: usize = 24;
 /// Answering-tool calls a typed turn without other tools may make: its
 /// answer and the corrections it may need (every call counts against the
 /// run's tool budget, a rejected one too).
@@ -801,31 +806,59 @@ impl BasisBrain {
                 persona,
                 settings.instructions.as_deref(),
             )));
-        // The external tools find who asked by this run's session name.
+        let tool_budget = settings
+            .speaker
+            .agent_tool_budget
+            .map(|n| n.max(1))
+            .unwrap_or(if external.is_empty() {
+                AGENT_TOOL_BUDGET
+            } else {
+                AGENT_EXTERNAL_TOOL_BUDGET
+            });
+        // The external tools find who asked (and their remaining call budget)
+        // by this run's session name.
         let guard = (!external.is_empty()).then(|| {
-            self.runs
-                .enter("speaker-converse", conversation.tool_context.clone())
+            self.runs.enter(
+                "speaker-converse",
+                conversation.tool_context.clone(),
+                tool_budget,
+            )
         });
         let session = guard
             .as_ref()
             .map_or("speaker-converse", external_tool::RunGuard::session_name);
         let spec = self
             .bounded(RunSpec::default(), session, committee.as_ref(), model)
-            .with_tool_budget(AGENT_TOOL_BUDGET + MAX_CORRECTIONS)
+            .with_tool_budget(tool_budget + MAX_CORRECTIONS)
             .with_profile(profile);
         let mut run = workspace
             .prepare(spec)
             .map_err(|e| BrainError::Unavailable(e.to_string()))?;
         let work = conversation.utterance.work;
-        let wire: AgentTurnWire = typed(
+        match typed_with_fallback(
             &mut run,
             "converse",
             prompt::converse(conversation, max_actions, &known),
             prompt::agent_turn_spec(max_actions, work),
             move |wire: &AgentTurnWire| wire.validate(work, max_actions),
         )
-        .await?;
-        Ok(wire.into_turn())
+        .await?
+        {
+            TypedOutcome::Accepted(wire) => Ok(wire.into_turn()),
+            TypedOutcome::ProseFallback(text) => {
+                warn!("converse completed without terminal tool; using final_message prose");
+                Ok(AgentTurn::say(text))
+            }
+            TypedOutcome::BudgetExhausted(bound) => {
+                warn!(
+                    bound = bound.type_tag(),
+                    "converse exhausted budget before terminal tool"
+                );
+                Ok(AgentTurn::say(budget_exhausted_reply(
+                    conversation.utterance.locale,
+                )))
+            }
+        }
     }
 
     pub(crate) async fn pick_on(
@@ -1025,6 +1058,182 @@ impl Brain for BasisBrain {
 /// times; the next rejection ends the turn as [`BrainError::Invalid`].
 pub(crate) const MAX_CORRECTIONS: usize = 2;
 
+enum TypedOutcome<W> {
+    Accepted(W),
+    /// The model emitted a non-empty plain-text final message instead of
+    /// calling the terminal tool.
+    ProseFallback(String),
+    /// The run exhausted its tool or token budget without a final message.
+    BudgetExhausted(Bound),
+}
+
+fn budget_exhausted_reply(locale: Locale) -> String {
+    locale
+        .pick(
+            "本轮检索步骤或上下文预算已用完，未能收口生成最终回复。请缩小问题范围或拆分成更具体的子问题再试。",
+            "This turn reached its lookup or context budget before producing a final answer. Please narrow the question or split it into a smaller follow-up.",
+        )
+        .to_owned()
+}
+
+struct ProseCaptureSink {
+    terminal_tool: String,
+    saw_non_terminal_tool: bool,
+    saw_terminal_attempt: bool,
+    delta: String,
+    last_message: Option<String>,
+}
+
+impl ProseCaptureSink {
+    fn new(terminal_tool: String) -> Self {
+        Self {
+            terminal_tool,
+            saw_non_terminal_tool: false,
+            saw_terminal_attempt: false,
+            delta: String::new(),
+            last_message: None,
+        }
+    }
+
+    fn into_final_prose(self) -> Option<String> {
+        // Only degrade to prose when the model actually did tool work and then
+        // answered in plain text without attempting the terminal tool (so a
+        // schema-rejected terminal call or a broken zero-tool model still fails).
+        if !self.saw_non_terminal_tool || self.saw_terminal_attempt {
+            return None;
+        }
+        self.last_message
+            .or_else(|| (!self.delta.trim().is_empty()).then_some(self.delta))
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    }
+}
+
+impl EventSink for ProseCaptureSink {
+    fn emit(&mut self, event: BasisEvent) -> std::io::Result<()> {
+        match event {
+            BasisEvent::AssistantDelta { text } => self.delta.push_str(&text),
+            BasisEvent::AssistantMessage { text } => {
+                self.delta.clear();
+                if !text.trim().is_empty() {
+                    self.last_message = Some(text);
+                }
+            }
+            BasisEvent::ToolQueued { tool_name, .. } => {
+                if tool_name == self.terminal_tool {
+                    self.saw_terminal_attempt = true;
+                } else {
+                    self.saw_non_terminal_tool = true;
+                }
+                // Preamble emitted before a tool call is not a final answer.
+                self.delta.clear();
+                self.last_message = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+async fn typed_with_fallback<W, C>(
+    run: &mut PreparedRun,
+    call: &'static str,
+    prompt: String,
+    spec: OutputSpec,
+    check: C,
+) -> Result<TypedOutcome<W>, BrainError>
+where
+    W: DeserializeOwned + 'static,
+    C: Fn(&W) -> Result<(), String> + Send + Sync + 'static,
+{
+    let reservation = spec.reserve();
+    let tool = reservation.tool_name().to_owned();
+    let (options, cancel) = TurnOptions::cancellable();
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(std::sync::Mutex::new(String::new()));
+    let validator = {
+        let rejected = Arc::clone(&rejected);
+        let last = Arc::clone(&last);
+        let tool = tool.clone();
+        move |candidate: &Value| {
+            let verdict = serde_json::from_value::<W>(candidate.clone())
+                .map_err(|e| format!("The answer does not fit the schema: {e}."))
+                .and_then(|wire| check(&wire));
+            let Err(reason) = verdict else {
+                return OutputDecision::Accept(candidate.clone());
+            };
+            let round = rejected.fetch_add(1, Ordering::SeqCst) + 1;
+            info!(call, round, reason = %reason, "speaker answer rejected");
+            reason.clone_into(&mut last.lock().expect("last rejection"));
+            if round > MAX_CORRECTIONS {
+                cancel.cancel();
+            }
+            OutputDecision::Reject(format!(
+                "{reason} Call {tool} again with a corrected answer."
+            ))
+        }
+    };
+    let attempt = run
+        .output_parts_validated_with_options::<W, _, _, _>(
+            vec![PromptPart::text(prompt)],
+            reservation,
+            validator,
+            ProseCaptureSink::new(tool),
+            AllowAll,
+            options,
+        )
+        .await
+        .map_err(|e| BrainError::Unavailable(e.to_string()))?;
+    let corrections = rejected.load(Ordering::SeqCst);
+    match attempt.output {
+        OutputAttempt::Accepted(wire) => {
+            if corrections > 0 {
+                info!(
+                    call,
+                    corrections, "speaker answer accepted after correction"
+                );
+            }
+            Ok(TypedOutcome::Accepted(wire))
+        }
+        OutputAttempt::Mismatch(error) => Err(BrainError::Invalid(error.to_string())),
+        OutputAttempt::Missing if corrections > 0 => {
+            let reason = last.lock().expect("last rejection").clone();
+            warn!(call, corrections, reason = %reason, "speaker answer never corrected");
+            Err(BrainError::Invalid(format!(
+                "{call}: no valid answer after {corrections} rejected: {reason}"
+            )))
+        }
+        OutputAttempt::Missing => {
+            let prose = attempt
+                .report
+                .final_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .or_else(|| attempt.report.sink.into_final_prose());
+            if let Some(text) = prose {
+                return Ok(TypedOutcome::ProseFallback(text));
+            }
+            if let Some(bound @ (Bound::ToolBudget | Bound::TokenBudget)) =
+                attempt.report.stopped_by
+            {
+                return Ok(TypedOutcome::BudgetExhausted(bound));
+            }
+            let why = match attempt.report.outcome {
+                RunOutcome::Error { message } => message,
+                _ => attempt
+                    .report
+                    .failure
+                    .map_or_else(|| "the run ended".to_owned(), |f| format!("{f:?}")),
+            };
+            Err(BrainError::Unavailable(format!(
+                "no answer through the terminal tool: {why}"
+            )))
+        }
+    }
+}
+
 /// One typed turn whose answer is checked before it may end the run.
 ///
 /// The candidate is decoded as `W` and then put to `check`; either failing
@@ -1052,6 +1261,7 @@ where
     let validator = {
         let rejected = Arc::clone(&rejected);
         let last = Arc::clone(&last);
+        let tool = tool.clone();
         move |candidate: &Value| {
             let verdict = serde_json::from_value::<W>(candidate.clone())
                 .map_err(|e| format!("The answer does not fit the schema: {e}."))

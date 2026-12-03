@@ -41,10 +41,31 @@ pub(super) fn delivered_only(text: &str) -> Vec<Event> {
     }
 }
 
+/// Strip an outer `<USER_REQUEST>...</USER_REQUEST>` wrapper (and any
+/// trailing `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` block) that
+/// Antigravity CLI attaches to `SYSTEM_SDK` hook deliveries.
+fn unwrap_user_request(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("<USER_REQUEST>") else {
+        return text;
+    };
+    let Some(end) = rest.find("</USER_REQUEST>") else {
+        return text;
+    };
+    let after = rest[end + "</USER_REQUEST>".len()..].trim();
+    if !after.is_empty()
+        && !(after.starts_with("<ADDITIONAL_METADATA>")
+            && after.ends_with("</ADDITIONAL_METADATA>"))
+    {
+        return text;
+    }
+    rest[..end].trim()
+}
+
 /// Split off the envelope while keeping a real prompt before a batched
-/// delivery. Claude's peer transport adds a line of its own there.
+/// delivery. Claude's peer transport adds a line of its own there, and agy
+/// wraps SYSTEM_SDK hook deliveries in `<USER_REQUEST>...</USER_REQUEST>`.
 fn delivery(text: &str) -> Option<(&str, &str)> {
-    let text = text.trim();
+    let text = unwrap_user_request(text.trim());
     let starts_delivery =
         |text: &str| text.starts_with("[senate]") || text.starts_with("[senate · ");
     if starts_delivery(text) {
@@ -407,4 +428,34 @@ pub(super) fn cap(item: &mut TimelineItem) {
         }
     }
     item.truncated = truncated;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_user_request_wrapped_delivery_is_recognized_as_senate_message() {
+        let wrapped = "<USER_REQUEST>\n\
+            [senate] The messages below come from the Senate committee log for commons.\n\n\
+            [senate · commons · seq 318 · from [committee] for agy-442df79f · answer in thread 234]\n\
+            │ hello from peer\n\
+            </USER_REQUEST>\n\
+            <ADDITIONAL_METADATA>\n\
+            The current local time is: 2026-12-03T23:20:00+08:00.\n\
+            </ADDITIONAL_METADATA>";
+        let events = user_text(wrapped);
+        assert_eq!(events.len(), 1, "expected only the SenateMessage item");
+        assert!(
+            matches!(
+                &events[0],
+                Event::Item(Kind::SenateMessage {
+                    committee: Some(c),
+                    seq: Some(318),
+                    ..
+                }) if c == "commons"
+            ),
+            "expected SenateMessage(commons, 318)"
+        );
+    }
 }

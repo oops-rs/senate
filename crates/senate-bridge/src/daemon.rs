@@ -4829,6 +4829,12 @@ impl Shared {
                 report.event,
             ),
         };
+        if context_event == HookEvent::SessionStart {
+            // An MCP server spawned before SessionStart may have listed tools
+            // before this session's pid/agent was recorded; wake follow_roles
+            // so it re-checks roles() and notifies the client if tools moved.
+            self.publish(WatchEvent::Roles);
+        }
         if before.as_ref().is_some_and(|b| b.agent != session.agent) {
             let released = self
                 .store

@@ -3,12 +3,12 @@
 //! Workspaces are opened once per committee and model, but who asked
 //! changes with every turn. So each tool is registered once, and a
 //! `converse` run that offers them gets a session name of its own
-//! ([`Runs::enter`]) under which its [`ExternalToolContext`] waits; the tool
-//! finds the context by the name of the session calling it. A call from any
-//! other run finds none and is refused.
+//! ([`Runs::enter`]) under which its [`ExternalToolContext`] and tool-call
+//! budget wait; the tool finds the context by the name of the session calling
+//! it. A call from any other run finds none and is refused.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use basis::async_trait;
@@ -24,33 +24,50 @@ use crate::external::{
     ExternalToolProvider,
 };
 
+/// Start appending a wrap-up hint when this many tool calls (including the
+/// final terminal answering tool) remain in the run's budget.
+const WRAP_UP_REMAINING: usize = 3;
+
+struct RunEntry {
+    context: ExternalToolContext,
+    calls: AtomicUsize,
+    budget: usize,
+}
+
 /// The context of every `converse` run in flight, by session name.
 #[derive(Clone, Default)]
 pub(crate) struct Runs {
-    open: Arc<Mutex<HashMap<String, ExternalToolContext>>>,
+    open: Arc<Mutex<HashMap<String, Arc<RunEntry>>>>,
     next: Arc<AtomicU64>,
 }
 
 impl Runs {
-    fn open(&self) -> MutexGuard<'_, HashMap<String, ExternalToolContext>> {
+    fn open(&self) -> MutexGuard<'_, HashMap<String, Arc<RunEntry>>> {
         self.open
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A session name of its own for one run under `base`, holding `ctx`
-    /// until the returned guard drops.
-    pub(crate) fn enter(&self, base: &str, ctx: ExternalToolContext) -> RunGuard {
+    /// and its `budget` until the returned guard drops.
+    pub(crate) fn enter(&self, base: &str, ctx: ExternalToolContext, budget: usize) -> RunGuard {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let name = format!("{base}-{n}");
-        self.open().insert(name.clone(), ctx);
+        self.open().insert(
+            name.clone(),
+            Arc::new(RunEntry {
+                context: ctx,
+                calls: AtomicUsize::new(0),
+                budget: budget.max(1),
+            }),
+        );
         RunGuard {
             runs: self.clone(),
             name,
         }
     }
 
-    fn context(&self, session: &str) -> Option<ExternalToolContext> {
+    fn entry(&self, session: &str) -> Option<Arc<RunEntry>> {
         self.open().get(session).cloned()
     }
 }
@@ -110,31 +127,66 @@ impl ToolDefinition for ExternalTool {
 impl ToolExecutor for ExternalTool {
     async fn execute(&self, ctx: ParallelToolContext, input: Value) -> ToolResult {
         let name = &self.def.name;
-        let Some(context) = self.runs.context(ctx.agent_name()) else {
+        let Some(entry) = self.runs.entry(ctx.agent_name()) else {
             warn!(tool = %name, session = %ctx.agent_name(), "external tool called outside a conversation");
             return Err("This tool is not available here.".to_owned());
         };
+        let used = entry.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let remaining = entry.budget.saturating_sub(used);
         let call = ExternalToolCall {
             name: name.clone(),
             arguments: input,
         };
-        match self.provider.invoke(context, call).await {
-            Ok(ExternalToolOutcome::Immediate(text)) => {
-                info!(tool = %name, "external tool answered");
+        match self.provider.invoke(entry.context.clone(), call).await {
+            Ok(ExternalToolOutcome::Immediate(mut text)) => {
+                info!(tool = %name, used, budget = entry.budget, "external tool answered");
+                if let Some(hint) = wrap_up_hint(remaining) {
+                    text.push_str(&hint);
+                }
                 Ok(text)
             }
             Ok(ExternalToolOutcome::Background { task_ref, summary }) => {
-                info!(tool = %name, %task_ref, "external tool went on in the background");
-                Ok(background(&task_ref, &summary))
+                info!(tool = %name, %task_ref, used, budget = entry.budget, "external tool went on in the background");
+                let mut text = background(&task_ref, &summary);
+                if let Some(hint) = wrap_up_hint(remaining) {
+                    text.push_str(&hint);
+                }
+                Ok(text)
             }
             Err(error) => {
-                info!(tool = %name, %error, "external tool came to nothing");
-                Err(format!(
+                info!(tool = %name, %error, used, budget = entry.budget, "external tool came to nothing");
+                let mut msg = format!(
                     "{name} {error}. Tell the person plainly; do not retry it with other \
                      arguments to get around a refusal."
-                ))
+                );
+                if let Some(hint) = wrap_up_hint(remaining) {
+                    msg.push_str(&hint);
+                }
+                Err(msg)
             }
         }
+    }
+}
+
+/// Notice appended to an external tool result when the run is close to its
+/// tool-call budget, so the model stops digging and calls its terminal reply
+/// tool instead of exhausting the turn.
+pub(crate) fn wrap_up_hint(remaining: usize) -> Option<String> {
+    if remaining <= 1 {
+        Some(
+            "\n\n[Senate budget notice: you have reached the tool-call limit for this turn. \
+             Do not call any more search, read, or external tools — immediately call your \
+             terminal answering tool now with what you have found so far.]"
+                .to_owned(),
+        )
+    } else if remaining <= WRAP_UP_REMAINING {
+        Some(format!(
+            "\n\n[Senate budget notice: {remaining} tool calls remain in this turn (including \
+             your final answering tool). Stop digging further and call your terminal answering \
+             tool with a concise answer now.]"
+        ))
+    } else {
+        None
     }
 }
 
