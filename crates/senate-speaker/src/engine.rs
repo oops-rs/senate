@@ -2299,6 +2299,25 @@ impl Engine {
             else {
                 return Ok(None);
             };
+            if !parked_inline(event)
+                && self
+                    .has_active_reply_progress(&event.committee, chat_seq)
+                    .await
+            {
+                if !self.has_copy(&event.committee, event.seq, &group).await? {
+                    self.hub
+                        .put_mirror(MirrorRef {
+                            committee: event.committee.clone(),
+                            seq: event.seq,
+                            platform: platform.to_owned(),
+                            target: group,
+                            message_ref: mirror.message_ref,
+                            thread_ref: mirror.thread_ref,
+                        })
+                        .await?;
+                }
+                return Ok(None);
+            }
             return Ok(Some(MirrorPlan {
                 to: PostTarget::Reply {
                     message_ref: mirror.message_ref.clone(),
@@ -3531,8 +3550,15 @@ impl Engine {
                     })
                     .await?;
             }
-            let ack = render::split_relay_ack(l, self.seat_names(), &stored);
-            self.reply_to_chat(chat, &ack).await?;
+            let any_parked = stored.iter().any(parked_inline);
+            if any_parked
+                || !self
+                    .has_active_reply_progress(&chat.committee, chat.seq)
+                    .await
+            {
+                let ack = render::split_relay_ack(l, self.seat_names(), &stored);
+                self.reply_to_chat(chat, &ack).await?;
+            }
         }
         Ok(Flow::Done)
     }

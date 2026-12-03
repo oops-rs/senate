@@ -114,7 +114,7 @@ async fn a_reply_closes_progress_and_no_finish_follows_in_both_modes() {
 }
 
 #[tokio::test]
-async fn a_relay_is_shown_routed_to_its_seat_and_the_acknowledgement_closes_it() {
+async fn a_relay_keeps_progress_open_until_the_senators_answer_closes_it() {
     for mode in [SpeakerMode::Intent, SpeakerMode::Agent] {
         let rig = rig(mode, Locale::En).await;
         script(
@@ -151,15 +151,178 @@ async fn a_relay_is_shown_routed_to_its_seat_and_the_acknowledgement_closes_it()
             }
             other => panic!("{mode:?}: not the routed step: {other:?}"),
         }
-        // The relay's acknowledgement replies under the message and closes
-        // the progress there: nothing else is sent for it.
+        // With active progress open, no separate relay acknowledgement reply
+        // is posted (it would close the native CoT card early), while the
+        // mirror link on the relay event is still recorded.
+        assert_eq!(rig.surface.timeline(ASK), ["start", "update"], "{mode:?}");
+        assert!(rig.surface.posts().is_empty(), "{mode:?}");
+
+        let relay = rig
+            .hub
+            .read(&refund(), senate_core::Seq::ZERO, 100)
+            .await
+            .expect("read log")
+            .into_iter()
+            .find(|e| e.kind == senate_core::Kind::Question)
+            .expect("relayed question");
+        let mirrors = rig
+            .hub
+            .mirrors_of_seq(&refund(), relay.seq, "chat")
+            .await
+            .expect("mirror lookup");
+        assert!(
+            mirrors
+                .iter()
+                .any(|m| m.platform == "chat" && m.target == GROUP && m.message_ref == ASK),
+            "{mode:?}: relay mirror link missing: {mirrors:#?}"
+        );
+
+        // When the senator answers, that reply lands under ASK and closes it.
+        rig.append(
+            senate_core::NewEvent::new(
+                refund(),
+                senate_core::Kind::Answer,
+                senate_core::Address::senator(&agent_path("alice")),
+                "Yes, 30 days.",
+            )
+            .in_thread(relay.seq),
+        )
+        .await;
+        rig.settle().await;
         assert_eq!(
             rig.surface.timeline(ASK),
             ["start", "update", "reply"],
             "{mode:?}"
         );
+        assert_eq!(rig.surface.posts().len(), 1, "{mode:?}");
+        assert!(
+            rig.surface.posts()[0].markdown.contains("Yes, 30 days."),
+            "{mode:?}: {:?}",
+            rig.surface.posts()
+        );
         rig.stop().await;
     }
+}
+
+#[tokio::test]
+async fn a_relay_on_an_unsupported_surface_still_posts_the_acknowledgement() {
+    let rig = rig_with(SpeakerMode::Intent, Locale::En, Caps::default()).await;
+    script(
+        &rig,
+        SpeakerMode::Intent,
+        Intent::Relay {
+            targets: vec!["alice".into()],
+            kind: RelayKind::Question,
+            body: "Is the refund limit 30 days?".into(),
+        },
+    );
+    rig.append(mention("pm", "Ask alice's agent about the limit", ASK))
+        .await;
+    rig.settle().await;
+
+    assert!(rig.surface.progress().is_empty());
+    assert_eq!(rig.surface.posts().len(), 1);
+    assert!(
+        rig.surface.posts()[0].markdown.contains("Passed to"),
+        "{:?}",
+        rig.surface.posts()
+    );
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_split_relay_skips_the_acknowledgement_while_progress_is_open() {
+    let hub = MemoryHub::new();
+    hub.append(bind_event(&refund(), GROUP))
+        .await
+        .expect("bind");
+    hub.connect(&refund(), &agent_path("alice"));
+    hub.add_child("bob-desk", "bob");
+    hub.declare_seats(
+        "bob-desk",
+        &refund(),
+        &[("codex", senate_core::PresenceState::Online)],
+    );
+    let mut config = config_in(Locale::En);
+    config.mode = SpeakerMode::Intent;
+    let rig = Rig::start_config(
+        hub,
+        FakeSurface::with(Caps {
+            progress: true,
+            ..Caps::default()
+        }),
+        ScriptedBrain::new(),
+        config,
+    )
+    .await;
+    script(
+        &rig,
+        SpeakerMode::Intent,
+        Intent::Relay {
+            targets: vec!["alice".into(), "bob-desk::codex".into()],
+            kind: RelayKind::Question,
+            body: "Check both services".into(),
+        },
+    );
+    rig.append(mention("pm", "Have alice and bob check both services", ASK))
+        .await;
+    rig.settle().await;
+
+    assert_eq!(rig.surface.timeline(ASK), ["start", "update"]);
+    assert!(rig.surface.posts().is_empty());
+    let relays: Vec<_> = rig
+        .hub
+        .read(&refund(), senate_core::Seq::ZERO, 100)
+        .await
+        .expect("read log")
+        .into_iter()
+        .filter(|e| e.kind == senate_core::Kind::Question)
+        .collect();
+    assert_eq!(relays.len(), 2);
+    for relay in &relays {
+        let mirrors = rig
+            .hub
+            .mirrors_of_seq(&refund(), relay.seq, "chat")
+            .await
+            .expect("mirror lookup");
+        assert!(
+            mirrors
+                .iter()
+                .any(|m| m.platform == "chat" && m.target == GROUP && m.message_ref == ASK),
+            "split relay mirror link missing: {mirrors:#?}"
+        );
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_parked_needs_human_relay_still_posts_the_chat_acknowledgement() {
+    let rig = rig(SpeakerMode::Intent, Locale::En).await;
+    rig.brain
+        .judges(senate_core::TriageVerdict::NeedsHuman, "requires human");
+    script(
+        &rig,
+        SpeakerMode::Intent,
+        Intent::Relay {
+            targets: vec!["alice".into()],
+            kind: RelayKind::Question,
+            body: "Can we promise Friday delivery?".into(),
+        },
+    );
+    rig.append(mention(
+        "pm",
+        "Ask alice if we can promise Friday delivery",
+        ASK,
+    ))
+    .await;
+    rig.settle().await;
+
+    assert_eq!(
+        rig.surface.timeline(ASK),
+        ["start", "update", "reply", "reply"]
+    );
+    assert_eq!(rig.surface.posts().len(), 2);
+    rig.stop().await;
 }
 
 #[tokio::test]

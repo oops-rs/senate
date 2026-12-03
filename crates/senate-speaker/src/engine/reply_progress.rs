@@ -28,6 +28,9 @@ const ROUTED: &str = "routed";
 #[derive(Default)]
 pub(super) struct ReplyProgress {
     open: Mutex<HashMap<String, Open>>,
+    /// Routed chats whose `start_reply_progress` succeeded and are now waiting
+    /// for a senator's real answer to close the progress card.
+    routed_active: Mutex<HashMap<(CommitteeId, Seq), String>>,
     /// The surface answered `unsupported`: no more progress this run.
     unsupported: Arc<AtomicBool>,
 }
@@ -37,8 +40,9 @@ struct Open {
     seq: Seq,
     /// The group the chat came from, part of every operation id.
     group: String,
-    /// The message went to seats; their answer, or the acknowledgement,
-    /// closes the progress.
+    /// True once `start_reply_progress` succeeded on the surface.
+    started: Arc<AtomicBool>,
+    /// The message went to seats; their answer closes the progress.
     routed: bool,
     worker: mpsc::UnboundedSender<Command>,
 }
@@ -61,6 +65,12 @@ enum Command {
 impl ReplyProgress {
     fn open(&self) -> MutexGuard<'_, HashMap<String, Open>> {
         self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn routed_active(&self) -> MutexGuard<'_, HashMap<(CommitteeId, Seq), String>> {
+        self.routed_active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -112,12 +122,14 @@ impl Engine {
             return;
         }
         let (worker, commands) = mpsc::unbounded_channel();
+        let started = Arc::new(AtomicBool::new(false));
         open.insert(
             message_ref.clone(),
             Open {
                 committee: chat.committee.clone(),
                 seq: chat.seq,
                 group: source.group_id.clone(),
+                started: Arc::clone(&started),
                 routed: false,
                 worker,
             },
@@ -128,6 +140,7 @@ impl Engine {
             message_ref,
             label.to_owned(),
             operation_id,
+            started,
             Arc::clone(&self.reply_progress.unsupported),
             commands,
         ));
@@ -179,11 +192,46 @@ impl Engine {
         }
     }
 
+    /// True when `chat_seq` has an active reply progress card open on the
+    /// surface (either still in flight or already routed and awaiting an
+    /// answer). Drains any in-flight `start_reply_progress` first so an
+    /// `unsupported` surface is detected before skipping a relay ack.
+    pub(super) async fn has_active_reply_progress(
+        &self,
+        committee: &CommitteeId,
+        chat_seq: Seq,
+    ) -> bool {
+        if self.reply_progress.unsupported.load(Ordering::Relaxed) {
+            return false;
+        }
+        let in_flight = {
+            let open = self.reply_progress.open();
+            ReplyProgress::find(&open, committee, chat_seq)
+                .and_then(|message_ref| open.get(&message_ref))
+                .map(|entry| (entry.worker.clone(), Arc::clone(&entry.started)))
+        };
+        if let Some((worker, started)) = in_flight {
+            let (done, drained) = oneshot::channel();
+            if worker.send(Command::Drain(done)).is_ok() {
+                let _ = tokio::time::timeout(POST_TIMEOUT, drained).await;
+            }
+            return started.load(Ordering::Acquire)
+                && !self.reply_progress.unsupported.load(Ordering::Relaxed);
+        }
+        self.reply_progress
+            .routed_active()
+            .contains_key(&(committee.clone(), chat_seq))
+            && !self.reply_progress.unsupported.load(Ordering::Relaxed)
+    }
+
     /// A reply landed on `target`: the surface closed the progress there.
     /// Until one lands (a refused or failed post), the turn still closes it.
     pub(super) fn replied(&self, target: &PostTarget) {
         if let PostTarget::Reply { message_ref, .. } = target {
             self.reply_progress.open().remove(message_ref);
+            self.reply_progress
+                .routed_active()
+                .retain(|_, active_ref| active_ref != message_ref);
         }
     }
 
@@ -216,11 +264,13 @@ impl Engine {
             let Some(message_ref) = ReplyProgress::find(&open, committee, seq) else {
                 return;
             };
-            open.remove(&message_ref)
+            open.remove(&message_ref).map(|entry| (message_ref, entry))
         };
-        let Some(open) = open else {
+        let Some((message_ref, open)) = open else {
             return;
         };
+        let keep_routed = open.routed && finish.as_ref().is_some_and(|f| f.completed);
+        let started = Arc::clone(&open.started);
         let finish = finish
             .filter(|f| !(open.routed && f.completed))
             .and_then(|f| {
@@ -229,6 +279,14 @@ impl Engine {
                     .map(|operation_id| (f, operation_id))
             });
         drain(open, finish).await;
+        if keep_routed
+            && started.load(Ordering::Acquire)
+            && !self.reply_progress.unsupported.load(Ordering::Relaxed)
+        {
+            self.reply_progress
+                .routed_active()
+                .insert((committee.clone(), seq), message_ref);
+        }
     }
 
     /// Close every progress of `committee` unfinished, showing `text`,
@@ -294,6 +352,7 @@ async fn work(
     message_ref: String,
     label: String,
     start_id: String,
+    started_flag: Arc<AtomicBool>,
     unsupported: Arc<AtomicBool>,
     mut commands: mpsc::UnboundedReceiver<Command>,
 ) {
@@ -303,6 +362,9 @@ async fn work(
         surface.start_reply_progress(&message_ref, &label, &start_id),
     )
     .await;
+    if started {
+        started_flag.store(true, Ordering::Release);
+    }
     while let Some(command) = commands.recv().await {
         match command {
             Command::Update {
