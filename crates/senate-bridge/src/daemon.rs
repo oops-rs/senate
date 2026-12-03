@@ -1377,7 +1377,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn is_ephemeral_agy_worktree(path: &Path) -> bool {
+pub(crate) fn is_ephemeral_agy_worktree(path: &Path) -> bool {
     let mut prev: Option<&std::ffi::OsStr> = None;
     for component in path.components() {
         let cur = component.as_os_str();

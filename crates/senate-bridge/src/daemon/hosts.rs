@@ -391,6 +391,19 @@ impl Shared {
                 "a hosted agy conversation change requires SessionStart",
             ));
         }
+        if report.runtime == Runtime::Agy
+            && (super::is_ephemeral_agy_worktree(&report.cwd)
+                || session::agy_conversation_open(native) == Some(true))
+        {
+            // A /swarm worker or subagent launched inside a hosted agy inherits
+            // SENATE_HOSTED_AGY and the host's process ancestry while the
+            // parent conversation is still open (holding its presence lock)
+            // and/or running in an ephemeral antigravity-cli/worktrees/ path.
+            // Never let it rebind or retire the parent hosted seat.
+            return Err(IpcError::bad_request(
+                "the hosted agy conversation is still open; ignoring child/subagent session",
+            ));
+        }
         if self.hosts.unpublished(native) {
             return Err(IpcError::bad_request(
                 "the hosted launch is still being published",
