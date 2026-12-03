@@ -63,11 +63,11 @@ current="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$workspace" | sed -n 1p)"
 # `<file>:<line number>:<text>`.
 places() {
   grep -n -H -E '^version = "' "$workspace" | sed -n 1p
-  grep -n -H -E '^senate[a-z-]* = \{ path = "crates/' "$workspace"
+  grep -n -H -E '^senate[a-z0-9-]* = \{ path = "crates/[^"]*", version = "' "$workspace"
   grep -n -H -E '^version = "' "$shim" | sed -n 1p
   grep -n -H -E '^senate-bridge = \{ path = ' "$shim"
   grep -n -H -E '^ *MARKETING_VERSION: ' "$app"
-  grep -n -H -E '^\| \[`senate[a-z-]*`\]\(crates/[a-z-]*\) \| `' "$readme"
+  grep -n -H -E '^\| \[`senate[a-z0-9-]*`\]\(crates/[a-z0-9-]*\) \| `' "$readme"
 }
 
 # The places that do not state version $1.
@@ -106,14 +106,14 @@ rewrite() {
 }
 rewrite "$workspace" \
   -e "s/^version = \"$old_re\"\$/version = \"$new\"/" \
-  -e "/^senate[a-z-]* = { path = \"crates\\//s/version = \"$old_re\"/version = \"$new\"/"
+  -e "/^senate[a-z0-9-]* = { path = \"crates\\//s/version = \"$old_re\"/version = \"$new\"/"
 rewrite "$shim" \
   -e "s/^version = \"$old_re\"\$/version = \"$new\"/" \
   -e "/^senate-bridge = { path = /s/version = \"$old_re\"/version = \"$new\"/"
 rewrite "$app" \
   -e "s/^\\( *MARKETING_VERSION: \\)\"$old_re\"/\\1\"$new\"/"
 rewrite "$readme" \
-  -e "/^| \\[\`senate[a-z-]*\`\\](crates\\//s/| \`$old_re\` |/| \`$new\` |/"
+  -e "/^| \\[\`senate[a-z0-9-]*\`\\](crates\\//s/| \`$old_re\` |/| \`$new\` |/"
 
 wrong="$(differing "$new")"
 [ -z "$wrong" ] || die "these lines were not changed to $new:
