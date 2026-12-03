@@ -1,0 +1,1120 @@
+//! The senator loop: one A2A agent seated on one or more committees.
+//!
+//! # What it answers
+//!
+//! Only what is put to it ([`A2aSenator::is_for_me`]):
+//!
+//! - a root `question` or `request` with its senator in `to`;
+//! - in a thread it owns (its root was such a question or request), a
+//!   message with its senator in `to`, or an undirected one from the
+//!   thread's asker (a reply typed in the thread).
+//!
+//! Never its own events, never a message naming an address form this
+//! build does not know, never a provisional answer, never anything in a
+//! thread a person took over or that was archived. A root the Speaker
+//! must triage first waits for the verdict as a bridge's delivery does
+//! ([`senate_core::task`]): `needs_human` drops it, no verdict within
+//! [`TRIAGE_WAIT_SECS`] lets it through.
+//!
+//! # Threads and tasks
+//!
+//! A Senate thread is one A2A conversation: `(committee, root)` maps to a
+//! `contextId`, `senate:<committee>:<root>` unless the agent assigns its
+//! own, and to the task waiting on input, if any ([`A2aThread`]). Turns in
+//! one thread run one at a time, in log order; turns in different threads
+//! run concurrently, at most [`SeatConfig::max_concurrent_turns`] at once.
+//!
+//! | A2A | Senate, in the thread |
+//! | --- | --- |
+//! | turn starts | `status` processing (titled from the root) |
+//! | `working` | `status` processing, its status text as the step, at most every [`SeatConfig::status_debounce`] |
+//! | `input-required`, `auth-required` | a `question` to the asker with the agent's prompt, then an escalation (`status` suspended) to a person, or `status` active for an agent; the task stays mapped, so the reply continues it |
+//! | `completed`, or a direct message | `answer` with the artifacts' text, then `status` active |
+//! | `failed`, `canceled`, `rejected`, an error | `answer` saying so, then `status` active |
+//!
+//! # Delivery
+//!
+//! At most once: the senator's `delivered` cursor moves past a message
+//! when it is taken, so a restart never sends one to the agent twice. A
+//! seat new to a committee starts at the committee's head.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::bail;
+use futures::StreamExt as _;
+use senate_core::api::{self, Heartbeat};
+use senate_core::event::is_provisional;
+use senate_core::task::{TRIAGE_WAIT_SECS, TriagePayload, TriageVerdict, needs_triage};
+use senate_core::{
+    Address, CommitteeId, DutyPayload, Event, Kind, NewEvent, People, SenatorName, Seq,
+    StatusPayload, StatusState, Step,
+};
+use serde_json::json;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::client::{A2aClient, Attribution, Sent};
+use crate::duty::{from_card, truncate};
+use crate::protocol::{Artifact, Message, TaskState, Update, parts_text};
+use crate::senate::{SenateApi, StreamItem};
+
+/// Longest answer posted; the rest is cut with a note.
+pub const MAX_ANSWER_CHARS: usize = 60_000;
+/// The server pings every [`api::SSE_PING_SECS`]; a stream silent for this
+/// long is reopened.
+const KEEPALIVE: Duration = Duration::from_secs(api::SSE_PING_SECS * 3);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A thread's worker with nothing to do for this long ends; the thread's
+/// mapping stays.
+const WORKER_IDLE: Duration = Duration::from_secs(300);
+/// How long shutdown waits for turns to say they stopped.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// How the senator sits.
+#[derive(Debug, Clone)]
+pub struct SeatConfig {
+    /// The senator the agent sits as, and the name it is addressed by.
+    /// Must not be a person. (The server gives aliases only to coding
+    /// sessions' generated names; an A2A senator's name is chosen, so it
+    /// needs none.)
+    pub senator: SenatorName,
+    pub committees: Vec<CommitteeId>,
+    /// Its duty; `None` derives one from the Agent Card.
+    pub duty: Option<String>,
+    pub heartbeat: Duration,
+    /// Least time between two progress statuses in one thread.
+    pub status_debounce: Duration,
+    /// Longest one turn may take before it is canceled.
+    pub turn_timeout: Duration,
+    /// How often a task is polled when the agent does not stream.
+    pub poll_interval: Duration,
+    pub max_concurrent_turns: usize,
+}
+
+impl SeatConfig {
+    pub fn new(senator: SenatorName, committees: Vec<CommitteeId>) -> Self {
+        Self {
+            senator,
+            committees,
+            duty: None,
+            heartbeat: Duration::from_secs(30),
+            status_debounce: Duration::from_secs(3),
+            turn_timeout: Duration::from_secs(600),
+            poll_interval: Duration::from_secs(2),
+            max_concurrent_turns: 4,
+        }
+    }
+}
+
+/// A Senate thread.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ThreadKey {
+    pub committee: CommitteeId,
+    pub root: Seq,
+}
+
+/// The A2A conversation a Senate thread is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2aThread {
+    pub context_id: String,
+    /// The task waiting on input: the next message continues it.
+    pub task_id: Option<String>,
+    /// The last task that finished, referenced by the next one.
+    pub last_task_id: Option<String>,
+    /// Who put the thread to the senator (whom it answers).
+    pub asker: Address,
+    /// A person took it over, or it was archived: nothing more is sent.
+    pub closed: bool,
+}
+
+impl A2aThread {
+    fn new(key: &ThreadKey, asker: Address) -> Self {
+        Self {
+            context_id: format!("senate:{}:{}", key.committee, key.root),
+            task_id: None,
+            last_task_id: None,
+            asker,
+            closed: false,
+        }
+    }
+}
+
+/// Every thread the senator has taken, by key.
+#[derive(Debug, Clone, Default)]
+pub struct Threads(Arc<Mutex<BTreeMap<ThreadKey, A2aThread>>>);
+
+impl Threads {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<ThreadKey, A2aThread>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn get(&self, key: &ThreadKey) -> Option<A2aThread> {
+        self.lock().get(key).cloned()
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<ThreadKey, A2aThread> {
+        self.lock().clone()
+    }
+
+    fn update(&self, key: &ThreadKey, f: impl FnOnce(&mut A2aThread)) {
+        if let Some(thread) = self.lock().get_mut(key) {
+            f(thread);
+        }
+    }
+}
+
+/// One message taken for the agent.
+#[derive(Debug, Clone)]
+struct Job {
+    event: Event,
+}
+
+struct Worker {
+    jobs: mpsc::UnboundedSender<Job>,
+    cancel: CancellationToken,
+}
+
+struct Inner {
+    api: Arc<dyn SenateApi>,
+    a2a: A2aClient,
+    config: SeatConfig,
+    me: Address,
+    people: People,
+    triaged: bool,
+    threads: Threads,
+    workers: Mutex<BTreeMap<ThreadKey, Worker>>,
+    turns: Semaphore,
+    tasks: Mutex<JoinSet<()>>,
+}
+
+/// An A2A agent seated as a senator.
+pub struct A2aSenator {
+    api: Arc<dyn SenateApi>,
+    a2a: A2aClient,
+    config: SeatConfig,
+    threads: Threads,
+}
+
+impl A2aSenator {
+    pub fn new(api: Arc<dyn SenateApi>, a2a: A2aClient, config: SeatConfig) -> Self {
+        Self {
+            api,
+            a2a,
+            config,
+            threads: Threads::default(),
+        }
+    }
+
+    /// The thread ↔ A2A mapping, live while the senator runs.
+    pub fn threads(&self) -> Threads {
+        self.threads.clone()
+    }
+
+    /// The duty the seat posts: the configured one, else the card's.
+    pub fn duty(&self) -> Option<String> {
+        match &self.config.duty {
+            Some(duty) => Some(senate_core::duty::normalize(duty)),
+            None => self.a2a.card().and_then(from_card),
+        }
+        .filter(|d| !d.is_empty())
+        .map(|d| truncate(&d, senate_core::duty::MAX_DUTY_CHARS))
+    }
+
+    /// Sit until `shutdown`: seat on each committee, follow its stream,
+    /// answer what is put to the agent, then leave (presence `left`).
+    pub async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        if self.config.committees.is_empty() {
+            bail!("an A2A senator needs at least one committee");
+        }
+        let me = self.api.me().await?;
+        if me.people.is_person(&self.config.senator) {
+            bail!(
+                "{} is a person in this Senate; an A2A agent sits as an agent of its own",
+                self.config.senator
+            );
+        }
+        let duty = self.duty();
+        let inner = Arc::new(Inner {
+            me: Address::senator(&self.config.senator),
+            people: me.people,
+            triaged: me.triaged,
+            turns: Semaphore::new(self.config.max_concurrent_turns.max(1)),
+            api: self.api,
+            a2a: self.a2a,
+            config: self.config,
+            threads: self.threads,
+            workers: Mutex::new(BTreeMap::new()),
+            tasks: Mutex::new(JoinSet::new()),
+        });
+        let mut follows = JoinSet::new();
+        for committee in inner.config.committees.clone() {
+            let start = inner.seat(&committee, duty.as_deref()).await?;
+            follows.spawn(follow(inner.clone(), committee, start, shutdown.clone()));
+        }
+        shutdown.cancelled().await;
+        while follows.join_next().await.is_some() {}
+        // Turns were canceled with the shutdown token: let them say so.
+        let mut tasks = std::mem::take(&mut *lock(&inner.tasks));
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        Ok(())
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Inner {
+    fn senator(&self) -> &SenatorName {
+        &self.config.senator
+    }
+
+    /// Take the seat on `committee`: presence, then duty. Returns where
+    /// to follow the log from.
+    async fn seat(&self, committee: &CommitteeId, duty: Option<&str>) -> anyhow::Result<Seq> {
+        let cursor = self
+            .api
+            .cursor(committee, api::CURSOR_DELIVERED, self.senator())
+            .await?;
+        let presence = self.api.presence(committee).await?;
+        let start = if cursor == Seq::ZERO {
+            presence.head
+        } else {
+            cursor.min(presence.head)
+        };
+        self.api
+            .heartbeat(committee, &self.heartbeat(start, false))
+            .await?;
+        if let Some(duty) = duty
+            && presence.duties.get(self.senator()).map(String::as_str) != Some(duty)
+        {
+            let note = DutyPayload {
+                senator: self.senator().clone(),
+                duty: duty.to_owned(),
+            }
+            .note(committee.clone(), self.me.clone());
+            if let Err(error) = self.api.append(&note).await {
+                tracing::warn!(%committee, "could not post the duty: {error:#}");
+            }
+        }
+        tracing::info!(%committee, senator = %self.senator(), after = %start, "seated");
+        Ok(start)
+    }
+
+    fn heartbeat(&self, cursor: Seq, left: bool) -> Heartbeat {
+        Heartbeat {
+            agent: self.senator().clone(),
+            sessions: u32::from(!left),
+            cursor,
+            left,
+            paused: false,
+        }
+    }
+
+    /// Whether `event` is put to this senator (module docs). Reads (and
+    /// for a root, records) the thread it is in.
+    async fn is_for_me(&self, event: &Event) -> bool {
+        if event.from == self.me
+            || names_unknown_address(event)
+            || is_provisional(event)
+            || !matches!(
+                event.kind,
+                Kind::Question | Kind::Request | Kind::Answer | Kind::Note | Kind::Chat
+            )
+        {
+            return false;
+        }
+        let directed = event.is_directed_to(&self.me);
+        let Some(root) = event.thread.filter(|root| *root != event.seq) else {
+            return directed && matches!(event.kind, Kind::Question | Kind::Request);
+        };
+        let key = ThreadKey {
+            committee: event.committee.clone(),
+            root,
+        };
+        let thread = match self.threads.get(&key) {
+            Some(thread) => thread,
+            // A thread from before a restart: its root says whether it
+            // is this senator's. Only worth a lookup when addressed here.
+            None if directed => match self.recover(&key).await {
+                Some(thread) => thread,
+                None => return false,
+            },
+            None => return false,
+        };
+        if thread.closed {
+            return false;
+        }
+        directed || (event.to.is_empty() && author(event) == &thread.asker)
+    }
+
+    /// The thread of `key` from its root, when the root was put to this
+    /// senator.
+    async fn recover(&self, key: &ThreadKey) -> Option<A2aThread> {
+        let root = match self.api.event(&key.committee, key.root).await {
+            Ok(Some(root)) => root,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(committee = %key.committee, root = %key.root, "reading a thread's root: {error:#}");
+                return None;
+            }
+        };
+        if !(matches!(root.kind, Kind::Question | Kind::Request) && root.is_directed_to(&self.me)) {
+            return None;
+        }
+        let thread = A2aThread::new(key, author(&root).clone());
+        Some(
+            lock(&self.threads.0)
+                .entry(key.clone())
+                .or_insert(thread)
+                .clone(),
+        )
+    }
+
+    /// Close a thread: a person took it over or it was archived.
+    fn close(&self, key: &ThreadKey) {
+        self.threads.update(key, |t| t.closed = true);
+        if let Some(worker) = lock(&self.workers).remove(key) {
+            worker.cancel.cancel();
+        }
+    }
+
+    /// Queue `event` on its thread's worker, starting one if needed.
+    fn dispatch(self: &Arc<Self>, event: Event, shutdown: &CancellationToken) {
+        let key = ThreadKey {
+            committee: event.committee.clone(),
+            root: event.thread.unwrap_or(event.seq),
+        };
+        if event.thread.is_none() {
+            lock(&self.threads.0)
+                .entry(key.clone())
+                .or_insert_with(|| A2aThread::new(&key, author(&event).clone()));
+        }
+        let mut workers = lock(&self.workers);
+        let job = Job { event };
+        let job = match workers.get(&key) {
+            Some(worker) => match worker.jobs.send(job) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(job)) => job,
+            },
+            None => job,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancel = shutdown.child_token();
+        let _ = tx.send(job);
+        workers.insert(
+            key.clone(),
+            Worker {
+                jobs: tx,
+                cancel: cancel.clone(),
+            },
+        );
+        drop(workers);
+        let inner = self.clone();
+        let mut tasks = lock(&self.tasks);
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move { inner.work(key, rx, cancel).await });
+    }
+
+    /// One thread's turns, in order.
+    async fn work(
+        self: Arc<Self>,
+        key: ThreadKey,
+        mut jobs: mpsc::UnboundedReceiver<Job>,
+        cancel: CancellationToken,
+    ) {
+        loop {
+            let job = tokio::select! {
+                () = cancel.cancelled() => None,
+                job = tokio::time::timeout(WORKER_IDLE, jobs.recv()) => match job {
+                    Ok(job) => job,
+                    Err(_) => {
+                        // Idle: end, unless a job slipped in meanwhile.
+                        let mut workers = lock(&self.workers);
+                        match jobs.try_recv() {
+                            Ok(job) => Some(job),
+                            Err(_) => {
+                                workers.remove(&key);
+                                None
+                            }
+                        }
+                    }
+                },
+            };
+            let Some(job) = job else { return };
+            self.turn(&key, job.event, &cancel).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+        }
+    }
+
+    /// Send one message to the agent and say in the thread what came of it.
+    async fn turn(&self, key: &ThreadKey, event: Event, cancel: &CancellationToken) {
+        let Ok(_permit) = self.turns.acquire().await else {
+            return;
+        };
+        let Some(thread) = self.threads.get(key) else {
+            return;
+        };
+        if thread.closed || cancel.is_cancelled() {
+            return;
+        }
+        let attribution = Attribution {
+            committee: key.committee.clone(),
+            root_seq: key.root,
+            event_seq: event.seq,
+            from: event.from.clone(),
+            on_behalf_of: event.on_behalf_of.clone(),
+            kind: event.kind.clone(),
+            senator: self.senator().clone(),
+        };
+        let mut started = StatusPayload::new(StatusState::Processing);
+        if event.thread.is_none() {
+            started.title = Some(title_of(&event.body));
+        }
+        started.phase = Some("sent to the A2A agent".to_owned());
+        self.status(key, started).await;
+
+        let message = self.message(&thread, &event);
+        let mut progress = Progress::new(self.config.status_debounce);
+        let outcome = tokio::select! {
+            () = cancel.cancelled() => Outcome::Stopped,
+            result = tokio::time::timeout(
+                self.config.turn_timeout,
+                self.exchange(key, message, &attribution, &mut progress),
+            ) => match result {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => Outcome::Error(format!("{error:#}")),
+                Err(_) => Outcome::TimedOut,
+            },
+        };
+        self.report(key, &thread, &attribution, progress.task_id, outcome)
+            .await;
+    }
+
+    fn message(&self, thread: &A2aThread, event: &Event) -> Message {
+        let mut message = Message::user(
+            format!("senate:{}:{}", event.committee, event.seq),
+            event.body.clone(),
+        );
+        message.context_id = Some(thread.context_id.clone());
+        message.task_id = thread.task_id.clone();
+        if thread.task_id.is_none()
+            && let Some(last) = &thread.last_task_id
+        {
+            message.reference_task_ids = vec![last.clone()];
+        }
+        message.metadata = Some(json!({
+            "senate": {
+                "committee": event.committee,
+                "thread": event.thread.unwrap_or(event.seq),
+                "seq": event.seq,
+                "kind": event.kind,
+                "from": event.from,
+                "onBehalfOf": event.on_behalf_of,
+            }
+        }));
+        message
+    }
+
+    /// The A2A side of a turn: stream when the agent streams, else send and
+    /// poll the task until it settles.
+    async fn exchange(
+        &self,
+        key: &ThreadKey,
+        message: Message,
+        attribution: &Attribution,
+        progress: &mut Progress,
+    ) -> anyhow::Result<Outcome> {
+        if self.a2a.supports_streaming() {
+            let mut updates = self.a2a.stream(message, Some(attribution)).await?;
+            while let Some(update) = updates.next().await {
+                if let Some(outcome) = self.absorb(key, update?, progress).await {
+                    return Ok(outcome);
+                }
+            }
+        } else {
+            let sent = self.a2a.send(message, Some(attribution)).await?;
+            let update = match sent {
+                Sent::Task(task) => Update::Task(task),
+                Sent::Message(message) => Update::Message(message),
+            };
+            if let Some(outcome) = self.absorb(key, update, progress).await {
+                return Ok(outcome);
+            }
+        }
+        // The stream ended (or the send returned) with the task still
+        // running: follow it by polling.
+        let Some(task_id) = progress.task_id.clone() else {
+            bail!("the A2A agent ended the exchange with neither a task nor a reply");
+        };
+        loop {
+            tokio::time::sleep(self.config.poll_interval).await;
+            let task = self.a2a.get_task(&task_id, Some(attribution)).await?;
+            if let Some(outcome) = self.absorb(key, Update::Task(task), progress).await {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// Fold one update into the turn; the outcome once the task settles.
+    async fn absorb(
+        &self,
+        key: &ThreadKey,
+        update: Update,
+        progress: &mut Progress,
+    ) -> Option<Outcome> {
+        let (state, text, context) = match update {
+            Update::Message(message) => {
+                if let Some(context) = &message.context_id {
+                    self.adopt_context(key, context);
+                }
+                return Some(Outcome::Completed(message.text()));
+            }
+            Update::Artifact(update) => {
+                progress.task_id = Some(update.task_id);
+                progress.artifact(update.artifact, update.append);
+                return None;
+            }
+            Update::Task(task) => {
+                progress.task_id = Some(task.id);
+                for artifact in task.artifacts {
+                    progress.artifact(artifact, false);
+                }
+                (
+                    task.status.state.clone(),
+                    task.status.text(),
+                    task.context_id,
+                )
+            }
+            Update::Status(update) => {
+                progress.task_id = Some(update.task_id);
+                (
+                    update.status.state.clone(),
+                    update.status.text(),
+                    update.context_id,
+                )
+            }
+        };
+        if let Some(context) = &context {
+            self.adopt_context(key, context);
+        }
+        if state.is_terminal() || state.is_interrupted() {
+            let artifacts = progress.artifacts_text();
+            return Some(match state {
+                TaskState::Completed => {
+                    Outcome::Completed(non_empty(artifacts).or(text).unwrap_or_default())
+                }
+                TaskState::InputRequired | TaskState::AuthRequired => {
+                    Outcome::NeedsInput(state, text.or(non_empty(artifacts)).unwrap_or_default())
+                }
+                state => Outcome::Ended(state, text.unwrap_or_default()),
+            });
+        }
+        if let Some(label) = progress.due(&state, text.as_deref()) {
+            let mut status = StatusPayload::new(StatusState::Processing);
+            status.phase = Some(truncate(&format!("A2A {state}"), 40));
+            status.steps = Some(vec![Step {
+                id: "a2a".to_owned(),
+                label,
+                done: false,
+            }]);
+            self.status(key, status).await;
+        }
+        None
+    }
+
+    fn adopt_context(&self, key: &ThreadKey, context: &str) {
+        self.threads.update(key, |t| {
+            if t.context_id != context {
+                t.context_id = context.to_owned();
+            }
+        });
+    }
+
+    /// Say in the thread what came of a turn, and remember the task.
+    async fn report(
+        &self,
+        key: &ThreadKey,
+        thread: &A2aThread,
+        attribution: &Attribution,
+        task_id: Option<String>,
+        outcome: Outcome,
+    ) {
+        let asker = thread.asker.clone();
+        match outcome {
+            Outcome::NeedsInput(state, prompt) => {
+                self.threads.update(key, |t| t.task_id = task_id.clone());
+                let prompt = if prompt.trim().is_empty() {
+                    "The agent needs more input to go on.".to_owned()
+                } else {
+                    prompt
+                };
+                let body = match state {
+                    TaskState::AuthRequired => format!("The agent needs authorization: {prompt}"),
+                    _ => prompt,
+                };
+                let question = NewEvent::new(
+                    key.committee.clone(),
+                    Kind::Question,
+                    self.me.clone(),
+                    cap(body),
+                )
+                .to(asker.clone())
+                .in_thread(key.root);
+                self.post(question).await;
+                if let Some(person) = asker.as_senator().filter(|s| self.people.is_person(s)) {
+                    let mut status = StatusPayload::new(StatusState::Suspended);
+                    status.escalated_to = Some(person.name().clone());
+                    status.reason = Some("the A2A agent is waiting for input".to_owned());
+                    self.status(key, status).await;
+                } else {
+                    // An agent asked: the question is pushed to it, and
+                    // nothing here waits on this senator meanwhile.
+                    let mut status = StatusPayload::new(StatusState::Active);
+                    status.phase = Some("waiting for input".to_owned());
+                    self.status(key, status).await;
+                }
+                return;
+            }
+            Outcome::Stopped => {
+                if let Some(task) = &task_id {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.a2a.cancel_task(task, Some(attribution)),
+                    )
+                    .await;
+                }
+                if self.threads.get(key).is_some_and(|t| t.closed) {
+                    return;
+                }
+                let body =
+                    "The A2A senator stopped before the agent finished. Ask again once it is back.";
+                self.answer(key, &asker, body.to_owned()).await;
+                return;
+            }
+            Outcome::Completed(text) => {
+                self.threads.update(key, |t| {
+                    t.task_id = None;
+                    if task_id.is_some() {
+                        t.last_task_id = task_id.clone();
+                    }
+                });
+                let body = if text.trim().is_empty() {
+                    "The agent completed the task with no text.".to_owned()
+                } else {
+                    text
+                };
+                self.answer(key, &asker, body).await;
+            }
+            Outcome::Ended(state, text) => {
+                self.threads.update(key, |t| {
+                    t.task_id = None;
+                    if task_id.is_some() {
+                        t.last_task_id = task_id.clone();
+                    }
+                });
+                let body = if text.trim().is_empty() {
+                    format!("The A2A task {state}.")
+                } else {
+                    format!("The A2A task {state}: {text}")
+                };
+                self.answer(key, &asker, body).await;
+            }
+            Outcome::TimedOut => {
+                if let Some(task) = &task_id {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.a2a.cancel_task(task, Some(attribution)),
+                    )
+                    .await;
+                }
+                self.threads.update(key, |t| t.task_id = None);
+                let minutes = self.config.turn_timeout.as_secs().div_ceil(60);
+                self.answer(
+                    key,
+                    &asker,
+                    format!(
+                        "The agent did not finish within {minutes} min; the task was canceled."
+                    ),
+                )
+                .await;
+            }
+            Outcome::Error(error) => {
+                self.answer(
+                    key,
+                    &asker,
+                    format!("Could not get an answer from the agent: {error}"),
+                )
+                .await;
+            }
+        }
+        let mut done = StatusPayload::new(StatusState::Active);
+        done.phase = Some("answered".to_owned());
+        self.status(key, done).await;
+    }
+
+    async fn answer(&self, key: &ThreadKey, asker: &Address, body: String) {
+        let answer = NewEvent::new(
+            key.committee.clone(),
+            Kind::Answer,
+            self.me.clone(),
+            cap(body),
+        )
+        .to(asker.clone())
+        .in_thread(key.root);
+        self.post(answer).await;
+    }
+
+    async fn status(&self, key: &ThreadKey, status: StatusPayload) {
+        let event = NewEvent::new(
+            key.committee.clone(),
+            Kind::Status,
+            self.me.clone(),
+            status_body(&status),
+        )
+        .in_thread(key.root)
+        .with_meta(StatusPayload::META_KEY, json!(status));
+        if let Err(error) = self.api.append(&event).await {
+            // A thread not addressed to this senator takes no status from
+            // it; that costs only the card.
+            tracing::debug!(committee = %key.committee, root = %key.root, "status not posted: {error:#}");
+        }
+    }
+
+    async fn post(&self, event: NewEvent) {
+        let (committee, thread) = (event.committee.clone(), event.thread);
+        if let Err(error) = self.api.append(&event).await {
+            tracing::warn!(%committee, ?thread, "could not post in the thread: {error:#}");
+        }
+    }
+}
+
+/// What came of a turn.
+#[derive(Debug)]
+enum Outcome {
+    Completed(String),
+    NeedsInput(TaskState, String),
+    Ended(TaskState, String),
+    TimedOut,
+    Error(String),
+    /// Shut down, or the thread was closed.
+    Stopped,
+}
+
+/// One turn's accumulated task, artifacts and progress reporting.
+struct Progress {
+    task_id: Option<String>,
+    artifacts: Vec<(String, Artifact)>,
+    debounce: Duration,
+    last: Option<(String, Instant)>,
+}
+
+impl Progress {
+    fn new(debounce: Duration) -> Self {
+        Self {
+            task_id: None,
+            artifacts: Vec::new(),
+            debounce,
+            last: None,
+        }
+    }
+
+    fn artifact(&mut self, artifact: Artifact, append: bool) {
+        match self
+            .artifacts
+            .iter_mut()
+            .find(|(id, _)| !id.is_empty() && *id == artifact.artifact_id)
+        {
+            Some((_, have)) if append => have.parts.extend(artifact.parts),
+            Some((_, have)) => *have = artifact,
+            None => self
+                .artifacts
+                .push((artifact.artifact_id.clone(), artifact)),
+        }
+    }
+
+    fn artifacts_text(&self) -> String {
+        self.artifacts
+            .iter()
+            .map(|(_, a)| parts_text(&a.parts))
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// The step label to report now, if one is due: a new label, and not
+    /// sooner than the debounce after the last.
+    fn due(&mut self, state: &TaskState, text: Option<&str>) -> Option<String> {
+        let label = truncate(
+            &senate_core::duty::normalize(text.unwrap_or(&format!("The agent is {state}"))),
+            senate_core::task::MAX_LABEL_CHARS,
+        );
+        let now = Instant::now();
+        if let Some((last, at)) = &self.last
+            && (*last == label || now.duration_since(*at) < self.debounce)
+        {
+            return None;
+        }
+        self.last = Some((label.clone(), now));
+        Some(label)
+    }
+}
+
+/// Follow one committee's log until shutdown.
+async fn follow(
+    inner: Arc<Inner>,
+    committee: CommitteeId,
+    mut after: Seq,
+    shutdown: CancellationToken,
+) {
+    let mut held: BTreeMap<Seq, (Event, Instant)> = BTreeMap::new();
+    let mut backoff = Duration::from_secs(1);
+    let mut beat = tokio::time::interval(inner.config.heartbeat);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut saved = after;
+    'connect: loop {
+        let stream = tokio::select! {
+            () = shutdown.cancelled() => break 'connect,
+            stream = inner.api.stream(&committee, after, inner.senator()) => stream,
+        };
+        match stream {
+            Ok(mut stream) => {
+                backoff = Duration::from_secs(1);
+                let mut deadline = Instant::now() + KEEPALIVE;
+                loop {
+                    tokio::select! {
+                        () = shutdown.cancelled() => break 'connect,
+                        _ = beat.tick() => {
+                            inner.beat(&committee, after, &mut saved).await;
+                        }
+                        _ = tick.tick() => {
+                            release_expired(&inner, &mut held, &shutdown);
+                            if Instant::now() >= deadline {
+                                tracing::debug!(%committee, "the stream went quiet; reopening");
+                                break;
+                            }
+                        }
+                        item = stream.next() => match item {
+                            Some(Ok(StreamItem::Ping)) => deadline = Instant::now() + KEEPALIVE,
+                            Some(Ok(StreamItem::Event(event))) => {
+                                deadline = Instant::now() + KEEPALIVE;
+                                if event.seq <= after {
+                                    continue;
+                                }
+                                after = event.seq;
+                                inner.observe(*event, &mut held, &shutdown).await;
+                            }
+                            Some(Err(error)) => {
+                                tracing::warn!(%committee, "the stream failed: {error:#}");
+                                break;
+                            }
+                            None => break,
+                        },
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%committee, "could not open the stream: {error:#}"),
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => break 'connect,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+    if saved != after
+        && let Err(error) = inner
+            .api
+            .put_cursor(&committee, api::CURSOR_DELIVERED, inner.senator(), after)
+            .await
+    {
+        tracing::warn!(%committee, "could not save the cursor: {error:#}");
+    }
+    if let Err(error) = inner
+        .api
+        .heartbeat(&committee, &inner.heartbeat(after, true))
+        .await
+    {
+        tracing::warn!(%committee, "could not say the senator left: {error:#}");
+    }
+}
+
+/// Roots held for triage whose wait is over go through, as `unsure`.
+fn release_expired(
+    inner: &Arc<Inner>,
+    held: &mut BTreeMap<Seq, (Event, Instant)>,
+    shutdown: &CancellationToken,
+) {
+    let now = Instant::now();
+    let expired: Vec<Seq> = held
+        .iter()
+        .filter(|(_, (_, until))| *until <= now)
+        .map(|(seq, _)| *seq)
+        .collect();
+    for seq in expired {
+        if let Some((event, _)) = held.remove(&seq) {
+            inner.dispatch(event, shutdown);
+        }
+    }
+}
+
+impl Inner {
+    async fn beat(&self, committee: &CommitteeId, after: Seq, saved: &mut Seq) {
+        if let Err(error) = self
+            .api
+            .heartbeat(committee, &self.heartbeat(after, false))
+            .await
+        {
+            tracing::debug!(%committee, "heartbeat failed: {error:#}");
+        }
+        if *saved != after {
+            match self
+                .api
+                .put_cursor(committee, api::CURSOR_DELIVERED, self.senator(), after)
+                .await
+            {
+                Ok(()) => *saved = after,
+                Err(error) => tracing::debug!(%committee, "saving the cursor: {error:#}"),
+            }
+        }
+    }
+
+    /// One event off the stream, in log order.
+    async fn observe(
+        self: &Arc<Self>,
+        event: Event,
+        held: &mut BTreeMap<Seq, (Event, Instant)>,
+        shutdown: &CancellationToken,
+    ) {
+        let key = ThreadKey {
+            committee: event.committee.clone(),
+            root: event.thread.unwrap_or(event.seq),
+        };
+        if event.kind == Kind::Status {
+            if let Some(status) = StatusPayload::of(&event)
+                && (status.takeover.is_some() || status.state == StatusState::Archived)
+            {
+                held.remove(&key.root);
+                self.close(&key);
+            }
+            return;
+        }
+        if event.from == Address::Speaker
+            && event.kind == Kind::Note
+            && event.thread.is_some()
+            && let Some(triage) = TriagePayload::of(&event)
+        {
+            if let Some((root, _)) = held.remove(&key.root) {
+                match triage.verdict {
+                    TriageVerdict::NeedsHuman => {
+                        tracing::info!(committee = %key.committee, root = %key.root, "left for a person by triage");
+                    }
+                    TriageVerdict::Agent | TriageVerdict::Unsure => self.dispatch(root, shutdown),
+                }
+            }
+            return;
+        }
+        if !self.is_for_me(&event).await {
+            return;
+        }
+        if self.triaged && needs_triage(&event, &self.people) {
+            let until = Instant::now() + Duration::from_secs(TRIAGE_WAIT_SECS);
+            held.insert(event.seq, (event, until));
+            return;
+        }
+        self.dispatch(event, shutdown);
+    }
+}
+
+/// Who wrote `event` in the sense that matters for a reply: the party
+/// spoken for, else the writer.
+fn author(event: &Event) -> &Address {
+    event.on_behalf_of.as_ref().unwrap_or(&event.from)
+}
+
+fn names_unknown_address(event: &Event) -> bool {
+    std::iter::once(&event.from)
+        .chain(&event.to)
+        .chain(&event.on_behalf_of)
+        .any(|a| matches!(a, Address::Other(_)))
+}
+
+fn non_empty(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// A task title from the root's first line.
+fn title_of(body: &str) -> String {
+    let line = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    truncate(
+        &senate_core::duty::normalize(line),
+        senate_core::task::MAX_TITLE_CHARS,
+    )
+}
+
+fn cap(body: String) -> String {
+    if body.chars().count() <= MAX_ANSWER_CHARS {
+        return body;
+    }
+    let mut cut: String = body.chars().take(MAX_ANSWER_CHARS).collect();
+    cut.push_str("\n\n[cut: the agent's reply was longer than Senate takes in one message]");
+    cut
+}
+
+fn status_body(status: &StatusPayload) -> String {
+    let mut body = format!("Task {}", status.state.as_str());
+    if let Some(phase) = &status.phase {
+        body.push_str(&format!(": {phase}"));
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_debounces_and_dedupes() {
+        let mut p = Progress::new(Duration::from_secs(3600));
+        assert_eq!(
+            p.due(&TaskState::Working, Some("reading")),
+            Some("reading".to_owned())
+        );
+        assert_eq!(p.due(&TaskState::Working, Some("reading")), None);
+        assert_eq!(p.due(&TaskState::Working, Some("writing")), None);
+        let mut p = Progress::new(Duration::ZERO);
+        assert!(p.due(&TaskState::Working, None).is_some());
+        assert_eq!(p.due(&TaskState::Working, None), None);
+        assert!(p.due(&TaskState::Working, Some("next")).is_some());
+    }
+
+    #[test]
+    fn artifacts_append_by_id() {
+        let mut p = Progress::new(Duration::ZERO);
+        let chunk = |id: &str, text: &str| Artifact {
+            artifact_id: id.into(),
+            parts: vec![crate::protocol::Part::text(text)],
+            ..Artifact::default()
+        };
+        p.artifact(chunk("a", "one"), false);
+        p.artifact(chunk("a", "two"), true);
+        p.artifact(chunk("b", "three"), false);
+        p.artifact(chunk("b", "four"), false);
+        assert_eq!(p.artifacts_text(), "one\n\ntwo\n\nfour");
+    }
+
+    #[test]
+    fn titles_and_caps() {
+        assert_eq!(title_of("\n  Plan a  route\nmore"), "Plan a route");
+        let long = "x".repeat(MAX_ANSWER_CHARS + 5);
+        assert!(cap(long).ends_with("one message]"));
+    }
+}
