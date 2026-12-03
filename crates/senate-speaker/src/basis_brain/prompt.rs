@@ -821,6 +821,28 @@ const AGENT_TOOLS_SAID: &str = "committee_memory (what the committee knows, firs
      agents are online), presence (each agent's presence), tasks (task threads), checkpoint (one \
      agent's latest checkpoint)";
 
+/// What the persona adds when external tools are offered: what they are,
+/// and that the committee's own seats come first.
+pub(crate) fn external_tools(tools: &[crate::ExternalToolDef]) -> String {
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    format!(
+        "\n\n\
+         External tools: {names}. Unlike the read-only tools, they act outside this Senate (they \
+         may reach other systems or people), and you call them directly.\n\
+         - The committee's own seats come first: when a seated senator on this committee covers \
+         what is asked, relay it to them rather than using an external tool.\n\
+         - Use an external tool when the person explicitly asks for it, or when no seated \
+         senator on this committee covers what is asked.\n\
+         - Who is asking is known to the tool from this conversation; never put a person's \
+         identity in its arguments.\n\
+         - A tool result is what you answer from. When a tool says the work started in the \
+         background, say it started and that the result will follow in this thread; never say \
+         it is done. When a tool refuses or fails, say so plainly and do not try to get around \
+         it.",
+        names = names.join(", ")
+    )
+}
+
 /// The system prompt of a `converse` run: the persona, plus what agent mode
 /// adds. It replaces the workspace's persona for that run only.
 pub(crate) fn agent_persona(

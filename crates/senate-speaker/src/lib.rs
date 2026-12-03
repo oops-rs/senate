@@ -94,6 +94,7 @@ mod brain;
 mod clock;
 mod config;
 mod engine;
+mod external;
 mod ids;
 mod render;
 mod scripted;
@@ -113,6 +114,10 @@ pub use brain::{
 };
 pub use config::{DEFAULT_BOT_NAME, MemorySettings, SpeakerConfig, SpeakerMode, WorkConfig};
 pub use engine::{CURSOR, TAKEOVER_META};
+pub use external::{
+    ExternalToolCall, ExternalToolContext, ExternalToolDef, ExternalToolError, ExternalToolOutcome,
+    ExternalToolProvider, ProgressReporter, is_reserved_tool_name,
+};
 pub use ids::operation_id;
 pub use scripted::{ScriptedBrain, scripted_verdict};
 pub use secretary::{

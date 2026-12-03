@@ -1,6 +1,7 @@
 //! In-memory conversations and ordered, confirmed agent plans.
 use super::*;
 use crate::brain::{AgentTurn, Conversation, Turn};
+use crate::external::{ExternalToolContext, ProgressReporter};
 
 pub(super) type Replies = HashMap<(CommitteeId, Seq), Vec<(String, String)>>;
 
@@ -154,10 +155,12 @@ impl Engine {
                 self.conversations.len() - 1
             }
         };
+        let tool_context = self.tool_context(chat, utterance.locale);
         let s = &mut self.conversations[index];
         let conversation = Conversation {
             utterance,
             turns: s.turns.clone(),
+            tool_context,
         };
         s.turns.push(Turn {
             speaker: chat.from.clone(),
@@ -468,10 +471,12 @@ impl Engine {
             });
             self.conversations.len() - 1
         });
+        let tool_context = self.unbound_tool_context(&mention, utterance.locale);
         let s = &mut self.conversations[i];
         let conversation = Conversation {
             utterance,
             turns: s.turns.clone(),
+            tool_context,
         };
         s.turns.push(Turn {
             speaker: mention.sender.clone(),
@@ -486,6 +491,76 @@ impl Engine {
             async move { brain.converse(conversation).await },
             move |turn| ThoughtKind::UnboundConversed { mention, turn },
         );
+    }
+
+    /// Who said `chat` and where, for an external tool in its turn: from
+    /// the event and the roster alone. A simulated chat names whoever
+    /// `senate chat send` was told to, so its sender counts as a guest.
+    fn tool_context(&self, chat: &Event, locale: Locale) -> ExternalToolContext {
+        let platform = chat.source.as_ref().map_or_else(
+            || self.surface.platform().to_owned(),
+            |s| s.platform.clone(),
+        );
+        let (principal_handle, platform_user_id) = if chat.is_simulated() {
+            (None, None)
+        } else {
+            self.caller(&chat.from, &platform)
+        };
+        ExternalToolContext {
+            committee: Some(chat.committee.clone()),
+            group_id: chat.source.as_ref().map(|s| s.group_id.clone()),
+            message_ref: chat.mirror.as_ref().map(|m| m.message_ref.clone()),
+            is_guest: principal_handle.is_none(),
+            principal_handle,
+            platform: Some(platform),
+            platform_user_id,
+            locale,
+            progress: self.progress_reporter(&chat.committee, chat.seq),
+        }
+    }
+
+    /// [`tool_context`](Self::tool_context) for a mention in a group bound
+    /// to no committee: no progress is shown there.
+    fn unbound_tool_context(
+        &self,
+        mention: &UnboundMention,
+        locale: Locale,
+    ) -> ExternalToolContext {
+        let (principal_handle, platform_user_id) = self.caller(&mention.sender, &mention.platform);
+        ExternalToolContext {
+            committee: None,
+            group_id: Some(mention.group_id.clone()),
+            message_ref: Some(mention.message_ref.clone()),
+            is_guest: principal_handle.is_none(),
+            principal_handle,
+            platform: Some(mention.platform.clone()),
+            platform_user_id,
+            locale,
+            progress: ProgressReporter::none(),
+        }
+    }
+
+    /// The roster handle of `sender` when it is a person here, and its
+    /// account on `platform` when that is certain: a guest's own id, or a
+    /// person's only account there.
+    fn caller(&self, sender: &Address, platform: &str) -> (Option<Name>, Option<String>) {
+        if let Some(guest) = sender.as_guest() {
+            let id = (guest.platform() == platform).then(|| guest.id().to_owned());
+            return (None, id);
+        }
+        let Some(principal) = sender
+            .as_senator()
+            .and_then(|s| self.roster.principal(s.name()))
+            .filter(|p| p.kind.is_person())
+        else {
+            return (None, None);
+        };
+        let mut accounts = principal.account_ids(platform);
+        let account = match (accounts.next(), accounts.next()) {
+            (Some(only), None) => Some(only.to_owned()),
+            _ => None,
+        };
+        (Some(principal.handle.clone()), account)
     }
 
     pub(super) fn ignores_unbound_reply(&self, mention: &UnboundMention) -> bool {
