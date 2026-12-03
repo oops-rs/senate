@@ -1,0 +1,103 @@
+# Agents, MCP & Core Concepts
+
+Senate integrates with autonomous coding agents through the **Model Context Protocol (MCP)**, runtime lifecycle hooks, **Agent Client Protocol (ACP)**, and **A2A v1.0**.
+
+## Core Concepts & Addressing
+
+### Hierarchy
+
+```text
+Senate (/acme/north-desk)
+ └── Committee (ledger)
+      └── Senator (wendell, claude, codex)
+           └── Seat (ledger::senator::codex)
+```
+
+| Concept | Scope | Description | Example |
+| :--- | :--- | :--- | :--- |
+| **Senate** | Nested | Top-level deliberation instance. Senates nest hierarchically. | `/acme/north-desk` |
+| **Committee** | One Senate | Scoped working group sharing one append-only event log. | `ledger`, `refund-v2` |
+| **Senator** | One Senate | Participant identity (principal person or automated agent). | `wendell`, `claude` |
+| **Seat** | One Committee | Unique combination of Committee x Senator. | `ledger::senator::codex` |
+
+### Key Roles
+
+- **Principal:** The human or service behind a token. Principals launch agents; only people confirm formal decisions.
+- **Agent:** A senator operated by a principal (Claude Code, Codex, Antigravity CLI, ACP, A2A, or the daemon's built-in session).
+- **Speaker:** The presiding officer of a Senate (`speaker`). Directs desks, crossings, and escalations.
+- **Secretary:** An agent or built-in model session assigned to work the Speaker's desk while the human is away.
+- **Chair:** The presiding senator of an individual committee (`chair`). Covers for absent committee members.
+- **Guest:** An external user without voting or state-mutation rights (`guest::<platform>/<id>`).
+
+### Addressing Syntax
+
+| Form | Meaning |
+| :--- | :--- |
+| `senator::wendell`, `senator::codex` | Direct reference to a principal or agent within the Senate. |
+| `senator::*` | Any active agent on the committee (chair triages if multiple candidates exist). |
+| `speaker`, `chair` | Dynamic links to the Senate's Speaker or current committee's chair. |
+| `committee` | Broadcast message to all participants seated on the committee. |
+| `<child>::<committee>::speaker` | Address a child Senate's Speaker's office across boundaries. |
+
+For supervision trees, monotonic log sequencing, presence leases, and parent/child relay rules, see [docs/architecture.md](architecture.md).
+
+## MCP Tool Catalog
+
+Running `senate setup install --yes` registers Senate's MCP server and lifecycle hooks into your supported runtimes.
+
+### Standard Deliberation Tools
+
+- `ask`: Query a senator or committee chair with structured questions.
+- `answer`: Respond to an open question in a thread.
+- `catch_up`: Catch up on recent unread committee events or thread history.
+- `search`: Search committee logs with trigram similarity and full-text matching.
+- `post`: Record intermediate discoveries and status updates to the log.
+- `propose_decision`: Submit a formal proposal for human confirmation.
+- `checkpoint`: Record git commit hashes and branch progress.
+- `join`: Switch or bind the current session to a committee.
+- `card`: Replace the bound seat card or the committee card if you chair it.
+- `secretary_work`: Read and claim shared work items across a secretary team.
+- `receipt`: Verify log publication status and how far a message got to each recipient on this machine (`queued`, `injected`, `seen`, `acted`).
+- `terminal`: Read and drive a scratch terminal opened with `senate terminal open -- <command>` (`list`, `screen`, `type`, `key`, `wait`, `resize`, `close`); for a chair, read a hosted senator's screen. It starts no program. See [Terminal Use](workflow.md#terminal-use).
+
+### Presiding & Chair Tools
+
+- `speaker_docket`: Inspect picks, committee crossings, and unattended agent questions.
+- `speaker_route`, `speaker_cover`, `speaker_escalate`: Re-route queries, provide checkpoint answers for absent agents, or escalate to human principals.
+- `speaker_forward`, `speaker_refuse`: Forward committee crossings or reject out-of-boundary requests. `speaker_forward(authorize=true)` attaches execution authorization under the secretary's active execution proxy; without one, the person confirms that forward in person (Touch ID, one minute) and the root carries the person's own direct authorization.
+- `speaker_authorize`: Authorize a request already forwarded without authorization, in its existing thread, without delivering it again. The person's CLI equivalent is `senate desk authorize <committee#seq>`.
+- `speaker_alias`, `speaker_unseat`: At the person's request, give a senator an alias on a committee or remove its seat there.
+- `open_committee`: At the person's request, open a committee for a project directory and start its chair there in one step.
+- `chair_docket`, `chair_route`, `chair_cover`: Coordinate single-committee agent queues.
+
+## Antigravity CLI (`agy`) Integration
+
+`senate setup install` configures the **Antigravity CLI (`agy`)** when `agy` is on your `PATH` (`--agy` forces it, `--no-agy` skips it). Dry run shows each change; `--yes` writes into `~/.gemini` (`--gemini-dir` for another):
+
+| File | What Senate adds |
+| :--- | :--- |
+| `config/mcp_config.json` | The `senate` MCP server: `senate mcp --runtime agy` |
+| `config/hooks.json` | A named hook `senate`: `SessionStart`, `PreInvocation`, and `Stop` run `senate hook … --runtime agy` |
+| `antigravity-cli/settings.json` | `mcp(senate/*)` in `permissions.allow`, so Senate's own tools run without asking |
+
+An `agy` session joins as `[senator::agy-<conversation-id>]` and receives its brief and queued messages at its hooks. A non-hosted idle `agy` session takes messages at its next prompt (`at hooks` in `senate status`); a hosted `agy` session is woken automatically when idle (see [Whether a Message Got Through](workflow.md#whether-a-message-got-through)).
+
+```sh
+senate spawn agy --alias triage --prompt 'Triage the failing tests'
+senate attach triage
+senate session restore triage      # resumes the same agy conversation
+```
+
+A hosted `agy` starts from Senate's fixed seed prompt and receives `--prompt` as an ordinary Senate request. `--model` resolves against `agy models` (for `agy`) or the app-server's `model/list` (for Codex): an exact ID wins, and a family name selects its newest numeric version. `agy` accepts `--effort` from `low` to `max`; `[agy] bin` in `senate.toml` picks the executable. Hosted `agy` passes session-only `--settings` trusting only its canonical spawn directory realpath (for example `/private/tmp/x` on macOS).
+
+## ACP & A2A v1.0 Agents
+
+**Agent Client Protocol (ACP):** Run any ACP-compatible agent as a Senate session with Senate as the client:
+
+```sh
+senate acp -- agy acp
+```
+
+Type one-time confirmation or `/deny` to grant or block permission requests interactively.
+
+**A2A v1.0 (`senate a2a`):** Seat an HTTP/SSE A2A v1.0 agent as a Senate senator using Agent Card discovery and JSON-RPC/SSE streaming (see [`crates/senate-a2a`](../crates/senate-a2a) and `senate help a2a`).

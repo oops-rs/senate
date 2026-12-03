@@ -176,7 +176,7 @@ locally and holds the same single-viewer slot used by local attach. Terminal
 content can leave an opted-in machine for its paired device over TLS.
 Transcripts, prompt approvals, agent hooks and lifecycle operations retain
 their existing machine-local path. No data is copied into the parent Senate
-for remote access. See [Remote machines](../README.md#remote-machines).
+for remote access. See [Remote machines](remote-machines.md).
 
 ## Roles
 

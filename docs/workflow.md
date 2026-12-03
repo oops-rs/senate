@@ -1,0 +1,366 @@
+# Workflow & CLI Guide
+
+This guide covers everyday Senate usage: speaking with agents, workspace bindings, hosted sessions, scratch terminals, the default secretary, archiving, cleanup, delivery tracking, launch profiles, stats, simulated chat, and troubleshooting.
+
+## Speaking with Agents and Inspecting Threads
+
+Speak directly to your agents, ask questions, leave notes, and monitor deliberative threads without manual polling or token friction:
+
+```sh
+# Ask whichever agent is active on the current committee (waits for answer)
+senate ask '*' "Which header carries the idempotency key?" --wait
+
+# Ask a specific agent directly (returns immediately)
+senate ask claude "Where is the retry limit set?"
+
+# Leave a persistent note (no reply expected)
+senate tell codex "The retry limit is set to 3 for now."
+
+# Reply to an ongoing thread
+senate reply 12 "No: I meant the webhook retry backoff."
+
+# View the full transcript of a thread
+senate thread 12
+
+# Check unhandled threads waiting on humans or agents
+senate inbox
+senate inbox --all
+```
+
+Each command works on the committee this directory is bound to, or the one named with `--committee`. Outside a bound worktree, `ask`, `tell`, and `request` to an alias that exists on exactly one committee go to that committee, and say so on stderr (`on committee refund (where rev is an alias)`); the commands they suggest then carry `--committee`. Otherwise the error lists the committees to choose from.
+
+On a terminal, `senate thread` and `senate inbox --follow` lay message bodies out as Markdown, wrapped to the window (in colour unless `NO_COLOR` is set or `TERM=dumb`), and print times in the local zone, naming it once (`local times (UTC+01:00)`). Piped, they print the text exactly as written, with every time in UTC.
+
+## Zero-Pollution Workspace Management
+
+Senate keeps your repositories clean:
+
+| Path | Purpose |
+| :--- | :--- |
+| `~/.senate` (`$SENATE_HOME`) | Stores `senate.toml`, `state.db`, hosted logs (`senates/`), and saved branch caches (`branches/`). |
+| `<worktree>/.senate/` | Untracked directory holding `committee`, optional `agent`, and agent notes (`PROGRESS.md`, `DECISIONS.md`, `OPEN.md`). |
+
+```sh
+# Bind this worktree to a committee (writes .senate/committee)
+senate join refund-v2
+
+# Automatic committee derivation based on origin repository and branch
+senate join
+
+# Offer sessions started here the alias reviewer (and give it to this one)
+senate join --alias reviewer
+
+# Inspect current binding, agent role, and branch context
+senate where
+
+# List all saved branch states across your machine
+senate where --all
+
+# Clean up stale session logs and deleted branch caches
+senate setup clean --yes
+```
+
+- **Branch swapping without git hooks:** Senate saves branch notes into `~/.senate/branches/<repo>/<branch>/`. When you run `git switch`, Senate automatically swaps `.senate/` to match the target branch at the next command or hook execution. Nothing is ever added to `.git` or committed to your repo.
+- **Branch prefix default:** Branches Senate reads and writes are named `<branch_prefix>/<committee>/<person>` (and `<branch_prefix>/<committee>/speaker-<n>` for work runs). The default `branch_prefix` is `senate` (previously `feature`). If your branches follow `feature/<committee>/<person>`, set `branch_prefix = "feature"` in `senate.toml` and under `[speaker.work]` in `senated.toml`.
+
+## Session Aliases & TUI Approvals
+
+Use a short role alias for each coding session. Hosted sessions without an explicit alias get a name such as `claude1` or `codex2`. Older sessions without an alias display the runtime and the first eight hex digits of their ID. When an alias names different senators, Senate displays it as `committee::alias`. Use `-v` to display complete IDs, which commands also accept.
+
+```sh
+# Inside a coding session (or via MCP join): name this session reviewer
+senate senator alias reviewer
+
+# Rename an existing senator by its current alias or full senator ID
+senate alias reviewer docs
+senate alias <senator-id> docs --committee refund-v2
+
+# List active senators by committee (add --all for inactive senators)
+senate senator list
+
+# Remove one; nous::main names the alias on one committee
+senate senator unalias nous::main
+
+# Say what a session does on its committee
+senate senator duty "reviews the server crate"
+
+# Attach to an unattended session's interactive approval prompt
+# (an alias on several committees lists them; name one as committee::alias):
+senate attach reviewer
+```
+
+## Hosted Sessions
+
+Senate can run coding agents in terminals it owns, so they keep working when no one has them open:
+
+```sh
+senate committees                                 # chairs, active members and pending threads
+senate status --all                               # include inactive entries
+senate spawn claude --alias reviewer              # seat a member on this committee
+senate spawn codex --chair --alias lead --attach  # appoint the chair and open its terminal
+senate spawn claude --dir ../ledger               # on the committee bound in ../ledger
+senate spawn claude --secretary --alias desk      # add a Speaker's desk secretary
+senate attach reviewer                            # restore or resume as needed (Ctrl-] detaches)
+senate session find reviewer                      # which panel holds it? its terminal rings and flashes
+senate attach ledger::chair                       # open the current chair's hosted session
+senate session list                               # active hosted sessions, activity and waiting counts
+senate session list --all                         # include stopped and paused sessions
+senate session history --committee project        # past sessions
+senate session history --search "build error"     # search local conversations
+senate session show <session-id>                  # read one past conversation
+senate session watch                              # read-only grid of terminals without an interactive viewer
+senate session watch --all                        # include attached, paused and stopped sessions
+senate session watch --committee ibot             # only that committee's sessions (repeat for several)
+senate session approve reviewer                   # answer its permission prompt (--always, --deny)
+senate session approve --once                     # the one prompt waiting, whoever's it is
+senate session stop reviewer                      # end its terminal...
+senate session restore reviewer                   # ...and reopen it later (add --attach to enter)
+senate session pause --all                        # checkpoint, then stop each one...
+senate session resume --all                       # ...and bring them back where they were
+senate session replace reviewer                   # a fresh session takes the seat
+senate senator chair main --committee ibot        # make an existing senator the chair
+```
+
+In `senate session watch`, `/` or `Ctrl-P` opens a finder over every session (`committee::alias · runtime · model · state`, the chair marked): type to narrow it fzf-style, `Ctrl-N`/`P` or `Ctrl-J`/`K` to move, `Enter` to attach, `Tab` to show its tile, `Esc` to close. The grid takes vim keys: `hjkl` with a count (`3j`), `gg`/`G` (`5G` for the fifth), `H`/`L` or `[`/`]` for pages, `n`/`N` for the next match of the last find, `o` or `Enter` to attach, `?` for the keys. Nothing typed in the grid or the finder reaches a session; the same keys work for `--machine`.
+
+Session commands accept `<committee>::chair` for that committee's current chair, and `chair` for the committee shown by `senate where` in this directory. `secretary` selects a hosted agent working at the Speaker's desk (also `<committee>::secretary`, or qualified with the Senate path). `speaker` selects the Speaker when an agent holds the office. For a role on a paired machine, use `senate attach --machine <machine> <committee>::chair`. On the local machine, interactive attach can reopen a stopped role holder's session.
+
+`senate spawn` seats the session on `--committee` when given, else on the committee bound in `--dir`, else on this directory's; when `--dir` binds none, it says on stderr which committee it used.
+
+A senator is active while present online or while its hosted terminal is running. `senate committees` shows every committee, even without active members. The pending column counts the open threads in your inbox for that committee. Only the Speaker's office can appoint a chair or desk secretary through `senate spawn`.
+
+While a terminal is attached, its title is the session's name (the agent's own title changes are kept from it), and it is restored when you detach. A second `senate attach` of the same session is refused, naming the terminal that holds it (its device and when someone last typed there) and offering `--read-only`; that terminal rings and flashes `"Senate: this terminal"` in its title for a few seconds, as `senate session find` makes it do. Only the viewer's own title and bell are touched, never the agent's screen or input.
+
+`senate session pause` sends each session a Senate note asking it to finish its current step and write a checkpoint. It waits up to 90 s for the checkpoint (`--timeout` changes that), or until the session has been quiet for 10 s after writing it. Then it stops the terminal and records the session as paused. A session someone typed into in the last 5 minutes is skipped unless you pass `--force`. `--dry-run` lists what would be paused. `senate session resume` restores each paused session into the same conversation and points it at its last checkpoint. A session you stopped on purpose is never resumed. In `senate.toml`, `pause_on_shutdown = true` pauses every session when the service stops (90 s at most), and `resume_on_start = true` resumes them when it starts again (both off by default).
+
+`senate session replace` starts a new session of the same runtime in the same directory and committee. Once connected, it hands over the old seat's alias, duty, place among the desk workers, the chair (if the old seat held it), and its open questions and requests, then stops and unseats the old session. It reports each step; if one fails, running the command again resumes from that step.
+
+`senate session approve` answers the permission prompt waiting in a hosted terminal without attaching: allow once (default), `--always` (stop asking for the same thing this session), or `--deny`. Without a name it answers the one session with a prompt waiting, only when the answer is given (`--once`, `--always`, or `--deny`). Codex is answered through its app-server; for Claude Code the host checks that its screen shows the permission dialog and types the chosen option. A choice Senate only saw on the screen is not answered this way: attach to it. Each answer is noted in the committee log. The daemon refuses the request from inside a coding session's process tree, so an agent cannot approve its own prompts or another's.
+
+## Terminal Use
+
+An agent that has to drive something interactive (a REPL, debugger, installer, or TUI under test) opens a *scratch terminal* and works it through its `terminal` tool, or through the same CLI commands:
+
+```sh
+id=$(senate terminal open -- python3 -i)   # run a program; prints the terminal's id
+senate terminal wait $id --text '>>>'      # until the screen shows it (no polling)
+senate terminal type $id 'print(6 * 7)'    # typed as written; a line end is Enter
+senate terminal key $id enter              # named keys: down down enter, ctrl-c, esc, f5
+senate terminal screen $id                 # the screen as text, with size and cursor
+senate terminal wait $id --still 500       # until nothing was written for 500 ms
+senate terminal resize $id 40 120
+senate terminal close $id
+senate terminal list                       # yours; every one, from your own terminal
+senate terminal attach $id                 # a person takes it over (Ctrl-] detaches)
+senate terminal attach $id --read-only     # ...or only looks
+senate terminal screen --of reviewer       # a hosted session's screen (its chair, or you)
+```
+
+`open` takes `--rows`, `--cols`, and `--cwd` before the `--`. `type`, `key`, and `resize` print the screen once it settles; `wait` without `--text` or `--still` waits until the screen changes, returns at once when the program exits, and fails when `--timeout` (30 s default, 300 s max) runs out. A program that exits keeps its last screen until closed. `--json` prints JSON, and `--session <id>` names the coding session where the shell's environment does not.
+
+**Opening is a shell command, and only a shell command.** The MCP `terminal` tool has every action except `open`, and Senate's daemon starts no program for anyone. The process that runs `senate terminal open` starts the terminal's host itself, so the program inherits that shell command's environment, working directory, sandbox, and runtime approval. The host leaves the opening command's session so the terminal outlives that command while keeping its sandbox.
+
+Daemon-enforced rules for scratch terminals:
+
+- Owned strictly by the coding session that opened it; every other session is told there is no such terminal.
+- At most four per session; closed when the session ends or is found dead.
+- Not a senator: no seat, no hooks, no approval relay; person-only requests inside it are refused.
+- From your own terminal you see, read, close, and attach to all of them. While you are attached, the owner's `type`, `key`, and `resize` are refused.
+- **No agent types into another session.** Only reading is offered across sessions: a committee's chair may read a hosted senator's screen on its own committee (`senate terminal screen --of <alias>` or MCP `terminal` with `action: screen` and `session`), returned marked as untrusted text.
+
+## The Default Secretary
+
+Each machine has one default secretary: a coding agent on the Speaker's desk, `office::secretary`, working in `$SENATE_HOME/secretary`. Ask it for Senate work in plain words:
+
+```sh
+senate secretary ask 'Open a committee for the refund bug in ~/dev/shop, chair main'
+senate secretary ask 'Carry the logging change to ~/dev/api and ~/dev/web'
+senate thread 12 --committee office   # its answer
+```
+
+The first `ask` starts it, using `[local] secretary_profile` when set, else the first of Claude Code, Codex, and agy configured on this machine at its default model. A paused secretary is resumed and one whose terminal ended is restored by the next `ask`; one stopped on purpose (`senate session stop`) requires `senate session restore office::secretary`. Only you can start it (`ask` from inside a coding session is refused).
+
+Asked to carry work across projects, it opens one committee per project with `open_committee`, starting each chair in the named directory with a self-contained brief, records a work item per committee (`senate secretary work list`), tells you their names, and follows up through the chairs. `senate setup doctor` shows its state.
+
+## Archiving Committees
+
+A committee that has served its purpose can be archived. Nothing is deleted: archiving is an event in the committee's own log, and unarchiving undoes it.
+
+```sh
+senate committees archive api-test sim-relay   # lists what is hidden, asks once
+senate committees --archived                   # the archived ones
+senate committees unarchive api-test           # back again
+```
+
+An archived committee is hidden from `senate committees`, the app roster, completion, and the sidebar. It rejects new threads, seats, spawns, or agent connections, while open threads may still be answered and closed and its log, memory, and search stay readable. Archiving is refused while a hosted session on it runs or any agent is connected to it. Only the Speaker in person (outside any coding session's process tree) may archive or unarchive.
+
+## Cleaning Up
+
+`senate cleanup` removes leftover seats, aliases, queued messages, stopped terminals, and dead threads in one go:
+
+```sh
+senate cleanup --dry-run                        # the plan, by committee; changes nothing
+senate cleanup                                  # show the plan, ask once, apply
+senate cleanup --committee api-test             # one committee only (repeat for several)
+senate cleanup --older-than 2d                  # also archive threads quiet for two days
+senate cleanup --keep nous::main                # never touch that senator
+senate cleanup --ended-for 0s --include-roles   # every dead senator, chairs too
+```
+
+A senator is **dead** when it is a coding session's own identity (`claude-…`, `codex-…`, `agy-…`, `acp-…`) that you run, none of its sessions is live or paused on any committee, no terminal runs, the server does not see it connected, and its last activity is older than `--ended-for` (default 1 hour). A dead chair or secretary is only included with `--include-roles` (members go first).
+
+Archived open threads record their cause in `meta.cleanup`:
+
+| Cause | The thread |
+| :--- | :--- |
+| `session_ended` | A permission notice whose session is gone. |
+| `addressee_gone` | A question or request waiting on senators who are all gone. |
+| `all_gone` | Whoever asked and everyone asked are gone. |
+| `stale` | With `--older-than`: nothing was said in it for that long. |
+
+**Nothing is deleted.** Everything stays readable and searchable; forgotten sessions stay in `senate session history` / `show` whenever they have a transcript. Applying takes one authentication for the whole plan (valid for 15 minutes; changed items are skipped). Only you can run it (refused inside a coding session's process tree).
+
+`senate setup clean` is the local-files half: expired saved branch copies and local records.
+
+## Whether a Message Got Through
+
+Senate tracks message delivery uniformly across runtimes:
+
+| State | What it rests on |
+| :--- | :--- |
+| `queued` | Waiting in Senate for a session or its next hook. |
+| `injected` | Accepted by the runtime (Claude Code inbox, Codex app-server, or hook reply). |
+| `seen` | Present in the session's conversation record (Claude transcript, Codex rollout, agy store) or read via `catch_up`. |
+| `acted` | The agent wrote in that thread afterwards. |
+
+The `receipt` tool reports this state per recipient on this machine. `senate session list` shows each hosted session's `ACTIVITY` (`active`, `idle`, `prompt`, `not responding`) and `WAITING` count/age.
+
+When something waits unseen for an idle hosted session, its host types `[senate] new messages` + Enter into its terminal (for Claude Code and Codex, push comes first and the line follows only if still unseen 45 s later). It never types onto an unsent human line, into a prompt/choice, or within 10 s of human typing or TUI output. A session is woken at most three times (a minute apart) without answering; if still stuck, Senate posts a single note in the thread to the sender and committee chair (or Speaker if the chair is stuck), and a follow-up when it gets through.
+
+## Where Each Command Lives
+
+Top-level daily commands: `status` (bare `senate`), `committees`, `inbox`, `thread`, `memory`, `stats`, `ask`, `tell`, `request`, `reply`, `take`, `join`, `leave`, `where`, `profiles`, `spawn`, `acp`, `a2a`, `attach`, `alias`, `cleanup`, `update`.
+
+| Group | Commands |
+| :--- | :--- |
+| `senate session` | `list` · `watch` · `find` · `approve` · `stop` · `restore` · `pause` · `resume` · `replace` · `history` · `show` · `rebind` · `prune` |
+| `senate terminal` | `open -- <command>` · `list` · `screen` · `type` · `key` · `wait` · `resize` · `close` · `attach` |
+| `senate senator` | `list` · `alias` · `unalias` · `chair` · `seat` · `unseat` · `duty` |
+| `senate desk` | `list` · `show <item>` · `answer <item> <text>` · `authorize <item>` · `close <item> [--reason]` · `forward <item>` · `refuse <item> <reason>` |
+| `senate secretary` | `ask` · `list` · `appoint` · `dismiss` · `work list\|show\|create\|assign` · `desk` · `desk set` |
+| `senate observe` | `token create\|list\|revoke` · `line publish\|withdraw` · `record` · `replay` |
+| `senate card` | `set --file <path\|->` · `clear` |
+| `senate open` | `<link-or-route>` (`committee/senate`, `thread/senate/42`, `session/senate::claude`, `desk`, `inbox`, or `senate://open/v1/…`) · `--print` |
+| `senate chat` | `send` · `thread` |
+| `senate conference` | Convene and run cross-committee multi-party conferences |
+| `senate setup` | `init` · `install` · `completions <zsh\|bash\|fish>` · `service install\|uninstall\|status` · `remote` · `guard` · `doctor` · `clean` |
+
+`spawn`, `session restore`, and `session replace` accept `--attach` (`-a`). Without a name, `attach` offers running, paused, and stopped hosted sessions. `attach --read-only` opens a running terminal for watching only.
+
+## Launch Profiles
+
+Save named launch settings in `~/.senate/senate.toml`:
+
+```toml
+[profiles.review]
+runtime = "codex"
+model = "gpt-6.2-astra"
+effort = "high"
+note = "Use for independent diff review."
+
+[profiles.quick]
+runtime = "codex"
+model = "gpt-6.2-sol"
+speed = "ultrafast"
+note = "Use for short, latency-sensitive checks."
+```
+
+Run `senate profiles` to list configured profiles (or call MCP `launch_profiles`). The daemon reads profiles on every list/launch, so edits apply immediately without a restart.
+
+```sh
+senate spawn --profile review --committee refund-v2
+senate spawn codex --profile review --alias second-review --effort xhigh
+senate spawn codex --speed fast
+```
+
+`model`, `effort`, and `speed` are optional. `speed` is Codex's service tier (`fast`, `ultrafast`, `flex`, or `default`; only Codex accepts `speed`). Explicit `--model`, `--effort`, and `--speed` override profile values, and `session restore` / `session replace` preserve the recorded values unless overridden. If `--alias` is omitted, Senate uses the profile name.
+
+## Personal Activity Statistics & Observe
+
+```sh
+# Daily local activity across committees and runtimes
+senate stats --since 14d
+senate stats --since 14d --json
+
+# Scoped read-only Observe tokens for local scenes
+senate observe token create --name my-scene --committees senate
+senate observe token list
+senate observe token revoke <token-id>
+
+# Profile or bound seat card
+senate card set --file my-card.json
+senate card clear
+```
+
+`senate stats` sums active intervals within turns (discarding gaps over 5 minutes, splitting at local midnight) from the local history index and readable committee logs. For Observe details and scene bundles, see [docs/observe.md](observe.md) and [docs/observe/build-your-own-scene.md](observe/build-your-own-scene.md).
+
+## Simulated Chat
+
+`senate chat send` injects a message into a bound group at the chat gateway so the Speaker interprets, relays, and answers it as a real message. `senate chat thread` reads the conversation back:
+
+```sh
+# Ask through the Speaker; prints the message's ref (sim:…)
+ref=$(senate chat send --committee refund-v2 "ask bob's agent how long refunds take")
+
+# Wait for the Speaker's acknowledgement, then for the next thing it posts
+senate chat thread "$ref" --wait
+senate chat thread "$ref" --wait --since 2 --json | jq -r '.entries[-1].text'
+
+# Answer in the same thread
+senate chat send --committee refund-v2 --in "$ref" "yes, record that"
+
+# Script two people agreeing, to see the Speaker propose a decision
+ref=$(senate chat send --committee refund-v2 --ambient --as alice "cap refund retries at three?")
+senate chat send --committee refund-v2 --ambient --as bob --in "$ref" "agreed, three"
+senate chat thread "$ref" --wait
+```
+
+Simulated messages stay in the log only by default (`--live` posts into the real bound group, marked *(simulated by you)*), are marked `source = simulated` with `simulated_by`, and are never mixed with real messages for agreement detection. Only a person (or the Speaker's office with `--office`) may simulate a roster member; agents and guests are refused. See `crates/senate-e2e/tests/suite/chat_sim.rs`.
+
+## Troubleshooting
+
+`locale` in `senate.toml` (`en` or `zh`) is read when the daemon starts (`senate setup service install --yes` restarts the service after changing it).
+
+When something does not arrive or a session sits idle, start with:
+
+```sh
+senate setup doctor          # check this machine; each problem with its fix
+senate setup doctor --json   # JSON output: {checks: [...], summary}
+```
+
+| Check | Fails or warns when | Fix |
+| :--- | :--- | :--- |
+| `service.file`, `service.running` | Service file is stale or service is not running (e.g. `OS_REASON_CODESIGNING`) | `senate setup service install --yes` |
+| `service.binary` | Copy in `~/.senate/bin` is older than installed `senated` | `senate setup service install --yes` |
+| `service.program.*` | Daemon cannot find `claude`, `codex`, or `agy` on service `PATH`, or points to a Windows program in WSL | `senate setup service install --yes` |
+| `install.*` | Runtime is not registered as `setup install` expects | `senate setup install --yes` |
+| `install.codex.approval`, `install.agy.grant` | Missing auto-approval for `senate` MCP tools | `senate setup install --yes` |
+| `leftovers.*` | Another bridge or old Senate still has hooks or MCP registered | Remove via `claude mcp remove` / `codex mcp remove` or edit named hook file |
+| `daemon`, `daemon.version` | Daemon is down or runs a different version than `senate` | `senate setup service install --yes` |
+| `codex.app_server` | Codex app-server does not answer | `codex app-server daemon bootstrap` |
+| `sessions.git.*` | Hosted Codex worktree's shared `.git` is outside `workspace-write` sandbox | Add path to `[sandbox_workspace_write] writable_roots` as shown |
+| `sessions.*` | Orphan hosted terminals (`senate session prune`), or waiting permission prompt / screen choice (`senate attach <name>`) | As shown |
+| `uplink.*` | Parent Senate unreachable, refused registration, or runs a newer minor release | `senate update` or `cargo install senate senated` |
+| `senate.*` | Local Senate unreachable, log epoch mismatch, or cursor ahead of log | `senate setup service install --yes` |
+| `bindings.*` | Saved worktree bindings expired (`senate setup clean --yes`) or committee has no messages | As shown |
+| `wsl.*` | systemd or linger is off, or service `PATH` includes `/mnt/<drive>` | As shown |
+| `model` (server doctor) | Model tier fails self-check, triage deadline too short, or no model configured | Check endpoint/key/tool support or adjust `triage_deadline_secs` |
+
+For servers, run `senated doctor --config senated.toml [--json] [--no-model]` to verify config, read-only log health, listener, `[chat_gateway]`, and Speaker models.
+
+### Terminal Keys, Colors & History Index
+
+- **Shift+Enter:** Works when the terminal sends a distinct modified Enter (e.g., Ghostty, Kitty). In Apple Terminal, use `Ctrl+J` for a newline (Claude Code and agy also accept trailing `\` + Enter).
+- **Colors:** Attached terminals supply fresh palette queries; headless sessions use the system palette.
+- **History & Search:** `senate session history` builds a rebuildable SQLite index in `$SENATE_HOME/history/session-search.sqlite` from runtime transcripts (source of truth). To rebuild it, stop the daemon, remove `history/session-search.sqlite` and its sidecars, and restart.
+- **Changing conversations inside a hosted terminal:** A verified Claude or agy context switch follows the new conversation while keeping the terminal's seat. For a legacy split agy registration, run `senate session rebind <old-senator-or-host-id> --to <new-senator>`. For hosted Codex (shared app-server), exit the terminal and run `senate session restore` to return to the registered thread.
