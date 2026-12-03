@@ -545,11 +545,12 @@ fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
                     .map(|health| health.started_by.as_str())
             })
             .collect();
+        let versions = versions.into_iter().collect::<Vec<_>>().join(", ");
         checks.push(Check::warn(
             "sessions.outdated_hosts",
-            format!(
-                "{outdated} running host(s) need restart to be protected (started by {})",
-                versions.into_iter().collect::<Vec<_>>().join(", ")
+            l.pick(
+                format!("{outdated} 个运行中的宿主终端需要重启以获得保护（由 {versions} 启动）"),
+                format!("{outdated} running host(s) need restart to be protected (started by {versions})"),
             ),
             Some("senate session restart --all-outdated"),
         ));
@@ -561,8 +562,14 @@ fn session_checks(sessions: &SessionsReply, l: Locale) -> Vec<Check> {
     }) {
         checks.push(Check::warn(
             format!("sessions.daemon_identity.{}", row.session_id),
-            format!("{} has not verified the current daemon", row.label()),
-            Some("Check the daemon installation and save work before restarting the host"),
+            l.pick(
+                format!("{} 尚未验证当前守护进程", row.label()),
+                format!("{} has not verified the current daemon", row.label()),
+            ),
+            Some(l.pick(
+                "请检查守护进程安装并先保存工作，再重启宿主终端",
+                "Check the daemon installation and save work before restarting the host",
+            )),
         ));
     }
     if !sessions.orphans.is_empty() {

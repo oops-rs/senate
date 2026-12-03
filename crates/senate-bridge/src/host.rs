@@ -81,7 +81,7 @@ use crate::paths::SOCKET_PATH_LIMIT;
 use crate::paths::{HOME_ENV, Paths};
 
 use emulation::{Colors, Emulation, Scheme};
-pub use picker::{Choice, pick, pick_session};
+pub use picker::{Choice, pick, pick_in, pick_session};
 pub use terminal::{Busy, attach};
 pub(crate) use terminal::{attach_local, attach_remote};
 

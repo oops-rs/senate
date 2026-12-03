@@ -8,11 +8,12 @@ use anyhow::{Context, ensure};
 use clap::Subcommand;
 use clap_complete::engine::CompletionCandidate;
 
+use crate::BridgeConfig;
 use crate::host::{self, view::Session};
 use crate::ipc::Request;
 use crate::paths::Paths;
 use crate::remote::{self, CandidateDetails, Client, Control, Device, Row, Scopes};
-use senate_core::{Name, SenatorName};
+use senate_core::{Locale, Name, SenatorName};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
@@ -116,13 +117,23 @@ fn local<T: serde::de::DeserializeOwned>(
 
 pub(super) fn run(command: Command) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
     let rt = super::runtime(false)?;
     match command {
         Command::InstallHelper { artifact } => {
             if cfg!(windows) {
                 anyhow::bail!(
-                    "Windows uses a user-owned remote authority store under {}; no administrator helper is needed.",
-                    remote::authority::store_dir(&paths).display()
+                    "{}",
+                    locale.pick(
+                        format!(
+                            "Windows 在 {} 下使用用户自有的远程授权存储；无需安装管理员助手。",
+                            remote::authority::store_dir(&paths).display()
+                        ),
+                        format!(
+                            "Windows uses a user-owned remote authority store under {}; no administrator helper is needed.",
+                            remote::authority::store_dir(&paths).display()
+                        ),
+                    )
                 );
             }
             use sha2::{Digest, Sha256};
@@ -139,9 +150,21 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             );
             let digest = hex::encode(Sha256::digest(std::fs::read(&artifact)?));
             println!(
-                "Source SHA-256 {digest}. Use the checksum from a trusted release channel as your reference."
+                "{}",
+                locale.pick(
+                    format!("源文件 SHA-256：{digest}。请与受信任发布渠道的校验和核对。"),
+                    format!(
+                        "Source SHA-256 {digest}. Use the checksum from a trusted release channel as your reference."
+                    ),
+                )
             );
-            println!("Run these commands in your native target terminal:");
+            println!(
+                "{}",
+                locale.pick(
+                    "请在目标机器的本地终端中运行以下命令：",
+                    "Run these commands in your native target terminal:",
+                )
+            );
             if cfg!(target_os = "macos") {
                 println!(
                     "sudo -k /usr/bin/stat -f '%N %Su %Sp' / /usr /usr/local /usr/local/libexec"
@@ -152,7 +175,11 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 );
             }
             println!(
-                "Check that every existing directory is root-owned and has no group or other write access."
+                "{}",
+                locale.pick(
+                    "请确认以上每个已存在的目录均归 root 所有，且没有同组或其他用户写权限。",
+                    "Check that every existing directory is root-owned and has no group or other write access.",
+                )
             );
             println!(
                 "sudo -k /usr/bin/install -d -o root -m 0755 /usr/local/libexec {}",
@@ -188,7 +215,11 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 );
             }
             println!(
-                "Stop here unless the staged SHA-256 matches the independently obtained reference."
+                "{}",
+                locale.pick(
+                    "如果暂存文件的 SHA-256 与独立获取的参考值不一致，请在此停止。",
+                    "Stop here unless the staged SHA-256 matches the independently obtained reference.",
+                )
             );
             println!(
                 r#"sudo -k /usr/bin/install -m 0440 /dev/null "${{stage:?create the root staging directory first}}/sudoers""#
@@ -203,7 +234,11 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             );
             println!("sudo -k /usr/sbin/visudo -c");
             println!(
-                "Verify the parsed configuration lists /etc/sudoers.d/99-senate-remote-admin before activating the helper."
+                "{}",
+                locale.pick(
+                    "在启用助手前，请确认解析出的配置包含 /etc/sudoers.d/99-senate-remote-admin。",
+                    "Verify the parsed configuration lists /etc/sudoers.d/99-senate-remote-admin before activating the helper.",
+                )
             );
             println!(
                 r#"sudo -k /bin/mv -f "${{stage:?create the root staging directory first}}/senate-remote-admin" {}"#,
@@ -213,7 +248,7 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             println!(r#"sudo -k /bin/rmdir "${{stage:?create the root staging directory first}}""#);
         }
         Command::Status => {
-            for line in status_lines(&paths, cfg!(windows)) {
+            for line in status_lines_in(&paths, cfg!(windows), locale) {
                 println!("{line}");
             }
         }
@@ -224,15 +259,28 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 validate_admin_argument(Some(&request))?;
                 remote::authorize_user(&paths, &["enable".into(), request])?;
                 println!(
-                    "Set [remote] experimental = true in {} and restart the daemon.",
-                    paths.config().display()
+                    "{}",
+                    locale.pick(
+                        format!(
+                            "请在 {} 中设置 [remote] experimental = true 并重启守护进程。",
+                            paths.config().display()
+                        ),
+                        format!(
+                            "Set [remote] experimental = true in {} and restart the daemon.",
+                            paths.config().display()
+                        ),
+                    )
                 );
             }
             #[cfg(not(windows))]
             {
                 print_admin("enable", Some(&request))?;
                 println!(
-                    "Set [remote] experimental = true and restart the daemon after authorization."
+                    "{}",
+                    locale.pick(
+                        "授权完成后，请设置 [remote] experimental = true 并重启守护进程。",
+                        "Set [remote] experimental = true and restart the daemon after authorization.",
+                    )
                 );
             }
         }
@@ -282,10 +330,22 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                     valid_secs,
                 },
             )?;
-            println!("Pairing code, valid for two minutes:\n{code}");
+            println!(
+                "{}\n{code}",
+                locale.pick(
+                    "配对码（两分钟内有效）：",
+                    "Pairing code, valid for two minutes:"
+                )
+            );
             if qr {
                 println!("{}", qr_code(&format!("{}{code}", remote::PAIRING_LINK))?);
-                println!("Scan it with the device's camera, or paste the code in the Senate app.");
+                println!(
+                    "{}",
+                    locale.pick(
+                        "用设备相机扫描二维码，或在 Senate 应用中粘贴配对码。",
+                        "Scan it with the device's camera, or paste the code in the Senate app.",
+                    )
+                );
             }
             let candidate = rt.block_on(async {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -300,16 +360,32 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                     if let Some(candidate) = pending {
                         break Ok::<_, anyhow::Error>(candidate);
                     }
-                    ensure!(tokio::time::Instant::now() < deadline, "pairing expired");
+                    ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "{}",
+                        locale.pick("配对已过期", "pairing expired")
+                    );
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
             })?;
             println!(
-                "Candidate {} · key {} · {} · valid {}s",
-                candidate.name,
-                candidate.key_prefix,
-                candidate.scopes.describe(),
-                candidate.valid_secs
+                "{}",
+                locale.pick(
+                    format!(
+                        "候选设备 {} · 密钥 {} · {} · 有效期 {} 秒",
+                        candidate.name,
+                        candidate.key_prefix,
+                        candidate.scopes.describe(),
+                        candidate.valid_secs
+                    ),
+                    format!(
+                        "Candidate {} · key {} · {} · valid {}s",
+                        candidate.name,
+                        candidate.key_prefix,
+                        candidate.scopes.describe(),
+                        candidate.valid_secs
+                    ),
+                )
             );
             let request: String = local(&rt, &paths, Control::PrepareEnroll)?;
             #[cfg(windows)]
@@ -327,11 +403,23 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             }
         }
         Command::Connect { machine, device } => {
-            print!("Paste the target's pairing code: ");
+            print!(
+                "{}",
+                locale.pick(
+                    "请粘贴目标机器的配对码：",
+                    "Paste the target's pairing code: "
+                )
+            );
             io::stdout().flush()?;
             let code = read()?;
             let id = rt.block_on(Client::pair(&paths, &machine, device, &code))?;
-            println!("Paired {machine} as {}", id.name);
+            println!(
+                "{}",
+                locale.pick(
+                    format!("已将 {machine} 配对为 {}", id.name),
+                    format!("Paired {machine} as {}", id.name),
+                )
+            );
         }
         Command::Devices => {
             let devices: Vec<Device> = local(&rt, &paths, Control::Devices)?;
@@ -414,27 +502,49 @@ fn qr_code(text: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn status_lines(paths: &Paths, is_windows: bool) -> Vec<String> {
+    status_lines_in(paths, is_windows, Locale::En)
+}
+
+fn status_lines_in(paths: &Paths, is_windows: bool, locale: Locale) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(
         remote::experimental_notice(paths)
-            .unwrap_or("Remote access is not configured.")
+            .unwrap_or_else(|| {
+                locale.pick("尚未配置远程访问。", "Remote access is not configured.")
+            })
             .to_owned(),
     );
     if is_windows {
         let store_dir = remote::authority::store_dir(paths);
-        lines.push(format!(
-            "Authority store: {} (user-owned, OwnerOnly SID DACL)",
-            store_dir.display()
+        lines.push(locale.pick(
+            format!(
+                "授权存储：{}（用户自有，仅所有者 SID DACL）",
+                store_dir.display()
+            ),
+            format!(
+                "Authority store: {} (user-owned, OwnerOnly SID DACL)",
+                store_dir.display()
+            ),
         ));
-        lines.push(format!(
-            "warn: remote.authority on Windows uses an advisory user-owned store at {} (OwnerOnly SID DACL; weaker than Unix root-owned /etc/senate).",
-            store_dir.display()
+        lines.push(locale.pick(
+            format!(
+                "warn: Windows 上的 remote.authority 使用 {} 下的用户自有存储（仅所有者 SID DACL；弱于 Unix 下 root 所有的 /etc/senate）。",
+                store_dir.display()
+            ),
+            format!(
+                "warn: remote.authority on Windows uses an advisory user-owned store at {} (OwnerOnly SID DACL; weaker than Unix root-owned /etc/senate).",
+                store_dir.display()
+            ),
         ));
     } else {
-        lines.push(format!(
-            "Authority store: {} (root-owned)",
-            remote::authority::SYSTEM_DIR
+        lines.push(locale.pick(
+            format!("授权存储：{}（root 所有）", remote::authority::SYSTEM_DIR),
+            format!(
+                "Authority store: {} (root-owned)",
+                remote::authority::SYSTEM_DIR
+            ),
         ));
     }
     for check in remote::authority::installation_checks(paths) {
@@ -450,22 +560,35 @@ fn status_lines(paths: &Paths, is_windows: bool) -> Vec<String> {
         Ok(profile) => {
             if let Some(policy) = &profile.policy {
                 let prefix: String = policy.listener.host_pin.chars().take(16).collect();
-                lines.push(format!(
-                    "Listener policy: {} (host SPKI {}, generation {}, {} enrolled device(s))",
-                    policy.listener.at,
-                    prefix,
-                    profile.generation,
-                    profile.devices.len()
+                lines.push(locale.pick(
+                    format!(
+                        "监听策略：{}（主机 SPKI {prefix}，代次 {}，已注册 {} 台设备）",
+                        policy.listener.at,
+                        profile.generation,
+                        profile.devices.len()
+                    ),
+                    format!(
+                        "Listener policy: {} (host SPKI {prefix}, generation {}, {} enrolled device(s))",
+                        policy.listener.at,
+                        profile.generation,
+                        profile.devices.len()
+                    ),
                 ));
             } else {
-                lines.push(format!(
-                    "Listener policy: disabled (generation {})",
-                    profile.generation
+                lines.push(locale.pick(
+                    format!("监听策略：已停用（代次 {}）", profile.generation),
+                    format!(
+                        "Listener policy: disabled (generation {})",
+                        profile.generation
+                    ),
                 ));
             }
         }
         Err(error) => {
-            lines.push(format!("Listener policy: unreadable ({error:#})"));
+            lines.push(locale.pick(
+                format!("监听策略：无法读取（{error:#}）"),
+                format!("Listener policy: unreadable ({error:#})"),
+            ));
         }
     }
     if let Some(line) = remote::authority::latest_history(paths) {
@@ -474,10 +597,17 @@ fn status_lines(paths: &Paths, is_windows: bool) -> Vec<String> {
     let mut paired = remote::names(paths);
     paired.sort();
     if paired.is_empty() {
-        lines.push("Paired machines: none".to_owned());
+        lines.push(
+            locale
+                .pick("已配对机器：无", "Paired machines: none")
+                .to_owned(),
+        );
     } else {
         let names: Vec<String> = paired.into_iter().map(|n| n.to_string()).collect();
-        lines.push(format!("Paired machines: {}", names.join(", ")));
+        lines.push(locale.pick(
+            format!("已配对机器：{}", names.join(", ")),
+            format!("Paired machines: {}", names.join(", ")),
+        ));
     }
     lines
 }
@@ -514,19 +644,20 @@ fn label(row: &Row, machine: &Name) -> String {
         .collect()
 }
 
-fn state(row: &Row) -> &'static str {
+fn state(row: &Row, locale: Locale) -> &'static str {
     if row.running && row.attached {
-        "attached"
+        locale.pick("已连接", "attached")
     } else if row.running {
-        "running"
+        locale.pick("运行中", "running")
     } else if row.paused {
-        "paused"
+        locale.pick("已暂停", "paused")
     } else {
-        "stopped"
+        locale.pick("已停止", "stopped")
     }
 }
 
 pub(super) async fn print_machine(paths: &Paths, machine: &Name, all: bool) -> anyhow::Result<()> {
+    let locale = BridgeConfig::locale_at(&paths.config());
     println!("{machine}:");
     let client = Client::open(paths, machine)?;
     let rows = client
@@ -534,17 +665,24 @@ pub(super) async fn print_machine(paths: &Paths, machine: &Name, all: bool) -> a
         .await
         .with_context(|| format!("{machine} is unreachable"))?;
     for row in rows.iter().filter(|row| all || row.running || row.paused) {
-        println!("  {}  {}", label(row, machine), state(row));
+        println!("  {}  {}", label(row, machine), state(row, locale));
     }
     Ok(())
 }
 
 pub(super) async fn print_all(paths: &Paths, all: bool) {
+    let locale = BridgeConfig::locale_at(&paths.config());
     let mut names = remote::names(paths);
     names.sort();
     for machine in names {
         if let Err(error) = print_machine(paths, &machine, all).await {
-            println!("  unreachable: {error:#}");
+            println!(
+                "  {}",
+                locale.pick(
+                    format!("无法连接：{error:#}"),
+                    format!("unreachable: {error:#}"),
+                )
+            );
         }
     }
 }

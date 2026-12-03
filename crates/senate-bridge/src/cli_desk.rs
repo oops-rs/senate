@@ -194,8 +194,17 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                     &Request::SetUnsafeMode { enabled: enable },
                 ))?;
                 println!(
-                    "unsafe_ignore_execution_auth = {} (local receiver setting; server provenance untouched)",
-                    reply.enabled
+                    "{}",
+                    locale.pick(
+                        format!(
+                            "unsafe_ignore_execution_auth = {}（本地接收端设置；不影响服务端来源记录）",
+                            reply.enabled
+                        ),
+                        format!(
+                            "unsafe_ignore_execution_auth = {} (local receiver setting; server provenance untouched)",
+                            reply.enabled
+                        ),
+                    )
                 );
             } else {
                 let status: StatusReply = rt.block_on(daemon_call(&paths, &Request::Status))?;

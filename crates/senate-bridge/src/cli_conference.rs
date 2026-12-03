@@ -4,12 +4,12 @@
 use clap::{Args, Subcommand};
 use senate_core::{
     Address, CommitteeId, ConferenceActionItem, ConferenceDetail, ConferenceId, ConferenceList,
-    ConferenceRsvpAction, ConferenceSeatInput, ConferenceSummary, LinkedThread, Locator,
-    PostConferenceEventResponse, SeatStatus, Seq,
+    ConferenceRsvpAction, ConferenceSeatInput, ConferenceState, ConferenceSummary, LinkedThread,
+    Locale, Locator, PostConferenceEventResponse, SeatStatus, Seq,
 };
 
-use crate::Paths;
 use crate::ipc::Request;
+use crate::{BridgeConfig, Paths};
 
 use super::{daemon_call, print_json, runtime, session_from_env};
 
@@ -129,8 +129,17 @@ fn parse_address(raw: &str) -> anyhow::Result<Address> {
     }
 }
 
+fn conference_state_label(state: ConferenceState, locale: Locale) -> &'static str {
+    match state {
+        ConferenceState::Convening => locale.pick("召集中", "Convening"),
+        ConferenceState::InSession => locale.pick("开会中", "In Session"),
+        ConferenceState::Adjourned => locale.pick("已休会", "Adjourned"),
+    }
+}
+
 pub(super) fn run(args: Conference) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
     let session = session_from_env().unwrap_or_default();
     runtime(false)?.block_on(async move {
         match args.action {
@@ -165,7 +174,12 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 if json {
                     return print_json(&summary);
                 }
-                println!("{} ({:?}) — {}", summary.id, summary.state, summary.topic);
+                println!(
+                    "{} ({}) — {}",
+                    summary.id,
+                    conference_state_label(summary.state, locale),
+                    summary.topic
+                );
                 Ok(())
             }
             Action::List { json } => {
@@ -175,10 +189,15 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     return print_json(&list);
                 }
                 if list.conferences.is_empty() {
-                    println!("No conferences.");
+                    println!("{}", locale.pick("暂无会议。", "No conferences."));
                 } else {
                     for c in &list.conferences {
-                        println!("{} [{:?}] {}", c.id, c.state, c.topic);
+                        println!(
+                            "{} [{}] {}",
+                            c.id,
+                            conference_state_label(c.state, locale),
+                            c.topic
+                        );
                     }
                 }
                 Ok(())
@@ -190,24 +209,42 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     return print_json(&detail);
                 }
                 let s = &detail.summary;
-                println!("{} [{:?}] {}", s.id, s.state, s.topic);
+                println!(
+                    "{} [{}] {}",
+                    s.id,
+                    conference_state_label(s.state, locale),
+                    s.topic
+                );
                 for seat in &s.seats {
                     let st = match &seat.status {
-                        SeatStatus::Pending => "Pending".to_owned(),
-                        SeatStatus::Absent => "Absent".to_owned(),
+                        SeatStatus::Pending => locale.pick("待确认", "Pending").to_owned(),
+                        SeatStatus::Absent => locale.pick("缺席", "Absent").to_owned(),
                         SeatStatus::Seated {
                             participant,
                             delegated_by,
                             ephemeral,
                         } => match (delegated_by, ephemeral) {
-                            (Some(d), true) => {
-                                format!("Delegate {participant} (by {d}, ephemeral)")
-                            }
-                            (Some(d), false) => format!("Delegate {participant} (by {d})"),
-                            (None, _) => format!("Seated {participant}"),
+                            (Some(d), true) => locale.pick(
+                                format!("临时代表 {participant}（由 {d} 委派）"),
+                                format!("Delegate {participant} (by {d}, ephemeral)"),
+                            ),
+                            (Some(d), false) => locale.pick(
+                                format!("代表 {participant}（由 {d} 委派）"),
+                                format!("Delegate {participant} (by {d})"),
+                            ),
+                            (None, _) => locale.pick(
+                                format!("已入席 {participant}"),
+                                format!("Seated {participant}"),
+                            ),
                         },
                     };
-                    println!("  seat {}: {}", seat.target, st);
+                    println!(
+                        "  {}",
+                        locale.pick(
+                            format!("席位 {}：{st}", seat.target),
+                            format!("seat {}: {st}", seat.target),
+                        )
+                    );
                 }
                 for ev in &detail.events {
                     println!("[#{} {}] {}", ev.seq, ev.from, ev.body);
@@ -248,7 +285,11 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 if json {
                     return print_json(&summary);
                 }
-                println!("{} [{:?}]", summary.id, summary.state);
+                println!(
+                    "{} [{}]",
+                    summary.id,
+                    conference_state_label(summary.state, locale)
+                );
                 Ok(())
             }
             Action::Start { id, json } => {
@@ -257,7 +298,11 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 if json {
                     return print_json(&summary);
                 }
-                println!("{} [{:?}]", summary.id, summary.state);
+                println!(
+                    "{} [{}]",
+                    summary.id,
+                    conference_state_label(summary.state, locale)
+                );
                 Ok(())
             }
             Action::Post { id, text, to, json } => {
@@ -279,8 +324,17 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     return print_json(&resp);
                 }
                 println!(
-                    "Posted #{} (round {}, hops remaining {})",
-                    resp.event.seq, resp.floor.round, resp.floor.agent_hops_remaining
+                    "{}",
+                    locale.pick(
+                        format!(
+                            "已发送 #{}（第 {} 轮，剩余 agent 跳数 {}）",
+                            resp.event.seq, resp.floor.round, resp.floor.agent_hops_remaining
+                        ),
+                        format!(
+                            "Posted #{} (round {}, hops remaining {})",
+                            resp.event.seq, resp.floor.round, resp.floor.agent_hops_remaining
+                        ),
+                    )
                 );
                 Ok(())
             }
@@ -313,7 +367,14 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 if json {
                     return print_json(&res);
                 }
-                println!("Adjourned {} [{:?}]", res.id, res.state);
+                let state = conference_state_label(res.state, locale);
+                println!(
+                    "{}",
+                    locale.pick(
+                        format!("已休会 {} [{state}]", res.id),
+                        format!("Adjourned {} [{state}]", res.id),
+                    )
+                );
                 Ok(())
             }
         }

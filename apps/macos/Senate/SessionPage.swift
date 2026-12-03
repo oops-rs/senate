@@ -151,7 +151,7 @@ private struct SessionSummaryPanel: View {
                 .padding(Theme.Space.s)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.attentionContainer, in: RoundedRectangle(cornerRadius: Theme.Radius.code))
-                .help("Save your work, then run senate session restart --all-outdated.")
+                .help(L("session.outdated_restart_help"))
             }
 
             if let title = session.title {

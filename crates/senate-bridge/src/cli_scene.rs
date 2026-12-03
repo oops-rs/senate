@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
+use senate_core::Locale;
 use senate_scene::{Bundle, Manifest};
 
 #[derive(Args)]
@@ -62,7 +63,7 @@ fn inspect(path: &Path, json: bool) -> anyhow::Result<()> {
             serde_json::to_string_pretty(&describe(&bundle, archive))?
         );
     } else {
-        print!("{}", text(&bundle, archive));
+        print!("{}", text(&bundle, archive, super::cli_locale()));
     }
     Ok(())
 }
@@ -96,12 +97,25 @@ fn pack(dir: &Path, out: Option<PathBuf>) -> anyhow::Result<()> {
         bail!("{} already exists", out.display());
     }
     let packed = senate_scene::pack(dir, &out).map_err(refused)?;
+    let locale = super::cli_locale();
     println!(
-        "Wrote {} ({} files, {} bytes of content, fingerprint {}).",
-        out.display(),
-        packed.files.len(),
-        packed.size(),
-        &packed.digest[..12]
+        "{}",
+        locale.pick(
+            format!(
+                "已写入 {}（{} 个文件，{} 字节内容，指纹 {}）。",
+                out.display(),
+                packed.files.len(),
+                packed.size(),
+                &packed.digest[..12]
+            ),
+            format!(
+                "Wrote {} ({} files, {} bytes of content, fingerprint {}).",
+                out.display(),
+                packed.files.len(),
+                packed.size(),
+                &packed.digest[..12]
+            ),
+        )
     );
     Ok(())
 }
@@ -110,38 +124,75 @@ fn refused(problem: senate_scene::Problem) -> anyhow::Error {
     anyhow::anyhow!("not a valid scene: {problem}")
 }
 
-fn none_or(items: &[String]) -> String {
+fn none_or(items: &[String], locale: Locale) -> String {
     if items.is_empty() {
-        "none".into()
+        locale.pick("无", "none").into()
     } else {
         items.join(", ")
     }
 }
 
-fn text(bundle: &Bundle, archive: bool) -> String {
+fn text(bundle: &Bundle, archive: bool, locale: Locale) -> String {
     let m: &Manifest = &bundle.manifest;
     let links = if m.wants_topology() {
-        "asked (a separate permission)"
+        locale.pick("需要（单独授权）", "asked (a separate permission)")
     } else {
-        "not asked"
+        locale.pick("不需要", "not asked")
     };
-    let contents = format!(
-        "{} files, {} bytes ({})",
-        bundle.files.len(),
-        bundle.size(),
-        if archive { "archive" } else { "folder" }
+    let kind = if archive {
+        locale.pick("归档包", "archive")
+    } else {
+        locale.pick("目录", "folder")
+    };
+    let contents = locale.pick(
+        format!(
+            "{} 个文件，{} 字节（{kind}）",
+            bundle.files.len(),
+            bundle.size()
+        ),
+        format!(
+            "{} files, {} bytes ({kind})",
+            bundle.files.len(),
+            bundle.size()
+        ),
     );
     let rows = [
-        ("entry", m.entry.clone()),
-        ("observes", "activity metadata, no message text".to_owned()),
-        ("links", links.to_owned()),
-        ("requires", none_or(&m.required)),
-        ("uses if offered", none_or(&m.optional)),
-        ("reads cards", none_or(&m.card_reads)),
-        ("may write cards", none_or(&m.card_writes)),
-        ("host version", format!("{} or later", m.min_host_version)),
-        ("contents", contents),
-        ("fingerprint", bundle.digest.clone()),
+        (locale.pick("入口", "entry"), m.entry.clone()),
+        (
+            locale.pick("观察内容", "observes"),
+            locale
+                .pick(
+                    "活动元数据，不含消息正文",
+                    "activity metadata, no message text",
+                )
+                .to_owned(),
+        ),
+        (locale.pick("拓扑链接", "links"), links.to_owned()),
+        (
+            locale.pick("必需能力", "requires"),
+            none_or(&m.required, locale),
+        ),
+        (
+            locale.pick("可选能力", "uses if offered"),
+            none_or(&m.optional, locale),
+        ),
+        (
+            locale.pick("读取资料卡", "reads cards"),
+            none_or(&m.card_reads, locale),
+        ),
+        (
+            locale.pick("可写资料卡", "may write cards"),
+            none_or(&m.card_writes, locale),
+        ),
+        (
+            locale.pick("宿主版本", "host version"),
+            locale.pick(
+                format!("{} 或更高", m.min_host_version),
+                format!("{} or later", m.min_host_version),
+            ),
+        ),
+        (locale.pick("内容", "contents"), contents),
+        (locale.pick("指纹", "fingerprint"), bundle.digest.clone()),
     ];
     let mut out = format!("{} {}\n", m.name, m.version);
     for (label, value) in rows {
@@ -190,9 +241,13 @@ mod tests {
         inspect(&file, true).expect("inspect archive");
         inspect(src.path(), false).expect("inspect folder");
         let scanned = Bundle::scan(src.path()).expect("scan");
-        let text = text(&scanned, false);
-        assert!(text.starts_with("Fixture 1.2.0\n"), "{text}");
-        assert!(text.contains("asked (a separate permission)"), "{text}");
+        let en = text(&scanned, false, Locale::En);
+        assert!(en.starts_with("Fixture 1.2.0\n"), "{en}");
+        assert!(en.contains("asked (a separate permission)"), "{en}");
+        let zh = text(&scanned, false, Locale::Zh);
+        assert!(zh.starts_with("Fixture 1.2.0\n"), "{zh}");
+        assert!(zh.contains("需要（单独授权）"), "{zh}");
+        assert!(zh.contains("活动元数据，不含消息正文"), "{zh}");
         assert_eq!(describe(&scanned, false)["digest"], scanned.digest.as_str());
         // Never overwrites, never writes into the bundle.
         assert!(pack(src.path(), Some(file)).is_err());

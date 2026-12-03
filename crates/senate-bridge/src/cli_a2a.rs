@@ -133,6 +133,7 @@ fn default_name(card_name: &str) -> anyhow::Result<SenatorName> {
 
 pub(super) fn run(args: A2a) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
     let target = Target::parse(&args.url)?;
     let headers = args.headers()?;
     let senate = args.senate(&paths)?;
@@ -149,17 +150,26 @@ pub(super) fn run(args: A2a) -> anyhow::Result<()> {
         let mut config = SeatConfig::new(senator.clone(), vec![committee.clone()]);
         config.duty = args.duty.clone();
         let bridge = A2aSenator::new(Arc::new(senate), agent.clone(), config);
+        let streaming = if agent.supports_streaming() {
+            locale.pick("，流式", ", streaming")
+        } else {
+            ""
+        };
         eprintln!(
-            "Sitting {card_name:?} ({}{}) as senator::{senator} on {committee}. Ctrl-C to leave.",
-            agent.endpoint(),
-            if agent.supports_streaming() {
-                ", streaming"
-            } else {
-                ""
-            },
+            "{}",
+            locale.pick(
+                format!(
+                    "已将 {card_name:?}（{}{streaming}）作为 senator::{senator} 入席 {committee}。按 Ctrl-C 离席。",
+                    agent.endpoint(),
+                ),
+                format!(
+                    "Sitting {card_name:?} ({}{streaming}) as senator::{senator} on {committee}. Ctrl-C to leave.",
+                    agent.endpoint(),
+                ),
+            )
         );
         if let Some(duty) = bridge.duty() {
-            eprintln!("Duty: {duty}");
+            eprintln!("{}", locale.pick(format!("职责：{duty}"), format!("Duty: {duty}")));
         }
         let shutdown = CancellationToken::new();
         let stop = shutdown.clone();
@@ -168,7 +178,13 @@ pub(super) fn run(args: A2a) -> anyhow::Result<()> {
             stop.cancel();
         });
         bridge.run(shutdown).await?;
-        eprintln!("senator::{senator} left {committee}.");
+        eprintln!(
+            "{}",
+            locale.pick(
+                format!("senator::{senator} 已离开 {committee}。"),
+                format!("senator::{senator} left {committee}."),
+            )
+        );
         Ok(())
     })
 }

@@ -53,8 +53,17 @@ const SECRETARY: &[(&str, &[&str])] = &[
 
 /// Says on stderr that `old` is now `new`.
 pub(super) fn point(old: &str, new: &str) {
+    let locale = super::cli_locale();
     eprintln!(
-        "senate: `senate {old}` is now `senate {new}`; the old name goes in the next minor release."
+        "{}",
+        locale.pick(
+            format!(
+                "senate：`senate {old}` 已改为 `senate {new}`；旧命令将在下一个次版本中移除。"
+            ),
+            format!(
+                "senate: `senate {old}` is now `senate {new}`; the old name goes in the next minor release."
+            ),
+        )
     );
 }
 

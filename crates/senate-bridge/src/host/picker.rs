@@ -17,7 +17,7 @@
 
 use std::fmt::Write as _;
 
-use senate_core::SenatorName;
+use senate_core::{Locale, SenatorName};
 use textwrap::core::display_width;
 
 use super::terminal::{RESET_DISPLAY, RawTerminal};
@@ -39,14 +39,23 @@ pub struct Choice {
 impl Choice {
     /// A session as `senate session list` lists it.
     pub fn of_row(row: &SessionRow) -> Self {
+        Self::of_row_in(row, Locale::En)
+    }
+
+    /// A session as `senate session list` lists it, localized.
+    pub fn of_row_in(row: &SessionRow, locale: Locale) -> Self {
         let state = if row.paused {
-            "paused"
+            locale.pick("已暂停", "paused")
         } else {
-            row.state.as_str()
+            match row.state.as_str() {
+                "running" => locale.pick("运行中", "running"),
+                "stopped" => locale.pick("已停止", "stopped"),
+                other => other,
+            }
         };
         let mut detail = format!("{} · {state}", row.runtime.as_str());
         if row.attached {
-            detail.push_str(" · attached");
+            detail.push_str(locale.pick(" · 已连接", " · attached"));
         }
         let _ = write!(detail, " · {}", row.dir.display());
         Self {
@@ -83,9 +92,18 @@ pub async fn pick_session(
 
 /// [`pick_session`] over any `choices`.
 pub async fn pick(choices: &[Choice], prompt: &str) -> anyhow::Result<Option<SenatorName>> {
+    pick_in(choices, prompt, Locale::En).await
+}
+
+/// [`pick`] with localized picker chrome.
+pub async fn pick_in(
+    choices: &[Choice],
+    prompt: &str,
+    locale: Locale,
+) -> anyhow::Result<Option<SenatorName>> {
     anyhow::ensure!(!choices.is_empty(), "nothing to choose from");
     let terminal = RawTerminal::open(true).await?;
-    let mut list = List::new(choices, prompt);
+    let mut list = List::new_in(choices, prompt, locale);
     let mut pending = Vec::new();
     let mut buf = [0u8; 256];
     let outcome = loop {
@@ -255,6 +273,7 @@ fn parse_keys(buf: &mut Vec<u8>) -> Vec<PickerKey> {
 struct List<'a> {
     choices: &'a [Choice],
     prompt: &'a str,
+    locale: Locale,
     query: String,
     filtered: Vec<usize>,
     focus: usize,
@@ -265,10 +284,16 @@ struct List<'a> {
 const CHROME: u16 = 4;
 
 impl<'a> List<'a> {
+    #[cfg(test)]
     fn new(choices: &'a [Choice], prompt: &'a str) -> Self {
+        Self::new_in(choices, prompt, Locale::En)
+    }
+
+    fn new_in(choices: &'a [Choice], prompt: &'a str, locale: Locale) -> Self {
         Self {
             choices,
             prompt,
+            locale,
             query: String::new(),
             filtered: (0..choices.len()).collect(),
             focus: 0,
@@ -385,18 +410,26 @@ impl<'a> List<'a> {
         let mut out = String::from("\x1b[?25l\x1b[H\x1b[2J");
         let _ = write!(out, "\x1b[1m{}\x1b[0m\r\n", clip(self.prompt, width));
         if self.query.is_empty() {
-            let prefix = clip("Filter: ", width);
+            let prefix = clip(self.locale.pick("筛选：", "Filter: "), width);
             let hint = clip(
-                "type to filter…",
+                self.locale.pick("输入以筛选…", "type to filter…"),
                 width.saturating_sub(display_width(&prefix)),
             );
             let _ = write!(out, "{prefix}\x1b[2m{hint}\x1b[0m\r\n\r\n");
         } else {
-            let filter_line = format!(
-                "Filter: {}  ({}/{})",
-                self.query,
-                self.filtered.len(),
-                self.choices.len()
+            let filter_line = self.locale.pick(
+                format!(
+                    "筛选：{}  ({}/{})",
+                    self.query,
+                    self.filtered.len(),
+                    self.choices.len()
+                ),
+                format!(
+                    "Filter: {}  ({}/{})",
+                    self.query,
+                    self.filtered.len(),
+                    self.choices.len()
+                ),
             );
             let _ = write!(out, "{}\r\n\r\n", clip(&filter_line, width));
         }
@@ -404,7 +437,11 @@ impl<'a> List<'a> {
             let _ = write!(
                 out,
                 "\x1b[2m{}\x1b[0m\r\n",
-                clip("  (no matching sessions)", width)
+                clip(
+                    self.locale
+                        .pick("  （没有匹配的会话）", "  (no matching sessions)"),
+                    width
+                )
             );
         } else {
             let label_width = self
@@ -441,7 +478,10 @@ impl<'a> List<'a> {
             out,
             "\x1b[{rows};1H\x1b[2m{}\x1b[0m",
             clip(
-                "type to filter · ↑/↓ move · Enter chooses · Esc clears/cancels",
+                self.locale.pick(
+                    "输入筛选 · ↑/↓ 移动 · Enter 选择 · Esc 清空/取消",
+                    "type to filter · ↑/↓ move · Enter chooses · Esc clears/cancels",
+                ),
                 width
             )
         );
@@ -583,6 +623,11 @@ mod tests {
         );
         assert!(painted.contains("\x1b[2m  ios::reviewer"), "{painted:?}");
         assert!(painted.contains("Esc clears/cancels"));
+
+        let zh = List::new_in(&choices, "要连接到哪个会话？", Locale::Zh).paint(10, 80);
+        assert!(zh.contains("要连接到哪个会话？"), "{zh:?}");
+        assert!(zh.contains("筛选："), "{zh:?}");
+        assert!(zh.contains("Esc 清空/取消"), "{zh:?}");
     }
 
     #[test]

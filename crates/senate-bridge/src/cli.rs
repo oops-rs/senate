@@ -2065,7 +2065,13 @@ fn will_prompt_authentication(request: &Request) -> bool {
 
 pub(super) fn announce_authentication(request: &Request) -> bool {
     if will_prompt_authentication(request) {
-        eprintln!("Authenticate this command on the hosting Mac.");
+        eprintln!(
+            "{}",
+            cli_locale().pick(
+                "请在宿主 Mac 上验证此命令。",
+                "Authenticate this command on the hosting Mac.",
+            )
+        );
         true
     } else {
         false
@@ -2311,13 +2317,18 @@ fn pause_selector(
             "senate session pause"
         };
         require_picker_terminal(command, &eligible, true)?;
+        let locale = cli_locale();
         let prompt = if paused {
-            "Resume which session?"
+            locale.pick("要恢复哪个会话？", "Resume which session?")
         } else {
-            "Pause which session?"
+            locale.pick("要暂停哪个会话？", "Pause which session?")
         };
         return Ok(rt
-            .block_on(crate::host::pick(&session_choices(&eligible), prompt))?
+            .block_on(crate::host::pick_in(
+                &session_choices(&eligible, locale),
+                prompt,
+                locale,
+            ))?
             .map(|primary| StopSelector::Named(vec![primary.to_string()])));
     }
     let mut names = Vec::new();
@@ -2520,8 +2531,12 @@ async fn restart_hosts(
             .map_err(anyhow::Error::msg)?
             .stop
     };
+    let locale = BridgeConfig::locale_at(&paths.config());
     if rows.is_empty() {
-        println!("No running outdated hosts.");
+        println!(
+            "{}",
+            locale.pick("没有运行中的旧版宿主终端。", "No running outdated hosts.")
+        );
     }
     let mut failures = 0;
     for row in rows {
@@ -2531,12 +2546,24 @@ async fn restart_hosts(
                 .typed_secs_ago
                 .is_some_and(|age| age < TYPED_WINDOW_SECS);
         if busy && !force {
-            eprintln!("{label}: recently typed into or working. Use --force to restart.");
+            eprintln!(
+                "{}",
+                locale.pick(
+                    format!("{label}：刚刚有输入或正在工作中。使用 --force 强制重启。"),
+                    format!("{label}: recently typed into or working. Use --force to restart."),
+                )
+            );
             failures += 1;
             continue;
         }
         if dry_run {
-            println!("{label}: would request a checkpoint and restart the terminal");
+            println!(
+                "{}",
+                locale.pick(
+                    format!("{label}：将请求记录检查点并重启终端"),
+                    format!("{label}: would request a checkpoint and restart the terminal"),
+                )
+            );
             continue;
         }
         let request = Request::RestartHost {
@@ -2554,16 +2581,30 @@ async fn restart_hosts(
         {
             Ok(reply) => {
                 let checkpoint = reply.checkpoint.map_or_else(
-                    || "no new checkpoint".into(),
-                    |seq| format!("checkpoint {seq}"),
+                    || locale.pick("无新检查点", "no new checkpoint").to_owned(),
+                    |seq| locale.pick(format!("检查点 {seq}"), format!("checkpoint {seq}")),
                 );
                 let conversation = if reply.started_empty {
-                    "no saved Claude transcript; started empty under the same ID"
+                    locale.pick(
+                        "未找到已保存的 Claude 对话记录；已使用同一 ID 空启动",
+                        "no saved Claude transcript; started empty under the same ID",
+                    )
                 } else {
-                    "restored saved runtime conversation"
+                    locale.pick(
+                        "已恢复保存的运行时对话",
+                        "restored saved runtime conversation",
+                    )
                 };
                 println!(
-                    "{label}: restarted same seat ({checkpoint}; {conversation}). Unsent drafts, terminal screen, pending dialogs and in-flight turns do not carry over."
+                    "{}",
+                    locale.pick(
+                        format!(
+                            "{label}：已重启同一席位（{checkpoint}；{conversation}）。未发送草稿、终端屏幕、待处理对话框和进行中的轮次不会保留。"
+                        ),
+                        format!(
+                            "{label}: restarted same seat ({checkpoint}; {conversation}). Unsent drafts, terminal screen, pending dialogs and in-flight turns do not carry over."
+                        ),
+                    )
                 );
             }
             Err(error) => {
@@ -2574,7 +2615,11 @@ async fn restart_hosts(
     }
     anyhow::ensure!(
         failures == 0,
-        "{failures} session(s) could not be restarted"
+        "{}",
+        locale.pick(
+            format!("{failures} 个会话未能重启"),
+            format!("{failures} session(s) could not be restarted"),
+        )
     );
     Ok(())
 }
@@ -2593,9 +2638,11 @@ fn pick_attach_session() -> anyhow::Result<Option<ipc::AttachTarget>> {
         )
     );
     require_picker_terminal("senate attach", &reply.rows, false)?;
-    let chosen = rt.block_on(crate::host::pick(
-        &session_choices(&reply.rows),
-        "Attach to which session?",
+    let locale = BridgeConfig::locale_at(&paths.config());
+    let chosen = rt.block_on(crate::host::pick_in(
+        &session_choices(&reply.rows, locale),
+        locale.pick("要连接到哪个会话？", "Attach to which session?"),
+        locale,
     ))?;
     Ok(chosen
         .and_then(|primary| reply.rows.into_iter().find(|row| row.primary == primary))
@@ -2986,10 +3033,10 @@ fn no_runtime(profiles: &[String], locale: Locale) -> String {
 /// The picker's lines for `rows`, each named as `senate session list` names
 /// it (its alias, or the short senator name), its committee leading the
 /// rest of the line.
-fn session_choices(rows: &[ipc::SessionRow]) -> Vec<crate::host::Choice> {
+fn session_choices(rows: &[ipc::SessionRow], locale: Locale) -> Vec<crate::host::Choice> {
     rows.iter()
         .map(|row| {
-            let mut choice = crate::host::Choice::of_row(row);
+            let mut choice = crate::host::Choice::of_row_in(row, locale);
             choice.label = row.display_name(false);
             if let Some(committee) = &row.committee
                 && !choice.label.contains("::")
@@ -3271,8 +3318,12 @@ fn choose_alias(
             }
         })
         .collect();
-    let prompt = format!("{name} is an alias on several committees: which one?");
-    match rt.block_on(crate::host::pick(&choices, &prompt))? {
+    let locale = cli_locale();
+    let prompt = locale.pick(
+        format!("{name} 是多个委员会的别名：选哪一个？"),
+        format!("{name} is an alias on several committees: which one?"),
+    );
+    match rt.block_on(crate::host::pick_in(&choices, &prompt, locale))? {
         Some(primary) => candidates
             .into_iter()
             .find(|q| q.primary == primary)
@@ -3729,18 +3780,28 @@ fn run_doctor(json: bool) -> anyhow::Result<()> {
     {
         checks.push(crate::doctor::Check::warn(
             "server.legacy_person_token",
-            "A legacy machine person-token file remains on disk",
-            Some("Upgrade the machine daemon and use Senate CLI or app IPC"),
+            locale.pick(
+                "磁盘上仍残留旧版本机个人令牌文件",
+                "A legacy machine person-token file remains on disk",
+            ),
+            Some(locale.pick(
+                "升级本机守护进程并使用 Senate CLI 或应用 IPC",
+                "Upgrade the machine daemon and use Senate CLI or app IPC",
+            )),
         ));
     }
     checks.extend(completion::doctor(locale));
     #[cfg(target_os = "macos")]
-    checks.push(crate::app_confirmation::macos::pin_doctor(paths.home()));
+    checks.push(crate::app_confirmation::macos::pin_doctor(
+        paths.home(),
+        locale,
+    ));
     #[cfg(target_os = "macos")]
-    checks.push(crate::app_confirmation::macos::accessibility_doctor());
+    checks.push(crate::app_confirmation::macos::accessibility_doctor(locale));
     #[cfg(target_os = "macos")]
     checks.extend(crate::app_confirmation::macos::app_copies_doctor(
         paths.home(),
+        locale,
     ));
     checks.extend(crate::remote::authority::installation_checks(&paths));
     if let Some(line) = crate::remote::authority::latest_history(&paths) {
@@ -5985,7 +6046,7 @@ fn the_picker_names_sessions_as_the_list_does() {
         None,
         HostState::Stopped,
     );
-    let choices = session_choices(&[named.clone(), unnamed.clone()]);
+    let choices = session_choices(&[named.clone(), unnamed.clone()], Locale::En);
     assert_eq!(choices[0].label, named.display_name(false));
     assert_eq!(choices[0].label, "reviewer");
     assert!(

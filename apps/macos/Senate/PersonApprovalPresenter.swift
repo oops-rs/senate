@@ -17,7 +17,7 @@ enum PersonApprovalPresenter {
                     let alert = NSAlert()
                     alert.alertStyle = .warning
                     alert.messageText = notice
-                    alert.informativeText = "A sensitive request will require macOS authentication before Senate accepts the change."
+                    alert.informativeText = L("security.policy_change_detail")
                     alert.runModal()
                 } else if policy.notice == nil {
                     lastNotice = nil

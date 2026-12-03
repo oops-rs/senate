@@ -221,7 +221,7 @@ struct EmbeddedTerminalView: View {
             if case let .exited(code) = controller.state {
                 statusOverlay(
                     title: LFallback("session.terminal_detached", "Terminal session ended"),
-                    detail: code.map { $0 == 0 ? nil : "Exit code \($0)" } ?? nil
+                    detail: code.map { $0 == 0 ? nil : L("session.exit_code", Int64($0)) } ?? nil
                 )
             } else if case let .failed(message) = controller.state {
                 statusOverlay(

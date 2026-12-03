@@ -133,7 +133,13 @@ pub(super) fn run(args: Cleanup, output: Output) -> anyhow::Result<()> {
     // The wait covers the authentication and then the run itself, which on
     // a large Senate is hundreds of writes.
     if cfg!(target_os = "macos") {
-        eprintln!("Authenticate this command on the hosting Mac.");
+        eprintln!(
+            "{}",
+            locale.pick(
+                "请在宿主 Mac 上验证此命令。",
+                "Authenticate this command on the hosting Mac.",
+            )
+        );
     }
     let report: Report = rt.block_on(ipc::request(
         &paths.socket(),

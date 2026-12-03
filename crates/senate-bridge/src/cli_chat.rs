@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use senate_core::chat_sim::{SimTranscript, SimulateChat, SimulatedChat};
-use senate_core::{Address, CommitteeId, Name, SenatorName};
+use senate_core::{Address, CommitteeId, Locale, Name, SenatorName};
 
-use crate::Paths;
 use crate::ipc::Request;
+use crate::{BridgeConfig, Paths};
 
 use super::{committee_here, daemon_call, print_json, runtime, session_from_env};
 
@@ -96,6 +96,7 @@ enum Action {
 
 pub(super) fn run(args: Chat) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
     // Run inside a coding session, the command is that session's agent's:
     // the daemon names it, and the server refuses it.
     let session = session_from_env().unwrap_or_default();
@@ -136,23 +137,35 @@ pub(super) fn run(args: Chat) -> anyhow::Result<()> {
                 return print_json(&sent);
             }
             println!("{}", sent.message_ref);
+            let mode = if sent.live {
+                locale.pick("已发送（实时）", "posted (live)")
+            } else {
+                locale.pick("已模拟（仅日志）", "simulated (log only)")
+            };
+            let seq_note = sent
+                .seq
+                .map(|s| locale.pick(format!("，聊天 seq {s}"), format!(", chat seq {s}")))
+                .unwrap_or_default();
+            let conv_note = if sent.conversation == sent.message_ref {
+                String::new()
+            } else {
+                locale.pick(
+                    format!("，会话 {}", sent.conversation),
+                    format!(", conversation {}", sent.conversation),
+                )
+            };
             eprintln!(
-                "{} in {}{}{}; read it with `senate chat thread {}`",
-                if sent.live {
-                    "posted (live)"
-                } else {
-                    "simulated (log only)"
-                },
-                sent.group_id,
-                sent.seq
-                    .map(|s| format!(", chat seq {s}"))
-                    .unwrap_or_default(),
-                if sent.conversation == sent.message_ref {
-                    String::new()
-                } else {
-                    format!(", conversation {}", sent.conversation)
-                },
-                sent.message_ref
+                "{}",
+                locale.pick(
+                    format!(
+                        "{mode}，群 {}{seq_note}{conv_note}；用 `senate chat thread {}` 查看",
+                        sent.group_id, sent.message_ref
+                    ),
+                    format!(
+                        "{mode} in {}{seq_note}{conv_note}; read it with `senate chat thread {}`",
+                        sent.group_id, sent.message_ref
+                    ),
+                )
             );
             Ok(())
         }),
@@ -176,14 +189,20 @@ pub(super) fn run(args: Chat) -> anyhow::Result<()> {
                 if json {
                     print_json(&transcript)?;
                 } else {
-                    print!("{}", render(&transcript));
+                    print!("{}", render(&transcript, locale));
                 }
-                anyhow::bail!("the Speaker posted nothing new within {timeout}s");
+                anyhow::bail!(
+                    "{}",
+                    locale.pick(
+                        format!("Speaker 在 {timeout} 秒内没有发布新内容"),
+                        format!("the Speaker posted nothing new within {timeout}s"),
+                    )
+                );
             }
             if json {
                 print_json(&transcript)
             } else {
-                print!("{}", render(&transcript));
+                print!("{}", render(&transcript, locale));
                 Ok(())
             }
         }),
@@ -192,21 +211,35 @@ pub(super) fn run(args: Chat) -> anyhow::Result<()> {
 
 /// A conversation as the terminal shows it: numbered entries, the injected
 /// ones marked "(simulated by <person>)".
-pub fn render(transcript: &SimTranscript) -> String {
-    let mut out = format!(
-        "conversation {} · {} · group {} · {}\n",
-        transcript.conversation,
-        transcript.committee,
-        transcript.group_id,
-        if transcript.live { "live" } else { "log only" }
+pub fn render(transcript: &SimTranscript, locale: Locale) -> String {
+    let mode = if transcript.live {
+        locale.pick("实时", "live")
+    } else {
+        locale.pick("仅日志", "log only")
+    };
+    let mut out = locale.pick(
+        format!(
+            "会话 {} · {} · 群 {} · {mode}\n",
+            transcript.conversation, transcript.committee, transcript.group_id,
+        ),
+        format!(
+            "conversation {} · {} · group {} · {mode}\n",
+            transcript.conversation, transcript.committee, transcript.group_id,
+        ),
     );
     for (i, entry) in transcript.entries.iter().enumerate() {
         let who = if entry.from == Address::Speaker {
-            "speaker".to_owned()
+            locale.pick("Speaker", "speaker").to_owned()
         } else {
             match &entry.simulated_by {
-                Some(by) => format!("{} (simulated by {by})", entry.from),
-                None => format!("{} (simulated)", entry.from),
+                Some(by) => locale.pick(
+                    format!("{}（由 {by} 模拟）", entry.from),
+                    format!("{} (simulated by {by})", entry.from),
+                ),
+                None => locale.pick(
+                    format!("{}（模拟）", entry.from),
+                    format!("{} (simulated)", entry.from),
+                ),
             }
         };
         let mut notes = vec![entry.message_ref.clone()];
@@ -214,15 +247,15 @@ pub fn render(transcript: &SimTranscript) -> String {
             notes.push(format!("seq {seq}"));
         }
         if let Some(to) = &entry.reply_to {
-            notes.push(format!("in reply to {to}"));
+            notes.push(locale.pick(format!("回复 {to}"), format!("in reply to {to}")));
         }
         if let Some(group) = &entry.group_id {
-            notes.push(format!("in group {group}"));
+            notes.push(locale.pick(format!("在群 {group}"), format!("in group {group}")));
         }
         if entry.updates.is_some() {
-            notes.push("card updated".to_owned());
+            notes.push(locale.pick("卡片已更新", "card updated").to_owned());
         } else if entry.card {
-            notes.push("card".to_owned());
+            notes.push(locale.pick("卡片", "card").to_owned());
         }
         out.push_str(&format!("{}  {who} · {}\n", i + 1, notes.join(" · ")));
         for line in entry.text.lines() {
@@ -254,14 +287,19 @@ mod tests {
             updates: None,
             seq: None,
         };
-        let shown = render(&SimTranscript {
+        let transcript = SimTranscript {
             conversation: "sim:1".into(),
             committee: CommitteeId::new("refund-v2").unwrap(),
             group_id: "g".into(),
             live: false,
             entries: vec![entry("alice", Some("bob")), entry("bob", None)],
-        });
+        };
+        let shown = render(&transcript, Locale::En);
         assert!(shown.contains("alice (simulated by bob)"), "{shown}");
         assert!(shown.contains("bob (simulated)"), "{shown}");
+        let zh = render(&transcript, Locale::Zh);
+        assert!(zh.contains("alice（由 bob 模拟）"), "{zh}");
+        assert!(zh.contains("bob（模拟）"), "{zh}");
+        assert!(zh.contains("仅日志"), "{zh}");
     }
 }

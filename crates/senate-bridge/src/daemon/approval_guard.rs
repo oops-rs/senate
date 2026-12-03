@@ -905,14 +905,15 @@ impl Front {
                     .map(|name| format!(", {}", name.escape_default()))
                     .unwrap_or_default();
                 let job = if kernel_process::terminal_foreground(pid) == Some(false) {
-                    ", background job"
+                    self.primary().locale.pick("，后台任务", ", background job")
                 } else {
                     ""
                 };
                 format!("{program} (PID {pid}{terminal}{job})")
             },
         );
-        let mut reason = crate::app_confirmation::request_reason(&request, &requester);
+        let locale = self.primary().locale;
+        let mut reason = crate::app_confirmation::request_reason(&request, &requester, locale);
         let relay_prompt = if let Request::Approve { id, decision } = &request {
             let Some(approval) = self
                 .primary()
@@ -1028,7 +1029,7 @@ impl Front {
             }
             _ => None,
         };
-        if let Some(notice) = crate::app_confirmation::macos::change_notice(home) {
+        if let Some(notice) = crate::app_confirmation::macos::change_notice(home, locale) {
             reason = format!("{notice}\n{reason}");
         }
         let authorization = async {

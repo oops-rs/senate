@@ -1,6 +1,6 @@
 //! Per-request confirmation from the signed macOS application.
 
-use senate_core::EventId;
+use senate_core::{EventId, Locale};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -344,17 +344,26 @@ mod queue {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn request_reason(request: &crate::ipc::Request, requester: &str) -> String {
+pub(crate) fn request_reason(
+    request: &crate::ipc::Request,
+    requester: &str,
+    locale: Locale,
+) -> String {
     use crate::ipc::Request;
     use senate_observe::AdminRequest;
     let action = match request {
-        Request::ApproveSession { senator, decision } => {
-            format!("{decision:?} permission prompt for {senator}")
-        }
-        Request::Approve { id, decision } => format!("{decision:?} permission prompt {id}"),
-        Request::AuthorizeNativeAuthority { session_id, .. } => {
-            format!("Authorize native seat {session_id}")
-        }
+        Request::ApproveSession { senator, decision } => locale.pick(
+            format!("对 {senator} 的权限提示执行 {decision:?}"),
+            format!("{decision:?} permission prompt for {senator}"),
+        ),
+        Request::Approve { id, decision } => locale.pick(
+            format!("对权限提示 {id} 执行 {decision:?}"),
+            format!("{decision:?} permission prompt {id}"),
+        ),
+        Request::AuthorizeNativeAuthority { session_id, .. } => locale.pick(
+            format!("授权本地席位 {session_id}"),
+            format!("Authorize native seat {session_id}"),
+        ),
         Request::DeskWorker {
             command:
                 senate_core::worker::Admin::Issue {
@@ -370,27 +379,37 @@ pub(crate) fn request_reason(request: &crate::ipc::Request, requester: &str) -> 
                 .join(", ");
             let mut scopes = Vec::new();
             if !names.is_empty() {
-                scopes.push(format!("committees {names}"));
+                scopes.push(locale.pick(format!("委员会 {names}"), format!("committees {names}")));
             }
             if let Some(inbox) = desk_inbox {
-                scopes.push(format!("desk intake in {inbox}"));
+                scopes.push(locale.pick(
+                    format!("{inbox} 的桌面收件"),
+                    format!("desk intake in {inbox}"),
+                ));
             }
-            format!(
-                "Issue a scoped desk-worker credential for {worker} with {}",
-                scopes.join(" and ")
+            let joined = scopes.join(locale.pick("和", " and "));
+            locale.pick(
+                format!("为 {worker} 签发限定范围的桌面工作者凭据（{joined}）"),
+                format!("Issue a scoped desk-worker credential for {worker} with {joined}"),
             )
         }
         Request::DeskWorker {
             command: senate_core::worker::Admin::Rotate { id },
-        } => format!("Rotate the secret for desk-worker credential {id}"),
+        } => locale.pick(
+            format!("轮换桌面工作者凭据 {id} 的密钥"),
+            format!("Rotate the secret for desk-worker credential {id}"),
+        ),
         Request::DeskWorker {
             command: senate_core::worker::Admin::Revoke { id },
-        } => format!("Revoke desk-worker credential {id}"),
+        } => locale.pick(
+            format!("吊销桌面工作者凭据 {id}"),
+            format!("Revoke desk-worker credential {id}"),
+        ),
         Request::ObserveAdmin {
             command: AdminRequest::Create { grant },
         } => {
             let committees = if grant.all_committees {
-                "all committees".into()
+                locale.pick("所有委员会", "all committees").into()
             } else {
                 grant
                     .committees
@@ -401,14 +420,23 @@ pub(crate) fn request_reason(request: &crate::ipc::Request, requester: &str) -> 
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            format!(
-                "Create Observe {:?} access named {:?} for {committees}",
-                grant.scope, grant.name
+            locale.pick(
+                format!(
+                    "为 {committees} 创建名为 {:?} 的 Observe {:?} 访问授权",
+                    grant.name, grant.scope
+                ),
+                format!(
+                    "Create Observe {:?} access named {:?} for {committees}",
+                    grant.scope, grant.name
+                ),
             )
         }
         Request::ObserveAdmin {
             command: AdminRequest::Publish { committee, seq, .. },
-        } => format!("Publish the preview of {committee} #{seq} to eligible observers"),
+        } => locale.pick(
+            format!("向符合条件的观察者发布 {committee} #{seq} 的预览"),
+            format!("Publish the preview of {committee} #{seq} to eligible observers"),
+        ),
         Request::CleanupApply { plan } => plan.summary(),
         Request::Secretaries {
             action,
@@ -420,81 +448,132 @@ pub(crate) fn request_reason(request: &crate::ipc::Request, requester: &str) -> 
             let principal = for_
                 .as_ref()
                 .map(ToString::to_string)
-                .unwrap_or_else(|| "the selected principal".into());
+                .unwrap_or_else(|| locale.pick("所选主体", "the selected principal").into());
             let secretary = secretary
                 .as_ref()
                 .map(ToString::to_string)
-                .unwrap_or_else(|| "the secretary".into());
+                .unwrap_or_else(|| locale.pick("该 secretary", "the secretary").into());
             match action {
                 crate::ipc::SecretaryOp::GrantProxy => {
                     let ttl = expires_at
-                        .map(|ts| format!(" until {}", ts.to_rfc3339()))
+                        .map(|ts| {
+                            locale.pick(
+                                format!("，有效期至 {}", ts.to_rfc3339()),
+                                format!(" until {}", ts.to_rfc3339()),
+                            )
+                        })
                         .unwrap_or_default();
-                    format!("Grant execution proxy to {secretary} for {principal}{ttl}")
+                    locale.pick(
+                        format!("为 {principal} 向 {secretary} 授予执行代理权限{ttl}"),
+                        format!("Grant execution proxy to {secretary} for {principal}{ttl}"),
+                    )
                 }
-                crate::ipc::SecretaryOp::RevokeProxy => {
-                    format!("Revoke execution proxy from {secretary} for {principal}")
-                }
-                _ => format!("{action:?} {secretary} as a secretary for {principal}"),
+                crate::ipc::SecretaryOp::RevokeProxy => locale.pick(
+                    format!("撤销 {secretary} 为 {principal} 持有的执行代理权限"),
+                    format!("Revoke execution proxy from {secretary} for {principal}"),
+                ),
+                _ => locale.pick(
+                    format!("为 {principal} 对 secretary {secretary} 执行 {action:?}"),
+                    format!("{action:?} {secretary} as a secretary for {principal}"),
+                ),
             }
         }
-        Request::SetUnsafeMode { enabled: true } => {
-            "Enable unsafe_ignore_execution_auth (bypass local execution authorization check)"
-                .into()
-        }
-        Request::SetUnsafeMode { enabled: false } => "Disable unsafe_ignore_execution_auth".into(),
+        Request::SetUnsafeMode { enabled: true } => locale
+            .pick(
+                "启用 unsafe_ignore_execution_auth（绕过本地执行授权检查）",
+                "Enable unsafe_ignore_execution_auth (bypass local execution authorization check)",
+            )
+            .into(),
+        Request::SetUnsafeMode { enabled: false } => locale
+            .pick(
+                "关闭 unsafe_ignore_execution_auth",
+                "Disable unsafe_ignore_execution_auth",
+            )
+            .into(),
         Request::SetSecretarySession {
             target_session,
             senator,
             appointed,
             ..
         } => {
-            let verb = if *appointed { "Appoint" } else { "Dismiss" };
             let who = senator
                 .as_ref()
                 .map(ToString::to_string)
                 .or_else(|| target_session.clone())
-                .unwrap_or_else(|| "the session".into());
-            format!("{verb} {who} on the secretary team")
+                .unwrap_or_else(|| locale.pick("该会话", "the session").into());
+            if *appointed {
+                locale.pick(
+                    format!("任命 {who} 加入 secretary 团队"),
+                    format!("Appoint {who} on the secretary team"),
+                )
+            } else {
+                locale.pick(
+                    format!("将 {who} 移出 secretary 团队"),
+                    format!("Dismiss {who} on the secretary team"),
+                )
+            }
         }
-        Request::EnsureSecretary => "Start or restore the default secretary".into(),
-        Request::Desk { set: Some(_) } => "Change the Speaker's desk workers".into(),
+        Request::EnsureSecretary => locale
+            .pick(
+                "启动或恢复默认 secretary",
+                "Start or restore the default secretary",
+            )
+            .into(),
+        Request::Desk { set: Some(_) } => locale
+            .pick(
+                "更改 Speaker 的桌面工作者",
+                "Change the Speaker's desk workers",
+            )
+            .into(),
         Request::DeskDecide {
             committee,
             seq,
             decision: crate::ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
-        } => {
-            format!("Forward and authorize execution for desk item {committee} #{seq}")
-        }
-        Request::DeskDecide { committee, seq, .. } => {
-            format!("Decide desk item {committee} #{seq}")
-        }
+        } => locale.pick(
+            format!("转发并授权执行桌面事项 {committee} #{seq}"),
+            format!("Forward and authorize execution for desk item {committee} #{seq}"),
+        ),
+        Request::DeskDecide { committee, seq, .. } => locale.pick(
+            format!("裁决桌面事项 {committee} #{seq}"),
+            format!("Decide desk item {committee} #{seq}"),
+        ),
         Request::Forward {
             committee,
             seq,
             authorize: true,
             ..
-        } => {
-            format!("Forward and authorize desk item {committee} #{seq}")
-        }
-        Request::Forward { committee, seq, .. } => {
-            format!("Forward desk item {committee} #{seq}")
-        }
-        Request::Refuse { committee, seq, .. } => {
-            format!("Refuse desk item {committee} #{seq}")
-        }
-        Request::Authorize { committee, seq, .. } => {
-            format!("Authorize execution of forwarded request {committee} #{seq}")
-        }
-        Request::DeskOpenCommittee { committee, .. } => {
-            format!("Open committee {committee} and start its chair")
-        }
+        } => locale.pick(
+            format!("转发并授权桌面事项 {committee} #{seq}"),
+            format!("Forward and authorize desk item {committee} #{seq}"),
+        ),
+        Request::Forward { committee, seq, .. } => locale.pick(
+            format!("转发桌面事项 {committee} #{seq}"),
+            format!("Forward desk item {committee} #{seq}"),
+        ),
+        Request::Refuse { committee, seq, .. } => locale.pick(
+            format!("拒绝桌面事项 {committee} #{seq}"),
+            format!("Refuse desk item {committee} #{seq}"),
+        ),
+        Request::Authorize { committee, seq, .. } => locale.pick(
+            format!("授权执行已转发请求 {committee} #{seq}"),
+            format!("Authorize execution of forwarded request {committee} #{seq}"),
+        ),
+        Request::DeskOpenCommittee { committee, .. } => locale.pick(
+            format!("开启委员会 {committee} 并启动其主席"),
+            format!("Open committee {committee} and start its chair"),
+        ),
         Request::SetChair {
             committee, senator, ..
         } => match committee {
-            Some(committee) => format!("Appoint {senator} as chair of {committee}"),
-            None => format!("Appoint {senator} as chair"),
+            Some(committee) => locale.pick(
+                format!("任命 {senator} 为 {committee} 主席"),
+                format!("Appoint {senator} as chair of {committee}"),
+            ),
+            None => locale.pick(
+                format!("任命 {senator} 为主席"),
+                format!("Appoint {senator} as chair"),
+            ),
         },
         Request::Spawn {
             committee,
@@ -503,51 +582,80 @@ pub(crate) fn request_reason(request: &crate::ipc::Request, requester: &str) -> 
             ..
         } => {
             let role = match (*chair, *secretary) {
-                (true, true) => "chair and secretary",
-                (true, false) => "chair",
+                (true, true) => locale.pick("主席兼 secretary", "chair and secretary"),
+                (true, false) => locale.pick("主席", "chair"),
                 (false, true) => "secretary",
-                (false, false) => "senator",
+                (false, false) => locale.pick("参议员", "senator"),
             };
-            format!("Spawn a {role} on {committee}")
+            locale.pick(
+                format!("在 {committee} 上启动{role}"),
+                format!("Spawn a {role} on {committee}"),
+            )
         }
         Request::SpeakerAlias {
             committee,
             senator,
             alias,
             ..
-        } => format!("Set alias {alias} for {senator} on {committee}"),
+        } => locale.pick(
+            format!("在 {committee} 上为 {senator} 设置别名 {alias}"),
+            format!("Set alias {alias} for {senator} on {committee}"),
+        ),
         Request::SpeakerUnseat {
             committee, senator, ..
-        } => format!("Unseat {senator} from {committee}"),
+        } => locale.pick(
+            format!("将 {senator} 从 {committee} 撤席"),
+            format!("Unseat {senator} from {committee}"),
+        ),
         Request::ArchiveCommittee {
             committee,
             archived,
             ..
         } => {
-            let action = if *archived { "Archive" } else { "Unarchive" };
-            format!("{action} committee {committee}")
+            if *archived {
+                locale.pick(
+                    format!("归档委员会 {committee}"),
+                    format!("Archive committee {committee}"),
+                )
+            } else {
+                locale.pick(
+                    format!("取消归档委员会 {committee}"),
+                    format!("Unarchive committee {committee}"),
+                )
+            }
         }
         Request::RemoteControl { command } => match command {
-            crate::remote::Control::PrepareEnable { listen } => {
-                format!("Prepare remote machine access on {listen}")
-            }
-            crate::remote::Control::Pair { .. } => "Create a remote device pairing offer".into(),
-            crate::remote::Control::PrepareEnroll => {
-                "Prepare remote device enrollment for administrator approval".into()
-            }
-            _ => "Manage remote machine access".into(),
+            crate::remote::Control::PrepareEnable { listen } => locale.pick(
+                format!("在 {listen} 上准备远程机器访问"),
+                format!("Prepare remote machine access on {listen}"),
+            ),
+            crate::remote::Control::Pair { .. } => locale
+                .pick("创建远程设备配对码", "Create a remote device pairing offer")
+                .into(),
+            crate::remote::Control::PrepareEnroll => locale
+                .pick(
+                    "准备远程设备注册以供管理员批准",
+                    "Prepare remote device enrollment for administrator approval",
+                )
+                .into(),
+            _ => locale
+                .pick("管理远程机器访问", "Manage remote machine access")
+                .into(),
         },
         other => serde_json::to_value(other)
             .ok()
             .and_then(|value| value["op"].as_str().map(|op| op.replace('_', " ")))
-            .unwrap_or_else(|| "Senate action".into()),
+            .unwrap_or_else(|| locale.pick("Senate 操作", "Senate action").into()),
     };
     let action: String = action
         .chars()
         .take(110)
-        .flat_map(char::escape_default)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    format!("{action} — requested by {requester}")
+    locale.pick(
+        format!("{action} — 请求方：{requester}"),
+        format!("{action} — requested by {requester}"),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -630,7 +738,10 @@ pub fn security_status(paths: &Paths) -> (bool, Option<String>) {
     #[cfg(target_os = "macos")]
     return (
         macos::approvals_require_touch(paths.home()),
-        macos::change_notice(paths.home()),
+        macos::change_notice(
+            paths.home(),
+            crate::BridgeConfig::locale_at(&paths.config()),
+        ),
     );
     #[cfg(not(target_os = "macos"))]
     {
@@ -809,7 +920,7 @@ pub(crate) mod macos {
             .then_some(PinChange { candidate, prior })
     }
 
-    pub(crate) fn change_notice(home: &Path) -> Option<String> {
+    pub(crate) fn change_notice(home: &Path, locale: Locale) -> Option<String> {
         pending_change(home)?;
         let observed = std::fs::metadata(home.join(PIN_NAME))
             .and_then(|metadata| metadata.modified())
@@ -817,9 +928,12 @@ pub(crate) mod macos {
                 |_| chrono::Utc::now(),
                 chrono::DateTime::<chrono::Utc>::from,
             );
-        Some(format!(
-            "The trusted app or approval policy changed on {}. Confirm that you installed it.",
-            observed.format("%Y-%m-%d")
+        let date = observed.format("%Y-%m-%d");
+        Some(locale.pick(
+            format!("受信任的应用或审批策略于 {date} 发生变更，请确认这是由你安装的。"),
+            format!(
+                "The trusted app or approval policy changed on {date}. Confirm that you installed it."
+            ),
         ))
     }
 
@@ -910,25 +1024,45 @@ pub(crate) mod macos {
         trusted_code(home).is_some()
     }
 
-    pub(crate) fn pin_doctor(home: &Path) -> crate::doctor::Check {
+    pub(crate) fn pin_doctor(home: &Path, l: Locale) -> crate::doctor::Check {
         use crate::doctor::Check;
 
         const ID: &str = "person_presence.app";
-        const FIX: &str = "Run senate setup service install --yes --app /path/to/Senate.app";
-        if let Some(notice) = change_notice(home) {
-            return Check::fail(ID, notice, Some(FIX));
+        let fix = l.pick(
+            "运行 senate setup service install --yes --app /path/to/Senate.app",
+            "Run senate setup service install --yes --app /path/to/Senate.app",
+        );
+        if let Some(notice) = change_notice(home, l) {
+            return Check::fail(ID, notice, Some(fix));
         }
         let Some((path, expected)) = trusted_code(home).and_then(|pins| pins.app) else {
-            return Check::warn(ID, "No Senate app code is pinned", Some(FIX));
+            return Check::warn(
+                ID,
+                l.pick(
+                    "尚未固定 Senate 应用代码签名",
+                    "No Senate app code is pinned",
+                ),
+                Some(fix),
+            );
         };
         let Some(requirement) = requirement("dev.senate.app") else {
-            return Check::warn(ID, "This build has no Apple signing team", Some(FIX));
+            return Check::warn(
+                ID,
+                l.pick(
+                    "此构建没有 Apple 签名团队",
+                    "This build has no Apple signing team",
+                ),
+                Some(fix),
+            );
         };
         if hash_path(&path, &requirement) != Some(expected) {
             return Check::warn(
                 ID,
-                "The installed Senate app does not match the pin",
-                Some(FIX),
+                l.pick(
+                    "已安装的 Senate 应用与固定签名不匹配",
+                    "The installed Senate app does not match the pin",
+                ),
+                Some(fix),
             );
         }
         if !crate::kernel_process::running_pids()
@@ -941,33 +1075,50 @@ pub(crate) mod macos {
         {
             return Check::warn(
                 ID,
-                "The pinned Senate app is not running",
-                Some("Open the installed Senate app"),
+                l.pick(
+                    "已固定的 Senate 应用未运行",
+                    "The pinned Senate app is not running",
+                ),
+                Some(l.pick("打开已安装的 Senate 应用", "Open the installed Senate app")),
             );
         }
-        Check::ok(ID, "The running Senate app matches its installed code pin")
+        Check::ok(
+            ID,
+            l.pick(
+                "运行中的 Senate 应用与已安装的代码固定签名一致",
+                "The running Senate app matches its installed code pin",
+            ),
+        )
     }
 
-    pub(crate) fn accessibility_doctor() -> crate::doctor::Check {
+    pub(crate) fn accessibility_doctor(l: Locale) -> crate::doctor::Check {
         use crate::doctor::Check;
         const ID: &str = "person_presence.accessibility";
-        const HELP: &str =
-            "Check Accessibility and Automation for each terminal in System Settings";
+        let help = l.pick(
+            "请在系统设置中检查各终端的辅助功能与自动化权限",
+            "Check Accessibility and Automation for each terminal in System Settings",
+        );
         if unsafe { senate_accessibility_trusted() } {
             Check::warn(
                 ID,
-                "macOS trusts this invoking process for Accessibility",
-                Some(HELP),
+                l.pick(
+                    "macOS 授予了此调用进程辅助功能权限",
+                    "macOS trusts this invoking process for Accessibility",
+                ),
+                Some(help),
             )
         } else {
             Check::ok(
                 ID,
-                "macOS does not trust this invoking process for Accessibility. Other applications' grants were not checked.",
+                l.pick(
+                    "macOS 未授予此调用进程辅助功能权限（未检查其他应用的授权）。",
+                    "macOS does not trust this invoking process for Accessibility. Other applications' grants were not checked.",
+                ),
             )
         }
     }
 
-    pub(crate) fn app_copies_doctor(home: &Path) -> Option<crate::doctor::Check> {
+    pub(crate) fn app_copies_doctor(home: &Path, l: Locale) -> Option<crate::doctor::Check> {
         use std::os::unix::ffi::OsStringExt as _;
         let (pinned, expected) = trusted_code(home)?.app?;
         let rule = requirement("dev.senate.app")?;
@@ -990,13 +1141,19 @@ pub(crate) mod macos {
             .map(|path| format!("{path:?}"))
             .collect();
         (!others.is_empty()).then(|| {
+            let joined = others.join(", ");
             crate::doctor::Check::warn(
                 "person_presence.app_copies",
-                format!(
-                    "Spotlight found team-signed Senate apps with an unpinned code hash: {}",
-                    others.join(", ")
+                l.pick(
+                    format!("Spotlight 发现了代码哈希未固定的同团队签名 Senate 应用：{joined}"),
+                    format!(
+                        "Spotlight found team-signed Senate apps with an unpinned code hash: {joined}"
+                    ),
                 ),
-                Some("Review the copies and open the pinned Senate app"),
+                Some(l.pick(
+                    "检查这些副本并打开已固定的 Senate 应用",
+                    "Review the copies and open the pinned Senate app",
+                )),
             )
         })
     }

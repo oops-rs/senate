@@ -57,8 +57,8 @@ struct SettingsView: View {
             } header: {
                 Text(verbatim: L("settings.notifications"))
             }
-            Section("Security") {
-                Toggle("Require Touch ID for approvals in Senate", isOn: Binding(
+            Section {
+                Toggle(L("settings.touch_id_approvals"), isOn: Binding(
                     get: { requireApprovalTouch },
                     set: { value in Task { await updateApprovalTouch(value) } }
                 ))
@@ -74,6 +74,8 @@ struct SettingsView: View {
                 if let securityNotice {
                     Text(verbatim: securityNotice).font(.callout).foregroundStyle(.secondary)
                 }
+            } header: {
+                Text(verbatim: L("settings.security"))
             }
             Section {
                 LabeledContent(L("settings.home_in_use")) {
@@ -137,7 +139,7 @@ struct SettingsView: View {
             context.touchIDAuthenticationAllowableReuseDuration = 0
             guard (try? await context.evaluatePolicy(
                 .deviceOwnerAuthentication,
-                localizedReason: "Turn off Touch ID for approvals in Senate"
+                localizedReason: L("settings.touch_id_turn_off_reason")
             )) == true else { return }
         }
         let changed = await Task.detached {
@@ -147,7 +149,7 @@ struct SettingsView: View {
             requireApprovalTouch = required
             securityNotice = nil
         } else {
-            securityNotice = "Senate could not verify the installed app or approval policy."
+            securityNotice = L("settings.security_verify_failed")
         }
     }
 

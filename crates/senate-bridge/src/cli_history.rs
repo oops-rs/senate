@@ -4,12 +4,12 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, bail};
 
 use super::{daemon_call, runtime};
-use crate::Paths;
 use crate::ipc::{
     Request, SessionHistoryReply, SessionHistoryRow, SessionSearchReply, TimelineDirection,
     TimelineKind, TimelineReply, TimelineToolDetail,
 };
-use senate_core::CommitteeId;
+use crate::{BridgeConfig, Paths};
+use senate_core::{CommitteeId, Locale};
 use senate_markdown::Terminal;
 
 pub(super) fn label(row: &SessionHistoryRow) -> String {
@@ -41,6 +41,7 @@ pub(super) fn history(
     search: Option<String>,
 ) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
     runtime(false)?.block_on(async {
         let mut cursor = None;
         let mut reported_build = false;
@@ -58,7 +59,13 @@ pub(super) fn history(
                 .await?;
                 if reply.indexing {
                     if !reported_build {
-                        eprintln!("Updating the local conversation index…");
+                        eprintln!(
+                            "{}",
+                            locale.pick(
+                                "正在更新本地对话索引…",
+                                "Updating the local conversation index…",
+                            )
+                        );
                         reported_build = true;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -130,6 +137,7 @@ async fn resolve(paths: &Paths, name: &str) -> anyhow::Result<String> {
 
 pub(super) fn show(name: &str) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
     let role = super::session_role::resolve(&paths, name, None)?;
     let rt = runtime(false)?;
     let id = match role {
@@ -153,19 +161,26 @@ pub(super) fn show(name: &str) -> anyhow::Result<()> {
                 let _ = child.wait();
                 return Ok(());
             };
-            let result = rt.block_on(print(&paths, id, terminal, &mut writer));
+            let result = rt.block_on(print(&paths, id, terminal, locale, &mut writer));
             drop(writer);
             let _ = child.wait();
             return result;
         }
     }
-    rt.block_on(print(&paths, id, terminal, &mut io::stdout().lock()))
+    rt.block_on(print(
+        &paths,
+        id,
+        terminal,
+        locale,
+        &mut io::stdout().lock(),
+    ))
 }
 
 async fn print(
     paths: &Paths,
     id: String,
     terminal: Terminal,
+    locale: Locale,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let mut cursor = 0;
@@ -181,17 +196,23 @@ async fn print(
         )
         .await?;
         if !page.available {
-            bail!("the session has no readable conversation");
+            bail!(
+                "{}",
+                locale.pick(
+                    "该会话没有可读的对话记录",
+                    "the session has no readable conversation",
+                )
+            );
         }
         for item in page.items {
             let (role, text) = match item.kind {
-                TimelineKind::UserMessage { text } => ("User", text),
-                TimelineKind::AssistantMessage { text } => ("Assistant", text),
-                TimelineKind::Reasoning { text } => ("Reasoning", text),
+                TimelineKind::UserMessage { text } => (locale.pick("用户", "User"), text),
+                TimelineKind::AssistantMessage { text } => (locale.pick("助手", "Assistant"), text),
+                TimelineKind::Reasoning { text } => (locale.pick("思考", "Reasoning"), text),
                 TimelineKind::SenateMessage { text, .. } => ("Senate", text),
-                TimelineKind::Notice { text, .. } => ("Notice", text),
+                TimelineKind::Notice { text, .. } => (locale.pick("提示", "Notice"), text),
                 TimelineKind::Todo { items } => (
-                    "To do",
+                    locale.pick("待办", "To do"),
                     items
                         .into_iter()
                         .map(|item| format!("- {} ({})", item.text, item.status))
@@ -224,7 +245,7 @@ async fn print(
                         text.insert(0, '\n');
                     }
                     text.insert_str(0, &name);
-                    ("Tool", text)
+                    (locale.pick("工具", "Tool"), text)
                 }
             };
             let output = writeln!(

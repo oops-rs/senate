@@ -3,12 +3,13 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use senate_core::{CommitteeId, Seq, alias::AliasName};
+use senate_core::{CommitteeId, Locale, Seq, alias::AliasName};
 use senate_observe::{
     AdminRequest, CreateGrant, GrantInfo, IssuedGrant, LinePolicy, Preview, Scope,
 };
 
 use super::{Paths, daemon_call, print_json, runtime};
+use crate::BridgeConfig;
 use crate::ipc::{CardTarget, Request};
 
 #[cfg(feature = "observe-cli")]
@@ -109,15 +110,30 @@ enum Lines {
     Published,
 }
 
-fn confirm(message: &str) -> anyhow::Result<()> {
+fn confirm(message: &str, locale: Locale) -> anyhow::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        bail!("Confirm Observe sharing in your own terminal");
+        bail!(
+            "{}",
+            locale.pick(
+                "请在自己的终端中确认 Observe 共享",
+                "Confirm Observe sharing in your own terminal",
+            )
+        );
     }
-    eprintln!("{message} Type yes to continue.");
+    eprintln!(
+        "{}",
+        locale.pick(
+            format!("{message} 输入 yes 以继续。"),
+            format!("{message} Type yes to continue."),
+        )
+    );
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     if answer.trim() != "yes" {
-        bail!("Observe sharing was declined");
+        bail!(
+            "{}",
+            locale.pick("已拒绝 Observe 共享", "Observe sharing was declined")
+        );
     }
     Ok(())
 }
@@ -140,6 +156,7 @@ pub(super) fn run(args: Observe) -> anyhow::Result<()> {
         Action::Replay(args) => return runtime(false)?.block_on(recording::replay(args)),
     };
     let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
     match action {
         Token::Create {
             name,
@@ -172,7 +189,11 @@ pub(super) fn run(args: Observe) -> anyhow::Result<()> {
             };
             if policy == Some(LinePolicy::Auto) {
                 eprintln!(
-                    "Automatic previews can disclose eligible first lines containing credentials, paths or commands."
+                    "{}",
+                    locale.pick(
+                        "自动预览可能会披露包含凭据、路径或命令的首行内容。",
+                        "Automatic previews can disclose eligible first lines containing credentials, paths or commands.",
+                    )
                 );
             }
             let command = AdminRequest::Create {
@@ -210,13 +231,17 @@ pub(super) fn run(args: Observe) -> anyhow::Result<()> {
                     command: AdminRequest::Revoke { id: token_id },
                 },
             ))?;
-            println!("Observer grant revoked.");
+            println!(
+                "{}",
+                locale.pick("已吊销观察者授权。", "Observer grant revoked.")
+            );
             Ok(())
         }
     }
 }
 
 fn line(paths: &Paths, action: Line) -> anyhow::Result<()> {
+    let locale = BridgeConfig::locale_at(&paths.config());
     let runtime = runtime(false)?;
     let request = match action {
         Line::Publish { committee, seq } => {
@@ -230,10 +255,14 @@ fn line(paths: &Paths, action: Line) -> anyhow::Result<()> {
                     },
                 },
             ))?;
-            confirm(&format!(
-                "Publish this exact preview?\n{}",
-                serde_json::to_string(&reviewed.line)?
-            ))?;
+            let preview_json = serde_json::to_string(&reviewed.line)?;
+            confirm(
+                &locale.pick(
+                    format!("要发布以下精确预览吗？\n{preview_json}"),
+                    format!("Publish this exact preview?\n{preview_json}"),
+                ),
+                locale,
+            )?;
             AdminRequest::Publish {
                 committee,
                 seq,
@@ -316,7 +345,8 @@ pub(super) fn run_card(args: CardCommand) -> anyhow::Result<()> {
         document,
     };
     let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
     runtime(false)?.block_on(daemon_call::<()>(&paths, &request))?;
-    println!("Profile card updated.");
+    println!("{}", locale.pick("资料卡已更新。", "Profile card updated."));
     Ok(())
 }
