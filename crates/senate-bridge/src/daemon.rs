@@ -6071,7 +6071,7 @@ impl Shared {
             .filter(|target| target.address() == &Address::Chair)
             .and_then(|target| target.committee().cloned());
         let seen = self.seen_before(&committee, &[thread])?;
-        let to = if companion || acting.as_person || from != asker {
+        let to = if companion || from != asker {
             let mut to = vec![asker];
             // A person's reply also answers whoever put the thread to them
             // and is waiting on their word: the escalation in force, when
@@ -6092,6 +6092,15 @@ impl Shared {
         } else {
             let (_, events) = self.thread_events(&committee, root).await?;
             let mut to = self.thread_participants(&events, &from, false);
+            if acting.as_person
+                && let Some(root_event) = events.first()
+                && let Some(by) = self
+                    .escalated_to_person_by(&committee, root_event, seen_in(&seen, thread))
+                    .await?
+                && !to.contains(&by)
+            {
+                to.push(by);
+            }
             if to.contains(&Address::Chair)
                 && self.current_chair(&committee).await.as_ref() == from.as_senator()
             {
