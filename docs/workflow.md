@@ -336,6 +336,7 @@ When something does not arrive or a session sits idle, start with:
 ```sh
 senate setup doctor          # check this machine; each problem with its fix
 senate setup doctor --json   # JSON output: {checks: [...], summary}
+senate setup doctor --fix    # repair harness config, hooks, and managed harness daemons
 ```
 
 | Check | Fails or warns when | Fix |
@@ -347,7 +348,7 @@ senate setup doctor --json   # JSON output: {checks: [...], summary}
 | `install.codex.approval`, `install.agy.grant` | Missing auto-approval for `senate` MCP tools | `senate setup install --yes` |
 | `leftovers.*` | Another bridge or old Senate still has hooks or MCP registered | Remove via `claude mcp remove` / `codex mcp remove` or edit named hook file |
 | `daemon`, `daemon.version` | Daemon is down or runs a different version than `senate` | `senate setup service install --yes` |
-| `codex.app_server` | Codex app-server does not answer | `codex app-server daemon bootstrap` |
+| `codex.app_server` | A stopped daemon warns in dedicated mode (native remote sessions need it) and fails in shared mode (hosted sessions also need it) | `senate setup doctor --fix` for a managed daemon, or start the configured `codex.listen` endpoint |
 | `sessions.git.*` | Hosted Codex worktree's shared `.git` is outside `workspace-write` sandbox | Add path to `[sandbox_workspace_write] writable_roots` as shown |
 | `sessions.*` | Orphan hosted terminals (`senate session prune`), or waiting permission prompt / screen choice (`senate attach <name>`) | As shown |
 | `uplink.*` | Parent Senate unreachable, refused registration, or runs a newer minor release | `senate update` or `cargo install senate senated` |
@@ -355,6 +356,8 @@ senate setup doctor --json   # JSON output: {checks: [...], summary}
 | `bindings.*` | Saved worktree bindings expired (`senate setup clean --yes`) or committee has no messages | As shown |
 | `wsl.*` | systemd or linger is off, or service `PATH` includes `/mnt/<drive>` | As shown |
 | `model` (server doctor) | Model tier fails self-check, triage deadline too short, or no model configured | Check endpoint/key/tool support or adjust `triage_deadline_secs` |
+
+Doctor repairs use the same session-aware restart policy as setup. Senate login-service repairs and `senated` restarts require a separate `senate setup service install --yes`.
 
 For servers, run `senated doctor --config senated.toml [--json] [--no-model]` to verify config, read-only log health, listener, `[chat_gateway]`, and Speaker models.
 

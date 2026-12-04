@@ -94,6 +94,10 @@ senate setup service install --yes
 
 For Codex, `senate setup install --yes` records per-hook trust in `config.toml` for the four lifecycle hooks that match Senate's installation, including the executable path, event, and timeout. Setup reports when it adds trust. Codex reviews changes to a hook's effective declaration and treats an explicit default such as `async = false` as equivalent to omitting it. If hook review blocks a hosted session, Senate alerts the chair so a person can attach.
 
+Setup also starts the shared Codex app-server. It tries `codex app-server daemon bootstrap` for a persistent daemon, then `codex app-server daemon start` if bootstrap fails. A runtime failure produces a warning and preserves the installed hooks. Run `senate setup install` without `--yes` to preview config and runtime changes.
+
+When Codex configuration changes, setup restarts a running daemon if its loaded thread list is empty. Codex can keep a thread loaded after its client disconnects. If any threads are loaded or the query fails, setup prints the manual restart command. To apply changes and restart even with loaded sessions, use `senate setup install --yes --restart`. Service installation also starts a stopped harness daemon. An explicit `[codex] listen` socket leaves that app-server under your control.
+
 Bind any git repository and start working:
 
 ```sh
@@ -175,7 +179,7 @@ nvm install --lts && npm install -g @openai/codex
   echo "$(getent ahostsv4 <gateway host> | awk 'NR==1{print $1}') <gateway host>" | sudo tee -a /etc/hosts
   ```
   The pin goes stale if the gateway's address changes. Windows Codex is not affected, since it uses Windows' resolver. See also [docs/codex-aaaa-refused.md](codex-aaaa-refused.md).
-- **Hosted Codex needs Codex's app-server daemon** (`codex app-server daemon start`, as `senate setup install` says). It is a plain background process, not a systemd unit, so it stops with the distro. Start it again after the distro restarts, or have Codex manage it with `codex app-server daemon bootstrap`.
+- **Codex on WSL.** If persistent bootstrap is unavailable, setup starts the shared daemon as a background process. After the distro stops, `senate setup doctor --fix` can start it again. With `[codex] hosted_app_server = "shared"`, a hosted launch that finds the managed daemon down starts it and retries once. The default dedicated mode uses a separate app-server for each hosted session.
 
 Then set up Senate as in Mode 1. `senate setup init` and `senate setup service install` notice WSL and print the steps below.
 

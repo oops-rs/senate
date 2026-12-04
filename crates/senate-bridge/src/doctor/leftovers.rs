@@ -163,9 +163,9 @@ fn find(opts: &InstallOptions) -> Vec<Leftover> {
     }
     found.extend(hooks(
         "claude",
-        &plan.settings_after,
+        &plan.claude.settings_after,
         Some("hooks"),
-        &plan.settings_path,
+        &plan.claude.settings_path,
         exe,
     ));
     if let Some(codex) = &plan.codex

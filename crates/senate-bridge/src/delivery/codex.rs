@@ -327,12 +327,13 @@ pub struct AppServer {
 impl AppServer {
     /// Connect, upgrade, `initialize`.
     pub async fn connect(transport: &Transport) -> Result<Self, CodexError> {
-        Self::connect_with_settings(transport, false).await
+        Self::connect_with_settings(transport, false, None).await
     }
 
     pub(crate) async fn connect_with_settings(
         transport: &Transport,
         experimental: bool,
+        home: Option<&Path>,
     ) -> Result<Self, CodexError> {
         let connect_error = |reason: String| CodexError::Connect {
             transport: transport.to_string(),
@@ -361,7 +362,11 @@ impl AppServer {
                 (ws, None)
             }
             Transport::Proxy { program } => {
-                let mut child = tokio::process::Command::new(program)
+                let mut command = tokio::process::Command::new(program);
+                if let Some(home) = home {
+                    command.env("CODEX_HOME", home);
+                }
+                let mut child = command
                     .args(["app-server", "proxy"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -438,6 +443,22 @@ impl AppServer {
             }
             return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    /// The first page suffices: a continuation also rules out a proven idle daemon.
+    pub(crate) async fn has_loaded_threads(&mut self) -> Result<bool, CodexError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            data: Vec<String>,
+            next_cursor: Option<String>,
+        }
+        let result = self
+            .request("thread/loaded/list", "", json!({"limit": 1}))
+            .await?;
+        let page: Page = serde_json::from_value(result)
+            .map_err(|e| CodexError::Protocol(format!("thread/loaded/list: {e}")))?;
+        Ok(!page.data.is_empty() || page.next_cursor.is_some())
     }
 
     pub(crate) async fn model_ids(&mut self) -> Result<Vec<String>, CodexError> {

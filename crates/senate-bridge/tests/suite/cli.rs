@@ -503,7 +503,10 @@ fn install_is_a_dry_run_without_yes_and_idempotent_with_it() {
     .unwrap();
     let after_first = std::fs::read(&settings).unwrap();
     let text = install(true);
-    assert!(text.contains("Nothing to do: already installed."), "{text}");
+    assert!(
+        text.contains("Harness configuration is up to date."),
+        "{text}"
+    );
     assert!(text.contains("already registered"));
     assert!(text.contains("already up to date"));
     assert_eq!(
@@ -582,9 +585,17 @@ fn install_sets_up_codex_in_its_config_toml() {
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
     let (claude_bin, _log) = fake_claude(dir.path());
     let exe = std::fs::canonicalize(BIN).unwrap();
+    let senate = dir.path().join("senate");
+    std::fs::create_dir(&senate).unwrap();
+    std::fs::write(
+        senate.join("senate.toml"),
+        "[codex]\nlisten = 'unix:///custom.sock'",
+    )
+    .unwrap();
     let install = |yes: bool| {
         let mut cmd = bridge(dir.path(), &dir.path().join("senate"));
-        cmd.args(["setup", "install", "--no-agy", "--codex", "--codex-home"])
+        cmd.env("PATH", dir.path())
+            .args(["setup", "install", "--no-agy", "--codex", "--codex-home"])
             .arg(&codex_home)
             .arg("--claude-dir")
             .arg(&claude_dir)
@@ -622,7 +633,7 @@ fn install_sets_up_codex_in_its_config_toml() {
     );
     assert!(text.contains("[[hooks.UserPromptSubmit.hooks]]"), "{text}");
     assert!(text.contains("+ hooks.state."), "{text}");
-    assert!(text.contains("codex app-server daemon start"), "{text}");
+    assert!(!text.contains("codex app-server daemon start"), "{text}");
     assert!(text.contains("codex --remote unix://"), "{text}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
 
@@ -660,8 +671,193 @@ fn install_sets_up_codex_in_its_config_toml() {
     )
     .unwrap();
     let text = install(true);
-    assert!(text.contains("Nothing to do: already installed."), "{text}");
+    assert!(
+        text.contains("Harness configuration is up to date."),
+        "{text}"
+    );
     assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_bootstrap_lifecycle() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path();
+    let senate = root.join("senate");
+    std::fs::create_dir(&senate).unwrap();
+    let codex_home = root.join("custom-home");
+    let config = codex_home.join("config.toml");
+    common::fake_codex::lifecycle_bin(root);
+    let fake = common::fake_codex::FakeCodex::bind(root.join("codex.sock"));
+    let (claude, _) = fake_claude(root);
+    std::fs::rename(claude, root.join("claude")).unwrap();
+    let command = || {
+        let mut cmd = brief(root, &senate);
+        cmd.env(
+            "PATH",
+            std::env::join_paths([root, Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
+        )
+        .env("CODEX_HOME", &codex_home);
+        cmd
+    };
+    let install = |args: &[&str]| {
+        let out = command()
+            .args(["setup", "install", "--agy"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let actions = || std::fs::read_to_string(root.join("actions")).unwrap_or_default();
+    let preview = install(&[]);
+    assert!(
+        preview.contains("Would run codex app-server daemon bootstrap"),
+        "{preview}"
+    );
+    assert!(!config.exists() && actions().is_empty());
+    install(&["--yes"]);
+    assert_eq!(actions(), "bootstrap\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("homes")).unwrap().trim(),
+        codex_home.canonicalize().unwrap().to_str().unwrap()
+    );
+
+    // No drift, even with a force flag. Changing only the config now requires restart.
+    install(&["--yes", "--restart"]);
+    assert_eq!(actions(), "bootstrap\n");
+    std::fs::write(&config, "").unwrap();
+    assert!(install(&[]).contains("Would run `codex app-server daemon restart`"));
+    assert_eq!(actions(), "bootstrap\n");
+    install(&["--yes"]);
+    assert_eq!(actions(), "bootstrap\nrestart\n");
+
+    fake.state.lock().unwrap().loaded_list_unsupported = true;
+    std::fs::write(&config, "").unwrap();
+    let unknown = install(&["--yes"]);
+    assert!(
+        unknown.contains("Could not verify") && unknown.contains("codex app-server daemon restart"),
+        "{unknown}"
+    );
+    assert_eq!(actions(), "bootstrap\nrestart\n");
+    fake.state.lock().unwrap().loaded_list_unsupported = false;
+    fake.idle("native-session");
+    std::fs::write(&config, "").unwrap();
+    let deferred = install(&["--yes"]);
+    assert!(
+        deferred.contains("loaded sessions")
+            && deferred.contains("codex app-server daemon restart"),
+        "{deferred}"
+    );
+    assert_eq!(actions(), "bootstrap\nrestart\n");
+    std::fs::write(&config, "").unwrap();
+    install(&["--yes", "--restart"]);
+    assert_eq!(actions(), "bootstrap\nrestart\nrestart\n");
+
+    std::fs::remove_file(root.join("running")).unwrap();
+    std::fs::write(root.join("fail-bootstrap"), "").unwrap();
+    install(&["--yes"]);
+    assert!(actions().ends_with("bootstrap\nstart\n"));
+    std::fs::remove_file(root.join("running")).unwrap();
+    std::fs::write(root.join("fail-start"), "").unwrap();
+    std::fs::write(&config, "").unwrap();
+    let agy_config = root.join(".gemini/config/mcp_config.json");
+    std::fs::remove_file(&agy_config).unwrap();
+    let failed = install(&["--yes"]);
+    assert!(
+        failed.contains("fixture bootstrap failure") && failed.contains("fixture start failure"),
+        "{failed}"
+    );
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("hooks.SessionStart")
+    );
+    assert!(agy_config.exists());
+    let before = actions();
+    let probes = std::fs::read(root.join("probes")).unwrap();
+    std::fs::write(
+        senate.join("senate.toml"),
+        "[codex]\nlisten = 'unix:///custom.sock'",
+    )
+    .unwrap();
+    std::fs::write(&config, "").unwrap();
+    install(&["--yes", "--restart"]);
+    assert_eq!(actions(), before);
+    assert_eq!(std::fs::read(root.join("probes")).unwrap(), probes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_bootstrap_doctor_and_service_use_the_managed_daemon() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path();
+    common::fake_codex::lifecycle_bin(root);
+    let _server = common::fake_codex::FakeCodex::bind(root.join("codex.sock"));
+    // Keep the service manager off PATH, including when doctor verifies the repair.
+    let nc = ["/usr/bin/nc", "/bin/nc"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(nc, root.join("nc")).unwrap();
+    let (claude, _) = fake_claude(root);
+    std::fs::rename(claude, root.join("claude")).unwrap();
+    let paths = senate_bridge::Paths::new(root.join("senate"));
+    paths.ensure_home().unwrap();
+    let run = |args: &[&str]| {
+        bridge(root, paths.home())
+            .env("PATH", root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = |args: &[&str]| {
+        let out = run(args);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "codex.app_server")
+            .unwrap()
+            .clone()
+    };
+    std::fs::write(paths.config(), "person = 'alice'\n[local]\n").unwrap();
+    assert_eq!(report(&["setup", "doctor", "--json"])["status"], "warn");
+    std::fs::write(
+        paths.config(),
+        "person = 'alice'\n[local]\n[codex]\nhosted_app_server = 'shared'\n",
+    )
+    .unwrap();
+    assert_eq!(report(&["setup", "doctor", "--json"])["status"], "fail");
+    let service = run(&[
+        "setup",
+        "service",
+        "install",
+        "--senated",
+        "/fixture/senated",
+    ]);
+    assert!(
+        service.status.success()
+            && String::from_utf8_lossy(&service.stdout)
+                .contains("Would run codex app-server daemon bootstrap"),
+        "{service:?}"
+    );
+    assert!(!root.join("actions").exists());
+    assert_eq!(
+        report(&["setup", "doctor", "--fix", "--json"])["status"],
+        "ok"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("actions")).unwrap(),
+        "bootstrap\n"
+    );
+    assert!(root.join(".codex/config.toml").exists());
+    assert!(!paths.home().join("bin").exists());
+    assert!(
+        !root
+            .join("Library/LaunchAgents/dev.senate.senated.plist")
+            .exists()
+    );
+    assert!(!root.join(".config/systemd/user/senated.service").exists());
 }
 
 #[test]

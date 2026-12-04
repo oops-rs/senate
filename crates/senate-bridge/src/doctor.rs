@@ -634,8 +634,8 @@ pub fn install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
     };
     let mut checks = Vec::new();
 
-    let mut claude = plan.settings_changes.clone();
-    match &plan.mcp {
+    let mut claude = plan.claude.settings_changes.clone();
+    match &plan.claude.mcp {
         install::McpPlan::Present => {}
         install::McpPlan::Add => claude.push(format!("+ mcpServers.{}", crate::mcp::SERVER_NAME)),
         install::McpPlan::Replace { current } => claude.push(format!(
@@ -643,11 +643,11 @@ pub fn install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
             crate::mcp::SERVER_NAME
         )),
     }
-    if plan.command == install::CommandPlan::Write {
+    if plan.claude.command == install::CommandPlan::Write {
         claude.push(format!("~ {}", opts.command_path().display()));
     }
     checks.push(drift("install.claude", "Claude Code", &claude, l));
-    if plan.command == install::CommandPlan::Foreign {
+    if plan.claude.command == install::CommandPlan::Foreign {
         checks.push(Check::warn(
             "install.claude.command",
             l.pick(

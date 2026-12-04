@@ -315,6 +315,19 @@ pub struct CodexPlan {
     pub changes: Vec<String>,
 }
 
+pub(crate) fn home(override_dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = override_dir.or_else(|| {
+        std::env::var_os("CODEX_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }) {
+        return Ok(absolute_home(&dir)?);
+    }
+    Ok(dirs::home_dir()
+        .context("cannot find the home directory")?
+        .join(".codex"))
+}
+
 /// Codex canonicalizes an explicit CODEX_HOME. On a first install the
 /// directory may not exist yet, so resolve its existing parent first.
 pub(super) fn absolute_home(home: &Path) -> std::io::Result<PathBuf> {
@@ -406,32 +419,10 @@ pub fn render(plan: &CodexPlan, exe: &str, applied: bool, locale: Locale, out: &
             )
         );
     }
-    let _ = writeln!(
-        out,
-        "   {}",
-        match (applied, zh) {
-            (true, true) => "需要手动做一次：",
-            (false, true) => "需要手动做一次（加 --yes 之后）：",
-            (true, false) => "Once, by hand:",
-            (false, false) => "Once, by hand (after --yes):",
-        }
-    );
-    let _ = writeln!(
-        out,
-        "   - {}\n\
-         \x20      codex app-server daemon start\n\
-         \x20      codex --remote unix://        (e.g. alias cx='codex --remote unix://')\n\
-         \x20    {}",
-        locale.pick(
-            "让 Codex 连到托管的 app-server（bridge 通过它推送消息）：",
-            "Run Codex against the managed app-server, which the bridge pushes through:"
-        ),
-        locale.pick(
-            "如果 app-server 已在运行，执行 `codex app-server daemon restart` 后才会加载新的 MCP server 和钩子。",
-            "A daemon that was already running loads the new MCP server and hooks after\n\
-             \x20    `codex app-server daemon restart`."
-        )
-    );
+    let _ = writeln!(out, "   {}", locale.pick(
+        "原生 Codex 会话可用 `codex --remote unix://` 连接到托管的 app-server。",
+        "For a native Codex session, connect to the managed app-server with `codex --remote unix://`."
+    ));
     let _ = writeln!(
         out,
         "   - {}",

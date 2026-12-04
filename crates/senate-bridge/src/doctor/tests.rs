@@ -257,7 +257,7 @@ fn write_json(path: &Path, value: &Value) {
 /// Everything as `setup install` leaves it.
 fn installed(opts: &InstallOptions) {
     let plan = install::plan(opts).unwrap();
-    write_json(&plan.settings_path, &plan.settings_after);
+    write_json(&plan.claude.settings_path, &plan.claude.settings_after);
     let exe = opts.exe.to_string_lossy();
     write_json(
         &opts.user_config,
@@ -754,23 +754,25 @@ fn a_codex_app_server_that_is_down_names_the_daemon_command() {
 
     machine.codex = Some(Err(CodexProbe::Down {
         text: "the Codex app-server daemon is not running".into(),
+        mode: crate::delivery::codex::HostedAppServer::Shared,
         managed: true,
     }));
     let checks = live(&machine, EN);
     let codex = by_id(&checks, "codex.app_server");
     assert_eq!(codex.status, Status::Fail);
     assert!(codex.found.contains("cannot start or restore"), "{codex:?}");
-    assert_eq!(
-        codex.fix.as_deref(),
-        Some("codex app-server daemon bootstrap")
-    );
+    assert_eq!(codex.fix.as_deref(), Some("senate setup doctor --fix"));
 
     // A socket of the person's own: there is no managed daemon to start.
     machine.codex = Some(Err(CodexProbe::Down {
         text: "no Codex app-server is listening on /s".into(),
+        mode: crate::delivery::codex::HostedAppServer::Dedicated,
         managed: false,
     }));
-    assert_eq!(by_id(&live(&machine, EN), "codex.app_server").fix, None);
+    let checks = live(&machine, EN);
+    let custom = by_id(&checks, "codex.app_server");
+    assert_eq!(custom.status, Status::Warn);
+    assert_eq!(custom.fix, None);
 
     machine.codex = Some(Err(CodexProbe::Failed("odd".into())));
     assert_eq!(

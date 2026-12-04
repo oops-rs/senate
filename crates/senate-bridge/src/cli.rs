@@ -1514,6 +1514,11 @@ enum SetupCmd {
         /// agy's directory holding config/ and antigravity-cli/ (default: ~/.gemini).
         #[arg(long, value_name = "DIR")]
         gemini_dir: Option<PathBuf>,
+        #[arg(long, help = cli_locale().pick(
+            "更改 Codex 配置后，即使有会话也重启共享 app-server。",
+            "Restart the shared app-server after changing Codex configuration, even with loaded sessions."
+        ))]
+        restart: bool,
         /// Write the changes.
         #[arg(long)]
         yes: bool,
@@ -1555,11 +1560,16 @@ enum SetupCmd {
     /// bridges left behind; the Senate this machine talks to and the one
     /// above it (reachable, registered, version, log epoch, cursors); the
     /// worktree bindings; hosted sessions; and, in WSL, systemd and linger.
-    /// Exits non-zero when a check fails. Changes nothing.
+    /// Exits non-zero when a check fails. Read-only unless --fix is given.
     #[command(after_help = "Examples:
   senate setup doctor
   senate setup doctor --json")]
     Doctor {
+        #[arg(long, help = cli_locale().pick(
+            "修复客户端配置、钩子和托管的客户端守护进程。",
+            "Repair harness configuration, hooks, and managed harness daemons."
+        ))]
+        fix: bool,
         /// Print JSON: {checks: [{id, status, found, fix?}], summary}.
         #[arg(long)]
         json: bool,
@@ -3743,7 +3753,7 @@ fn service_spec() -> anyhow::Result<(service::Spec, Locale)> {
 
 /// `senate setup doctor`: every check, printed; a failed one fails the
 /// command.
-fn run_doctor(json: bool) -> anyhow::Result<()> {
+fn run_doctor(json: bool, fix: bool) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     let exe = std::env::current_exe()
@@ -3754,13 +3764,29 @@ fn run_doctor(json: bool) -> anyhow::Result<()> {
         exe.clone(),
         None,
         None,
-        install::Choice::Auto,
+        install::Choice::Auto.including_configured_codex(&paths.config()),
         None,
         install::Choice::Auto,
         None,
     )
     .map(|o| o.with_locale(locale))
     .map_err(|e| format!("{e:#}"));
+    if fix && let Ok(opts) = &install {
+        let repairs = install::plan(opts).and_then(|plan| {
+            runtime(false)?.block_on(plan.setup(opts, &paths.config(), true, false, |line| {
+                eprintln!("{line}")
+            }))
+        });
+        if let Err(e) = repairs {
+            eprintln!(
+                "{} {e:#}",
+                locale.pick(
+                    "警告：客户端修复未完成。",
+                    "Warning: harness repairs were incomplete."
+                )
+            );
+        }
+    }
     let spec = service_spec().ok().map(|(spec, _)| spec);
     let senated = service::locate_senated(&exe, std::env::var_os("PATH").as_deref());
     let wsl = crate::doctor::Wsl::here();
@@ -3961,6 +3987,18 @@ fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result<()> {
                 "{}",
                 service::render_install(&plan, spec.platform, yes, locale)
             );
+            let rt = runtime(false)?;
+            for program in &plan.programs {
+                let harness = install::runtime::HarnessRuntime::for_service(program);
+                if let Some(line) = rt.block_on(harness.ensure(
+                    &spec.config,
+                    install::runtime::ConfigUpdate::Unchanged,
+                    yes,
+                    locale,
+                )) {
+                    println!("{line}");
+                }
+            }
             if let Some(distro) = crate::wsl::distro() {
                 print!("{}", crate::wsl::notes(&distro, locale));
             }
@@ -5618,6 +5656,7 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
             agy,
             no_agy,
             gemini_dir,
+            restart,
             yes,
             claude_dir,
             claude_bin,
@@ -5638,14 +5677,13 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
             };
             // The report is in the bridge's language; before senate.toml
             // exists, the default.
-            let locale = Paths::from_env()
-                .map(|p| BridgeConfig::locale_at(&p.config()))
-                .unwrap_or_default();
+            let config = Paths::from_env()?.config();
+            let locale = BridgeConfig::locale_at(&config);
             let opts = install::InstallOptions::resolve(
                 exe,
                 claude_dir,
                 claude_bin,
-                choice(no_codex, codex),
+                choice(no_codex, codex).including_configured_codex(&config),
                 codex_home,
                 choice(no_agy, agy),
                 gemini_dir,
@@ -5653,15 +5691,21 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
             .with_locale(locale);
             let plan = install::plan(&opts)?;
             let apply = yes && !plan.is_noop();
-            if apply {
-                install::apply(&plan, &opts)?;
+            let mut notes = Vec::new();
+            let result =
+                runtime(false)?
+                    .block_on(plan.setup(&opts, &config, yes, restart, |line| notes.push(line)));
+            if result.is_ok() {
+                if apply || verbose {
+                    print!("{}", install::render(&plan, &opts, yes));
+                } else {
+                    print!("{}", install::render_brief(&plan, &opts, terminal));
+                }
             }
-            // Applying is rare and its by-hand steps matter: say it all.
-            if apply || verbose {
-                print!("{}", install::render(&plan, &opts, apply));
-            } else {
-                print!("{}", install::render_brief(&plan, &opts, terminal));
+            for line in notes {
+                println!("{line}");
             }
+            result?;
             println!("{}", completion::install_hint(locale));
             // An upgrade does not reach a service that runs its own copy.
             if let Ok((spec, _)) = service_spec()
@@ -5684,7 +5728,7 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
                 anyhow::bail!("The cgroup launcher is only used on Linux and WSL");
             }
         }
-        SetupCmd::Doctor { json } => run_doctor(json),
+        SetupCmd::Doctor { json, fix } => run_doctor(json, fix),
         SetupCmd::Clean { yes, delete_logs } => {
             let (paths, settings) = settings_here();
             let report = binding::free(&paths, &settings, yes, delete_logs)?;

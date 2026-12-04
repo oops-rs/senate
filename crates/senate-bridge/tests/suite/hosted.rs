@@ -6031,6 +6031,64 @@ async fn a_busy_hosted_session_is_never_typed_into_and_is_not_called_stuck() {
     h.stop().await;
 }
 
+/// An unavailable proxy is recoverable before the first thread is created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
+    let mut h = Harness::new().await;
+    h.dir = tempfile::tempdir_in("/tmp").unwrap();
+    h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
+    h.paths.ensure_home().unwrap();
+    let bin = common::fake_codex::lifecycle_bin(h.dir.path());
+    let fake = h.codex();
+    std::fs::write(
+        h.paths.config(),
+        format!("[codex]\nbin = {bin:?}\nhosted_app_server = 'shared'\n"),
+    )
+    .unwrap();
+    h.config.committees.push(committee());
+    let cwd = h.workdir("shared", None);
+    start(&mut h).await;
+    let request = Request::Spawn {
+        attempt_id: None,
+        session: Default::default(),
+        runtime: Some(HostedRuntime::Codex),
+        profile: None,
+        committee: committee(),
+        alias: None,
+        duty: None,
+        cwd,
+        chair: false,
+        secretary: false,
+        prompt: None,
+        model: Default::default(),
+    };
+    let fail = h.dir.path().join("fail-start");
+    std::fs::write(&fail, "").unwrap();
+    let error = ipc::request::<SpawnReply>(&h.socket(), &request, TIMEOUT, TIMEOUT)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("fixture start failure"),
+        "{error}"
+    );
+    assert!(!fake.methods().iter().any(|m| m == "thread/start"));
+    let actions = h.dir.path().join("actions");
+    assert_eq!(std::fs::read_to_string(&actions).unwrap(), "start\n");
+
+    std::fs::remove_file(fail).unwrap();
+    let reply: SpawnReply = call(&h, &request).await;
+    assert!(reply.session_id.starts_with("hosted-thread-"));
+    assert_eq!(std::fs::read_to_string(actions).unwrap(), "start\nstart\n");
+    assert_eq!(
+        fake.methods()
+            .iter()
+            .filter(|m| *m == "thread/start")
+            .count(),
+        1
+    );
+    h.stop().await;
+}
+
 /// With no Codex app-server running, spawning a hosted Codex says that,
 /// and how to start one, instead of a raw socket error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

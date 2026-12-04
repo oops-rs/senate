@@ -11,8 +11,7 @@ use senate_core::{CommitteeId, Locale, Seq};
 use super::{Check, SERVICE_INSTALL};
 use crate::client::ApiClient;
 use crate::config::Hosted;
-use crate::delivery::codex::DAEMON_BOOTSTRAP;
-use crate::delivery::codex::{AppServer, CodexConfig, Transport};
+use crate::delivery::codex::{AppServer, CodexConfig, HostedAppServer, Transport};
 use crate::ipc::{
     self, Registration, Request, ServerHealthReply, SessionsReply, StatusReply, UplinkStatus,
 };
@@ -70,10 +69,12 @@ pub struct Live {
 /// Why the Codex app-server did not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexProbe {
-    /// Its daemon is not running; the text says how to start it.
-    /// `managed`: the managed daemon (no `codex.listen`), which
-    /// `codex app-server daemon bootstrap` starts and keeps running.
-    Down { text: String, managed: bool },
+    /// The endpoint did not answer. Only managed endpoints can be repaired by setup.
+    Down {
+        text: String,
+        managed: bool,
+        mode: HostedAppServer,
+    },
     /// Something else went wrong.
     Failed(String),
 }
@@ -99,7 +100,8 @@ async fn probe_codex(paths: &Paths) -> Option<Result<(), CodexProbe>> {
         match tokio::time::timeout(ASK, AppServer::connect(&transport)).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) if e.is_daemon_down() => Err(CodexProbe::Down {
-                text: e.to_string(),
+                text: transport.to_string(),
+                mode: config.hosted_app_server,
                 managed: matches!(transport, Transport::Proxy { .. }),
             }),
             Ok(Err(e)) => Err(CodexProbe::Failed(e.to_string())),
@@ -620,14 +622,23 @@ fn codex_check(codex: &Result<(), CodexProbe>, l: Locale) -> Check {
             "codex.app_server",
             l.pick("Codex app-server 有回应", "the Codex app-server answers"),
         ),
-        Err(CodexProbe::Down { text, managed }) => Check::fail(
-            "codex.app_server",
-            l.pick(
-                format!("Codex app-server 没有运行，托管的 Codex 无法启动或恢复：{text}"),
-                format!("hosted Codex sessions cannot start or restore: {text}"),
-            ),
-            managed.then_some(DAEMON_BOOTSTRAP),
-        ),
+        Err(CodexProbe::Down {
+            text,
+            managed,
+            mode,
+        }) => {
+            let fix = managed.then_some("senate setup doctor --fix");
+            match mode {
+                HostedAppServer::Shared => Check::fail("codex.app_server", l.pick(
+                    format!("共享 Codex app-server 未运行，托管会话无法启动或恢复：{text}"),
+                    format!("The shared Codex app-server is down. Hosted sessions cannot start or restore: {text}")
+                ), fix),
+                HostedAppServer::Dedicated => Check::warn("codex.app_server", l.pick(
+                    format!("Codex app-server 未运行（{text}）。只有原生 `codex --remote unix://` 会话需要它；托管会话使用各自的 app-server。"),
+                    format!("The Codex app-server is down ({text}). Only native `codex --remote unix://` sessions need it. Hosted sessions use dedicated app-servers.")
+                ), fix),
+            }
+        }
         Err(CodexProbe::Failed(e)) => Check::warn(
             "codex.app_server",
             l.pick(

@@ -12,8 +12,7 @@
 //!
 //! 5. With Codex (`codex` on PATH, or `--codex`; `--no-codex` skips it):
 //!    the same MCP server and hooks in `<codex home>/config.toml`
-//!    ([`codex`]), and what to do once by hand (trust the hooks, run the
-//!    managed app-server and `codex --remote`).
+//!    ([`codex`]), and the lifecycle of the shared app-server ([`runtime`]).
 //!
 //! 6. With the Antigravity CLI (`agy` on PATH, or `--agy`; `--no-agy`
 //!    skips it): the MCP server, the hooks and the approval of Senate's
@@ -51,7 +50,11 @@ use crate::mcp::SERVER_NAME;
 
 pub mod agy;
 pub mod codex;
+mod harness;
 mod order;
+pub(crate) mod runtime;
+
+use harness::HarnessSetup;
 
 use order::KeyOrder;
 
@@ -178,6 +181,19 @@ pub enum Choice {
     No,
 }
 
+impl Choice {
+    /// An explicitly configured executable also identifies Codex off PATH.
+    pub(crate) fn including_configured_codex(self, path: &Path) -> Self {
+        if self == Self::Auto
+            && crate::delivery::codex::CodexConfig::load(path).is_ok_and(|cfg| cfg.bin.is_some())
+        {
+            Self::Yes
+        } else {
+            self
+        }
+    }
+}
+
 /// `name` as an executable file in the first of `path`'s directories that
 /// has one. On Windows a bare name also matches `name.exe`, then
 /// `name.cmd` (an npm wrapper), in each directory.
@@ -241,16 +257,7 @@ impl InstallOptions {
             Choice::Auto => codex_home.is_some() || on_path("codex"),
         };
         if wanted {
-            let home = match codex_home.or_else(|| {
-                std::env::var_os("CODEX_HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            }) {
-                Some(home) => codex::absolute_home(&home)?,
-                None => dirs::home_dir()
-                    .context("cannot find the home directory")?
-                    .join(".codex"),
-            };
+            let home = codex::home(codex_home)?;
             opts.codex_config = Some(home.join("config.toml"));
         }
         let wanted = match agy {
@@ -525,7 +532,7 @@ fn remove_args() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct InstallPlan {
+pub struct ClaudePlan {
     pub settings_path: PathBuf,
     pub settings_existed: bool,
     pub settings_after: Value,
@@ -534,17 +541,27 @@ pub struct InstallPlan {
     pub settings_changes: Vec<String>,
     pub mcp: McpPlan,
     pub command: CommandPlan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstallPlan {
+    pub claude: ClaudePlan,
     pub codex: Option<codex::CodexPlan>,
     pub agy: Option<agy::AgyPlan>,
 }
 
 impl InstallPlan {
     pub fn is_noop(&self) -> bool {
-        self.settings_changes.is_empty()
-            && self.mcp == McpPlan::Present
-            && self.command != CommandPlan::Write
-            && self.codex.as_ref().is_none_or(|c| c.changes.is_empty())
-            && self.agy.as_ref().is_none_or(|a| a.changes() == 0)
+        self.harnesses().all(|client| !client.changed())
+    }
+
+    fn harnesses(&self) -> impl Iterator<Item = &dyn HarnessSetup> {
+        // Finish the standalone clients before the Claude registration subprocess.
+        self.codex
+            .iter()
+            .map(|p| p as &dyn HarnessSetup)
+            .chain(self.agy.iter().map(|p| p as &dyn HarnessSetup))
+            .chain(std::iter::once(&self.claude as &dyn HarnessSetup))
     }
 }
 
@@ -561,42 +578,17 @@ fn command_plan(opts: &InstallOptions) -> CommandPlan {
 
 /// Work out the changes. Reads only.
 pub fn plan(opts: &InstallOptions) -> anyhow::Result<InstallPlan> {
-    let path = opts.settings_path();
-    let (existed, mut settings, settings_order) = match std::fs::read_to_string(&path) {
-        Ok(text) if text.trim().is_empty() => (true, json!({}), KeyOrder::default()),
-        Ok(text) => (
-            true,
-            serde_json::from_str(&text).with_context(|| {
-                format!(
-                    "{} is not valid JSON; fix it first (nothing was changed)",
-                    path.display()
-                )
-            })?,
-            KeyOrder::of(&text),
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (false, json!({}), KeyOrder::default())
-        }
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let changes = merge_settings(&mut settings, &opts.exe_str()).map_err(anyhow::Error::msg)?;
     Ok(InstallPlan {
-        settings_path: path,
-        settings_existed: existed,
-        settings_after: settings,
-        settings_order,
-        settings_changes: changes,
-        mcp: mcp_plan(opts),
-        command: command_plan(opts),
+        claude: ClaudePlan::config_plan(&opts.claude_dir, opts)?,
         codex: opts
             .codex_config
             .as_deref()
-            .map(|path| codex::plan(path, &opts.exe_str()))
+            .map(|path| codex::CodexPlan::config_plan(path, opts))
             .transpose()?,
         agy: opts
             .gemini_dir
             .as_deref()
-            .map(|dir| agy::plan(dir, &opts.exe_str()))
+            .map(|path| agy::AgyPlan::config_plan(path, opts))
             .transpose()?,
     })
 }
@@ -635,7 +627,7 @@ pub fn render_brief(
     let mut rows = vec![
         (
             "MCP server",
-            match &plan.mcp {
+            match &plan.claude.mcp {
                 McpPlan::Present => l.pick("已注册", "registered").to_owned(),
                 McpPlan::Add => l.pick("将注册", "will be registered").to_owned(),
                 McpPlan::Replace { current } => l.pick(
@@ -646,11 +638,11 @@ pub fn render_brief(
         ),
         (
             l.pick("Claude Code 设置", "Claude Code settings"),
-            changes(plan.settings_changes.len()),
+            changes(plan.claude.settings_changes.len()),
         ),
         (
             l.pick("/senate 命令", "/senate command"),
-            match plan.command {
+            match plan.claude.command {
                 CommandPlan::Present => current(),
                 CommandPlan::Write => l.pick("将写入", "will be written").to_owned(),
                 CommandPlan::Foreign => l
@@ -673,7 +665,10 @@ pub fn render_brief(
         out,
         "{}",
         if plan.is_noop() {
-            l.pick("无需改动：已经安装。", "Nothing to do: already installed.")
+            l.pick(
+                "客户端配置已是最新。",
+                "Harness configuration is up to date.",
+            )
         } else {
             l.pick(
                 "这是预演。加 --yes 执行；--verbose 显示每处改动。",
@@ -713,7 +708,7 @@ pub fn render(plan: &InstallPlan, opts: &InstallOptions, applied: bool) -> Strin
             Locale::En => format!("MCP server `{SERVER_NAME}` at user scope"),
         }
     );
-    match &plan.mcp {
+    match &plan.claude.mcp {
         McpPlan::Present => {
             let _ = writeln!(
                 out,
@@ -748,16 +743,16 @@ pub fn render(plan: &InstallPlan, opts: &InstallOptions, applied: bool) -> Strin
              .senate/agent file in the worktree suggests an initial alias."
         )
     );
-    let _ = writeln!(out, "\n2. {}", plan.settings_path.display());
-    if plan.settings_changes.is_empty() {
+    let _ = writeln!(out, "\n2. {}", plan.claude.settings_path.display());
+    if plan.claude.settings_changes.is_empty() {
         let _ = writeln!(out, "   {}", l.pick("已是最新", "already up to date"));
     } else {
-        for c in &plan.settings_changes {
+        for c in &plan.claude.settings_changes {
             let _ = writeln!(out, "   {c}");
         }
         let excerpt = json!({
-            "hooks": plan.settings_after.get("hooks").cloned().unwrap_or(Value::Null),
-            "crossSessionInbound": plan.settings_after.get("crossSessionInbound").cloned().unwrap_or(Value::Null),
+            "hooks": plan.claude.settings_after.get("hooks").cloned().unwrap_or(Value::Null),
+            "crossSessionInbound": plan.claude.settings_after.get("crossSessionInbound").cloned().unwrap_or(Value::Null),
         });
         let _ = writeln!(
             out,
@@ -780,7 +775,7 @@ pub fn render(plan: &InstallPlan, opts: &InstallOptions, applied: bool) -> Strin
                 "其他所有键和钩子都保留，顺序不变",
                 "Every other key and hook is kept, in its original order"
             ),
-            match (plan.settings_existed, zh) {
+            match (plan.claude.settings_existed, zh) {
                 (true, true) => "；原文件另存为 settings.json.bak。",
                 (true, false) => "; the previous file is saved as settings.json.bak.",
                 (false, true) => "。",
@@ -789,7 +784,7 @@ pub fn render(plan: &InstallPlan, opts: &InstallOptions, applied: bool) -> Strin
         );
     }
     let _ = writeln!(out, "\n3. {}", opts.command_path().display());
-    let _ = match (&plan.command, zh) {
+    let _ = match (&plan.claude.command, zh) {
         (CommandPlan::Present, _) => {
             writeln!(out, "   {}", l.pick("已是最新", "already up to date"))
         }
@@ -850,8 +845,8 @@ pub fn render(plan: &InstallPlan, opts: &InstallOptions, applied: bool) -> Strin
         "\n{}",
         if plan.is_noop() {
             l.pick(
-                "无事可做：已经安装好了。",
-                "Nothing to do: already installed.",
+                "客户端配置已是最新。",
+                "Harness configuration is up to date.",
             )
         } else if applied {
             l.pick(
@@ -992,37 +987,37 @@ fn write_config(path: &Path, existed: bool, text: &str) -> anyhow::Result<()> {
 
 /// Carry out a plan.
 pub fn apply(plan: &InstallPlan, opts: &InstallOptions) -> anyhow::Result<()> {
-    if !plan.settings_changes.is_empty() {
-        write_settings(
-            &plan.settings_path,
-            plan.settings_existed,
-            &plan.settings_after,
-            &plan.settings_order,
-        )?;
-    }
-    if plan.command == CommandPlan::Write {
-        let path = opts.command_path();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        replace_file(&path, &command_md(opts.locale), None)
-            .with_context(|| format!("writing {}", path.display()))?;
-    }
-    if let Some(c) = plan.codex.as_ref().filter(|c| !c.changes.is_empty()) {
-        write_config(&c.path, c.existed, &c.after)?;
-    }
-    if let Some(a) = &plan.agy {
-        agy::apply(a)?;
-    }
-    match &plan.mcp {
-        McpPlan::Present => {}
-        McpPlan::Add => run_claude(opts, &add_args(opts))?,
-        McpPlan::Replace { .. } => {
-            run_claude(opts, &remove_args())?;
-            run_claude(opts, &add_args(opts))?;
-        }
+    for client in plan.harnesses().filter(|client| client.changed()) {
+        client.apply_config(opts)?;
     }
     Ok(())
+}
+
+impl InstallPlan {
+    /// Apply each selected client's configuration before reconciling its runtime.
+    pub(crate) async fn setup(
+        &self,
+        opts: &InstallOptions,
+        config: &Path,
+        yes: bool,
+        force: bool,
+        mut report: impl FnMut(String),
+    ) -> anyhow::Result<()> {
+        for client in self.harnesses() {
+            if yes && client.changed() {
+                client.apply_config(opts)?;
+            }
+            let update = runtime::ConfigUpdate::from_plan(client.changed(), force);
+            if let Some(line) = client
+                .runtime()
+                .ensure(config, update, yes, opts.locale)
+                .await
+            {
+                report(line);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1175,10 +1170,10 @@ mod tests {
         };
         let plan = plan(&opts).unwrap();
         write_settings(
-            &plan.settings_path,
-            plan.settings_existed,
-            &plan.settings_after,
-            &plan.settings_order,
+            &plan.claude.settings_path,
+            plan.claude.settings_existed,
+            &plan.claude.settings_after,
+            &plan.claude.settings_order,
         )
         .unwrap();
 

@@ -39,6 +39,7 @@ type Subscriber = (usize, mpsc::UnboundedSender<Vec<u8>>);
 #[derive(Debug, Default)]
 pub struct CodexState {
     pub threads: HashMap<String, FakeThread>,
+    pub loaded_list_unsupported: bool,
     model_settings: HashMap<String, ModelSettings>,
     pub reported_effort_override: Option<String>,
     /// Every request, `(method, params)`, in arrival order.
@@ -265,6 +266,36 @@ pub fn fake_codex_bin(dir: &Path, socket: Option<&Path>) -> Option<PathBuf> {
     Some(bin)
 }
 
+/// A controllable managed daemon for CLI setup and hosted launch tests. The sibling
+/// marker files control the lifecycle independently of the WebSocket server.
+pub fn lifecycle_bin(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("codex");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+root="${0%/*}"
+case "$1 $2" in
+  'app-server proxy')
+    echo proxy >> "$root/probes"
+    [ -f "$root/running" ] || exit 1
+    exec /usr/bin/env nc -U "$root/codex.sock"
+    ;;
+  'app-server daemon')
+    echo "$3" >> "$root/actions"
+    echo "$CODEX_HOME" >> "$root/homes"
+    if [ -f "$root/fail-$3" ]; then echo "fixture $3 failure" >&2; exit 1; fi
+    : > "$root/running"
+    ;;
+  *) exec /bin/sleep 90 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
 fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = vec![0x80 | opcode];
     let len = payload.len();
@@ -439,6 +470,9 @@ fn answer(st: &mut CodexState, method: &str, params: &Value) -> Result<Value, St
             "platformFamily": "unix",
             "platformOs": "macos"
         })),
+        "thread/loaded/list" if st.loaded_list_unsupported => Err("unsupported method".into()),
+        "thread/loaded/list" => Ok(json!({"data": st.threads.iter().filter(|(_, t)| t.loaded)
+            .take(1).map(|(id, _)| id).collect::<Vec<_>>(), "nextCursor": null})),
         "model/list" if params["includeHidden"] == true => match params["cursor"].as_str() {
             None => Ok(json!({"data":[{"id":"gpt-6.2-astra"}],"nextCursor":"second"})),
             Some("second") => {

@@ -1204,11 +1204,16 @@ impl Shared {
             id: id.clone(),
         };
 
+        let codex_config = (runtime == HostedRuntime::Codex)
+            .then(|| crate::delivery::codex::CodexConfig::load(&paths.config()))
+            .transpose()
+            .map_err(IpcError::internal)?
+            .unwrap_or_default();
         let executable = match runtime {
             HostedRuntime::Claude => self.companion_config.claude_bin.clone(),
-            HostedRuntime::Codex => crate::delivery::codex::CodexConfig::load(&paths.config())
-                .map_err(IpcError::internal)?
+            HostedRuntime::Codex => codex_config
                 .bin
+                .clone()
                 .unwrap_or_else(|| PathBuf::from("codex")),
             HostedRuntime::Agy => crate::config::AgyConfig::load(&paths.config())
                 .map_err(IpcError::internal)?
@@ -1245,10 +1250,8 @@ impl Shared {
         let mut ignored_codex_listen = false;
         let codex_backend = if runtime == HostedRuntime::Codex && self.owned_codex_backends {
             use crate::delivery::codex::HostedAppServer;
-            let config = crate::delivery::codex::CodexConfig::load(&paths.config())
-                .map_err(IpcError::internal)?;
-            if config.hosted_app_server == HostedAppServer::Dedicated {
-                if config.listen.is_some() {
+            if codex_config.hosted_app_server == HostedAppServer::Dedicated {
+                if codex_config.listen.is_some() {
                     ignored_codex_listen = true;
                     tracing::info!(
                         "hosted Codex uses its own app-server; codex.listen applies to native sessions"
@@ -1296,20 +1299,19 @@ impl Shared {
                 .unwrap_or_else(|| Runtime::Acp.session_key(&uuid::Uuid::new_v4().to_string())),
             HostedRuntime::Codex => {
                 let connect = || crate::delivery::codex::AppServer::connect(&codex_transport);
-                let mut server = tokio::time::timeout(
+                // Delivery uses the transport captured at senated startup. Never
+                // manage that old endpoint after the user configures a new one.
+                let start_shared = codex_config.hosted_app_server
+                    == crate::delivery::codex::HostedAppServer::Shared
+                    && codex_config.transport().map_err(IpcError::internal)? == codex_transport;
+                let mut server = crate::install::runtime::connect_hosted(
+                    &codex_transport,
+                    !model.is_default(),
+                    start_shared,
                     CODEX_PUSH_TIMEOUT,
-                    crate::delivery::codex::AppServer::connect_with_settings(
-                        &codex_transport,
-                        !model.is_default(),
-                    ),
+                    self.locale,
                 )
                 .await
-                .map_err(|_| {
-                    IpcError::new(
-                        codes::SERVER,
-                        "timed out connecting to the Codex app-server",
-                    )
-                })?
                 .map_err(IpcError::internal)?;
                 if let Some(request) = &requested_model {
                     let catalog = tokio::time::timeout(CODEX_PUSH_TIMEOUT, server.model_ids())
