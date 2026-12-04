@@ -44,6 +44,10 @@ pub trait SenateApi: Send + Sync {
     async fn append(&self, event: &NewEvent) -> anyhow::Result<Event>;
     /// The stored event `seq`, if the committee has it.
     async fn event(&self, committee: &CommitteeId, seq: Seq) -> anyhow::Result<Option<Event>>;
+    /// All events in `root`'s thread (including `root` itself), in sequence order.
+    async fn thread(&self, committee: &CommitteeId, root: Seq) -> anyhow::Result<Vec<Event>> {
+        Ok(self.event(committee, root).await?.into_iter().collect())
+    }
     /// `POST .../heartbeat`.
     async fn heartbeat(&self, committee: &CommitteeId, heartbeat: &Heartbeat)
     -> anyhow::Result<()>;
@@ -195,6 +199,44 @@ impl SenateApi for HttpSenate {
             .context("reading the Senate log")?;
         let page: EventsPage = checked(response, "events").await?.json().await?;
         Ok(page.events.into_iter().find(|e| e.seq == seq))
+    }
+
+    async fn thread(&self, committee: &CommitteeId, root: Seq) -> anyhow::Result<Vec<Event>> {
+        const PAGE_LIMIT: usize = 500;
+        let Some(mut after) = root.0.checked_sub(1) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        loop {
+            let response = self
+                .authed(self.http.get(self.url(&api::events_path(committee))))
+                .query(&EventsQuery {
+                    after: Seq(after),
+                    limit: Some(PAGE_LIMIT),
+                })
+                .send()
+                .await
+                .context("reading the Senate thread")?;
+            let page: EventsPage = checked(response, "events").await?.json().await?;
+            let count = page.events.len();
+            let last_seq = page.events.last().map(|e| e.seq.0);
+            for event in page.events {
+                if event.seq == root || event.thread == Some(root) {
+                    out.push(event);
+                }
+            }
+            if count < PAGE_LIMIT {
+                break;
+            }
+            let Some(next_after) = last_seq else {
+                break;
+            };
+            if next_after <= after {
+                break;
+            }
+            after = next_after;
+        }
+        Ok(out)
     }
 
     async fn heartbeat(

@@ -6481,11 +6481,11 @@ impl Shared {
         if let Some(bad) = to.iter().find(|a| {
             !matches!(
                 a,
-                Address::Senator(_) | Address::AnyAgent | Address::Speaker
+                Address::Senator(_) | Address::AnyAgent | Address::Speaker | Address::Chair
             )
         }) {
             return Err(IpcError::bad_request(format!(
-                "a person writes to a senator, `senator::*` or `speaker`, not {}",
+                "a person writes to a senator, `senator::*`, `chair` or `speaker`, not {}",
                 bad.in_text()
             )));
         }

@@ -1,6 +1,8 @@
 //! Per-request confirmation from the signed macOS application.
 
-use senate_core::{EventId, Locale};
+use senate_core::EventId;
+#[cfg(target_os = "macos")]
+use senate_core::Locale;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 

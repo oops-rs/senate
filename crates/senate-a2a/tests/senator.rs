@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,7 +67,11 @@ struct Script {
     calls: Vec<Call>,
     /// task id → (context id, state)
     tasks: BTreeMap<String, (String, &'static str)>,
+    /// Server-issued context IDs; any client-invented contextId is rejected
+    /// (matching Basis v0.27.5).
+    contexts: BTreeSet<String>,
     next: u32,
+    next_ctx: u32,
 }
 
 #[derive(Clone)]
@@ -129,6 +133,8 @@ enum Plan {
     Done(Vec<Value>),
     /// `SendMessage` answers a direct message, with no task.
     Direct(String),
+    /// Server rejected the request with a JSON-RPC error.
+    Error(i64, String),
 }
 
 fn plan(script: &mut Script, message: &Value) -> Plan {
@@ -136,10 +142,20 @@ fn plan(script: &mut Script, message: &Value) -> Plan {
         .as_str()
         .unwrap_or("")
         .to_owned();
-    let context = message["contextId"]
-        .as_str()
-        .unwrap_or("ctx-new")
-        .to_owned();
+    let context = match message.get("contextId").and_then(Value::as_str) {
+        Some(existing) => {
+            if !script.contexts.contains(existing) {
+                return Plan::Error(-32602, format!("unknown contextId: {existing}"));
+            }
+            existing.to_owned()
+        }
+        None => {
+            script.next_ctx += 1;
+            let issued = format!("srv-ctx-{}", script.next_ctx);
+            script.contexts.insert(issued.clone());
+            issued
+        }
+    };
     if let Some(task_id) = message["taskId"].as_str() {
         let (ctx, state) = script.tasks.get(task_id).cloned().unwrap();
         assert_eq!(
@@ -225,6 +241,7 @@ async fn rpc(State(mock): State<Mock>, headers: HeaderMap, body: String) -> Resp
         message: params["message"].clone(),
     });
     let reply = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
+    let rpc_err = |code: i64, message: String| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}});
     match method.as_str() {
         "SendMessage" => match plan(&mut script, &params["message"]) {
             Plan::Direct(text) => axum::Json(reply(json!({"message": {
@@ -232,18 +249,20 @@ async fn rpc(State(mock): State<Mock>, headers: HeaderMap, body: String) -> Resp
             }})))
             .into_response(),
             Plan::Done(events) => axum::Json(reply(events.last().unwrap().clone())).into_response(),
+            Plan::Error(code, msg) => axum::Json(rpc_err(code, msg)).into_response(),
         },
-        "SendStreamingMessage" => {
-            let Plan::Done(events) = plan(&mut script, &params["message"]) else {
-                unreachable!()
-            };
-            let body: String = streamed(events)
-                .into_iter()
-                // The streamed task carries its artifacts in updates.
-                .map(|e| format!("data: {}\n\n", reply(e)))
-                .collect();
-            ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
-        }
+        "SendStreamingMessage" => match plan(&mut script, &params["message"]) {
+            Plan::Done(events) => {
+                let body: String = streamed(events)
+                    .into_iter()
+                    // The streamed task carries its artifacts in updates.
+                    .map(|e| format!("data: {}\n\n", reply(e)))
+                    .collect();
+                ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+            }
+            Plan::Error(code, msg) => axum::Json(rpc_err(code, msg)).into_response(),
+            Plan::Direct(_) => unreachable!(),
+        },
         "GetTask" => {
             let task_id = params["id"].as_str().unwrap();
             let (ctx, _) = script.tasks.get(task_id).cloned().unwrap();
@@ -542,9 +561,12 @@ async fn a_question_becomes_a_task_and_its_artifact_the_answer() {
         format!("refund-v2:{}", root.seq).as_str()
     );
     assert_eq!(call.message["role"], "ROLE_USER");
-    assert_eq!(
-        call.message["contextId"],
-        format!("senate:refund-v2:{}", root.seq)
+    // Fresh thread: contextId MUST be omitted on the first send so the A2A
+    // server issues its own.
+    assert!(
+        call.message.get("contextId").is_none(),
+        "first send must omit contextId, got {:?}",
+        call.message.get("contextId")
     );
     assert_eq!(call.message["metadata"]["senate"]["from"], "senator::bob");
     let seen = s.customizer.seen.lock().unwrap().clone();
@@ -633,7 +655,7 @@ async fn input_required_asks_in_the_thread_and_the_reply_continues_the_task() {
         };
         let mapped = s.threads.get(&key).unwrap();
         assert_eq!(mapped.task_id.as_deref(), Some("task-1"));
-        assert_eq!(mapped.context_id, format!("senate:refund-v2:{}", root.seq));
+        assert_eq!(mapped.context_id.as_deref(), Some("srv-ctx-1"));
 
         // bob replies in the thread, to nobody in particular.
         post_as(
@@ -651,8 +673,12 @@ async fn input_required_asks_in_the_thread_and_the_reply_continues_the_task() {
         assert_eq!(answer.body, "Hello, Ada");
         let sends = s.mock.sends();
         assert_eq!(sends.len(), 2);
+        assert!(
+            sends[0].message.get("contextId").is_none(),
+            "first send must omit contextId"
+        );
         assert_eq!(sends[1].message["taskId"], "task-1");
-        assert_eq!(sends[1].message["contextId"], sends[0].message["contextId"]);
+        assert_eq!(sends[1].message["contextId"], "srv-ctx-1");
         let mapped = s.threads.get(&key).unwrap();
         assert_eq!(mapped.task_id, None);
         assert_eq!(mapped.last_task_id.as_deref(), Some("task-1"));
@@ -965,24 +991,24 @@ async fn a_restart_resumes_from_the_cursor_and_recovers_its_threads() {
     )
     .await;
     assert_eq!(answer.body, "echo: while you were out");
-    // The old thread is recovered from its root: same conversation. The
-    // task waiting on input was forgotten with the old process, so the
-    // reply starts a new task in it.
+    // The old thread is recovered from its root AND persisted A2A metadata:
+    // both the server-issued contextId and the pending INPUT_REQUIRED taskId
+    // survive the restart, so the reply continues the same task.
     let reply = wait_for(
         &s.running,
         "the reply's answer",
         in_thread(root.seq, Kind::Answer),
     )
     .await;
-    assert_eq!(reply.body, "echo: Ada");
+    assert_eq!(reply.body, "Hello, Ada");
     let key = ThreadKey {
         committee: committee(),
         root: root.seq,
     };
-    assert_eq!(
-        threads.get(&key).unwrap().context_id,
-        format!("senate:refund-v2:{}", root.seq)
-    );
+    let recovered = threads.get(&key).unwrap();
+    assert_eq!(recovered.context_id.as_deref(), Some("srv-ctx-1"));
+    assert_eq!(recovered.task_id, None);
+    assert_eq!(recovered.last_task_id.as_deref(), Some("task-1"));
     let sends = s.mock.sends();
     let texts: Vec<&str> = sends
         .iter()
@@ -990,6 +1016,103 @@ async fn a_restart_resumes_from_the_cursor_and_recovers_its_threads() {
         .collect();
     // Nothing from before the restart was sent twice.
     assert_eq!(texts, ["ask me later", "while you were out", "Ada"]);
+    assert!(sends[0].message.get("contextId").is_none());
+    assert!(sends[1].message.get("contextId").is_none());
+    assert_eq!(sends[2].message["contextId"], "srv-ctx-1");
+    assert_eq!(sends[2].message["taskId"], "task-1");
     shutdown.cancel();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn restart_between_input_required_and_undirected_reply_continues_task() {
+    for streaming in [false, true] {
+        let s = seat(streaming).await;
+        let root = ask(&s.running, "ask me before restart").await;
+        wait_for(
+            &s.running,
+            "the prompt",
+            in_thread(root.seq, Kind::Question),
+        )
+        .await;
+        s.shutdown.cancel();
+        s.task.await.unwrap().unwrap();
+
+        // Start a brand-new senator (fresh in-memory Threads) and reply in the
+        // thread without re-addressing the agent.
+        let client = A2aClient::connect(
+            Target::Endpoint {
+                url: format!("{}/rpc", s.mock_url).parse().unwrap(),
+                streaming,
+            },
+            Arc::new(StaticHeaders::new()),
+        )
+        .await
+        .unwrap();
+        let api = HttpSenate::new(&s.running.base_url(), ALICE).unwrap();
+        let mut config = SeatConfig::new(senator("a2a-echo"), vec![committee()]);
+        config.duty = Some("echoes".into());
+        config.poll_interval = Duration::from_millis(20);
+        let again = A2aSenator::new(Arc::new(api), client, config);
+        let threads = again.threads();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(again.run(shutdown.clone()));
+
+        post_as(
+            &s.running,
+            BOB,
+            NewEvent::new(committee(), Kind::Answer, bob(), "Grace").in_thread(root.seq),
+        )
+        .await;
+        let answer = wait_for(
+            &s.running,
+            "the continued answer",
+            in_thread(root.seq, Kind::Answer),
+        )
+        .await;
+        assert_eq!(answer.body, "Hello, Grace");
+
+        let sends = s.mock.sends();
+        assert_eq!(sends.len(), 2);
+        assert!(sends[0].message.get("contextId").is_none());
+        assert_eq!(sends[1].message["contextId"], "srv-ctx-1");
+        assert_eq!(sends[1].message["taskId"], "task-1");
+
+        let key = ThreadKey {
+            committee: committee(),
+            root: root.seq,
+        };
+        let mapped = threads.get(&key).unwrap();
+        assert_eq!(mapped.context_id.as_deref(), Some("srv-ctx-1"));
+        assert_eq!(mapped.task_id, None);
+        assert_eq!(mapped.last_task_id.as_deref(), Some("task-1"));
+
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn streaming_json_rpc_error_surfaces_instead_of_empty_stream() {
+    let (_mock, mock_url) = serve_mock(true).await;
+    let client = A2aClient::connect(
+        Target::Endpoint {
+            url: format!("{mock_url}/rpc").parse().unwrap(),
+            streaming: true,
+        },
+        Arc::new(StaticHeaders::new()),
+    )
+    .await
+    .unwrap();
+    let mut bad = senate_a2a::protocol::Message::user("m-1", "hi");
+    bad.context_id = Some("synthetic-client-ctx".into());
+    let err = match client.stream(bad, None).await {
+        Ok(_) => panic!("unknown contextId should be rejected"),
+        Err(err) => err,
+    };
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unknown contextId: synthetic-client-ctx"),
+        "expected JSON-RPC error message, got: {msg}"
+    );
 }

@@ -394,6 +394,25 @@ impl A2aClient {
         if !status.is_success() {
             bail!("A2A {method} answered {status}");
         }
+        // Some A2A servers (including Basis) return a synchronous JSON-RPC
+        // error (or single response) with `Content-Type: application/json`
+        // instead of an SSE stream; parse it directly so the real JSON-RPC
+        // error surfaces instead of an empty stream.
+        let is_json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+        if is_json {
+            let reply: RpcResponse = response
+                .json()
+                .await
+                .with_context(|| format!("reading the A2A {method} reply"))?;
+            let response: StreamResponse = rpc_result(method, reply)?;
+            let updates: Vec<anyhow::Result<Update>> =
+                response.into_update().into_iter().map(Ok).collect();
+            return Ok(futures::stream::iter(updates).boxed());
+        }
         let events = response
             .bytes_stream()
             .eventsource()

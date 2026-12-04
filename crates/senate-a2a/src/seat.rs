@@ -51,6 +51,7 @@ use senate_core::{
     Address, CommitteeId, DutyPayload, Event, Kind, NewEvent, People, SenatorName, Seq,
     StatusPayload, StatusState, Step,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
@@ -117,10 +118,27 @@ pub struct ThreadKey {
     pub root: Seq,
 }
 
+/// Metadata key under which the A2A senator persists its server-issued
+/// `contextId` and task state on the Senate events it posts, so a restart
+/// recovers the exact A2A conversation and pending task.
+const A2A_META_KEY: &str = "a2a";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedA2aState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_task_id: Option<String>,
+}
+
 /// The A2A conversation a Senate thread is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct A2aThread {
-    pub context_id: String,
+    /// Server-issued A2A `contextId`, learned from the agent's first response
+    /// and omitted on the first send of a fresh thread.
+    pub context_id: Option<String>,
     /// The task waiting on input: the next message continues it.
     pub task_id: Option<String>,
     /// The last task that finished, referenced by the next one.
@@ -132,13 +150,21 @@ pub struct A2aThread {
 }
 
 impl A2aThread {
-    fn new(key: &ThreadKey, asker: Address) -> Self {
+    fn new(asker: Address) -> Self {
         Self {
-            context_id: format!("senate:{}:{}", key.committee, key.root),
+            context_id: None,
             task_id: None,
             last_task_id: None,
             asker,
             closed: false,
+        }
+    }
+
+    fn persisted(&self) -> PersistedA2aState {
+        PersistedA2aState {
+            context_id: self.context_id.clone(),
+            task_id: self.task_id.clone(),
+            last_task_id: self.last_task_id.clone(),
         }
     }
 }
@@ -341,9 +367,10 @@ impl Inner {
         };
         let thread = match self.threads.get(&key) {
             Some(thread) => thread,
-            // A thread from before a restart: its root says whether it
-            // is this senator's. Only worth a lookup when addressed here.
-            None if directed => match self.recover(&key).await {
+            // A thread from before a restart: its root and persisted A2A
+            // metadata say whether it is this senator's and what server-issued
+            // context/task to continue.
+            None if directed || event.to.is_empty() => match self.recover(&key).await {
                 Some(thread) => thread,
                 None => return false,
             },
@@ -355,21 +382,41 @@ impl Inner {
         directed || (event.to.is_empty() && author(event) == &thread.asker)
     }
 
-    /// The thread of `key` from its root, when the root was put to this
-    /// senator.
+    /// The thread of `key` from its root and any persisted A2A state written
+    /// by this senator, when the root was put to this senator.
     async fn recover(&self, key: &ThreadKey) -> Option<A2aThread> {
-        let root = match self.api.event(&key.committee, key.root).await {
-            Ok(Some(root)) => root,
-            Ok(None) => return None,
+        let events = match self.api.thread(&key.committee, key.root).await {
+            Ok(events) => events,
             Err(error) => {
-                tracing::warn!(committee = %key.committee, root = %key.root, "reading a thread's root: {error:#}");
+                tracing::warn!(committee = %key.committee, root = %key.root, "reading a thread for recovery: {error:#}");
                 return None;
             }
         };
+        let root = events.iter().find(|e| e.seq == key.root)?;
         if !(matches!(root.kind, Kind::Question | Kind::Request) && root.is_directed_to(&self.me)) {
             return None;
         }
-        let thread = A2aThread::new(key, author(&root).clone());
+        let mut thread = A2aThread::new(author(root).clone());
+        for event in &events {
+            if event.kind == Kind::Status
+                && StatusPayload::of(event)
+                    .is_some_and(|st| st.takeover.is_some() || st.state == StatusState::Archived)
+            {
+                thread.closed = true;
+            }
+            if event.from == self.me
+                && let Some(raw) = event.meta.get(A2A_META_KEY)
+                && let Ok(state) = serde_json::from_value::<PersistedA2aState>(raw.clone())
+            {
+                if state.context_id.is_some() {
+                    thread.context_id = state.context_id;
+                }
+                thread.task_id = state.task_id;
+                if state.last_task_id.is_some() {
+                    thread.last_task_id = state.last_task_id;
+                }
+            }
+        }
         Some(
             lock(&self.threads.0)
                 .entry(key.clone())
@@ -395,7 +442,7 @@ impl Inner {
         if event.thread.is_none() {
             lock(&self.threads.0)
                 .entry(key.clone())
-                .or_insert_with(|| A2aThread::new(&key, author(&event).clone()));
+                .or_insert_with(|| A2aThread::new(author(&event).clone()));
         }
         let mut workers = lock(&self.workers);
         let job = Job { event };
@@ -505,7 +552,7 @@ impl Inner {
             format!("senate:{}:{}", event.committee, event.seq),
             event.body.clone(),
         );
-        message.context_id = Some(thread.context_id.clone());
+        message.context_id = thread.context_id.clone();
         message.task_id = thread.task_id.clone();
         if thread.task_id.is_none()
             && let Some(last) = &thread.last_task_id
@@ -581,6 +628,9 @@ impl Inner {
             }
             Update::Artifact(update) => {
                 progress.task_id = Some(update.task_id);
+                if let Some(context) = &update.context_id {
+                    self.adopt_context(key, context);
+                }
                 progress.artifact(update.artifact, update.append);
                 return None;
             }
@@ -634,8 +684,8 @@ impl Inner {
 
     fn adopt_context(&self, key: &ThreadKey, context: &str) {
         self.threads.update(key, |t| {
-            if t.context_id != context {
-                t.context_id = context.to_owned();
+            if t.context_id.as_deref() != Some(context) {
+                t.context_id = Some(context.to_owned());
             }
         });
     }
@@ -662,7 +712,7 @@ impl Inner {
                     TaskState::AuthRequired => format!("The agent needs authorization: {prompt}"),
                     _ => prompt,
                 };
-                let question = NewEvent::new(
+                let mut question = NewEvent::new(
                     key.committee.clone(),
                     Kind::Question,
                     self.me.clone(),
@@ -670,6 +720,9 @@ impl Inner {
                 )
                 .to(asker.clone())
                 .in_thread(key.root);
+                if let Some(current) = self.threads.get(key) {
+                    question = question.with_meta(A2A_META_KEY, json!(current.persisted()));
+                }
                 self.post(question).await;
                 if let Some(person) = asker.as_senator().filter(|s| self.people.is_person(s)) {
                     let mut status = StatusPayload::new(StatusState::Suspended);
@@ -763,7 +816,7 @@ impl Inner {
     }
 
     async fn answer(&self, key: &ThreadKey, asker: &Address, body: String) {
-        let answer = NewEvent::new(
+        let mut answer = NewEvent::new(
             key.committee.clone(),
             Kind::Answer,
             self.me.clone(),
@@ -771,6 +824,9 @@ impl Inner {
         )
         .to(asker.clone())
         .in_thread(key.root);
+        if let Some(current) = self.threads.get(key) {
+            answer = answer.with_meta(A2A_META_KEY, json!(current.persisted()));
+        }
         self.post(answer).await;
     }
 
