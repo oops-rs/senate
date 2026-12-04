@@ -26,6 +26,14 @@ pub(super) struct Desk {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Issue or revoke scoped desk-worker credentials on this machine.
+    Worker {
+        #[command(subcommand)]
+        command: super::DeskWorkerCmd,
+    },
+    /// Appoint session secretaries and manage their shared work.
+    Secretary(super::cli_secretary::Secretary),
+
     /// What awaits the Speaker, on every committee: one line an item.
     #[command(after_help = "Examples:
   senate desk                     The same as `senate desk list`
@@ -117,6 +125,8 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
     let rt = runtime(false)?;
     let action = args.action.unwrap_or(Action::List { json: false });
     let (item, decision, wanted) = match action {
+        Action::Worker { command } => return super::run_desk_worker(command),
+        Action::Secretary(args) => return super::cli_secretary::run(args),
         Action::List { json } => {
             let docket = rt.block_on(docket(&paths))?;
             if json {

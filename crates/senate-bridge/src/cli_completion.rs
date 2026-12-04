@@ -278,7 +278,10 @@ pub(super) fn speeds() -> Vec<CompletionCandidate> {
 }
 
 fn effort_runtime(args: &clap::ArgMatches) -> Option<HostedRuntime> {
-    if let Some(spawn) = args.subcommand_matches("spawn") {
+    if let Some(spawn) = args.subcommand_matches("spawn").or_else(|| {
+        args.subcommand_matches("session")?
+            .subcommand_matches("start")
+    }) {
         return spawn
             .get_one::<HostedRuntime>("runtime")
             .copied()

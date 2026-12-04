@@ -226,6 +226,29 @@ async fn tell_is_a_note_and_request_is_a_request() {
         out(&o)
     );
 
+    for (flag, kind) in [("--work", Kind::Request), ("--note", Kind::Note)] {
+        let sent = senate(
+            &h,
+            &[
+                "ask",
+                flag,
+                "claude",
+                "try this",
+                "--committee",
+                "refund-v2",
+            ],
+            None,
+            None,
+        )
+        .await;
+        assert!(sent.status.success(), "{}", err(&sent));
+        let event = last(&h);
+        assert_eq!(
+            (event.kind, event.from, event.to),
+            (kind, person("alice"), vec![claude("alice")])
+        );
+    }
+
     // A person is a person.
     let o = senate(
         &h,

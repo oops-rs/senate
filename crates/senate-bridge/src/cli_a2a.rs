@@ -1,4 +1,4 @@
-//! `senate a2a`: an A2A v1.0 agent sits as a senator for as long as this
+//! `senate senator a2a`: an A2A v1.0 agent sits as a senator for as long as this
 //! command runs. The bridge itself is [`senate_a2a`]; this is the command:
 //! its flags, where the secrets come from, and which Senate it reaches.
 //!
@@ -28,7 +28,7 @@ pub(super) struct A2a {
     /// `<url>/.well-known/agent-card.json`) or its agent card's URL.
     #[arg(long, value_name = "URL")]
     url: String,
-    /// The committee to sit on. Default: this directory's (`senate where`).
+    /// The committee to sit on. Default: this directory's (`senate committee where`).
     #[arg(long)]
     committee: Option<CommitteeId>,
     /// The name it is addressed by on the committee (its senator name).
@@ -101,7 +101,7 @@ impl A2a {
             .with_context(|| format!("reading {}", file.display()))?;
         if hosted.local.is_some() || config.server_url.is_empty() || config.token.is_empty() {
             bail!(
-                "This machine's Senate is hosted here and gives out no HTTP token, so `senate a2a` \
+                "This machine's Senate is hosted here and gives out no HTTP token, so `senate senator a2a` \
                  cannot sit in it yet. Give --server <URL> and --token-env <ENV_VAR> for a Senate \
                  reached over HTTP."
             );

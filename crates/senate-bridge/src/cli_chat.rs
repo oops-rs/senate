@@ -1,4 +1,4 @@
-//! `senate chat`: simulated chat, so a chat flow is a script instead of
+//! `senate thread chat`: simulated chat, so a chat flow is a script instead of
 //! clicks in the chat platform ([`senate_core::chat_sim`]).
 //!
 //! `send` injects a message into a bound group as if the person had
@@ -29,15 +29,15 @@ enum Action {
     /// platform. The Speaker answers as it would there; its answers are
     /// kept off the platform unless --live. Prints the message's ref.
     #[command(after_help = "Examples:
-  senate chat send --committee refund-v2 \"ask bob's agent how long refunds take\"
-  senate chat send --committee refund-v2 --in sim:01j… \"yes, record that\"
-  senate chat send --committee refund-v2 --as bob --in sim:01j… \"agreed\"
-  senate chat send --committee refund-v2 --office --as alice \"/bind refund-v2\"")]
+  senate thread chat send --committee refund-v2 \"ask bob about refunds\"
+  senate thread chat send --committee refund-v2 --in sim:01j… \"record that\"
+  senate thread chat send --committee refund-v2 --as bob --in sim:01j… \"agreed\"
+  senate thread chat send --committee refund-v2 --office --as alice \"/bind api\"")]
     Send {
         /// The message.
         #[arg(required = true)]
         text: Vec<String>,
-        /// The committee (default: the one `senate where` shows for this directory).
+        /// The committee (default: the one `senate committee where` shows for this directory).
         #[arg(long)]
         committee: Option<CommitteeId>,
         /// The bound group (default: the committee's only one).
@@ -69,13 +69,13 @@ enum Action {
     /// Print a simulated conversation: what was said and what the Speaker
     /// posted for it.
     #[command(after_help = "Examples:
-  senate chat thread sim:01j… --committee refund-v2
-  senate chat thread sim:01j… --wait --timeout 60
-  senate chat thread sim:01j… --wait --since 2 --json")]
+  senate thread chat thread sim:01j… --committee refund-v2
+  senate thread chat thread sim:01j… --wait --timeout 60
+  senate thread chat thread sim:01j… --wait --since 2 --json")]
     Thread {
         /// Any message of the conversation, as `chat send` printed it.
         message_ref: String,
-        /// The committee (default: the one `senate where` shows for this directory).
+        /// The committee (default: the one `senate committee where` shows for this directory).
         #[arg(long)]
         committee: Option<CommitteeId>,
         /// Wait until the Speaker has posted something new: after the

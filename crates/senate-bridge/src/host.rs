@@ -1703,11 +1703,13 @@ fn configure_runtime_command<C: HostCommand>(
                 .arg(settings)
                 .args(session.model.runtime_args(runtime))
         }
-        // The program is Senate itself: `senate acp` owns the ACP
+        // The program is Senate itself: `senate session acp` owns the ACP
         // connection and draws the terminal UI on this PTY.
         HostedRuntime::Acp => {
             let acp = &session.model.acp;
-            let mut command = cmd.arg("acp").arg("--session").arg(session.session_id);
+            let mut command = cmd
+                .args(["session", "acp", "--session"])
+                .arg(session.session_id);
             if session.resume {
                 command = command.arg("--resume");
             }

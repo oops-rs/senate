@@ -66,16 +66,11 @@ Upgrade prebuilt installs anytime with `senate update`. For shell completions, b
 No central server or database required:
 
 ```sh
-# 1. Initialize local configuration with you as the Speaker
-senate setup init --local --person alice
+# Preview the local profile, harness registrations and daemon service
+senate setup --dry-run
+senate setup --local --person alice --yes
 
-# 2. Register MCP servers and lifecycle hooks into Claude Code, Codex & agy
-senate setup install --yes
-
-# 3. Start the machine daemon as a background service (or run `senated --machine` in foreground)
-senate setup service install --yes
-
-# 4. Bind a git repository, launch a hosted agent, and speak with it
+# Bind a repository, launch a hosted agent, and speak with it
 cd ~/developer/my-project
 senate join
 senate spawn codex --alias review --attach
@@ -101,7 +96,7 @@ Run `senate` (short for `senate status`) to inspect the daemon and active sessio
 | Crate | Version | Description |
 | :--- | :--- | :--- |
 | [`senate-core`](crates/senate-core) | `0.19.2` | Core domain types: identifiers, addressing, event envelopes, roster models, and `Hub` seams. |
-| [`senate-a2a`](crates/senate-a2a) | `0.19.2` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread <-> A2A task mapping (`senate a2a`). |
+| [`senate-a2a`](crates/senate-a2a) | `0.19.2` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread <-> A2A task mapping (`senate senator a2a`). |
 | [`senate-log`](crates/senate-log) | `0.19.2` | Append-only log engine supporting `MemoryStore`, `SqliteStore`, and `PgStore` (PostgreSQL). |
 | [`senate-server`](crates/senate-server) | `0.19.2` | Axum-powered HTTP API, Server-Sent Events (SSE) streaming, authentication, and presence leases. |
 | [`senate-speaker`](crates/senate-speaker) | `0.19.2` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |

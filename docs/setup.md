@@ -79,18 +79,22 @@ Put `target/release` first on your `PATH` (or use the full paths) to run the com
 No central server or database required:
 
 ```sh
-# 1. Initialize local configuration with you as the Speaker
-senate setup init --local --person alice
+# Preview the setup on this machine
+senate setup --dry-run
 
-# 2. Register MCP servers and hooks into Claude Code, Codex & agy
-senate setup install --yes
-
-# 3. Start the daemon (or install it as a persistent user service)
-senated --machine
-
-# Optional: run as a background service (launchd on macOS, systemd on Linux, Task Scheduler on Windows)
-senate setup service install --yes
+# Create a local profile for Alice, configure agents, and start the service
+senate setup --local --person alice --yes
 ```
+
+Bare `senate setup` shows the plan and asks for confirmation on a terminal.
+With piped input it prints the plan. Use `--yes` for unattended setup.
+The default handle for a new profile comes from the login name. You can supply
+`--person` to choose one. Setup keeps existing local and team profiles,
+configures detected harnesses, installs the daemon service when needed, and
+runs the doctor checks. After correcting a failed step, run the same command
+again. For an individual step, use `setup init`, `setup install`,
+`setup service`, or `setup doctor`. Both `update` and `setup update`
+check for a new Senate release.
 
 For Codex, `senate setup install --yes` records per-hook trust in `config.toml` for the four lifecycle hooks that match Senate's installation, including the executable path, event, and timeout. Setup reports when it adds trust. Codex reviews changes to a hook's effective declaration and treats an explicit default such as `async = false` as equivalent to omitting it. If hook review blocks a hosted session, Senate alerts the chair so a person can attach.
 

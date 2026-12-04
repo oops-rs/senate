@@ -544,24 +544,30 @@ pub struct ClaudePlan {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct InstallPlan {
-    pub claude: ClaudePlan,
+pub struct InstallPlan<C = ClaudePlan> {
+    pub claude: C,
     pub codex: Option<codex::CodexPlan>,
     pub agy: Option<agy::AgyPlan>,
 }
 
 impl InstallPlan {
     pub fn is_noop(&self) -> bool {
-        self.harnesses().all(|client| !client.changed())
+        self.harnesses(Some(&self.claude))
+            .all(|client| !client.changed())
     }
+}
 
-    fn harnesses(&self) -> impl Iterator<Item = &dyn HarnessSetup> {
+impl<C> InstallPlan<C> {
+    fn harnesses<'a>(
+        &'a self,
+        claude: Option<&'a ClaudePlan>,
+    ) -> impl Iterator<Item = &'a dyn HarnessSetup> {
         // Finish the standalone clients before the Claude registration subprocess.
         self.codex
             .iter()
             .map(|p| p as &dyn HarnessSetup)
             .chain(self.agy.iter().map(|p| p as &dyn HarnessSetup))
-            .chain(std::iter::once(&self.claude as &dyn HarnessSetup))
+            .chain(claude.into_iter().map(|p| p as &dyn HarnessSetup))
     }
 }
 
@@ -578,8 +584,25 @@ fn command_plan(opts: &InstallOptions) -> CommandPlan {
 
 /// Work out the changes. Reads only.
 pub fn plan(opts: &InstallOptions) -> anyhow::Result<InstallPlan> {
+    plan_with(opts, ClaudePlan::config_plan(&opts.claude_dir, opts)?)
+}
+
+/// Onboarding configures the clients present on this machine. Explicit
+/// `setup install` also supports preparing Claude before it is installed.
+pub(crate) fn detected_plan(
+    opts: &InstallOptions,
+) -> anyhow::Result<InstallPlan<Option<ClaudePlan>>> {
+    let claude = if opts.claude_bin.is_absolute() || opts.claude_bin.to_str().is_some_and(on_path) {
+        Some(ClaudePlan::config_plan(&opts.claude_dir, opts)?)
+    } else {
+        None
+    };
+    plan_with(opts, claude)
+}
+
+fn plan_with<C>(opts: &InstallOptions, claude: C) -> anyhow::Result<InstallPlan<C>> {
     Ok(InstallPlan {
-        claude: ClaudePlan::config_plan(&opts.claude_dir, opts)?,
+        claude,
         codex: opts
             .codex_config
             .as_deref()
@@ -987,7 +1010,10 @@ fn write_config(path: &Path, existed: bool, text: &str) -> anyhow::Result<()> {
 
 /// Carry out a plan.
 pub fn apply(plan: &InstallPlan, opts: &InstallOptions) -> anyhow::Result<()> {
-    for client in plan.harnesses().filter(|client| client.changed()) {
+    for client in plan
+        .harnesses(Some(&plan.claude))
+        .filter(|client| client.changed())
+    {
         client.apply_config(opts)?;
     }
     Ok(())
@@ -1001,23 +1027,61 @@ impl InstallPlan {
         config: &Path,
         yes: bool,
         force: bool,
-        mut report: impl FnMut(String),
+        report: impl FnMut(String),
     ) -> anyhow::Result<()> {
-        for client in self.harnesses() {
-            if yes && client.changed() {
-                client.apply_config(opts)?;
-            }
-            let update = runtime::ConfigUpdate::from_plan(client.changed(), force);
-            if let Some(line) = client
-                .runtime()
-                .ensure(config, update, yes, opts.locale)
-                .await
-            {
-                report(line);
-            }
-        }
-        Ok(())
+        setup_clients(
+            self.harnesses(Some(&self.claude)),
+            opts,
+            config,
+            yes,
+            force,
+            report,
+        )
+        .await
     }
+}
+
+impl InstallPlan<Option<ClaudePlan>> {
+    pub(crate) async fn setup_detected(
+        &self,
+        opts: &InstallOptions,
+        config: &Path,
+        report: impl FnMut(String),
+    ) -> anyhow::Result<()> {
+        setup_clients(
+            self.harnesses(self.claude.as_ref()),
+            opts,
+            config,
+            true,
+            false,
+            report,
+        )
+        .await
+    }
+}
+
+async fn setup_clients<'a>(
+    clients: impl Iterator<Item = &'a dyn HarnessSetup>,
+    opts: &InstallOptions,
+    config: &Path,
+    yes: bool,
+    force: bool,
+    mut report: impl FnMut(String),
+) -> anyhow::Result<()> {
+    for client in clients {
+        if yes && client.changed() {
+            client.apply_config(opts)?;
+        }
+        let update = runtime::ConfigUpdate::from_plan(client.changed(), force);
+        if let Some(line) = client
+            .runtime()
+            .ensure(config, update, yes, opts.locale)
+            .await
+        {
+            report(line);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

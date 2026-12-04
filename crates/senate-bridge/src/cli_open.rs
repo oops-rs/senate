@@ -1,4 +1,4 @@
-//! `senate open`: show a place in the Senate app. The link (or a route such
+//! `senate app open`: show a place in the Senate app. The link (or a route such
 //! as `committee/senate`) is canonicalised by the one v1 grammar
 //! ([`senate_observe_protocol::link`]) and handed to the platform launcher
 //! as one argument, never through a shell. A link only navigates.

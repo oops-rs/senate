@@ -49,8 +49,8 @@ enum Action {
     /// `[local] secretary_profile`, or the first runtime configured); a
     /// paused or ended one is brought back; one stopped on purpose is not.
     #[command(after_help = "Examples:
-  senate secretary ask 'Open a committee for the bug in ~/dev/shop'
-  senate secretary ask - < plan.md       The request, read from stdin
+  senate desk secretary ask 'Open a committee for the bug in ~/dev/shop'
+  senate desk secretary ask - < plan.md       The request, read from stdin
   senate thread 12 --committee office    Read its answer")]
     Ask {
         /// What to ask; `-` reads it from stdin.
@@ -72,9 +72,9 @@ enum Action {
     /// team that `list`, `appoint` and `dismiss` manage: the team shares
     /// your work items, while the desk workers answer for the Speaker.
     #[command(after_help = "Examples:
-  senate secretary desk                     Show the Speaker's desk workers
-  senate secretary desk set claude-1 codex  claude-1 first, then codex
-  senate secretary desk set                 None: the desk waits on the Speaker")]
+  senate desk secretary desk                     Show the Speaker's desk workers
+  senate desk secretary desk set claude-1 codex  claude-1 first, then codex
+  senate desk secretary desk set        The desk waits for the Speaker")]
     Desk {
         #[command(subcommand)]
         command: Option<DeskCmd>,
@@ -150,7 +150,7 @@ enum Work {
     Assign {
         /// The item's ID, as `work list` prints it.
         item: EventId,
-        /// The new owner: a senator ID from `senate secretary list`.
+        /// The new owner: a senator ID from `senate desk secretary list`.
         #[arg(long, value_parser = parse_seat_name)]
         to: SenatorName,
         /// Reuse the ID to retry the same assignment.

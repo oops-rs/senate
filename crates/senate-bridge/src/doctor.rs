@@ -223,7 +223,7 @@ pub fn local(m: &Local<'_>) -> Vec<Check> {
     }
     match m.install {
         Ok(opts) => {
-            checks.extend(install_checks(opts, l));
+            checks.extend(detected_install_checks(opts, l));
             checks.extend(leftovers::checks(opts, l));
         }
         Err(ref error) => checks.push(Check::fail(
@@ -626,44 +626,61 @@ fn program_check(
 /// their own: without them a hosted session blocks on its first Senate
 /// tool call.
 pub fn install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
-    let plan = match install::plan(opts) {
+    let plan = install::plan(opts).map(|p| install::InstallPlan {
+        claude: Some(p.claude),
+        codex: p.codex,
+        agy: p.agy,
+    });
+    registration_checks(opts, l, plan)
+}
+
+fn detected_install_checks(opts: &InstallOptions, l: Locale) -> Vec<Check> {
+    registration_checks(opts, l, install::detected_plan(opts))
+}
+
+fn registration_checks(
+    opts: &InstallOptions,
+    l: Locale,
+    plan: anyhow::Result<install::InstallPlan<Option<install::ClaudePlan>>>,
+) -> Vec<Check> {
+    let plan = match plan {
         Ok(plan) => plan,
-        Err(error) => {
-            return vec![Check::fail("install", format!("{error:#}"), None::<String>)];
-        }
+        Err(error) => return vec![Check::fail("install", format!("{error:#}"), None::<String>)],
     };
     let mut checks = Vec::new();
-
-    let mut claude = plan.claude.settings_changes.clone();
-    match &plan.claude.mcp {
-        install::McpPlan::Present => {}
-        install::McpPlan::Add => claude.push(format!("+ mcpServers.{}", crate::mcp::SERVER_NAME)),
-        install::McpPlan::Replace { current } => claude.push(format!(
-            "~ mcpServers.{}: {current}",
-            crate::mcp::SERVER_NAME
-        )),
-    }
-    if plan.claude.command == install::CommandPlan::Write {
-        claude.push(format!("~ {}", opts.command_path().display()));
-    }
-    checks.push(drift("install.claude", "Claude Code", &claude, l));
-    if plan.claude.command == install::CommandPlan::Foreign {
-        checks.push(Check::warn(
-            "install.claude.command",
-            l.pick(
-                format!(
-                    "{} 不是 Senate 写的，没有改动",
-                    opts.command_path().display()
+    if let Some(client) = plan.claude {
+        let mut claude = client.settings_changes.clone();
+        match &client.mcp {
+            install::McpPlan::Present => {}
+            install::McpPlan::Add => {
+                claude.push(format!("+ mcpServers.{}", crate::mcp::SERVER_NAME))
+            }
+            install::McpPlan::Replace { current } => claude.push(format!(
+                "~ mcpServers.{}: {current}",
+                crate::mcp::SERVER_NAME
+            )),
+        }
+        if client.command == install::CommandPlan::Write {
+            claude.push(format!("~ {}", opts.command_path().display()));
+        }
+        checks.push(drift("install.claude", "Claude Code", &claude, l));
+        if client.command == install::CommandPlan::Foreign {
+            checks.push(Check::warn(
+                "install.claude.command",
+                l.pick(
+                    format!(
+                        "{} 不是 Senate 写的，没有改动",
+                        opts.command_path().display()
+                    ),
+                    format!(
+                        "{} is not Senate's and was left alone",
+                        opts.command_path().display()
+                    ),
                 ),
-                format!(
-                    "{} is not Senate's and was left alone",
-                    opts.command_path().display()
-                ),
-            ),
-            None::<String>,
-        ));
+                None::<String>,
+            ));
+        }
     }
-
     match &plan.codex {
         None => checks.push(Check::ok(
             "install.codex",

@@ -43,7 +43,7 @@ For supervision trees, monotonic log sequencing, presence leases, and parent/chi
 
 ## MCP Tool Catalog
 
-Running `senate setup install --yes` registers Senate's MCP server and lifecycle hooks into your supported runtimes.
+Run `senate setup` to configure the machine and its detected runtimes. For harness registration alone, `senate setup install --yes` installs the MCP server and lifecycle hooks.
 
 ### Standard Deliberation Tools
 
@@ -95,9 +95,9 @@ A hosted `agy` starts from Senate's fixed seed prompt and receives `--prompt` as
 **Agent Client Protocol (ACP):** Run any ACP-compatible agent as a Senate session with Senate as the client:
 
 ```sh
-senate acp -- agy acp
+senate session acp -- agy acp
 ```
 
 Type one-time confirmation or `/deny` to grant or block permission requests interactively.
 
-**A2A v1.0 (`senate a2a`):** Seat an HTTP/SSE A2A v1.0 agent as a Senate senator using Agent Card discovery and JSON-RPC/SSE streaming (see [`crates/senate-a2a`](../crates/senate-a2a) and `senate help a2a`).
+**A2A v1.0 (`senate senator a2a`):** Seat an HTTP/SSE A2A v1.0 agent as a Senate senator using Agent Card discovery and JSON-RPC/SSE streaming (see [`crates/senate-a2a`](../crates/senate-a2a) and `senate help senator a2a`).

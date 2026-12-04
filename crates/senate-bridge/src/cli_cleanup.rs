@@ -1,4 +1,4 @@
-//! `senate cleanup`: show what a cleanup would do, ask once, and apply it
+//! `senate session cleanup`: show what a cleanup would do, ask once, and apply it
 //! with one authentication. The plan and its rules are in
 //! [`crate::cleanup`]; the daemon derives and applies it.
 

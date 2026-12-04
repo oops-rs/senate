@@ -1,4 +1,4 @@
-//! `senate scene`: check and package a scene bundle for the Senate app,
+//! `senate app scene`: check and package a scene bundle for the Senate app,
 //! with exactly the rules the app applies when a person adds one
 //! ([`senate_scene`]). Neither command needs a daemon or touches a Senate.
 

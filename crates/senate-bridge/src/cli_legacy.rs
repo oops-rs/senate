@@ -1,9 +1,5 @@
-//! The command names before the CLI was grouped (0.x), each kept working
-//! for one minor release: the old argv is rewritten to the new one before
-//! clap sees it, with one line on stderr naming the new command.
-//!
-//! Remove this module, its call in `cli_help::parse` and `join --duty` in
-//! the release after the one that introduced the groups.
+//! Translate historical spellings before Clap parses the canonical tree.
+//! Common shortcuts are silent. Relocated commands print their new path.
 
 use std::ffi::OsString;
 
@@ -18,6 +14,28 @@ const fn r(old: &'static [&'static str], new: &'static [&'static str]) -> Rename
 }
 
 /// Longest first where one old name begins another.
+const MOVED: &[Rename] = &[
+    r(&["committees"], &["committee"]),
+    r(&["desk-worker"], &["desk", "worker"]),
+    r(&["profiles"], &["session", "profiles"]),
+    r(&["cleanup"], &["session", "cleanup"]),
+    r(&["secretary"], &["desk", "secretary"]),
+    r(&["memory"], &["committee", "memory"]),
+    r(&["stats"], &["committee", "stats"]),
+    r(&["take"], &["thread", "take"]),
+    r(&["acp"], &["session", "acp"]),
+    r(&["a2a"], &["senator", "a2a"]),
+    #[cfg(unix)]
+    r(&["scene"], &["app", "scene"]),
+    r(&["observe"], &["senator", "observe"]),
+    r(&["card"], &["senator", "card"]),
+    r(&["chat"], &["thread", "chat"]),
+    r(&["conference"], &["thread", "conference"]),
+    r(&["where"], &["committee", "where"]),
+    r(&["leave"], &["committee", "leave"]),
+    r(&["open"], &["app", "open"]),
+];
+
 const RENAMES: &[Rename] = &[
     r(&["watch-all"], &["session", "watch"]),
     r(&["watch"], &["inbox", "--follow"]),
@@ -29,10 +47,10 @@ const RENAMES: &[Rename] = &[
     r(&["aliases"], &["senator", "list"]),
     r(&["alias", "rm"], &["senator", "unalias"]),
     r(&["pin"], &["join", "--alias"]),
-    r(&["unpin"], &["leave", "--alias"]),
+    r(&["unpin"], &["committee", "leave", "--alias"]),
     r(&["seat", "join"], &["senator", "seat"]),
     r(&["seat", "unseat"], &["senator", "unseat"]),
-    r(&["list"], &["where", "--all"]),
+    r(&["list"], &["committee", "where", "--all"]),
     r(&["init"], &["setup", "init"]),
     r(&["install"], &["setup", "install"]),
     r(&["service"], &["setup", "service"]),
@@ -53,7 +71,20 @@ const SECRETARY: &[(&str, &[&str])] = &[
 
 /// Says on stderr that `old` is now `new`.
 pub(super) fn point(old: &str, new: &str) {
+    if matches!(old, "where" | "leave" | "open") {
+        return;
+    }
     let locale = super::cli_locale();
+    if MOVED.iter().any(|rename| rename.old == [old]) {
+        eprintln!(
+            "{}",
+            locale.pick(
+                format!("senate：`senate {old}` 已改为 `senate {new}`。"),
+                format!("senate: `senate {old}` is now `senate {new}`.")
+            )
+        );
+        return;
+    }
     eprintln!(
         "{}",
         locale.pick(
@@ -76,6 +107,7 @@ pub(super) fn rewrite(args: &[OsString]) -> Option<(Vec<OsString>, String, Strin
         .iter()
         .take_while(|a| matches!(a.to_str(), Some("-v" | "--verbose")))
         .count();
+    let at = at + usize::from(args.get(at).is_some_and(|word| word == "help"));
     let words: Vec<&str> = args[at..]
         .iter()
         .map(|a| a.to_str().unwrap_or(""))
@@ -85,6 +117,7 @@ pub(super) fn rewrite(args: &[OsString]) -> Option<(Vec<OsString>, String, Strin
             secretary(&words, &args[at..])?
         } else if let Some(rename) = RENAMES
             .iter()
+            .chain(MOVED)
             .find(|r| words.len() >= r.old.len() && words[..r.old.len()] == *r.old)
         {
             let mut rest: Vec<OsString> = args[at + rename.old.len()..].to_vec();
@@ -192,7 +225,7 @@ fn secretary<'a>(
     }
     let action = words.get(i).copied();
     let found = action.and_then(|a| SECRETARY.iter().find(|(old, _)| *old == a));
-    let mut new = vec!["secretary"];
+    let mut new = vec!["desk", "secretary"];
     let mut rest: Vec<OsString> = args[1..i.min(args.len())].to_vec();
     let mut old = vec!["secretary-team"];
     if let Some((name, words)) = found {
@@ -268,7 +301,12 @@ mod tests {
             "pin",
             "join --alias",
         ),
-        ("unpin", "leave --alias", "unpin", "leave --alias"),
+        (
+            "unpin",
+            "committee leave --alias",
+            "unpin",
+            "committee leave --alias",
+        ),
         (
             "seat join --committee c --senator codex",
             "senator seat --committee c codex",
@@ -281,7 +319,12 @@ mod tests {
             "seat unseat",
             "senator unseat",
         ),
-        ("list --json", "where --all --json", "list", "where --all"),
+        (
+            "list --json",
+            "committee where --all --json",
+            "list",
+            "committee where --all",
+        ),
         (
             "init --local --person alice",
             "setup init --local --person alice",
@@ -309,45 +352,45 @@ mod tests {
         ),
         (
             "secretary-team members",
-            "secretary list",
+            "desk secretary list",
             "secretary-team members",
-            "secretary list",
+            "desk secretary list",
         ),
         (
             "secretary-team --for bob remove --senator x",
-            "secretary dismiss --for bob --senator x",
+            "desk secretary dismiss --for bob --senator x",
             "secretary-team remove",
-            "secretary dismiss",
+            "desk secretary dismiss",
         ),
         (
             "secretary-team appoint --session s",
-            "secretary appoint --session s",
+            "desk secretary appoint --session s",
             "secretary-team appoint",
-            "secretary appoint",
+            "desk secretary appoint",
         ),
         (
             "secretary-team list",
-            "secretary work list",
+            "desk secretary work list",
             "secretary-team list",
-            "secretary work list",
+            "desk secretary work list",
         ),
         (
             "secretary-team read 01HZY0000000000000000000AA",
-            "secretary work show 01HZY0000000000000000000AA",
+            "desk secretary work show 01HZY0000000000000000000AA",
             "secretary-team read",
-            "secretary work show",
+            "desk secretary work show",
         ),
         (
             "secretary-team create title",
-            "secretary work create title",
+            "desk secretary work create title",
             "secretary-team create",
-            "secretary work create",
+            "desk secretary work create",
         ),
         (
             "secretary-team assign 01HZY0000000000000000000AA --to x",
-            "secretary work assign 01HZY0000000000000000000AA --to x",
+            "desk secretary work assign 01HZY0000000000000000000AA --to x",
             "secretary-team assign",
-            "secretary work assign",
+            "desk secretary work assign",
         ),
         (
             "join refund --alias reviewer --session abc",
@@ -415,11 +458,11 @@ mod tests {
             "inbox --follow",
             "session list",
             "senator list",
-            "where --all",
+            "committee where --all",
             "join refund --alias reviewer",
-            "leave --alias",
+            "committee leave --alias",
             "setup install",
-            "secretary work list",
+            "desk secretary work list",
             "hook session-start",
             "mcp",
         ] {

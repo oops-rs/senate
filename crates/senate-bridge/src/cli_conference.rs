@@ -1,4 +1,4 @@
-//! `senate conference`: convene, inspect, RSVP, start, post to, and adjourn
+//! `senate thread conference`: convene, inspect, RSVP, start, post to, and adjourn
 //! cross-committee multi-party conferences.
 
 use clap::{Args, Subcommand};

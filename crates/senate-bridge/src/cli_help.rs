@@ -1,6 +1,6 @@
 //! `senate --help`: the commands under headings, in the order a person
 //! meets them, the same whether it is read in a terminal or through a pipe.
-//! The words come from the doc comments in `main.rs`; a terminal adds
+//! The words come from the doc comments in `cli.rs`; a terminal adds
 //! wrapping to its width and emphasis on the headings.
 
 use std::fmt::Write as _;
@@ -12,53 +12,18 @@ use clap::{Command, CommandFactory, FromArgMatches, error::ErrorKind};
 use super::Cli;
 
 /// Every visible command, once, under its heading.
-const GROUPS: &[(&str, &[&str])] = &[
+const GROUPS: &[(&str, &str, &[&str])] = &[
     (
-        "See what is happening",
-        &[
-            "status",
-            "committees",
-            "inbox",
-            "thread",
-            "memory",
-            "stats",
-            "observe",
-            "card",
-            "open",
-            "scene",
-        ],
+        "日常操作",
+        "Daily workflow",
+        &["status", "inbox", "ask", "reply", "spawn", "attach", "join"],
     ),
     (
-        "Speak as yourself",
-        &[
-            "ask",
-            "tell",
-            "request",
-            "reply",
-            "take",
-            "desk",
-            "chat",
-            "conference",
-        ],
+        "资源",
+        "Resources",
+        &["committee", "thread", "session", "senator", "desk", "app"],
     ),
-    ("This worktree", &["join", "leave", "where"]),
-    (
-        "Senators and sessions",
-        &[
-            "spawn",
-            "acp",
-            "a2a",
-            "profiles",
-            "attach",
-            "session",
-            "terminal",
-            "alias",
-            "senator",
-            "secretary",
-            "cleanup",
-        ],
-    ),
-    ("Set up this machine", &["setup", "update", "desk-worker"]),
+    ("本机管理", "Machine", &["setup", "update"]),
 ];
 
 const FOOTER: &str = "\
@@ -70,11 +35,28 @@ Start here:
   senate ask claude \"...\" --wait  Ask an agent and stay for the answer
 
 First time on this machine:
-  senate setup init --local --person <you>  Only to use Senate alone
-  senate setup install --yes                Register with Claude Code and Codex
-  senate setup service install --yes        Keep the daemon running, from login
-  senate join                               In each repository: pick a committee
+  senate setup                    Set up this machine and verify it
+  senate join                     Choose a committee in each repository
 ";
+
+const FOOTER_ZH: &str = "\
+运行 `senate help <command>` 查看用法和示例。
+
+从这里开始：
+  senate                          查看守护进程和已连接的会话
+  senate inbox                    查看待处理事项
+  senate ask claude \"...\" --wait  提问并等待答复
+
+首次使用这台机器：
+  senate setup                    配置并检查本机
+  senate join                     在每个仓库中选择委员会
+";
+
+/// Clap builds the whole tree even for a hook. Read the help language once.
+pub(super) fn locale() -> senate_core::Locale {
+    static LOCALE: std::sync::OnceLock<senate_core::Locale> = std::sync::OnceLock::new();
+    *LOCALE.get_or_init(super::cli_locale)
+}
 
 pub(super) fn parse(terminal: Option<Terminal>) -> Cli {
     let mut command = command(terminal);
@@ -100,10 +82,33 @@ pub(super) fn parse(terminal: Option<Terminal>) -> Cli {
 }
 
 fn command(terminal: Option<Terminal>) -> Command {
-    let command = Cli::command();
+    let locale = locale();
+    let mut command = Cli::command();
+    if locale == senate_core::Locale::Zh {
+        command = command.about("通过 Senate 联系编程智能体并查看待办事项。");
+        for (name, about) in [
+            ("status", "查看守护进程、委员会、会话与消息投递状态。"),
+            ("inbox", "查看或持续关注待办事项。"),
+            ("ask", "提问、分派工作或留言。"),
+            ("reply", "回复已有讨论串。"),
+            ("spawn", "在后台启动编程智能体。"),
+            ("attach", "连接托管终端，需要时启动它。"),
+            ("join", "将当前工作树绑定到委员会。"),
+            ("committee", "列出和管理委员会、绑定、记忆与统计。"),
+            ("session", "管理托管会话和启动配置。"),
+            ("senator", "管理参议员、别名和职责。"),
+            ("desk", "处理议长待办事项并管理秘书和工作凭据。"),
+            ("setup", "配置本机并检查运行状态。"),
+            ("update", "检查并安装 Senate 更新。"),
+        ] {
+            command = command.mut_subcommand(name, |sub| sub.about(about));
+        }
+    }
+    let footer = locale.pick(FOOTER_ZH, FOOTER);
+    let options = locale.pick("选项", "Options");
     let template = format!(
-        "{{about}}\n\n{{usage-heading}} {{usage}}\n\n{}Options:\n{{options}}\n\n{FOOTER}",
-        grouped(&command)
+        "{{about}}\n\n{{usage-heading}} {{usage}}\n\n{}{options}:\n{{options}}\n\n{footer}",
+        grouped(&command, locale)
     );
     let command = command.help_template(template);
     match terminal {
@@ -116,15 +121,16 @@ fn command(terminal: Option<Terminal>) -> Command {
 
 /// The command list of the top-level help: each group's heading, then its
 /// commands with their one-line summaries in one column.
-fn grouped(command: &Command) -> String {
+fn grouped(command: &Command, locale: senate_core::Locale) -> String {
     let width = GROUPS
         .iter()
-        .flat_map(|(_, names)| names.iter())
+        .flat_map(|(_, _, names)| names.iter())
         .map(|name| name.len())
         .max()
         .unwrap_or(0);
     let mut out = String::new();
-    for (heading, names) in GROUPS {
+    for (zh, en, names) in GROUPS {
+        let heading = locale.pick(zh, en);
         let _ = writeln!(out, "{heading}:");
         // A command this platform has not (`scene` off Unix) is left out.
         for name in names
@@ -247,7 +253,7 @@ mod tests {
         let command = Cli::command();
         let listed: Vec<&str> = GROUPS
             .iter()
-            .flat_map(|(_, names)| names.iter().copied())
+            .flat_map(|(_, _, names)| names.iter().copied())
             .collect();
         for sub in visible(&command) {
             let name = sub.get_name();
@@ -303,7 +309,10 @@ mod tests {
                 );
             }
         });
-        for line in FOOTER.lines().chain(grouped(&command).lines()) {
+        for line in FOOTER
+            .lines()
+            .chain(grouped(&command, senate_core::Locale::En).lines())
+        {
             assert!(line.chars().count() <= 80, "wider than 80 columns: {line}");
         }
     }
@@ -312,8 +321,8 @@ mod tests {
     fn the_top_level_help_groups_the_commands_piped_or_in_a_terminal() {
         let piped = command(None).render_help().to_string();
         for needle in [
-            "See what is happening:\n  status",
-            "Speak as yourself:\n  ask",
+            "Daily workflow:\n  status",
+            "Resources:\n  committee",
             "Options:\n  -v, --verbose",
             "senate help <command>",
         ] {
@@ -348,7 +357,10 @@ mod tests {
         let ask = command.find_subcommand_mut("ask").unwrap();
         let short = ask.render_help().to_string();
         let long = ask.render_long_help().to_string();
-        assert!(short.starts_with("Ask a question\n"), "{short}");
+        assert!(
+            short.starts_with("Ask a question, assign work or leave a note\n"),
+            "{short}"
+        );
         assert!(long.contains("`senator::…` address"), "{long}");
         assert!(long.contains("Examples:\n  senate ask claude"), "{long}");
     }

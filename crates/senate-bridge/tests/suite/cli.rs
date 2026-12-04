@@ -1051,7 +1051,7 @@ fn each_old_command_name_still_works_and_names_the_new_one() {
         (&["aliases"], "senator list"),
         (&["alias", "rm", "x"], "senator unalias"),
         (&["pin", "reviewer"], "join --alias"),
-        (&["unpin"], "leave --alias"),
+        (&["unpin"], "committee leave --alias"),
         (
             &["seat", "join", "--committee", "c", "--senator", "x"],
             "senator seat",
@@ -1060,17 +1060,17 @@ fn each_old_command_name_still_works_and_names_the_new_one() {
             &["seat", "unseat", "--committee", "c", "--senator", "x"],
             "senator unseat",
         ),
-        (&["list"], "where --all"),
+        (&["list"], "committee where --all"),
         (&["init"], "setup init"),
         (&["install"], "setup install"),
         (&["service", "status"], "setup service"),
         (&["free"], "setup clean"),
         (&["receipt", "1"], "debug receipt"),
-        (&["secretary-team", "members"], "secretary list"),
-        (&["secretary-team", "remove"], "secretary dismiss"),
+        (&["secretary-team", "members"], "desk secretary list"),
+        (&["secretary-team", "remove"], "desk secretary dismiss"),
         (
             &["secretary-team", "read", "01HZY0000000000000000000AA"],
-            "secretary work show",
+            "desk secretary work show",
         ),
         (&["join", "--alias", "x", "--session", "s"], "senator alias"),
     ] {
@@ -1109,22 +1109,44 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
+    let groups = text
+        .split_once("Daily workflow:\n")
+        .unwrap()
+        .1
+        .split_once("Options:")
+        .unwrap()
+        .0;
+    let commands: Vec<_> = groups
+        .lines()
+        .filter(|line| line.starts_with("  "))
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "status",
+            "inbox",
+            "ask",
+            "reply",
+            "spawn",
+            "attach",
+            "join",
+            "committee",
+            "thread",
+            "session",
+            "senator",
+            "desk",
+            "app",
+            "setup",
+            "update"
+        ]
+    );
     for needle in [
-        "See what is happening:\n  status ",
-        "Speak as yourself:\n  ask ",
-        "This worktree:\n  join ",
-        "Senators and sessions:\n  spawn ",
-        "Set up this machine:\n  setup ",
-        "Start here:\n  senate  ",
+        "Resources:\n  committee ",
+        "Machine:\n  setup ",
+        "First time on this machine:\n  senate setup",
     ] {
         assert!(text.contains(needle), "{needle:?} in:\n{text}");
-    }
-    // Plumbing and the old names are not listed.
-    for hidden in ["mcp", "hook", "debug", "sessions", "watch-all", "install"] {
-        assert!(
-            !text.contains(&format!("\n  {hidden} ")),
-            "{hidden} in:\n{text}"
-        );
     }
     assert!(
         text.lines().all(|line| line.chars().count() <= 80),
@@ -1139,6 +1161,206 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("whichever agent (`*`)"), "{text}");
     assert!(text.contains("Examples:\n  senate ask claude"), "{text}");
+}
+
+#[test]
+fn canonical_paths_and_compatibility_names_share_the_command_parser() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for (old, path, hint) in [
+        ("where", "committee where", false),
+        ("leave", "committee leave", false),
+        ("open", "app open", false),
+        ("committees", "committee", true),
+        ("desk-worker", "desk worker", true),
+        ("profiles", "session profiles", true),
+        ("cleanup", "session cleanup", true),
+        ("secretary", "desk secretary", true),
+        ("memory", "committee memory", true),
+        ("stats", "committee stats", true),
+        ("take", "thread take", true),
+        ("acp", "session acp", true),
+        ("a2a", "senator a2a", true),
+        ("scene", "app scene", true),
+        ("observe", "senator observe", true),
+        ("card", "senator card", true),
+        ("chat", "thread chat", true),
+        ("conference", "thread conference", true),
+    ] {
+        let help = |words: Vec<&str>| {
+            bridge(home, home)
+                .args(words)
+                .arg("--help")
+                .output()
+                .unwrap()
+        };
+        let old_help = help(vec![old]);
+        let new_help = help(path.split_whitespace().collect());
+        assert!(
+            old_help.status.success() && new_help.status.success(),
+            "{old}: {old_help:?} {new_help:?}"
+        );
+        assert_eq!(old_help.stdout, new_help.stdout, "{old}");
+        assert!(new_help.stderr.is_empty(), "{path}");
+        let expected = if hint {
+            format!("senate: `senate {old}` is now `senate {path}`.\n")
+        } else {
+            String::new()
+        };
+        assert_eq!(String::from_utf8_lossy(&old_help.stderr), expected, "{old}");
+    }
+    for name in ["tell", "request", "alias", "terminal"] {
+        let result = bridge(home, home).args([name, "--help"]).output().unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{name}: {result:?}"
+        );
+    }
+    for path in [
+        "committee list",
+        "thread show",
+        "thread close",
+        "session start",
+        "setup update",
+    ] {
+        let result = bridge(home, home)
+            .args(path.split_whitespace())
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{path}: {result:?}"
+        );
+    }
+    std::fs::write(home.join("senate.toml"), "locale = \"zh\"\n").unwrap();
+    let out = bridge(home, home)
+        .args(["profiles", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "senate：`senate profiles` 已改为 `senate session profiles`。\n"
+    );
+    let help = bridge(home, home).arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("日常操作"));
+}
+
+/// Doctor talks to a real fixture IPC listener. The only service manager on
+/// the child's PATH logs calls under its temporary home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_setup_can_be_repeated_without_reinstalling_a_running_service() {
+    use senate_bridge::service;
+
+    let mut h = Harness::new().await;
+    h.start().await;
+    // The fixture daemon already has its own in-memory config.
+    std::fs::remove_file(h.paths.config()).unwrap();
+    let home = h.dir.path();
+    let bin = home.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let cli = bin.join("senate");
+    std::fs::copy(BIN, &cli).unwrap();
+    let script = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script("senated", "exit 1");
+    script("agy", "exit 1");
+    script(
+        "launchctl",
+        r#"echo "$*" >> "$HOME/manager.log"
+case "$1" in
+    print) echo "state = running" ;;
+    *) exit 1 ;;
+esac"#,
+    );
+    script(
+        "systemctl",
+        r#"echo "$*" >> "$HOME/manager.log"
+case "$2" in
+    show) echo 'LoadState=loaded'; echo 'ActiveState=active' ;;
+esac"#,
+    );
+
+    // Code-signature pinning on macOS requires a signed daemon. Use a
+    // current service fixture there. Linux exercises first installation.
+    if cfg!(target_os = "macos") {
+        let spec = service::Spec {
+            platform: service::Platform::Macos,
+            user_home: home.to_owned(),
+            senate_home: h.paths.home().to_owned(),
+            uid: service::current_uid(),
+            windows_user: None,
+            path: Some(bin.display().to_string()),
+            config: h.paths.config(),
+        };
+        let plan = service::plan_install(&spec, &bin.join("senated"));
+        std::fs::create_dir_all(plan.file.parent().unwrap()).unwrap();
+        std::fs::write(&plan.file, plan.contents).unwrap();
+        std::fs::create_dir_all(spec.bin_dir()).unwrap();
+        for copy in plan.copies {
+            std::fs::hard_link(copy.from, copy.to).unwrap();
+        }
+    }
+
+    let run = || {
+        let mut cmd = Command::new(&cli);
+        senate_bridge::testenv::isolate(&mut cmd, home);
+        cmd.env("HOME", home)
+            .env("SENATE_HOME", h.paths.home())
+            .env("PATH", &bin)
+            .env("USER", "fixture")
+            .args(["setup", "--yes"])
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(first.status.success(), "{first:?}");
+    assert!(String::from_utf8_lossy(&first.stdout).contains("Senate is ready."));
+    let config = std::fs::read_to_string(h.paths.config()).unwrap();
+    assert!(config.contains("person = \"fixture\""));
+    assert!(!home.join(".claude").exists());
+    let settings = home.join(".gemini/antigravity-cli/settings.json");
+    let first_write = settings.metadata().unwrap().modified().unwrap();
+    let manager = home.join("manager.log");
+    std::fs::write(&manager, "").unwrap();
+    let second = run();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(std::fs::read_to_string(h.paths.config()).unwrap(), config);
+    assert_eq!(
+        settings.metadata().unwrap().modified().unwrap(),
+        first_write
+    );
+    let calls = std::fs::read_to_string(manager).unwrap();
+    assert!(!calls.is_empty());
+    assert!(
+        calls
+            .lines()
+            .all(|call| call.starts_with("print ") || call.starts_with("--user show ")),
+        "{calls}"
+    );
+    h.stop().await;
+}
+
+#[test]
+fn bare_setup_only_previews_without_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("senate");
+    for args in [
+        vec!["setup"],
+        vec!["setup", "--local", "--person", "alice", "--dry-run"],
+    ] {
+        let out = bridge(dir.path(), &home)
+            .args(args)
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Preview complete"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -1360,7 +1582,7 @@ fn the_desk_is_told_apart_from_the_secretary_team() {
     );
     assert!(desk.contains("not the secretary"), "{desk}");
     assert!(
-        desk.contains("senate secretary desk set claude-1 codex"),
+        desk.contains("senate desk secretary desk set claude-1 codex"),
         "{desk}"
     );
     let set = help(&["secretary", "desk", "set"]);
