@@ -342,6 +342,7 @@ impl Shared {
                 Some((
                     id,
                     HostedPrompt {
+                        notice_id: Some(notice.id.clone()),
                         tool: notice.tool.as_deref().map(tool_label),
                         since: now - chrono::Duration::from_std(ago).unwrap_or_default(),
                         screen: notice.screen,

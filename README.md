@@ -77,7 +77,7 @@ senate spawn codex --alias review --attach
 senate ask review "Summarize the entry points in this repo" --wait
 ```
 
-Run `senate` (short for `senate status`) to inspect the daemon and active sessions, `senate inbox` to see what waits for you, and `senate setup doctor` to diagnose setup issues.
+Run `senate` (short for `senate status`) to inspect the daemon and active sessions, `senate watch` for a live view grouped by committee, `senate inbox` to see what waits for you, and `senate setup doctor` to diagnose setup issues.
 
 ## Documentation
 

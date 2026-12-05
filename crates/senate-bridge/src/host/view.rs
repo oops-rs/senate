@@ -59,7 +59,13 @@ use super::terminal::{RESET_DISPLAY, RawTerminal, Signals, split_input};
 use super::watch::{Mirror, SyncFrames, Watch};
 use crate::paths::Paths;
 
+mod control;
 mod finder;
+mod sidebar;
+pub(crate) use control::remote_request;
+use control::{Action, Prompt};
+use senate_core::Locale;
+use sidebar::{Item, Sidebar};
 mod widths;
 use finder::{Edit, Finder};
 use widths::Widths;
@@ -83,7 +89,39 @@ const FRAME: Duration = Duration::from_millis(40);
 const STUCK: Duration = Duration::from_millis(250);
 
 /// One hosted session, as the viewer needs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum State {
+    #[default]
+    Running,
+    Working,
+    Idle,
+    Paused,
+    Stopped,
+}
+
+impl State {
+    fn dim(self) -> bool {
+        matches!(self, Self::Paused | Self::Stopped)
+    }
+
+    pub fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Running => locale.pick("运行中", "running"),
+            Self::Working => locale.pick("工作中", "working"),
+            Self::Idle => locale.pick("空闲", "idle"),
+            Self::Paused => locale.pick("已暂停", "paused"),
+            Self::Stopped => locale.pick("已停止", "stopped"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    Request { id: String, summary: String },
+    Hosted(crate::ipc::HostedPrompt),
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Session {
     /// What tells this session from every other.
     pub key: String,
@@ -93,8 +131,14 @@ pub struct Session {
     pub title: String,
     /// The host's attach socket (`tty`).
     pub tty: PathBuf,
-    /// Shown dimmed: paused, or otherwise not running now.
-    pub dim: bool,
+    pub state: State,
+    pub committee: String,
+    pub primary: String,
+    pub runtime: String,
+    pub chair: bool,
+    pub secretary: bool,
+    pub pinned: bool,
+    pub approval: Option<Approval>,
     /// A running host currently has an interactive viewer.
     pub attached: bool,
 }
@@ -154,6 +198,7 @@ impl Tile {
         session: Session,
         changed: Arc<Notify>,
         fits: bool,
+        locale: Locale,
         remote: Option<crate::remote::Client>,
     ) -> Self {
         let explicit_watch = !fits;
@@ -165,14 +210,17 @@ impl Tile {
             let state = shown_.clone();
             let socket = session.watch_socket();
             let alias = session.alias.clone();
-            let dim = session.dim;
+            let state_label = session.state;
+            let dim = session.state.dim();
             async move {
                 if dim {
                     // Paused: no terminal to watch until it is resumed.
                     shown(&state).note = Some(if remote.is_some() {
                         "not running on the target machine".into()
+                    } else if state_label == State::Stopped {
+                        locale.pick("已停止 · r 恢复", "Stopped · r restore").into()
                     } else {
-                        paused_note(&alias)
+                        locale.pick(format!("已暂停 · r 恢复 {alias}"), paused_note(&alias))
                     });
                     changed.notify_one();
                     return;
@@ -606,9 +654,10 @@ fn paint_tile(
     focused: bool,
     behind: bool,
     widths: Widths,
+    gutter: bool,
 ) -> Option<(u16, u16)> {
     let state = shown(&tile.shown);
-    let dim = tile.session.dim || state.note.is_some() || behind;
+    let dim = tile.session.state.dim() || state.note.is_some() || behind;
     let out = frame.region(area.row, area.col);
     let style = match (focused, dim) {
         (true, _) => "\x1b[0;1;7m",
@@ -625,7 +674,7 @@ fn paint_tile(
         row: area.row + 1,
         rows: area.rows.saturating_sub(1),
         // A blank column keeps this tile's text apart from the next one's.
-        cols: area.cols.saturating_sub(1).max(1),
+        cols: area.cols.saturating_sub(u16::from(gutter)).max(1),
         ..area
     };
     if body.cols < area.cols {
@@ -685,6 +734,15 @@ pub(super) enum Key {
     PageDown,
     Scroll(isize),
     Typing,
+    Pane,
+    Sidebar,
+    Secretary,
+    All,
+    Approve,
+    Restore,
+    Stop,
+    Yes,
+    Deny,
     Open(Trigger),
     UnknownCsi(CsiClass),
     /// `/`, Ctrl-P: open the finder.
@@ -747,6 +805,15 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
             [b'q' | 0x03, ..] => (Some(Key::Quit), 1),
             [b'\r' | b'\n', ..] => (Some(Key::Open(Trigger::Enter)), 1),
             [b'o', ..] => (Some(Key::Open(Trigger::LetterO)), 1),
+            [b'\t', ..] => (Some(Key::Pane), 1),
+            [b'b', ..] => (Some(Key::Sidebar), 1),
+            [b's', ..] => (Some(Key::Secretary), 1),
+            [b'A', ..] => (Some(Key::All), 1),
+            [b'a', ..] => (Some(Key::Approve), 1),
+            [b'r', ..] => (Some(Key::Restore), 1),
+            [b'x', ..] => (Some(Key::Stop), 1),
+            [b'y', ..] => (Some(Key::Yes), 1),
+            [b'd', ..] => (Some(Key::Deny), 1),
             [b'h', ..] => (Some(Key::Left), 1),
             [b'l', ..] => (Some(Key::Right), 1),
             [b'k', ..] => (Some(Key::Up), 1),
@@ -823,6 +890,10 @@ enum Mode {
 struct Viewer {
     remote: Option<crate::remote::Client>,
     mode: Mode,
+    sidebar: Sidebar,
+    locale: Locale,
+    prompt: Option<Prompt>,
+    notice: Option<String>,
     tiles: Vec<Tile>,
     focus: usize,
     changed: Arc<Notify>,
@@ -832,8 +903,8 @@ struct Viewer {
     help: bool,
     /// A count typed before a key (`3j`).
     count: Option<usize>,
-    /// The first `g` of `gg`.
-    g: bool,
+    /// Time of the first `g`: it zooms immediately, and a quick second `g` jumps.
+    last_g: Option<std::time::Instant>,
     /// What the finder last found by: `n` and `N` find by it again.
     last_find: String,
     /// How wide this terminal draws the glyphs terminals disagree on.
@@ -850,13 +921,17 @@ impl Viewer {
         Self {
             remote,
             mode,
+            sidebar: Sidebar::default(),
+            locale: Locale::En,
+            prompt: None,
+            notice: None,
             tiles: Vec::new(),
             focus: 0,
             changed: Arc::new(Notify::new()),
             finder: None,
             help: false,
             count: None,
-            g: false,
+            last_g: None,
             last_find: String::new(),
             widths: Widths::WIDEST,
             attach_failure: None,
@@ -864,11 +939,30 @@ impl Viewer {
         }
     }
 
+    fn find_groups(&self) -> BTreeMap<&str, usize> {
+        let mut groups = BTreeMap::new();
+        for (i, t) in self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.session.pinned && !t.session.committee.is_empty())
+        {
+            let first = groups.entry(t.session.committee.as_str()).or_insert(i);
+            if self.tiles[*first].session.state == State::Stopped {
+                *first = i;
+            }
+        }
+        groups
+    }
+
     fn titles(&self) -> Vec<&str> {
-        self.tiles
+        let mut titles: Vec<_> = self
+            .tiles
             .iter()
             .map(|t| t.session.title.as_str())
-            .collect()
+            .collect();
+        titles.extend(self.find_groups().keys().copied());
+        titles
     }
 
     /// The tiles the finder's query matches, best first.
@@ -899,9 +993,12 @@ impl Viewer {
     /// screen changes, and whether the viewer is left. Every key is the
     /// viewer's own; none is sent anywhere.
     fn input(&mut self, pending: &mut Vec<u8>, rows: u16, cols: u16) -> (bool, Option<Left>) {
-        let (across, down) = grid(self.tiles.len(), rows, cols);
-        let (across, per_page) = (usize::from(across), usize::from(across) * usize::from(down));
         let mut dirty = false;
+        if self.prompt.is_some() && pending == b"\x1b" {
+            self.prompt = None;
+            pending.clear();
+            return (true, None);
+        }
         loop {
             if self.mode == Mode::Grid
                 && let Some(finder) = self.finder.as_mut()
@@ -923,6 +1020,9 @@ impl Viewer {
                 continue;
             }
             let keys = decode_keys(pending, Some(Key::Typing));
+            if keys.contains(&Key::Detach) {
+                return (dirty, Some(Left::Quit));
+            }
             if keys.is_empty() {
                 return (dirty, None);
             }
@@ -932,7 +1032,7 @@ impl Viewer {
                     continue;
                 }
                 dirty |= self.scroll(None);
-                if let Some(left) = self.key(key, across, per_page, &mut dirty) {
+                if let Some(left) = self.key(key, rows, cols, &mut dirty) {
                     return (dirty, Some(left));
                 }
             }
@@ -943,7 +1043,7 @@ impl Viewer {
     }
 
     /// One key in the grid (or a read-only attach).
-    fn key(&mut self, key: Key, across: usize, per_page: usize, dirty: &mut bool) -> Option<Left> {
+    fn key(&mut self, key: Key, rows: u16, cols: u16, dirty: &mut bool) -> Option<Left> {
         if key == Key::Detach {
             return Some(Left::Quit);
         }
@@ -957,29 +1057,78 @@ impl Viewer {
             *dirty = true;
             return None;
         }
-        let count = match key {
-            Key::Digit(d) if d != 0 || self.count.is_some() => {
-                let count = self.count.unwrap_or(0) * 10 + usize::from(d);
-                self.count = Some(count.min(MOST_COUNT));
-                *dirty = true;
-                return None;
-            }
-            Key::G if !self.g => {
-                self.g = true;
-                return None;
-            }
-            _ => self.count.take(),
-        };
-        let gg = std::mem::take(&mut self.g) && key == Key::G;
         *dirty = true;
-        let last = self.tiles.len().saturating_sub(1);
+        self.notice = None;
+        if let Some(prompt) = self.prompt.take() {
+            // A standalone escape may also be the beginning of an arrow. The
+            // terminal input path consumes it immediately while prompting.
+            return prompt.answer(key);
+        }
+        let count = self.count.take();
+        if key != Key::G
+            || self
+                .last_g
+                .is_some_and(|g| g.elapsed() > Duration::from_millis(450))
+        {
+            self.last_g = None;
+        }
+        let selected = self
+            .tiles
+            .get(self.focus)
+            .filter(|t| self.sidebar.all || t.session.pinned || t.session.state != State::Stopped);
         match key {
+            Key::Digit(d) if d != 0 || count.is_some() => {
+                self.count = Some((count.unwrap_or(0) * 10 + usize::from(d)).min(MOST_COUNT));
+            }
             Key::Quit => return Some(Left::Quit),
+            Key::Open(_)
+                if self.sidebar.header && self.sidebar.focused && self.sidebar.width(cols) > 0 =>
+            {
+                self.toggle_group();
+            }
             Key::Open(trigger) => {
-                return self
-                    .tiles
-                    .get(self.focus)
-                    .map(|tile| Left::Attach(tile.session.clone(), trigger));
+                return selected.map(|t| Left::Attach(t.session.clone(), trigger));
+            }
+            Key::Stop | Key::Restore | Key::Approve => {
+                if self.sidebar.header && self.sidebar.focused && self.sidebar.width(cols) > 0 {
+                    self.notice = Some(
+                        self.locale
+                            .pick("请先选择会话", "Select a session first")
+                            .into(),
+                    );
+                    return None;
+                }
+                let s = &selected?.session;
+                match key {
+                    Key::Restore if s.state.dim() => {
+                        return Some(Left::Control(s.clone(), Action::Restore));
+                    }
+                    Key::Stop if !s.state.dim() => self.prompt = Some(Prompt::Stop(s.clone())),
+                    Key::Approve if matches!(&s.approval,Some(Approval::Hosted(p)) if p.notice_id.is_none()) =>
+                    {
+                        self.notice = Some(
+                            self.locale
+                                .pick(
+                                    "请连接会话处理此旧版守护进程的提示",
+                                    "Attach to answer this older daemon’s prompt",
+                                )
+                                .into(),
+                        );
+                    }
+                    Key::Approve if s.approval.is_some() => {
+                        self.prompt = Some(Prompt::Approve(s.clone()))
+                    }
+                    _ => {
+                        self.notice = Some(
+                            self.locale
+                                .pick(
+                                    "此会话没有可执行的相应操作",
+                                    "This action is unavailable for this session",
+                                )
+                                .into(),
+                        )
+                    }
+                }
             }
             Key::UnknownCsi(class) => {
                 let count = &mut self.unknown_csi[class as usize];
@@ -987,23 +1136,36 @@ impl Viewer {
             }
             Key::Find => self.finder = Some(Finder::new(self.focus)),
             Key::Help => self.help = true,
-            Key::G if gg => self.focus = count.map_or(0, |n| n.saturating_sub(1)).min(last),
-            Key::Last => self.focus = count.map_or(last, |n| n.saturating_sub(1)).min(last),
             Key::Next | Key::Prev => {
                 for _ in 0..count.unwrap_or(1) {
                     if let Some(at) = self.find_again(key == Key::Prev) {
-                        self.focus = at;
+                        self.reveal(at);
                     }
                 }
             }
-            Key::Left | Key::Right | Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
-                for _ in 0..count.unwrap_or(1) {
-                    self.step(key, across, per_page);
+            _ => {
+                let width = cols - self.sidebar.width(cols);
+                let (across, down) = grid(self.main_tiles().len(), rows, width);
+                if key == Key::G && self.last_g.is_none() {
+                    self.count = count;
                 }
+                self.sidebar_key(
+                    key,
+                    cols,
+                    count,
+                    usize::from(across),
+                    usize::from(across) * usize::from(down),
+                );
             }
-            Key::G | Key::Digit(_) | Key::Typing | Key::Scroll(_) | Key::Detach => {}
         }
         None
+    }
+
+    fn reveal(&mut self, at: usize) {
+        if self.tiles[at].session.state == State::Stopped && !self.tiles[at].session.pinned {
+            self.sidebar.all = true;
+        }
+        self.select(Item::Session(at));
     }
 
     /// One key in the finder.
@@ -1021,9 +1183,20 @@ impl Viewer {
                 let chosen = found.get(finder.selected.min(found.len().saturating_sub(1)));
                 // Nothing matches: the finder stays open.
                 let (tile, _) = chosen?;
-                self.focus = *tile;
+                let tile = *tile;
                 self.last_find = std::mem::take(&mut finder.query);
                 self.finder = None;
+                if tile >= self.tiles.len() {
+                    let representative = self
+                        .find_groups()
+                        .values()
+                        .nth(tile - self.tiles.len())
+                        .copied()?;
+                    self.reveal(representative);
+                    self.select(Item::Header(representative));
+                    return None;
+                }
+                self.reveal(tile);
                 if edit == Edit::Accept {
                     return Some(Left::Attach(
                         self.tiles[self.focus].session.clone(),
@@ -1048,10 +1221,11 @@ impl Viewer {
             let tile = match known.remove(&session.key) {
                 Some(mut tile)
                     if tile.session.tty == session.tty
-                        && tile.session.dim == session.dim
+                        && (tile.session.state == session.state
+                            || (!tile.session.state.dim() && !session.state.dim()))
                         && (self.remote.is_none()
                             || !tile.watching.is_finished()
-                            || session.dim) =>
+                            || session.state.dim()) =>
                 {
                     tile.session = session;
                     tile
@@ -1060,15 +1234,29 @@ impl Viewer {
                     session,
                     self.changed.clone(),
                     self.mode == Mode::Grid,
+                    self.locale,
                     self.remote.clone(),
                 ),
             };
             self.tiles.push(tile);
         }
-        self.focus = focused
+        let retained = focused
             .and_then(|key| self.tiles.iter().position(|t| t.session.key == key))
-            .unwrap_or(self.focus)
-            .min(self.tiles.len().saturating_sub(1));
+            .filter(|&i| {
+                self.sidebar.all
+                    || self.tiles[i].session.pinned
+                    || self.tiles[i].session.state != State::Stopped
+            });
+        if let Some(i) = retained {
+            self.focus = i;
+        } else {
+            self.focus = 0;
+            self.initial(None);
+        }
+        if self.tiles.get(self.focus).is_some_and(|t| t.session.pinned) {
+            self.sidebar.header = false;
+            self.sidebar.zoom = true;
+        }
     }
 
     fn compose(&self, rows: u16, cols: u16) -> Frame {
@@ -1078,6 +1266,14 @@ impl Viewer {
         };
         let status_row = rows.saturating_sub(1);
         let mut cursor = None;
+        let side = if self.mode == Mode::Grid {
+            self.sidebar.width(cols)
+        } else {
+            0
+        };
+        let members = self.main_tiles();
+        let width = cols - side;
+        self.paint_sidebar(&mut frame, status_row, side);
         let status = match self.mode {
             Mode::One => {
                 let area = Rect {
@@ -1108,43 +1304,50 @@ impl Viewer {
                 }
                 format!(" read-only · {} · Ctrl-] leaves", tile.session.title)
             }
-            Mode::Grid if self.tiles.is_empty() => {
+            Mode::Grid if members.is_empty() => {
                 paint_note(
                     &mut frame,
                     Rect {
                         row: 0,
-                        col: 0,
+                        col: side,
                         rows: status_row,
-                        cols,
+                        cols: width,
                     },
-                    "no hosted sessions on this machine; `senate spawn` starts one",
+                    self.locale.pick(
+                        "没有可见的托管会话 · A 显示已停止会话",
+                        "No visible hosted sessions · A includes stopped sessions",
+                    ),
                 );
-                " q leaves".to_owned()
+                self.locale
+                    .pick(" A 已停止 · q 退出", " A stopped · q quit")
+                    .to_owned()
             }
             Mode::Grid => {
-                let (across, down) = grid(self.tiles.len(), rows, cols);
+                let (across, down) = grid(members.len(), rows, width);
                 let per_page = usize::from(across) * usize::from(down);
-                let pages = self.tiles.len().div_ceil(per_page);
-                let page = self.focus / per_page;
+                let pages = members.len().div_ceil(per_page);
+                let page = members.iter().position(|i| *i == self.focus).unwrap_or(0) / per_page;
                 let page_start = page * per_page;
-                let on_page = self.tiles.len().saturating_sub(page_start).min(per_page);
+                let on_page = members.len().saturating_sub(page_start).min(per_page);
                 let on_page_u16 = u16::try_from(on_page).unwrap_or(u16::MAX);
                 for slot in 0..on_page {
-                    let area = rect(
+                    let mut area = rect(
                         u16::try_from(slot).unwrap_or(u16::MAX),
                         on_page_u16,
                         across,
                         down,
                         rows,
-                        cols,
+                        width,
                     );
+                    area.col += side;
                     paint_tile(
                         &mut frame,
-                        &self.tiles[page_start + slot],
+                        &self.tiles[members[page_start + slot]],
                         area,
-                        page_start + slot == self.focus,
+                        members[page_start + slot] == self.focus,
                         self.help || self.finder.is_some(),
                         self.widths,
+                        !self.sidebar.zoom,
                     );
                 }
                 let used_rows = on_page_u16.div_ceil(across);
@@ -1154,26 +1357,36 @@ impl Viewer {
                         &mut frame,
                         Rect {
                             row,
-                            col: 0,
+                            col: side,
                             rows: height,
-                            cols,
+                            cols: width,
                         },
                         "",
                     );
                 }
                 let paging = if pages > 1 {
-                    format!(" · page {}/{pages}", page + 1)
+                    format!(" · {} {}/{pages}", self.locale.pick("页", "page"), page + 1)
                 } else {
                     String::new()
                 };
-                let typed = match (self.count, self.g) {
+                let typed = match (self.count, self.last_g.is_some()) {
                     (Some(n), g) => format!(" · {n}{}", if g { "g" } else { "" }),
                     (None, true) => " · g".to_owned(),
                     (None, false) => String::new(),
                 };
                 format!(
-                    " {} sessions{paging}{typed} · / find · hjkl move · Enter attach · ? help · q quit",
-                    self.tiles.len()
+                    " {} {}{paging}{typed} · {} · {}",
+                    members.len(),
+                    self.locale.pick("会话", "sessions"),
+                    if side > 0 && self.sidebar.focused {
+                        self.locale.pick("侧栏", "sidebar")
+                    } else {
+                        self.locale.pick("终端", "terminal")
+                    },
+                    self.locale.pick(
+                        "Tab 切换 · / 查找 · ? 帮助 · q 退出",
+                        "Tab pane · / find · ? help · q quit"
+                    )
                 )
             }
         };
@@ -1181,19 +1394,35 @@ impl Viewer {
             frame.overlay = Some(frame.regions.len());
             finder::paint_help(
                 &mut frame,
-                finder::centred(rows, cols, finder::help_height(), 64),
+                finder::centred(rows, cols, finder::help_height(), 72),
+                self.locale,
             );
-            " ? help · any key closes".to_owned()
+            self.locale
+                .pick(" ? 帮助 · 任意键关闭", " ? help · any key closes")
+                .into()
         } else if self.mode == Mode::Grid
             && let Some(open) = &self.finder
         {
             frame.overlay = Some(frame.regions.len());
-            let area = finder::centred(rows, cols, finder::height(self.tiles.len()), 84);
+            let area = finder::centred(rows, cols, finder::height(self.titles().len()), 84);
             let titles = self.titles();
-            cursor = finder::paint(&mut frame, area, open, &self.found(), &titles);
-            " find · Enter attach · Tab show · Ctrl-N/P move · Ctrl-U clear · Esc close".to_owned()
+            cursor = finder::paint(&mut frame, area, open, &self.found(), &titles, self.locale);
+            self.locale
+                .pick(
+                    " 查找 · Enter 连接 · Tab 显示 · Esc 关闭",
+                    " find · Enter attach · Tab show · Esc close",
+                )
+                .into()
+        } else if let Some(prompt) = &self.prompt {
+            prompt.paint(&mut frame, rows, cols, self.locale);
+            prompt.text(self.locale)
+        } else if let Some(note) = &self.notice {
+            note.clone()
         } else if let Some((id, category)) = self.attach_failure {
-            format!(" Attach failed ({category}) · {id}")
+            self.locale.pick(
+                format!("连接失败 ({category}) · {id}"),
+                format!(" Attach failed ({category}) · {id}"),
+            )
         } else {
             status
         };
@@ -1234,27 +1463,12 @@ impl Viewer {
             })
         })
     }
-
-    /// Move the focus by `key`, on a grid `across` wide showing `per_page`.
-    fn step(&mut self, key: Key, across: usize, per_page: usize) {
-        let last = self.tiles.len().saturating_sub(1);
-        self.focus = match key {
-            Key::Left => self.focus.saturating_sub(1),
-            Key::Right => self.focus + 1,
-            Key::Up => self.focus.saturating_sub(across),
-            Key::Down => self.focus + across,
-            Key::PageUp => self.focus.saturating_sub(per_page),
-            Key::PageDown => self.focus + per_page,
-            _ => self.focus,
-        }
-        .min(last);
-    }
 }
 
 /// What ended one stay in the viewer.
 enum Left {
     Quit,
-    AllAttached,
+    Control(Session, Action),
     /// Attach to this session, then come back.
     Attach(Session, Trigger),
 }
@@ -1264,11 +1478,14 @@ async fn stay(
     mut relist: Option<&mut GridListing<'_>>,
 ) -> anyhow::Result<Left> {
     let terminal = RawTerminal::open(true).await?;
+    terminal.draw(b"\x1b[?2004h").await?;
     let (widths, typed) = Widths::measure(&terminal).await;
     viewer.widths = widths;
     let mut signals = Signals::new()?;
     let mut listing = tokio::time::interval(RELIST);
-    let mut pending = typed;
+    let mut in_flight: Option<Listing> = None;
+    let mut pending = Vec::new();
+    let mut initial_keys = Some(typed).filter(|keys| !keys.is_empty());
     let mut input = [0u8; 256];
     let mut dirty = true;
     let mut stuck = false;
@@ -1319,24 +1536,29 @@ async fn stay(
             () = viewer.changed.notified(), if !dirty => dirty = true,
             () = tokio::time::sleep(FRAME), if std::mem::take(&mut stuck) => {}
             () = terminal.resized() => dirty = true,
-            _ = listing.tick(), if relist.is_some() => {
-                if let Some(relist) = relist.as_mut()
-                    && let Ok(sessions) = (relist.fetch)().await
-                {
-                    match relist.visible(sessions) {
-                        Some(sessions) => viewer.list(sessions),
-                        None if viewer.attach_failure.is_some() => viewer.list(Vec::new()),
-                        None => break Left::AllAttached,
-                    }
-                    dirty = true;
-                }
+            _ = listing.tick(), if relist.is_some() && in_flight.is_none() => {
+                in_flight = relist.as_mut().map(|r| (r.fetch)());
             }
-            n = terminal.read(&mut input) => {
-                let n = n?;
-                if n == 0 {
-                    break Left::Quit;
+            result = async { match in_flight.as_mut() {
+                Some(fetch) => fetch.await,
+                None => std::future::pending().await,
+            }} => {
+                in_flight = None;
+                match result {
+                    Ok(sessions) => viewer.list(sessions),
+                    Err(error) => viewer.notice = Some(format!("{error:#}")),
                 }
-                pending.extend_from_slice(&input[..n]);
+                dirty = true;
+            }
+            n = async {
+                if let Some(typed) = initial_keys.take() {
+                    return Ok::<_, std::io::Error>(Some(typed));
+                }
+                let n = terminal.read(&mut input).await?;
+                Ok((n > 0).then(|| input[..n].to_vec()))
+            } => {
+                let Some(bytes) = n? else {break Left::Quit;};
+                pending.extend(bytes);
                 let (rows, cols) = terminal.window()?;
                 let previous_csi = viewer.unknown_csi;
                 let (changed, leave) = viewer.input(&mut pending, rows, cols);
@@ -1352,8 +1574,17 @@ async fn stay(
                     }
                 }
                 dirty |= changed;
-                if let Some(leave) = leave {
-                    break leave;
+                match leave {
+                    Some(Left::Control(session, action)) => {
+                        if let Some(grid) = relist.as_mut() {
+                            in_flight = None;
+                            viewer.notice = perform(grid, viewer, &session, action).await.err()
+                                .map(|error| format!("{error:#}"));
+                            dirty = true;
+                        }
+                    }
+                    Some(leave) => break leave,
+                    None => {}
                 }
             }
             _ = signals.terminated() => break Left::Quit,
@@ -1370,22 +1601,6 @@ type Relist<'a> = Box<dyn FnMut() -> Listing + Send + 'a>;
 struct GridListing<'a> {
     paths: &'a Paths,
     fetch: Relist<'a>,
-    all: bool,
-    just_detached: Option<String>,
-}
-
-impl GridListing<'_> {
-    /// None means there were sessions, but interactive viewers hid all of them.
-    fn visible(&mut self, mut sessions: Vec<Session>) -> Option<Vec<Session>> {
-        let just_detached = self.just_detached.take();
-        if self.all || sessions.is_empty() {
-            return Some(sessions);
-        }
-        // Returning from Enter can race the host publishing its detach.
-        // Protect that first refresh only, so later external attaches are observed.
-        sessions.retain(|s| !s.attached || Some(&s.key) == just_detached.as_ref());
-        (!sessions.is_empty()).then_some(sessions)
-    }
 }
 
 /// `senate attach --read-only`: show `session`'s terminal until Ctrl-],
@@ -1407,18 +1622,20 @@ pub async fn watch_one(session: Session) -> anyhow::Result<()> {
 pub async fn watch_all(
     paths: &Paths,
     all: bool,
+    preferred: Option<senate_core::CommitteeId>,
     mut sessions: impl FnMut() -> Listing + Send,
 ) -> anyhow::Result<()> {
-    watch_grid(paths, all, &mut sessions, None).await
+    watch_grid(paths, all, preferred, &mut sessions, None).await
 }
 
 pub(crate) async fn watch_remote(
     paths: &Paths,
     all: bool,
+    preferred: Option<senate_core::CommitteeId>,
     mut sessions: impl FnMut() -> Listing + Send,
     client: crate::remote::Client,
 ) -> anyhow::Result<()> {
-    watch_grid(paths, all, &mut sessions, Some(client)).await
+    watch_grid(paths, all, preferred, &mut sessions, Some(client)).await
 }
 
 pub(crate) async fn watch_remote_one(
@@ -1433,6 +1650,7 @@ pub(crate) async fn watch_remote_one(
 async fn watch_grid(
     paths: &Paths,
     all: bool,
+    preferred: Option<senate_core::CommitteeId>,
     mut sessions: impl FnMut() -> Listing + Send,
     remote: Option<crate::remote::Client>,
 ) -> anyhow::Result<()> {
@@ -1440,24 +1658,27 @@ async fn watch_grid(
     let mut grid = GridListing {
         paths,
         fetch: Box::new(sessions),
-        all,
-        just_detached: None,
-    };
-    const HINT: &str = "All hosted terminals have an interactive viewer. Use senate session watch --all to include them.";
-    let Some(first) = grid.visible(first) else {
-        println!("{HINT}");
-        return Ok(());
     };
     let mut viewer = Viewer::new(Mode::Grid, remote);
+    viewer.locale = crate::BridgeConfig::locale_at(&paths.config());
+    viewer.sidebar.all = all;
     viewer.list(first);
+    viewer.initial(preferred.as_ref().map(|p| p.as_str()));
     loop {
         match stay(&mut viewer, Some(&mut grid)).await? {
             Left::Quit => return Ok(()),
-            Left::AllAttached => {
-                println!("{HINT}");
-                return Ok(());
-            }
-            Left::Attach(session, trigger) => {
+            Left::Control(..) => unreachable!("controls are handled in the viewer"),
+            Left::Attach(mut session, trigger) => {
+                if session.state.dim() {
+                    match perform(&mut grid, &mut viewer, &session, Action::Restore).await {
+                        Ok(Some(restored)) => session = restored,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            viewer.notice = Some(format!("{e:#}"));
+                            continue;
+                        }
+                    }
+                }
                 use super::diagnostics::{AttemptId, Trace, category};
                 let id = AttemptId::new();
                 let host = if viewer.remote.is_none() {
@@ -1485,7 +1706,7 @@ async fn watch_grid(
                         "outcome": result.as_ref().map_or_else(category, |_| "detached"),
                     }),
                 );
-                grid.just_detached = Some(session.key);
+
                 if let Err(error) = result {
                     viewer.attach_failure = Some((id, category(&error)));
                 } else {
@@ -1496,9 +1717,68 @@ async fn watch_grid(
     }
 }
 
+fn same_approval(current: &Session, selected: &Session) -> bool {
+    match (&current.approval, &selected.approval) {
+        (Some(Approval::Hosted(a)), Some(Approval::Hosted(b))) => {
+            a.notice_id.is_some() && a.notice_id == b.notice_id && a.tool == b.tool
+        }
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+async fn perform(
+    grid: &mut GridListing<'_>,
+    viewer: &mut Viewer,
+    session: &Session,
+    action: Action,
+) -> anyhow::Result<Option<Session>> {
+    let fresh = (grid.fetch)().await?;
+    let unchanged = fresh.iter().any(|s| {
+        s.key == session.key
+            && s.primary == session.primary
+            && match action {
+                Action::Approve(_) => same_approval(s, session) && !s.state.dim(),
+                Action::Restore => s.state == session.state,
+                Action::Stop => !s.state.dim() && s.tty == session.tty,
+            }
+    });
+    anyhow::ensure!(
+        unchanged,
+        "{}",
+        viewer.locale.pick(
+            "会话已更改，请重新选择",
+            "Session changed. Select it again."
+        )
+    );
+    let restored = control::act(grid.paths, viewer.remote.as_ref(), session, action).await?;
+    viewer.list((grid.fetch)().await?);
+    let Some(key) = restored else { return Ok(None) };
+    let i = viewer
+        .tiles
+        .iter()
+        .position(|t| t.session.key == key && !t.session.state.dim())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}",
+                viewer
+                    .locale
+                    .pick("恢复的会话尚未运行", "Restored session is not running")
+            )
+        })?;
+    viewer.reveal(i);
+    Ok(Some(viewer.tiles[i].session.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn full_grid() -> Viewer {
+        let mut viewer = Viewer::new(Mode::Grid, None);
+        viewer.sidebar.visible = Some(false);
+        viewer
+    }
 
     fn screen(rows: u16, cols: u16, bytes: &[u8]) -> vt100::Parser {
         let size = |n| std::num::NonZeroU16::new(n).unwrap();
@@ -1510,35 +1790,6 @@ mod tests {
     /// What a terminal `rows` × `cols` shows after `painted`.
     fn shows(rows: u16, cols: u16, painted: &str) -> vt100::Parser {
         screen(rows, cols, painted.as_bytes())
-    }
-
-    #[test]
-    fn grid_visibility_tracks_interactive_viewers_and_the_return_from_enter() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(dir.path());
-        let mut listing = GridListing {
-            paths: &paths,
-            fetch: Box::new(|| unreachable!()),
-            all: false,
-            just_detached: None,
-        };
-        let north = viewer_session("north");
-        let mut south = viewer_session("south");
-        south.attached = true;
-        assert_eq!(
-            listing.visible(vec![north.clone(), south.clone()]),
-            Some(vec![north])
-        );
-        assert_eq!(listing.visible(vec![south.clone()]), None);
-        assert_eq!(listing.visible(vec![]), Some(vec![]));
-        listing.just_detached = Some(south.key.clone());
-        assert_eq!(
-            listing.visible(vec![south.clone()]),
-            Some(vec![south.clone()])
-        );
-        assert_eq!(listing.visible(vec![south.clone()]), None);
-        listing.all = true;
-        assert_eq!(listing.visible(vec![south.clone()]), Some(vec![south]));
     }
 
     #[test]
@@ -1735,7 +1986,7 @@ mod tests {
                 tile("gamma", "screen gamma", false),
             ],
             focus: 0,
-            ..Viewer::new(Mode::Grid, None)
+            ..full_grid()
         };
         // 30 x 120: 2x2 grid with 3 tiles -> alpha & beta share row 0 (60 cols each,
         // body 59), gamma spans the full second row (120 cols, body 119).
@@ -1856,8 +2107,8 @@ mod tests {
                 alias: alias.to_owned(),
                 title: format!("{alias} · refund-v2 · claude · live"),
                 tty: PathBuf::from(format!("/nowhere/{alias}/tty")),
-                dim,
-                attached: false,
+                state: if dim { State::Paused } else { State::Running },
+                ..Default::default()
             },
             shown: Arc::new(Mutex::new(Shown {
                 mirror: Some(mirror),
@@ -1878,7 +2129,7 @@ mod tests {
         let viewer = Viewer {
             tiles: vec![tile("north", "n", false), tile("south", "s", false)],
             focus: 0,
-            ..Viewer::new(Mode::Grid, None)
+            ..full_grid()
         };
         viewer.paint(30, 120);
         // Two tiles side by side under the status line; each body is its
@@ -1909,7 +2160,7 @@ mod tests {
                 .map(|alias| tile(alias, &format!("screen of {alias}"), alias == "c"))
                 .collect(),
             focus: 1,
-            ..Viewer::new(Mode::Grid, None)
+            ..full_grid()
         };
         // 21 x 80: two tiles across, two down, so two pages of the five.
         let (rows, cols) = (21, 80);
@@ -1949,7 +2200,7 @@ mod tests {
         assert!(!terminal.screen().cell(1, 0).unwrap().dim());
 
         // The next page: the fifth alone, the rest of the page blank.
-        viewer.step(Key::PageDown, 2, 4);
+        viewer.sidebar_key(Key::PageDown, 80, None, 2, 4);
         assert_eq!(viewer.focus, 4, "no further than the last");
         let terminal = shows(rows, cols, &viewer.paint(rows, cols));
         let lines: Vec<String> = terminal.screen().rows(0, cols).collect();
@@ -1960,14 +2211,14 @@ mod tests {
 
         // Moving: down a row, left, up; never off either end.
         viewer.focus = 0;
-        viewer.step(Key::Down, 2, 4);
+        viewer.sidebar_key(Key::Down, 80, None, 2, 4);
         assert_eq!(viewer.focus, 2);
-        viewer.step(Key::Right, 2, 4);
-        viewer.step(Key::Up, 2, 4);
+        viewer.sidebar_key(Key::Right, 80, None, 2, 4);
+        viewer.sidebar_key(Key::Up, 80, None, 2, 4);
         assert_eq!(viewer.focus, 1);
-        viewer.step(Key::Up, 2, 4);
-        viewer.step(Key::Left, 2, 4);
-        viewer.step(Key::Left, 2, 4);
+        viewer.sidebar_key(Key::Up, 80, None, 2, 4);
+        viewer.sidebar_key(Key::Left, 80, None, 2, 4);
+        viewer.sidebar_key(Key::Left, 80, None, 2, 4);
         assert_eq!(viewer.focus, 0);
 
         // The list changes: the focus stays on its session, sessions that
@@ -1990,8 +2241,7 @@ mod tests {
             alias: alias.to_owned(),
             title: alias.to_owned(),
             tty: PathBuf::from(format!("/nowhere/{alias}/tty")),
-            dim: false,
-            attached: false,
+            ..Default::default()
         }
     }
 
@@ -2000,20 +2250,20 @@ mod tests {
         let mut viewer = Viewer {
             tiles: Vec::new(),
             focus: 0,
-            ..Viewer::new(Mode::Grid, None)
+            ..full_grid()
         };
         let mut session = viewer_session("north");
         viewer.list(vec![session.clone()]);
         let running = viewer.tiles[0].shown.clone();
 
-        session.dim = true;
+        session.state = State::Paused;
         viewer.list(vec![session.clone()]);
         let paused = viewer.tiles[0].shown.clone();
         assert!(!Arc::ptr_eq(&running, &paused));
         viewer.list(vec![session.clone()]);
         assert!(Arc::ptr_eq(&viewer.tiles[0].shown, &paused));
 
-        session.dim = false;
+        session.state = State::Running;
         session.tty = PathBuf::from("/nowhere/resumed/tty");
         viewer.list(vec![session]);
         assert!(!Arc::ptr_eq(&viewer.tiles[0].shown, &paused));
@@ -2068,6 +2318,7 @@ mod tests {
             false,
             false,
             Widths::WIDEST,
+            true,
         );
         let before = "NNNNNNNNN\r\n".repeat(6);
         let terminal = shows(7, 9, &(before + &out.changes(None, false)));
@@ -2104,7 +2355,7 @@ mod tests {
                 mirror.apply(&Said::Output(painted.clone().into_bytes()));
             }
             let mut out = Frame::default();
-            paint_tile(&mut out, &tile, area, false, false, widths);
+            paint_tile(&mut out, &tile, area, false, false, widths, true);
             // The tile asked to be fitted to its body: the session's size.
             assert_eq!(asked(&tile), Some((3, 46)));
             let terminal = shows(4, 60, &out.changes(None, false));
@@ -2129,7 +2380,7 @@ mod tests {
         let viewer = Viewer {
             tiles: vec![left, right],
             focus: 0,
-            ..Viewer::new(Mode::Grid, None)
+            ..full_grid()
         };
         let (rows, cols) = (24, 100);
         let first = viewer.compose(rows, cols);
@@ -2200,10 +2451,10 @@ mod tests {
             ]
         );
         // Typing is not a key of the viewer, whatever it is.
-        assert_eq!(read(b"rm -rf\x1b[200~x\x1b[201~").0, []);
+        assert_eq!(read(b"zuf\x1b[200~xyar\x1b[201~").0, []);
         assert_eq!(read(b"q").0, [Key::Quit]);
         // Ctrl-], in either encoding, leaves at once.
-        assert_eq!(read(b"x\x1d\r").0, [Key::Detach]);
+        assert_eq!(read(b"x\x1d\r").0.last(), Some(&Key::Detach));
         assert_eq!(read(b"\x1b[93;5u").0, [Key::Detach]);
         // An arrow split across two reads is kept until it is whole.
         let (found, pending) = read(b"l\x1b[");
@@ -2244,7 +2495,7 @@ mod tests {
                     tile
                 })
                 .collect(),
-            ..Viewer::new(Mode::Grid, None)
+            ..full_grid()
         }
     }
 
@@ -2302,7 +2553,7 @@ mod tests {
                 .contents()
                 .contains("· 1 ·")
         );
-        type_in(&mut v, b"x");
+        type_in(&mut v, b"z");
         assert_eq!(v.count, None);
         // `o` and Enter attach; `q` quits.
         assert_eq!(attached(type_in(&mut v, b"o")).as_deref(), Some("s::e"));
@@ -2314,10 +2565,7 @@ mod tests {
             .rows(0, 100)
             .nth(20)
             .unwrap();
-        assert!(
-            footer.contains("/ find · hjkl move · Enter attach · ? help · q quit"),
-            "{footer:?}"
-        );
+        assert!(footer.contains("/ find · ? help · q quit"), "{footer:?}");
     }
 
     #[tokio::test]
@@ -2493,7 +2741,7 @@ mod tests {
         });
         let mut session = viewer_session("north");
         session.tty = dir.path().join("tty");
-        let mut v = Viewer::new(Mode::Grid, None);
+        let mut v = full_grid();
         v.list(vec![session, viewer_session("south")]);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !shown(&v.tiles[0].shown)

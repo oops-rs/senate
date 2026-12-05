@@ -693,3 +693,21 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    #[test]
+    fn watch_flags_complete_on_both_paths() {
+        for head in [vec!["senate", "watch"], vec!["senate", "session", "watch"]] {
+            let index = head.len();
+            let mut words: Vec<_> = head.into_iter().map(OsString::from).collect();
+            words.push("--".into());
+            let opts =
+                clap_complete::engine::complete(&mut Cli::command(), words, index, None).unwrap();
+            for flag in ["--all", "--committee", "--machine"] {
+                assert!(opts.iter().any(|o| o.get_value() == flag));
+            }
+        }
+    }
+}

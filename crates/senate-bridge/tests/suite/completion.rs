@@ -87,6 +87,17 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
         }
     });
     for shell in ["bash", "zsh", "fish"] {
+        for (words, expected) in [
+            (vec!["senate", "wat"], "watch"),
+            (vec!["senate", "watch", "--committee", "web"], "webway"),
+            (vec!["senate", "watch", "--machine", "w"], "wyak"),
+        ] {
+            assert!(
+                complete(home.path(), shell, &words)
+                    .await
+                    .contains(expected)
+            );
+        }
         assert!(
             complete(
                 home.path(),

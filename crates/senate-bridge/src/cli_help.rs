@@ -16,7 +16,9 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
     (
         "日常操作",
         "Daily workflow",
-        &["status", "inbox", "ask", "reply", "spawn", "attach", "join"],
+        &[
+            "status", "inbox", "watch", "ask", "reply", "spawn", "attach", "join",
+        ],
     ),
     (
         "资源",
@@ -322,6 +324,7 @@ mod tests {
         let piped = command(None).render_help().to_string();
         for needle in [
             "Daily workflow:\n  status",
+            "watch      Watch hosted terminals by committee.",
             "Resources:\n  committee",
             "Options:\n  -v, --verbose",
             "senate help <command>",

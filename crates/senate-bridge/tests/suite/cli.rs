@@ -1036,13 +1036,14 @@ fn a_bare_senate_is_senate_status() {
         String::from_utf8(out.stdout).unwrap()
     };
     assert_eq!(run(&[]), run(&["status"]));
+    assert!(!run(&["status"]).contains("senate watch"));
 }
 
 #[test]
 fn each_old_command_name_still_works_and_names_the_new_one() {
     let dir = tempfile::tempdir().unwrap();
     for (old, new) in [
-        (&["watch"][..], "inbox --follow"),
+        (&["watch", "--global"][..], "inbox --follow"),
         (&["watch-all"], "session watch"),
         (&["sessions"], "session list"),
         (&["sessions", "stop"], "session stop"),
@@ -1127,6 +1128,7 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
         [
             "status",
             "inbox",
+            "watch",
             "ask",
             "reply",
             "spawn",

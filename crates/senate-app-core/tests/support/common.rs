@@ -1523,6 +1523,7 @@ pub fn hosted_sessions() -> SessionsReply {
     };
     let mut lead = row("claude", Some("lead"), Runtime::Claude, HostState::Running);
     lead.prompt = Some(HostedPrompt {
+        notice_id: None,
         tool: Some("cargo publish".into()),
         since: Utc::now() - chrono::Duration::minutes(3),
         screen: false,

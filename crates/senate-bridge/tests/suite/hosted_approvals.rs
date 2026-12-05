@@ -2025,6 +2025,64 @@ async fn session_approve_answers_a_hosted_codex_prompt_through_its_app_server() 
     h.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_surfaces_the_daemons_refusal_without_deciding_the_focused_approval() {
+    let (mut h, project) = fixture(true, Locale::En).await;
+    let fake = h.codex();
+    start(&mut h).await;
+    let (launch, terminal) = Terminal::spawn(&h, project, HostedRuntime::Codex).await;
+    let thread = &launch.session_id;
+    eventually("relay subscribed", WAIT, || {
+        (fake.subscribers(thread) == 1).then_some(())
+    })
+    .await;
+    let native = fake.request_approval(
+        thread,
+        "item/commandExecution/requestApproval",
+        json!({"threadId":thread,"turnId":"watch-test","itemId":"cmd","command":"cargo fmt"}),
+    );
+    wait_relayed(&h, &format!("{thread}:{native}")).await;
+
+    let mut cmd = tokio::process::Command::new(BIN);
+    testenv::isolate_async(&mut cmd, h.dir.path());
+    cmd.arg("watch")
+        .env("SENATE_HOME", h.paths.home())
+        .kill_on_drop(true);
+    let (pty, pts) = pty_process::open().unwrap();
+    pty.resize(pty_process::Size::new(30, 120)).unwrap();
+    let mut watch = pty_process::Command::from(cmd).spawn(pts).unwrap();
+    let (mut output, mut input) = pty.into_split();
+    super::hosted::wait_for_screen(&mut output, 30, 120, |screen| {
+        screen.contains("!") && screen.contains("Tab pane")
+    })
+    .await;
+    input.write_all(b"ja").await.unwrap();
+    super::hosted::wait_for_screen(&mut output, 30, 120, |screen| {
+        screen.contains("cargo fmt") && screen.contains("1 allow once")
+    })
+    .await;
+    input.write_all(b"d").await.unwrap();
+    // This fixture runs the daemon inside the test process. Watch is
+    // its child, so the daemon must refuse the operator-only decision.
+    super::hosted::wait_for_screen(&mut output, 30, 120, |screen| {
+        screen.contains("process tree of the Senate daemon")
+            && screen.contains("a person's decision")
+    })
+    .await;
+    assert!(fake.responses().is_empty());
+    wait_relayed(&h, &format!("{thread}:{native}")).await;
+    input.write_all(b"q").await.unwrap();
+    assert!(
+        tokio::time::timeout(WAIT, watch.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    terminal.stop();
+    h.stop().await;
+}
+
 /// Wait until the relay lists approval `id`.
 async fn wait_relayed(h: &Harness, id: &str) {
     tokio::time::timeout(WAIT, async {

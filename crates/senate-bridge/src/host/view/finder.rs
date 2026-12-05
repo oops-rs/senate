@@ -496,11 +496,12 @@ pub(super) fn paint(
     finder: &Finder,
     found: &[(usize, Match)],
     titles: &[&str],
+    locale: senate_core::Locale,
 ) -> Option<(u16, u16)> {
     let width = usize::from(area.cols);
     let mut lines: Vec<String> = Vec::new();
     let count = format!("{}/{} ", found.len(), titles.len());
-    let header = " Find a session";
+    let header = locale.pick(" 查找会话或委员会", " Find a session or committee");
     let room = width.saturating_sub(paint_width_str(&count));
     lines.push(format!(
         "{HEADER}{}{}",
@@ -545,7 +546,10 @@ pub(super) fn paint(
                 )
             }
             None if line == 0 && found.is_empty() => {
-                format!("\x1b[0;2m{}", fit("  no session matches", width))
+                format!(
+                    "\x1b[0;2m{}",
+                    fit(locale.pick("  无匹配", "  no matches"), width)
+                )
             }
             None => format!("{PLAIN}{}", fit("", width)),
         };
@@ -573,35 +577,80 @@ fn paint_width_str(text: &str) -> usize {
 }
 
 /// What `?` shows.
-pub(super) const HELP: &[(&str, &str)] = &[
-    ("/, Ctrl-P", "find a session"),
-    ("h j k l, arrows", "move; a count repeats it: 3j"),
-    ("gg, G", "the first, the last; 5G: the fifth"),
-    ("H L, [ ], PgUp PgDn", "the page before, after"),
-    ("n, N", "next, previous match of the last find"),
-    ("Enter, o", "attach; detaching comes back here"),
-    ("?", "this help"),
-    ("q, Ctrl-]", "quit"),
-    ("", ""),
-    ("in the finder", ""),
-    ("Ctrl-N/P, Ctrl-J/K, arrows", "move"),
-    ("Enter", "attach"),
-    ("Tab", "show its tile"),
-    ("Ctrl-U, Ctrl-W", "clear, delete a word"),
-    ("Esc, Ctrl-C", "close"),
+const HELP: &[(&str, &str, &str)] = &[
+    (
+        "/, Ctrl-P",
+        "查找会话或委员会",
+        "find a session or committee",
+    ),
+    ("j k, ↑ ↓", "上下移动（可加次数）", "move (a count repeats)"),
+    (
+        "h l, ← →",
+        "折叠或展开组、移动焦点",
+        "collapse/expand group or move tile",
+    ),
+    (
+        "gg, G",
+        "首项、末项；5G 第五项",
+        "first, last (5G for fifth)",
+    ),
+    ("H L, PgUp/Dn", "上一页、下一页", "previous, next page"),
+    (
+        "Tab / b",
+        "切换焦点 / 显示或隐藏侧栏",
+        "switch pane / toggle sidebar",
+    ),
+    (
+        "g / s",
+        "缩放 / 跳到秘书",
+        "zoom or grid / jump to Secretary",
+    ),
+    (
+        "A",
+        "显示或隐藏已停止的会话",
+        "show or hide stopped sessions",
+    ),
+    (
+        "Enter, o",
+        "恢复并连接；断开后返回",
+        "attach, restoring first if needed",
+    ),
+    (
+        "a / r / x",
+        "审批 / 恢复 / 确认停止",
+        "approval / restore / confirm stop",
+    ),
+    ("n, N", "下个、上个搜索结果", "next, previous match"),
+    ("q, Ctrl-]", "退出", "quit"),
+    ("", "查找器", "Finder"),
+    ("Ctrl-N/P, ↑ ↓", "移动", "move"),
+    (
+        "Enter / Tab",
+        "连接或显示选中项",
+        "attach or show selection",
+    ),
+    ("Ctrl-U, Ctrl-W", "清空、删除一个词", "clear, delete a word"),
+    ("Esc, Ctrl-C", "关闭", "close"),
 ];
 
 /// Paint the help over `area`.
-pub(super) fn paint_help(frame: &mut Frame, area: Rect) {
+pub(super) fn paint_help(frame: &mut Frame, area: Rect, locale: senate_core::Locale) {
     let width = usize::from(area.cols);
     let keys = HELP
         .iter()
-        .map(|(key, _)| paint_width_str(key))
+        .map(|(key, _, _)| paint_width_str(key))
         .max()
         .unwrap_or(0)
         .min(width / 2);
-    let mut lines = vec![format!("{HEADER}{}", fit(" Keys · any key closes", width))];
-    for (key, does) in HELP {
+    let mut lines = vec![format!(
+        "{HEADER}{}",
+        fit(
+            locale.pick(" 按键 · 任意键关闭", " Keys · any key closes"),
+            width
+        )
+    )];
+    for (key, zh, en) in HELP {
+        let does = locale.pick(zh, en);
         let key = fit(key, keys);
         lines.push(format!("{PLAIN}{}", fit(&format!(" {key}  {does}"), width)));
     }

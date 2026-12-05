@@ -378,8 +378,23 @@ enum ThreadCmd {
     Inbox(InboxCmd),
 }
 
+#[derive(clap::Args)]
+struct WatchArgs {
+    #[arg(long, help = cli_help::locale().pick("显示已停止的会话。", "Include stopped sessions."))]
+    all: bool,
+    #[arg(long, add = ArgValueCandidates::new(completion::committees),
+          help = cli_help::locale().pick("仅查看这些委员会（可重复）。", "Limit committees (repeatable)."))]
+    committee: Vec<CommitteeId>,
+    #[arg(long, add = ArgValueCandidates::new(remote_cli::complete_machines),
+          help = cli_help::locale().pick("查看已配对机器上的会话。", "Watch sessions on a paired machine."))]
+    machine: Option<Name>,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(about = cli_help::locale().pick("按委员会查看托管终端。", "Watch hosted terminals by committee."))]
+    Watch(WatchArgs),
+
     /// Check for a newer Senate release and install it.
     ///
     /// Reads the latest release (or the one --version names) from GitHub,
@@ -1155,36 +1170,8 @@ enum SessionCmd {
         #[arg(long)]
         all: bool,
     },
-    /// Watch hosted terminals side by side, hiding those with an interactive viewer.
-    ///
-    /// A full-screen grid of read-only views of the sessions hosted on this
-    /// machine, one tile a session, in pages when they do not all fit.
-    /// Nothing typed here, in the grid or the finder, reaches a session.
-    ///
-    /// / or Ctrl-P finds a session by name: type to narrow the list
-    /// (fzf-style), Ctrl-N/P, Ctrl-J/K or the arrows move, Enter attaches,
-    /// Tab shows its tile, Ctrl-U clears, Ctrl-W deletes a word, Esc or
-    /// Ctrl-C closes. In the grid: arrows or h j k l move between tiles (a
-    /// count repeats: 3j), gg and G go to the first and the last (5G: the
-    /// fifth), H L, [ ] or PgUp PgDn between pages, n and N to the next
-    /// and previous match of the last find; Enter or o attaches to the
-    /// tile's session (detaching comes back to the grid); ? lists the keys;
-    /// q or Ctrl-] leaves.
-    Watch {
-        /// Watch hosted sessions on this paired machine.
-        #[arg(long, add = ArgValueCandidates::new(remote_cli::complete_machines))]
-        machine: Option<Name>,
-        /// Include stopped sessions and those with an interactive viewer attached.
-        #[arg(long)]
-        all: bool,
-        /// Watch only these committees' sessions (repeat for several).
-        #[arg(
-            long,
-            conflicts_with = "machine",
-            add = ArgValueCandidates::new(completion::committees)
-        )]
-        committee: Vec<CommitteeId>,
-    },
+    #[command(about = cli_help::locale().pick("按委员会查看托管终端。", "Watch hosted terminals by committee."))]
+    Watch(WatchArgs),
     /// End hosted sessions' terminals (`senate session restore` reopens one).
     ///
     /// Each TUI is asked to end, then killed. A session someone typed into
@@ -1960,65 +1947,121 @@ fn settings_here() -> (Paths, Settings) {
 /// a command takes it.
 async fn hosted_sessions(
     paths: &Paths,
-    all: bool,
     committees: &[CommitteeId],
     verbose: bool,
     locale: Locale,
 ) -> anyhow::Result<Vec<crate::host::view::Session>> {
-    let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
-    Ok(watch_tiles(reply.rows, all, committees, verbose, locale))
+    let (sessions, roles, approvals) = tokio::join!(
+        daemon_call::<ipc::SessionsReply>(paths, &Request::Sessions),
+        daemon_call::<ipc::DeskReply>(paths, &Request::Desk { set: None }),
+        daemon_call::<ipc::ApprovalsReply>(paths, &Request::Approvals),
+    );
+    Ok(watch_tiles(
+        sessions?.rows,
+        &roles.map(|r| r.secretaries).unwrap_or_default(),
+        approvals.ok(),
+        committees,
+        verbose,
+        locale,
+    ))
 }
 
 fn watch_tiles(
-    mut rows: Vec<crate::ipc::SessionRow>,
-    all: bool,
+    mut rows: Vec<ipc::SessionRow>,
+    desk: &[SenatorName],
+    approvals: Option<ipc::ApprovalsReply>,
     committees: &[CommitteeId],
     verbose: bool,
     locale: Locale,
 ) -> Vec<crate::host::view::Session> {
-    // `--committee` narrows the grid to those committees' sessions.
-    if !committees.is_empty() {
-        rows.retain(|row| {
-            row.committee
+    use crate::daemon::default_secretary::{ALIAS, COMMITTEE};
+    use crate::host::view::{Approval, Session, State};
+    // Pin the designated office seat, or the first locally hosted desk worker.
+    let pinned = rows
+        .iter()
+        .find(|row| {
+            desk.contains(&row.primary)
+                && row
+                    .committee
+                    .as_ref()
+                    .is_some_and(|c| c.as_str() == COMMITTEE)
+                && row.alias.as_ref().is_some_and(|a| a.as_str() == ALIAS)
+        })
+        .or_else(|| {
+            desk.iter()
+                .find_map(|name| rows.iter().find(|r| &r.primary == name))
+        })
+        .map(|row| row.session_id.clone());
+    rows.retain(|row| {
+        Some(&row.session_id) == pinned.as_ref()
+            || committees.is_empty()
+            || row
+                .committee
                 .as_ref()
                 .is_some_and(|c| committees.contains(c))
-        });
-    }
-    // Only a running host has a terminal to watch. A paused or stopped one
-    // is left out unless `--all` asks for it, and is then shown greyed out.
-    // Group by committee and put its chair first, keeping the daemon order
-    // within each group of chairs or members.
-    rows.retain(|row| row.is_running() || all);
+    });
     rows.sort_by(|a, b| {
         a.committee
             .cmp(&b.committee)
             .then_with(|| b.chair.cmp(&a.chair))
     });
     rows.into_iter()
-        .map(|row| crate::host::view::Session {
-            key: row.session_id.clone(),
-            title: format!(
-                "{}{} · {} · {} · {}",
-                if row.chair { "[chair] " } else { "" },
-                if !verbose && row.alias.is_some() {
-                    row.label()
-                } else {
-                    row.display_name(verbose)
-                },
-                row.runtime.as_str(),
-                row.model.label(),
-                if row.paused {
-                    locale.pick("已暂停", "paused")
-                } else {
-                    row.state.as_str()
-                }
-            ),
-            // What a command takes: `committee::alias`, so it names one
-            // session whatever other committees call theirs.
-            alias: row.label(),
-            attached: row.is_running() && row.attached,
-            dim: !row.is_running(),
-            tty: row.tty,
+        .map(|row| {
+            let state = if row.paused {
+                State::Paused
+            } else if !row.is_running() {
+                State::Stopped
+            } else if row.working || row.delivery.activity == Some(ipc::SessionActivity::Active) {
+                State::Working
+            } else if row.delivery.activity == Some(ipc::SessionActivity::Idle) {
+                State::Idle
+            } else {
+                State::Running
+            };
+            let approval = approvals
+                .as_ref()
+                .and_then(|a| a.approvals.iter().find(|a| a.session_id == row.session_id))
+                .map(|a| Approval::Request {
+                    id: a.id.clone(),
+                    summary: crate::host_approval::tool_label(&a.summary),
+                })
+                .or_else(|| {
+                    row.prompt
+                        .clone()
+                        .filter(|p| !p.screen)
+                        .map(Approval::Hosted)
+                });
+            let label = row.label();
+            let name = if !verbose && row.alias.is_some() {
+                label.clone()
+            } else {
+                row.display_name(verbose)
+            };
+            let chair = if row.chair {
+                locale.pick("[主席] ", "[chair] ")
+            } else {
+                ""
+            };
+            Session {
+                title: format!(
+                    "{chair}{name} · {} · {} · {}",
+                    row.runtime.as_str(),
+                    row.model.label(),
+                    state.label(locale)
+                ),
+                alias: label,
+                pinned: pinned.as_ref() == Some(&row.session_id),
+                attached: row.is_running() && row.attached,
+                secretary: desk.contains(&row.primary),
+                primary: row.primary.to_string(),
+                committee: row.committee.map(|c| c.to_string()).unwrap_or_default(),
+                runtime: row.runtime.as_str().into(),
+                state,
+                chair: row.chair,
+                approval,
+                key: row.session_id,
+                tty: row.tty,
+            }
         })
         .collect()
 }
@@ -2047,7 +2090,8 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
             row("west", "lead", true),
             row("east", "lead", true),
         ],
-        false,
+        &[],
+        None,
         &[],
         false,
         Locale::En,
@@ -2061,6 +2105,20 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
     assert!(tiles[2].title.starts_with("[chair] "));
     assert!(!tiles[1].title.starts_with("[chair] "));
 
+    let mut secretary = row("office", "secretary", false);
+    secretary.state = ipc::HostState::Stopped;
+    let desk = [secretary.primary.clone()];
+    let committee = [CommitteeId::new("west").unwrap()];
+    let rows = vec![secretary, row("west", "lead", true)];
+    let tiles = watch_tiles(rows.clone(), &desk, None, &committee, false, Locale::En);
+    assert!(
+        tiles
+            .iter()
+            .any(|s| s.secretary && s.pinned && s.state == crate::host::view::State::Stopped)
+    );
+    let no_appointment = watch_tiles(rows, &[], None, &committee, false, Locale::En);
+    assert_eq!(no_appointment.len(), 1);
+    assert!(!no_appointment[0].pinned);
     // `--committee west` leaves the other committees out.
     let west = [CommitteeId::new("west").expect("committee")];
     let only: Vec<_> = watch_tiles(
@@ -2069,7 +2127,8 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
             row("east", "builder", false),
             row("west", "lead", true),
         ],
-        false,
+        &[],
+        None,
         &west,
         false,
         Locale::En,
@@ -2081,7 +2140,7 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
 }
 
 #[test]
-fn watch_leaves_out_paused_and_stopped_sessions_unless_all() {
+fn watch_inventory_preserves_paused_and_stopped_for_live_filtering() {
     let row = |alias: &str, state: &str, paused: bool| {
         serde_json::from_value::<crate::ipc::SessionRow>(serde_json::json!({
             "host_id": senate_core::EventId::new(),
@@ -2104,19 +2163,15 @@ fn watch_leaves_out_paused_and_stopped_sessions_unless_all() {
             row("stopped", "stopped", false),
         ]
     };
-    let labels = |all| -> Vec<String> {
-        watch_tiles(rows(), all, &[], false, Locale::En)
-            .into_iter()
-            .map(|tile| tile.alias)
-            .collect()
-    };
-    assert_eq!(labels(false), ["west::running"]);
+    let tiles = watch_tiles(rows(), &[], None, &[], false, Locale::En);
     assert_eq!(
-        labels(true),
-        ["west::running", "west::paused", "west::stopped"]
+        tiles.iter().map(|s| s.state).collect::<Vec<_>>(),
+        [
+            crate::host::view::State::Running,
+            crate::host::view::State::Paused,
+            crate::host::view::State::Stopped
+        ]
     );
-    let all = watch_tiles(rows(), true, &[], false, Locale::En);
-    assert!(all[1].dim && all[1].title.ends_with("paused"));
 }
 
 fn will_prompt_authentication_at(config: Option<&std::path::Path>, request: &Request) -> bool {
@@ -3261,7 +3316,7 @@ async fn attach_target(
                 alias: label,
                 attached: false,
                 tty,
-                dim: false,
+                ..Default::default()
             })
             .await;
         }
@@ -4617,6 +4672,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             run_committee(action.unwrap_or(CommitteeCmd::List { archived }), output)
         }
         Cmd::Hook { .. } => Ok(()),
+        Cmd::Watch(args) => run_session(SessionCmd::Watch(args), output),
         Cmd::Session { command } => run_session(command, output),
         Cmd::Senator { command } => run_senator(command, output),
         Cmd::Terminal(args) => cli_terminal::run(args),
@@ -5063,6 +5119,15 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
                 ),
             };
             print!("{text}");
+            if !view.hosted.is_empty() {
+                println!(
+                    "{}",
+                    view.locale.pick(
+                        "提示：运行 `senate watch` 实时查看托管会话。",
+                        "Tip: run `senate watch` for a live view of hosted sessions."
+                    )
+                );
+            }
             if let Some(notice) = view.person_guard_advisory {
                 println!("{notice}");
             }
@@ -5315,21 +5380,39 @@ fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        SessionCmd::Watch {
+        SessionCmd::Watch(WatchArgs {
             all,
             machine,
             committee,
-        } => {
+        }) => {
             let paths = Paths::from_env()?;
-            if let Some(machine) = machine {
-                return runtime(false)?.block_on(remote_cli::watch(&paths, machine, all));
-            }
             let locale = BridgeConfig::locale_at(&paths.config());
-            runtime(false)?.block_on(crate::host::view::watch_all(&paths, all, || {
+            let rt = runtime(false)?;
+            let bound = rt
+                .block_on(binding::committee_here(
+                    &paths,
+                    None,
+                    &Settings::load(&paths.config()),
+                ))
+                .ok();
+            let bound = bound
+                .filter(|bound| committee.is_empty() || committee.contains(bound))
+                .or_else(|| committee.first().cloned());
+            if let Some(machine) = machine {
+                return rt.block_on(remote_cli::watch(
+                    &paths,
+                    machine,
+                    all,
+                    committee,
+                    bound,
+                    output.verbose,
+                ));
+            }
+            rt.block_on(crate::host::view::watch_all(&paths, all, bound, || {
                 let paths = paths.clone();
                 let committee = committee.clone();
                 Box::pin(async move {
-                    hosted_sessions(&paths, all, &committee, output.verbose, locale).await
+                    hosted_sessions(&paths, &committee, output.verbose, locale).await
                 })
             }))
         }
@@ -6387,6 +6470,7 @@ fn approve_without_a_name_takes_only_the_one_waiting_prompt_and_says_so() {
     let asking = |name: &str, alias: &str, screen: bool| {
         let mut row = row(name, Some(alias), HostState::Running);
         row.prompt = Some(HostedPrompt {
+            notice_id: None,
             tool: Some("Bash".into()),
             since: chrono::Utc::now(),
             screen,

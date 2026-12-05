@@ -762,12 +762,14 @@ pub(crate) mod tests {
         let now = Utc::now();
         let mut waiting = row("codex-1", None, HostState::Running);
         waiting.prompt = Some(crate::ipc::HostedPrompt {
+            notice_id: None,
             tool: None,
             since: now,
             screen: true,
         });
         let mut asking = row("claude-1", None, HostState::Running);
         asking.prompt = Some(crate::ipc::HostedPrompt {
+            notice_id: None,
             tool: Some("Bash".into()),
             since: now,
             screen: false,
@@ -791,6 +793,7 @@ pub(crate) mod tests {
             "print('x' * 400)\n".repeat(50)
         );
         asking.prompt = Some(crate::ipc::HostedPrompt {
+            notice_id: None,
             tool: Some(heredoc),
             since: now,
             screen: false,

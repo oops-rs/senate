@@ -110,9 +110,9 @@ senate session list --all                         # include stopped and paused s
 senate session history --committee project        # past sessions
 senate session history --search "build error"     # search local conversations
 senate session show <session-id>                  # read one past conversation
-senate session watch                              # read-only grid of terminals without an interactive viewer
-senate session watch --all                        # include attached, paused and stopped sessions
-senate session watch --committee ibot             # only that committee's sessions (repeat for several)
+senate watch                                      # live terminals grouped by committee
+senate watch --all                                # also show stopped sessions
+senate watch --committee ibot                     # focus on ibot and keep the secretary pinned
 senate session approve reviewer                   # answer its permission prompt (--always, --deny)
 senate session approve --once                     # the one prompt waiting, whoever's it is
 senate session stop reviewer                      # end its terminal...
@@ -123,7 +123,11 @@ senate session replace reviewer                   # a fresh session takes the se
 senate senator chair main --committee ibot        # make an existing senator the chair
 ```
 
-In `senate session watch`, `/` or `Ctrl-P` opens a finder over every session (`committee::alias · runtime · model · state`, the chair marked): type to narrow it fzf-style, `Ctrl-N`/`P` or `Ctrl-J`/`K` to move, `Enter` to attach, `Tab` to show its tile, `Esc` to close. The grid takes vim keys: `hjkl` with a count (`3j`), `gg`/`G` (`5G` for the fifth), `H`/`L` or `[`/`]` for pages, `n`/`N` for the next match of the last find, `o` or `Enter` to attach, `?` for the keys. Nothing typed in the grid or the finder reaches a session; the same keys work for `--machine`.
+Run `senate watch` (also `senate session watch`) to see running, attached and paused sessions. The secretary stays pinned when stopped. The current worktree’s committee is selected on entry. Select a committee for its terminal grid or a session to zoom. Use `j`/`k` or the arrows to move, `h`/`l` to collapse or expand a group, `gg`/`G` for the first or last item, and `Tab` to switch panes. The sidebar folds on narrow terminals. `b` toggles it, `g` switches between grid and zoom, `s` selects the secretary, and `A` toggles stopped sessions.
+
+Press `/` or `Ctrl-P` to search committees and sessions, including stopped sessions. `Enter` or `o` attaches to the selection, resuming or restoring it if needed. Detach with `Ctrl-]` to return. Watch input stays in the viewer until you attach. On a session, `r` restores, `x` then `y` stops, and `a` opens a pending approval with choices for once, for this session, or deny. `?` shows the keys and `q` quits.
+
+Use `--machine NAME` for a paired machine. Its grants determine which metadata and actions are available. Basic watch pairings support viewing and use a separate grant for attaching. Lifecycle actions require app control. Speaker approvals require verified user presence on a supported device.
 
 Session commands accept `<committee>::chair` for that committee's current chair, and `chair` for the committee shown by `senate committee where` in this directory. `secretary` selects a hosted agent working at the Speaker's desk (also `<committee>::secretary`, or qualified with the Senate path). `speaker` selects the Speaker when an agent holds the office. For a role on a paired machine, use `senate attach --machine <machine> <committee>::chair`. On the local machine, interactive attach can reopen a stopped role holder's session.
 
@@ -241,7 +245,7 @@ When something waits unseen for an idle hosted session, its host types `[senate]
 
 ## Where Each Command Lives
 
-The daily commands are `status` (also bare `senate`), `inbox`, `ask`, `reply`, `spawn`, `attach`, and `join`. Use `setup` to configure the machine and `update` to update the binaries.
+The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `reply`, `spawn`, `attach`, and `join`. Use `setup` to configure the machine and `update` to update the binaries.
 
 | Group | Commands |
 | :--- | :--- |

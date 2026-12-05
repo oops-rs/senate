@@ -359,7 +359,7 @@ pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
                     alias: label,
                     attached: false,
                     tty,
-                    dim: false,
+                    ..Default::default()
                 }));
             }
             require_terminal(

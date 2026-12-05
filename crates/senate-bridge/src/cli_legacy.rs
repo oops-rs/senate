@@ -38,7 +38,6 @@ const MOVED: &[Rename] = &[
 
 const RENAMES: &[Rename] = &[
     r(&["watch-all"], &["session", "watch"]),
-    r(&["watch"], &["inbox", "--follow"]),
     r(&["sessions", "stop"], &["session", "stop"]),
     r(&["sessions", "prune"], &["session", "prune"]),
     r(&["sessions"], &["session", "list"]),
@@ -152,6 +151,14 @@ fn rewrite_with(
     let (old, new, rest): (Vec<&str>, Vec<&str>, Vec<OsString>) =
         if words.first() == Some(&"secretary-team") {
             secretary(&words, &args[at..])?
+        } else if words.first() == Some(&"watch")
+            && words.iter().any(|w| matches!(*w, "--global" | "--json"))
+        {
+            (
+                vec!["watch"],
+                vec!["inbox", "--follow"],
+                args[at + 1..].to_vec(),
+            )
         } else if let Some(rename) = RENAMES
             .iter()
             .chain(MOVED)

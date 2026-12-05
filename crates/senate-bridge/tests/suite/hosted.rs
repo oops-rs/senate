@@ -3004,7 +3004,7 @@ async fn a_quoted_screenshot_drop_outlives_the_original() {
 }
 
 /// Read the PTY as one screen, including markers arriving in the same read.
-async fn wait_for_screen(
+pub(super) async fn wait_for_screen(
     output: &mut (impl tokio::io::AsyncRead + Unpin),
     rows: u16,
     cols: u16,
@@ -3531,7 +3531,7 @@ async fn the_tui_and_the_hosts_screen_agree_on_the_size_after_every_change() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_all_hints_when_every_viewer_is_attached_and_all_shows_them() {
+async fn watch_includes_an_attached_session_without_all() {
     let (h, _) = watched_sessions(&["north"]).await;
     let tty: PathBuf = call(
         &h,
@@ -3553,23 +3553,13 @@ async fn watch_all_hints_when_every_viewer_is_attached_and_all_shows_them() {
             .kill_on_drop(true);
         cmd
     };
-    let out = tokio::time::timeout(TIMEOUT, command().output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let hint = std::str::from_utf8(&out.stdout).unwrap();
-    assert_eq!(hint.lines().count(), 1);
-    assert!(hint.contains("--all"), "{hint}");
-
     let (pty, pts) = pty_process::open().unwrap();
     pty.resize(pty_process::Size::new(24, 100)).unwrap();
-    let mut cmd = command();
-    cmd.arg("--all");
+    let cmd = command();
     let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
     wait_for_screen(&mut output, 24, 100, |s| {
-        s.contains("refund-v2::north · claude")
+        s.contains("refund-v2::north · claude") && s.contains("attached")
     })
     .await;
     input.write_all(b"q").await.unwrap();
@@ -3676,7 +3666,7 @@ async fn viewer_diagnostics_link_success_busy_and_early_eof_without_viewer_conte
     // Send an unrecognized CSI-u followed by Kitty Enter. Only the
     // class count and trigger kind belong in the diagnostics.
     input
-        .write_all(b"\x1b[771239;8u\x1b[13;1:1u")
+        .write_all(b"\t\x1b[771239;8u\x1b[13;1:1u")
         .await
         .unwrap();
     wait_for_screen(&mut output, 24, 100, |screen| {
@@ -3825,6 +3815,57 @@ async fn viewer_diagnostics_link_success_busy_and_early_eof_without_viewer_conte
     );
 }
 
+/// Start with a real hosted terminal, stop it from the watch prompt, then
+/// use Enter on the stopped row to restore and type into the new PTY.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_stop_restore_attach_returns_to_the_same_session() {
+    let (h, typed) = watched_sessions(&["reviewer"]).await;
+    let (ok, status) = senate(&h, &["status"]).await;
+    assert!(ok && status.contains("senate watch"), "{status}");
+    let mut cmd = tokio::process::Command::new(BIN);
+    testenv::isolate_async(&mut cmd, h.dir.path());
+    cmd.args(["watch", "--all"])
+        .env("SENATE_HOME", h.paths.home())
+        .kill_on_drop(true);
+    let (pty, pts) = pty_process::open().unwrap();
+    pty.resize(pty_process::Size::new(30, 120)).unwrap();
+    let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
+    let (mut output, mut input) = pty.into_split();
+    wait_for_screen(&mut output, 30, 120, |s| {
+        s.contains("fixture TUI") || s.contains("painted before anyone looked")
+    })
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        input.write_all(b"jx").await.unwrap();
+        wait_terminal_output(&mut output, b"Stop refund-v2::reviewer?").await;
+        input.write_all(b"n").await.unwrap();
+        wait_terminal_output(&mut output, b"Tab pane").await;
+        input.write_all(b"x").await.unwrap();
+        wait_terminal_output(&mut output, b"Stop refund-v2::reviewer?").await;
+        input.write_all(b"y").await.unwrap();
+        wait_terminal_output(&mut output, b"Stopped").await;
+        input.write_all(b"\r").await.unwrap();
+        wait_terminal_output(&mut output, b"\x1b[c").await;
+        input.write_all(b"\x1b[?62;22c").await.unwrap();
+        wait_terminal_output(&mut output, b"resized to 30 120").await;
+        input.write_all(b"watch-restored\rpaint\r").await.unwrap();
+        wait_terminal_output(&mut output, b"fixture TUI").await;
+        input.write_all(b"\x1d").await.unwrap();
+        wait_terminal_output(&mut output, b"Tab pane").await;
+        input.write_all(b"q").await.unwrap();
+        assert!(
+            tokio::time::timeout(TIMEOUT, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(std::fs::read_to_string(typed).unwrap(), "watch-restored\n");
+    })
+    .await
+    .expect("watch stopped, restored, attached and returned");
+}
+
 /// `senate session watch` shows unattached sessions side by side, each under
 /// its name. Enter attaches to the focused one as `senate attach` does,
 /// detaching comes back to the grid, and `q` leaves.
@@ -3844,14 +3885,14 @@ async fn watch_all_shows_every_session_and_enter_attaches_to_one() {
         screen.contains("refund-v2::north · claude")
             && screen.contains("refund-v2::south · claude")
             && screen.matches("painted before anyone looked").count() == 2
-            && screen.matches("resized to 28 59").count() == 2
+            && screen.matches("resized to 28 43").count() == 2
             && screen.contains("2 sessions")
     })
     .await;
 
     // Typing in the grid reaches no session; the arrow moves to `south`,
     // and Enter attaches there.
-    input.write_all(b"xyz\x1b[C\r").await.unwrap();
+    input.write_all(b"zu\t\x1b[C\r").await.unwrap();
     tokio::time::timeout(TIMEOUT, async {
         // A normal attach: it asks this terminal for its colours first.
         wait_terminal_output(&mut output, b"\x1b[c").await;
@@ -6905,9 +6946,8 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
 
     let mut cmd = tokio::process::Command::new(BIN);
     testenv::isolate_async(&mut cmd, h.dir.path());
-    // Paused sessions have no terminal to watch: the grid shows them only
-    // with `--all`.
-    cmd.args(["session", "watch", "--all"])
+    // Paused sessions are visible without --all.
+    cmd.args(["watch"])
         .env("SENATE_HOME", h.paths.home())
         .kill_on_drop(true);
     let (pty, pts) = pty_process::open().unwrap();
@@ -6917,7 +6957,7 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
     wait_for_screen(&mut output, 24, 120, |screen| {
         screen.contains("refund-v2::dev · claude")
             && screen.contains("refund-v2::docs · agy")
-            && screen.matches("已暂停").count() == 2
+            && screen.matches("已暂停").count() >= 2
     })
     .await;
     input.write_all(b"q").await.unwrap();

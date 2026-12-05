@@ -617,6 +617,7 @@ fn session(label: &str, running: bool, prompt: bool) -> SessionRow {
         viewer_tty: None,
         tty: PathBuf::from("/t"),
         prompt: prompt.then(|| HostedPrompt {
+            notice_id: None,
             tool: Some("Bash".into()),
             since: chrono::Utc::now(),
             screen: false,

@@ -750,6 +750,9 @@ impl HostHealth {
 /// A permission prompt waiting in a hosted terminal ([`SessionRow::prompt`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedPrompt {
+    /// Stable across listings while this notice is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_id: Option<EventId>,
     /// The tool or command it asks about, when the runtime said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,

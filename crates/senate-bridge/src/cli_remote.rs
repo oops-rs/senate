@@ -733,30 +733,82 @@ fn tile(row: Row, machine: &Name) -> Session {
     Session {
         title,
         key: row.session,
+        committee: row.label.split_once("::").map_or("", |(c, _)| c).to_owned(),
+        primary: row.primary,
+        runtime: row.runtime,
         alias: row.label,
         tty: Default::default(),
-        dim: !row.running,
+        state: if row.running {
+            host::view::State::Running
+        } else if row.paused {
+            host::view::State::Paused
+        } else {
+            host::view::State::Stopped
+        },
         attached: row.attached,
+        ..Default::default()
     }
 }
 
-pub(super) async fn watch(paths: &Paths, machine: Name, all: bool) -> anyhow::Result<()> {
+pub(super) async fn watch(
+    paths: &Paths,
+    machine: Name,
+    all: bool,
+    committees: Vec<senate_core::CommitteeId>,
+    preferred: Option<senate_core::CommitteeId>,
+    verbose: bool,
+) -> anyhow::Result<()> {
     let client = Client::open(paths, &machine)?;
+    let locale = BridgeConfig::locale_at(&paths.config());
+    // Basic terminal pairings grant only list/watch. Richer app-read
+    // pairings can use the same committee, office and approval projection.
+    let rich = host::view::remote_request::<crate::ipc::Pong>(&client, &Request::Ping)
+        .await
+        .is_ok();
     host::view::watch_remote(
         paths,
         all,
+        preferred,
         || {
+            let committees = committees.clone();
             let client = client.clone();
             let machine = machine.clone();
             Box::pin(async move {
+                if rich {
+                    let (sessions, roles, approvals) = tokio::join!(
+                        host::view::remote_request::<crate::ipc::SessionsReply>(
+                            &client,
+                            &Request::Sessions
+                        ),
+                        host::view::remote_request::<crate::ipc::DeskReply>(
+                            &client,
+                            &Request::Desk { set: None }
+                        ),
+                        host::view::remote_request::<crate::ipc::ApprovalsReply>(
+                            &client,
+                            &Request::Approvals
+                        ),
+                    );
+                    return Ok(super::watch_tiles(
+                        sessions?.rows,
+                        &roles.map(|r| r.secretaries).unwrap_or_default(),
+                        approvals.ok(),
+                        &committees,
+                        verbose,
+                        locale,
+                    ));
+                }
                 let rows = client
                     .list()
                     .await
                     .with_context(|| format!("{machine} is unreachable"))?;
                 Ok(rows
                     .into_iter()
-                    .filter(|row| all || row.running)
                     .map(|row| tile(row, &machine))
+                    .filter(|s| {
+                        committees.is_empty()
+                            || committees.iter().any(|c| c.as_str() == s.committee)
+                    })
                     .collect())
             })
         },
