@@ -21,6 +21,7 @@ enum SceneCmd {
     /// asks for, as the app would before adding it.
     Inspect {
         /// A bundle folder (with manifest.json at its top) or a .senatescene file.
+        #[arg(value_hint = clap::ValueHint::AnyPath)]
         path: PathBuf,
         /// Print the result as JSON.
         #[arg(long)]
@@ -31,6 +32,7 @@ enum SceneCmd {
     /// always makes the same bytes.
     Pack {
         /// The bundle folder.
+        #[arg(value_hint = clap::ValueHint::DirPath)]
         dir: PathBuf,
         /// Where to write it (it must not exist). Default:
         /// `<folder name>-<version>.senatescene` in the current directory.

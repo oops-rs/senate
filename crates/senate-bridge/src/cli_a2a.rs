@@ -10,6 +10,8 @@
 //! `--token-env`. A Senate this machine hosts (`[local]`) gives out no
 //! HTTP token, so it is refused with a word on what to do instead.
 
+use super::completion;
+use clap_complete::engine::ArgValueCandidates;
 use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, bail};
@@ -29,7 +31,7 @@ pub(super) struct A2a {
     #[arg(long, value_name = "URL")]
     url: String,
     /// The committee to sit on. Default: this directory's (`senate committee where`).
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(completion::committees))]
     committee: Option<CommitteeId>,
     /// The name it is addressed by on the committee (its senator name).
     /// Default: `a2a-` and the agent card's name.

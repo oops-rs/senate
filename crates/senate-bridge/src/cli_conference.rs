@@ -1,7 +1,9 @@
 //! `senate thread conference`: convene, inspect, RSVP, start, post to, and adjourn
 //! cross-committee multi-party conferences.
 
+use super::completion;
 use clap::{Args, Subcommand};
+use clap_complete::engine::ArgValueCandidates;
 use senate_core::{
     Address, CommitteeId, ConferenceActionItem, ConferenceDetail, ConferenceId, ConferenceList,
     ConferenceRsvpAction, ConferenceSeatInput, ConferenceState, ConferenceSummary, LinkedThread,
@@ -26,7 +28,7 @@ enum Action {
         /// Short conference topic.
         topic: String,
         /// Invited seats, e.g. `senate::chair`, `commons::chair`, `senator::bob`.
-        #[arg(long = "seat", required = true)]
+        #[arg(long = "seat", required = true, add = ArgValueCandidates::new(completion::recipients))]
         seats: Vec<String>,
         /// Optional linked threads (`<committee>:<seq>`).
         #[arg(long = "thread")]
@@ -44,6 +46,7 @@ enum Action {
     /// Show a conference's seats, state, and transcript.
     Show {
         /// Conference identifier (`conf-<ulid>`).
+        #[arg(add = ArgValueCandidates::new(completion::conferences))]
         id: ConferenceId,
         /// Print JSON instead of formatted text.
         #[arg(long)]
@@ -52,12 +55,13 @@ enum Action {
     /// Attend a seat personally or delegate a senator.
     Rsvp {
         /// Conference identifier (`conf-<ulid>`).
+        #[arg(add = ArgValueCandidates::new(completion::conferences))]
         id: ConferenceId,
         /// Optional invited target (`senate::chair`, `commons::chair`, etc.).
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(completion::recipients))]
         target: Option<String>,
         /// Delegate to another senator instead of attending directly.
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(completion::senators))]
         delegate: Option<String>,
         /// Scoped delegation brief (when `--delegate` is used).
         #[arg(long)]
@@ -72,6 +76,7 @@ enum Action {
     /// Start a convening conference early, bypassing any Absent seats.
     Start {
         /// Conference identifier (`conf-<ulid>`).
+        #[arg(add = ArgValueCandidates::new(completion::conferences))]
         id: ConferenceId,
         /// Print JSON instead of a summary line.
         #[arg(long)]
@@ -80,12 +85,13 @@ enum Action {
     /// Post a message inside an active conference room.
     Post {
         /// Conference identifier (`conf-<ulid>`).
+        #[arg(add = ArgValueCandidates::new(completion::conferences))]
         id: ConferenceId,
         /// Message body to post inside the conference room.
         #[arg(required = true)]
         text: Vec<String>,
         /// Explicit recipient mentions (`[senator::<name>]` or `<name>`).
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(completion::senators))]
         to: Vec<String>,
         /// Print JSON instead of a summary line.
         #[arg(long)]
@@ -94,6 +100,7 @@ enum Action {
     /// Adjourn a conference, lock it read-only, and publish a report.
     Adjourn {
         /// Conference identifier (`conf-<ulid>`).
+        #[arg(add = ArgValueCandidates::new(completion::conferences))]
         id: ConferenceId,
         /// Summary of the conference outcome and conclusion.
         summary: String,

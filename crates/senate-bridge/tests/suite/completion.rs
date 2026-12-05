@@ -53,17 +53,32 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             socket.read_line(&mut line).await.unwrap();
             let req: serde_json::Value = serde_json::from_str(&line).unwrap();
             let payload = match req["op"].as_str().unwrap() {
-                "session_role_names" => json!(["refund-v2::chair", "secretary", "speaker"]),
+                "session_role_names" => json!(["webway::chair", "secretary", "speaker"]),
                 "session_history" => json!({"rows": []}),
                 "sessions" => json!({"rows": [{
                     "host_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","session_id":"test-session",
                     "primary":"claude-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-                    "alias":"reviewer","committee":"refund-v2",
+                    "alias":"reviewer","committee":"webway",
                     "runtime":"claude","dir":"/work","state":"stopped","tty":"/tmp/host"
                 }]}),
-                "roster" => json!([{"committee":"refund-v2","chair":null,"chair_display_name":null,
-                                     "chair_live":false,"members":[],"pending":0}]),
-                "profiles" => json!({"review":{"runtime":"codex","note":"review"}}),
+                "roster" => {
+                    json!([{"committee":"webway","chair":"remote-member","chair_display_name":"remote-member",
+                                     "chair_live":true,"members":[{"senator":"remote-member","display_name":"remote-member","active":true}],"pending":0}])
+                }
+                "aliases" => json!({"scoped":{"webway":{"reviewer":"remote-member"}}}),
+                "archived_committees" => json!(["old-project"]),
+                "committee_threads" => {
+                    assert_eq!(req["committee"], "webway");
+                    json!({"rows":[{"committee":"webway","root":42,"title":"Review scope","kind":"request",
+                        "opener":"speaker","addressees":[],"state":"active","last_seq":49}],"next_cursor":null})
+                }
+                "conference_list" => {
+                    json!({"conferences":[{"id":"conf-design","topic":"Design review","convener":"speaker","state":"convening","seats":[],"floor":{"round":0,"agent_hops_remaining":1},"created_at":"2026-01-01T00:00:00Z"}]})
+                }
+                "inbox" => json!({"committee":"webway","agents":[],"person":"bob","threads":[]}),
+                "profiles" => {
+                    json!({"review":{"runtime":"codex","note":"review","model":"test-model"}})
+                }
                 op => panic!("unexpected completion request: {op}"),
             };
             let mut reply = serde_json::to_vec(&json!({"ok":true,"result":payload})).unwrap();
@@ -118,39 +133,112 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             assert!(approve.contains(flag), "{approve}");
         }
         for args in [
-            vec!["senate", "attach", "refund"],
-            vec!["senate", "restore", "refund"],
-            vec!["senate", "session", "stop", "refund"],
-            vec!["senate", "session", "pause", "refund"],
-            vec!["senate", "session", "resume", "refund"],
-            vec!["senate", "session", "approve", "refund"],
-            vec!["senate", "session", "replace", "refund"],
+            vec!["senate", "stop", "webway::"],
+            vec!["senate", "sessions", "stop", "webway::"],
+            vec!["senate", "attach", "webway::"],
+            vec!["senate", "session", "restart", "webway::"],
+            vec!["senate", "restore", "webway::"],
+            vec!["senate", "session", "stop", "webway::"],
+            vec!["senate", "session", "pause", "webway::"],
+            vec!["senate", "session", "resume", "webway::"],
+            vec!["senate", "session", "approve", "webway::"],
+            vec!["senate", "session", "replace", "webway::"],
         ] {
             let names = complete(home.path(), shell, &args)
                 .await
                 .replace("\\:", ":");
             assert!(
-                names.contains("refund-v2::reviewer") && names.contains("refund-v2::chair"),
+                names.contains("webway::reviewer") && names.contains("webway::chair"),
                 "{shell} {args:?}: {names}"
             );
         }
-        let show = complete(home.path(), shell, &["senate", "session", "show", "refund"])
-            .await
-            .replace("\\:", ":");
-        assert!(show.contains("refund-v2::chair"), "{shell}: {show}");
-        assert!(
-            complete(home.path(), shell, &["senate", "join", "ref"])
+        let primary = "webway::claude-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let wire = complete(home.path(), shell, &["senate", "stop", "webway::cl"]).await;
+        match shell {
+            "bash" => assert_eq!(wire, primary),
+            "zsh" => assert_eq!(
+                wire,
+                format!("{}:claude · stopped", primary.replace(':', "\\:"))
+            ),
+            _ => assert_eq!(wire, format!("{primary}\tclaude · stopped\n")),
+        }
+        for command in ["ask", "tell", "request"] {
+            let names = complete(home.path(), shell, &["senate", command, "webway::"])
                 .await
-                .contains("refund-v2")
+                .replace("\\:", ":");
+            for target in ["chair", "speaker", "reviewer", "remote-member"] {
+                assert!(
+                    names.contains(&format!("webway::{target}")),
+                    "{command} {shell}: {names}"
+                );
+            }
+        }
+        for (words, expected) in [
+            (vec!["alias", "r"], "rm"),
+            (vec!["sessions", "st"], "stop"),
+            (
+                vec!["open", "session/webway::r"],
+                "session/webway::reviewer",
+            ),
+            (vec!["app", "open", "thread/webway/4"], "thread/webway/42"),
+            (vec!["thread", "conference", "show", "conf-"], "conf-design"),
+            (vec!["session", "acp", "--agent", "open"], "opencode"),
+            (vec!["alias", "rm", "webway::r"], "webway::reviewer"),
+            (vec!["senator", "unalias", "webway::r"], "webway::reviewer"),
+            (vec!["alias", "webway::r"], "webway::reviewer"),
+            (
+                vec!["senator", "alias", "fresh", "--session", "test-"],
+                "test-session",
+            ),
+            (
+                vec!["senator", "duty", "triage", "--session", "test-"],
+                "test-session",
+            ),
+            (
+                vec!["senator", "seat", "--committee", "webway", "remo"],
+                "remote-member",
+            ),
+            (
+                vec!["desk", "secretary", "appoint", "--session", "test-"],
+                "test-session",
+            ),
+            (vec!["open", "committee/web"], "committee/webway"),
+            (vec!["where", "--a"], "--all"),
+            (vec!["leave", "--a"], "--alias"),
+            (vec!["committee", "unarchive", "old-"], "old-project"),
+            (vec!["thread", "show", "--committee", "webway", "4"], "42"),
+            (vec!["thread", "--committee", "webway", "4"], "42"),
+            (vec!["reply", "--committee=webway", "4"], "42"),
+            (vec!["spawn", "codex", "--model", "test-"], "test-model"),
+            (vec!["restore", "webway::reviewer", "--effort", "m"], "max"),
+        ] {
+            let words: Vec<_> = ["senate"].into_iter().chain(words).collect();
+            let values = complete(home.path(), shell, &words)
+                .await
+                .replace("\\:", ":");
+            assert!(values.contains(expected), "{shell} {words:?}: {values}");
+        }
+        let show = complete(
+            home.path(),
+            shell,
+            &["senate", "session", "show", "webway::"],
+        )
+        .await
+        .replace("\\:", ":");
+        assert!(show.contains("webway::chair"), "{shell}: {show}");
+        assert!(
+            complete(home.path(), shell, &["senate", "join", "web"])
+                .await
+                .contains("webway")
         );
         assert!(
             complete(
                 home.path(),
                 shell,
-                &["senate", "spawn", "--committee", "ref"]
+                &["senate", "spawn", "--committee", "web"]
             )
             .await
-            .contains("refund-v2")
+            .contains("webway")
         );
         assert!(
             complete(home.path(), shell, &["senate", "spawn", "--profile", "rev"])
@@ -158,7 +246,75 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
                 .contains("review")
         );
     }
+    sourced_adapters(home.path()).await;
     daemon.abort();
+}
+
+// Exercise the sourced adapters as well as their on-wire formats. Bash 3
+// supplies one COMP_WORD, while Bash 4+ can split it at each word break.
+async fn sourced_adapters(home: &Path) {
+    let bin_dir = Path::new(BIN).parent().unwrap();
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir.to_owned()).chain(std::env::split_paths(&paths)),
+    )
+    .unwrap();
+    let bash = r#"
+        eval "$(senate setup completions bash)"
+        eval "$(senate setup completions bash)"
+        spec=$(complete -p senate)
+        func=${spec#* -F }
+        func=${func%% *}
+        COMP_LINE='senate stop webway::ch'; COMP_POINT=${#COMP_LINE}
+        COMP_WORDS=(senate stop webway :: ch); COMP_CWORD=4
+        "$func" senate ch ::
+        [[ ${COMPREPLY[*]} == chair ]] || exit 1
+        COMP_WORDS=(senate stop webway::ch); COMP_CWORD=2
+        "$func" senate ch stop
+        [[ ${COMPREPLY[*]} == chair ]] || exit 2
+        COMP_LINE='senate session stop webway::'; COMP_POINT=${#COMP_LINE}
+        COMP_WORDS=(senate session stop webway ::); COMP_CWORD=4
+        "$func" senate '' ::
+        [[ " ${COMPREPLY[*]} " == *' chair '* ]] || exit 3
+        COMP_LINE='senate ask --committee=webway webway::r'; COMP_POINT=${#COMP_LINE}
+        COMP_WORDS=(senate ask --committee = webway webway :: r); COMP_CWORD=7
+        "$func" senate r ::
+        [[ " ${COMPREPLY[*]} " == *' reviewer '* ]] || exit 4
+    "#;
+    let fish = r#"
+        senate setup completions fish | source
+        senate setup completions fish | source
+        test (complete -c senate | string match '*SENATE_COMPLETE*' | count) -eq 1; or exit 1
+        complete -C 'senate stop webway::ch' | string match -rq '^webway::chair(\t|$)'
+    "#;
+    for (shell, flags, script) in [
+        ("bash", &["--noprofile", "--norc"][..], bash),
+        ("fish", &["--no-config"][..], fish),
+    ] {
+        let mut cmd = tokio::process::Command::new(shell);
+        testenv::isolate_async(&mut cmd, home);
+        let output = cmd
+            .env("HOME", home)
+            .env("SENATE_HOME", home)
+            .env("PATH", &path)
+            .args(flags)
+            .args(["-c", script])
+            .output()
+            .await;
+        if output
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        let out = output.unwrap();
+        assert!(
+            out.status.success(),
+            "{shell} {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[tokio::test]
@@ -178,6 +334,41 @@ async fn completion_timeout_is_silent() {
             started.elapsed() < Duration::from_secs(1),
             "{shell}: {:?}",
             started.elapsed()
+        );
+    }
+}
+
+#[tokio::test]
+async fn subcommand_and_static_value_completion_works_without_a_daemon() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    for (group, prefix, expected) in [
+        ("committee", "un", "unarchive"),
+        ("thread", "con", "conference"),
+        ("session", "re", "restart"),
+        ("senator", "du", "duty"),
+        ("desk", "sec", "secretary"),
+        ("app", "op", "open"),
+        ("setup", "comp", "completions"),
+    ] {
+        let values = complete(home.path(), "bash", &["senate", group, prefix]).await;
+        assert!(values.lines().any(|v| v == expected), "{group}: {values}");
+    }
+    for group in ["thread", "inbox"] {
+        let list = complete(home.path(), "bash", &["senate", group, ""]).await;
+        assert!(
+            list.lines().any(|v| v == "close") && list.lines().any(|v| v == "archive"),
+            "{list}"
+        );
+    }
+    for shell in ["bash", "zsh", "fish"] {
+        assert_eq!(
+            complete(home.path(), shell, &["senate", "stop", "webway::"]).await,
+            ""
+        );
+        assert!(
+            complete(home.path(), shell, &["senate", "ask", "spe"])
+                .await
+                .contains("speaker")
         );
     }
 }

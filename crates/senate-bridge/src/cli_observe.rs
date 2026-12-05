@@ -1,3 +1,5 @@
+use super::completion;
+use clap_complete::engine::ArgValueCandidates;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
@@ -47,6 +49,7 @@ enum Line {
     /// Share the exact first line after reviewing it.
     Publish {
         /// Committee containing the message.
+        #[arg(add = ArgValueCandidates::new(completion::committees))]
         committee: CommitteeId,
         /// Committed message sequence on that committee.
         seq: u64,
@@ -54,6 +57,7 @@ enum Line {
     /// Withdraw a previously published preview.
     Withdraw {
         /// Committee containing the message.
+        #[arg(add = ArgValueCandidates::new(completion::committees))]
         committee: CommitteeId,
         /// Committed message sequence on that committee.
         seq: u64,
@@ -309,10 +313,10 @@ enum CardAction {
 #[derive(Args)]
 struct CardSelection {
     /// Write a committee card as its chair.
-    #[arg(long, conflicts_with = "senator")]
+    #[arg(long, conflicts_with = "senator", add = ArgValueCandidates::new(completion::committees))]
     committee: Option<CommitteeId>,
     /// Write the card of an agent you own, by committee::alias.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(completion::aliases))]
     senator: Option<AliasName>,
 }
 

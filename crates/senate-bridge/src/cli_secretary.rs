@@ -1,8 +1,10 @@
+use super::completion;
 use crate::{
     Paths,
     ipc::{DeskReply, Request, SecretariesReply, SecretaryOp, SessionSelector},
 };
 use clap::{Args, Subcommand};
+use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use senate_core::api::Secretaries;
 use senate_core::secretary_work::{
     SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkUpdate, WorkThread,
@@ -23,17 +25,17 @@ pub(super) struct Secretary {
 #[derive(Args)]
 struct Membership {
     /// Full ID of a registered native coding session.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(completion::session_ids))]
     session: String,
 }
 
 #[derive(Args)]
 struct Dismissal {
     /// Full ID of a session registered on this machine.
-    #[arg(long, required_unless_present = "senator", conflicts_with = "senator")]
+    #[arg(long, required_unless_present = "senator", conflicts_with = "senator", add = ArgValueCandidates::new(completion::session_ids))]
     session: Option<String>,
     /// A stable senator ID from the team's membership list.
-    #[arg(long, value_parser = parse_seat_name)]
+    #[arg(long, value_parser = parse_seat_name, add = ArgValueCandidates::new(team_members))]
     senator: Option<SenatorName>,
 }
 
@@ -92,14 +94,14 @@ enum DeskCmd {
     /// none to clear them.
     Set {
         /// Senators (agents of this Senate), first acting first.
-        #[arg(value_parser = parse_seat_name)]
+        #[arg(value_parser = parse_seat_name, add = ArgValueCandidates::new(completion::senators))]
         senators: Vec<SenatorName>,
     },
     /// Grant an appointed desk secretary authority to attach `SecretaryProxy`
     /// execution authorization, optionally with a TTL or expiry timestamp.
     GrantProxy {
         /// Secretary senator name.
-        #[arg(value_parser = parse_seat_name)]
+        #[arg(value_parser = parse_seat_name, add = ArgValueCandidates::new(desk_workers))]
         secretary: SenatorName,
         /// Optional relative TTL such as `30m`, `2h`, `7d`, or `60s`.
         #[arg(long, conflicts_with = "expires_at")]
@@ -111,7 +113,7 @@ enum DeskCmd {
     /// Revoke execution proxy authority from a desk secretary.
     RevokeProxy {
         /// Secretary senator name.
-        #[arg(value_parser = parse_seat_name)]
+        #[arg(value_parser = parse_seat_name, add = ArgValueCandidates::new(desk_workers))]
         secretary: SenatorName,
     },
 }
@@ -121,12 +123,13 @@ enum Work {
     /// List the team's work items.
     List {
         /// Continue the listing after this item ID.
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(work_items))]
         after: Option<EventId>,
     },
     /// Show an item and its history.
     Show {
         /// The item's ID, as `work list` prints it.
+        #[arg(add = ArgValueCandidates::new(work_items))]
         item: EventId,
         /// Skip this many history entries.
         #[arg(long, default_value_t)]
@@ -137,10 +140,10 @@ enum Work {
         /// What the item is about.
         title: String,
         /// The committee of the thread to link (with --thread).
-        #[arg(long, requires = "thread")]
+        #[arg(long, requires = "thread", add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
         /// The root seq of the thread to link (with --committee).
-        #[arg(long, requires = "committee")]
+        #[arg(long, requires = "committee", add = ArgValueCandidates::new(completion::threads))]
         thread: Option<Seq>,
         /// Reuse the ID to retry the same creation.
         #[arg(long)]
@@ -149,14 +152,55 @@ enum Work {
     /// Assign an item and notify its new owner.
     Assign {
         /// The item's ID, as `work list` prints it.
+        #[arg(add = ArgValueCandidates::new(work_items))]
         item: EventId,
         /// The new owner: a senator ID from `senate desk secretary list`.
-        #[arg(long, value_parser = parse_seat_name)]
+        #[arg(long, value_parser = parse_seat_name, add = ArgValueCandidates::new(team_members))]
         to: SenatorName,
         /// Reuse the ID to retry the same assignment.
         #[arg(long)]
         id: Option<EventId>,
     },
+}
+
+fn work(operation: SecretaryWorkOp) -> Option<SecretaryWorkReply> {
+    completion::request(&Request::SecretaryWork {
+        session: SessionSelector::default(),
+        principal: completion::prefix_option("principal"),
+        operation,
+    })
+}
+
+fn team_members() -> Vec<CompletionCandidate> {
+    let Some(SecretaryWorkReply::Members { members, .. }) = work(SecretaryWorkOp::Members) else {
+        return Vec::new();
+    };
+    members
+        .into_iter()
+        .map(|m| CompletionCandidate::new(m.to_string()))
+        .collect()
+}
+
+fn work_items() -> Vec<CompletionCandidate> {
+    let Some(SecretaryWorkReply::List { items, .. }) = work(SecretaryWorkOp::List { after: None })
+    else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .map(|i| CompletionCandidate::new(i.id.to_string()).help(Some(i.title.into())))
+        .collect()
+}
+
+fn desk_workers() -> Vec<CompletionCandidate> {
+    let Some(reply) = completion::request::<DeskReply>(&Request::Desk { set: None }) else {
+        return Vec::new();
+    };
+    reply
+        .secretaries
+        .into_iter()
+        .map(|m| CompletionCandidate::new(m.to_string()))
+        .collect()
 }
 
 pub(super) fn run(args: Secretary) -> anyhow::Result<()> {

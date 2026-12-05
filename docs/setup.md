@@ -54,7 +54,7 @@ Add the line for your shell to its startup file. Setup prints the registration s
 # zsh (~/.zshrc)
 autoload -Uz compinit && compinit && source <(senate setup completions zsh)
 # bash (~/.bashrc)
-source <(senate setup completions bash)
+eval "$(senate setup completions bash)"
 # fish (~/.config/fish/config.fish)
 senate setup completions fish | source
 ```

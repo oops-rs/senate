@@ -6,6 +6,8 @@
 //! the platform. `thread` reads the conversation: what was injected and
 //! what the Speaker posted, kept off the platform unless `--live`.
 
+use super::completion;
+use clap_complete::engine::ArgValueCandidates;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
@@ -38,7 +40,7 @@ enum Action {
         #[arg(required = true)]
         text: Vec<String>,
         /// The committee (default: the one `senate committee where` shows for this directory).
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
         /// The bound group (default: the committee's only one).
         #[arg(long)]
@@ -76,7 +78,7 @@ enum Action {
         /// Any message of the conversation, as `chat send` printed it.
         message_ref: String,
         /// The committee (default: the one `senate committee where` shows for this directory).
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
         /// Wait until the Speaker has posted something new: after the
         /// latest message said, or after the first --since entries.

@@ -102,6 +102,43 @@ pub(super) fn point(old: &str, new: &str) {
 /// its new one, and the pointer to print for it; `None` when nothing in
 /// it is an old name.
 pub(super) fn rewrite(args: &[OsString]) -> Option<(Vec<OsString>, String, String)> {
+    rewrite_with(args, point)
+}
+
+/// Resolve a partially typed legacy invocation without printing migration hints.
+pub(super) fn completion_prefix(args: &[OsString]) -> Vec<OsString> {
+    rewrite_with(args, |_, _| {}).map_or_else(|| args.to_vec(), |(words, _, _)| words)
+}
+
+/// Words inside a multi-word shortcut, e.g. `alias rm`. Leave top-level
+/// discovery to the current CLI so retired spellings stay hidden.
+pub(super) fn next_words(args: &[OsString]) -> Vec<&'static str> {
+    let mut words = args
+        .iter()
+        .skip(1)
+        .skip_while(|a| matches!(a.to_str(), Some("-v" | "--verbose")));
+    let Some(command) = words.next().and_then(|a| a.to_str()) else {
+        return Vec::new();
+    };
+    if words.next().is_some() {
+        return Vec::new();
+    }
+    if command == "secretary-team" {
+        return SECRETARY.iter().map(|(old, _)| *old).collect();
+    }
+    RENAMES
+        .iter()
+        .filter_map(|r| match r.old {
+            [first, second] if *first == command => Some(*second),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rewrite_with(
+    args: &[OsString],
+    notice: fn(&str, &str),
+) -> Option<(Vec<OsString>, String, String)> {
     // The global flag may come before the command.
     let at = 1 + args[1..]
         .iter()
@@ -135,7 +172,7 @@ pub(super) fn rewrite(args: &[OsString]) -> Option<(Vec<OsString>, String, Strin
             (
                 vec!["join", "--alias", "…", "--session", "…"],
                 vec!["senator", "alias"],
-                alias_another_session(&args[at + 1..]),
+                alias_another_session(&args[at + 1..], notice),
             )
         } else if words.first() == Some(&"join") && words.iter().any(|w| is_flag(w, "--senator")) {
             // Renamed in place: `--alias` stands where `--senator` was.
@@ -183,7 +220,7 @@ fn joins_another_session(words: &[&str]) -> bool {
 /// Old `join [committee] --alias A --session ID [--duty D]` as the
 /// arguments of `senator alias A [--committee C] --session ID`. A duty is
 /// dropped with a word: it is `senator duty` now.
-fn alias_another_session(args: &[OsString]) -> Vec<OsString> {
+fn alias_another_session(args: &[OsString], notice: fn(&str, &str)) -> Vec<OsString> {
     let mut alias = None;
     let mut out = Vec::new();
     let mut it = args.iter();
@@ -202,7 +239,7 @@ fn alias_another_session(args: &[OsString]) -> Vec<OsString> {
             }
             "--duty" => {
                 let _ = value();
-                point("join --duty", "senator duty");
+                notice("join --duty", "senator duty");
             }
             _ if text.starts_with('-') => out.push(arg.clone()),
             _ => {

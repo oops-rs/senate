@@ -213,7 +213,7 @@ enum CommitteeCmd {
     /// Unarchive committees: listed and open for new threads again.
     Unarchive {
         /// The committees.
-        #[arg(required = true)]
+        #[arg(required = true, add = ArgValueCandidates::new(completion::archived))]
         committees: Vec<CommitteeId>,
     },
 }
@@ -225,6 +225,7 @@ enum InboxCmd {
     #[command(visible_alias = "archive")]
     Close {
         /// The thread's root seq.
+        #[arg(add = ArgValueCandidates::new(completion::threads))]
         thread: u64,
         /// The committee (default: the one `senate committee where` shows for this directory).
         #[arg(long, add = ArgValueCandidates::new(completion::committees))]
@@ -240,7 +241,7 @@ enum MemoryCmd {
     /// Delete points (by seq) from what the committee knows.
     Forget {
         /// The points' seqs, as `senate committee memory` shows them.
-        #[arg(required = true)]
+        #[arg(required = true, add = ArgValueCandidates::new(completion::memory_points))]
         seqs: Vec<u64>,
         /// The committee (default: the one `senate committee where` shows for this directory).
         #[arg(long, add = ArgValueCandidates::new(completion::committees))]
@@ -249,6 +250,7 @@ enum MemoryCmd {
     /// Correct a point to read <text>.
     Correct {
         /// The point's seq, as `senate committee memory` shows it.
+        #[arg(add = ArgValueCandidates::new(completion::memory_points))]
         seq: u64,
         /// What it should say instead.
         #[arg(required = true)]
@@ -292,6 +294,7 @@ enum AppCmd {
 #[derive(clap::Args)]
 struct ShowThread {
     /// A seq in the thread.
+    #[arg(add = ArgValueCandidates::new(completion::threads))]
     seq: u64,
     /// The committee (default: the one `senate committee where` shows for this directory).
     #[arg(long, add = ArgValueCandidates::new(completion::committees))]
@@ -358,6 +361,7 @@ enum ThreadCmd {
     /// Take a thread over: nothing more of it goes to agents.
     Take {
         /// The thread's root seq.
+        #[arg(add = ArgValueCandidates::new(completion::threads))]
         thread: u64,
         /// The committee (default: the one `senate committee where` shows for this directory).
         #[arg(long, add = ArgValueCandidates::new(completion::committees))]
@@ -551,6 +555,7 @@ stdin.")]
         #[arg(long, conflicts_with = "wait", help = cli_help::locale().pick("留下无需回复的便笺。", "Leave a note without requesting an answer."))]
         note: bool,
         /// Who to ask.
+        #[arg(add = ArgValueCandidates::new(completion::recipients))]
         to: String,
         /// The question (`-`: read stdin).
         #[arg(required = true, num_args = 1..)]
@@ -581,6 +586,7 @@ stdin.")]
     #[command(hide = true)]
     Tell {
         /// Who to tell.
+        #[arg(add = ArgValueCandidates::new(completion::recipients))]
         to: String,
         /// The note (`-`: read stdin).
         #[arg(required = true, num_args = 1..)]
@@ -602,6 +608,7 @@ stdin.")]
     #[command(hide = true)]
     Request {
         /// Who to ask.
+        #[arg(add = ArgValueCandidates::new(completion::recipients))]
         to: String,
         /// What to do (`-`: read stdin).
         #[arg(required = true, num_args = 1..)]
@@ -631,6 +638,7 @@ stdin.")]
   senate reply 12 - < notes.txt")]
     Reply {
         /// A seq in the thread (its root's, as `inbox` lists).
+        #[arg(add = ArgValueCandidates::new(completion::threads))]
         thread: u64,
         /// What to say (`-`: read stdin).
         #[arg(required = true, num_args = 1..)]
@@ -714,7 +722,7 @@ stdin.")]
     #[command(hide = true)]
     Alias {
         /// Full senator ID, alias, or committee::alias.
-        #[arg(value_parser = mcp::parse_alias_name)]
+        #[arg(value_parser = mcp::parse_alias_name, add = ArgValueCandidates::new(completion::members))]
         senator: AliasName,
         /// The new role name.
         alias: SenatorName,
@@ -866,7 +874,7 @@ stdin.")]
 #[derive(Args)]
 struct ModelArgs {
     /// A model ID or family (e.g. astra). Claude Code resolves its own aliases.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(completion::models))]
     model: Option<String>,
     /// Reasoning effort. Codex: low, medium, high, xhigh.
     /// Claude Code and agy also accept max.
@@ -882,11 +890,11 @@ struct ModelArgs {
 #[derive(Args, Debug, Default)]
 struct AcpArgs {
     /// ACP only: a known agent by name (agy, opencode, gemini, goose, pi).
-    #[arg(long, value_name = "NAME", conflicts_with = "command")]
+    #[arg(long, value_name = "NAME", conflicts_with = "command", add = ArgValueCandidates::new(completion::acp_agents))]
     agent: Option<String>,
     /// ACP only: what the agent may do without asking: ask (default),
     /// auto_edits, allow_all or read_only.
-    #[arg(long, value_name = "MODE")]
+    #[arg(long, value_name = "MODE", add = ArgValueCandidates::new(completion::permission_modes))]
     permission_mode: Option<senate_acp::PermissionMode>,
     /// ACP only: allow Senate's own MCP tools without asking.
     #[arg(long)]
@@ -942,10 +950,10 @@ enum DeskWorkerCmd {
         #[arg(long)]
         worker: Name,
         /// Existing committee granted to the worker. Repeat to add a committee.
-        #[arg(long = "committee", required_unless_present = "desk_inbox")]
+        #[arg(long = "committee", required_unless_present = "desk_inbox", add = ArgValueCandidates::new(completion::committees))]
         committees: Vec<CommitteeId>,
         /// Existing inbox for committee-free questions.
-        #[arg(long, value_name = "COMMITTEE")]
+        #[arg(long, value_name = "COMMITTEE", add = ArgValueCandidates::new(completion::committees))]
         desk_inbox: Option<CommitteeId>,
     },
     /// Replace a worker's secret while keeping its scopes and open threads.
@@ -1211,7 +1219,7 @@ enum SessionCmd {
     Find {
         /// The senator's alias (`committee::alias` for one on one
         /// committee) or primary name.
-        #[arg(add = ArgValueCandidates::new(completion::sessions))]
+        #[arg(add = ArgValueCandidates::new(completion::hosted_names))]
         senator: AliasName,
     },
     /// Answer the permission prompt waiting in a hosted session's terminal,
@@ -1400,7 +1408,7 @@ enum SenatorCmd {
         #[arg(long, add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
         /// Full session ID. Defaults to the calling coding session.
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(completion::session_ids))]
         session: Option<String>,
     },
     /// Remove an alias. A bare alias on several committees asks which;
@@ -1410,6 +1418,7 @@ enum SenatorCmd {
   senate senator unalias nous::main  Remove main from the committee nous")]
     Unalias {
         /// The alias, or `committee::alias`.
+        #[arg(add = ArgValueCandidates::new(completion::aliases))]
         alias: AliasName,
     },
     /// Make a senator the chair of a committee, as you.
@@ -1424,7 +1433,7 @@ enum SenatorCmd {
   senate senator chair agy-f2a97944 --committee ibot")]
     Chair {
         /// The senator's alias (`committee::alias`) or primary name.
-        #[arg(add = ArgValueCandidates::new(completion::sessions))]
+        #[arg(add = ArgValueCandidates::new(completion::members))]
         senator: AliasName,
         /// The committee (default: the one `senate committee where` shows for this directory).
         #[arg(long, add = ArgValueCandidates::new(completion::committees))]
@@ -1446,7 +1455,7 @@ enum SenatorCmd {
         #[arg(long, add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
         /// Full session ID. Defaults to the calling coding session.
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(completion::session_ids))]
         session: Option<String>,
     },
 }
@@ -1468,13 +1477,13 @@ struct PauseSelection {
 #[derive(Args)]
 struct SeatArgs {
     /// A primary senator id or alias in this Senate.
-    #[arg(value_parser = parse_seat_name)]
+    #[arg(value_parser = parse_seat_name, add = ArgValueCandidates::new(completion::seat_names))]
     senator: SenatorName,
     /// The committee the seat is on.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(completion::committees))]
     committee: CommitteeId,
     /// The primary id acting for the Speaker's office.
-    #[arg(long, value_parser = parse_seat_name)]
+    #[arg(long, value_parser = parse_seat_name, add = ArgValueCandidates::new(completion::senators))]
     acted_by: Option<SenatorName>,
     /// Reuse the same operation id when retrying.
     #[arg(long)]
@@ -2232,6 +2241,16 @@ fn pick_alias(name: AliasName) -> anyhow::Result<AliasName> {
         }
         _ => Ok(name),
     }
+}
+
+fn resolve_session_roles(paths: &Paths, names: Vec<String>) -> anyhow::Result<Vec<String>> {
+    names
+        .into_iter()
+        .map(|name| {
+            Ok(session_role::resolve(paths, &name, None)?
+                .map_or(name, |holder| holder.primary.to_string()))
+        })
+        .collect()
 }
 
 fn session_senator(paths: &Paths, written: &str) -> anyhow::Result<AliasName> {
@@ -5222,13 +5241,7 @@ fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
             } else if idle {
                 crate::sessions::StopSelector::Idle
             } else {
-                let names = names
-                    .into_iter()
-                    .map(|name| {
-                        Ok(session_role::resolve(&paths, &name, None)?
-                            .map_or(name, |holder| holder.primary.to_string()))
-                    })
-                    .collect::<anyhow::Result<_>>()?;
+                let names = resolve_session_roles(&paths, names)?;
                 crate::sessions::StopSelector::Named(names)
             };
             runtime(false)?.block_on(stop_sessions(&paths, &selector, force, locale))
@@ -5255,6 +5268,7 @@ fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
             dry_run,
         } => {
             let paths = Paths::from_env()?;
+            let names = resolve_session_roles(&paths, names)?;
             runtime(false)?.block_on(restart_hosts(&paths, names, all_outdated, force, dry_run))
         }
         SessionCmd::Authorize { session_id } => {
@@ -5914,8 +5928,8 @@ fn describe_error(error: &anyhow::Error) -> String {
 /// the command: the `senate-bridge` and `senate` packages both install a
 /// binary that only calls it.
 pub fn main() -> ExitCode {
-    crate::update::remove_aside_beside_self();
     completion::complete();
+    crate::update::remove_aside_beside_self();
     let terminal = Terminal::stdout();
     let cli = cli_help::parse(terminal);
     let command = cli.command.unwrap_or(Cmd::Status {

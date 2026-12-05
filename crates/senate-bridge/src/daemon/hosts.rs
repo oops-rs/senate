@@ -235,7 +235,8 @@ impl Shared {
         writer: Option<&CommitteeId>,
     ) -> Result<Session, IpcError> {
         let senator = &name.alias;
-        let primary = if name.committee.is_none() && senator.is_session_name() {
+        let by_primary = senator.is_session_name();
+        let primary = if by_primary {
             senator.clone()
         } else {
             let resolved = tokio::time::timeout(Duration::from_secs(5), self.api.aliases())
@@ -259,7 +260,14 @@ impl Shared {
                 .map_err(|e| IpcError::bad_request(e.to_string()))?
         };
         for session in self.store.current_sessions().map_err(internal)? {
-            if session.agent == primary && session.agent_source == AgentSource::Session {
+            if session.agent == primary
+                && session.agent_source == AgentSource::Session
+                && (!by_primary
+                    || name
+                        .committee
+                        .as_ref()
+                        .is_none_or(|c| session.committee() == Some(c)))
+            {
                 if self.hosts.unpublished(&session.session_id) {
                     return Err(IpcError::bad_request(
                         "this senator is still being restored; try again after it publishes",
@@ -270,7 +278,7 @@ impl Shared {
         }
         Err(IpcError::new(
             codes::NO_SESSION,
-            format!("no local session record for {senator}; its directory is unknown"),
+            format!("no local session record for {name}; its directory is unknown"),
         ))
     }
 

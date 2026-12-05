@@ -92,7 +92,14 @@ fn select<'a>(
         StopSelector::Named(names) => {
             let mut out = Vec::new();
             for name in names {
-                let exact = ok().find(|r| r.label() == *name || r.primary.as_str() == name);
+                let exact = ok().find(|r| {
+                    r.label() == *name
+                        || r.primary.as_str() == name
+                        || name.split_once("::").is_some_and(|(scope, primary)| {
+                            r.committee.as_ref().is_some_and(|c| c.as_str() == scope)
+                                && r.primary.as_str() == primary
+                        })
+                });
                 let by_alias: Vec<&SessionRow> = ok()
                     .filter(|r| r.alias.as_ref().is_some_and(|a| a.as_str() == name))
                     .collect();
@@ -500,7 +507,12 @@ pub(crate) mod tests {
             "the attached one is not idle"
         );
 
-        let named = StopSelector::Named(vec!["codex-2".into(), "refund-v2::reviewer".into()]);
+        let wrong_scope = StopSelector::Named(vec!["elsewhere::codex-2".into()]);
+        assert!(select_for_stop(&rows, &wrong_scope, true).is_err());
+        let named = StopSelector::Named(vec![
+            "refund-v2::codex-2".into(),
+            "refund-v2::reviewer".into(),
+        ]);
         let StopPlan { stop, kept } = select_for_stop(&rows, &named, false).unwrap();
         assert_eq!(labels(&stop), ["refund-v2::builder"]);
         assert_eq!(kept.len(), 1);

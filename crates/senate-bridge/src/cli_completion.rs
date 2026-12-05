@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use clap::{CommandFactory as _, ValueEnum as _};
 use clap_complete::{
@@ -11,7 +12,8 @@ use clap_complete::{
     engine::CompletionCandidate,
     env::{Bash, EnvCompleter, Fish, Zsh},
 };
-use senate_core::Locale;
+use senate_core::alias::KnownAliases;
+use senate_core::{CommitteeId, Locale};
 
 use super::Cli;
 use crate::Paths;
@@ -48,7 +50,7 @@ impl Shell {
             Self::Zsh => {
                 "autoload -Uz compinit && compinit && source <(senate setup completions zsh)"
             }
-            Self::Bash => "source <(senate setup completions bash)",
+            Self::Bash => r#"eval "$(senate setup completions bash)""#,
             Self::Fish => "senate setup completions fish | source",
         }
     }
@@ -82,32 +84,132 @@ impl Shell {
 }
 
 pub(super) fn complete() {
-    CompleteEnv::with_factory(command)
-        .var(ENV)
-        .bin("senate")
-        .completer("senate")
-        .complete();
+    let Some(name) = std::env::var_os(ENV) else {
+        return;
+    };
+    let Some(shell) = name.to_str().and_then(|s| Shell::from_str(s, false).ok()) else {
+        // Preserve clap_complete's other shells and its disabled values.
+        CompleteEnv::with_factory(Cli::command)
+            .var(ENV)
+            .bin("senate")
+            .completer("senate")
+            .complete();
+        return;
+    };
+    let words: Vec<_> = std::env::args_os()
+        .skip_while(|w| w != "--")
+        .skip(1)
+        .collect();
+    if words.is_empty() {
+        let _ = register(shell);
+    } else {
+        let index = match shell {
+            Shell::Fish => words.len() - 1,
+            _ => std::env::var("_CLAP_COMPLETE_INDEX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+        };
+        if index > 0 && index <= words.len() {
+            // Rewrite only committed words. An unfinished command or text
+            // after the cursor must never select a different command tree.
+            let prefix = &words[..index];
+            let mut args = super::cli_legacy::completion_prefix(prefix);
+            let index = args.len();
+            let _ = PREFIX.set(args.clone());
+            let current = words.get(prefix.len()).cloned().unwrap_or_default();
+            let old_words = super::cli_legacy::next_words(prefix);
+            let shortcuts = old_words
+                .into_iter()
+                .filter(|word| word.starts_with(current.to_string_lossy().as_ref()))
+                .map(CompletionCandidate::new);
+            args.push(current.clone());
+            let here = std::env::current_dir().ok();
+            if let Ok(mut rows) =
+                clap_complete::engine::complete(&mut Cli::command(), args, index, here.as_deref())
+            {
+                // clap_complete groups a command and its visible aliases by
+                // this ID. When an alias sorts first (archive before close),
+                // keep the canonical spelling discoverable as well.
+                let canonical: Vec<_> = rows
+                    .iter()
+                    .filter_map(|row| {
+                        let name = row.get_id()?.strip_prefix("command::")?;
+                        (row.get_value() != name && name.starts_with(current.to_str()?))
+                            .then(|| CompletionCandidate::new(name).help(row.get_help().cloned()))
+                    })
+                    .collect();
+                rows.extend(canonical);
+                rows.extend(shortcuts);
+                let _ = write_candidates(shell, rows, &mut std::io::stdout().lock());
+            }
+        }
+    }
+    std::process::exit(0);
 }
 
-/// The ordinary CLI rewrites its old top-level `restore` spelling before
-/// parsing. Let the completion tree recognize the same compatibility path.
-fn command() -> clap::Command {
-    let cmd = Cli::command();
-    let restore = cmd
-        .find_subcommand("session")
-        .and_then(|session| session.find_subcommand("restore"))
-        .cloned();
-    match restore {
-        Some(restore) => cmd.subcommand(restore.hide(true)),
-        None => cmd,
+// One shell invocation completes one word in a fresh process.
+static PREFIX: OnceLock<Vec<OsString>> = OnceLock::new();
+static DEADLINE: OnceLock<Instant> = OnceLock::new();
+
+fn write_candidates(
+    shell: Shell,
+    rows: Vec<CompletionCandidate>,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let sep = std::env::var("_CLAP_IFS").unwrap_or_else(|_| "\n".into());
+    let mut seen = std::collections::HashSet::new();
+    let unique = rows.iter().filter(|row| {
+        let value = row.get_value();
+        !value.to_string_lossy().chars().any(char::is_control) && seen.insert(value)
+    });
+    for (i, row) in unique.enumerate() {
+        let value = row.get_value().to_string_lossy();
+        if i > 0 && !matches!(shell, Shell::Fish) {
+            write!(out, "{sep}")?;
+        }
+        let help = row.get_help().map(|h| h.to_string());
+        let help = help
+            .as_deref()
+            .and_then(|s| s.lines().next())
+            .map(crate::terminal::printable);
+        match shell {
+            Shell::Bash => write!(out, "{value}")?,
+            Shell::Fish => {
+                write!(out, "{value}")?;
+                if let Some(help) = help {
+                    write!(out, "\t{help}")?;
+                }
+                writeln!(out)?;
+            }
+            Shell::Zsh => {
+                write!(out, "{}", value.replace('\\', "\\\\").replace(':', "\\:"))?;
+                if let Some(help) = help {
+                    write!(out, ":{}", help.replace('\\', "\\\\"))?;
+                }
+            }
+        }
     }
+    Ok(())
 }
 
 pub(super) fn register(shell: Shell) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
-    shell
-        .adapter()
-        .write_registration(ENV, "senate", "senate", "senate", &mut stdout)?;
+    if matches!(shell, Shell::Bash) {
+        stdout.write_all(include_bytes!("cli_completion.bash"))?;
+    } else if matches!(shell, Shell::Fish) {
+        // Fish appends a rule each time `complete` is called. Guard only
+        // our registration so sourcing it preserves user-defined rules.
+        writeln!(stdout, "if not set -q __senate_completion_registered")?;
+        shell
+            .adapter()
+            .write_registration(ENV, "senate", "senate", "senate", &mut stdout)?;
+        writeln!(stdout, "set -g __senate_completion_registered 1\nend")?;
+    } else {
+        shell
+            .adapter()
+            .write_registration(ENV, "senate", "senate", "senate", &mut stdout)?;
+    }
     stdout.flush()?;
     Ok(())
 }
@@ -163,20 +265,26 @@ pub(super) fn doctor(locale: Locale) -> Option<Check> {
 }
 
 pub(super) fn request<T: serde::de::DeserializeOwned>(request: &Request) -> Option<T> {
+    let deadline = *DEADLINE.get_or_init(|| Instant::now() + BUDGET);
+    let remaining = deadline.checked_duration_since(Instant::now())?;
     let paths = Paths::from_env().ok()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
-    rt.block_on(async {
-        tokio::time::timeout(
-            BUDGET,
-            ipc::request(&paths.socket(), request, BUDGET, BUDGET),
+    let reply = rt.block_on(async {
+        tokio::time::timeout_at(
+            deadline.into(),
+            ipc::request(&paths.socket(), request, remaining, remaining),
         )
         .await
         .ok()?
         .ok()
-    })
+    });
+    // A timed-out IPC proof may still be running on a blocking worker.
+    // The one-shot completion process must not wait for it at shutdown.
+    rt.shutdown_background();
+    reply
 }
 
 fn candidates(values: impl IntoIterator<Item = String>) -> Vec<CompletionCandidate> {
@@ -185,18 +293,260 @@ fn candidates(values: impl IntoIterator<Item = String>) -> Vec<CompletionCandida
 
 pub(super) fn sessions() -> Vec<CompletionCandidate> {
     let roles = request::<Vec<String>>(&Request::SessionRoleNames).unwrap_or_default();
+    hosted_candidates(roles)
+}
+
+pub(super) fn hosted_names() -> Vec<CompletionCandidate> {
+    hosted_candidates(Vec::new())
+}
+
+fn hosted_candidates(roles: Vec<String>) -> Vec<CompletionCandidate> {
+    let has_secretary = roles.iter().any(|role| role == "secretary");
     let reply = request::<SessionsReply>(&Request::Sessions).unwrap_or_default();
-    candidates(
+    let mut values = BTreeMap::new();
+    for row in reply.rows {
+        let help = format!("{} · {}", row.runtime.as_str(), row.state.as_str());
+        for name in std::iter::once(&row.primary).chain(&row.alias) {
+            values.insert(name.to_string(), help.clone());
+            if let Some(committee) = &row.committee {
+                values.insert(format!("{committee}::{name}"), help.clone());
+            }
+        }
+        if has_secretary && let Some(committee) = row.committee {
+            values.insert(format!("{committee}::secretary"), "Senate secretary".into());
+        }
+    }
+    values.extend(roles.into_iter().map(|role| (role, "hosted role".into())));
+    described(values)
+}
+
+fn described(values: impl IntoIterator<Item = (String, String)>) -> Vec<CompletionCandidate> {
+    values
+        .into_iter()
+        .map(|(value, help)| CompletionCandidate::new(value).help(Some(help.into())))
+        .collect()
+}
+
+pub(super) fn session_ids() -> Vec<CompletionCandidate> {
+    let reply = request::<SessionsReply>(&Request::Sessions).unwrap_or_default();
+    described(
         reply
             .rows
             .into_iter()
-            .map(|row| match (&row.committee, &row.alias) {
-                (Some(committee), Some(alias)) => format!("{committee}::{alias}"),
-                (_, Some(alias)) => alias.to_string(),
-                _ => row.primary.to_string(),
-            })
-            .chain(roles),
+            .map(|r| (r.session_id, r.primary.to_string()))
+            .chain(
+                reply
+                    .local_rows
+                    .into_iter()
+                    .map(|r| (r.session_id, r.primary.to_string())),
+            ),
     )
+}
+
+pub(super) fn aliases() -> Vec<CompletionCandidate> {
+    match request(&Request::Aliases) {
+        Some(KnownAliases::Scoped(table)) => described(table.iter().flat_map(|a| {
+            let help = a.primary.to_string();
+            [(a.to_string(), help.clone()), (a.alias.to_string(), help)]
+        })),
+        Some(KnownAliases::Unscoped(table)) => described(
+            table
+                .into_iter()
+                .map(|(a, p)| (a.to_string(), p.to_string())),
+        ),
+        None => Vec::new(),
+    }
+}
+
+fn roster() -> Vec<ipc::RosterCommittee> {
+    request(&Request::Roster).unwrap_or_default()
+}
+
+pub(super) fn senators() -> Vec<CompletionCandidate> {
+    let mut names = BTreeMap::new();
+    for row in roster() {
+        for member in row.members {
+            let primary = member.senator.to_string();
+            names.insert(primary.clone(), row.committee.to_string());
+            names.insert(format!("senator::{primary}"), row.committee.to_string());
+        }
+    }
+    described(names)
+}
+
+pub(super) fn seat_names() -> Vec<CompletionCandidate> {
+    let mut names = senators();
+    names.extend(
+        aliases()
+            .into_iter()
+            .filter(|a| !a.get_value().to_string_lossy().contains("::")),
+    );
+    names
+}
+
+pub(super) fn members() -> Vec<CompletionCandidate> {
+    let mut names = aliases();
+    for row in roster() {
+        for member in row.members {
+            names.push(CompletionCandidate::new(member.senator.to_string()));
+            names.push(CompletionCandidate::new(format!(
+                "{}::{}",
+                row.committee, member.senator
+            )));
+        }
+    }
+    names
+}
+
+pub(super) fn recipients() -> Vec<CompletionCandidate> {
+    let mut values = BTreeMap::from([
+        ("speaker".to_string(), "Speaker".to_string()),
+        ("chair".to_string(), "committee chair".to_string()),
+        ("*".to_string(), "any available agent".to_string()),
+    ]);
+    for row in roster() {
+        let committee = row.committee;
+        if row.chair.is_some() {
+            values.insert(format!("{committee}::chair"), "committee chair".into());
+        }
+        values.insert(format!("{committee}::speaker"), "Speaker".into());
+        for member in row.members {
+            let primary = member.senator.to_string();
+            values.insert(primary.clone(), committee.to_string());
+            values.insert(format!("senator::{primary}"), committee.to_string());
+            values.insert(format!("{committee}::{primary}"), committee.to_string());
+        }
+    }
+    let mut names = described(values);
+    names.extend(aliases());
+    names
+}
+
+pub(super) fn archived() -> Vec<CompletionCandidate> {
+    candidates(
+        request::<Vec<CommitteeId>>(&Request::ArchivedCommittees)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.to_string()),
+    )
+}
+
+pub(super) fn conferences() -> Vec<CompletionCandidate> {
+    let Some(list) = request::<senate_core::ConferenceList>(&Request::ConferenceList {
+        session: super::session_from_env().unwrap_or_default(),
+    }) else {
+        return Vec::new();
+    };
+    described(
+        list.conferences
+            .into_iter()
+            .map(|c| (c.id.to_string(), c.topic)),
+    )
+}
+
+fn named_committee() -> Option<CommitteeId> {
+    prefix_option::<CommitteeId>("committee").or_else(|| {
+        use crate::{binding::Settings, follow, git_read, session};
+        let cwd = std::env::current_dir().ok()?;
+        match git_read::read(&cwd) {
+            git_read::Answer::Repository(repo) => {
+                let paths = Paths::from_env().ok()?;
+                let convention = Settings::load(&paths.config()).convention();
+                // Never rotate branch slots on Tab or offer seqs from a
+                // different branch's still-visible committee file.
+                let marker = repo.toplevel.join(session::SENATE_DIR).join(follow::MARKER);
+                let current = match std::fs::read(marker) {
+                    Ok(bytes) => follow::checkpoint_marker_matches(&bytes, repo.branch.as_deref()),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                };
+                let file = current
+                    .then(|| {
+                        std::fs::read_to_string(repo.toplevel.join(session::COMMITTEE_FILE)).ok()
+                    })
+                    .flatten();
+                session::infer_committee(
+                    repo.branch.as_deref(),
+                    file.as_deref(),
+                    convention.as_ref(),
+                )
+                .map(|(committee, _)| committee)
+            }
+            git_read::Answer::NotARepository => cwd
+                .ancestors()
+                .find_map(|dir| std::fs::read_to_string(dir.join(session::COMMITTEE_FILE)).ok())
+                .as_deref()
+                .and_then(session::committee_from_file),
+            git_read::Answer::Uncertain => None,
+        }
+    })
+}
+
+pub(super) fn threads() -> Vec<CompletionCandidate> {
+    named_committee().map_or_else(Vec::new, threads_on)
+}
+
+pub(super) fn threads_on(committee: CommitteeId) -> Vec<CompletionCandidate> {
+    let page = request::<ipc::CommitteeThreadPage>(&Request::CommitteeThreads {
+        committee,
+        include_archived: false,
+        limit: Some(50),
+        cursor: None,
+    });
+    described(
+        page.into_iter()
+            .flat_map(|p| p.rows)
+            .map(|r| (r.root.0.to_string(), r.title)),
+    )
+}
+
+pub(super) fn memory_points() -> Vec<CompletionCandidate> {
+    let memory = request::<ipc::MemoryReply>(&Request::Memory {
+        session: super::session_from_env().unwrap_or_default(),
+        committee: named_committee(),
+        query: String::new(),
+        limit: Some(50),
+        all: false,
+    });
+    described(
+        memory
+            .into_iter()
+            .flat_map(|m| m.points)
+            .map(|h| (h.point.seq.0.to_string(), h.point.text)),
+    )
+}
+
+pub(super) fn models() -> Vec<CompletionCandidate> {
+    let runtime = prefix_matches().as_ref().and_then(effort_runtime);
+    let profiles = launch_profiles()
+        .values()
+        .filter_map(|p| Some((p.model.model.clone()?, p.runtime)));
+    let rows = request::<SessionsReply>(&Request::Sessions).unwrap_or_default();
+    let used = rows.rows.into_iter().filter_map(|r| {
+        Some((
+            r.model.model?,
+            HostedRuntime::from_str(r.runtime.as_str(), false).ok()?,
+        ))
+    });
+    described(
+        profiles
+            .chain(used)
+            .filter(|(_, r)| runtime.is_none_or(|target| target == *r))
+            .filter_map(|(name, r)| Some((name, r.to_possible_value()?.get_name().into()))),
+    )
+}
+
+fn launch_profiles() -> &'static BTreeMap<String, LaunchProfile> {
+    static PROFILES: OnceLock<BTreeMap<String, LaunchProfile>> = OnceLock::new();
+    PROFILES.get_or_init(|| request(&Request::Profiles).unwrap_or_default())
+}
+
+pub(super) fn prefix_option<T: Clone + Send + Sync + 'static>(name: &str) -> Option<T> {
+    let args = prefix_matches()?;
+    let mut action = &args;
+    while let Some((_, sub)) = action.subcommand() {
+        action = sub;
+    }
+    action.try_get_one::<T>(name).ok().flatten().cloned()
 }
 
 pub(super) fn history() -> Vec<CompletionCandidate> {
@@ -225,28 +575,31 @@ pub(super) fn committees() -> Vec<CompletionCandidate> {
 }
 
 pub(super) fn profiles() -> Vec<CompletionCandidate> {
-    let Some(profiles) = request::<BTreeMap<String, LaunchProfile>>(&Request::Profiles) else {
-        return Vec::new();
-    };
-    candidates(profiles.into_keys())
+    described(
+        launch_profiles()
+            .iter()
+            .map(|(name, profile)| (name.clone(), profile.note.clone())),
+    )
+}
+
+pub(super) fn acp_agents() -> Vec<CompletionCandidate> {
+    described(
+        crate::acp::presets::PRESETS
+            .iter()
+            .map(|(name, cmd)| (name.to_string(), cmd.join(" "))),
+    )
+}
+
+pub(super) fn permission_modes() -> Vec<CompletionCandidate> {
+    candidates(
+        senate_acp::PermissionMode::ALL
+            .into_iter()
+            .map(|mode| mode.to_string()),
+    )
 }
 
 pub(super) fn efforts() -> Vec<CompletionCandidate> {
-    // CompleteEnv calls the value callback with the actual command words
-    // still in argv, after its registration separator. Parse the prefix so
-    // a model or alias named "codex" cannot be mistaken for a runtime.
-    let words: Vec<OsString> = std::env::args_os()
-        .skip_while(|word| word != "--")
-        .skip(1)
-        .collect();
-    let index = std::env::var("_CLAP_COMPLETE_INDEX")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| words.len().saturating_sub(1));
-    let args = command()
-        .ignore_errors(true)
-        .try_get_matches_from(words.into_iter().take(index))
-        .ok();
+    let args = prefix_matches();
     let runtime = args.as_ref().and_then(effort_runtime);
     // The unqualified union is useful before a runtime is chosen. Once
     // chosen, use exactly the runtime's own validated choices.
@@ -277,6 +630,13 @@ pub(super) fn speeds() -> Vec<CompletionCandidate> {
     )
 }
 
+fn prefix_matches() -> Option<clap::ArgMatches> {
+    Cli::command()
+        .ignore_errors(true)
+        .try_get_matches_from(PREFIX.get()?)
+        .ok()
+}
+
 fn effort_runtime(args: &clap::ArgMatches) -> Option<HostedRuntime> {
     if let Some(spawn) = args.subcommand_matches("spawn").or_else(|| {
         args.subcommand_matches("session")?
@@ -287,16 +647,14 @@ fn effort_runtime(args: &clap::ArgMatches) -> Option<HostedRuntime> {
             .copied()
             .or_else(|| {
                 let profile = spawn.get_one::<String>("profile")?;
-                request::<BTreeMap<String, LaunchProfile>>(&Request::Profiles)?
-                    .get(profile)
-                    .map(|p| p.runtime)
+                launch_profiles().get(profile).map(|p| p.runtime)
             });
     }
-    let action = args.subcommand_matches("restore").or_else(|| {
-        let (name, action) = args.subcommand_matches("session")?.subcommand()?;
-        matches!(name, "restore" | "replace").then_some(action)
-    })?;
-    let name = action.get_one::<senate_core::alias::AliasName>("senator")?;
+    let (verb, action) = args.subcommand_matches("session")?.subcommand()?;
+    if !matches!(verb, "restore" | "replace") {
+        return None;
+    }
+    let name: senate_core::alias::AliasName = action.get_one::<String>("senator")?.parse().ok()?;
     let rows = request::<SessionsReply>(&Request::Sessions)?.rows;
     let mut matches = rows.iter().filter(|row| {
         (row.primary == name.alias || row.alias.as_ref() == Some(&name.alias))
@@ -310,4 +668,28 @@ fn effort_runtime(args: &clap::ArgMatches) -> Option<HostedRuntime> {
         return None;
     }
     HostedRuntime::from_str(first.runtime.as_str(), false).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapters_delimit_descriptions_and_deduplicate_literal_values() {
+        let rows = || {
+            described([
+                ("webway::chair".into(), "role: chair\nsecond line".into()),
+                ("webway::chair".into(), "duplicate".into()),
+            ])
+        };
+        for (shell, expected) in [
+            (Shell::Bash, "webway::chair"),
+            (Shell::Zsh, r"webway\:\:chair:role: chair"),
+            (Shell::Fish, "webway::chair\trole: chair\n"),
+        ] {
+            let mut output = Vec::new();
+            write_candidates(shell, rows(), &mut output).expect("writing to a vector");
+            assert_eq!(output, expected.as_bytes());
+        }
+    }
 }

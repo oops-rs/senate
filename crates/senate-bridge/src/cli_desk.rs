@@ -334,7 +334,7 @@ async fn resolve(paths: &Paths, item: &str) -> anyhow::Result<(CommitteeId, Seq)
 }
 
 /// Completion: each open item as `committee#seq`, with who asked and what.
-fn items() -> Vec<CompletionCandidate> {
+pub(super) fn items() -> Vec<CompletionCandidate> {
     let Some(docket) = super::completion::request::<DocketReply>(&Request::Docket {
         session: SessionSelector::default(),
         committee: None,

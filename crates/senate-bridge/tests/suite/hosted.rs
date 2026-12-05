@@ -3093,6 +3093,25 @@ async fn spawn_attach_and_automatic_restore_use_the_hosted_session() {
             .any(|event| event.body == "Investigate the isolated fixture")
     );
 
+    // The qualified primary ID offered by completion must resolve only
+    // on the session's committee, including when the session has an alias.
+    let selector = |scope: &str| Request::AttachInfo {
+        target: senate_bridge::ipc::AttachTarget::Senator {
+            senator: format!("{scope}::{}", spawned.primary).parse().unwrap(),
+        },
+    };
+    let found: senate_bridge::ipc::AttachInfo = call(&h, &selector("refund-v2")).await;
+    assert_eq!(found.session_id, spawned.session_id);
+    let wrong_scope = ipc::request::<ipc::AttachInfo>(
+        &h.paths.socket(),
+        &selector("elsewhere"),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(
+        matches!(wrong_scope, Err(ipc::ClientError::Remote(error)) if error.code == ipc::codes::NO_SESSION)
+    );
     let senator: senate_core::alias::AliasName = alias.parse().unwrap();
     let _: senate_bridge::ipc::StopReply = call(
         &h,

@@ -8,14 +8,14 @@ use std::process::{Command, Stdio};
 
 use anyhow::bail;
 use clap::Args;
-use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
+use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 use senate_observe_protocol::link::AppLink;
 
 #[derive(Args)]
 pub(super) struct Open {
     /// A `senate://open/v1/…` link, or a route such as `committee/senate`,
     /// `thread/senate/42`, `session/senate::claude`, `desk` or `inbox`.
-    #[arg(add = ArgValueCandidates::new(routes))]
+    #[arg(add = ArgValueCompleter::new(routes))]
     target: String,
     /// Print the canonical link instead of opening it.
     #[arg(long)]
@@ -83,31 +83,67 @@ fn launch(launcher: &Path, link: &AppLink) -> anyhow::Result<()> {
     }
 }
 
-/// The route words, then each committee's page.
-fn routes() -> Vec<CompletionCandidate> {
-    let words = [
-        "inbox",
-        "approvals",
-        "desk",
-        "committee/",
-        "thread/",
-        "session/",
-        "conference/",
-        "senator/",
-        "desk/",
-        "history",
-        "history/",
-        "profile",
-    ];
-    words
+/// Query the resource selected by the route at the cursor.
+fn routes(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
+    use super::completion;
+    let Some(input) = current.to_str() else {
+        return Vec::new();
+    };
+    let Some((kind, rest)) = input.split_once('/') else {
+        return [
+            "inbox",
+            "approvals",
+            "desk",
+            "committee/",
+            "thread/",
+            "session/",
+            "conference/",
+            "senator/",
+            "desk/",
+            "history",
+            "history/",
+            "profile",
+        ]
         .into_iter()
-        .map(str::to_owned)
-        .chain(
-            super::completion::committees()
-                .into_iter()
-                .map(|c| format!("committee/{}", c.get_value().to_string_lossy())),
-        )
+        .filter(|route| route.starts_with(input))
         .map(CompletionCandidate::new)
+        .collect();
+    };
+    let values = match kind {
+        "committee" => completion::committees(),
+        "session" => completion::sessions(),
+        "senator" => completion::members(),
+        "conference" => completion::conferences(),
+        "history" => completion::history(),
+        "thread" => match rest.split_once('/') {
+            Some((name, _)) => {
+                let Ok(committee) = name.parse() else {
+                    return Vec::new();
+                };
+                completion::threads_on(committee)
+                    .into_iter()
+                    .map(|c| c.add_prefix(format!("{name}/")))
+                    .collect()
+            }
+            None => completion::committees()
+                .into_iter()
+                .map(|c| CompletionCandidate::new(format!("{}/", c.get_value().to_string_lossy())))
+                .collect(),
+        },
+        "desk" => super::cli_desk::items()
+            .into_iter()
+            .map(|c| CompletionCandidate::new(c.get_value().to_string_lossy().replace('#', "/")))
+            .collect(),
+        _ => return Vec::new(),
+    };
+    values
+        .into_iter()
+        .map(|c| c.add_prefix(format!("{kind}/")))
+        .filter(|c| {
+            let route = c.get_value().to_string_lossy();
+            route.starts_with(input)
+                && (route.ends_with('/') || AppLink::from_route(&route).is_ok())
+        })
         .collect()
 }
 

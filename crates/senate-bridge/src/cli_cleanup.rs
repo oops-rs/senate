@@ -37,7 +37,7 @@ pub(super) struct Cleanup {
     ended_for: Duration,
     /// Never touch this senator: an alias, committee::alias or a full
     /// senator name. Repeat for several.
-    #[arg(long, value_name = "SENATOR", value_parser = mcp::parse_alias_name)]
+    #[arg(long, value_name = "SENATOR", value_parser = mcp::parse_alias_name, add = ArgValueCandidates::new(completion::members))]
     keep: Vec<AliasName>,
     /// Also remove dead chairs and secretaries. They are listed either
     /// way; the server names a remaining member chair when there is one.
