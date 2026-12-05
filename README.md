@@ -95,21 +95,21 @@ Run `senate` (short for `senate status`) to inspect the daemon and active sessio
 
 | Crate | Version | Description |
 | :--- | :--- | :--- |
-| [`senate-core`](crates/senate-core) | `0.21.0` | Core domain types: identifiers, addressing, event envelopes, roster models, and `Hub` seams. |
-| [`senate-a2a`](crates/senate-a2a) | `0.21.0` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread <-> A2A task mapping (`senate senator a2a`). |
-| [`senate-log`](crates/senate-log) | `0.21.0` | Append-only log engine supporting `MemoryStore`, `SqliteStore`, and `PgStore` (PostgreSQL). |
-| [`senate-server`](crates/senate-server) | `0.21.0` | Axum-powered HTTP API, Server-Sent Events (SSE) streaming, authentication, and presence leases. |
-| [`senate-speaker`](crates/senate-speaker) | `0.21.0` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |
-| [`senate-work`](crates/senate-work) | `0.21.0` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
-| [`senate-markdown`](crates/senate-markdown) | `0.21.0` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |
-| [`senate-remote-admin`](crates/senate-remote-admin) | `0.21.0` | Root-owned administrator helper for remote machine authorization (experimental). |
-| [`senate-bridge`](crates/senate-bridge) | `0.21.0` | Developer workstation bridge daemon, local IPC socket, MCP server, hooks, and the `senate` CLI. |
-| [`senated`](crates/senated) | `0.21.0` | Universal daemon executable (`--config`, `--machine`) and extensible assembly library (`Assembly`). |
-| [`senate-observe-protocol`](crates/senate-observe-protocol) | `0.21.0` | Observe v1 wire types, JSON Schema, and the `senate://` link grammar. |
-| [`senate-observe`](crates/senate-observe) | `0.21.0` | The read-only Observe service: grants, projection, resumable event stream, record and replay. |
-| [`senate-observe-client`](crates/senate-observe-client) | `0.21.0` | Rust client for Observe: bootstrap, resume, and reset handling. |
-| [`senate-scene`](crates/senate-scene) | `0.21.0` | The rules a scene bundle must satisfy: manifest, files, and the `.senatescene` archive. |
-| [`senate-app-core`](crates/senate-app-core) | `0.21.0` | UniFFI Rust bridge backing the native SwiftUI macOS companion app. |
+| [`senate-core`](crates/senate-core) | `0.22.0` | Core domain types: identifiers, addressing, event envelopes, roster models, and `Hub` seams. |
+| [`senate-a2a`](crates/senate-a2a) | `0.22.0` | A2A v1.0 senator bridge: Agent Card discovery, JSON-RPC and SSE streaming, a per-request auth/header hook, and Senate thread <-> A2A task mapping (`senate senator a2a`). |
+| [`senate-log`](crates/senate-log) | `0.22.0` | Append-only log engine supporting `MemoryStore`, `SqliteStore`, and `PgStore` (PostgreSQL). |
+| [`senate-server`](crates/senate-server) | `0.22.0` | Axum-powered HTTP API, Server-Sent Events (SSE) streaming, authentication, and presence leases. |
+| [`senate-speaker`](crates/senate-speaker) | `0.22.0` | Built-in model session engine (actor-based via `ractor`), triage, cover generation, and task synthesis. |
+| [`senate-work`](crates/senate-work) | `0.22.0` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
+| [`senate-markdown`](crates/senate-markdown) | `0.22.0` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |
+| [`senate-remote-admin`](crates/senate-remote-admin) | `0.22.0` | Root-owned administrator helper for remote machine authorization (experimental). |
+| [`senate-bridge`](crates/senate-bridge) | `0.22.0` | Developer workstation bridge daemon, local IPC socket, MCP server, hooks, and the `senate` CLI. |
+| [`senated`](crates/senated) | `0.22.0` | Universal daemon executable (`--config`, `--machine`) and extensible assembly library (`Assembly`). |
+| [`senate-observe-protocol`](crates/senate-observe-protocol) | `0.22.0` | Observe v1 wire types, JSON Schema, and the `senate://` link grammar. |
+| [`senate-observe`](crates/senate-observe) | `0.22.0` | The read-only Observe service: grants, projection, resumable event stream, record and replay. |
+| [`senate-observe-client`](crates/senate-observe-client) | `0.22.0` | Rust client for Observe: bootstrap, resume, and reset handling. |
+| [`senate-scene`](crates/senate-scene) | `0.22.0` | The rules a scene bundle must satisfy: manifest, files, and the `.senatescene` archive. |
+| [`senate-app-core`](crates/senate-app-core) | `0.22.0` | UniFFI Rust bridge backing the native SwiftUI macOS companion app. |
 | [`senate-e2e`](crates/senate-e2e) | — | Comprehensive end-to-end integration and lifecycle verification test suite. |
 
 </details>
