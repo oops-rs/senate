@@ -213,15 +213,19 @@ extension CoreStore {
     /// thread itself, an approval or an item for the Speaker among the
     /// approvals.
     func open(_ item: Waiting) {
-        switch item.kind {
-        case let .prompt(session):
-            place = .session(session.sessionId)
-        case .approval, .docket:
-            place = .section(.approvals)
-        case let .thread(thread):
-            place = .thread(thread.key)
-        }
+        place = destination(item)
         showWindow()
+    }
+
+    /// Where a waiting item is answered: a prompt on its session's page, a
+    /// thread itself, an approval or an item for the Speaker among the
+    /// approvals.
+    func destination(_ item: Waiting) -> Place {
+        switch item.kind {
+        case let .prompt(session): .session(session.sessionId)
+        case .approval, .docket: .section(.approvals)
+        case let .thread(thread): .thread(thread.key)
+        }
     }
 }
 

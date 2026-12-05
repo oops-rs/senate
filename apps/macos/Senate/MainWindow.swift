@@ -34,7 +34,29 @@ struct MainWindow: View {
             }
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
+        // The inspector, at the window's right as Xcode's: what the centre
+        // shows in context, and what waits on you (⌥⌘I). On the split view,
+        // not inside the detail column: there it stops the column's stack
+        // from showing pages pushed on it.
+        .inspector(isPresented: $store.inspectorShown) {
+            InspectorPanel(store: store)
+                .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
+        }
         .background { Shortcuts(store: store) }
+        // The Quick Jump palette (⌘K), over the whole window.
+        .overlay(alignment: .top) {
+            if store.quickJumpShown {
+                ZStack(alignment: .top) {
+                    Color.black.opacity(0.08)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { store.quickJumpShown = false }
+                        .accessibilityHidden(true)
+                    QuickJumpView(store: store)
+                        .padding(.top, 72)
+                }
+            }
+        }
     }
 
     /// A page with what every page has: the window's ground, and its name
@@ -45,6 +67,7 @@ struct MainWindow: View {
             .background(Theme.surface.ignoresSafeArea())
             .navigationTitle(title(place))
             .toolbar(removing: .title)
+            .toolbar { WorkbenchToolbar(store: store) }
     }
 
     /// The window's name, for Mission Control and VoiceOver; it is not drawn.
@@ -134,7 +157,31 @@ struct MainWindow: View {
     }
 }
 
-/// ⌘1 Inbox, ⌘2 Secretary, ⌘3 Committees; ⌘⌥↑ and ⌘⌥↓ move between sessions;
+/// Quick Jump and the inspector's toggle, at every page's top right after
+/// the page's own buttons.
+private struct WorkbenchToolbar: ToolbarContent {
+    let store: CoreStore
+
+    var body: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                store.quickJumpShown.toggle()
+            } label: {
+                Label(L("quickjump.title"), systemImage: "command")
+            }
+            .help(L("quickjump.help"))
+            Button {
+                store.inspectorShown.toggle()
+            } label: {
+                Label(L("inspector.toggle"), systemImage: "sidebar.right")
+            }
+            .help(L("inspector.toggle_help"))
+        }
+    }
+}
+
+/// ⌘1 Inbox, ⌘2 Secretary, ⌘3 Committees; ⌘K Quick Jump; ⌥⌘I the
+/// inspector; ⌘⌥↑ and ⌘⌥↓ move between sessions;
 /// ⌘R reads everything again, or tries the daemon now while it cannot be reached.
 /// (⌘, is the store's: SwiftUI keeps that key for the Settings scene's own
 /// menu item, which a menu-bar-only app has no menu bar to reach.)
@@ -162,6 +209,13 @@ private struct Shortcuts: View {
                 }
                 .keyboardShortcut("r")
             }
+            // ⌘K and ⌥⌘I: the View menu's while Senate is in the Dock.
+            if !store.showInDock {
+                Button(L("quickjump.title")) { store.quickJumpShown.toggle() }
+                    .keyboardShortcut("k")
+                Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+            }
             Button(L("sidebar.previous_session")) { store.moveSidebarSession(-1) }
                 .keyboardShortcut(.upArrow, modifiers: [.command, .option])
             Button(L("sidebar.next_session")) { store.moveSidebarSession(1) }
@@ -188,6 +242,8 @@ private struct Sidebar: View {
     /// The committees shown open (by id), caught up the same way: opening
     /// one inserts its rows.
     @State private var opened: Set<String> = []
+    /// The committee a session is being started on (its header's `+`).
+    @State private var spawnTarget: SpawnTarget?
     @FocusState private var searchFocused: Bool
     @FocusState private var listFocused: Bool
 
@@ -218,6 +274,11 @@ private struct Sidebar: View {
             if searching {
                 searchField
             }
+            // What waits on you, while anything does (nothing at all when
+            // nothing waits). Above the list, not in it: rows coming and
+            // going there would change the outline beside the committees'
+            // staged rows (see `shown`).
+            NeedsYouPanel(store: store)
             list
         }
         .background(Theme.sidebar)
@@ -237,6 +298,9 @@ private struct Sidebar: View {
                 // The View menu's Find while in the Dock.
                 .keyboardShortcut(store.showInDock ? nil : KeyboardShortcut("f"))
             }
+        }
+        .sheet(item: $spawnTarget) { target in
+            SpawnSessionSheet(store: store, target: target)
         }
         .onChange(of: store.searchRequests) { openSearch() }
         .onChange(of: store.committeeFocusRequests) { listFocused = true }
@@ -274,7 +338,7 @@ private struct Sidebar: View {
                 Section {
                     ForEach(groups) { group in
                         CommitteeGroup(store: store, group: group, open: opened.contains(group.id),
-                                       searching: !store.query.isEmpty)
+                                       searching: !store.query.isEmpty) { spawnTarget = SpawnTarget(committee: $0) }
                     }
                     ForEach(conferences) { conf in
                         ConferenceSidebarRow(conference: conf)
@@ -397,6 +461,9 @@ private struct CommitteeGroup: View {
     let open: Bool
     /// While searching every group is open.
     let searching: Bool
+    /// Start a session on this committee (the header's `+`).
+    var spawn: ((String) -> Void)?
+    @State private var hovered = false
 
     var body: some View {
         DisclosureGroup(isExpanded: expanded) {
@@ -422,8 +489,32 @@ private struct CommitteeGroup: View {
                         .foregroundStyle(Theme.attention)
                         .accessibilityLabel(L("sidebar.waiting_count", Int64(group.waiting)))
                 }
+                // Hovered, a `+` starts a session on the committee.
+                if let committee = group.committee, let spawn {
+                    Button {
+                        spawn(committee)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(hovered ? 1 : 0)
+                    .help(L("sidebar.new_session", committee))
+                    .accessibilityLabel(L("sidebar.new_session", committee))
+                    .disabled(!store.state.online)
+                }
             }
+            .onHover { hovered = $0 }
             .help(group.committee.map { L("committees.open", $0) } ?? "")
+            .contextMenu {
+                if let committee = group.committee, let spawn {
+                    Button(L("sidebar.new_session_menu")) { spawn(committee) }
+                        .disabled(!store.state.online)
+                }
+            }
         }
         .tag(CoreStore.Place.committee(group.committee ?? ""))
     }
@@ -499,12 +590,35 @@ private struct SessionRow: View {
     }
 
     var body: some View {
+        let waits = session.status == .needsYou
+        let resting = session.status == .paused || session.status == .stopped
         HStack(spacing: 7) {
             SessionMark(runtime: session.runtime, status: session.status)
             Text(verbatim: shownName)
-                .font(Theme.Fonts.row.weight(session.status == .unread || session.status == .needsYou ? .semibold : .regular))
-                .foregroundStyle(session.active ? Theme.onSurface : Theme.onSurfaceVariant)
+                .font(Theme.Fonts.row.weight(session.status == .unread || waits ? .semibold : .regular))
+                .foregroundStyle(waits ? Theme.attention : session.active ? Theme.onSurface : Theme.onSurfaceVariant)
+                .opacity(resting ? 0.7 : 1)
                 .lineLimit(1)
+            if session.chair {
+                Text(verbatim: L("committees.chair"))
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Theme.onPrimaryContainer)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Theme.primaryContainer, in: Capsule())
+                    .fixedSize()
+            }
+            if session.hosted?.attached == true {
+                Image(systemName: "link")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.primary)
+                    .help(L("sessions.attached"))
+            }
+            if waits {
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.attention)
+            }
             if session.hosted?.hostWarning != nil {
                 Image(systemName: "exclamationmark.triangle")
                     .foregroundStyle(Theme.attention)
@@ -525,6 +639,8 @@ private struct SessionRow: View {
 
     private var accessibilityStatus: String {
         ["\(session.statusLabel), \(session.runtime), \(session.lastActivity.formatted(.relative(presentation: .named)))",
+         session.chair ? L("committees.chair") : nil,
+         session.hosted?.attached == true ? L("sessions.attached") : nil,
          session.hosted?.hostWarning].compactMap { $0 }.joined(separator: ", ")
     }
 
@@ -543,11 +659,21 @@ private struct SessionRow: View {
 private struct SessionMenu: View {
     let store: CoreStore
     let session: SessionLine
+    @AppStorage(SessionViewMode.key) private var mode: SessionViewMode = .chat
 
     var body: some View {
         if let h = session.hosted {
             if h.running {
-                Button(L("sessions.attach")) { store.attach(h) }
+                ForEach(SessionViewMode.allCases) { m in
+                    Button {
+                        mode = m
+                        store.select(.session(session.sessionId))
+                    } label: {
+                        Label(L("session.open_\(m.rawValue)"), systemImage: m.symbol)
+                    }
+                }
+                Divider()
+                Button(L("session.open_in_terminal")) { store.attach(h) }
             }
             SessionActions(store: store, hosted: h, style: .menu)
             Divider()
@@ -1103,5 +1229,93 @@ enum SidebarStaging {
             if isOpen { nextOpen.insert(group.id) }
         }
         return (next, nextOpen)
+    }
+}
+
+/// The sidebar's Needs You panel: the first few things waiting on you,
+/// each opening where it is answered, and how many more wait in the Inbox.
+/// Hidden while nothing waits.
+private struct NeedsYouPanel: View {
+    let store: CoreStore
+
+    /// The most items listed; the rest are in the Inbox.
+    static let limit = 4
+
+    var body: some View {
+        let all = store.state.online ? store.waiting : []
+        if !all.isEmpty {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: L("sidebar.needs_you"))
+                    .font(Theme.Fonts.meta.weight(.semibold))
+                    .foregroundStyle(Theme.attention)
+                    .padding(.horizontal, Theme.Space.s)
+                    .padding(.bottom, 2)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(all.prefix(Self.limit)) { item in
+                    NeedsYouRow(
+                        title: Mentions.shared.plain(item.title, committee: item.committee),
+                        detail: [item.kindLabel, item.committee].compactMap { $0 }.joined(separator: " · "),
+                        symbol: item.isPermission ? "\(item.symbol).fill" : item.symbol
+                    ) {
+                        open(item)
+                    }
+                }
+                if all.count > Self.limit {
+                    NeedsYouRow(title: L("sidebar.needs_more", Int64(all.count - Self.limit)), detail: "",
+                                symbol: "ellipsis.circle", quiet: true) {
+                        store.select(.section(.inbox))
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.bottom, Theme.Space.s)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(L("sidebar.needs_you"))
+        }
+    }
+
+    /// Where it is answered, chosen as the sidebar chooses: a new root.
+    private func open(_ item: Waiting) {
+        let to = store.destination(item)
+        if case let .session(id) = to, let committee = store.session(id)?.committee {
+            store.folded.remove(committee)
+        }
+        store.select(to)
+    }
+}
+
+/// One line of the Needs You panel, lit when hovered.
+private struct NeedsYouRow: View {
+    let title: String
+    let detail: String
+    let symbol: String
+    var quiet = false
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13))
+                    .foregroundStyle(quiet ? Theme.onSurfaceVariant : Theme.attention)
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                Text(verbatim: title)
+                    .font(Theme.Fonts.row)
+                    .foregroundStyle(quiet ? Theme.onSurfaceVariant : Theme.onSurface)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Space.s)
+            .frame(height: 28)
+            .background(hovered ? Theme.containerHigh : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help([title, detail].filter { !$0.isEmpty }.joined(separator: "\n"))
+        .accessibilityLabel(title)
+        .accessibilityValue(quiet ? "" : [L("status.needs_you"), detail].filter { !$0.isEmpty }.joined(separator: ", "))
     }
 }

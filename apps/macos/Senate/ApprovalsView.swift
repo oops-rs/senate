@@ -542,20 +542,16 @@ struct PromptBlock: View {
                 }
             }
             .accessibilityElement(children: .combine)
-            HStack(spacing: Theme.Space.s) {
-                if session.promptAnswerable {
-                    Button(L("prompt.allow")) { decide(.allow) }
-                        .buttonStyle(.pill(.filled))
-                    Button(L("prompt.always")) { decide(.allowForSession) }
-                        .buttonStyle(.pill)
-                        .help(L("prompt.always_help"))
-                    Button(L("prompt.deny")) { decide(.deny) }
-                        .buttonStyle(.pill(.danger))
+            // In one row while it fits (a narrow pane: two).
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Theme.Space.s) {
+                    decisions
+                    attach(busy: busy)
                 }
-                Button(L("prompt.attach")) { store.attach(session) }
-                    .buttonStyle(.pill)
-                    .help(L("prompt.attach_help"))
-                if busy { ProgressView().controlSize(.small) }
+                VStack(alignment: .leading, spacing: Theme.Space.s) {
+                    HStack(spacing: Theme.Space.s) { decisions }
+                    HStack(spacing: Theme.Space.s) { attach(busy: busy) }
+                }
             }
             .disabled(busy || !store.state.online)
         }
@@ -564,6 +560,25 @@ struct PromptBlock: View {
             tinted ? Theme.attentionContainer : .clear,
             in: RoundedRectangle(cornerRadius: Theme.Radius.code)
         )
+    }
+
+    @ViewBuilder private var decisions: some View {
+        if session.promptAnswerable {
+            Button(L("prompt.allow")) { decide(.allow) }
+                .buttonStyle(.pill(.filled))
+            Button(L("prompt.always")) { decide(.allowForSession) }
+                .buttonStyle(.pill)
+                .help(L("prompt.always_help"))
+            Button(L("prompt.deny")) { decide(.deny) }
+                .buttonStyle(.pill(.danger))
+        }
+    }
+
+    @ViewBuilder private func attach(busy: Bool) -> some View {
+        Button(L("prompt.attach")) { store.attach(session) }
+            .buttonStyle(.pill)
+            .help(L("prompt.attach_help"))
+        if busy { ProgressView().controlSize(.small) }
     }
 
     private func decide(_ decision: ApprovalDecision) {

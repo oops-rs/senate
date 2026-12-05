@@ -314,3 +314,30 @@ struct InactiveNote: View {
         }
     }
 }
+
+/// A pane of a split workspace: quietly framed, a hairline round a rounded
+/// rectangle, so the chrome recedes behind what it holds. Unframed it is
+/// the content as it is; the view tree is the same either way, so what it
+/// holds (a terminal's view) is never made again when the frame comes or
+/// goes.
+struct PaneCard: ViewModifier {
+    var framed = true
+
+    func body(content: Content) -> some View {
+        content
+            .clipShape(RoundedRectangle(cornerRadius: framed ? Theme.Radius.pane : 0))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.Radius.pane)
+                    .strokeBorder(Theme.outline, lineWidth: 0.75)
+                    .opacity(framed ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+extension View {
+    /// Framed as a pane of a split workspace (`PaneCard`).
+    func paneCard(_ framed: Bool = true) -> some View {
+        modifier(PaneCard(framed: framed))
+    }
+}

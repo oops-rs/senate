@@ -153,6 +153,13 @@ struct SenateCommands: Commands {
                 store.searchRequests += 1
             }
             .keyboardShortcut("f")
+            Button(L("quickjump.title")) {
+                store.showWindow()
+                store.quickJumpShown.toggle()
+            }
+            .keyboardShortcut("k")
+            Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
+                .keyboardShortcut("i", modifiers: [.command, .option])
             Divider()
         }
     }

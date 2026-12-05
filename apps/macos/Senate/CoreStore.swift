@@ -155,6 +155,15 @@ final class CoreStore {
     /// Whether changing `showInDock` changes the running app (not for the
     /// tests' stores).
     @ObservationIgnored private var applyDock = false
+    /// The window's inspector (its right column), shown or not;
+    /// remembered. Unset, it starts open on a screen wide enough for three
+    /// columns.
+    var inspectorShown = true {
+        didSet { defaults.set(inspectorShown, forKey: Self.inspectorKey) }
+    }
+    private static let inspectorKey = "inspectorShown"
+    /// The Quick Jump palette (⌘K) is open.
+    var quickJumpShown = false
     /// Asks the sidebar to open its search (the View menu's Find).
     var searchRequests = 0
     /// Asks the sidebar to focus the Committees list (⌘3).
@@ -207,6 +216,9 @@ final class CoreStore {
         showInDock = Dock.showsInDock(defaults)
         applyDock = notifications
         folded = Set(defaults.stringArray(forKey: Self.foldedKey) ?? [])
+        inspectorShown = defaults.object(forKey: Self.inspectorKey) != nil
+            ? defaults.bool(forKey: Self.inspectorKey)
+            : (NSScreen.main?.visibleFrame.width ?? 0) >= 1440
         history.store = self
         threads.store = self
         links.store = self
@@ -1138,6 +1150,43 @@ final class CoreStore {
         await run("session:\(session.label)") { core in
             try await core.resumeSession(label: session.label)
         }
+    }
+
+    /// The launch profiles the daemon's machine has (none when it cannot say).
+    func launchProfiles() async -> [LaunchProfileView] {
+        guard let core else { return [] }
+        return (try? await core.launchProfiles()) ?? []
+    }
+
+    /// Start a hosted session on `committee` in `cwd`, as the person: with a
+    /// launch profile or a runtime, an optional alias and first prompt. Nil
+    /// when it did not start (`actionError` says why).
+    func spawnSession(
+        committee: String, profile: String?, runtime: String?, cwd: String, alias: String?, prompt: String?
+    ) async -> SpawnedSession? {
+        var spawned: SpawnedSession?
+        _ = await run("spawn:\(committee)") { core in
+            spawned = try await core.spawnSession(
+                committee: committee, profile: profile, runtime: runtime, cwd: cwd, alias: alias, prompt: prompt)
+        }
+        if let warning = spawned?.modelWarning { actionError = warning }
+        return spawned
+    }
+
+    /// Open a session just started once this machine lists it (the daemon
+    /// publishes its sessions a moment after it starts one; ten seconds at
+    /// most).
+    func openWhenListed(_ sessionId: String) async {
+        for _ in 0..<100 where session(sessionId) == nil {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        if session(sessionId) != nil { place = .session(sessionId) }
+    }
+
+    /// Every directory a session on this machine runs in, for choosing
+    /// where a new one starts.
+    var sessionDirectories: [String] {
+        Array(Set(state.sessions.map(\.dir))).sorted()
     }
 
     private func runInTerminal(_ command: (any AppCoreProtocol) throws -> TerminalCommand) {
