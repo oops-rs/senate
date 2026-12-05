@@ -74,7 +74,15 @@ use serde::Deserialize;
 
 /// The sections this crate reads; anything else in [`ServerConfig::extra`]
 /// belongs to someone else.
-pub const KNOWN_SECTIONS: [&str; 5] = ["model", "secretary", "speaker", "work", "chat_gateway"];
+pub const KNOWN_SECTIONS: [&str; 7] = [
+    "model",
+    "secretary",
+    "speaker",
+    "work",
+    "chat_gateway",
+    "a2a_senators",
+    "acp_senators",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum SenatedConfigError {
@@ -94,6 +102,8 @@ pub enum SenatedConfigError {
     WorkWithoutSpeaker,
     #[error("{0}")]
     Secretary(String),
+    #[error("managed senators: {0}")]
+    Managed(String),
     #[error("reading {path}: {source}")]
     Read {
         path: PathBuf,
@@ -153,6 +163,7 @@ impl WorkSection {
 /// [`secretary_dir`]).
 #[derive(Clone)]
 pub struct SenatedConfig {
+    pub managed: senate_bridge::managed::Config,
     pub server: ServerConfig,
     /// `[speaker]` (or `[secretary]`), read for compatibility as if it were
     /// `secretary.toml`; `None` when neither is there. It also configures
@@ -162,10 +173,52 @@ pub struct SenatedConfig {
     pub work: Option<WorkSection>,
 }
 
+/// The regular Senate routes authorize every seat operation as its owner.
+pub(crate) fn seat_owner(
+    seat: &senate_bridge::managed::Seat,
+    roster: &senate_core::RosterConfig,
+) -> Result<senate_core::Name, String> {
+    if roster
+        .principals
+        .iter()
+        .any(|p| &p.handle == seat.name.name())
+    {
+        return Err(format!("{} is already a principal", seat.name));
+    }
+    let owner = roster
+        .agents
+        .iter()
+        .find(|agent| agent.name == seat.name)
+        .and_then(|agent| agent.owner.as_ref())
+        .or(match roster.principals.as_slice() {
+            [only] => Some(&only.handle),
+            _ => None,
+        })
+        .ok_or_else(|| format!("declare the owner of {} in roster.agents", seat.name))?;
+    let principal = roster
+        .principals
+        .iter()
+        .find(|p| &p.handle == owner)
+        .ok_or_else(|| format!("the owner of {} is missing from the roster", seat.name))?;
+    if principal
+        .committees
+        .as_ref()
+        .is_some_and(|allowed| !allowed.contains(&seat.committee))
+    {
+        return Err(format!(
+            "{} cannot sit in {} under owner {owner}",
+            seat.name, seat.committee
+        ));
+    }
+    Ok(owner.clone())
+}
+
 impl SenatedConfig {
     /// Read, parse and validate a config file.
     pub fn load(path: &Path) -> Result<Self, SenatedConfigError> {
-        Self::from_server(ServerConfig::load(path)?)
+        let mut config = Self::from_server(ServerConfig::load(path)?)?;
+        config.managed.resolve_paths(path);
+        Ok(config)
     }
 
     /// Parse and validate config text.
@@ -227,7 +280,21 @@ impl SenatedConfig {
         if work.is_some() && speaker.is_none() && !server.extra.contains_key("model") {
             return Err(SenatedConfigError::WorkWithoutSpeaker);
         }
+        let managed: senate_bridge::managed::Config = toml::Value::Table(server.extra.clone())
+            .try_into()
+            .map_err(|source| SenatedConfigError::Section {
+                section: "managed senators",
+                source,
+            })?;
+        managed.validate().map_err(SenatedConfigError::Managed)?;
+        // An embedding may supply its roster when assembling the server.
+        if !server.roster.principals.is_empty() {
+            for seat in managed.seats() {
+                seat_owner(seat, &server.roster).map_err(SenatedConfigError::Managed)?;
+            }
+        }
         Ok(Self {
+            managed,
             server,
             speaker,
             work,

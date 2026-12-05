@@ -373,3 +373,55 @@ Templates accept `{{event}}`, `{{repo}}`, `{{title}}`, `{{url}}`, `{{ref}}`,
 `{{actor}}`, `{{summary}}` and `{{raw}}`. Summary falls back to a bounded
 JSON excerpt. Payload strings are inserted once as text. Rendered messages are capped at 16 KiB. Only the administrator’s
 configuration selects the destination, message kind and template.
+
+### Managed senators
+
+Add these top-level arrays to the machine's `senate.toml` or the hosting
+server's `senated.toml`. The daemon reads them at startup. Each enabled name
+must be unique across both arrays. On a server with several principals, assign
+the seat's owner in `roster.agents`, for example
+`agents = [{ name = "build-helper", owner = "alice" }]` under `[roster]`.
+
+```toml
+[[a2a_senators]]
+name = "ci"
+committee = "builds"
+url = "https://ci.example.org/a2a"
+token_file = "secrets/ci-token"
+reconnect_backoff_secs = 2
+
+[[acp_senators]]
+name = "build-helper"
+committee = "builds"
+command = "goose"
+args = []
+cwd = "build-workspace"
+env = { LOG_LEVEL = "info" }
+env_passthrough = ["GOOSE_API_KEY"]
+duty = "Explain CI failures"
+enabled = true
+```
+
+For A2A, a base URL ending in `/` or a card URL ending in `.json` enables
+discovery. Other paths identify a direct JSON-RPC endpoint and default to
+polling. Set `streaming = true` to use SSE on a direct endpoint, or `false`
+to force polling on any endpoint. Choose either
+`token_env` or `token_file` for a bearer credential. The daemon rereads it on
+reconnect. Relative file and working-directory paths resolve beside the config.
+
+For ACP, `command` accepts an executable or a built-in preset such as
+`goose`, `opencode` or `gemini`. The daemon appends `args` to the preset's
+arguments. An omitted working directory gets a per-seat directory under
+`managed/` in the machine home or server data directory. Children receive
+the executable search path, Windows system root where present, and the
+variables explicitly configured for the seat. The ACP client uses its
+read-only workspace policy and declines interactive permission prompts.
+The executable itself runs with the daemon's OS account.
+
+Use `senate status` or `senate setup doctor` to see the last error and restart
+count. The default retry delay is two seconds, doubling to sixty seconds.
+Set `enabled = false` to skip a seat at the next daemon startup.
+
+Discovery seats check the card every 30 seconds. Direct endpoints receive a
+read-only `GetTask` liveness check for a fresh ID. A valid task-not-found or
+method-not-found response confirms that the endpoint is answering.

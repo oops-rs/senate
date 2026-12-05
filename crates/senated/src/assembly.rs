@@ -57,6 +57,8 @@ pub enum AssemblyError {
     SurfaceWithoutSpeaker,
     #[error("[chat_gateway]: {0:#}")]
     GatewayConfig(#[source] anyhow::Error),
+    #[error("managed senators: {0}")]
+    Managed(String),
     #[error("a gateway's surface can be mounted only once")]
     GatewayMountedTwice,
     /// The roster's `speaker` names the built-in session, and no complete
@@ -376,6 +378,20 @@ impl Assembly {
         // works the desk.
         let mut server =
             Server::builder(config.server.clone(), store).built_in_session(session.clone());
+        let mut seats = Vec::new();
+        for entry in config.managed.enabled() {
+            let seat = entry.seat();
+            let owner =
+                crate::config::seat_owner(seat, &roster_config).map_err(AssemblyError::Managed)?;
+            if session.as_ref() == Some(&seat.name) {
+                return Err(AssemblyError::Managed(format!(
+                    "{} is the built-in session",
+                    seat.name
+                )));
+            }
+            server = server.managed_owner(owner.clone());
+            seats.push((entry, owner));
+        }
         if let Some(auth) = auth {
             server = server.auth(auth);
         }
@@ -446,6 +462,32 @@ impl Assembly {
         if let Some(adapter) = adapter {
             all.push(Arc::new(adapter.remote.gateway.clone()));
             all.push(Arc::new(adapter));
+        }
+        for (entry, owner) in seats {
+            let transport = running
+                .seat_transports
+                .get(&owner)
+                .cloned()
+                .ok_or_else(|| AssemblyError::Managed("missing seat transport".into()))?;
+            let api = senate_bridge::client::ApiClient::with_local_transport(
+                &running.base_url(),
+                Arc::new(move |request| {
+                    let transport = transport.clone();
+                    Box::pin(async move { transport.send(request).await })
+                }),
+            )
+            .map_err(|e| AssemblyError::Managed(e.to_string()))?;
+            let health = running.managed.clone();
+            let name = format!("managed-{}", entry.seat().name);
+            let data_dir = config.server.data_dir.clone();
+            all.push(Arc::new(crate::component_fn(&name, move |ctx| {
+                let data_dir = data_dir.clone();
+                let (entry, api, health) = (entry.clone(), api.clone(), health.clone());
+                async move {
+                    entry.supervise(api, health, &data_dir, ctx.shutdown).await;
+                    Ok(())
+                }
+            })));
         }
         all.extend(components);
         let names: Vec<String> = all.iter().map(|c| c.name().to_owned()).collect();

@@ -86,6 +86,8 @@ pub struct SeatConfig {
     pub committees: Vec<CommitteeId>,
     /// Its duty; `None` derives one from the Agent Card.
     pub duty: Option<String>,
+    /// Initial and maximum retry delays for the committee stream.
+    pub stream_backoff: (Duration, Duration),
     pub heartbeat: Duration,
     /// Least time between two progress statuses in one thread.
     pub status_debounce: Duration,
@@ -102,6 +104,7 @@ impl SeatConfig {
             senator,
             committees,
             duty: None,
+            stream_backoff: (Duration::from_secs(1), MAX_BACKOFF),
             heartbeat: Duration::from_secs(30),
             status_debounce: Duration::from_secs(3),
             turn_timeout: Duration::from_secs(600),
@@ -204,9 +207,30 @@ struct Worker {
     cancel: CancellationToken,
 }
 
+/// A local runtime that accepts a Senate turn and returns a single text reply.
+/// The seat owns delivery, triage, cursors and thread routing for either runtime.
+#[async_trait::async_trait]
+pub trait TextAgent: Send + Sync {
+    async fn prompt(&self, text: String) -> anyhow::Result<String>;
+}
+
+enum Agent {
+    Remote(Box<A2aClient>),
+    Text(Arc<dyn TextAgent>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Connecting,
+    Online,
+    Disconnected,
+    AgentFailed,
+}
+
 struct Inner {
     api: Arc<dyn SenateApi>,
-    a2a: A2aClient,
+    agent: Agent,
+    connection: Option<tokio::sync::watch::Sender<Connection>>,
     config: SeatConfig,
     me: Address,
     people: People,
@@ -220,7 +244,8 @@ struct Inner {
 /// An A2A agent seated as a senator.
 pub struct A2aSenator {
     api: Arc<dyn SenateApi>,
-    a2a: A2aClient,
+    agent: Agent,
+    connection: Option<tokio::sync::watch::Sender<Connection>>,
     config: SeatConfig,
     threads: Threads,
 }
@@ -229,10 +254,34 @@ impl A2aSenator {
     pub fn new(api: Arc<dyn SenateApi>, a2a: A2aClient, config: SeatConfig) -> Self {
         Self {
             api,
-            a2a,
+            agent: Agent::Remote(Box::new(a2a)),
+            connection: None,
             config,
             threads: Threads::default(),
         }
+    }
+
+    pub fn with_text_agent(
+        api: Arc<dyn SenateApi>,
+        agent: Arc<dyn TextAgent>,
+        config: SeatConfig,
+    ) -> Self {
+        Self {
+            api,
+            agent: Agent::Text(agent),
+            config,
+            threads: Threads::default(),
+            connection: None,
+        }
+    }
+
+    /// Observe a single committee seat without polling the presence log.
+    pub fn observe_connection(
+        mut self,
+        connection: tokio::sync::watch::Sender<Connection>,
+    ) -> Self {
+        self.connection = Some(connection);
+        self
     }
 
     /// The thread ↔ A2A mapping, live while the senator runs.
@@ -244,7 +293,10 @@ impl A2aSenator {
     pub fn duty(&self) -> Option<String> {
         match &self.config.duty {
             Some(duty) => Some(senate_core::duty::normalize(duty)),
-            None => self.a2a.card().and_then(from_card),
+            None => match &self.agent {
+                Agent::Remote(client) => client.card().and_then(from_card),
+                Agent::Text(_) => None,
+            },
         }
         .filter(|d| !d.is_empty())
         .map(|d| truncate(&d, senate_core::duty::MAX_DUTY_CHARS))
@@ -256,7 +308,10 @@ impl A2aSenator {
         if self.config.committees.is_empty() {
             bail!("an A2A senator needs at least one committee");
         }
-        let me = self.api.me().await?;
+        let me = tokio::select! {
+            result = self.api.me() => result?,
+            () = shutdown.cancelled() => return Ok(()),
+        };
         if me.people.is_person(&self.config.senator) {
             bail!(
                 "{} is a person in this Senate; an A2A agent sits as an agent of its own",
@@ -270,7 +325,8 @@ impl A2aSenator {
             triaged: me.triaged,
             turns: Semaphore::new(self.config.max_concurrent_turns.max(1)),
             api: self.api,
-            a2a: self.a2a,
+            agent: self.agent,
+            connection: self.connection,
             config: self.config,
             threads: self.threads,
             workers: Mutex::new(BTreeMap::new()),
@@ -278,7 +334,10 @@ impl A2aSenator {
         });
         let mut follows = JoinSet::new();
         for committee in inner.config.committees.clone() {
-            let start = inner.seat(&committee, duty.as_deref()).await?;
+            let start = tokio::select! {
+                result = inner.seat(&committee, duty.as_deref()) => result?,
+                () = shutdown.cancelled() => break,
+            };
             follows.spawn(follow(inner.clone(), committee, start, shutdown.clone()));
         }
         shutdown.cancelled().await;
@@ -527,11 +586,18 @@ impl Inner {
         if event.thread.is_none() {
             started.title = Some(title_of(&event.body));
         }
-        started.phase = Some("sent to the A2A agent".to_owned());
+        started.phase = Some(
+            match self.agent {
+                Agent::Remote(_) => "sent to the A2A agent",
+                Agent::Text(_) => "sent to the local agent",
+            }
+            .to_owned(),
+        );
         self.status(key, started).await;
 
         let message = self.message(&thread, &event);
         let mut progress = Progress::new(self.config.status_debounce);
+        let mut disconnected = false;
         let outcome = tokio::select! {
             () = cancel.cancelled() => Outcome::Stopped,
             result = tokio::time::timeout(
@@ -539,12 +605,25 @@ impl Inner {
                 self.exchange(key, message, &attribution, &mut progress),
             ) => match result {
                 Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) if self.connection.is_some() && matches!(self.agent, Agent::Remote(_)) => {
+                    // A valid RPC rejection leaves the transport available to other turns.
+                    // The peer's error body can echo request headers; publish only its code.
+                    if let Some(reply) = error.downcast_ref::<crate::protocol::RpcError>() {
+                        Outcome::Error(format!("A2A request rejected (code {})", reply.code))
+                    } else {
+                        disconnected = true;
+                        Outcome::Error("A2A exchange failed".into())
+                    }
+                }
                 Ok(Err(error)) => Outcome::Error(format!("{error:#}")),
                 Err(_) => Outcome::TimedOut,
             },
         };
         self.report(key, &thread, &attribution, progress.task_id, outcome)
             .await;
+        if disconnected && let Some(connection) = &self.connection {
+            connection.send_replace(Connection::AgentFailed);
+        }
     }
 
     fn message(&self, thread: &A2aThread, event: &Event) -> Message {
@@ -581,15 +660,21 @@ impl Inner {
         attribution: &Attribution,
         progress: &mut Progress,
     ) -> anyhow::Result<Outcome> {
-        if self.a2a.supports_streaming() {
-            let mut updates = self.a2a.stream(message, Some(attribution)).await?;
+        let client = match &self.agent {
+            Agent::Text(agent) => {
+                return agent.prompt(message.text()).await.map(Outcome::Completed);
+            }
+            Agent::Remote(client) => client,
+        };
+        if client.supports_streaming() {
+            let mut updates = client.stream(message, Some(attribution)).await?;
             while let Some(update) = updates.next().await {
                 if let Some(outcome) = self.absorb(key, update?, progress).await {
                     return Ok(outcome);
                 }
             }
         } else {
-            let sent = self.a2a.send(message, Some(attribution)).await?;
+            let sent = client.send(message, Some(attribution)).await?;
             let update = match sent {
                 Sent::Task(task) => Update::Task(task),
                 Sent::Message(message) => Update::Message(message),
@@ -605,7 +690,7 @@ impl Inner {
         };
         loop {
             tokio::time::sleep(self.config.poll_interval).await;
-            let task = self.a2a.get_task(&task_id, Some(attribution)).await?;
+            let task = client.get_task(&task_id, Some(attribution)).await?;
             if let Some(outcome) = self.absorb(key, Update::Task(task), progress).await {
                 return Ok(outcome);
             }
@@ -739,10 +824,10 @@ impl Inner {
                 return;
             }
             Outcome::Stopped => {
-                if let Some(task) = &task_id {
+                if let (Some(task), Agent::Remote(client)) = (&task_id, &self.agent) {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(5),
-                        self.a2a.cancel_task(task, Some(attribution)),
+                        client.cancel_task(task, Some(attribution)),
                     )
                     .await;
                 }
@@ -750,7 +835,7 @@ impl Inner {
                     return;
                 }
                 let body =
-                    "The A2A senator stopped before the agent finished. Ask again once it is back.";
+                    "The senator stopped before the agent finished. Ask again once it is back.";
                 self.answer(key, &asker, body.to_owned()).await;
                 return;
             }
@@ -783,10 +868,10 @@ impl Inner {
                 self.answer(key, &asker, body).await;
             }
             Outcome::TimedOut => {
-                if let Some(task) = &task_id {
+                if let (Some(task), Agent::Remote(client)) = (&task_id, &self.agent) {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(5),
-                        self.a2a.cancel_task(task, Some(attribution)),
+                        client.cancel_task(task, Some(attribution)),
                     )
                     .await;
                 }
@@ -824,7 +909,9 @@ impl Inner {
         )
         .to(asker.clone())
         .in_thread(key.root);
-        if let Some(current) = self.threads.get(key) {
+        if matches!(self.agent, Agent::Remote(_))
+            && let Some(current) = self.threads.get(key)
+        {
             answer = answer.with_meta(A2A_META_KEY, json!(current.persisted()));
         }
         self.post(answer).await;
@@ -933,7 +1020,8 @@ async fn follow(
     shutdown: CancellationToken,
 ) {
     let mut held: BTreeMap<Seq, (Event, Instant)> = BTreeMap::new();
-    let mut backoff = Duration::from_secs(1);
+    let (initial_backoff, max_backoff) = inner.config.stream_backoff;
+    let mut backoff = initial_backoff;
     let mut beat = tokio::time::interval(inner.config.heartbeat);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut saved = after;
@@ -944,7 +1032,10 @@ async fn follow(
         };
         match stream {
             Ok(mut stream) => {
-                backoff = Duration::from_secs(1);
+                if let Some(connection) = &inner.connection {
+                    connection.send_replace(Connection::Online);
+                }
+
                 let mut deadline = Instant::now() + KEEPALIVE;
                 loop {
                     tokio::select! {
@@ -960,8 +1051,9 @@ async fn follow(
                             }
                         }
                         item = stream.next() => match item {
-                            Some(Ok(StreamItem::Ping)) => deadline = Instant::now() + KEEPALIVE,
+                            Some(Ok(StreamItem::Ping)) => { backoff = initial_backoff; deadline = Instant::now() + KEEPALIVE; },
                             Some(Ok(StreamItem::Event(event))) => {
+                                backoff = initial_backoff;
                                 deadline = Instant::now() + KEEPALIVE;
                                 if event.seq <= after {
                                     continue;
@@ -980,11 +1072,14 @@ async fn follow(
             }
             Err(error) => tracing::warn!(%committee, "could not open the stream: {error:#}"),
         }
+        if let Some(connection) = &inner.connection {
+            connection.send_replace(Connection::Disconnected);
+        }
         tokio::select! {
             () = shutdown.cancelled() => break 'connect,
             () = tokio::time::sleep(backoff) => {}
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
     if saved != after
         && let Err(error) = inner

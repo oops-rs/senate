@@ -256,6 +256,28 @@ impl A2aClient {
         Ok(client)
     }
 
+    /// Check liveness without sending a user message. A direct message-only
+    /// endpoint may reject GetTask with JSON-RPC method-not-found.
+    pub async fn check_liveness(&self, target: &Target) -> anyhow::Result<()> {
+        match target {
+            Target::Card(base) => {
+                self.fetch_card(&Target::card_url(base)?).await?;
+            }
+            Target::Endpoint { .. } => {
+                let id = senate_core::EventId::new().to_string();
+                if let Err(error) = self.get_task(&id, None).await {
+                    let answered = error
+                        .downcast_ref::<crate::protocol::RpcError>()
+                        .is_some_and(|reply| matches!(reply.code, -32001 | -32601));
+                    if !answered {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn fetch_card(&self, url: &Url) -> anyhow::Result<AgentCard> {
         let mut request = OutboundRequest {
             purpose: Purpose::AgentCard,

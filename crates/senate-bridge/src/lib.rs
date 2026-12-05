@@ -94,6 +94,7 @@ mod linux_scope;
 pub mod local;
 #[cfg(target_os = "macos")]
 mod mac_scope;
+pub mod managed;
 pub mod mcp;
 pub mod notify;
 pub mod parent;

@@ -75,6 +75,7 @@ impl Server {
             simulator: None,
             observe: None,
             local_person: None,
+            managed_owners: Default::default(),
         }
     }
 }
@@ -98,9 +99,16 @@ pub struct ServerBuilder {
     simulator: Option<Arc<dyn ChatSimulator>>,
     observe: Option<Arc<senate_observe::Registry>>,
     local_person: Option<senate_core::Name>,
+    managed_owners: std::collections::BTreeSet<senate_core::Name>,
 }
 
 impl ServerBuilder {
+    /// Prepare private transports for configured seat owners only.
+    pub fn managed_owner(mut self, owner: senate_core::Name) -> Self {
+        self.managed_owners.insert(owner);
+        self
+    }
+
     /// Permit this persona on the in-memory router only.
     pub fn local_person(mut self, person: senate_core::Name) -> Self {
         self.local_person = Some(person);
@@ -185,6 +193,7 @@ impl ServerBuilder {
             simulator,
             observe,
             local_person,
+            managed_owners,
         } = self;
         config.validate_intervals()?;
         let auth: Arc<dyn Authenticate> = match auth {
@@ -321,7 +330,9 @@ impl ServerBuilder {
                 .inspect_err(|_| supervisor.stop(None))?,
         );
         let scheduler = triggers.start().await;
+        let managed = senate_core::managed::Health::default();
         let mut app = http::router(AppState {
+            managed: managed.clone(),
             cards: observe.clone(),
             triggers,
             machine: local_person.is_some(),
@@ -334,6 +345,17 @@ impl ServerBuilder {
             triaged,
             simulator,
         });
+        let seat_transports = managed_owners
+            .into_iter()
+            .map(|owner| {
+                let transport = LocalBridge {
+                    app: app
+                        .clone()
+                        .layer(axum::Extension(http::ManagedOwner(owner.clone()))),
+                };
+                (owner, transport)
+            })
+            .collect();
         let local_bridge = local_person.map(|person| LocalBridge {
             app: app
                 .clone()
@@ -367,6 +389,8 @@ impl ServerBuilder {
         tracing::info!(%local_addr, "senate server listening");
 
         Ok(Running {
+            managed,
+            seat_transports,
             scheduler,
             local_bridge,
             hub,
@@ -523,6 +547,8 @@ async fn serve_embedded_http(
 /// A started server. Dropping it stops the server without waiting; prefer
 /// [`Running::shutdown`].
 pub struct Running {
+    pub managed: senate_core::managed::Health,
+    pub seat_transports: std::collections::BTreeMap<senate_core::Name, LocalBridge>,
     scheduler: Option<JoinHandle<()>>,
     pub local_bridge: Option<LocalBridge>,
     pub hub: Arc<ServerHub>,

@@ -242,6 +242,10 @@ impl Machine {
         brain: Option<Arc<dyn senate_speaker::Brain>>,
         fixture: bool,
     ) -> Result<Self, MachineError> {
+        config
+            .managed
+            .validate_machine(&config.person)
+            .map_err(MachineError::Invalid)?;
         config.triggers.resolve_secret_files(&paths.config());
         hosted.validate(&config).map_err(MachineError::Invalid)?;
         // Before anything is hosted or spawned: a socket path that cannot
@@ -853,6 +857,7 @@ fn senate_config(plan: &Plan, machine: &BridgeConfig) -> Result<SenatedConfig, M
         source,
     })?;
     Ok(SenatedConfig {
+        managed: Default::default(),
         server,
         speaker: None,
         work: None,

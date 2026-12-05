@@ -3563,6 +3563,8 @@ pub struct WorktreeInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_senators: Vec<senate_core::managed::Status>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub managed_worktrees: std::collections::BTreeMap<String, WorktreeInfo>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

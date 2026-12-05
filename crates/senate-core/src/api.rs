@@ -685,6 +685,8 @@ pub struct RemoveAlias {
 /// `GET /v1/me`: who the token is, and which Senate answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Me {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_senators: Vec<crate::managed::Status>,
     /// The authenticated person.
     pub person: Name,
     /// This Senate's name (`senate` when its configuration gives none; a
@@ -951,6 +953,7 @@ mod tests {
         );
 
         let me = Me {
+            managed_senators: vec![],
             person: Name::new("wendell").unwrap(),
             senate: Name::new("north-desk").unwrap(),
             parent: Some("acme".parse().unwrap()),

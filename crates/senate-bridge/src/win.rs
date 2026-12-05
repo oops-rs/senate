@@ -877,6 +877,59 @@ impl JobObject {
         self.assign_process_handle(process.0)
     }
 
+    /// The child was created suspended and cannot launch descendants until its
+    /// job membership is established. Its process handle is held by the caller.
+    pub(crate) fn admit_suspended(&self, pid: u32) -> io::Result<()> {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SUSPEND_RESUME,
+        };
+        self.assign_pid(pid)?;
+        // SAFETY: the snapshot call takes only scalar arguments.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = Owned(snapshot);
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the handle is live and the sized entry is writable.
+        let mut more = unsafe { Thread32First(snapshot.0, &mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: the thread handle is checked and held while verifying its owner.
+                let thread = unsafe {
+                    OpenThread(
+                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
+                        0,
+                        entry.th32ThreadID,
+                    )
+                };
+                if thread.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let thread = Owned(thread);
+                // SAFETY: both calls use the live thread handle and its granted rights.
+                if unsafe { GetProcessIdOfThread(thread.0) } == pid {
+                    if unsafe { ResumeThread(thread.0) } == u32::MAX {
+                        return Err(io::Error::last_os_error());
+                    }
+                    return Ok(());
+                }
+            }
+            // SAFETY: same live snapshot and writable entry.
+            more = unsafe { Thread32Next(snapshot.0, &mut entry) } != 0;
+        }
+        Err(io::Error::other(
+            "the suspended ACP process has no initial thread",
+        ))
+    }
+
     /// Check whether an open process handle (`PROCESS_QUERY_LIMITED_INFORMATION`)
     /// belongs to this Job Object (including via nested jobs).
     pub(crate) fn contains_process_handle(&self, process: RawHandle) -> io::Result<bool> {

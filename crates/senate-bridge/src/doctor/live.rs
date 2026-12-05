@@ -378,6 +378,17 @@ pub fn live(live: &Live, l: Locale) -> Vec<Check> {
     }
     match &live.daemon {
         Ok(status) => {
+            for seat in &status.managed_senators {
+                let id = format!("managed.{}", seat.name);
+                let message = seat.describe(l);
+                checks.push(match seat.state {
+                    senate_core::managed::State::Online => Check::ok(id, message),
+                    senate_core::managed::State::Reconnecting => {
+                        Check::warn(id, message, None::<String>)
+                    }
+                    senate_core::managed::State::Error => Check::fail(id, message, None::<String>),
+                });
+            }
             checks.push(Check::ok(
                 "daemon",
                 l.pick(

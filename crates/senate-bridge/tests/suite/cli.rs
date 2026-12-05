@@ -1759,3 +1759,26 @@ cron = "* 79 * * *"
         .is_err()
     );
 }
+
+#[test]
+fn setup_doctor_identifies_an_invalid_managed_command() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = senate_bridge::Paths::new(dir.path().join("senate"));
+    paths.ensure_home().unwrap();
+    std::fs::write(paths.config(), "person='alice'\nlocale='en'\n[local]\n[[acp_senators]]\nname='helper'\ncommittee='ops'\ncommand=' '\n").unwrap();
+    let output = bridge(dir.path(), paths.home())
+        .args(["setup", "doctor", "--json"])
+        .env("PATH", dir.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["id"] == "config"
+                && check.to_string().contains("acp_senators helper: command"))
+    );
+}

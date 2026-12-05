@@ -213,6 +213,22 @@ pub(crate) struct Scope {
 }
 
 #[cfg(windows)]
+// These stdio agents run inside this daemon and have no terminal-host record.
+static MANAGED_JOBS: std::sync::Mutex<Vec<std::sync::Weak<JobObject>>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+pub(crate) fn managed_job() -> io::Result<Arc<JobObject>> {
+    let job = Arc::new(JobObject::create(true)?);
+    let mut active = MANAGED_JOBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    active.retain(|job| job.strong_count() > 0);
+    active.push(Arc::downgrade(&job));
+    Ok(job)
+}
+
+#[cfg(windows)]
 impl Scope {
     /// Start a Windows scope tracker for `home`, adopting any surviving named
     /// host Job Objects currently recorded under `home`.
@@ -302,13 +318,20 @@ impl Scope {
     /// Whether `pid` is contained in any active hosted Job Object.
     pub(crate) fn contains_process(&self, pid: u32) -> io::Result<bool> {
         self.sync_running_hosts();
-        let jobs: Vec<Arc<JobObject>> = self
+        let mut jobs: Vec<Arc<JobObject>> = self
             .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
+        jobs.extend(
+            MANAGED_JOBS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter_map(std::sync::Weak::upgrade),
+        );
         win::any_job_contains_pid(jobs.iter().map(Arc::as_ref), pid)
     }
 }

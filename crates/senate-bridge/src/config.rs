@@ -143,6 +143,8 @@ use crate::session::Runtime;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeConfig {
+    #[serde(flatten)]
+    pub managed: crate::managed::Config,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<WorktreesConfig>,
     #[serde(flatten)]
@@ -978,6 +980,7 @@ impl BridgeConfig {
             agent: AgentDefaults::default(),
             desk: DeskConfig::default(),
             security: SecurityConfig::default(),
+            managed: Default::default(),
             triggers: Default::default(),
             profiles: BTreeMap::new(),
             uplink: None,
@@ -1043,6 +1046,13 @@ impl BridgeConfig {
             path: path.to_path_buf(),
             source,
         })?;
+        config
+            .managed
+            .validate_machine(&config.person)
+            .map_err(|message| ConfigError::Invalid {
+                path: path.to_owned(),
+                message,
+            })?;
         config
             .triggers
             .validate(config.locale)

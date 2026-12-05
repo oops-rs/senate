@@ -115,3 +115,28 @@ Type one-time confirmation or `/deny` to grant or block permission requests inte
 A chair can pass `{"action":"spawn","runtime":"codex","committee":"ledger","cwd":"/projects/ledger","worktree":"review"}` to the MCP `spawn` tool. The reply includes `worktree_path` and `branch`. Pass `base` to select a starting ref and `branch` to select an unused branch name. Use the same attempt ID and arguments to retrieve the same launch receipt after a lost reply.
 
 The daemon checks the caller's committee authority and the repository's canonical Git common directory. A hosted chair or secretary can use the repository recorded at its person-authorized launch. Same-repository workers inherit that provenance. An operator can add absolute repository paths under `[worktrees] trusted_repos` for other repositories and older sessions. MCP stop preserves the worker's checkout for restore.
+
+### Managed senators
+
+An operator can seat an external service or local ACP agent for the lifetime of
+`senated`. Address its configured name directly, for example
+`senator::build-monitor`. Questions and replies stay in their Senate thread.
+
+```toml
+[[a2a_senators]]
+name = "build-monitor"
+committee = "builds"
+url = "https://ci.example.org/agent/"
+token_env = "BUILD_MONITOR_TOKEN"
+
+[[acp_senators]]
+name = "build-helper"
+committee = "builds"
+command = "goose"
+duty = "Explain build results"
+```
+
+An ACP seat uses one session on its committee and processes one turn at a time.
+A restart starts a fresh ACP conversation. A2A seats retain the existing
+driver's thread-to-task mapping. See [setup](setup.md#managed-senators) for
+credential sources, launch options and health reporting.

@@ -528,6 +528,8 @@ impl HookDrops {
 }
 
 pub(crate) struct Shared {
+    managed_health: senate_core::managed::Health,
+    server_managed: Mutex<Vec<senate_core::managed::Status>>,
     scope_fixture: bool,
     #[cfg(target_os = "macos")]
     protected_hosting: bool,
@@ -948,10 +950,15 @@ async fn start_bridge(
     let _ = observe_consent;
     let DaemonOptions {
         paths,
-        config,
+        mut config,
         timing,
         desktop,
     } = options;
+    config
+        .managed
+        .validate_machine(&config.person)
+        .map_err(anyhow::Error::msg)?;
+    config.managed.resolve_paths(&paths.config());
     if local.is_none() {
         config.validate().map_err(anyhow::Error::msg)?;
     }
@@ -1163,6 +1170,21 @@ async fn start_bridge(
         }));
     }
     for shared in front.senates() {
+        for entry in shared.config.managed.enabled() {
+            let api = shared.api.clone();
+            let health = shared.managed_health.clone();
+            let data_dir = shared.home.clone();
+            let mut shutdown = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let stop = senate_a2a::CancellationToken::new();
+                let run = entry.supervise(api, health, &data_dir, stop.clone());
+                tokio::pin!(run);
+                tokio::select! {
+                    () = &mut run => {},
+                    _ = shutdown.changed() => { stop.cancel(); run.await; }
+                }
+            }));
+        }
         shared.sweep_once();
         tasks.push(tokio::spawn(supervise(shared.clone(), rx.clone())));
         tasks.push(tokio::spawn(batcher(shared.clone(), rx.clone())));
@@ -1262,6 +1284,8 @@ impl Shared {
         });
         let unsafe_ignore_execution_auth = config.effective_unsafe_ignore_execution_auth();
         Ok(Arc::new(Shared {
+            managed_health: Default::default(),
+            server_managed: Default::default(),
             scope_fixture: common.scope_fixture,
             #[cfg(target_os = "macos")]
             protected_hosting: common.protected_hosting,
@@ -1699,6 +1723,7 @@ impl Shared {
 
     /// Record the Senate `/v1/me` named: its path and its people.
     pub(crate) fn note_senate(&self, me: &senate_core::api::Me) {
+        lock(&self.server_managed).clone_from(&me.managed_senators);
         let mut people = me.people.clone();
         if people.handles().next().is_none() {
             // An older server names no people: the person is one.
@@ -4720,6 +4745,12 @@ impl Shared {
         }
         let person_guard_advisory = (!guard_parts.is_empty()).then(|| guard_parts.join(" "));
         Ok(StatusReply {
+            managed_senators: self
+                .managed_health
+                .snapshot()
+                .into_iter()
+                .chain(lock(&self.server_managed).iter().cloned())
+                .collect(),
             managed_worktrees: self.store.managed_worktrees().map_err(internal)?,
             descriptors: Some(crate::fd::snapshot()),
             person_guard_advisory,

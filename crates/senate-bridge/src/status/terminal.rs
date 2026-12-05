@@ -605,6 +605,7 @@ fn connection(
 
 fn problems(view: &StatusView, terminal: Terminal, out: &mut String) {
     let mut problems = String::new();
+    super::render_managed(view, &mut problems);
     render_secretary_problems(&view.secretary_problems, view.locale, &mut problems);
     for line in problems.lines() {
         if line.is_empty() {

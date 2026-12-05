@@ -195,5 +195,6 @@ pub(crate) mod testing {
     }
 }
 
+pub mod managed;
 pub mod trigger;
 pub mod worker;

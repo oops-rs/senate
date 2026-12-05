@@ -35,6 +35,7 @@ pub use terminal::{render_brief, render_terminal};
 /// Everything `status` prints.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusView {
+    pub managed_senators: Vec<senate_core::managed::Status>,
     pub aliases: Option<senate_core::alias::KnownAliases>,
     /// The daemon's pid, when it answered.
     pub daemon: Option<u32>,
@@ -117,6 +118,7 @@ impl StatusView {
     fn from_reply(reply: StatusReply, socket: PathBuf) -> Self {
         Self {
             aliases: None,
+            managed_senators: reply.managed_senators,
             daemon: Some(reply.pid),
             person_guard_advisory: reply.person_guard_advisory,
             socket,
@@ -190,6 +192,7 @@ pub async fn collect_for(
         .ok();
     }
     if let Some(c) = committee {
+        view.managed_senators.retain(|s| &s.committee == c);
         view.committees.retain(|s| &s.committee == c);
         view.sessions.retain(|s| s.committee() == Some(c));
         if let Some(roles) = &mut view.roles {
@@ -269,6 +272,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
         crate::daemon::approval_guard::user_presence_auth_notice(locale, user_presence_auth)
             .map(str::to_owned);
     let mut view = StatusView {
+        managed_senators: vec![],
         aliases: None,
         daemon: None,
         person_guard_advisory,
@@ -647,12 +651,27 @@ pub fn render_scope(
         ),
     };
     render_senate(view, now, full_ids, scope, &mut out);
+    render_managed(view, &mut out);
     render_secretary_problems(&view.secretary_problems, l, &mut out);
     out
 }
 
 /// The built-in session's broken configuration files: one line each, the
 /// file, the line and what is wrong. Nothing when none is.
+fn render_managed(view: &StatusView, out: &mut String) {
+    if view.managed_senators.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n{}",
+        view.locale.pick("托管参议员", "Managed senators")
+    );
+    for seat in &view.managed_senators {
+        let _ = writeln!(out, "  {}", seat.describe(view.locale));
+    }
+}
+
 fn render_secretary_problems(problems: &[SecretaryProblem], l: Locale, out: &mut String) {
     if problems.is_empty() {
         return;
@@ -1074,6 +1093,7 @@ mod tests {
             duty: None,
         };
         StatusView {
+            managed_senators: vec![],
             aliases: None,
             daemon: None,
             person_guard_advisory: None,

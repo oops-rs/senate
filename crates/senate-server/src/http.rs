@@ -43,6 +43,7 @@ pub(crate) use error::ApiFailure;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub managed: senate_core::managed::Health,
     pub(crate) cards: Option<Arc<senate_observe::Registry>>,
     pub(crate) triggers: Arc<crate::hub::triggers::Triggers>,
     pub(crate) machine: bool,
@@ -187,6 +188,10 @@ struct Person(Name);
 #[derive(Clone)]
 pub(crate) struct LocalPerson(pub Name);
 
+/// In-process agent seat. Authenticates its owner without granting machine-only routes.
+#[derive(Clone)]
+pub(crate) struct ManagedOwner(pub Name);
+
 impl FromRequestParts<AppState> for Person {
     type Rejection = ApiFailure;
 
@@ -196,6 +201,9 @@ impl FromRequestParts<AppState> for Person {
     ) -> Result<Self, Self::Rejection> {
         if let Some(person) = parts.extensions.get::<LocalPerson>() {
             return Ok(Person(person.0.clone()));
+        }
+        if let Some(owner) = parts.extensions.get::<ManagedOwner>() {
+            return Ok(Person(owner.0.clone()));
         }
         let refused = || {
             if state.machine {
@@ -584,6 +592,12 @@ async fn me(State(state): State<AppState>, person: Person) -> Result<Json<Me>, A
     let roster = state.hub.roster().await?;
     let office = roster.office();
     Ok(Json(Me {
+        managed_senators: state
+            .managed
+            .snapshot()
+            .into_iter()
+            .filter(|s| roster.can_read_committee(&person.0, &s.committee))
+            .collect(),
         agents: roster.agents_of(&person.0).into_iter().cloned().collect(),
         senate: state.hub.senate_name().clone(),
         parent: state.hub.parent(),

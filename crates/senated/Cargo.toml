@@ -45,6 +45,7 @@ name = "membership"
 required-features = ["testing"]
 
 [dev-dependencies]
+axum.workspace = true
 senate-observe-protocol.workspace = true
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
