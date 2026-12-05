@@ -96,9 +96,14 @@ enum Call {
         secret: String,
         name: Name,
     },
-    List {},
+    List {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        attention: bool,
+    },
     Watch {
         session: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report_views: bool,
     },
     Attach {
         session: String,
@@ -139,7 +144,7 @@ impl Call {
     /// The oldest protocol version with this call.
     fn version(&self) -> u8 {
         match self {
-            Self::Enroll { .. } | Self::List {} | Self::Watch { .. } | Self::Attach { .. } => {
+            Self::Enroll { .. } | Self::List { .. } | Self::Watch { .. } | Self::Attach { .. } => {
                 PAIRING
             }
             Self::App { .. }
@@ -168,6 +173,12 @@ pub enum AppStream {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Row {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_tier: Option<crate::ipc::AttentionTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chair: bool,
     pub session: String,
     pub label: String,
     pub alias: Option<String>,
@@ -1106,21 +1117,58 @@ impl Client {
     }
 
     pub async fn list(&self) -> anyhow::Result<Vec<Row>> {
-        match self.call(Call::List {}, false, HANDSHAKE).await?.1 {
+        match self
+            .call(Call::List { attention: false }, false, HANDSHAKE)
+            .await?
+            .1
+        {
             Reply::Rows { rows } => Ok(rows),
             _ => bail!("unexpected remote reply"),
         }
     }
 
-    pub async fn stream(
+    pub(crate) async fn watch_list(&self) -> anyhow::Result<Vec<Row>> {
+        match self
+            .call(Call::List { attention: true }, false, HANDSHAKE)
+            .await
+        {
+            Ok((_, Reply::Rows { rows })) => Ok(rows),
+            Ok(_) => bail!("unexpected remote reply"),
+            // Older hosts reject any unknown request field.
+            Err(_) => self.list().await,
+        }
+    }
+
+    pub(crate) async fn watch_screen(
         &self,
         session: String,
-        attach: bool,
-    ) -> anyhow::Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static> {
+    ) -> anyhow::Result<(RemoteStream, bool)> {
+        let request = Call::Watch {
+            session: session.clone(),
+            report_views: true,
+        };
+        match self.call(request, false, HANDSHAKE).await {
+            Ok((stream, Reply::Stream)) => Ok((stream, true)),
+            Ok(_) => bail!("unexpected remote reply"),
+            Err(e) if e.downcast_ref::<Refused>().is_some() => Err(e),
+            Err(_) => self
+                .stream(session, false)
+                .await
+                .map(|stream| (stream, false)),
+        }
+    }
+
+    pub async fn stream(&self, session: String, attach: bool) -> anyhow::Result<RemoteStream> {
         let (call, timeout) = if attach {
             (Call::Attach { session }, ATTACH_HANDSHAKE)
         } else {
-            (Call::Watch { session }, HANDSHAKE)
+            (
+                Call::Watch {
+                    session,
+                    report_views: false,
+                },
+                HANDSHAKE,
+            )
         };
         let (stream, reply) = self.call(call, false, timeout).await?;
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
@@ -1455,13 +1503,18 @@ impl Service {
         }
 
         let stream = match request {
-            Call::List {} => {
+            Call::List { attention } => {
                 self.audit.record(device, "list", Some(peer), None);
-                let rows = front.remote_sessions().await?;
+                let rows = front
+                    .remote_sessions(attention && device.scopes.watch)
+                    .await?;
                 return reply(&mut wire, Reply::Rows { rows }).await;
             }
-            Call::Watch { session } => (device.scopes.watch, false, session),
-            Call::Attach { session } => (device.scopes.attach, true, session),
+            Call::Watch {
+                session,
+                report_views,
+            } => (device.scopes.watch, false, session, report_views),
+            Call::Attach { session } => (device.scopes.attach, true, session, false),
             Call::Enroll { .. } => bail!("enrollment endpoint required"),
             Call::App {
                 request,
@@ -1517,7 +1570,7 @@ impl Service {
                 return self.app_stream(wire, front, device, peer, stream).await;
             }
         };
-        let (allowed, attach, session) = stream;
+        let (allowed, attach, session, report_views) = stream;
         let action = if attach { "attach" } else { "watch" };
         if !allowed {
             self.audit.record(
@@ -1567,7 +1620,7 @@ impl Service {
         self.audit
             .record(device, action, Some(peer), Some(&session));
         reply(&mut wire, Reply::Stream).await?;
-        terminal::relay(wire, host, attach).await
+        terminal::relay(wire, host, attach, report_views).await
     }
 
     /// One of the app's streams, for a device with the app's read grant.
@@ -1721,7 +1774,7 @@ mod tests {
         );
         // A client sends each call at its own version, so an older machine
         // still serves the calls it has.
-        assert_eq!(Call::List {}.version(), 4);
+        assert_eq!(Call::List { attention: false }.version(), 4);
         assert_eq!(Call::AppWatch {}.version(), 5);
         assert!(parse(r#"{"version":5,"call":{"op":"app_watch","extra":1}}"#).is_err());
         Ok(())

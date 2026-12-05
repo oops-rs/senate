@@ -416,7 +416,7 @@ async fn a_batch_in_flight_at_a_crash_is_sent_again_and_says_so() {
         );
         let key = (path("claude"), two.committee.clone(), two.seq);
         let claimed = store
-            .claim_inflight(std::slice::from_ref(&key), "s1")
+            .claim_inflight(std::slice::from_ref(&key), "s1", 1)
             .unwrap();
         assert_eq!(claimed, [key]);
     }
@@ -2194,7 +2194,7 @@ async fn restart_reconciles_old_claims_before_either_delivery_path_can_take_them
         let event = h.server.append(relayed_question(body));
         store.ingest(&agent, &event, true, None).unwrap();
         store
-            .claim_inflight(&[(agent.clone(), committee(), event.seq)], "s1")
+            .claim_inflight(&[(agent.clone(), committee(), event.seq)], "s1", 1)
             .unwrap();
         event.seq
     };
@@ -2241,7 +2241,7 @@ async fn restart_reconciles_old_claims_before_either_delivery_path_can_take_them
     h.start().await;
     assert!(
         h.store()
-            .claim_for_hook(&[(agent.clone(), committee(), answer.seq)], "s1")
+            .claim_for_hook(&[(agent.clone(), committee(), answer.seq)], "s1", 1)
             .unwrap()
             .is_empty()
     );

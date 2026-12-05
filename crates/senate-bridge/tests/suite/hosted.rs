@@ -3538,6 +3538,57 @@ async fn the_tui_and_the_hosts_screen_agree_on_the_size_after_every_change() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completed_turn_stays_unread_until_its_viewer_attaches() {
+    use ipc::AttentionTier;
+    let (h, _) = watched_sessions(&["north"]).await;
+    let listed: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    let id = listed.rows[0].session_id.clone();
+    let _: ipc::WaitingReply = call(
+        &h,
+        &Request::Waiting {
+            session_id: id.clone(),
+        },
+    )
+    .await;
+    let observe = |tier| {
+        let h = &h;
+        let id = id.clone();
+        async move {
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    let listed: ipc::SessionsReply = call(h, &Request::Sessions).await;
+                    if let Some(row) = listed
+                        .rows
+                        .into_iter()
+                        .find(|r| r.session_id == id && r.attention_tier == tier)
+                    {
+                        return row;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("daemon changed attention tier")
+        }
+    };
+    let done = observe(AttentionTier::DoneUnread).await;
+    let listed: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    assert_eq!(
+        (
+            listed.rows[0].attention_tier,
+            listed.rows[0].attention_since
+        ),
+        (AttentionTier::DoneUnread, done.attention_since)
+    );
+    let mut viewer = senate_bridge::host::open_fixture_viewer(&done.tty, true)
+        .await
+        .unwrap();
+    begin_viewer(&mut viewer).await;
+    assert!(observe(AttentionTier::Idle).await.attached);
+    drop(viewer);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_includes_an_attached_session_without_all() {
     let (h, _) = watched_sessions(&["north"]).await;
     let tty: PathBuf = call(
@@ -5464,6 +5515,11 @@ async fn repair_a_legacy_hosted_agy_split_preserves_each_seats_authority_and_que
             .hold_pending_for_hooks(
                 &[(old.senator.clone(), committee(), item.seq)],
                 &old.session_id,
+                h.store()
+                    .session(&old.session_id)
+                    .unwrap()
+                    .unwrap()
+                    .incarnation,
             )
             .unwrap();
         let repaired = call::<ipc::RebindHostReply>(&h, &change).await;

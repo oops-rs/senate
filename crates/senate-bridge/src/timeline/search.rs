@@ -634,6 +634,7 @@ mod tests {
             serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"last indexed reply"}]}})
         )?;
         let session = Session {
+            incarnation: 1,
             session_id: "archive".into(),
             runtime: Runtime::Claude,
             agent: "operator".parse()?,

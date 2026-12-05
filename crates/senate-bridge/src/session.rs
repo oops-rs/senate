@@ -198,6 +198,9 @@ pub fn agy_session_key(id: &str) -> Option<String> {
 /// skipped when a session is serialized onto the IPC wire.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
+    /// Process generation used to fence delivery across restarts.
+    #[serde(default)]
+    pub incarnation: u64,
     /// Local session key. Antigravity and ACP keys carry a runtime prefix.
     pub session_id: String,
     #[serde(default)]

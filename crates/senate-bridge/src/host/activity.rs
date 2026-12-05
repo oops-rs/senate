@@ -27,18 +27,40 @@ const EVERY: Duration = Duration::from_secs(1);
 const MARKER: &str = "output";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Output {
+pub(super) struct Output {
     /// When the TUI last wrote, [`observed_at`]'s clock.
-    at: u64,
+    pub at: u64,
+    #[serde(default)]
+    pub startup: bool,
+    #[serde(default)]
+    pub viewed: u64,
 }
 
 /// How long ago host `id`'s TUI last wrote to its terminal, to within
 /// [`EVERY`]; `None` when the host never said (an older host).
-pub(crate) fn quiet_for(paths: &Paths, id: &EventId) -> Option<Duration> {
+pub(super) fn marker(paths: &Paths, id: &EventId) -> Option<Output> {
     let data = std::fs::read(directory(paths, id).join(MARKER)).ok()?;
-    let output: Output = serde_json::from_slice(&data).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+/// A fixed clock origin keeps one marker's timestamp identical across polls.
+pub(crate) fn wall_time(at: u64) -> Option<i64> {
+    use std::sync::OnceLock;
+    static ORIGIN: OnceLock<i64> = OnceLock::new();
+    if at == 0 || at > observed_at() {
+        return None;
+    }
+    let millis = |n: u64| i64::try_from(n / 1_000_000).ok();
+    let origin = ORIGIN.get_or_init(|| {
+        chrono::Utc::now().timestamp_millis() - millis(observed_at()).unwrap_or_default()
+    });
+    origin.checked_add(millis(at)?)
+}
+
+#[cfg(test)]
+fn quiet_for(paths: &Paths, id: &EventId) -> Option<Duration> {
     Some(Duration::from_nanos(
-        observed_at().saturating_sub(output.at),
+        observed_at().saturating_sub(marker(paths, id)?.at),
     ))
 }
 
@@ -51,16 +73,21 @@ pub(super) async fn watch(dir: &Path, screen: &Screen) -> anyhow::Result<()> {
     loop {
         tick.tick().await;
         let at = screen.last_output();
-        if written == Some(at) {
+        let output = Output {
+            at,
+            startup: at == screen.started,
+            viewed: screen.viewed_at.load(std::sync::atomic::Ordering::Acquire),
+        };
+        if written == Some(output) {
             continue;
         }
         let recorded = (|| -> std::io::Result<()> {
             let staged = marker.with_extension("tmp");
-            std::fs::write(&staged, serde_json::to_vec(&Output { at })?)?;
+            std::fs::write(&staged, serde_json::to_vec(&output)?)?;
             std::fs::rename(staged, &marker)
         })();
         match recorded {
-            Ok(()) => written = Some(at),
+            Ok(()) => written = Some(output),
             Err(error) => tracing::debug!(%error, "recording when the hosted TUI last wrote"),
         }
     }

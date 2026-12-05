@@ -326,8 +326,7 @@ pub async fn run_as(
         return turn_end(daemon_socket, stdin, runtime, timeouts).await;
     }
     if kind == HookKind::HostedApproval {
-        // The candidate marker is checked before any IPC connection. Most
-        // PostToolUse hooks have no approval to finish.
+        // A tool result from a live host also refreshes its turn evidence.
         let request = prepare(kind, daemon_socket, stdin, env, runtime, timeouts.git).await?;
         let _: Value = ipc::request(daemon_socket, &request, timeouts.connect, timeouts.request)
             .await
@@ -377,7 +376,9 @@ pub async fn prepare(
         let signal = approval_signal(&hook)?;
         if matches!(signal, ClaudeApprovalSignal::Finished { .. }) {
             let paths = crate::paths::Paths::new(daemon_socket.parent()?);
-            if !crate::host::approval_candidate(&paths, &host_id).exists() {
+            if !crate::host::approval_candidate(&paths, &host_id).exists()
+                && !crate::host::running(&paths, &host_id).unwrap_or(false)
+            {
                 return None;
             }
         }

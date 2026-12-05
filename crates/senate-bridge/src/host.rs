@@ -6,6 +6,7 @@ pub(crate) mod conpty;
 pub(crate) mod control;
 pub(crate) mod diagnostics;
 mod emulation;
+pub(crate) mod evidence;
 mod input;
 mod keyboard;
 pub(crate) mod keys;
@@ -1894,6 +1895,9 @@ pub(crate) fn unbound_context(paths: &Paths, id: &EventId) -> Option<String> {
 
 /// What `senate session list` says of one host.
 pub(crate) struct HostFacts {
+    pub(crate) output_at: Option<i64>,
+    pub(crate) input_at: Option<i64>,
+    pub(crate) viewed_at: Option<i64>,
     pub(crate) running: bool,
     /// When it started: its owner lock's last write, the TUI's pid.
     pub(crate) started_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1911,6 +1915,9 @@ pub(crate) fn facts(paths: &Paths, id: &EventId) -> io::Result<HostFacts> {
     let running = running(paths, id)?;
     if !running {
         return Ok(HostFacts {
+            output_at: None,
+            input_at: None,
+            viewed_at: None,
             running,
             started_at: None,
             attached: false,
@@ -1926,13 +1933,24 @@ pub(crate) fn facts(paths: &Paths, id: &EventId) -> io::Result<HostFacts> {
     let viewer = viewer_activity(paths, id).unwrap_or_default();
     let typed_secs_ago = (viewer.input_at > 0)
         .then(|| observed_at().saturating_sub(viewer.input_at) / 1_000_000_000);
+    let marker = activity::marker(paths, id);
+    let output = marker.map(|m| m.at).filter(|&at| at != 0);
     Ok(HostFacts {
+        output_at: marker
+            .filter(|m| !m.startup)
+            .and_then(|m| activity::wall_time(m.at)),
+        input_at: activity::wall_time(viewer.input_at),
+        viewed_at: if viewer.attached {
+            Some(chrono::Utc::now().timestamp_millis())
+        } else {
+            activity::wall_time(viewer.detached_at.max(marker.map_or(0, |m| m.viewed)))
+        },
         running,
         started_at,
         attached: viewer.attached,
         typed_secs_ago,
         viewer_tty: viewer.attached.then_some(viewer.tty).flatten(),
-        quiet_for: activity::quiet_for(paths, id),
+        quiet_for: output.map(|at| Duration::from_nanos(observed_at().saturating_sub(at))),
     })
 }
 

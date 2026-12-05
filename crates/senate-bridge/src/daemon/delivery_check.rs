@@ -326,37 +326,20 @@ impl Shared {
     /// TUI has written nothing.
     pub(super) fn session_delivery(
         &self,
-        running: bool,
-        working: bool,
-        prompt: bool,
-        quiet_for: Option<Duration>,
+        evidence: crate::host::evidence::Evidence,
         standing: Option<&Standing>,
     ) -> crate::ipc::SessionDelivery {
         let standing = standing.copied().unwrap_or_default();
         crate::ipc::SessionDelivery {
-            activity: running.then(|| self.activity(working, prompt, quiet_for, Some(&standing))),
+            activity: match evidence.activity() {
+                Some(SessionActivity::Idle) if standing.stuck => {
+                    Some(SessionActivity::NotResponding)
+                }
+                activity => activity,
+            },
             waiting: standing.waiting,
             waiting_since: standing.since,
             stuck: standing.stuck,
-        }
-    }
-
-    /// What a session is doing, as the lists show it.
-    fn activity(
-        &self,
-        working: bool,
-        prompt: bool,
-        quiet_for: Option<Duration>,
-        standing: Option<&Standing>,
-    ) -> SessionActivity {
-        if prompt {
-            SessionActivity::Prompt
-        } else if self.busy(working, quiet_for) {
-            SessionActivity::Active
-        } else if standing.is_some_and(|standing| standing.stuck) {
-            SessionActivity::NotResponding
-        } else {
-            SessionActivity::Idle
         }
     }
 
@@ -446,7 +429,11 @@ impl Shared {
         readers.insert(session.session_id.clone(), reader);
         drop(readers);
         if !seen.is_empty() {
-            match self.store.agent_saw(&keys_of_rows(&seen)) {
+            match self.store.agent_saw(
+                &keys_of_rows(&seen),
+                &session.session_id,
+                session.incarnation,
+            ) {
                 Ok(_) => {
                     tracing::info!(
                         session = %session.session_id,
@@ -662,7 +649,9 @@ impl Shared {
                 if !again.is_empty() && !self.confirm_seen(session, &mut again).await {
                     again.clear();
                 }
-                let offered = self.store.offer_again(&keys_of_rows(&again), sid)?;
+                let offered =
+                    self.store
+                        .offer_again(&keys_of_rows(&again), sid, session.incarnation)?;
                 tracing::info!(
                     session = sid,
                     runtime = session.runtime.as_str(),

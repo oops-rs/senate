@@ -71,6 +71,7 @@ use crate::agent::AgentSource;
 use crate::session::{CommitteeSource, Runtime, Session, SessionState};
 use crate::{host, paths::Paths};
 
+mod attention;
 mod delivery_progress;
 mod hosted_approvals;
 
@@ -483,6 +484,7 @@ pub(crate) enum ClaimDecision {
 pub struct Store {
     conn: Mutex<Connection>,
     has_host_id: bool,
+    has_incarnation: bool,
 }
 
 fn prune_delivery(tx: &rusqlite::Transaction<'_>, cutoff: i64) -> Result<(), StoreError> {
@@ -626,6 +628,7 @@ fn session_host(conn: &Connection, session_id: &str) -> Result<Option<EventId>, 
 fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
     let state: String = row.get(11)?;
     Ok(Session {
+        incarnation: row.get::<_, i64>("incarnation")?.cast_unsigned(),
         session_id: row.get(0)?,
         cwd: PathBuf::from(row.get::<_, String>(1)?),
         git_root: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
@@ -878,6 +881,80 @@ fn flatten_names(conn: &mut Connection, path: Option<&Path>) -> Result<(), Store
     Ok(())
 }
 
+fn current_incarnation(conn: &Connection, id: &str, generation: u64) -> Result<bool, StoreError> {
+    let current = conn.query_row(
+        "SELECT COALESCE(
+        (SELECT incarnation FROM sessions WHERE session_id=?1 AND state='live'),
+        CASE WHEN NOT EXISTS (SELECT 1 FROM session_generations WHERE session_id=?1) THEN 1 END)",
+        [id],
+        |row| row.get::<_, Option<i64>>(0),
+    )?;
+    let matches = current == Some(generation.cast_signed());
+    if !matches {
+        tracing::warn!(
+            session = id,
+            claimed = generation,
+            ?current,
+            "ignored stale delivery acknowledgement"
+        );
+    }
+    Ok(matches)
+}
+
+fn release_interrupted(tx: &Transaction<'_>, session: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE queue SET status='pending', session_id=NULL, claim_incarnation=NULL,
+        redelivered=CASE WHEN status='inflight' THEN 1 ELSE redelivered END
+        WHERE session_id=?1 AND status IN ('inflight','queued')",
+        [session],
+    )?;
+    Ok(())
+}
+
+/// Allocate and release the interrupted batch atomically. A deleted registry
+/// row can be recreated, so the counter outlives the row.
+fn next_incarnation(tx: &Transaction<'_>, id: &str) -> Result<i64, StoreError> {
+    let next = tx.query_row(
+        "INSERT INTO session_generations VALUES (?1, 1)
+        ON CONFLICT(session_id) DO UPDATE SET incarnation=incarnation+1 RETURNING incarnation",
+        [id],
+        |row| row.get::<_, i64>(0),
+    )?;
+    let released = tx.execute(
+        "UPDATE queue SET status='pending', session_id=NULL, claim_incarnation=NULL,
+        redelivered=1 WHERE session_id=?1 AND status='inflight' AND claim_incarnation IS NOT ?2",
+        params![id, next],
+    )?;
+    if released > 0 {
+        tracing::info!(
+            session = id,
+            incarnation = next,
+            released,
+            "requeued interrupted delivery claims"
+        );
+    }
+    Ok(next)
+}
+
+/// The kernel can distinguish two processes even if the OS reused the PID.
+fn replace_native_owner(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    if tx
+        .prepare(
+            "SELECT 1 FROM sessions JOIN native_process_claims USING(session_id)
+        WHERE session_id=?1 AND state!='ended' AND owner IS NOT NULL",
+        )?
+        .exists([id])?
+    {
+        let next = next_incarnation(tx, id)?;
+        tx.execute(
+            "UPDATE sessions SET incarnation=?2, hook_state=NULL, hook_at=NULL, viewed_at=NULL, completed_at=NULL,
+            claude_pid=NULL WHERE session_id=?1",
+            params![id, next],
+        )?;
+    }
+    Ok(())
+}
+
 fn retire_hosted(
     tx: &rusqlite::Transaction<'_>,
     first: &Session,
@@ -962,8 +1039,12 @@ impl Store {
         let has_host_id = conn
             .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'host_id'")?
             .exists([])?;
+        let has_incarnation = conn
+            .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'incarnation'")?
+            .exists([])?;
         Ok(Self {
             conn: Mutex::new(conn),
+            has_incarnation,
             has_host_id,
         })
     }
@@ -1079,11 +1160,46 @@ impl Store {
                 )?;
             }
         }
+        for (table, column, definition) in [
+            ("sessions", "hook_state", "INTEGER"),
+            ("sessions", "hook_at", "INTEGER"),
+            ("sessions", "viewed_at", "INTEGER"),
+            ("sessions", "completed_at", "INTEGER"),
+            ("sessions", "incarnation", "INTEGER NOT NULL DEFAULT 1"),
+            ("queue", "claim_incarnation", "INTEGER"),
+        ] {
+            if !conn
+                .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+                .exists([table, column])?
+            {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
+        }
+        // Retain the last generation when a registry row is pruned and recreated.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_generations (
+                session_id TEXT PRIMARY KEY, incarnation INTEGER NOT NULL);
+            INSERT OR IGNORE INTO session_generations SELECT session_id, incarnation FROM sessions;
+",
+        )?;
         delivery_progress::install(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             has_host_id: true,
+            has_incarnation: true,
         })
+    }
+
+    fn session_cols(&self) -> String {
+        let generation = if self.has_incarnation {
+            "incarnation"
+        } else {
+            "0 AS incarnation"
+        };
+        format!("{SESSION_COLS}, {generation}")
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -1520,6 +1636,7 @@ impl Store {
             }
             return Ok(ClaimDecision::NeedsAuthorization);
         }
+        replace_native_owner(&tx, session)?;
         tx.execute(
             "INSERT OR REPLACE INTO native_process_claims (session_id, owner) VALUES (?1, ?2)",
             params![session, encoded],
@@ -1569,6 +1686,7 @@ impl Store {
         if !candidate.live() {
             return Ok(false);
         }
+        replace_native_owner(&tx, session)?;
         let changed = tx.execute(
             "UPDATE native_process_claims SET owner=pending, pending=NULL, pending_id=NULL
              WHERE session_id = ?1 AND pending_id = ?2",
@@ -2177,13 +2295,33 @@ impl Store {
                 }
                 retire_hosted(&tx, first, &s.session_id, hosted.id, notice, true)?;
             }
+            let host = hosted.as_ref().map(|binding| binding.id.to_string());
+            let existing = tx
+                .query_row(
+                    "SELECT incarnation, state='ended' OR
+                    (?2 IS NOT NULL AND host_id IS NOT ?2) OR
+                    (?3 IS NOT NULL AND claude_pid IS NOT NULL AND claude_pid != ?3)
+                 FROM sessions WHERE session_id=?1",
+                    params![s.session_id, host, s.claude_pid],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()?;
+            let generation = match existing {
+                Some((generation, false)) => generation,
+                _ => next_incarnation(&tx, &s.session_id)?,
+            };
             tx.execute(
                 "INSERT INTO sessions (session_id, cwd, git_root, branch, inferred_committee,
                      committee_source, socket, token, claude_pid, transcript_path, state,
-                     started_at, last_seen, runtime, agent, agent_source, host_id, joined_committee)
+                     started_at, last_seen, runtime, agent, agent_source, host_id, joined_committee, incarnation)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'live', ?11, ?11, ?12, ?13, ?14,
-                     ?15, ?16)
+                     ?15, ?16, ?17)
                  ON CONFLICT(session_id) DO UPDATE SET
+                     hook_state = CASE WHEN incarnation=excluded.incarnation THEN hook_state END,
+                     hook_at = CASE WHEN incarnation=excluded.incarnation THEN hook_at END,
+                     completed_at = CASE WHEN incarnation=excluded.incarnation THEN completed_at END,
+                     viewed_at = CASE WHEN incarnation=excluded.incarnation THEN viewed_at END,
+                     incarnation = excluded.incarnation,
                      runtime = excluded.runtime,
                      agent = excluded.agent,
                      agent_source = excluded.agent_source,
@@ -2222,6 +2360,7 @@ impl Store {
                     s.agent_source.as_str(),
                     hosted.as_ref().map(|binding| binding.id.to_string()),
                     hosted.as_ref().map(|binding| binding.committee.as_str()),
+                    generation,
                 ],
             )?;
             if (hosted.is_some() && s.runtime == Runtime::Claude) || !s.ancestor_pids.is_empty() {
@@ -2288,7 +2427,8 @@ impl Store {
                     params![s.session_id, s.agent.as_str(), committee.as_str()],
                 )?;
             }
-            let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE session_id = ?1");
+            let columns = self.session_cols();
+            let sql = format!("SELECT {columns} FROM sessions WHERE session_id = ?1");
             let session = tx.query_row(&sql, [&s.session_id], session_from_row)?;
             tx.commit()?;
             Ok(session)
@@ -2297,7 +2437,8 @@ impl Store {
 
     pub fn session(&self, id: &str) -> Result<Option<Session>, StoreError> {
         // The daemon's most frequent read: its statement is parsed once.
-        let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE session_id = ?1");
+        let columns = self.session_cols();
+        let sql = format!("SELECT {columns} FROM sessions WHERE session_id = ?1");
         Ok(self
             .conn()
             .prepare_cached(&sql)?
@@ -2307,8 +2448,9 @@ impl Store {
 
     /// Every session that has not ended, most recently active first.
     pub fn sessions(&self) -> Result<Vec<Session>, StoreError> {
+        let columns = self.session_cols();
         let sql = format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE state != 'ended' ORDER BY last_seen DESC"
+            "SELECT {columns} FROM sessions WHERE state != 'ended' ORDER BY last_seen DESC"
         );
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&sql)?;
@@ -2352,7 +2494,8 @@ impl Store {
     /// Every session on record, ended ones too (kept until explicitly removed), most
     /// recently active first: what a companion session forks from.
     pub fn all_sessions(&self) -> Result<Vec<Session>, StoreError> {
-        let sql = format!("SELECT {SESSION_COLS} FROM sessions ORDER BY last_seen DESC");
+        let columns = self.session_cols();
+        let sql = format!("SELECT {columns} FROM sessions ORDER BY last_seen DESC");
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([], session_from_row)?;
@@ -2363,8 +2506,9 @@ impl Store {
     /// leaving out native IDs retired by a hosted seat; most recently
     /// active first.
     pub(crate) fn hosted_sessions(&self) -> Result<Vec<(Session, EventId)>, StoreError> {
+        let columns = self.session_cols();
         let sql = format!(
-            "SELECT {SESSION_COLS}, host_id FROM sessions
+            "SELECT {columns}, host_id FROM sessions
              WHERE host_id IS NOT NULL
                AND session_id NOT IN (SELECT session_id FROM hosted_native_seats WHERE retired = 1)
              ORDER BY last_seen DESC"
@@ -2372,7 +2516,7 @@ impl Store {
         let conn = self.conn();
         let mut query = conn.prepare(&sql)?;
         let rows = query.query_map([], |row| {
-            Ok((session_from_row(row)?, row.get::<_, String>(18)?))
+            Ok((session_from_row(row)?, row.get::<_, String>(19)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -2384,8 +2528,9 @@ impl Store {
 
     /// Session registry rows other than native IDs retired by a hosted seat.
     pub(crate) fn current_sessions(&self) -> Result<Vec<Session>, StoreError> {
+        let columns = self.session_cols();
         let sql = format!(
-            "SELECT {SESSION_COLS} FROM sessions
+            "SELECT {columns} FROM sessions
              WHERE session_id NOT IN (SELECT session_id FROM hosted_native_seats WHERE retired = 1)
              ORDER BY last_seen DESC"
         );
@@ -2396,9 +2541,9 @@ impl Store {
     }
 
     pub fn live_sessions(&self) -> Result<Vec<Session>, StoreError> {
-        let sql = format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE state = 'live' ORDER BY last_seen DESC"
-        );
+        let columns = self.session_cols();
+        let sql =
+            format!("SELECT {columns} FROM sessions WHERE state = 'live' ORDER BY last_seen DESC");
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([], session_from_row)?;
@@ -2438,9 +2583,10 @@ impl Store {
     pub fn join_session(&self, id: &str, committee: &CommitteeId) -> Result<Session, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let columns = self.session_cols();
         let sql = format!(
             "UPDATE sessions SET joined_committee = ?2, last_seen = ?3
-             WHERE session_id = ?1 AND state != 'ended' RETURNING {SESSION_COLS}"
+             WHERE session_id = ?1 AND state != 'ended' RETURNING {columns}"
         );
         let session = tx.query_row(
             &sql,
@@ -2477,12 +2623,29 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_socket_ok(&self, id: &str, ok: bool) -> Result<(), StoreError> {
-        self.conn().execute(
-            "UPDATE sessions SET socket_ok = ?2 WHERE session_id = ?1",
-            params![id, i64::from(ok)],
-        )?;
-        Ok(())
+    /// Record this adapter's result only for the instance it contacted.
+    pub(crate) fn record_transport(
+        &self,
+        session: &Session,
+        reachable: bool,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE sessions SET socket_ok=?3,
+            state=CASE WHEN ?3 THEN state ELSE 'stale' END
+            WHERE session_id=?1 AND incarnation=?2 AND state='live'",
+            params![
+                session.session_id,
+                session.incarnation.cast_signed(),
+                reachable
+            ],
+        )? > 0;
+        if changed && !reachable {
+            release_interrupted(&tx, &session.session_id)?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Mark a session stale or ended and hand its hook-held items back to
@@ -2495,11 +2658,7 @@ impl Store {
             params![id, state.as_str()],
         )? > 0;
         if state != SessionState::Live {
-            tx.execute(
-                "UPDATE queue SET status = 'pending', session_id = NULL
-                 WHERE session_id = ?1 AND status = 'queued'",
-                [id],
-            )?;
+            release_interrupted(&tx, id)?;
         }
         tx.commit()?;
         Ok(changed)
@@ -2518,11 +2677,7 @@ impl Store {
             params![session_id, id.to_string()],
         )? > 0;
         if changed {
-            tx.execute(
-                "UPDATE queue SET status = 'pending', session_id = NULL
-                 WHERE session_id = ?1 AND status = 'queued'",
-                [session_id],
-            )?;
+            release_interrupted(&tx, session_id)?;
         }
         tx.commit()?;
         Ok(changed)
@@ -3052,18 +3207,27 @@ impl Store {
         session_id: Option<&str>,
         via: Option<&str>,
         where_extra: &str,
+        incarnation: Option<u64>,
     ) -> Result<Vec<ItemKey>, StoreError> {
         // Recorded delivered: a re-sent item has now been sent again, and
         // the note it carried is not repeated in a later delivery.
         let delivered_at = (to == ItemStatus::Delivered).then(now_ms);
         let sql = format!(
-            "UPDATE queue SET status = ?1, session_id = ?2, via = COALESCE(?3, via),
+            "UPDATE queue SET status = ?1, session_id = CASE WHEN ?1='pending' THEN NULL ELSE ?2 END,
+                 claim_incarnation = CASE WHEN ?1 IN ('inflight','delivered','queued') THEN ?8 END,
+                 via = COALESCE(?3, via),
                  delivered_at = COALESCE(?4, delivered_at),
                  redelivered = CASE WHEN ?4 IS NULL THEN redelivered ELSE 0 END
-             WHERE agent = ?5 AND committee = ?6 AND seq = ?7 AND ({where_extra})"
+             WHERE agent = ?5 AND committee = ?6 AND seq = ?7 AND ({where_extra})
+             AND (status != 'inflight' OR ?8 IS NULL OR (session_id=?2 AND claim_incarnation=?8))"
         );
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if let Some((id, generation)) = session_id.zip(incarnation)
+            && !current_incarnation(&tx, id, generation)?
+        {
+            return Ok(Vec::new());
+        }
         let mut moved = Vec::new();
         {
             let mut stmt = tx.prepare(&sql)?;
@@ -3076,9 +3240,17 @@ impl Store {
                     agent_text(&key.0),
                     key.1.as_str(),
                     seq_sql(key.2),
+                    incarnation.map(u64::cast_signed),
                 ])?;
                 if n > 0 {
                     moved.push(key.clone());
+                } else if incarnation.is_some()
+                    && matches!(
+                        to,
+                        ItemStatus::Delivered | ItemStatus::Queued | ItemStatus::Pending
+                    )
+                {
+                    tracing::debug!(session_id, incarnation, seq=%key.2, "ignored stale or superseded delivery claim");
                 }
             }
         }
@@ -3091,6 +3263,7 @@ impl Store {
         &self,
         keys: &[ItemKey],
         session: &str,
+        incarnation: u64,
     ) -> Result<Vec<ItemKey>, StoreError> {
         self.transition(
             keys,
@@ -3098,6 +3271,7 @@ impl Store {
             Some(session),
             None,
             "status = 'pending' AND recovering = 0",
+            Some(incarnation),
         )
     }
 
@@ -3107,6 +3281,7 @@ impl Store {
         &self,
         keys: &[ItemKey],
         session: &str,
+        incarnation: u64,
     ) -> Result<Vec<ItemKey>, StoreError> {
         // In the WHERE clause `session_id` is the row's current value and
         // `?2` the session being claimed for.
@@ -3116,6 +3291,7 @@ impl Store {
             Some(session),
             None,
             "recovering = 0 AND (status = 'pending' OR (status = 'queued' AND session_id = ?2))",
+            Some(incarnation),
         )
     }
 
@@ -3124,6 +3300,7 @@ impl Store {
         &self,
         keys: &[ItemKey],
         session: &str,
+        incarnation: u64,
         via: &str,
     ) -> Result<Vec<ItemKey>, StoreError> {
         self.transition(
@@ -3132,6 +3309,7 @@ impl Store {
             Some(session),
             Some(via),
             "status = 'inflight'",
+            Some(incarnation),
         )
     }
 
@@ -3142,6 +3320,7 @@ impl Store {
         &self,
         keys: &[ItemKey],
         session: &str,
+        incarnation: u64,
     ) -> Result<Vec<ItemKey>, StoreError> {
         self.transition(
             keys,
@@ -3149,6 +3328,7 @@ impl Store {
             Some(session),
             None,
             "status = 'pending' AND recovering = 0",
+            Some(incarnation),
         )
     }
 
@@ -3157,6 +3337,7 @@ impl Store {
         &self,
         keys: &[ItemKey],
         session: &str,
+        incarnation: u64,
     ) -> Result<Vec<ItemKey>, StoreError> {
         self.transition(
             keys,
@@ -3164,12 +3345,25 @@ impl Store {
             Some(session),
             None,
             "status = 'inflight'",
+            Some(incarnation),
         )
     }
 
     /// `inflight → pending`: back to routing.
-    pub fn release(&self, keys: &[ItemKey]) -> Result<Vec<ItemKey>, StoreError> {
-        self.transition(keys, ItemStatus::Pending, None, None, "status = 'inflight'")
+    pub fn release(
+        &self,
+        keys: &[ItemKey],
+        session: &str,
+        incarnation: u64,
+    ) -> Result<Vec<ItemKey>, StoreError> {
+        self.transition(
+            keys,
+            ItemStatus::Pending,
+            Some(session),
+            None,
+            "status = 'inflight'",
+            Some(incarnation),
+        )
     }
 
     /// A hook takes items: pending ones, or ones held for this session.
@@ -3177,6 +3371,7 @@ impl Store {
         &self,
         keys: &[ItemKey],
         session: &str,
+        incarnation: u64,
     ) -> Result<Vec<ItemKey>, StoreError> {
         // In the WHERE clause `session_id` is the row's current value and
         // `?2` the session being claimed for.
@@ -3186,6 +3381,7 @@ impl Store {
             Some(session),
             Some("hook"),
             "recovering = 0 AND (status = 'pending' OR (status = 'queued' AND session_id = ?2))",
+            Some(incarnation),
         )
     }
 
@@ -3234,21 +3430,35 @@ impl Store {
 
     /// The session's own record shows these: its agent has them. Returns
     /// how many were not known seen before.
-    pub fn agent_saw(&self, keys: &[ItemKey]) -> Result<usize, StoreError> {
-        let conn = self.conn();
-        let mut seen = conn.prepare(
+    pub fn agent_saw(
+        &self,
+        keys: &[ItemKey],
+        session: &str,
+        incarnation: u64,
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut seen = tx.prepare(
             "UPDATE queue SET seen_at = ?4 WHERE agent = ?1 AND committee = ?2 AND seq = ?3
-               AND status = 'delivered' AND seen_at IS NULL",
+               AND status = 'delivered' AND seen_at IS NULL AND session_id=?5
+               AND COALESCE(claim_incarnation,1)=?6",
         )?;
+        if !current_incarnation(&tx, session, incarnation)? {
+            return Ok(0);
+        }
         let mut marked = 0;
         for key in keys {
             marked += seen.execute(params![
                 agent_text(&key.0),
                 key.1.as_str(),
                 seq_sql(key.2),
-                now_ms()
+                now_ms(),
+                session,
+                incarnation.cast_signed()
             ])?;
         }
+        drop(seen);
+        tx.commit()?;
         Ok(marked)
     }
 
@@ -3305,12 +3515,21 @@ impl Store {
     /// Offer again what `session` was handed and shows no sign of: back to
     /// held for it, flagged re-sent, so the delivery that follows says it
     /// may already have been seen.
-    pub fn offer_again(&self, keys: &[ItemKey], session: &str) -> Result<Vec<ItemKey>, StoreError> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
+    pub fn offer_again(
+        &self,
+        keys: &[ItemKey],
+        session: &str,
+        incarnation: u64,
+    ) -> Result<Vec<ItemKey>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if !current_incarnation(&tx, session, incarnation)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = tx.prepare(
             "UPDATE queue SET status = 'queued', redelivered = 1, reoffered = 1
              WHERE agent = ?1 AND committee = ?2 AND seq = ?3 AND session_id = ?4
-               AND status = 'delivered' AND seen_at IS NULL AND reoffered = 0",
+               AND status = 'delivered' AND seen_at IS NULL AND reoffered = 0 AND COALESCE(claim_incarnation,1)=?5",
         )?;
         let mut moved = Vec::new();
         for key in keys {
@@ -3318,12 +3537,15 @@ impl Store {
                 agent_text(&key.0),
                 key.1.as_str(),
                 seq_sql(key.2),
-                session
+                session,
+                incarnation.cast_signed()
             ])? > 0
             {
                 moved.push(key.clone());
             }
         }
+        drop(stmt);
+        tx.commit()?;
         Ok(moved)
     }
 
@@ -3534,6 +3756,7 @@ impl Store {
             None,
             Some(reason),
             "status IN ('pending', 'queued')",
+            None,
         )
     }
 
@@ -3812,7 +4035,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        s.mark_read(&[key(&claude(), 1), key(&claude(), 2)], "mine")
+        s.mark_read(&[key(&claude(), 1), key(&claude(), 2)], "mine", 1)
             .unwrap();
         assert!(
             s.delivered_relays("other", &committee(), true)
@@ -3899,7 +4122,7 @@ mod tests {
         assert_eq!(seqs(&claude()), [1, 2]);
         assert_eq!(seqs(&codex()), [1]);
         // Delivering claude's copy leaves codex's waiting.
-        s.claim_for_hook(&[key(&claude(), 1)], "cc").unwrap();
+        s.claim_for_hook(&[key(&claude(), 1)], "cc", 1).unwrap();
         assert_eq!(
             s.item(&claude(), &committee(), Seq(1))
                 .unwrap()
@@ -3965,7 +4188,7 @@ mod tests {
         s.ingest(&claude(), &event(1), true, None).unwrap();
         s.ingest(&claude(), &event(2), true, None).unwrap();
         s.ingest(&codex(), &event(1), false, None).unwrap();
-        s.claim_for_hook(&[key(&claude(), 2)], "x").unwrap();
+        s.claim_for_hook(&[key(&claude(), 2)], "x", 1).unwrap();
         let summary = s.reset_for_epoch("http://a", "e2").unwrap();
         assert_eq!(
             summary,
@@ -4091,54 +4314,90 @@ mod tests {
     }
 
     #[test]
+    fn replacement_reclaims_work_and_rejects_old_outcomes() {
+        let store = Store::in_memory().unwrap();
+        let first = upsert("seat");
+        let old = store.upsert_session(&first).unwrap().incarnation;
+        let keys = [key(&claude(), 1)];
+        store.ingest(&claude(), &event(1), true, None).unwrap();
+        assert_eq!(store.claim_inflight(&keys, "seat", old).unwrap(), keys);
+        assert_eq!(store.upsert_session(&first).unwrap().incarnation, old);
+        let mut replacement = first.clone();
+        replacement.claude_pid = Some(first.claude_pid.unwrap() + 1);
+        let new = store.upsert_session(&replacement).unwrap().incarnation;
+        assert!(new > old);
+        assert_eq!(store.claim_inflight(&keys, "seat", new).unwrap(), keys);
+        assert!(store.release(&keys, "seat", old).unwrap().is_empty());
+        assert!(store.hold_for_hooks(&keys, "seat", old).unwrap().is_empty());
+        assert!(
+            store
+                .finish_inflight(&keys, "seat", old, "push")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.finish_inflight(&keys, "seat", new, "push").unwrap(),
+            keys
+        );
+        assert_eq!(store.agent_saw(&keys, "seat", old).unwrap(), 0);
+        assert_eq!(store.agent_saw(&keys, "seat", new).unwrap(), 1);
+        store
+            .conn()
+            .execute("DELETE FROM sessions WHERE session_id='seat'", [])
+            .unwrap();
+        assert!(store.upsert_session(&first).unwrap().incarnation > new);
+    }
+
+    #[test]
     fn claims_are_exclusive() {
         let s = Store::in_memory().unwrap();
         s.ingest(&claude(), &event(1), true, None).unwrap();
         let key = key(&claude(), 1);
         assert_eq!(
-            s.claim_inflight(std::slice::from_ref(&key), "a")
+            s.claim_inflight(std::slice::from_ref(&key), "a", 1)
                 .unwrap()
                 .len(),
             1
         );
         // A hook cannot take an item that is in flight.
         assert!(
-            s.claim_for_hook(std::slice::from_ref(&key), "b")
+            s.claim_for_hook(std::slice::from_ref(&key), "b", 1)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            s.hold_for_hooks(std::slice::from_ref(&key), "a")
+            s.hold_for_hooks(std::slice::from_ref(&key), "a", 1)
                 .unwrap()
                 .len(),
             1
         );
         // Held for a: neither a plain claim nor b's retry may take it.
         assert!(
-            s.claim_inflight(std::slice::from_ref(&key), "a")
+            s.claim_inflight(std::slice::from_ref(&key), "a", 1)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            s.claim_inflight_with_held(std::slice::from_ref(&key), "b")
+            s.claim_inflight_with_held(std::slice::from_ref(&key), "b", 1)
                 .unwrap()
                 .is_empty()
         );
         // Only the session it is held for may take it.
         assert!(
-            s.claim_for_hook(std::slice::from_ref(&key), "b")
+            s.claim_for_hook(std::slice::from_ref(&key), "b", 1)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            s.claim_inflight_with_held(std::slice::from_ref(&key), "a")
+            s.claim_inflight_with_held(std::slice::from_ref(&key), "a", 1)
                 .unwrap()
                 .len(),
             1
         );
-        s.hold_for_hooks(std::slice::from_ref(&key), "a").unwrap();
+        s.hold_for_hooks(std::slice::from_ref(&key), "a", 1)
+            .unwrap();
         assert_eq!(
-            s.claim_for_hook(std::slice::from_ref(&key), "a")
+            s.claim_for_hook(std::slice::from_ref(&key), "a", 1)
                 .unwrap()
                 .len(),
             1
@@ -4160,9 +4419,10 @@ mod tests {
         s.ingest(&claude(), &event(2), true, None).unwrap();
         let (one, two) = (key(&claude(), 1), key(&claude(), 2));
         // One is already in flight (somebody's push): not this call's.
-        s.claim_inflight(std::slice::from_ref(&two), "a").unwrap();
+        s.claim_inflight(std::slice::from_ref(&two), "a", 1)
+            .unwrap();
         let held = s
-            .hold_pending_for_hooks(&[one.clone(), two.clone()], "a")
+            .hold_pending_for_hooks(&[one.clone(), two.clone()], "a", 1)
             .unwrap();
         assert_eq!(held, vec![one.clone()]);
         // Pending to queued in one step: a hook reading just after finds it.
@@ -4173,12 +4433,12 @@ mod tests {
         );
         assert_eq!(s.queued_for("a").unwrap().len(), 1);
         assert_eq!(
-            s.claim_for_hook(&[one], "a").unwrap().len(),
+            s.claim_for_hook(&[one], "a", 1).unwrap().len(),
             1,
             "and the hook takes it"
         );
         // Something in flight is not held by this call.
-        let again = s.hold_pending_for_hooks(&[two], "b").unwrap();
+        let again = s.hold_pending_for_hooks(&[two], "b", 1).unwrap();
         assert!(again.is_empty());
     }
 
@@ -4188,8 +4448,10 @@ mod tests {
         s.upsert_session(&upsert("a")).unwrap();
         s.ingest(&claude(), &event(1), true, None).unwrap();
         let key = key(&claude(), 1);
-        s.claim_inflight(std::slice::from_ref(&key), "a").unwrap();
-        s.hold_for_hooks(std::slice::from_ref(&key), "a").unwrap();
+        s.claim_inflight(std::slice::from_ref(&key), "a", 1)
+            .unwrap();
+        s.hold_for_hooks(std::slice::from_ref(&key), "a", 1)
+            .unwrap();
         assert!(s.set_session_state("a", SessionState::Stale).unwrap());
         let item = s.item(&claude(), &committee(), Seq(1)).unwrap().unwrap();
         assert_eq!((item.status, item.session_id), (ItemStatus::Pending, None));
@@ -4232,8 +4494,8 @@ mod tests {
         s.upsert_session(&upsert("a")).unwrap();
         s.ingest(&claude(), &event(1), true, None).unwrap();
         let k = key(&claude(), 1);
-        s.claim_inflight(std::slice::from_ref(&k), "a").unwrap();
-        s.hold_for_hooks(std::slice::from_ref(&k), "a").unwrap();
+        s.claim_inflight(std::slice::from_ref(&k), "a", 1).unwrap();
+        s.hold_for_hooks(std::slice::from_ref(&k), "a", 1).unwrap();
         assert_eq!(s.release_held_for_others("a", &claude()).unwrap(), 0);
         assert_eq!(s.release_held_for_others("a", &codex()).unwrap(), 1);
         let item = s.item(&claude(), &committee(), Seq(1)).unwrap().unwrap();
@@ -4465,6 +4727,7 @@ mod tests {
                 Some("gone"),
                 None,
                 "1 = 1",
+                None,
             )
             .unwrap();
 
@@ -4533,7 +4796,8 @@ mod tests {
         s.upsert_session(&upsert("live")).unwrap();
         s.ingest(&claude(), &event(1), true, None).unwrap();
         let key = key(&claude(), 1);
-        s.claim_inflight(std::slice::from_ref(&key), "a").unwrap();
+        s.claim_inflight(std::slice::from_ref(&key), "a", 1)
+            .unwrap();
         s.set_session_state("a", SessionState::Stale).unwrap();
         // A hold that raced the session going stale.
         s.transition(
@@ -4542,6 +4806,7 @@ mod tests {
             Some("a"),
             None,
             "1 = 1",
+            None,
         )
         .unwrap();
         // `last_seen` must be strictly older than the cutoff.
@@ -4594,18 +4859,23 @@ mod tests {
         for i in 1..=3 {
             s.ingest(&claude(), &event(i), true, None).unwrap();
         }
-        s.claim_for_hook(&[key(&claude(), 1)], "a").unwrap();
-        s.claim_inflight(&[key(&claude(), 2)], "a").unwrap();
-        s.hold_pending_for_hooks(&[key(&claude(), 3)], "a").unwrap();
-        s.read_through(&claude(), &committee(), Seq(4), Some("a"))
+        s.claim_for_hook(&[key(&claude(), 1)], "a", 1).unwrap();
+        s.claim_inflight(&[key(&claude(), 2)], "a", 1).unwrap();
+        s.hold_pending_for_hooks(&[key(&claude(), 3)], "a", 1)
+            .unwrap();
+        s.read_through(&claude(), &committee(), Seq(4), Some(("a", 1)))
             .unwrap();
         s.ingest(&claude(), &event(4), true, None).unwrap();
         s.ingest(&claude(), &event(5), true, None).unwrap();
         s.ingest(&codex(), &event(1), true, None).unwrap();
         let keys: Vec<_> = (1..=4).map(|i| key(&claude(), i)).collect();
-        assert!(s.finish_inflight(&keys, "a", "inbox").unwrap().is_empty());
-        assert!(s.claim_for_hook(&keys, "b").unwrap().is_empty());
-        assert!(s.offer_again(&keys, "a").unwrap().is_empty());
+        assert!(
+            s.finish_inflight(&keys, "a", 1, "inbox")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(s.claim_for_hook(&keys, "b", 1).unwrap().is_empty());
+        assert!(s.offer_again(&keys, "a", 1).unwrap().is_empty());
 
         for (agent, committee, seq) in &keys {
             assert_eq!(
@@ -4632,9 +4902,9 @@ mod tests {
             for i in 1..=3 {
                 s.ingest(&claude(), &event(i), true, None).unwrap();
             }
-            s.claim_inflight(&[key(&claude(), 1), key(&claude(), 2)], "a")
+            s.claim_inflight(&[key(&claude(), 1), key(&claude(), 2)], "a", 1)
                 .unwrap();
-            s.finish_inflight(&[key(&claude(), 1)], "a", "inbox")
+            s.finish_inflight(&[key(&claude(), 1)], "a", 1, "inbox")
                 .unwrap();
             // The daemon dies with seq 2 in flight.
         }
@@ -4646,7 +4916,7 @@ mod tests {
         let interrupted = s.recovering_for(&claude(), &committee()).unwrap();
         assert_eq!(interrupted.len(), 2);
         assert!(
-            s.claim_for_hook(&[interrupted[0].key()], "a")
+            s.claim_for_hook(&[interrupted[0].key()], "a", 1)
                 .unwrap()
                 .is_empty()
         );
@@ -4662,12 +4932,12 @@ mod tests {
             [key(&claude(), 2)]
         );
         // Sent again and released (it did not fit): still flagged.
-        s.claim_inflight(&[key(&claude(), 2)], "a").unwrap();
-        s.release(&[key(&claude(), 2)]).unwrap();
+        s.claim_inflight(&[key(&claude(), 2)], "a", 1).unwrap();
+        s.release(&[key(&claude(), 2)], "a", 1).unwrap();
         assert!(flagged(2).redelivered);
         // Recorded delivered: the flag is cleared.
-        s.claim_inflight(&[key(&claude(), 2)], "a").unwrap();
-        s.finish_inflight(&[key(&claude(), 2)], "a", "inbox")
+        s.claim_inflight(&[key(&claude(), 2)], "a", 1).unwrap();
+        s.finish_inflight(&[key(&claude(), 2)], "a", 1, "inbox")
             .unwrap();
         assert!(!flagged(2).redelivered);
         assert!(s.redelivered(&[key(&claude(), 2)]).unwrap().is_empty());
@@ -4703,22 +4973,27 @@ mod tests {
         );
 
         // 1 and 2 pushed, 3 held for the session's hooks, 4 read by catch_up.
-        s.claim_inflight(&[key(&claude(), 1), key(&claude(), 2)], "a")
+        s.claim_inflight(&[key(&claude(), 1), key(&claude(), 2)], "a", 1)
             .unwrap();
-        s.finish_inflight(&[key(&claude(), 1), key(&claude(), 2)], "a", "inbox")
+        s.finish_inflight(&[key(&claude(), 1), key(&claude(), 2)], "a", 1, "inbox")
             .unwrap();
-        s.hold_pending_for_hooks(&[key(&claude(), 3)], "a").unwrap();
-        s.mark_read(&[key(&claude(), 4)], "a").unwrap();
+        s.hold_pending_for_hooks(&[key(&claude(), 3)], "a", 1)
+            .unwrap();
+        s.mark_read(&[key(&claude(), 4)], "a", 1).unwrap();
         assert_eq!(reach(1), Some(Reach::Injected), "taken, not known seen");
         assert_eq!(reach(3), Some(Reach::Queued));
         assert_eq!(reach(4), Some(Reach::Seen), "the agent read it itself");
         assert_eq!(unseen(), [1, 2, 3]);
 
         // The session's record shows 1.
-        assert_eq!(s.agent_saw(&[key(&claude(), 1)]).unwrap(), 1);
-        assert_eq!(s.agent_saw(&[key(&claude(), 1)]).unwrap(), 0, "once");
+        assert_eq!(s.agent_saw(&[key(&claude(), 1)], "a", 1).unwrap(), 1);
         assert_eq!(
-            s.agent_saw(&[key(&claude(), 3)]).unwrap(),
+            s.agent_saw(&[key(&claude(), 1)], "a", 1).unwrap(),
+            0,
+            "once"
+        );
+        assert_eq!(
+            s.agent_saw(&[key(&claude(), 3)], "a", 1).unwrap(),
             0,
             "an item still held was not handed over, whatever a record says"
         );
@@ -4727,7 +5002,7 @@ mod tests {
 
         // 2 is offered again: held for the session, flagged re-sent.
         assert_eq!(
-            s.offer_again(&[key(&claude(), 1), key(&claude(), 2)], "a")
+            s.offer_again(&[key(&claude(), 1), key(&claude(), 2)], "a", 1)
                 .unwrap(),
             [key(&claude(), 2)],
             "what was seen is not sent twice"
@@ -4736,10 +5011,12 @@ mod tests {
         assert_eq!(again.status, ItemStatus::Queued);
         assert!(again.redelivered);
         assert_eq!(reach(2), Some(Reach::Queued));
-        s.claim_for_hook(&[key(&claude(), 2)], "a").unwrap();
+        s.claim_for_hook(&[key(&claude(), 2)], "a", 1).unwrap();
         assert_eq!(reach(2), Some(Reach::Injected));
         assert!(
-            s.offer_again(&[key(&claude(), 2)], "a").unwrap().is_empty(),
+            s.offer_again(&[key(&claude(), 2)], "a", 1)
+                .unwrap()
+                .is_empty(),
             "one transcript-driven retry even across transports"
         );
 
@@ -4753,7 +5030,7 @@ mod tests {
         assert_eq!(unseen(), [3]);
 
         // What a runtime took long ago is no longer looked for.
-        s.claim_for_hook(&[key(&claude(), 3)], "a").unwrap();
+        s.claim_for_hook(&[key(&claude(), 3)], "a", 1).unwrap();
         assert_eq!(unseen(), [3]);
         std::thread::sleep(Duration::from_millis(5));
         assert!(s.unseen(Duration::ZERO).unwrap().is_empty());
@@ -4769,9 +5046,9 @@ mod tests {
             s.ingest(&claude(), &event(i), true, None).unwrap();
         }
         let keys = [key(&claude(), 1), key(&claude(), 2), key(&claude(), 3)];
-        s.claim_inflight(&keys[..1], "a").unwrap();
-        s.finish_inflight(&keys[..1], "a", "inbox").unwrap();
-        s.hold_pending_for_hooks(&keys[1..], "a").unwrap();
+        s.claim_inflight(&keys[..1], "a", 1).unwrap();
+        s.finish_inflight(&keys[..1], "a", 1, "inbox").unwrap();
+        s.hold_pending_for_hooks(&keys[1..], "a", 1).unwrap();
         assert_eq!(s.mark_stuck(&keys).unwrap(), keys);
         assert!(s.mark_stuck(&keys).unwrap().is_empty(), "told once");
         let recovered = || -> Vec<u64> {
@@ -4790,14 +5067,14 @@ mod tests {
         );
 
         // 1 pushed again without its record showing it: still stuck.
-        s.offer_again(&keys[..1], "a").unwrap();
-        s.claim_inflight_with_held(&keys[..1], "a").unwrap();
-        s.finish_inflight(&keys[..1], "a", "inbox").unwrap();
+        s.offer_again(&keys[..1], "a", 1).unwrap();
+        s.claim_inflight_with_held(&keys[..1], "a", 1).unwrap();
+        s.finish_inflight(&keys[..1], "a", 1, "inbox").unwrap();
         assert!(recovered().is_empty());
         // 2 taken at the session's hook; 1 shown by its record.
         std::thread::sleep(Duration::from_millis(5));
-        s.claim_for_hook(&keys[1..2], "a").unwrap();
-        s.agent_saw(&keys[..1]).unwrap();
+        s.claim_for_hook(&keys[1..2], "a", 1).unwrap();
+        s.agent_saw(&keys[..1], "a", 1).unwrap();
         assert_eq!(recovered(), [1, 2]);
         s.clear_stuck(&keys[..2]).unwrap();
         assert!(recovered().is_empty());
@@ -4814,8 +5091,8 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.ingest(&claude(), &event(1), true, None).unwrap();
-            s.claim_inflight(&[key(&claude(), 1)], "a").unwrap();
-            s.finish_inflight(&[key(&claude(), 1)], "a", "inbox")
+            s.claim_inflight(&[key(&claude(), 1)], "a", 1).unwrap();
+            s.finish_inflight(&[key(&claude(), 1)], "a", 1, "inbox")
                 .unwrap();
             let conn = s.conn();
             for column in ["seen_at", "acted_at", "stuck_at"] {

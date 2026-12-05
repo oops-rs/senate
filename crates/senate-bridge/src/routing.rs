@@ -273,6 +273,7 @@ mod tests {
     fn session(id: &str, cwd: &str, age_secs: i64) -> Session {
         let t0 = Utc.with_ymd_and_hms(2026, 10, 26, 12, 0, 0).unwrap();
         Session {
+            incarnation: 1,
             session_id: id.into(),
             runtime: Runtime::Claude,
             agent: me(),

@@ -86,3 +86,14 @@ pub use timeline::{
 pub use tree::{DEFAULT_SECRETARY_COMMITTEE, SessionGroup, SessionLine, SessionStatus};
 
 uniffi::setup_scaffolding!();
+
+pub use senate_bridge::ipc::AttentionTier;
+
+#[uniffi::remote(Enum)]
+pub enum AttentionTier {
+    NeedsYou,
+    DoneUnread,
+    Working,
+    Idle,
+    Inactive,
+}

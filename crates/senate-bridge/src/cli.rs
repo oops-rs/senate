@@ -2077,6 +2077,8 @@ fn watch_tiles(
                     row.model.label(),
                     state.label(locale)
                 ),
+                attention_tier: row.attention_tier,
+                attention_since: row.attention_since,
                 alias: label,
                 pinned: pinned.as_ref() == Some(&row.session_id),
                 attached: row.is_running() && row.attached,

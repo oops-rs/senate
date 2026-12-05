@@ -76,6 +76,8 @@ pub(crate) const OUTPUT: u8 = 2;
 pub(crate) const SCREEN: u8 = 3;
 /// The one frame a watcher sends: fit the session to rows × columns.
 const FIT: u8 = 1;
+// A successfully displayed screen. Older hosts discard unknown command bytes.
+pub(crate) const VIEWED: u8 = 2;
 /// The largest side a fit request is believed for.
 const MAX_FIT: u16 = 1000;
 /// The most a host is believed about its screen: a watcher reads the
@@ -118,20 +120,25 @@ pub(super) struct Screen {
     fit_due: Notify,
     watchers: AtomicU64,
     /// When the TUI last wrote anything ([`super::observed_at`]).
+    pub(super) started: u64,
     last_output: AtomicU64,
+    pub(super) viewed_at: AtomicU64,
     /// Counts what changes the screen: output and resizes.
     revision: AtomicU64,
 }
 
 impl Screen {
     pub(super) fn new(rows: u16, cols: u16) -> Self {
+        let started = super::observed_at();
         Self {
             parser: Mutex::new(Vt::new(dimension(rows), dimension(cols), HISTORY)),
             changes: broadcast::channel(BACKLOG).0,
             fit: Mutex::new(None),
             fit_due: Notify::new(),
             watchers: AtomicU64::new(0),
-            last_output: AtomicU64::new(super::observed_at()),
+            started,
+            last_output: AtomicU64::new(started),
+            viewed_at: AtomicU64::new(0),
             revision: AtomicU64::new(0),
         }
     }
@@ -299,11 +306,13 @@ async fn watch(stream: UnixStream, screen: &Screen) -> anyhow::Result<()> {
 
 /// The fit requests in what a watcher sent, leaving behind only the start
 /// of one that may still be arriving. Anything else is dropped.
-fn fits(said: &mut Vec<u8>) -> Vec<(u16, u16)> {
+fn requests(said: &mut Vec<u8>) -> (Vec<(u16, u16)>, bool) {
+    let mut viewed = false;
     let mut fits = Vec::new();
     let mut at = 0;
     while at < said.len() {
         if said[at] != FIT {
+            viewed |= said[at] == VIEWED;
             at += 1;
             continue;
         }
@@ -320,7 +329,7 @@ fn fits(said: &mut Vec<u8>) -> Vec<(u16, u16)> {
         }
     }
     said.drain(..at);
-    fits
+    (fits, viewed)
 }
 
 async fn watching(stream: UnixStream, screen: &Screen, me: u64) -> anyhow::Result<()> {
@@ -350,7 +359,9 @@ async fn watching(stream: UnixStream, screen: &Screen, me: u64) -> anyhow::Resul
                     Err(err) => return Err(err.into()),
                 };
                 pending.extend_from_slice(&said[..n]);
-                if let Some(&(rows, cols)) = fits(&mut pending).last() {
+                let (fits, viewed) = requests(&mut pending);
+                if viewed { screen.viewed_at.store(super::observed_at(), Ordering::Release); }
+                if let Some(&(rows, cols)) = fits.last() {
                     screen.ask_fit(me, rows, cols);
                 }
                 // Junk that never becomes a frame is not kept.
@@ -677,15 +688,19 @@ pub(crate) struct Watch {
     from: Box<dyn AsyncRead + Send + Unpin>,
     /// Where fit requests go ([`Fitter`]); closing it would tell the host
     /// the watcher is gone.
-    to: Option<crate::local::OwnedWriteHalf>,
+    to: Option<Box<dyn AsyncWrite + Unpin + Send>>,
 }
 
 /// What asks the host to fit the session to a tile.
 pub(crate) struct Fitter {
-    to: crate::local::OwnedWriteHalf,
+    to: Box<dyn AsyncWrite + Unpin + Send>,
 }
 
 impl Fitter {
+    pub(crate) async fn viewed(&mut self) -> std::io::Result<()> {
+        self.to.write_u8(VIEWED).await
+    }
+
     /// Ask for the session to be `rows` × `cols`.
     pub(crate) async fn fit(&mut self, rows: u16, cols: u16) -> std::io::Result<()> {
         let mut frame = [FIT, 0, 0, 0, 0];
@@ -728,7 +743,7 @@ impl Watch {
             let (from, to) = stream.into_split();
             Ok(Self {
                 from: Box::new(from),
-                to: Some(to),
+                to: Some(Box::new(to)),
             })
         }
         .await;
@@ -743,6 +758,17 @@ impl Watch {
         result
     }
 
+    pub(crate) async fn remote_viewer(
+        stream: crate::remote::RemoteStream,
+        receipts: bool,
+    ) -> anyhow::Result<Self> {
+        let (from, to) = tokio::io::split(stream);
+        let mut watch = Self::remote(from).await?;
+        if receipts {
+            watch.to = Some(Box::new(to));
+        }
+        Ok(watch)
+    }
     pub(crate) async fn remote(
         mut stream: impl AsyncRead + Send + Unpin + 'static,
     ) -> anyhow::Result<Self> {
@@ -1009,10 +1035,10 @@ mod tests {
         said.extend(fit_frame(0, 60)); // no such size
         said.extend(fit_frame(24, 80));
         said.extend(&fit_frame(30, 100)[..3]); // still arriving
-        assert_eq!(fits(&mut said), [(20, 60), (24, 80)]);
+        assert_eq!(requests(&mut said).0, [(20, 60), (24, 80)]);
         assert_eq!(said, fit_frame(30, 100)[..3]);
         said.extend(&fit_frame(30, 100)[3..]);
-        assert_eq!(fits(&mut said), [(30, 100)]);
+        assert_eq!(requests(&mut said).0, [(30, 100)]);
         assert!(said.is_empty());
     }
 

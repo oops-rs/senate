@@ -732,6 +732,9 @@ fn tile(row: Row, machine: &Name) -> Session {
     let title = label(&row, machine);
     Session {
         title,
+        attention_tier: row.attention_tier.unwrap_or_default(),
+        attention_since: row.attention_since,
+        chair: row.chair,
         key: row.session,
         committee: row.label.split_once("::").map_or("", |(c, _)| c).to_owned(),
         primary: row.primary,
@@ -799,7 +802,7 @@ pub(super) async fn watch(
                     ));
                 }
                 let rows = client
-                    .list()
+                    .watch_list()
                     .await
                     .with_context(|| format!("{machine} is unreachable"))?;
                 Ok(rows

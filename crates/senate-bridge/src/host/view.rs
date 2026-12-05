@@ -123,6 +123,8 @@ pub enum Approval {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Session {
+    pub attention_tier: crate::ipc::AttentionTier,
+    pub attention_since: Option<i64>,
     /// What tells this session from every other.
     pub key: String,
     /// The name a command takes for it: its alias, else its senator name.
@@ -153,6 +155,7 @@ impl Session {
 /// What a tile has of its session.
 #[derive(Default)]
 struct Shown {
+    received: bool,
     mirror: Option<Mirror>,
     /// Why there is nothing to show, or nothing more.
     note: Option<String>,
@@ -165,6 +168,7 @@ struct Tile {
     /// columns; `None` for a tile that asks for no fit (a read-only attach).
     fit: Option<tokio::sync::watch::Sender<Option<(u16, u16)>>>,
     watching: JoinHandle<()>,
+    viewed: Arc<Notify>,
 }
 
 impl Drop for Tile {
@@ -206,7 +210,9 @@ impl Tile {
         let session_id = session.key.clone();
         let shown_ = Arc::new(Mutex::new(Shown::default()));
         let (fit, mut wanted) = tokio::sync::watch::channel(None);
+        let viewed = Arc::new(Notify::new());
         let watching = tokio::spawn({
+            let viewed = viewed.clone();
             let state = shown_.clone();
             let socket = session.watch_socket();
             let alias = session.alias.clone();
@@ -226,21 +232,26 @@ impl Tile {
                     return;
                 }
                 let link = match &remote {
-                    Some(client) => match client.stream(session_id, false).await {
-                        Ok(stream) => Watch::remote(stream).await,
+                    Some(client) => match client.watch_screen(session_id).await {
+                        Ok((stream, receipts)) => Watch::remote_viewer(stream, receipts).await,
                         Err(error) => Err(error),
                     },
                     None => Watch::open(&socket, explicit_watch).await,
                 };
                 let note = match link {
                     Ok(mut watch) => {
-                        shown(&state).mirror = Some(Mirror::default());
                         // Kept as long as the watch: dropping it ends it.
                         let mut fitter = watch.fitter();
                         let fitting = async {
                             loop {
-                                if wanted.changed().await.is_err() {
-                                    std::future::pending::<()>().await;
+                                tokio::select! {
+                                    _ = viewed.notified() => {
+                                        if let Some(fitter) = fitter.as_mut() && fitter.viewed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                        continue;
+                                    }
+                                    Ok(()) = wanted.changed() => {}
                                 }
                                 let size = *wanted.borrow_and_update();
                                 if let (Some(fitter), Some((rows, cols))) = (fitter.as_mut(), size)
@@ -275,9 +286,12 @@ impl Tile {
                                 };
                                 match result {
                                     Ok(Some(frame)) => {
-                                        if let Some(mirror) = shown(&state).mirror.as_mut()
-                                            && sync.apply(mirror, &frame)
-                                        {
+                                        let mut state = shown(&state);
+                                        let mirror =
+                                            state.mirror.get_or_insert_with(Mirror::default);
+                                        if sync.apply(mirror, &frame) {
+                                            state.received |=
+                                                !matches!(frame, super::watch::Frame::Size(..));
                                             changed.notify_one();
                                         }
                                     }
@@ -309,6 +323,7 @@ impl Tile {
             shown: shown_,
             fit: fits.then_some(fit),
             watching,
+            viewed,
         }
     }
 
@@ -465,6 +480,7 @@ fn top_row(screen: &vt100::Screen, rows: u16) -> u16 {
 struct Frame {
     size: (u16, u16),
     regions: Vec<((u16, u16), String)>,
+    viewed: Vec<Arc<Notify>>,
     cursor: Option<(u16, u16)>,
     /// The regions from this one on are painted over the others (the
     /// finder, the help): repainted whenever one before them is.
@@ -688,6 +704,9 @@ fn paint_tile(
     match (&state.mirror, &state.note) {
         (Some(mirror), None) => {
             let screen = mirror.screen();
+            if state.received && !dim && body.rows > 0 {
+                frame.viewed.push(tile.viewed.clone());
+            }
             paint_screen(frame, screen, body, top_row(screen, body.rows), dim, widths)
         }
         (_, note) => {
@@ -1289,6 +1308,9 @@ impl Viewer {
                 match (&state.mirror, &state.note) {
                     (Some(mirror), None) => {
                         let screen = mirror.screen();
+                        if state.received {
+                            frame.viewed.push(tile.viewed.clone());
+                        }
                         cursor = paint_screen(
                             &mut frame,
                             screen,
@@ -1523,6 +1545,9 @@ async fn stay(
                 }
             }
             if !stuck {
+                for read in &frame.viewed {
+                    read.notify_one();
+                }
                 previous = Some(frame);
                 captures_wheel = capture;
                 recover = false;
@@ -2111,11 +2136,13 @@ mod tests {
                 ..Default::default()
             },
             shown: Arc::new(Mutex::new(Shown {
+                received: true,
                 mirror: Some(mirror),
                 note: None,
             })),
             fit: Some(tokio::sync::watch::channel(None).0),
             watching: tokio::spawn(async {}),
+            viewed: Arc::new(Notify::new()),
         }
     }
 

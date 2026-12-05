@@ -91,6 +91,7 @@ impl Store {
             Some("settled"),
             "seen_at IS NULL AND ((recovering = 1 AND status IN ('pending', 'queued', 'inflight'))
                 OR status = 'delivered')",
+            None,
         )?;
         Ok(())
     }
@@ -129,9 +130,17 @@ impl Store {
     }
 
     /// Individually read messages, including a claim whose I/O is outstanding.
-    pub fn mark_read(&self, keys: &[ItemKey], session: &str) -> Result<Vec<ItemKey>, StoreError> {
+    pub fn mark_read(
+        &self,
+        keys: &[ItemKey],
+        session: &str,
+        incarnation: u64,
+    ) -> Result<Vec<ItemKey>, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if !current_incarnation(&tx, session, incarnation)? {
+            return Ok(Vec::new());
+        }
         let mut read = Vec::new();
         for key in keys {
             if acknowledge(
@@ -155,19 +164,31 @@ impl Store {
         agent: &SenatorName,
         committee: &CommitteeId,
         seq: Seq,
-        session: Option<&str>,
+        session: Option<(&str, u64)>,
     ) -> Result<(), StoreError> {
         if seq == Seq::ZERO {
             return Ok(());
         }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if let Some((id, generation)) = session
+            && !current_incarnation(&tx, id, generation)?
+        {
+            return Ok(());
+        }
         tx.execute(
             "INSERT INTO delivery_reads (agent, committee, seq) VALUES (?1, ?2, ?3)
              ON CONFLICT(agent, committee) DO UPDATE SET seq = MAX(seq, excluded.seq)",
             params![agent_text(agent), committee.as_str(), seq_sql(seq)],
         )?;
-        acknowledge(&tx, agent, committee, Seq::ZERO..=seq, session, "catch_up")?;
+        acknowledge(
+            &tx,
+            agent,
+            committee,
+            Seq::ZERO..=seq,
+            session.map(|(id, _)| id),
+            "catch_up",
+        )?;
         tx.commit()?;
         Ok(())
     }

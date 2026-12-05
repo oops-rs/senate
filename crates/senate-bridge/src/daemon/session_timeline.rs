@@ -19,6 +19,36 @@ impl Shared {
         session.is_live() && lock(&self.working_sessions).contains_key(&session.session_id)
     }
 
+    // Timeline watches sample every 100ms. Hook timestamps are sufficient
+    // for local sessions. Hosted sessions can additionally report PTY output.
+    fn timeline_working(&self, session: &Session) -> bool {
+        if !session.is_live() {
+            return false;
+        }
+        let facts = self
+            .store
+            .session_host(&session.session_id)
+            .ok()
+            .flatten()
+            .and_then(|id| crate::host::facts(&Paths::new(&self.home), &id).ok());
+        self.session_attention(session, None, facts.as_ref())
+            .is_ok_and(|(e, _, _)| matches!(e, evidence::Evidence::Working(_)))
+    }
+
+    fn timeline_viewed(&self, session: &Session, at: i64) -> Result<(), StoreError> {
+        let history = self.store.attention_history(session)?;
+        self.store.viewed_through(session, at)?;
+        let completion = history.completed_at.max(
+            history
+                .hook
+                .and_then(|(kind, t)| (kind == Hook::Stopped).then_some(t)),
+        );
+        if completion.is_some_and(|t| t <= at && history.read_at.is_none_or(|read| read < t)) {
+            self.publish(WatchEvent::Sessions);
+        }
+        Ok(())
+    }
+
     pub(super) fn no_longer_working(&self, id: &str) {
         if lock(&self.working_sessions).remove(id).is_some() {
             self.publish(WatchEvent::Sessions);
@@ -59,6 +89,7 @@ impl Shared {
             ));
         }
         let session = self.timeline_session(&session_id)?;
+        let read_at = Utc::now().timestamp_millis();
         let runtime = session.runtime;
         let path = timeline::path(&session);
         let limit = limit.unwrap_or(60).clamp(1, 300);
@@ -84,9 +115,12 @@ impl Shared {
         .map_err(IpcError::internal)?;
         let available = page.is_some();
         let page = page.unwrap_or_default();
+        if available && !page.has_newer && !page.items.is_empty() {
+            self.timeline_viewed(&session, read_at).map_err(internal)?;
+        }
         let working = self
             .timeline_session(&session_id)
-            .is_ok_and(|session| self.session_working(&session));
+            .is_ok_and(|session| self.timeline_working(&session));
         Ok(TimelineReply {
             session_id,
             runtime,
@@ -205,8 +239,11 @@ async fn stream(
         let session = shared.timeline_session(id).ok();
         let working = session
             .as_ref()
-            .is_some_and(|session| shared.session_working(session));
-        let state = session.and_then(|session| Some((timeline::path(&session)?, session.runtime)));
+            .is_some_and(|session| shared.timeline_working(session));
+        let read_at = Utc::now().timestamp_millis();
+        let state = session
+            .as_ref()
+            .and_then(|session| Some((timeline::path(session)?, session.runtime)));
         let read = tokio::task::spawn_blocking(move || {
             let (path, runtime) = state?;
             let items = transcript.updates(&path, runtime, after)?;
@@ -228,7 +265,8 @@ async fn stream(
             return;
         };
         transcript = next;
-        if (!items.is_empty() || previous_working != Some(working))
+        let sent = !items.is_empty() || previous_working != Some(working);
+        if sent
             && !send_ipc_line(
                 write,
                 &TimelineUpdate {
@@ -240,6 +278,12 @@ async fn stream(
             .await
         {
             return;
+        }
+        if sent
+            && let Some(session) = &session
+            && let Err(error) = shared.timeline_viewed(session, read_at)
+        {
+            tracing::warn!(%error,"recording timeline read");
         }
         previous_working = Some(working);
         tokio::time::sleep(Duration::from_millis(100)).await;

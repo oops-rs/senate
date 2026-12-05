@@ -205,6 +205,7 @@ pub fn approval(id: &str) -> Approval {
 
 fn session(id: &str, runtime: Runtime, agent: &str) -> Session {
     Session {
+        incarnation: 1,
         session_id: id.into(),
         runtime,
         agent: path(agent),
@@ -1496,6 +1497,8 @@ pub const FAKE_SEAT: &str = "obs-0123456789ab-0123456789abcdef0123456789abcdef";
 /// prompt waiting, and a stopped Codex `reviewer`.
 pub fn hosted_sessions() -> SessionsReply {
     let row = |name: &str, alias: Option<&str>, runtime: Runtime, state: HostState| SessionRow {
+        attention_tier: Default::default(),
+        attention_since: None,
         host_health: None,
         codex_scope_advisory: false,
         paused: false,
@@ -2146,6 +2149,8 @@ pub fn session_tree(w: &mut World) {
     let hosted =
         |id: &str, primary: &str, alias: &str, committee: &str, runtime: Runtime, chair: bool| {
             SessionRow {
+                attention_tier: Default::default(),
+                attention_since: None,
                 host_health: None,
                 codex_scope_advisory: false,
                 host_id: EventId::new(),
@@ -2211,6 +2216,8 @@ pub fn session_tree(w: &mut World) {
                  committee: Option<&str>,
                  runtime: Runtime,
                  minutes: i64| LocalSessionRow {
+        attention_tier: Default::default(),
+        attention_since: None,
         session_id: id.into(),
         primary: path(primary),
         alias: alias.map(path),
@@ -2681,6 +2688,8 @@ pub fn marathon(w: &mut World, n: usize) {
     };
     let id = "marathon-1";
     w.sessions.local_rows.push(LocalSessionRow {
+        attention_tier: Default::default(),
+        attention_since: None,
         session_id: id.into(),
         primary: path("claude-6d1e0f2a-3b4c-4d5e-8f6a-7b8c9d0e1f2a"),
         alias: Some(path("marathon")),
@@ -2894,6 +2903,8 @@ pub fn working_sessions(w: &mut World, n: usize) {
         let runtime = runtimes[i % runtimes.len()];
         let name = format!("{}-{}", runtime.as_str(), i / runtimes.len() + 1);
         w.sessions.local_rows.push(LocalSessionRow {
+            attention_tier: Default::default(),
+            attention_since: None,
             session_id: format!("working-{i}"),
             primary: path(&format!(
                 "{}-0000{i:04}-0000-4000-8000-000000000000",
@@ -2923,6 +2934,8 @@ pub fn streaming(w: &mut World) {
     use senate_bridge::ipc::LocalSessionRow;
     let id = "stream-1";
     w.sessions.local_rows.push(LocalSessionRow {
+        attention_tier: Default::default(),
+        attention_since: None,
         session_id: id.into(),
         primary: path("claude-5f7a9c1e-2b3d-4e5f-8a6b-7c8d9e0f1a2b"),
         alias: Some(path("stream")),
@@ -3008,6 +3021,8 @@ pub fn seat_secretary(w: &mut World, state: senate_bridge::ipc::DefaultSecretary
         _ => HostState::Stopped,
     };
     w.sessions.rows.push(SessionRow {
+        attention_tier: Default::default(),
+        attention_since: None,
         host_health: None,
         codex_scope_advisory: false,
         paused: state == St::Paused,
@@ -3035,6 +3050,8 @@ pub fn seat_secretary(w: &mut World, state: senate_bridge::ipc::DefaultSecretary
         branch: None,
     });
     w.sessions.local_rows.push(LocalSessionRow {
+        attention_tier: Default::default(),
+        attention_since: None,
         session_id: id.into(),
         primary: path(SECRETARY),
         alias: Some(path("secretary")),
@@ -3071,6 +3088,8 @@ fn history_label(r: &senate_bridge::ipc::SessionHistoryRow) -> String {
 fn revive(w: &mut World, r: &senate_bridge::ipc::SessionHistoryRow) {
     use senate_bridge::ipc::LocalSessionRow;
     w.sessions.rows.push(SessionRow {
+        attention_tier: Default::default(),
+        attention_since: None,
         host_health: None,
         codex_scope_advisory: false,
         paused: false,
@@ -3098,6 +3117,8 @@ fn revive(w: &mut World, r: &senate_bridge::ipc::SessionHistoryRow) {
         branch: r.branch.clone(),
     });
     w.sessions.local_rows.push(LocalSessionRow {
+        attention_tier: Default::default(),
+        attention_since: None,
         session_id: r.session_id.clone(),
         primary: r.primary.clone(),
         alias: r.alias.clone(),

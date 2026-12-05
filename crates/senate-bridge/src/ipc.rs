@@ -671,10 +671,33 @@ pub struct SessionsReply {
     pub orphans: Vec<EventId>,
 }
 
+/// Daemon attention order, highest priority first.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionTier {
+    NeedsYou,
+    DoneUnread,
+    Working,
+    #[default]
+    Idle,
+    Inactive,
+}
+
+impl AttentionTier {
+    /// Oldest first inside a tier. Observations with no timestamp follow.
+    pub fn sort_key(self, since: Option<i64>) -> (Self, i64) {
+        (self, since.unwrap_or(i64::MAX))
+    }
+}
+
 /// One hosted session: what `senate session list` lists, the picker offers
 /// and `senate session watch` shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRow {
+    #[serde(default)]
+    pub attention_tier: AttentionTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_since: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_health: Option<Box<HostHealth>>,
     /// A hosted Codex thread still uses the shared app-server.
@@ -832,6 +855,10 @@ pub struct HostedPrompt {
 /// A live session without a Senate terminal host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalSessionRow {
+    #[serde(default)]
+    pub attention_tier: AttentionTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_since: Option<i64>,
     pub session_id: String,
     pub primary: SenatorName,
     pub alias: Option<SenatorName>,

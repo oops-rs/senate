@@ -28,7 +28,10 @@
 //! Codex and agy hooks), the companion session and `catch_up`. Losing a
 //! question is worse than seeing it twice. The daemon claims a batch in
 //! flight ([`crate::state::Store::claim_inflight`]), hands it over, and only
-//! then records it delivered. If the daemon dies in between, or that last
+//! then records it delivered. The routed session carries its registry incarnation
+//! through adapter I/O. Only that incarnation can finish or release its claim.
+//! Replacing the runtime requeues its interrupted batch in the same transaction.
+//! If the daemon dies in between, or that last
 //! write fails, the session may already have the batch while the rows are
 //! still in flight. At restart both delivery paths wait while the daemon
 //! checks the agent's read cursor, subsequent thread and checkpoint events,
@@ -260,6 +263,7 @@ mod tests {
 
     fn session(socket: Option<&str>) -> Session {
         Session {
+            incarnation: 1,
             session_id: "s".into(),
             runtime: Default::default(),
             agent: "claude".parse().unwrap(),

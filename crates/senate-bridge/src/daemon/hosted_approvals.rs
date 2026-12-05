@@ -99,6 +99,17 @@ impl Shared {
             let paths = Paths::new(&self.home);
             let input_at =
                 host::viewer_activity(&paths, host_id).map_or(0, |viewer| viewer.input_at);
+            if matches!(signal, ClaudeApprovalSignal::Finished { .. })
+                && let Some(timestamp) = host::activity::wall_time(at)
+            {
+                self.store
+                    .observe_hook(&session, crate::host::evidence::Hook::Working, timestamp)
+                    .map_err(internal)?;
+                if !host::approval_candidate(&paths, host_id).exists() {
+                    self.on_host_hook_processed(host_id, began);
+                    return Ok(serde_json::json!({}));
+                }
+            }
             self.edit_approvals(host_id, |state| {
                 let contextualized = set_context(state, session_id);
                 if at <= state.claude_stop_at {

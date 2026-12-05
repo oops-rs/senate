@@ -178,6 +178,10 @@ pub struct SessionGroup {
 /// One session on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionLine {
+    #[uniffi(default = None)]
+    pub attention_tier: Option<crate::AttentionTier>,
+    #[uniffi(default = None)]
+    pub attention_since: Option<i64>,
     /// The runtime's session id: unique, what the page and the timeline
     /// name it by.
     pub session_id: String,
@@ -273,7 +277,11 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
     }
     for line in lines {
         let g = by.entry(line.committee.clone()).or_default();
-        if line.status == SessionStatus::NeedsYou {
+        if line
+            .hosted
+            .as_ref()
+            .is_some_and(|s| s.prompt_since.is_some())
+        {
             g.waiting += 1;
         }
         g.active |= line.active;
@@ -284,9 +292,15 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
         .into_iter()
         .map(|(committee, mut g)| {
             g.sessions.sort_by(|a, b| {
-                b.chair
-                    .cmp(&a.chair)
-                    .then_with(|| a.display_name.cmp(&b.display_name))
+                a.attention_tier
+                    .unwrap_or_default()
+                    .sort_key(a.attention_since)
+                    .cmp(
+                        &b.attention_tier
+                            .unwrap_or_default()
+                            .sort_key(b.attention_since),
+                    )
+                    .then_with(|| b.chair.cmp(&a.chair))
                     .then_with(|| a.session_id.cmp(&b.session_id))
             });
             SessionGroup {
@@ -365,6 +379,14 @@ fn time(t: DateTime<Utc>) -> SystemTime {
     t.into()
 }
 
+fn attention_status(tier: crate::AttentionTier, status: SessionStatus) -> SessionStatus {
+    match tier {
+        crate::AttentionTier::NeedsYou => SessionStatus::NeedsYou,
+        crate::AttentionTier::DoneUnread => SessionStatus::Unread,
+        _ => status,
+    }
+}
+
 fn hosted_line(r: &SessionRow, waiting: &[Waiting], locale: Locale) -> SessionLine {
     let unread = unread_from(&r.primary, waiting);
     let running = r.is_running();
@@ -377,8 +399,11 @@ fn hosted_line(r: &SessionRow, waiting: &[Waiting], locale: Locale) -> SessionLi
         r.paused,
         running,
     );
+    let st = attention_status(r.attention_tier, st);
     let hosted = HostedSession::from(r);
     SessionLine {
+        attention_tier: Some(r.attention_tier),
+        attention_since: r.attention_since,
         session_id: r.session_id.clone(),
         display_name: hosted.display_name.clone(),
         mention: hosted.mention.clone(),
@@ -402,8 +427,13 @@ fn hosted_line(r: &SessionRow, waiting: &[Waiting], locale: Locale) -> SessionLi
 
 fn local_line(r: &LocalSessionRow, waiting: &[Waiting], locale: Locale) -> SessionLine {
     let unread = unread_from(&r.primary, waiting);
-    let st = status(false, &r.delivery, r.working, unread, false, true);
+    let st = attention_status(
+        r.attention_tier,
+        status(false, &r.delivery, r.working, unread, false, true),
+    );
     SessionLine {
+        attention_tier: Some(r.attention_tier),
+        attention_since: r.attention_since,
         session_id: r.session_id.clone(),
         display_name: r
             .shown_name
@@ -469,6 +499,8 @@ mod tests {
 
     fn session(id: &str, display_name: &str, committee: Option<&str>, active: bool) -> SessionLine {
         SessionLine {
+            attention_tier: None,
+            attention_since: None,
             session_id: id.to_string(),
             display_name: display_name.to_string(),
             mention: format!("[senator::{id}]"),

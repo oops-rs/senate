@@ -295,11 +295,8 @@ impl Model {
                 // How agents are named (the driver reads them at most every
                 // few minutes).
                 fx.refresh.push(Refresh::Aliases);
-                // The first status after connecting reads the hosted
-                // sessions; after that, the `sessions` line says when.
-                if self.sessions.is_none() {
-                    fx.refresh.push(Refresh::Sessions);
-                }
+                // The host's PTY and viewer markers can change without a hook.
+                fx.refresh.push(Refresh::Sessions);
             }
             WatchEvent::ApprovalRequested(approval) => {
                 let approval = *approval;
@@ -307,10 +304,12 @@ impl Model {
                     fx.notices.push(Notice::ApprovalArrived(approval.clone()));
                 }
                 self.approvals.insert(approval.id.clone(), approval);
+                fx.refresh.push(Refresh::Sessions);
                 fx.touched = true;
             }
             WatchEvent::ApprovalResolved { id, .. } => {
                 self.approvals.remove(&id);
+                fx.refresh.push(Refresh::Sessions);
                 fx.touched = true;
             }
             // Who works the desk changed: the docket may be another one.

@@ -1608,6 +1608,11 @@ async fn hosted_stop_reminds_only_about_delivered_unanswered_relays_once() {
             .mark_read(
                 &[(launch.senator.clone(), committee(), root.seq)],
                 &launch.session_id,
+                h.store()
+                    .session(&launch.session_id)
+                    .unwrap()
+                    .unwrap()
+                    .incarnation,
             )
             .unwrap();
         roots.push(root.seq);
@@ -1721,7 +1726,11 @@ async fn a_codex_approval_on_a_relay_reports_the_task_even_at_an_attended_termin
     );
     h.store().enqueue(&launch.senator, &older).unwrap();
     h.store()
-        .mark_read(&[(launch.senator.clone(), committee(), older.seq)], native)
+        .mark_read(
+            &[(launch.senator.clone(), committee(), older.seq)],
+            native,
+            h.store().session(native).unwrap().unwrap().incarnation,
+        )
         .unwrap();
     let root = h.server.append_silently(request);
     let mut status = StatusPayload::new(StatusState::Processing);
@@ -2245,6 +2254,11 @@ async fn session_approve_chooses_the_option_of_a_hosted_claude_dialog() {
         .mark_read(
             &[(launch.senator.clone(), committee(), root.seq)],
             &launch.session_id,
+            h.store()
+                .session(&launch.session_id)
+                .unwrap()
+                .unwrap()
+                .incarnation,
         )
         .unwrap();
     let keys = || std::fs::read_to_string(project.join(".keys")).unwrap_or_default();

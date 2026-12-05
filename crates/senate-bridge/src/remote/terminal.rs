@@ -1,5 +1,5 @@
 //! Only the terminal input frames deliberately supported by remote attach
-//! can cross to the local host. Watch has no input path.
+//! can cross to its PTY. A watch can acknowledge a painted screen.
 
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ pub(super) async fn relay(
     wire: impl AsyncRead + AsyncWrite + Unpin,
     mut host: crate::local::Stream,
     attach: bool,
+    report_views: bool,
 ) -> anyhow::Result<()> {
     let (mut incoming, mut outgoing) = split(wire);
     let (activity, mut events) = watch::channel(());
@@ -29,6 +30,21 @@ pub(super) async fn relay(
         tokio::select! {
             result = attach_input(&mut incoming, &mut input, &activity) => result,
             result = output(&mut display, &mut outgoing, &activity) => result,
+            result = idle => result,
+        }
+    } else if report_views {
+        let (mut display, mut control) = host.split();
+        // This is the read-only host socket. Only the fixed acknowledgement
+        // can reach it; remote key, resize and fit bytes close the stream.
+        let reads = async {
+            while incoming.read_u8().await.ok() == Some(crate::host::watch::VIEWED) {
+                send(&mut control, &[crate::host::watch::VIEWED]).await?;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            result = reads => result,
+            result = output(&mut display,&mut outgoing,&activity) => result,
             result = idle => result,
         }
     } else {
@@ -104,6 +120,22 @@ async fn attach_input(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_watch_receipts_only_acknowledge_the_painted_screen() -> anyhow::Result<()> {
+        let (wire, mut client) = tokio::io::duplex(32);
+        let (host, mut screen) = crate::local::Stream::pair()?;
+        let relay = tokio::spawn(relay(wire, host, false, true));
+        client
+            .write_all(&[crate::host::watch::VIEWED, RESIZE])
+            .await?;
+        let mut received = Vec::new();
+        screen.read_to_end(&mut received).await?;
+        relay.await??;
+        assert_eq!(received, [crate::host::watch::VIEWED]);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stalled_terminal_writes_time_out() -> anyhow::Result<()> {
         let (mut writer, _reader) = tokio::io::duplex(1);
@@ -119,7 +151,7 @@ mod tests {
         let (wire, _peer) = tokio::io::duplex(1);
         let (host, _remote_host) = crate::local::Stream::pair()?;
         let start = tokio::time::Instant::now();
-        assert!(relay(wire, host, false).await.is_err());
+        assert!(relay(wire, host, false, false).await.is_err());
         assert!(start.elapsed() >= IDLE);
         Ok(())
     }

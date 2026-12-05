@@ -249,6 +249,10 @@ fn conference_action_item_view(item: &ConferenceActionItem) -> ConferenceActionI
 /// One hosted session: a terminal this machine runs for a senator.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HostedSession {
+    #[uniffi(default = None)]
+    pub attention_tier: Option<crate::AttentionTier>,
+    #[uniffi(default = None)]
+    pub attention_since: Option<i64>,
     pub display_name: String,
     pub active: bool,
     /// What commands take to name it: `committee::alias`, else its id.
@@ -285,6 +289,8 @@ pub struct HostedSession {
 impl From<&SessionRow> for HostedSession {
     fn from(r: &SessionRow) -> Self {
         Self {
+            attention_tier: Some(r.attention_tier),
+            attention_since: r.attention_since,
             label: r.label(),
             display_name: r.display_name(false),
             active: r.is_active(),
@@ -1826,6 +1832,8 @@ mod tests {
 
     fn prompt_session(id: &str, secs: u64) -> HostedSession {
         HostedSession {
+            attention_tier: None,
+            attention_since: None,
             display_name: id.to_string(),
             active: true,
             label: format!("payments::{id}"),

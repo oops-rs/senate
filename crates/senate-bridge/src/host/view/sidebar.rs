@@ -59,6 +59,16 @@ impl Sidebar {
                 groups.entry(&t.session.committee).or_default().push(i);
             }
         }
+        for members in groups.values_mut() {
+            members.sort_by_key(|&i| {
+                let s = &tiles[i].session;
+                (
+                    s.attention_tier.sort_key(s.attention_since),
+                    !s.chair,
+                    &s.key,
+                )
+            });
+        }
         groups
     }
 
@@ -325,7 +335,12 @@ impl Viewer {
                             } else {
                                 ""
                             };
-                            let mark = if s.approval.is_some() { "!" } else { " " };
+                            let mark = match s.attention_tier {
+                                crate::ipc::AttentionTier::DoneUnread => "●",
+                                crate::ipc::AttentionTier::NeedsYou => "!",
+                                _ if s.approval.is_some() => "!",
+                                _ => " ",
+                            };
                             let badges = format!("{status}{role}{attached}");
                             let name_width =
                                 usize::from(width).saturating_sub(paint_width(&badges) + 4);
@@ -374,6 +389,11 @@ mod tests {
             alias: name.into(),
             title: name.into(),
             committee: committee.into(),
+            attention_tier: match state {
+                State::Stopped | State::Paused => crate::ipc::AttentionTier::Inactive,
+                State::Working => crate::ipc::AttentionTier::Working,
+                _ => crate::ipc::AttentionTier::Idle,
+            },
             state,
             tty: PathBuf::from(format!("/no-host/{name}/tty")),
             ..Session::default()
@@ -399,6 +419,33 @@ mod tests {
         v.initial(Some("build"));
         v
     }
+    #[tokio::test]
+    async fn sidebar_orders_by_attention_then_oldest_in_tier() {
+        use crate::ipc::AttentionTier::*;
+        let mut v = Viewer::new(Mode::Grid, None);
+        let inputs = [
+            (Idle, None),
+            (NeedsYou, Some(70)),
+            (Inactive, None),
+            (Working, Some(10)),
+            (DoneUnread, Some(20)),
+            (NeedsYou, Some(30)),
+        ];
+        v.list(
+            inputs
+                .iter()
+                .enumerate()
+                .map(|(i, &(tier, since))| Session {
+                    attention_tier: tier,
+                    attention_since: since,
+                    ..row(&i.to_string(), "c", State::Running)
+                })
+                .collect(),
+        );
+        assert_eq!(v.sidebar.groups(&v.tiles)["c"], [5, 1, 4, 3, 0, 2]);
+        assert!(v.paint(30, 120).contains("●"));
+    }
+
     fn key(v: &mut Viewer, bytes: &[u8]) -> Option<Left> {
         v.input(&mut bytes.to_vec(), 30, 120).1
     }

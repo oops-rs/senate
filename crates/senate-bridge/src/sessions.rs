@@ -464,8 +464,22 @@ pub(crate) mod tests {
     use crate::session::Runtime;
     use senate_core::{CommitteeId, EventId};
 
+    #[test]
+    fn older_session_rows_decode_without_attention_fields() {
+        let row = row("agent", None, HostState::Running);
+        let mut wire = serde_json::to_value(&row).unwrap();
+        let object = wire.as_object_mut().unwrap();
+        object.remove("attention_tier");
+        object.remove("attention_since");
+        let older: SessionRow = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.attention_tier, crate::ipc::AttentionTier::Idle);
+        assert_eq!(older.attention_since, None);
+    }
+
     pub(crate) fn row(name: &str, alias: Option<&str>, state: HostState) -> SessionRow {
         SessionRow {
+            attention_tier: Default::default(),
+            attention_since: None,
             host_health: None,
             codex_scope_advisory: false,
             paused: false,

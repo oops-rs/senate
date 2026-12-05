@@ -193,9 +193,11 @@ mod replace;
 mod roles;
 mod roster;
 mod secretary_work;
+mod session_attention;
 mod session_drop;
 mod session_history;
 mod session_timeline;
+use crate::host::evidence::{self, Hook};
 mod spawn_attempt;
 mod terminal_use;
 
@@ -576,6 +578,7 @@ pub(crate) struct Shared {
     secretary_ensure: tokio::sync::Mutex<()>,
     /// Serializes the attempt lookup, launch, and durable receipt.
     spawn_attempts: tokio::sync::Mutex<()>,
+    escalations: Mutex<BTreeMap<CommitteeId, session_attention::Escalations>>,
     display_aliases: Mutex<Option<(Instant, senate_core::alias::KnownAliases)>>,
     host_notices_ready: Notify,
     active_stop_notices: Mutex<BTreeMap<EventId, SenatorName>>,
@@ -1296,6 +1299,7 @@ impl Shared {
             secretary_ensure: tokio::sync::Mutex::new(()),
             spawn_attempts: tokio::sync::Mutex::new(()),
             display_aliases: Mutex::new(None),
+            escalations: Mutex::new(BTreeMap::new()),
             host_notices_ready: Notify::new(),
             active_stop_notices: Mutex::new(BTreeMap::new()),
             hosted_approvals: hosted_approvals::Monitor::default(),
@@ -2118,6 +2122,7 @@ impl Shared {
         }
         match self.store.reset_for_epoch(server, new) {
             Ok(summary) => {
+                lock(&self.escalations).clear();
                 *generation += 1;
                 self.resyncs.send_replace(*generation);
                 for p in lock(&self.pushes).values_mut() {
@@ -2426,6 +2431,11 @@ impl Shared {
         event: &Event,
         dirty: &Notify,
     ) -> Result<(), StoreError> {
+        if let Some(cached) = lock(&self.escalations).get_mut(&event.committee)
+            && event.seq > cached.head
+        {
+            cached.expired = true;
+        }
         self.activity.publish(event, true);
         if self.observe_chair(event) {
             self.seed_chair(&event.committee).await;
@@ -3229,7 +3239,10 @@ impl Shared {
         }
         // The routing pass may have selected this session before a join committed.
         if !self.store.session(sid)?.is_some_and(|s| {
-            s.is_live() && s.agent == *agent && s.committee() == session.committee()
+            s.is_live()
+                && s.incarnation == session.incarnation
+                && s.agent == *agent
+                && s.committee() == session.committee()
         }) {
             return Ok(true);
         }
@@ -3243,7 +3256,9 @@ impl Shared {
             // its next hook. Hold it straight from pending: were it in
             // flight first, a hook running just then would find nothing and
             // the backlog would wait for the hook after it.
-            let held = self.store.hold_pending_for_hooks(&keys, sid)?;
+            let held = self
+                .store
+                .hold_pending_for_hooks(&keys, sid, session.incarnation)?;
             self.observe_routes(
                 &held,
                 senate_observe_protocol::RoutePhase::HeldForHook,
@@ -3258,7 +3273,9 @@ impl Shared {
             }
             return Ok(false);
         }
-        let claimed = self.store.claim_inflight_with_held(&keys, sid)?;
+        let claimed = self
+            .store
+            .claim_inflight_with_held(&keys, sid, session.incarnation)?;
         if self
             .observe
             .as_ref()
@@ -3315,7 +3332,7 @@ impl Shared {
         events.truncate(rendered.included);
         let mut again = false;
         if !later.is_empty() {
-            self.store.release(&later)?;
+            self.store.release(&later, sid, session.incarnation)?;
             again = true;
         }
         let now = keys_of(agent, &events);
@@ -3336,14 +3353,19 @@ impl Shared {
                     Some(name) => name,
                     None => "push",
                 };
-                let delivered = self.store.finish_inflight(&now, sid, via)?;
+                let delivered = self
+                    .store
+                    .finish_inflight(&now, sid, session.incarnation, via)?;
+                if delivered.is_empty() {
+                    return Ok(true);
+                }
                 self.observe_routes(
                     &delivered,
                     senate_observe_protocol::RoutePhase::Delivered,
                     None,
                 );
                 self.own_roots(agent, &batch.events, sid)?;
-                self.store.set_socket_ok(sid, true)?;
+                self.store.record_transport(session, true)?;
                 self.store.consume_dropped(agent, &committee, dropped)?;
                 self.note_delivered(sid);
                 tracing::info!(
@@ -3355,12 +3377,21 @@ impl Shared {
                 );
             }
             DeliveryOutcome::Spawned => {
-                self.store.finish_inflight(&now, sid, "spawned")?;
+                if self
+                    .store
+                    .finish_inflight(&now, sid, session.incarnation, "spawned")?
+                    .is_empty()
+                {
+                    return Ok(true);
+                }
                 self.own_roots(agent, &batch.events, sid)?;
                 self.store.consume_dropped(agent, &committee, dropped)?;
             }
             DeliveryOutcome::Queued => {
-                let held = self.store.hold_for_hooks(&now, sid)?;
+                let held = self.store.hold_for_hooks(&now, sid, session.incarnation)?;
+                if held.is_empty() {
+                    return Ok(false);
+                }
                 self.observe_routes(
                     &held,
                     senate_observe_protocol::RoutePhase::HeldForHook,
@@ -3403,11 +3434,18 @@ impl Shared {
                 reason,
                 unreachable,
             } => {
-                self.store.release(&now)?;
+                if self
+                    .store
+                    .release(&now, sid, session.incarnation)?
+                    .is_empty()
+                {
+                    return Ok(true);
+                }
                 if unreachable {
                     tracing::warn!(session = sid, %reason, "session unreachable; marking stale");
-                    self.store.set_socket_ok(sid, false)?;
-                    self.store.set_session_state(sid, SessionState::Stale)?;
+                    if !self.store.record_transport(session, false)? {
+                        return Ok(true);
+                    }
                     self.no_longer_working(sid);
                     lock(&self.pushes).remove(sid);
                     self.committees_changed.notify_one();
@@ -3589,7 +3627,7 @@ impl Shared {
         };
         let sid = format!("{}{}", companion::SESSION_PREFIX, EventId::new());
         let keys = vec![key];
-        if self.store.claim_inflight(&keys, &sid)?.is_empty() {
+        if self.store.claim_inflight(&keys, &sid, 1)?.is_empty() {
             return Ok(());
         }
         let notes = format::PushNotes {
@@ -3655,9 +3693,9 @@ impl Shared {
                 .take()
                 .is_some_and(|running| running.answered);
             let settled = if answered {
-                shared.store.finish_inflight(&keys, &sid, "companion")
+                shared.store.finish_inflight(&keys, &sid, 1, "companion")
             } else {
-                shared.store.release(&keys)
+                shared.store.release(&keys, &sid, 1)
             };
             if let Err(e) = settled {
                 tracing::warn!(companion = %sid, "recording the companion's outcome: {e}");
@@ -3683,6 +3721,7 @@ impl Shared {
         let c = running.as_ref().filter(|c| c.session_id == sid)?;
         let now = chrono::Utc::now();
         Some(Session {
+            incarnation: 1,
             session_id: c.session_id.clone(),
             runtime: Runtime::Claude,
             agent: c.agent.clone(),
@@ -4400,6 +4439,9 @@ impl Shared {
         } else {
             HashMap::new()
         };
+        let needs_person = self
+            .human_attention(hosted.iter().map(|(s, _)| s).chain(&local))
+            .await;
         let mut prompts = self.hosted_prompts();
         let standings = self.standings();
         for (session, host_id) in hosted {
@@ -4425,7 +4467,17 @@ impl Shared {
                 facts.started_at,
                 transcripts.remove(&session.session_id),
             );
+            let prompt_at = prompt
+                .as_ref()
+                .map(|p| p.since.timestamp_millis())
+                .into_iter()
+                .chain(needs_person.get(&session.session_id).copied())
+                .min();
+            let (evidence, attention_tier, attention_since) =
+                self.session_attention(&session, prompt_at, Some(&facts))?;
             rows.push(SessionRow {
+                attention_tier,
+                attention_since,
                 host_health: host_health.map(Box::new),
                 codex_scope_advisory: facts.running
                     && session.runtime == Runtime::Codex
@@ -4453,7 +4505,7 @@ impl Shared {
                     .map_err(internal)?,
                 dir: session.cwd.clone(),
                 branch: session.branch.clone(),
-                working: facts.running && self.session_working(&session),
+                working: matches!(evidence, evidence::Evidence::Working(_)),
                 last_activity,
                 title,
                 state: if facts.running {
@@ -4465,13 +4517,7 @@ impl Shared {
                 attached: facts.attached,
                 typed_secs_ago: facts.typed_secs_ago,
                 viewer_tty: facts.viewer_tty,
-                delivery: self.session_delivery(
-                    facts.running,
-                    facts.running && self.session_working(&session),
-                    prompt.is_some(),
-                    facts.quiet_for,
-                    standings.get(&session.session_id),
-                ),
+                delivery: self.session_delivery(evidence, standings.get(&session.session_id)),
                 prompt,
                 paused: !facts.running && paused.contains(&session.agent),
             });
@@ -4504,15 +4550,16 @@ impl Shared {
                 None,
                 transcripts.remove(&session.session_id),
             );
-            let working = self.session_working(&session);
+            let (evidence, attention_tier, attention_since) = self.session_attention(
+                &session,
+                needs_person.get(&session.session_id).copied(),
+                None,
+            )?;
+            let working = matches!(evidence, evidence::Evidence::Working(_));
             local_rows.push(LocalSessionRow {
-                delivery: self.session_delivery(
-                    true,
-                    working,
-                    false,
-                    None,
-                    standings.get(&session.session_id),
-                ),
+                attention_tier,
+                attention_since,
+                delivery: self.session_delivery(evidence, standings.get(&session.session_id)),
                 session_id: session.session_id,
                 shown_name: Some(senate_core::alias::display_name(
                     aliases.as_ref(),
@@ -4889,9 +4936,19 @@ impl Shared {
         }
         match report.event {
             HookEvent::UserPromptSubmit if session.runtime != Runtime::Acp => {
+                self.store
+                    .observe_hook(
+                        &session,
+                        Hook::Working,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .map_err(internal)?;
                 lock(&self.working_sessions).insert(session.session_id.clone(), began);
             }
             HookEvent::SessionStart if report.source.as_deref() != Some("compact") => {
+                self.store
+                    .observe_hook(&session, Hook::Ready, chrono::Utc::now().timestamp_millis())
+                    .map_err(internal)?;
                 self.no_longer_working(&session.session_id);
             }
             _ => {}
@@ -5140,14 +5197,15 @@ impl Shared {
 
     /// How many messages wait for `session_id`'s next hook.
     async fn on_waiting(&self, session_id: &str) -> Result<crate::ipc::WaitingReply, IpcError> {
+        let stopped_at = chrono::Utc::now().timestamp_millis();
+        let turn = lock(&self.working_sessions).get(session_id).copied();
+        let session = self.store.session(session_id).map_err(internal)?;
         // Asked by the Stop hook: the turn ended, so no dialog waits.
         if let Err(error) = self.on_claude_turn_end(session_id).await {
             tracing::warn!(%error, session_id, "settling hosted approvals at turn end");
         }
-        let turn = lock(&self.working_sessions).get(session_id).copied();
         let mut waiting = 0;
         let mut unanswered = Vec::new();
-        let session = self.store.session(session_id).map_err(internal)?;
         if let Some(session) = &session
             && session.is_live()
             && let Some(committee) = session.committee()
@@ -5185,10 +5243,21 @@ impl Shared {
                 }
             }
         }
-        if waiting == 0 && unanswered.is_empty() && turn.is_some() {
+        if waiting == 0
+            && unanswered.is_empty()
+            && let Some(session) = &session
+        {
             let mut working = lock(&self.working_sessions);
             if working.get(session_id).copied() == turn {
+                self.store
+                    .observe_hook(session, Hook::Stopped, stopped_at)
+                    .map_err(internal)?;
                 working.remove(session_id);
+                let watch = self.watch.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(evidence::DONE_DEBOUNCE as u64)).await;
+                    let _ = watch.send(WatchEvent::Sessions);
+                });
                 self.publish(WatchEvent::Sessions);
             }
         }
@@ -5273,7 +5342,10 @@ impl Shared {
             )
             .included;
             let keys = keys_of(agent, &events[..fit]);
-            let claimed = self.store.claim_for_hook(&keys, sid).map_err(internal)?;
+            let claimed = self
+                .store
+                .claim_for_hook(&keys, sid, session.incarnation)
+                .map_err(internal)?;
             self.observe_routes(
                 &claimed,
                 senate_observe_protocol::RoutePhase::Delivered,
@@ -7090,7 +7162,12 @@ impl Shared {
         };
         // Directed events the agent has now read need no push.
         self.store
-            .read_through(&agent, &committee, read, Some(&session.session_id))
+            .read_through(
+                &agent,
+                &committee,
+                read,
+                Some((&session.session_id, session.incarnation)),
+            )
             .map_err(internal)?;
         let reader = self.reader(&agent);
         Ok(CatchUpReply {
@@ -7658,7 +7735,10 @@ impl Shared {
 }
 
 impl Front {
-    pub(crate) async fn remote_sessions(&self) -> anyhow::Result<Vec<crate::remote::Row>> {
+    pub(crate) async fn remote_sessions(
+        &self,
+        attention: bool,
+    ) -> anyhow::Result<Vec<crate::remote::Row>> {
         let sessions = self
             .primary()
             .on_sessions(false)
@@ -7668,6 +7748,9 @@ impl Front {
             .rows
             .into_iter()
             .map(|row| crate::remote::Row {
+                attention_tier: attention.then_some(row.attention_tier),
+                attention_since: row.attention_since.filter(|_| attention),
+                chair: attention && row.chair,
                 label: row.label(),
                 running: row.is_running(),
                 session: row.session_id,
