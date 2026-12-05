@@ -3859,11 +3859,13 @@ pub fn codex_thread(meta: &serde_json::Map<String, serde_json::Value>) -> Option
         .map(str::to_string)
 }
 
-/// agy advertises the root conversation even for a call from a subagent.
+/// agy advertises the root conversation even for a call from a subagent;
+/// fall back to `conversation_id` if a call carries only that key.
 fn agy_session_from_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     let id = meta
-        .get("antigravity.google/root_conversation_id")?
-        .as_str()?;
+        .get("antigravity.google/root_conversation_id")
+        .or_else(|| meta.get("antigravity.google/conversation_id"))
+        .and_then(serde_json::Value::as_str)?;
     crate::session::agy_session_key(id)
 }
 
@@ -3888,6 +3890,19 @@ impl SenateMcp {
         };
         Some(this)
     }
+    async fn resolve_for_request(&self, context: &RequestContext<RoleServer>) -> Option<Self> {
+        let mut scoped = self.for_request(context)?;
+        if scoped.runtime == Runtime::Agy
+            && scoped.selector.session_id.is_none()
+            && let Ok(Some(caller)) = self
+                .call::<Option<ipc::CallerSession>>(&Request::CallerSession)
+                .await
+            && caller.session_id.starts_with("agy:")
+        {
+            scoped.selector.session_id = Some(caller.session_id);
+        }
+        Some(scoped)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -3897,7 +3912,7 @@ impl ServerHandler for SenateMcp {
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
-        let scoped = self.for_request(&context);
+        let scoped = self.resolve_for_request(&context).await;
         let this = scoped.as_ref().unwrap_or(self);
         if this.runtime == Runtime::Agy && this.selector.session_id.is_none() {
             let reason = this.locale.pick(
@@ -3954,7 +3969,7 @@ impl ServerHandler for SenateMcp {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let scoped = self.for_request(&context);
+        let scoped = self.resolve_for_request(&context).await;
         let this = scoped.as_ref().unwrap_or(self);
         let bound: Result<BoundReply, _> = this
             .call(&Request::Bound {
@@ -3995,7 +4010,7 @@ impl ServerHandler for SenateMcp {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let scoped = self.for_request(&context);
+        let scoped = self.resolve_for_request(&context).await;
         let this = scoped.as_ref().unwrap_or(self);
         let Some(committee) = parse_brief_uri(&request.uri) else {
             return Err(McpError::resource_not_found(

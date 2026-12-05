@@ -2295,6 +2295,10 @@ async fn hosted_agy_whoami_uses_the_root_conversation_and_process_owner() {
     std::fs::write(h.paths.config(), format!("[agy]\nbin = {program:?}\n")).unwrap();
     start(&mut h).await;
     let (launch, terminal) = Terminal::spawn(&h, project.clone(), HostedRuntime::Agy).await;
+    eventually("agy MCP fifo", WAIT, || {
+        project.join(".rpc").exists().then_some(())
+    })
+    .await;
     let mut input = tokio::fs::OpenOptions::new()
         .write(true)
         .open(project.join(".rpc"))
@@ -2304,26 +2308,29 @@ async fn hosted_agy_whoami_uses_the_root_conversation_and_process_owner() {
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agy","version":"test"}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami","arguments":{},"_meta":{"antigravity.google/root_conversation_id":conversation}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"whoami","arguments":{}}}),
     ] {
         input
             .write_all(format!("{frame}\n").as_bytes())
             .await
             .unwrap();
     }
-    let reply = eventually("agy MCP identity", WAIT, || {
-        std::fs::read_to_string(project.join(".result"))
-            .ok()?
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|reply| reply["id"] == 2)
-    })
-    .await;
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-    let identity: ipc::SessionIdentity =
-        serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"));
-    assert_eq!(identity.caller.senator, launch.senator);
-    assert_eq!(identity.caller.session_id, launch.session_id);
-    assert_eq!(identity.caller.committee, Some(committee()));
+    for id in [2, 3] {
+        let reply = eventually("agy MCP identity", WAIT, || {
+            std::fs::read_to_string(project.join(".result"))
+                .ok()?
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|reply| reply["id"] == id)
+        })
+        .await;
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let identity: ipc::SessionIdentity =
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(identity.caller.senator, launch.senator);
+        assert_eq!(identity.caller.session_id, launch.session_id);
+        assert_eq!(identity.caller.committee, Some(committee()));
+    }
     terminal.stop();
     h.stop().await;
 }
