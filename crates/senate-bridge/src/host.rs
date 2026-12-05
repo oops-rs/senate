@@ -66,9 +66,7 @@ use anyhow::{Context, bail, ensure};
 use pty_process::{OwnedWritePty, Size};
 use senate_core::EventId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Child;
-#[cfg(not(target_os = "linux"))]
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast;
