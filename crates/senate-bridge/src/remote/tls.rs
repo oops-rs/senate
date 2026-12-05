@@ -25,6 +25,13 @@ fn key(
     ))
 }
 
+/// `rustls 0.23.48` deprecated the `ring` provider in favour of post-quantum
+/// `aws-lc-rs`; Senate intentionally keeps the pure-Rust/ring feature set.
+#[allow(deprecated)]
+pub(super) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub(super) fn client(dir: &Path, machine: &Machine) -> anyhow::Result<Arc<ClientConfig>> {
     client_with(
         &machine.host,
@@ -48,11 +55,10 @@ pub(super) fn client_with(
         vec![CertificateDer::from(URL_SAFE_NO_PAD.decode(cert)?)],
         PrivateKeyDer::from(PrivatePkcs8KeyDer::from(secret)),
     );
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(cert, secret)?;
+    let mut config = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(cert, secret)?;
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
     Ok(Arc::new(config))
@@ -117,7 +123,7 @@ impl ClientCertVerifier for Clients {
 }
 
 pub(super) fn server(service: &Arc<Service>, pairing: bool) -> anyhow::Result<Arc<ServerConfig>> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = ring_provider();
     let algorithms = provider.signature_verification_algorithms;
     let (cert, secret) = key(&service.dir, &service.identity)?;
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
@@ -182,11 +188,9 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(host_cert)?;
         let client = |version, authenticate| -> anyhow::Result<Arc<ClientConfig>> {
-            let builder = ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_protocol_versions(&[version])?
-            .with_root_certificates(roots.clone());
+            let builder = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_protocol_versions(&[version])?
+                .with_root_certificates(roots.clone());
             let config = if authenticate {
                 let (cert, secret) = key(dir.path(), &client_identity)?;
                 builder.with_client_auth_cert(cert, secret)?

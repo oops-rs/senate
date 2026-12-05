@@ -35,7 +35,7 @@ pub async fn listen(
         cert: URL_SAFE_NO_PAD.encode(device.cert.der()),
         key: URL_SAFE_NO_PAD.encode(device.signing_key.serialize_der()),
     };
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = tls::ring_provider();
     let algorithms = provider.signature_verification_algorithms;
     let config = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(provider))
