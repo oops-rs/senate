@@ -1062,6 +1062,7 @@ async fn start_bridge(
     };
     let shared = Shared::open(config, &paths.state_db(), 0, &common, in_process)?;
     verify_person(&shared).await?;
+    let recovering = shared.store.begin_delivery_recovery()?;
     let remote = match crate::remote::Service::open(&paths).await {
         Ok(remote) => remote,
         Err(error) => {
@@ -1107,6 +1108,11 @@ async fn start_bridge(
     let (shutdown, rx) = watch::channel(false);
     let mut tasks = vec![
         tokio::spawn(serve_ipc(front.clone(), listener, rx.clone())),
+        tokio::spawn(delivery_check::recover(
+            shared.clone(),
+            recovering,
+            rx.clone(),
+        )),
         tokio::spawn(hosted_approvals::observe(shared, observed, rx.clone())),
     ];
     #[cfg(target_os = "macos")]
@@ -1230,13 +1236,6 @@ impl Shared {
         in_process: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let store = Arc::new(Store::open(db).with_context(|| format!("opening {}", db.display()))?);
-        let reset = store.reset_inflight()?;
-        if reset > 0 {
-            tracing::info!(
-                reset,
-                "re-queued items that were in flight at the last exit"
-            );
-        }
         let api = if let Some(local) = common.local.clone() {
             ApiClient::with_local_transport(&config.server_url, local)?
         } else if in_process {
@@ -3322,6 +3321,7 @@ impl Shared {
             events,
             text: rendered.text,
         };
+        self.watch_claude_handoff(session).await;
         self.note_attempt(sid);
         let report = self.ladder.deliver(session, &batch).await;
         tracing::debug!(session = sid, attempts = ?report.attempts, "delivery ladder");
@@ -4907,13 +4907,15 @@ impl Shared {
             .map_or(0, |(_, text)| text.chars().count() + 2)
             + owed.as_ref().map_or(0, |(_, room)| *room);
         self.refresh_display_aliases().await;
-        let (mut context, delivered) = self.hook_context(
-            &session,
-            context_event,
-            brief.as_ref(),
-            chair.as_ref(),
-            reserved,
-        )?;
+        let (mut context, delivered) = self
+            .hook_context(
+                &session,
+                context_event,
+                brief.as_ref(),
+                chair.as_ref(),
+                reserved,
+            )
+            .await?;
         if let Some((owed, _)) = owed {
             context = Some(match context {
                 Some(text) => format!("{text}\n\n{owed}"),
@@ -5172,7 +5174,7 @@ impl Shared {
         })
     }
 
-    fn hook_context(
+    async fn hook_context(
         &self,
         session: &Session,
         event: HookEvent,
@@ -5220,6 +5222,7 @@ impl Shared {
         }
         let mut delivered = 0;
         if !items.is_empty() {
+            self.watch_claude_handoff(session).await;
             let dropped = self.store.dropped(agent, &committee).map_err(internal)?;
             let resent: Vec<ItemKey> = items
                 .iter()
@@ -6979,16 +6982,34 @@ impl Shared {
         let limit = limit
             .unwrap_or(catch_up::DEFAULT_LIMIT)
             .clamp(1, api::MAX_PAGE);
-        let read_before = self
+        let (read_before, epoch) = self
             .api
-            .cursor(&committee, api::CURSOR_READ, Some(&agent))
+            .cursor_with_epoch(&committee, api::CURSOR_READ, Some(&agent), false)
             .await
             .map_err(server_error)?;
+        self.note_epoch(epoch.as_deref()).await;
+        let generation = *self.generation.read().await;
         let page = match self.api.events(&committee, read_before, Some(limit)).await {
             Ok(page) => page,
             Err(e) => return Err(self.page_error(e).await),
         };
         self.note_epoch(page.epoch.as_deref()).await;
+        // Never apply a read cursor from the previous log to reused seqs.
+        let current = self.generation.read().await;
+        if *current != generation
+            || epoch
+                .as_ref()
+                .zip(page.epoch.as_ref())
+                .is_some_and(|(a, b)| a != b)
+        {
+            return Err(IpcError::new(
+                codes::SERVER,
+                self.locale.pick(
+                    "读取期间日志已重置，请重新调用 catch_up。",
+                    "The log was reset during catch-up. Call catch_up again.",
+                ),
+            ));
+        }
         // Read past everything on the page, including events this build
         // cannot show.
         let last = page.events.iter().filter_map(client::seq_of).max();
@@ -7045,7 +7066,7 @@ impl Shared {
         };
         // Directed events the agent has now read need no push.
         self.store
-            .mark_read(&seen, &session.session_id)
+            .read_through(&agent, &committee, read, Some(&session.session_id))
             .map_err(internal)?;
         let reader = self.reader(&agent);
         Ok(CatchUpReply {

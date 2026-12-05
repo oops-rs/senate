@@ -293,6 +293,7 @@ pub struct Inner {
     /// What `/v1/me` says about a Speaker judging roots here.
     pub triaged: bool,
     pub offline: bool,
+    pub refuse_read_cursor: bool,
     /// When set, only this senator can open a new event stream.
     pub only_stream: Option<String>,
     /// Sent as `x-senate-epoch` on every `/v1` response; empty sends none.
@@ -999,6 +1000,13 @@ async fn get_cursor(
         Err(r) => return r,
     };
     let inner = st.inner.lock().unwrap();
+    if name == "read" && inner.refuse_read_cursor {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "internal",
+            "read cursor unavailable",
+        );
+    }
     match inner.cursors.get(&(committee, who, name)) {
         Some(seq) => Json(Cursor { seq: *seq }).into_response(),
         None => api_error(StatusCode::NOT_FOUND, "not_found", "no such cursor"),
@@ -1546,6 +1554,7 @@ impl FakeServer {
                 unseated: None,
                 triaged: true,
                 offline: false,
+                refuse_read_cursor: false,
                 only_stream: None,
                 epoch: "epoch-1".into(),
                 searches: Vec::new(),

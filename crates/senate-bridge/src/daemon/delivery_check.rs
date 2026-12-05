@@ -35,7 +35,7 @@
 //! - an item a runtime took that the record still does not show
 //!   [`CheckTiming::seen_within`] later. For Claude Code and Codex the push
 //!   is always the first move and the typed line the fallback. Such items
-//!   are offered again with the wake, flagged re-sent, after the record is
+//!   are offered again at most once with the wake, flagged re-sent, after the record is
 //!   read once more so nothing seen in the meantime is sent twice.
 //!
 //! Idle is what the terminal shows, not what a hook last said: the TUI
@@ -58,6 +58,9 @@
 //! of only after [`CheckTiming::busy_after`] of work without a pause. A
 //! note of this kind is never itself reported, and one follows when the
 //! message gets through.
+
+mod recovery;
+pub(super) use recovery::recover;
 
 use super::session_timeline::Source;
 use super::*;
@@ -130,6 +133,8 @@ struct Reader {
     runtime: Runtime,
     source: Source,
     after: u64,
+    /// Earliest handoff covered by a continuous Claude transcript watch.
+    continuous_since: chrono::DateTime<chrono::Utc>,
     /// `(committee, seq)` of each message the record shows, with the
     /// latest time the runtime stamped one.
     found: HashMap<(String, u64), Option<chrono::DateTime<chrono::Utc>>>,
@@ -146,6 +151,7 @@ impl Reader {
                 path,
                 runtime,
                 after: 0,
+                continuous_since: chrono::Utc::now(),
                 found: HashMap::new(),
             },
         };
@@ -158,6 +164,12 @@ impl Reader {
             }
             for item in items {
                 reader.after = reader.after.max(item.seq);
+                if matches!(&item.kind, TimelineKind::Notice { text, .. } if text == "Context compacted")
+                {
+                    reader.continuous_since = reader
+                        .continuous_since
+                        .max(item.ts.unwrap_or_else(chrono::Utc::now));
+                }
                 if let TimelineKind::SenateMessage {
                     committee: Some(committee),
                     seq: Some(seq),
@@ -171,11 +183,18 @@ impl Reader {
         }
     }
 
-    fn shows(&self, row: &Tracked) -> bool {
-        let key = (row.item.event.committee.to_string(), row.item.event.seq.0);
+    fn covers_handoff(&self, row: &Tracked) -> bool {
+        self.runtime != Runtime::Claude
+            || row
+                .injected_at
+                .is_some_and(|at| at >= self.continuous_since)
+    }
+
+    fn shows(&self, item: &QueueItem) -> bool {
+        let key = (item.event.committee.to_string(), item.event.seq.0);
         self.found
             .get(&key)
-            .is_some_and(|at| at.is_none_or(|at| at + CLOCK_SLACK >= row.item.enqueued_at))
+            .is_some_and(|at| at.is_none_or(|at| at + CLOCK_SLACK >= item.enqueued_at))
     }
 }
 
@@ -222,6 +241,13 @@ fn root_of(event: &Event) -> Seq {
     event.thread.unwrap_or(event.seq)
 }
 
+/// A final answer settles earlier work. The answer itself still has to
+/// reach its addressee. An archive likewise supersedes earlier events.
+fn supersedes(thread: &senate_core::ThreadSummary, seq: Seq) -> bool {
+    (thread.state == StatusState::Archived && thread.since > seq)
+        || (thread.is_settled() && thread.answer_seq.is_some_and(|answer| answer > seq))
+}
+
 /// `seq 4`, `seq 4 and 7`, `seq 4, 7 and 9`.
 fn seqs_in_words(seqs: &[Seq], locale: Locale) -> String {
     let words: Vec<String> = seqs.iter().map(ToString::to_string).collect();
@@ -256,10 +282,7 @@ impl Shared {
         if event.meta.contains_key(meta::DELIVERY_CHECK) {
             return;
         }
-        match self
-            .store
-            .mark_acted(agent, &event.committee, root_of(event))
-        {
+        match self.store.record_progress(agent, event) {
             // What was reported stuck and is now acted on is said so.
             Ok(marked) if marked > 0 => self.work.notify_one(),
             Ok(_) => {}
@@ -346,11 +369,59 @@ impl Shared {
         }
     }
 
+    /// Observe the target transcript before handing over a push or hook reply. Missing history in a
+    /// newly opened (or rotated) file cannot disprove an earlier handoff.
+    pub(super) async fn watch_claude_handoff(&self, session: &Session) {
+        if session.runtime != Runtime::Claude {
+            return;
+        }
+        let Some(path) = Self::delivery_transcript(session) else {
+            return;
+        };
+        let mut readers = self.checks.readers.lock().await;
+        if readers.contains_key(&session.session_id) {
+            return;
+        }
+        let runtime = session.runtime;
+        let target = path.clone();
+        let Ok(Ok(transcript)) = tokio::task::spawn_blocking(move || {
+            crate::timeline::Transcript::watch_from_end(target, runtime)
+        })
+        .await
+        else {
+            return;
+        };
+        readers.insert(
+            session.session_id.clone(),
+            Reader {
+                path,
+                runtime,
+                source: Source::Jsonl(Box::new(transcript)),
+                after: 0,
+                continuous_since: chrono::DateTime::from_timestamp_millis(
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .expect("current time"),
+                found: HashMap::new(),
+            },
+        );
+    }
+
+    fn delivery_transcript(session: &Session) -> Option<PathBuf> {
+        let path = crate::timeline::path(session)?;
+        // Forks may share cwd and history. Only Claude's own native
+        // session-id.jsonl can give evidence about this inbox.
+        if session.runtime == Runtime::Claude && path.file_stem()?.to_str()? != session.session_id {
+            return None;
+        }
+        Some(path)
+    }
+
     /// Look for `rows` in `session`'s own record and mark the ones it
     /// shows seen; `rows` keeps the rest. `false`: the session has no
     /// record Senate can read.
     async fn confirm_seen(&self, session: &Session, rows: &mut Vec<Tracked>) -> bool {
-        let Some(path) = crate::timeline::path(session) else {
+        let Some(path) = Self::delivery_transcript(session) else {
             return false;
         };
         let runtime = session.runtime;
@@ -367,8 +438,11 @@ impl Shared {
         };
         let (seen, rest): (Vec<Tracked>, Vec<Tracked>) = std::mem::take(rows)
             .into_iter()
-            .partition(|row| reader.shows(row));
-        *rows = rest;
+            .partition(|row| reader.shows(&row.item));
+        *rows = rest
+            .into_iter()
+            .filter(|row| reader.covers_handoff(row))
+            .collect();
         readers.insert(session.session_id.clone(), reader);
         drop(readers);
         if !seen.is_empty() {
@@ -488,7 +562,7 @@ impl Shared {
         let pushable = self.can_push(session)?;
         let retried = matches!(self.hold(sid, true, now), Hold::Indefinitely);
         let held_due = !held.is_empty() && (!pushable || retried);
-        let unseen_due: Vec<&Tracked> = injected
+        let mut unseen_due: Vec<&Tracked> = injected
             .iter()
             .filter(|row| waited(row) >= timing.seen_within)
             .collect();
@@ -536,6 +610,36 @@ impl Shared {
                 .await;
             return Ok(Some(now + timing.stuck_after));
         }
+        // A different recipient can settle the task while this session
+        // is idle. Consult the same thread projection as the inbox before
+        // waking it for a speculative repeat.
+        let committees: BTreeSet<_> = unseen_due
+            .iter()
+            .filter_map(|row| {
+                let event = &row.item.event;
+                (event.thread.is_some() || matches!(event.kind, Kind::Question | Kind::Request))
+                    .then_some(&event.committee)
+            })
+            .collect();
+        for committee in committees {
+            let threads = self.api.threads(committee, None).await?;
+            let settled: Vec<_> = unseen_due
+                .iter()
+                .filter(|row| {
+                    let event = &row.item.event;
+                    &event.committee == committee
+                        && threads.threads.iter().any(|thread| {
+                            thread.root == root_of(event) && supersedes(thread, event.seq)
+                        })
+                })
+                .map(|row| row.item.key())
+                .collect();
+            self.store.withdraw_settled(&settled)?;
+            unseen_due.retain(|row| !settled.contains(&row.item.key()));
+        }
+        if !held_due && unseen_due.is_empty() {
+            return Ok(None);
+        }
         let wake = crate::host::control::wake(
             &paths,
             &host,
@@ -555,8 +659,8 @@ impl Shared {
                 // read it once more: what it gained since the pass began
                 // must not be sent twice.
                 let mut again: Vec<Tracked> = unseen_due.into_iter().cloned().collect();
-                if !again.is_empty() {
-                    self.confirm_seen(session, &mut again).await;
+                if !again.is_empty() && !self.confirm_seen(session, &mut again).await {
+                    again.clear();
                 }
                 let offered = self.store.offer_again(&keys_of_rows(&again), sid)?;
                 tracing::info!(
@@ -1015,15 +1119,15 @@ mod tests {
             }
         };
         for seq in [4, 5, 6] {
-            assert!(reader.shows(&row("refund", seq)), "seq {seq}");
+            assert!(reader.shows(&row("refund", seq).item), "seq {seq}");
         }
-        assert!(!reader.shows(&row("refund", 7)), "queued is not taken");
+        assert!(!reader.shows(&row("refund", 7).item), "queued is not taken");
         assert!(
-            !reader.shows(&row("refund", 8)),
+            !reader.shows(&row("refund", 8).item),
             "written before it was received"
         );
         assert!(
-            !reader.shows(&row("ledger", 4)),
+            !reader.shows(&row("ledger", 4).item),
             "another committee's seq 4"
         );
 
@@ -1035,7 +1139,7 @@ mod tests {
             );
             Reader::scan(Some(reader), path.clone(), Runtime::Claude).unwrap()
         };
-        assert!(reader.shows(&row("refund", 7)));
+        assert!(reader.shows(&row("refund", 7).item));
         assert!(Reader::scan(None, "/nonexistent/record.jsonl".into(), Runtime::Claude).is_none());
     }
 
@@ -1070,6 +1174,11 @@ mod tests {
                 Some(Path::new("/work/record.jsonl"))
             );
         }
+        let mut seat = session("claude", "parent");
+        seat.transcript_path = Some("/work/sibling.jsonl".into());
+        assert!(Shared::delivery_transcript(&seat).is_none());
+        seat.transcript_path = Some("/work/parent.jsonl".into());
+        assert!(Shared::delivery_transcript(&seat).is_some());
         let agy = session("agy", "agy:7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f");
         assert!(crate::timeline::path(&agy).is_some_and(|path| {
             path.ends_with("conversations/7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f.db")

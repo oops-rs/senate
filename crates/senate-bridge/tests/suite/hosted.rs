@@ -7539,3 +7539,54 @@ async fn attaching_a_session_senate_does_not_host_says_what_it_is() {
     let _ = hosted;
     h.stop().await;
 }
+
+// The second push forces a real wake and replay. A compacted transcript
+// can justify that retry for the new push only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_compaction_excludes_the_older_push_from_the_next_wake() {
+    use senate_bridge::ipc::{HookEvent, HookReply};
+
+    let mut fixture = HostedClaude::launch(false).await;
+    let h = &fixture.h;
+    let native = fixture.seat.session_id.clone();
+    let inbox = common::FakeInbox::bind(h.dir.path().join("compact-inbox.sock"));
+    let transcript = fixture.project.join(format!("{native}.jsonl"));
+    std::fs::write(&transcript, "").unwrap();
+    let pid = fixture.pid();
+    let mut hook = fixture.hook(
+        &native,
+        HookEvent::SessionStart,
+        Some("startup"),
+        Some(pid),
+        &[pid],
+    );
+    let Request::SessionHook(report) = &mut hook else {
+        unreachable!()
+    };
+    report.socket = Some(inbox.path.clone());
+    let _: HookReply = call(h, &hook).await;
+
+    let old = note_to(h, &fixture.seat, "answer omitted from the summary");
+    inbox.wait_messages(1).await;
+    eventually("original handoff recorded", CHECKED, || {
+        (h.reach_of(fixture.seat.senator.as_str(), old.seq.0)? == ("injected", false)).then_some(())
+    })
+    .await;
+    let summary = serde_json::json!({"type":"user", "isCompactSummary":true,
+        "timestamp":chrono::Utc::now(), "message":{"role":"user","content":"Continued from summary"}});
+    std::fs::write(&transcript, format!("{summary}\n")).unwrap();
+    note_to(h, &fixture.seat, "new push missing after compaction");
+    let messages = inbox.wait_messages(3).await;
+    assert!(
+        messages[2].contains("are sent again")
+            && messages[2].contains("new push missing after compaction"),
+        "{}",
+        messages[2]
+    );
+    assert!(
+        !messages[2].contains("answer omitted from the summary"),
+        "{}",
+        messages[2]
+    );
+    fixture.h.stop().await;
+}

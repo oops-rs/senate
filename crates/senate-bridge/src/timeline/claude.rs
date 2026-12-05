@@ -8,6 +8,9 @@ pub(super) fn events(record: &Value) -> Vec<Event> {
         return Vec::new();
     }
     match record["type"].as_str() {
+        Some("user") if record["isCompactSummary"] == true => {
+            vec![parse::notice("info", "Context compacted")]
+        }
         Some("user") => user_events(record, true),
         Some("attachment") => attached_delivery(&record["attachment"]),
         Some("assistant") => record["message"]["content"]

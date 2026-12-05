@@ -10,6 +10,8 @@
 //!   durably taken in (`delivered`) and the highest it has reported to the
 //!   server. A pair with no row has never been joined (or was reset) and is
 //!   seeded before its stream opens.
+//! - `delivery_reads` — the agent's confirmed catch-up cursor. Stream intake
+//!   may run ahead of or behind it.
 //! - `epochs` — the log epoch last seen per server. Seqs are only comparable
 //!   within one epoch, so a new epoch drops every cursor and queue row
 //!   ([`Store::reset_for_epoch`]).
@@ -69,6 +71,7 @@ use crate::agent::AgentSource;
 use crate::session::{CommitteeSource, Runtime, Session, SessionState};
 use crate::{host, paths::Paths};
 
+mod delivery_progress;
 mod hosted_approvals;
 
 const SCHEMA: &str = "
@@ -78,6 +81,12 @@ CREATE TABLE IF NOT EXISTS cursors (
     delivered INTEGER NOT NULL,
     reported  INTEGER NOT NULL DEFAULT 0,
     touched   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent, committee)
+);
+CREATE TABLE IF NOT EXISTS delivery_reads (
+    agent TEXT NOT NULL,
+    committee TEXT NOT NULL,
+    seq INTEGER NOT NULL,
     PRIMARY KEY (agent, committee)
 );
 CREATE TABLE IF NOT EXISTS epochs (
@@ -297,9 +306,8 @@ pub struct QueueItem {
     pub session_id: Option<String>,
     /// When this bridge received it (local clock): the triage wait runs from here.
     pub enqueued_at: DateTime<Utc>,
-    /// It was in flight when the daemon last stopped, so the session may
-    /// already have it ([`Store::reset_inflight`]); the next delivery says
-    /// so. Cleared once it is recorded delivered.
+    /// The next delivery is a retry of an uncertain handoff. Cleared
+    /// when that delivery is recorded.
     pub redelivered: bool,
 }
 
@@ -1038,6 +1046,18 @@ impl Store {
                 )?;
             }
         }
+        for column in ["reoffered", "recovering"] {
+            if !conn
+                .prepare("SELECT 1 FROM pragma_table_info('queue') WHERE name = ?1")?
+                .exists([column])?
+            {
+                conn.execute(
+                    &format!("ALTER TABLE queue ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+                    [],
+                )?;
+            }
+        }
+        delivery_progress::install(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             has_host_id: true,
@@ -1189,6 +1209,7 @@ impl Store {
         )? {
             return Ok(None);
         }
+        delivery_progress::record(&tx, agent, event)?;
         let dropped = match cap {
             Some(keep) if directed => cap_pending(&tx, agent, &event.committee, keep)?,
             _ => 0,
@@ -1239,6 +1260,7 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, 'pending', ?5)
              ON CONFLICT (agent, committee, seq) DO UPDATE SET
                  status = 'pending', session_id = NULL, via = NULL,
+                 recovering = 0, reoffered = 0, redelivered = 0, seen_at = NULL, acted_at = NULL, delivered_at = NULL, stuck_at = NULL,
                  event = excluded.event, enqueued_at = excluded.enqueued_at
              WHERE queue.status = 'cancelled' AND queue.via = ?6",
             params![
@@ -1337,7 +1359,7 @@ impl Store {
         )?;
         tx.execute_batch(
             "DELETE FROM cursors; DELETE FROM queue; DELETE FROM dropped; DELETE FROM epochs;
-             DELETE FROM verdicts; DELETE FROM owners; DELETE FROM person_seen;",
+             DELETE FROM verdicts; DELETE FROM owners; DELETE FROM person_seen; DELETE FROM delivery_reads;",
         )?;
         hosted_approvals::reset_epoch(&tx)?;
         tx.execute(
@@ -1370,7 +1392,7 @@ impl Store {
             params![agent, committee.as_str()],
             |r| r.get(0),
         )?;
-        for table in ["queue", "cursors", "dropped"] {
+        for table in ["queue", "cursors", "dropped", "delivery_reads"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE agent = ?1 AND committee = ?2"),
                 params![agent, committee.as_str()],
@@ -2713,6 +2735,10 @@ impl Store {
                 "DELETE FROM cursors WHERE agent = ?1 AND committee = ?2",
                 args,
             )?;
+            tx.execute(
+                "DELETE FROM delivery_reads WHERE agent = ?1 AND committee = ?2",
+                args,
+            )?;
             items += tx.execute(
                 "DELETE FROM queue WHERE agent = ?1 AND committee = ?2",
                 args,
@@ -2751,7 +2777,7 @@ impl Store {
 
     /// Items waiting for routing, by agent, committee, then seq.
     pub fn pending(&self) -> Result<Vec<QueueItem>, StoreError> {
-        self.items("status = 'pending'", &[])
+        self.items("status = 'pending' AND recovering = 0", &[])
     }
 
     /// `agent`'s items on `committee` waiting for routing.
@@ -2761,14 +2787,17 @@ impl Store {
         committee: &CommitteeId,
     ) -> Result<Vec<QueueItem>, StoreError> {
         self.items(
-            "status = 'pending' AND agent = ?1 AND committee = ?2",
+            "status = 'pending' AND recovering = 0 AND agent = ?1 AND committee = ?2",
             &[&agent_text(agent), &committee.as_str()],
         )
     }
 
     /// Items held for this session's hooks.
     pub fn queued_for(&self, session_id: &str) -> Result<Vec<QueueItem>, StoreError> {
-        self.items("status = 'queued' AND session_id = ?1", &[&session_id])
+        self.items(
+            "status = 'queued' AND recovering = 0 AND session_id = ?1",
+            &[&session_id],
+        )
     }
 
     /// Delivered roots from the uplink or an internal desk forward.
@@ -2935,7 +2964,7 @@ impl Store {
             ItemStatus::Inflight,
             Some(session),
             None,
-            "status = 'pending'",
+            "status = 'pending' AND recovering = 0",
         )
     }
 
@@ -2953,7 +2982,7 @@ impl Store {
             ItemStatus::Inflight,
             Some(session),
             None,
-            "status = 'pending' OR (status = 'queued' AND session_id = ?2)",
+            "recovering = 0 AND (status = 'pending' OR (status = 'queued' AND session_id = ?2))",
         )
     }
 
@@ -2986,7 +3015,7 @@ impl Store {
             ItemStatus::Queued,
             Some(session),
             None,
-            "status = 'pending'",
+            "status = 'pending' AND recovering = 0",
         )
     }
 
@@ -3023,22 +3052,8 @@ impl Store {
             ItemStatus::Delivered,
             Some(session),
             Some("hook"),
-            "status = 'pending' OR (status = 'queued' AND session_id = ?2)",
+            "recovering = 0 AND (status = 'pending' OR (status = 'queued' AND session_id = ?2))",
         )
-    }
-
-    /// `catch_up` showed these to the agent: nothing left to push.
-    pub fn mark_read(&self, keys: &[ItemKey], session: &str) -> Result<Vec<ItemKey>, StoreError> {
-        let read = self.transition(
-            keys,
-            ItemStatus::Delivered,
-            Some(session),
-            Some("catch_up"),
-            "status IN ('pending', 'queued')",
-        )?;
-        // The agent asked for them and the tool's result carried them.
-        self.agent_saw(&read)?;
-        Ok(read)
     }
 
     // ---- the delivery check ([`crate::daemon`], `delivery_check`) ---------
@@ -3051,10 +3066,10 @@ impl Store {
         let cutoff = now_ms() - i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
         let sql = format!(
             "SELECT {ITEM_COLS}, via, delivered_at, seen_at, acted_at, stuck_at FROM queue
-             WHERE session_id IS NOT NULL AND (status = 'queued'
+             WHERE session_id IS NOT NULL AND recovering = 0 AND (status = 'queued'
                 OR (status = 'delivered' AND seen_at IS NULL
                     AND COALESCE(via, '') NOT IN ('spawned', 'catch_up')
-                    AND delivered_at >= ?1))
+                    AND delivered_at >= ?1 AND enqueued_at >= ?1))
              ORDER BY agent, committee, seq"
         );
         let conn = self.conn();
@@ -3102,27 +3117,6 @@ impl Store {
             ])?;
         }
         Ok(marked)
-    }
-
-    /// `agent` wrote in thread `root` of `committee`: it has acted on what
-    /// it was handed there, and so has seen it.
-    pub fn mark_acted(
-        &self,
-        agent: &SenatorName,
-        committee: &CommitteeId,
-        root: Seq,
-    ) -> Result<usize, StoreError> {
-        Ok(self.conn().execute(
-            "UPDATE queue SET acted_at = COALESCE(acted_at, ?4), seen_at = COALESCE(seen_at, ?4)
-             WHERE agent = ?1 AND committee = ?2 AND status = 'delivered'
-               AND (seq = ?3 OR json_extract(event, '$.thread') = ?3)",
-            params![
-                agent_text(agent),
-                committee.as_str(),
-                seq_sql(root),
-                now_ms()
-            ],
-        )?)
     }
 
     /// Items reported as not getting through that have got through since:
@@ -3181,9 +3175,9 @@ impl Store {
     pub fn offer_again(&self, keys: &[ItemKey], session: &str) -> Result<Vec<ItemKey>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "UPDATE queue SET status = 'queued', redelivered = 1, delivered_at = NULL
+            "UPDATE queue SET status = 'queued', redelivered = 1, reoffered = 1
              WHERE agent = ?1 AND committee = ?2 AND seq = ?3 AND session_id = ?4
-               AND status = 'delivered' AND seen_at IS NULL",
+               AND status = 'delivered' AND seen_at IS NULL AND reoffered = 0",
         )?;
         let mut moved = Vec::new();
         for key in keys {
@@ -3218,20 +3212,6 @@ impl Store {
             tracked_from_row,
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// At daemon start nothing is really in flight: items still marked so
-    /// were being handed to a session when the daemon last stopped. They go
-    /// back to pending, flagged `redelivered`: the session may have taken
-    /// them before the delivery was recorded, so the next delivery says they
-    /// were re-sent (delivery is at least once: [`crate::delivery`],
-    /// "Delivery guarantee").
-    pub fn reset_inflight(&self) -> Result<usize, StoreError> {
-        Ok(self.conn().execute(
-            "UPDATE queue SET status = 'pending', session_id = NULL, redelivered = 1
-             WHERE status = 'inflight'",
-            [],
-        )?)
     }
 
     /// Which of `keys` are flagged re-sent after a restart and not yet
@@ -4456,6 +4436,41 @@ mod tests {
     }
 
     #[test]
+    fn read_position_wins_before_intake_or_while_either_transport_holds_a_claim() {
+        let s = Store::in_memory().unwrap();
+        for i in 1..=3 {
+            s.ingest(&claude(), &event(i), true, None).unwrap();
+        }
+        s.claim_for_hook(&[key(&claude(), 1)], "a").unwrap();
+        s.claim_inflight(&[key(&claude(), 2)], "a").unwrap();
+        s.hold_pending_for_hooks(&[key(&claude(), 3)], "a").unwrap();
+        s.read_through(&claude(), &committee(), Seq(4), Some("a"))
+            .unwrap();
+        s.ingest(&claude(), &event(4), true, None).unwrap();
+        s.ingest(&claude(), &event(5), true, None).unwrap();
+        s.ingest(&codex(), &event(1), true, None).unwrap();
+        let keys: Vec<_> = (1..=4).map(|i| key(&claude(), i)).collect();
+        assert!(s.finish_inflight(&keys, "a", "inbox").unwrap().is_empty());
+        assert!(s.claim_for_hook(&keys, "b").unwrap().is_empty());
+        assert!(s.offer_again(&keys, "a").unwrap().is_empty());
+
+        for (agent, committee, seq) in &keys {
+            assert_eq!(
+                s.tracked(agent, committee, *seq).unwrap().unwrap().reach(),
+                Some(Reach::Seen)
+            );
+        }
+        assert_eq!(
+            s.pending().unwrap().len(),
+            2,
+            "another agent and a later event"
+        );
+        s.reset_for_epoch("server", "next").unwrap();
+        s.ingest(&claude(), &event(1), true, None).unwrap();
+        assert_eq!(s.pending().unwrap()[0].key(), key(&claude(), 1));
+    }
+
+    #[test]
     fn items_in_flight_at_a_crash_come_back_flagged_until_delivered() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
@@ -4471,7 +4486,18 @@ mod tests {
             // The daemon dies with seq 2 in flight.
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.reset_inflight().unwrap(), 1);
+        assert_eq!(
+            s.begin_delivery_recovery().unwrap(),
+            [(claude(), committee())]
+        );
+        let interrupted = s.recovering_for(&claude(), &committee()).unwrap();
+        assert_eq!(interrupted.len(), 2);
+        assert!(
+            s.claim_for_hook(&[interrupted[0].key()], "a")
+                .unwrap()
+                .is_empty()
+        );
+        s.resume_deliveries(&claude(), &committee()).unwrap();
         let flagged = |seq| s.item(&claude(), &committee(), Seq(seq)).unwrap().unwrap();
         assert!(!flagged(1).redelivered, "delivered before the crash");
         assert!(flagged(2).redelivered, "in flight at the crash");
@@ -4559,9 +4585,16 @@ mod tests {
         assert_eq!(reach(2), Some(Reach::Queued));
         s.claim_for_hook(&[key(&claude(), 2)], "a").unwrap();
         assert_eq!(reach(2), Some(Reach::Injected));
+        assert!(
+            s.offer_again(&[key(&claude(), 2)], "a").unwrap().is_empty(),
+            "one transcript-driven retry even across transports"
+        );
 
         // The agent writes in thread 2: acted on, and so seen.
-        assert_eq!(s.mark_acted(&claude(), &committee(), Seq(2)).unwrap(), 1);
+        let mut reply = event(5);
+        reply.from = Address::senator(&claude());
+        reply.thread = Some(Seq(2));
+        assert_eq!(s.record_progress(&claude(), &reply).unwrap(), 1);
         assert_eq!(reach(2), Some(Reach::Acted));
         assert_eq!(reach(1), Some(Reach::Seen), "another thread");
         assert_eq!(unseen(), [3]);

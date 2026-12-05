@@ -787,19 +787,20 @@ async fn ask_answer_and_catch_up_end_to_end() {
     // catch_up: directed first in full, decisions in full, the rest cut.
     let decision = "D".repeat(600);
     let long = "N".repeat(600);
-    h.server.append(NewEvent::new(
-        committee(),
-        Kind::Decision,
-        person("pm"),
-        decision.clone(),
-    ));
+    h.server.append(
+        NewEvent::new(committee(), Kind::Decision, person("pm"), decision.clone())
+            .to(claude("alice")),
+    );
     h.server.append(note(person("pm"), &long));
-    // The directed ones (2, 4, 6) reached the daemon and wait for this session's hooks.
-    eventually("directed items held", WAIT, || {
-        [2u64, 4, 6]
+    // The three questions/corrections have already been answered. The
+    // directed decision still waits for a hook or catch-up.
+    eventually("acted-on messages and one unread decision", WAIT, || {
+        ([2u64, 4, 6]
             .iter()
-            .all(|s| h.item(*s).is_some_and(|i| i.status == ItemStatus::Queued))
-            .then_some(())
+            .all(|seq| h.reach_of("claude", *seq) == Some(("acted", false)))
+            && h.item(8)
+                .is_some_and(|item| item.status == ItemStatus::Queued))
+        .then_some(())
     })
     .await;
     assert_eq!(tool("receipt")["annotations"]["readOnlyHint"], true);
@@ -809,7 +810,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
     let last_seen = h.store().session("m1").unwrap().unwrap().last_seen;
     let read = h.server.cursor("refund-v2", "claude", "read");
     let (err, receipt) = mcp
-        .call("receipt", json!({"committee":"refund-v2","seq":2}))
+        .call("receipt", json!({"committee":"refund-v2","seq":8}))
         .await;
     assert!(
         !err && receipt.contains("recorded") && receipt.contains("queued"),
@@ -830,7 +831,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
     let (err, text) = mcp.call("catch_up", json!({})).await;
     assert!(!err, "{text}");
     assert!(
-        text.contains("9 event(s), seq 1–9, 3 addressed to you ([senator::claude])"),
+        text.contains("9 event(s), seq 1–9, 4 addressed to you ([senator::claude])"),
         "{text}"
     );
     let order = [
@@ -838,12 +839,12 @@ async fn ask_answer_and_catch_up_end_to_end() {
         at(&text, "· seq 2 ·"),
         at(&text, "· seq 4 ·"),
         at(&text, "· seq 6 ·"),
+        at(&text, "· seq 8 ·"),
         at(&text, "── Everything else"),
         at(&text, "· seq 1 ·"),
         at(&text, "· seq 3 ·"),
         at(&text, "· seq 5 ·"),
         at(&text, "· seq 7 ·"),
-        at(&text, "· seq 8 ·"),
         at(&text, "· seq 9 ·"),
     ];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{text}");
@@ -852,12 +853,12 @@ async fn ask_answer_and_catch_up_end_to_end() {
     assert!(!text.contains(&"N".repeat(301)));
     assert_eq!(h.server.cursor("refund-v2", "claude", "read"), Some(Seq(9)));
     assert_eq!(h.server.cursor("refund-v2", "alice", "read"), None);
-    for s in [2u64, 4, 6] {
+    for s in [2u64, 4, 6, 8] {
         let item = h.item(s).unwrap();
         assert_eq!(
             item.status,
             ItemStatus::Delivered,
-            "seq {s} read via catch_up"
+            "nothing left to deliver for seq {s}"
         );
     }
     assert!(
@@ -868,7 +869,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
     );
 
     let (err, delivered) = mcp
-        .call("receipt", json!({"committee":"refund-v2","seq":2}))
+        .call("receipt", json!({"committee":"refund-v2","seq":8}))
         .await;
     // The agent read it itself: seen, not merely handed over.
     assert!(

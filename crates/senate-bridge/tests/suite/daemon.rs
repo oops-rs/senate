@@ -311,12 +311,16 @@ async fn reconnect_resumes_from_the_delivered_cursor_in_order() {
         .to(claude("bob"))
         .in_thread(q.seq),
     );
+    h.server.append(relayed_question("7: fresh question"));
     h.server.set_offline(false);
 
     let msgs = inbox.wait_messages(2).await;
     let m = &msgs[1];
-    let (p3, p5) = (pos(m, 3).unwrap(), pos(m, 5).unwrap());
-    assert!(p3 < p5, "backlog in seq order: {m}");
+    assert!(pos(m, 3).is_none(), "the recipient answered seq 3: {m}");
+    assert!(
+        pos(m, 5).unwrap() < pos(m, 7).unwrap(),
+        "backlog in seq order: {m}"
+    );
     for not_directed in [2, 4, 6] {
         assert!(
             pos(m, not_directed).is_none(),
@@ -333,7 +337,7 @@ async fn reconnect_resumes_from_the_delivered_cursor_in_order() {
         .expect("an accepted reconnect");
     assert_eq!(reopened.last_event_id.as_deref(), Some("1"));
     assert_eq!(reopened.after, 1);
-    h.wait_delivered_cursor("refund-v2", 6).await;
+    h.wait_delivered_cursor("refund-v2", 7).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(inbox.messages().len(), 2);
     h.stop().await;
@@ -2167,4 +2171,105 @@ async fn status_carries_each_streams_duty_from_presence_and_from_duty_notes() {
         .note(committee(), claude("alice")),
     );
     duty_becomes(&h, "owns the gateway").await;
+}
+
+// Reopen a pre-fix database: intake already consumed the log, so the live
+// stream cannot reconstruct the evidence by delivering these events again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_reconciles_old_claims_before_either_delivery_path_can_take_them() {
+    let mut h = Harness::new().await;
+    h.start().await;
+    let inbox = h.inbox("s1");
+    let wd = h.workdir("w1", Some("refund-v2"));
+    let transcript = wd.join("s1.jsonl");
+    let env = h.env_for("s1", Some(&inbox.path));
+    h.hook_recording(HookKind::SessionStart, "s1", &wd, &env, None, &transcript)
+        .await;
+    h.wait_stream("refund-v2").await;
+    h.stop().await;
+    let agent = path("claude");
+    let store = Store::open(&h.paths.state_db()).unwrap();
+    let claim = |body| {
+        let event = h.server.append(relayed_question(body));
+        store.ingest(&agent, &event, true, None).unwrap();
+        store
+            .claim_inflight(&[(agent.clone(), committee(), event.seq)], "s1")
+            .unwrap();
+        event.seq
+    };
+    // Catch-up saw the worker's answer before old intake queued it.
+    let root = h
+        .server
+        .append(question(claude("alice"), claude("bob"), "worker task"));
+    let answer = h.server.append(
+        NewEvent::new(committee(), Kind::Answer, claude("bob"), "old answer")
+            .to(claude("alice"))
+            .in_thread(root.seq),
+    );
+    store.ingest(&agent, &answer, true, None).unwrap();
+    let read = claim("read in the previous session");
+    h.server.set_cursor("refund-v2", "claude", "read", read);
+    let checkpointed = claim("before explicit handoff");
+    h.server.append(
+        NewEvent::new(committee(), Kind::Checkpoint, claude("alice"), "handoff").with_meta(
+            "checkpoint",
+            json!({"trigger":"tool","branch":"main","commit":"abc","pushed":false}),
+        ),
+    );
+    let acted = claim("a question I followed up");
+    h.server
+        .append(NewEvent::new(committee(), Kind::Answer, claude("alice"), "done").in_thread(acted));
+    let archived = claim("the asker closed this");
+    h.server.append(
+        NewEvent::new(committee(), Kind::Status, person("pm"), "closed")
+            .in_thread(archived)
+            .with_meta("status", json!({"state":"archived"})),
+    );
+    let settled = claim("another recipient settled this");
+    h.server
+        .append(NewEvent::new(committee(), Kind::Answer, claude("bob"), "done").in_thread(settled));
+    let observed = claim("already in the original transcript");
+    let entry = json!({"type":"user","isMeta":true,"timestamp":chrono::Utc::now(),
+        "message":{"role":"user","content":format!("[senate · refund-v2 · seq {observed} · from [speaker] · question]\n│ original push")}});
+    std::fs::write(&transcript, format!("{entry}\n")).unwrap();
+    let unread = claim("genuinely unseen");
+    drop(store);
+
+    // Both delivery paths must wait for the authoritative evidence.
+    h.server.state.inner.lock().unwrap().refuse_read_cursor = true;
+    h.start().await;
+    assert!(
+        h.store()
+            .claim_for_hook(&[(agent.clone(), committee(), answer.seq)], "s1")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.store().pending().unwrap().is_empty());
+    h.server.state.inner.lock().unwrap().refuse_read_cursor = false;
+    let messages = inbox.wait_messages(1).await;
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0].contains("are sent again") && pos(&messages[0], unread.0).is_some(),
+        "{}",
+        messages[0]
+    );
+    for (seq, state) in [
+        (answer.seq, ItemStatus::Delivered),
+        (read, ItemStatus::Delivered),
+        (observed, ItemStatus::Delivered),
+        (checkpointed, ItemStatus::Delivered),
+        (acted, ItemStatus::Delivered),
+        (archived, ItemStatus::Cancelled),
+        (settled, ItemStatus::Cancelled),
+    ] {
+        assert_eq!(h.item(seq.0).unwrap().status, state, "seq {seq}");
+        assert!(pos(&messages[0], seq.0).is_none(), "{}", messages[0]);
+    }
+    assert_eq!(h.reach_of("claude", acted.0), Some(("acted", false)));
+    assert!(
+        h.hook(HookKind::UserPromptSubmit, "s1", &wd, Some(&inbox))
+            .await
+            .is_none()
+    );
+    h.stop().await;
 }

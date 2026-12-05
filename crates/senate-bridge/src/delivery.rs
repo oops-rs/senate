@@ -30,8 +30,10 @@
 //! flight ([`crate::state::Store::claim_inflight`]), hands it over, and only
 //! then records it delivered. If the daemon dies in between, or that last
 //! write fails, the session may already have the batch while the rows are
-//! still in flight. At the next start they go back to pending flagged as
-//! re-sent ([`crate::state::Store::reset_inflight`]) and are delivered again.
+//! still in flight. At restart both delivery paths wait while the daemon
+//! checks the agent's read cursor, subsequent thread and checkpoint events,
+//! and original session record. Remaining claims go back to pending flagged
+//! as re-sent. An unavailable server delays that reconciliation.
 //! A Codex push that times out after the request was written is treated the
 //! same way ([`codex`]): it is sent again rather than dropped.
 //!

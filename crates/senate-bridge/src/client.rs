@@ -496,6 +496,19 @@ impl ApiClient {
         senator: Option<&SenatorName>,
         peek: bool,
     ) -> Result<Seq, ApiClientError> {
+        Ok(self
+            .cursor_with_epoch(committee, name, senator, peek)
+            .await?
+            .0)
+    }
+
+    pub(crate) async fn cursor_with_epoch(
+        &self,
+        committee: &CommitteeId,
+        name: &str,
+        senator: Option<&SenatorName>,
+        peek: bool,
+    ) -> Result<(Seq, Option<String>), ApiClientError> {
         let _permit = self.short_request().await;
         let url = self.url(&api::cursor_path(committee, name));
         let query = CursorQuery {
@@ -503,11 +516,12 @@ impl ApiClient {
             peek,
         };
         let resp = self.authed(self.http.get(url)).query(&query).send().await?;
+        let epoch = epoch_of(resp.headers());
         if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(Seq::ZERO);
+            return Ok((Seq::ZERO, epoch));
         }
         let cursor: Cursor = checked(resp).await?.json().await?;
-        Ok(cursor.seq)
+        Ok((cursor.seq, epoch))
     }
 
     pub async fn put_cursor(

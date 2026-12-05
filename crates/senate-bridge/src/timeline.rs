@@ -125,6 +125,16 @@ impl Transcript {
         })
     }
 
+    /// Start an append-only watch immediately before a new handoff. Capture
+    /// the tail anchor so even a truncate-and-regrow invalidates this watch.
+    pub(crate) fn watch_from_end(path: PathBuf, runtime: Runtime) -> io::Result<Self> {
+        use std::io::{Seek, SeekFrom};
+        let mut transcript = Self::open(path, runtime)?;
+        transcript.offset = transcript.file.seek(SeekFrom::End(0))?;
+        transcript.remember_offset()?;
+        Ok(transcript)
+    }
+
     fn resume_search(&mut self, checkpoint: SearchCheckpoint) -> io::Result<bool> {
         if self.identity != checkpoint.identity
             || self.snapshot_len()? < checkpoint.offset
