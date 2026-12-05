@@ -483,6 +483,7 @@ fn routine_operator_action(request: &Request) -> bool {
 
 /// What only the person does, and what to tell an agent that asks: `None`
 /// for any other request.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
     person_only_in(request, Locale::En)
 }
