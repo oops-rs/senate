@@ -885,6 +885,8 @@ pub mod meta {
     /// written back by the server to each participating chair's committee and
     /// every linked thread.
     pub const CONFERENCE_REPORT: &str = "conference_report";
+    /// The frozen conference decision or proposal, including its source and final seat ledger.
+    pub const CONFERENCE_DECISION: &str = "conference_decision";
     /// Lifecycle transition marker ([`ConferenceState`](crate::ConferenceState))
     /// written by the server on conference state events (`convening`,
     /// `in_session`, `adjourned`).

@@ -388,3 +388,27 @@ For servers, run `senated doctor --config senated.toml [--json] [--no-model]` to
 Run `senate senator me` or `senate committee where` to see which senator and committee the daemon recognizes for this shell. Both accept `--json` for the session ID and structured role data. `senate ask`, `ask --work`, `ask --note`, `reply`, `thread` and `inbox` use that senator’s identity. Use `senate senator alias`, `duty` and `card` for your seat, `senate terminal` for scratch terminals, and `senate thread conference` to participate in conferences.
 
 A committee chair can spawn members and stop or restore members on its own committee. A Speaker’s desk worker can manage hosted sessions across committees, appoint chairs and use `senate desk`. Execution authorizations follow the desk’s existing proxy or one-shot confirmation rules. Permission approvals, secretary appointments, Observe grant administration, desk worker credentials and host configuration changes require a person.
+
+## Cross-team RFC review
+
+The convening committee owns the Decision Record. A bound session uses its committee automatically. A personal CLI uses the current directory’s committee binding. To select an existing committee explicitly, pass `--origin`. Invite each team by its chair seat or name an individual senator. Use a relative SLA in seconds or an absolute RFC 3339 deadline.
+
+```sh
+senate thread conference convene "Retain v1 decoding" --origin protocol \
+  --seat protocol::chair --seat runtime::chair --sla 86400
+senate thread conference signoff "$id" --stance concern --note "The v1 reader still receives traffic"
+senate thread conference show "$id"
+```
+
+Each seat can approve, raise a concern with a reason, or abstain. An invited holder can respond before RSVP. After delegation the seated representative signs. A signer holding multiple seats selects one with `--target runtime::chair`. Resubmitting a changed stance updates the current ledger and retains the previous entry with its author and timestamp. RSVP and meeting quorum still govern attendance.
+
+`list` and `show` identify seats with no response at or after the deadline. The convener can run `show "$id" --escalate-overdue` to send a targeted reminder. Repeating it sends at most one notice per seat. A committee seat receives its notice in that committee. An unqualified senator receives it in the originating committee. Reading the ledger alone sends no reminders.
+
+```sh
+senate thread conference adjourn "$id" "Reviewed compatibility" \
+  --record-decision --decision-summary "Retain v1 decoding for this release"
+```
+
+The convener can close with outstanding concerns or missing responses. The record preserves each seat’s final position, author, note, and missing responses, together with the conference ID and topic. A person records a decision. An agent submits a decision proposal for human confirmation. Search the origin committee’s Memory by conference ID and follow the point’s reference to the full ledger. Ordinary adjournment publishes the existing conference report.
+
+MCP follows the same workflow with `conference_convene` (`origin`, `sla_secs` or `deadline`), `conference_signoff` (`conference_id`, `stance`, optional `note` and `target`), `conference_read`, `conference_escalate_overdue`, and `conference_adjourn` (`record_decision` and optional `decision_summary`).

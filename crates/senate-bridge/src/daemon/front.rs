@@ -1318,6 +1318,8 @@ macro_rules! request_selector {
             | Request::ConferenceList { session, .. }
             | Request::ConferenceGet { session, .. }
             | Request::ConferenceRsvp { session, .. }
+            | Request::ConferenceSignoff { session, .. }
+            | Request::ConferenceEscalate { session, .. }
             | Request::ConferenceStart { session, .. }
             | Request::ConferencePost { session, .. }
             | Request::ConferenceAdjourn { session, .. } => Some(session),

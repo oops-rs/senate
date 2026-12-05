@@ -68,6 +68,7 @@ async fn w4_s1_convene_attend_delegate_quorum_in_session_and_sse() {
     let res = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            review: Default::default(),
             topic: "Cross-committee release coordination".into(),
             seats: vec![
                 ConferenceSeatInput {
@@ -191,6 +192,7 @@ async fn w4_s2_cross_committee_isolation_and_office_key_protection() {
     let created: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            review: Default::default(),
             topic: "Private budget alignment".into(),
             seats: vec![ConferenceSeatInput {
                 target: Locator::on(senate.clone(), Address::Chair),
@@ -333,6 +335,7 @@ async fn w4_s3_offline_chair_marked_absent_start_without_absent_and_refresh_on_c
     let created: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            review: Default::default(),
             topic: "Incident triage without offline seat".into(),
             seats: vec![
                 ConferenceSeatInput {
@@ -393,6 +396,7 @@ async fn w4_s3_offline_chair_marked_absent_start_without_absent_and_refresh_on_c
     let second: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            review: Default::default(),
             topic: "Follow-up when audit comes online".into(),
             seats: vec![ConferenceSeatInput {
                 target: Locator::on(audit.clone(), Address::Chair),
@@ -442,6 +446,7 @@ async fn w4_s4_anti_loop_floor_state_enforces_human_rounds_and_single_agent_hop(
     let conf: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            review: Default::default(),
             topic: "Multi-agent anti-loop verification".into(),
             seats: vec![
                 ConferenceSeatInput {
@@ -603,6 +608,7 @@ async fn w4_s5_adjourn_locks_room_writes_back_committees_and_linked_threads_and_
     let conf: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            review: Default::default(),
             topic: "Cross-committee API freeze".into(),
             seats: vec![
                 ConferenceSeatInput {
@@ -659,6 +665,7 @@ async fn w4_s5_adjourn_locks_room_writes_back_committees_and_linked_threads_and_
     let res = server
         .request(Method::POST, &conference_adjourn_path(&conf.id), ALICE)
         .json(&AdjournConferenceRequest {
+            decision: Default::default(),
             summary: "Approved unified v2 schema and rollout gate.".into(),
             decisions: vec!["Freeze wire types by Friday".into()],
             action_items: vec![ConferenceActionItem {
@@ -727,5 +734,282 @@ async fn w4_s5_adjourn_locks_room_writes_back_committees_and_linked_threads_and_
             payload.report.summary,
             "Approved unified v2 schema and rollout gate."
         );
+    }
+}
+
+#[tokio::test]
+async fn review_tracks_positions_escalates_only_missing_seats_and_indexes_the_decision() {
+    use senate_core::api::MemoryResults;
+    use senate_core::conference::{Stance, conference_escalate_path, conference_signoff_path};
+    use senate_log::{LogStore, MemoryStore};
+    let store = std::sync::Arc::new(MemoryStore::new());
+    let server = TestServer::start_with(store.clone(), None).await;
+    let origin = cid("architecture");
+    let peer = cid("runtime");
+    setup_committee_with_chair(&server, &origin, ALICE, "alice", "alice").await;
+    setup_committee_with_chair(&server, &peer, BOB, "bob", "bob").await;
+    let created: ConferenceSummary = server
+        .request(Method::POST, conferences_path(), ALICE)
+        .json(
+            &json!({"topic":"Codec RFC", "origin":origin, "sla_secs":0, "seats":[
+            {"target":"architecture::chair"}, {"target":"runtime::chair"},
+            {"target":"senator::carol"}, {"target":"senator::alice"}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = &created.id;
+    assert_eq!(created.deadline, Some(created.created_at));
+    assert!(created.signoffs.iter().all(|r| r.overdue));
+
+    let sign = |token, args| {
+        server
+            .request(Method::POST, &conference_signoff_path(id), token)
+            .json(&args)
+            .send()
+    };
+    assert_eq!(
+        sign(ALICE, json!({"stance":"approve"}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        sign(BOB, json!({"stance":"concern","note":"  "}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        sign(
+            BOB,
+            json!({"target":"architecture::chair","stance":"approve"})
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sign(BOB, json!({"from":"senator::alice","stance":"approve"}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    sign(
+        ALICE,
+        json!({"target":"architecture::chair","stance":"approve"}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    sign(
+        BOB,
+        json!({"stance":"concern","note":"old readers need v1"}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    sign(CAROL, json!({"stance":"abstain"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let changed: ConferenceSummary = sign(BOB, json!({"stance":"approve","note":"v1 retained"}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(changed.seats[1].signoffs.len(), 2);
+    assert_eq!(changed.seats[1].signoffs[0].stance, Stance::Concern);
+    assert_eq!(
+        changed.signoffs[1].current.as_ref().unwrap().by,
+        person_addr("bob")
+    );
+    assert_eq!(
+        changed.signoffs[1].current.as_ref().unwrap().stance,
+        Stance::Approve
+    );
+    let list: ConferenceList = server
+        .request(Method::GET, conferences_path(), CAROL)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.conferences[0].signoffs, changed.signoffs);
+    assert_eq!(changed.signoffs.iter().filter(|r| r.overdue).count(), 1);
+    for token in [BOB, ALICE, ALICE] {
+        let res = server
+            .request(Method::POST, &conference_escalate_path(id), token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            if token == BOB {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            }
+        );
+    }
+    let close = |token| {
+        server.request(Method::POST,&conference_adjourn_path(id),token)
+        .json(&json!({"summary":"Review finished", "record_decision":true, "decision_summary":"Keep wire v1"})).send()
+    };
+    assert_eq!(close(BOB).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let final_state: ConferenceSummary = close(ALICE)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(final_state.signoffs.iter().all(|r| !r.overdue));
+    assert_eq!(close(ALICE).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        sign(BOB, json!({"stance":"abstain"}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    let events: EventsPage = server
+        .request(Method::GET, &senate_core::api::events_path(&origin), ALICE)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let notices: Vec<_> = events
+        .events
+        .iter()
+        .filter(|e| e.body.contains("Sign-off overdue"))
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].to, [person_addr("alice")]);
+    let decision = events
+        .events
+        .iter()
+        .find(|e| e.kind == Kind::Decision)
+        .unwrap();
+    assert_eq!(decision.meta[meta::CONFERENCE_ID], json!(id));
+    assert_eq!(
+        decision.meta["conference_decision"]["summary"],
+        "Keep wire v1"
+    );
+    assert!(decision.body.contains("No response"));
+    let memory: MemoryResults = server
+        .request(Method::GET, &senate_core::api::memory_path(&origin), ALICE)
+        .query(&[("q", id.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(memory.points.len(), 1);
+    assert_eq!(memory.points[0].point.refs, [decision.seq]);
+    let reference = final_state.decision_record.unwrap();
+    assert_eq!(reference.committee, origin);
+    assert_eq!(reference.record_seq, decision.seq);
+    assert_eq!(reference.memory_seq, memory.points[0].point.seq);
+
+    // Simulate a restart after both log writes but before clearing the saved publications.
+    // Existing event IDs and local references must survive the subsequent retry.
+    let key = format!("conference:{id}");
+    let mut persisted = store.registry_value(&key).await.unwrap().unwrap();
+    let entry: NewEvent = serde_json::from_value(json!(decision)).unwrap();
+    persisted["publications"] = json!([entry]);
+    persisted["decision_record"] = serde_json::Value::Null;
+    store.put_registry(&key, Some(persisted)).await.unwrap();
+    let before = store.head(&origin).await.unwrap();
+    let replayed: ConferenceSummary = close(ALICE)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replayed.decision_record, Some(reference));
+    assert_eq!(store.head(&origin).await.unwrap(), before);
+    assert_eq!(close(ALICE).await.unwrap().status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn decision_opt_in_and_agent_authority_are_independent_of_attendance() {
+    use senate_core::api::MemoryResults;
+    let server = TestServer::start().await;
+    let origin = cid("governance");
+    setup_committee_with_chair(&server, &origin, ALICE, "alice", "alice").await;
+    for publish in [false, true] {
+        let body = json!({"topic":"Agent review", "origin":origin, "from":"senator::reviewer", "seats":[{"target":"senator::bob"}]});
+        let room: ConferenceSummary = server
+            .request(Method::POST, conferences_path(), ALICE)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!room.signoffs[0].overdue);
+        let closed: ConferenceSummary = server.request(Method::POST,&conference_adjourn_path(&room.id),ALICE)
+            .json(&json!({"summary":"Keep wire compatibility", "record_decision":publish, "from":"senator::reviewer"}))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(closed.decision_record.is_some(), publish);
+        let hits: MemoryResults = server
+            .request(Method::GET, &senate_core::api::memory_path(&origin), ALICE)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hits.points.len(), usize::from(publish));
+        if publish {
+            let log: EventsPage = server
+                .request(Method::GET, &senate_core::api::events_path(&origin), ALICE)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let entry = log
+                .events
+                .iter()
+                .find(|e| hits.points[0].point.refs.contains(&e.seq))
+                .unwrap();
+            assert_eq!(entry.from, person_addr("reviewer"));
+            assert_eq!(entry.kind, Kind::Note);
+            assert_eq!(entry.meta[meta::PROPOSAL], senate_core::PROPOSAL_DECISION);
+            assert_eq!(
+                entry.meta[meta::CONFERENCE_DECISION]["source"],
+                format!("senate://conference/{}", room.id)
+            );
+            assert!(log.events.iter().all(|e| e.kind != Kind::Decision));
+        }
     }
 }

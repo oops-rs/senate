@@ -1093,6 +1093,34 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    pub async fn signoff_conference(
+        &self,
+        id: &senate_core::ConferenceId,
+        request: &senate_core::conference::SignoffRequest,
+    ) -> Result<senate_core::ConferenceSummary, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&senate_core::conference::conference_signoff_path(id));
+        let resp = self
+            .authed(self.http.post(url).json(request))
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    pub async fn escalate_conference(
+        &self,
+        id: &senate_core::ConferenceId,
+        request: &senate_core::conference::EscalateOverdueRequest,
+    ) -> Result<senate_core::ConferenceSummary, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&senate_core::conference::conference_escalate_path(id));
+        let resp = self
+            .authed(self.http.post(url).json(request))
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     pub async fn start_conference(
         &self,
         id: &senate_core::ConferenceId,

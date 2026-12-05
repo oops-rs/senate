@@ -737,6 +737,12 @@ const CONFERENCE_ADJOURN_DESC: &str = "Adjourn an active conference, locking its
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct ConferenceConveneParams {
+    /// Convening committee / 召集委员会.
+    pub origin: Option<String>,
+    /// Sign-off time limit in seconds / 签署时限（秒）.
+    pub sla_secs: Option<u64>,
+    /// RFC 3339 sign-off deadline / RFC 3339 签署截止时间.
+    pub deadline: Option<String>,
     /// Short topic for the cross-committee conference.
     pub topic: String,
     /// Invited seats (`senate::chair`, `commons::chair`, `senator::<name>`).
@@ -744,6 +750,26 @@ pub struct ConferenceConveneParams {
     /// Optional linked task threads formatted as `<committee>:<seq>`.
     #[serde(default)]
     pub linked_threads: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct ConferenceSignoffParams {
+    #[serde(alias = "id")]
+    pub conference_id: String,
+    /// approve, concern, abstain / 批准、有异议、弃权.
+    pub stance: String,
+    /// Explanation, required for concern / 异议必须说明理由.
+    pub note: Option<String>,
+    /// Select one of multiple seats / 多个席位时指定目标.
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct ConferenceEscalateParams {
+    #[serde(alias = "id")]
+    pub conference_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -790,6 +816,11 @@ pub struct ConferenceReadParams {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct ConferenceAdjournParams {
+    /// Publish a Decision Record to Memory / 将决策记录写入记忆.
+    #[serde(default)]
+    pub record_decision: bool,
+    /// Decision text, defaults to summary / 决策文字，默认使用休会摘要.
+    pub decision_summary: Option<String>,
     /// Conference identifier (`conf-<ulid>`).
     pub id: String,
     /// Concise summary of conclusions reached.
@@ -3408,6 +3439,25 @@ impl SenateMcp {
             .collect::<Result<Vec<_>, String>>()?;
         let reply: senate_core::ConferenceSummary = self
             .call(&Request::ConferenceConvene {
+                review: senate_core::conference::ConferenceReview {
+                    origin: p
+                        .origin
+                        .map(CommitteeId::new)
+                        .transpose()
+                        .map_err(|e| e.to_string())?,
+                    sla_secs: p.sla_secs,
+                    deadline: p
+                        .deadline
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(|_| {
+                            self.locale.pick(
+                                "截止时间必须采用 RFC 3339 格式",
+                                "Deadline must use RFC 3339",
+                            )
+                        })?,
+                },
                 session: self.selector.clone(),
                 topic: p.topic,
                 seats,
@@ -3462,6 +3512,61 @@ impl SenateMcp {
                 session: self.selector.clone(),
                 id,
                 action,
+            })
+            .await
+            .map_err(|e| describe(e, self.locale))?;
+        serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "conference_signoff",
+        description = "Record or update the current position of your invited seat. Use approve, concern (with a reason in note), or abstain. Supply target if you hold multiple seats."
+    )]
+    async fn conference_signoff(
+        &self,
+        params: Parameters<ConferenceSignoffParams>,
+    ) -> Result<String, String> {
+        let p = params.0;
+        let id = senate_core::ConferenceId::new(p.conference_id).map_err(|e| e.to_string())?;
+        let stance = p.stance.parse().map_err(|_| {
+            self.locale.pick(
+                "立场可选 approve、concern 或 abstain",
+                "Stance must be approve, concern or abstain",
+            )
+        })?;
+        let target = p
+            .target
+            .as_deref()
+            .map(senate_core::Locator::parse_short)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let reply: senate_core::ConferenceSummary = self
+            .call(&Request::ConferenceSignoff {
+                session: self.selector.clone(),
+                id,
+                stance,
+                target,
+                note: p.note,
+            })
+            .await
+            .map_err(|e| describe(e, self.locale))?;
+        serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "conference_escalate_overdue",
+        description = "As the convener, notify the seats that missed their sign-off deadline. Repeated calls deliver at most one reminder per overdue seat."
+    )]
+    async fn conference_escalate_overdue(
+        &self,
+        params: Parameters<ConferenceEscalateParams>,
+    ) -> Result<String, String> {
+        let id =
+            senate_core::ConferenceId::new(params.0.conference_id).map_err(|e| e.to_string())?;
+        let reply: senate_core::ConferenceSummary = self
+            .call(&Request::ConferenceEscalate {
+                session: self.selector.clone(),
+                id,
             })
             .await
             .map_err(|e| describe(e, self.locale))?;
@@ -3545,6 +3650,10 @@ impl SenateMcp {
             .collect();
         let reply: senate_core::ConferenceSummary = self
             .call(&Request::ConferenceAdjourn {
+                decision: senate_core::conference::DecisionOptions {
+                    record_decision: p.record_decision,
+                    decision_summary: p.decision_summary,
+                },
                 session: self.selector.clone(),
                 id,
                 summary: p.summary,
@@ -3893,6 +4002,17 @@ fn role_description(
     }
     if name == "memory_search" && locale == Locale::Zh {
         return Some("按 query 搜索委员会记忆，默认当前委员会。all_committees 查询所有未归档委员会，committees 限定范围。每条结果标明来源。all 包含已替换或删除的记忆，limit 限制条数（默认 10，最多 50）。".into());
+    }
+    let review_help = match name {
+        "conference_convene" => Some(locale.pick("可用 sla_secs 或 deadline 指定签署截止时间，origin 为召集委员会。", "Set sla_secs or deadline for sign-off. Origin identifies the convening committee.")),
+        "conference_read" => Some(locale.pick("signoffs 列出各席位的当前立场及逾期状态。", "The signoffs table lists each seat's current stance and overdue status.")),
+        "conference_adjourn" => Some(locale.pick("record_decision 将含签署明细的决策或提议写入召集委员会记忆。", "Set record_decision to publish the decision or proposal and sign-off ledger to the origin committee's Memory.")),
+        "conference_signoff" => return Some(locale.pick("记录或更新席位的签署意见，提出异议时必须提供理由。", description.as_deref()?).to_owned()),
+        "conference_escalate_overdue" => return Some(locale.pick("召集人可向每个逾期席位发送一次提醒。", description.as_deref()?).to_owned()),
+        _ => None,
+    };
+    if let Some(help) = review_help {
+        return Some(format!("{} {help}", description.as_deref()?));
     }
     if name == "whoami" && locale == Locale::Zh {
         return Some(
@@ -4568,9 +4688,11 @@ mod tests {
                 "checkpoint",
                 "conference_adjourn",
                 "conference_convene",
+                "conference_escalate_overdue",
                 "conference_post",
                 "conference_read",
                 "conference_rsvp",
+                "conference_signoff",
                 "directory",
                 "duty",
                 "escalate",

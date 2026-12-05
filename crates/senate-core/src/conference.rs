@@ -130,6 +130,90 @@ pub enum SeatStatus {
     },
 }
 
+/// Position on the change under review. Attendance and sign-off are independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stance {
+    Approve,
+    Concern,
+    Abstain,
+}
+
+impl FromStr for Stance {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "approve" => Ok(Self::Approve),
+            "concern" => Ok(Self::Concern),
+            "abstain" => Ok(Self::Abstain),
+            _ => Err("expected approve, concern or abstain"),
+        }
+    }
+}
+
+impl Stance {
+    pub fn label(self, locale: crate::Locale) -> &'static str {
+        match self {
+            Self::Approve => locale.pick("批准", "Approved"),
+            Self::Concern => locale.pick("有异议", "Concern"),
+            Self::Abstain => locale.pick("弃权", "Abstained"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signoff {
+    pub stance: Stance,
+    pub by: Address,
+    pub updated_at: DateTime<Utc>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignoffRequest {
+    pub stance: Stance,
+    pub note: Option<String>,
+    pub target: Option<Locator>,
+    pub from: Option<Address>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConferenceReview {
+    pub origin: Option<CommitteeId>,
+    pub sla_secs: Option<u64>,
+    pub deadline: Option<DateTime<Utc>>,
+}
+
+impl ConferenceReview {
+    pub fn due_at(&self, created_at: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, &'static str> {
+        match (self.sla_secs, self.deadline) {
+            (Some(_), Some(_)) => Err("supply either sla_secs or deadline"),
+            (Some(secs), None) => i64::try_from(secs)
+                .ok()
+                .and_then(chrono::TimeDelta::try_seconds)
+                .and_then(|delta| created_at.checked_add_signed(delta))
+                .map(Some)
+                .ok_or("SLA exceeds the supported date range"),
+            (None, deadline) => Ok(deadline),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionOptions {
+    #[serde(default)]
+    pub record_decision: bool,
+    pub decision_summary: Option<String>,
+}
+
+/// One row of the current ledger. History is retained on the invited seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignoffRow {
+    pub target: Locator,
+    pub current: Option<Signoff>,
+    pub overdue: bool,
+}
+
 /// An invited seat in a conference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitedSeat {
@@ -137,6 +221,8 @@ pub struct InvitedSeat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committee: Option<CommitteeId>,
     pub status: SeatStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signoffs: Vec<Signoff>,
 }
 
 /// Optional originating task thread linked to a conference for write-back.
@@ -304,6 +390,8 @@ pub struct ConferenceSeatInput {
 /// `POST /v1/conferences` request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateConferenceRequest {
+    #[serde(flatten)]
+    pub review: ConferenceReview,
     pub topic: String,
     #[serde(default)]
     pub seats: Vec<ConferenceSeatInput>,
@@ -363,6 +451,8 @@ pub struct PostConferenceEventResponse {
 /// `POST /v1/conferences/{id}/adjourn` request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdjournConferenceRequest {
+    #[serde(flatten)]
+    pub decision: DecisionOptions,
     pub summary: String,
     #[serde(default)]
     pub decisions: Vec<String>,
@@ -372,9 +462,25 @@ pub struct AdjournConferenceRequest {
     pub from: Option<Address>,
 }
 
+/// Same-committee log sequences for the full record and its searchable Memory point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionReference {
+    pub committee: CommitteeId,
+    pub record_seq: Seq,
+    pub memory_seq: Seq,
+}
+
 /// Summary view of a conference returned by list and mutation endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConferenceSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_record: Option<DecisionReference>,
+    #[serde(default)]
+    pub origin: Option<CommitteeId>,
+    #[serde(default)]
+    pub deadline: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub signoffs: Vec<SignoffRow>,
     pub id: ConferenceId,
     pub topic: String,
     pub convener: Address,
@@ -414,6 +520,19 @@ pub fn conference_path(id: &ConferenceId) -> String {
     format!("/v1/conferences/{id}")
 }
 
+pub fn conference_signoff_path(id: &ConferenceId) -> String {
+    format!("/v1/conferences/{id}/signoff")
+}
+
+pub fn conference_escalate_path(id: &ConferenceId) -> String {
+    format!("/v1/conferences/{id}/escalate-overdue")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalateOverdueRequest {
+    pub from: Option<Address>,
+}
+
 pub fn conference_rsvp_path(id: &ConferenceId) -> String {
     format!("/v1/conferences/{id}/rsvp")
 }
@@ -441,6 +560,32 @@ mod tests {
 
     fn agent(name: &str) -> Address {
         Address::Senator(name.parse::<SenatorName>().expect("valid agent"))
+    }
+
+    #[test]
+    fn legacy_review_defaults_and_deadline_bounds() {
+        let old: CreateConferenceRequest =
+            serde_json::from_value(serde_json::json!({"topic":"Legacy"})).unwrap();
+        let now = Utc::now();
+        assert_eq!(old.review.due_at(now), Ok(None));
+        let old: AdjournConferenceRequest =
+            serde_json::from_value(serde_json::json!({"summary":"Closed"})).unwrap();
+        assert!(!old.decision.record_decision);
+        let mut review = ConferenceReview {
+            sla_secs: Some(10),
+            ..Default::default()
+        };
+        assert_eq!(
+            review.due_at(now),
+            Ok(Some(now + chrono::TimeDelta::seconds(10)))
+        );
+        review.deadline = Some(now);
+        assert!(review.due_at(now).is_err());
+        review.sla_secs = None;
+        assert_eq!(review.due_at(now), Ok(Some(now)));
+        review.deadline = None;
+        review.sla_secs = Some(u64::MAX);
+        assert!(review.due_at(now).is_err());
     }
 
     #[test]

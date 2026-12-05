@@ -2201,6 +2201,8 @@ pub enum Request {
         id: Option<EventId>,
     },
     ConferenceConvene {
+        #[serde(flatten)]
+        review: senate_core::conference::ConferenceReview,
         #[serde(default)]
         session: SessionSelector,
         topic: String,
@@ -2236,7 +2238,22 @@ pub enum Request {
         #[serde(default)]
         to: Vec<Address>,
     },
+    ConferenceSignoff {
+        #[serde(default)]
+        session: SessionSelector,
+        id: senate_core::ConferenceId,
+        stance: senate_core::conference::Stance,
+        target: Option<senate_core::Locator>,
+        note: Option<String>,
+    },
+    ConferenceEscalate {
+        #[serde(default)]
+        session: SessionSelector,
+        id: senate_core::ConferenceId,
+    },
     ConferenceAdjourn {
+        #[serde(flatten)]
+        decision: senate_core::conference::DecisionOptions,
         #[serde(default)]
         session: SessionSelector,
         id: senate_core::ConferenceId,

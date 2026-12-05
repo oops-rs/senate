@@ -1,6 +1,8 @@
 //! Server-side persistence, ACLs, write-back, and anti-loop floor enforcement
 //! for cross-committee multi-party conferences.
 
+mod review;
+
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
@@ -59,11 +61,24 @@ struct ConferenceRecord {
     report: Option<ConferenceReport>,
     #[serde(default)]
     invited_indices: BTreeSet<usize>,
+    #[serde(default)]
+    origin: Option<CommitteeId>,
+    #[serde(default)]
+    deadline: Option<DateTime<Utc>>,
+    // Persist the publication intent with the close. Appending by event ID is idempotent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    publications: Vec<NewEvent>,
+    #[serde(default)]
+    decision_record: Option<senate_core::conference::DecisionReference>,
 }
 
 impl ConferenceRecord {
     fn summary(&self) -> ConferenceSummary {
         ConferenceSummary {
+            decision_record: self.decision_record.clone(),
+            origin: self.origin.clone(),
+            deadline: self.deadline,
+            signoffs: self.ledger_at(Utc::now()),
             id: self.id.clone(),
             topic: self.topic.clone(),
             convener: self.convener.clone(),
@@ -203,6 +218,7 @@ impl ServerHub {
                     return Ok((
                         InvitedSeat {
                             target: locator.clone(),
+                            signoffs: vec![],
                             committee: Some(committee),
                             status: SeatStatus::Absent,
                         },
@@ -214,6 +230,7 @@ impl ServerHub {
                     return Ok((
                         InvitedSeat {
                             target: locator.clone(),
+                            signoffs: vec![],
                             committee: Some(committee),
                             status: SeatStatus::Absent,
                         },
@@ -231,6 +248,7 @@ impl ServerHub {
                 Ok((
                     InvitedSeat {
                         target: locator.clone(),
+                        signoffs: vec![],
                         committee: Some(committee),
                         status,
                     },
@@ -249,6 +267,7 @@ impl ServerHub {
                     return Ok((
                         InvitedSeat {
                             target: locator.clone(),
+                            signoffs: vec![],
                             committee,
                             status: SeatStatus::Seated {
                                 participant: addr,
@@ -274,6 +293,7 @@ impl ServerHub {
                 Ok((
                     InvitedSeat {
                         target: locator.clone(),
+                        signoffs: vec![],
                         committee,
                         status,
                     },
@@ -561,7 +581,23 @@ impl ServerHub {
             ConferenceState::Convening
         };
 
+        let created_at = Utc::now();
+        let deadline = request
+            .review
+            .due_at(created_at)
+            .map_err(|e| ConferenceError::BadRequest(e.into()))?;
+        if let Some(origin) = &request.review.origin
+            && !self.committees().await?.contains(origin)
+        {
+            return Err(ConferenceError::BadRequest(format!(
+                "unknown convening committee {origin}"
+            )));
+        }
         let mut record = ConferenceRecord {
+            deadline,
+            origin: request.review.origin,
+            publications: vec![],
+            decision_record: None,
             id: id.clone(),
             topic: topic.clone(),
             convener: convener.clone(),
@@ -569,7 +605,7 @@ impl ServerHub {
             seats,
             linked_threads: request.linked_threads,
             floor: FloorState::default(),
-            created_at: Utc::now(),
+            created_at,
             adjourned_at: None,
             report: None,
             invited_indices: pending_invites.iter().map(|(i, ..)| *i).collect(),
@@ -1001,6 +1037,7 @@ impl ServerHub {
                     k.as_str(),
                     meta::CONFERENCE_ID
                         | meta::CONFERENCE_INVITE
+                        | meta::CONFERENCE_DECISION
                         | meta::CONFERENCE_REPORT
                         | meta::CONFERENCE_STATE
                 )
@@ -1045,26 +1082,25 @@ impl ServerHub {
             )));
         }
         if record.state == ConferenceState::Adjourned {
+            if !record.publications.is_empty() {
+                return self.publish_adjournment(&mut record).await;
+            }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
             )));
         }
 
-        let actor = match request.from {
-            Some(Address::Senator(ref s)) => {
-                self.act_as(person, s)
-                    .await
-                    .map_err(|e| ConferenceError::Forbidden(e.to_string()))?;
-                Address::Senator(s.clone())
-            }
-            Some(other) => {
-                return Err(ConferenceError::BadRequest(format!(
-                    "adjourn sender must be senator::<name>, not {other}"
-                )));
-            }
-            None => record.convener.clone(),
-        };
+        let actor = self.review_actor(person, request.from).await?;
 
+        if let Some(event) = record.decision_record(
+            &actor,
+            &request.decision,
+            &request.summary,
+            &roster,
+            self.locale(),
+        )? {
+            record.publications.push(event);
+        }
         let report = ConferenceReport {
             summary: request.summary,
             decisions: request.decisions,
@@ -1112,19 +1148,23 @@ impl ServerHub {
         record.state = ConferenceState::Adjourned;
         record.adjourned_at = Some(Utc::now());
         record.report = Some(report.clone());
-        self.save_conference(&record).await?;
 
         let report_body = format!(
             "Conference adjourned ({}) by {}: {}",
             record.topic, actor, report.summary
         );
-        self.commit_conference_state_note(
-            &record,
-            report_body.clone(),
-            ephemeral_delegates.clone(),
-            Some((meta::CONFERENCE_REPORT, payload_json.clone())),
-        )
-        .await?;
+        record.publications.push(
+            NewEvent::new(
+                id.as_committee_id(),
+                Kind::Note,
+                Address::Speaker,
+                report_body.clone(),
+            )
+            .with_to(ephemeral_delegates)
+            .with_meta(meta::CONFERENCE_STATE, json!(record.state))
+            .with_meta(meta::CONFERENCE_ID, json!(id))
+            .with_meta(meta::CONFERENCE_REPORT, payload_json.clone()),
+        );
 
         for (committee, recipient) in committee_targets {
             if !self
@@ -1143,7 +1183,7 @@ impl ServerHub {
             if let Some(r) = recipient {
                 note = note.with_to(vec![r]);
             }
-            self.commit(note).await?;
+            record.publications.push(note);
         }
 
         for linked in &record.linked_threads {
@@ -1156,9 +1196,10 @@ impl ServerHub {
             .in_thread(linked.root)
             .with_meta(meta::CONFERENCE_ID, json!(record.id))
             .with_meta(meta::CONFERENCE_REPORT, payload_json.clone());
-            self.commit(note).await?;
+            record.publications.push(note);
         }
 
-        Ok(record.summary())
+        self.save_conference(&record).await?;
+        self.publish_adjournment(&mut record).await
     }
 }

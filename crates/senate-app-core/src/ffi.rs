@@ -1332,6 +1332,7 @@ impl AppCore {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let request = Request::ConferenceConvene {
+            review: Default::default(),
             session: SessionSelector::default(),
             topic,
             seats: parsed,
@@ -1383,6 +1384,7 @@ impl AppCore {
         let id = self.conference_id(&id)?;
         let locale = self.locale();
         let request = Request::ConferenceAdjourn {
+            decision: Default::default(),
             session: SessionSelector::default(),
             id,
             summary,

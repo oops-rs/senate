@@ -129,6 +129,8 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Duty { .. }
         | Request::ConferenceConvene { .. }
         | Request::ConferenceRsvp { .. }
+        | Request::ConferenceSignoff { .. }
+        | Request::ConferenceEscalate { .. }
         | Request::ConferenceStart { .. }
         | Request::ConferencePost { .. }
         | Request::ConferenceAdjourn { .. }

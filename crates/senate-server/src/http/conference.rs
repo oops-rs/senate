@@ -62,6 +62,34 @@ pub(super) async fn get(
     Ok(Json(state.hub.get_conference(&person.0, &id).await?))
 }
 
+pub(super) async fn signoff(
+    State(state): State<AppState>,
+    person: Person,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<senate_core::conference::SignoffRequest>, JsonRejection>,
+) -> Result<Json<ConferenceSummary>, ApiFailure> {
+    Ok(Json(
+        state
+            .hub
+            .signoff_conference(&person.0, &conference_id(path)?, json_body(body)?)
+            .await?,
+    ))
+}
+
+pub(super) async fn escalate(
+    State(state): State<AppState>,
+    person: Person,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<senate_core::conference::EscalateOverdueRequest>, JsonRejection>,
+) -> Result<Json<ConferenceSummary>, ApiFailure> {
+    Ok(Json(
+        state
+            .hub
+            .escalate_conference(&person.0, &conference_id(path)?, json_body(body)?.from)
+            .await?,
+    ))
+}
+
 pub(super) async fn rsvp(
     State(state): State<AppState>,
     person: Person,

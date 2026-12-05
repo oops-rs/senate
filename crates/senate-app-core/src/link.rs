@@ -176,6 +176,8 @@ impl Link {
             | Request::Say { .. }
             | Request::ConferenceConvene { .. }
             | Request::ConferenceRsvp { .. }
+            | Request::ConferenceSignoff { .. }
+            | Request::ConferenceEscalate { .. }
             | Request::ConferenceStart { .. }
             | Request::ConferencePost { .. }
             | Request::ConferenceAdjourn { .. } => WRITE_TIMEOUT,

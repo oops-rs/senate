@@ -52,6 +52,7 @@ async fn cross_committee_conference_convenes_rsvps_posts_and_adjourns_over_bridg
     // 1. Alice convenes across senate::chair and commons::chair.
     let summary: ConferenceSummary = alice
         .ipc(Request::ConferenceConvene {
+            review: Default::default(),
             session: SessionSelector::default(),
             topic: "Cross-committee release coordination".into(),
             seats: vec![
@@ -117,6 +118,7 @@ async fn cross_committee_conference_convenes_rsvps_posts_and_adjourns_over_bridg
     // 4. Alice adjourns; verify summary, list visibility, and write-back.
     let adjourned: ConferenceSummary = alice
         .ipc(Request::ConferenceAdjourn {
+            decision: Default::default(),
             session: SessionSelector::default(),
             id: summary.id.clone(),
             summary: "Cutoff set to Friday 17:00".into(),
@@ -140,4 +142,163 @@ async fn cross_committee_conference_convenes_rsvps_posts_and_adjourns_over_bridg
         })
         .await;
     assert_eq!(detail.summary.state, ConferenceState::Adjourned);
+}
+
+fn conference_cli(laptop: &Laptop) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_senate-e2e-cli"));
+    senate_bridge::testenv::isolate_async(&mut cmd, &laptop.home)
+        .current_dir(&laptop.work)
+        .env("SENATE_HOME", laptop.paths.home())
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn run_conference(laptop: &Laptop, args: &[&str]) -> String {
+    let output = conference_cli(laptop)
+        .args(["thread", "conference"])
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let world = Setup::new().without_speaker().start().await;
+    world
+        .hub()
+        .append(NewEvent::new(
+            committee(),
+            Kind::Note,
+            person("alice"),
+            "Open review",
+        ))
+        .await
+        .unwrap();
+    let mut alice = world.laptop("alice");
+    alice.open().await;
+    let mut bob = world.laptop("bob");
+    bob.open().await;
+    let inbox = bob.inbox("review");
+    bob.session_start("review-session", &inbox).await;
+    let created: ConferenceSummary = serde_json::from_str(
+        &run_conference(
+            &alice,
+            &[
+                "convene",
+                "Version negotiation",
+                "--origin",
+                COMMITTEE,
+                "--seat",
+                "senator::alice",
+                "--seat",
+                &format!("senator::{BOB_CLAUDE}"),
+                "--sla",
+                "0",
+                "--json",
+            ],
+        )
+        .await,
+    )
+    .unwrap();
+    let id = created.id.as_str();
+    let signed = run_conference(&alice, &["signoff", id, "--stance", "approve", "--json"]).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&signed).unwrap()["signoffs"][0]["current"]["stance"],
+        "approve"
+    );
+    let shown = run_conference(&alice, &["show", id, "--escalate-overdue"]).await;
+    assert!(
+        shown.contains(BOB_CLAUDE) && (shown.contains("Overdue") || shown.contains("逾期")),
+        "{shown}"
+    );
+
+    // Negotiate the real stdio protocol and submit the other seat's review as its agent.
+    let mut child = conference_cli(&bob)
+        .arg("mcp")
+        .env("CLAUDE_CODE_SESSION_ID", "review-session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"review-test","version":"1"}}});
+    input
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let init: Value = serde_json::from_str(
+        &tokio::time::timeout(WAIT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "senate");
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"conference_signoff","arguments":{"conference_id":id,"stance":"concern","note":"Keep legacy decoding"}}});
+    input
+        .write_all(format!("{ready}\n{call}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(
+        &tokio::time::timeout(WAIT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let review: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{reply}"));
+    assert_eq!(
+        review["signoffs"][1]["current"]["note"],
+        "Keep legacy decoding"
+    );
+    drop(input);
+    child.wait().await.unwrap();
+
+    let closed = run_conference(
+        &alice,
+        &[
+            "adjourn",
+            id,
+            "Keep both decoders",
+            "--record-decision",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&closed).unwrap()["state"],
+        "adjourned"
+    );
+    let hits = world
+        .hub()
+        .memory_search(&committee(), id, 10, false)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let record = world
+        .hub()
+        .get(&committee(), hits[0].point.refs[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.kind, Kind::Decision);
+    assert!(record.body.contains("Keep legacy decoding"));
+    bob.close().await;
+    alice.close().await;
+    world.stop().await;
 }

@@ -432,6 +432,14 @@ pub(super) fn archived() -> Vec<CompletionCandidate> {
 }
 
 pub(super) fn conferences() -> Vec<CompletionCandidate> {
+    conference_candidates(false)
+}
+
+pub(super) fn open_conferences() -> Vec<CompletionCandidate> {
+    conference_candidates(true)
+}
+
+fn conference_candidates(open_only: bool) -> Vec<CompletionCandidate> {
     let Some(list) = request::<senate_core::ConferenceList>(&Request::ConferenceList {
         session: super::session_from_env().unwrap_or_default(),
     }) else {
@@ -440,6 +448,7 @@ pub(super) fn conferences() -> Vec<CompletionCandidate> {
     described(
         list.conferences
             .into_iter()
+            .filter(|c| !open_only || c.state != senate_core::ConferenceState::Adjourned)
             .map(|c| (c.id.to_string(), c.topic)),
     )
 }

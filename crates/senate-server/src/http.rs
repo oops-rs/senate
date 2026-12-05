@@ -133,6 +133,11 @@ pub(crate) fn router(state: AppState) -> Router {
             get(conference::list).post(conference::create),
         )
         .route("/v1/conferences/{id}", get(conference::get))
+        .route("/v1/conferences/{id}/signoff", post(conference::signoff))
+        .route(
+            "/v1/conferences/{id}/escalate-overdue",
+            post(conference::escalate),
+        )
         .route("/v1/conferences/{id}/rsvp", post(conference::rsvp))
         .route("/v1/conferences/{id}/start", post(conference::start))
         .route("/v1/conferences/{id}/events", post(conference::post_event))

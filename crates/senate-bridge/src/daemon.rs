@@ -4069,12 +4069,13 @@ impl Shared {
                 wrap(on_heap(|| self.on_checkpoint(&session, summary, files, push, id)).await)
             }
             Request::ConferenceConvene {
+                review,
                 session,
                 topic,
                 seats,
                 linked_threads,
             } => wrap(
-                on_heap(|| self.on_conference_convene(&session, topic, seats, linked_threads))
+                on_heap(|| self.on_conference_convene(&session, topic, seats, linked_threads, review))
                     .await,
             ),
             Request::ConferenceList { session } => {
@@ -4097,7 +4098,14 @@ impl Shared {
                 body,
                 to,
             } => wrap(on_heap(|| self.on_conference_post(&session, id, body, to)).await),
+            Request::ConferenceSignoff { session, id, stance, note, target } => {
+                wrap(on_heap(|| self.on_conference_signoff(&session, id, stance, note, target)).await)
+            }
+            Request::ConferenceEscalate { session, id } => {
+                wrap(on_heap(|| self.on_conference_escalate(&session, id)).await)
+            }
             Request::ConferenceAdjourn {
+                decision,
                 session,
                 id,
                 summary,
@@ -4105,7 +4113,7 @@ impl Shared {
                 action_items,
             } => wrap(
                 on_heap(|| {
-                    self.on_conference_adjourn(&session, id, summary, decisions, action_items)
+                    self.on_conference_adjourn(&session, id, summary, decisions, action_items, decision)
                 })
                 .await,
             ),
@@ -7453,11 +7461,24 @@ impl Shared {
         topic: String,
         seats: Vec<senate_core::ConferenceSeatInput>,
         linked_threads: Vec<senate_core::LinkedThread>,
+        mut review: senate_core::conference::ConferenceReview,
     ) -> Result<senate_core::ConferenceSummary, IpcError> {
         let from = self.conference_actor(selector)?;
+        if selector != &SessionSelector::default()
+            && let Some(bound) = self.resolve(selector)?.committee()
+        {
+            if review.origin.as_ref().is_some_and(|origin| origin != bound) {
+                return Err(IpcError::bad_request(self.locale.pick(
+                    "召集委员会必须与会话所属委员会一致",
+                    "Origin must match the session committee",
+                )));
+            }
+            review.origin = Some(bound.clone());
+        }
         let summary = self
             .api
             .convene_conference(&senate_core::CreateConferenceRequest {
+                review,
                 topic,
                 seats,
                 linked_threads,
@@ -7515,6 +7536,43 @@ impl Shared {
         Ok(summary)
     }
 
+    async fn on_conference_signoff(
+        &self,
+        selector: &SessionSelector,
+        id: senate_core::ConferenceId,
+        stance: senate_core::conference::Stance,
+        note: Option<String>,
+        target: Option<senate_core::Locator>,
+    ) -> Result<senate_core::ConferenceSummary, IpcError> {
+        let request = senate_core::conference::SignoffRequest {
+            from: Some(self.conference_actor(selector)?),
+            stance,
+            note,
+            target,
+        };
+        let summary = self
+            .api
+            .signoff_conference(&id, &request)
+            .await
+            .map_err(server_error)?;
+        self.publish(WatchEvent::ConferencesChanged);
+        Ok(summary)
+    }
+
+    async fn on_conference_escalate(
+        &self,
+        selector: &SessionSelector,
+        id: senate_core::ConferenceId,
+    ) -> Result<senate_core::ConferenceSummary, IpcError> {
+        let request = senate_core::conference::EscalateOverdueRequest {
+            from: Some(self.conference_actor(selector)?),
+        };
+        self.api
+            .escalate_conference(&id, &request)
+            .await
+            .map_err(server_error)
+    }
+
     async fn on_conference_start(
         &self,
         selector: &SessionSelector,
@@ -7559,6 +7617,7 @@ impl Shared {
         summary: String,
         decisions: Vec<String>,
         action_items: Vec<senate_core::ConferenceActionItem>,
+        decision: senate_core::conference::DecisionOptions,
     ) -> Result<senate_core::ConferenceSummary, IpcError> {
         let from = self.conference_actor(selector)?;
         let res = self
@@ -7566,6 +7625,7 @@ impl Shared {
             .adjourn_conference(
                 &id,
                 &senate_core::AdjournConferenceRequest {
+                    decision,
                     summary,
                     decisions,
                     action_items,

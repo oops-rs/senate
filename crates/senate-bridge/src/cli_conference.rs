@@ -1,9 +1,10 @@
 //! `senate thread conference`: convene, inspect, RSVP, start, post to, and adjourn
 //! cross-committee multi-party conferences.
 
-use super::completion;
+use super::{cli_help, completion};
 use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCandidates;
+use senate_core::conference::{ConferenceReview, DecisionOptions};
 use senate_core::{
     Address, CommitteeId, ConferenceActionItem, ConferenceDetail, ConferenceId, ConferenceList,
     ConferenceRsvpAction, ConferenceSeatInput, ConferenceState, ConferenceSummary, LinkedThread,
@@ -33,6 +34,12 @@ enum Action {
         /// Optional linked threads (`<committee>:<seq>`).
         #[arg(long = "thread")]
         threads: Vec<String>,
+        #[arg(long, conflicts_with = "deadline", help = cli_help::locale().pick("签署时限（秒）", "Sign-off SLA in seconds"))]
+        sla: Option<u64>,
+        #[arg(long, help = cli_help::locale().pick("签署截止时间（RFC 3339）", "Sign-off deadline (RFC 3339)"))]
+        deadline: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, add = ArgValueCandidates::new(completion::committees), help = cli_help::locale().pick("召集委员会（默认使用会话所属委员会）", "Convening committee (defaults to the session committee)"))]
+        origin: Option<CommitteeId>,
         /// Print JSON instead of a summary line.
         #[arg(long)]
         json: bool,
@@ -48,8 +55,23 @@ enum Action {
         /// Conference identifier (`conf-<ulid>`).
         #[arg(add = ArgValueCandidates::new(completion::conferences))]
         id: ConferenceId,
+        #[arg(long, help = cli_help::locale().pick("提醒逾期席位", "Notify overdue seat holders"))]
+        escalate_overdue: bool,
         /// Print JSON instead of formatted text.
         #[arg(long)]
+        json: bool,
+    },
+    #[command(about = cli_help::locale().pick("记录或更新席位的签署意见。", "Record or update a seat’s sign-off."))]
+    Signoff {
+        #[arg(help = cli_help::locale().pick("会议标识", "Conference identifier"), add = ArgValueCandidates::new(completion::open_conferences))]
+        id: ConferenceId,
+        #[arg(long, value_parser = ["approve", "concern", "abstain"], help = cli_help::locale().pick("席位立场", "Seat position"))]
+        stance: String,
+        #[arg(long, help = cli_help::locale().pick("说明（有异议时必填）", "Explanation (required for a concern)"))]
+        note: Option<String>,
+        #[arg(long, add = ArgValueCandidates::new(completion::recipients), help = cli_help::locale().pick("有多个席位时指定目标", "Select the target when holding multiple seats"))]
+        target: Option<String>,
+        #[arg(long, help = cli_help::locale().pick("输出 JSON", "Print JSON"))]
         json: bool,
     },
     /// Attend a seat personally or delegate a senator.
@@ -110,6 +132,10 @@ enum Action {
         /// Follow-up action item recorded in the conference report.
         #[arg(long = "action-item")]
         action_items: Vec<String>,
+        #[arg(long, help = cli_help::locale().pick("将决策记录写入召集委员会的记忆", "Publish a decision record to the convening committee’s Memory"))]
+        record_decision: bool,
+        #[arg(long, requires = "record_decision", help = cli_help::locale().pick("决策摘要（默认使用休会摘要）", "Decision text (defaults to the adjournment summary)"))]
+        decision_summary: Option<String>,
         /// Print JSON instead of a summary line.
         #[arg(long)]
         json: bool,
@@ -154,8 +180,23 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 topic,
                 seats,
                 threads,
+                sla,
+                deadline,
+                origin,
                 json,
             } => {
+                let origin =
+                    if origin.is_none() && session == crate::ipc::SessionSelector::default() {
+                        let (_, settings) = super::settings_here();
+                        crate::binding::directory_committee(
+                            &paths,
+                            &std::env::current_dir()?,
+                            &settings,
+                        )
+                        .await
+                    } else {
+                        origin
+                    };
                 let parsed_seats = seats
                     .into_iter()
                     .map(|s| {
@@ -171,6 +212,11 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 let summary: ConferenceSummary = daemon_call(
                     &paths,
                     &Request::ConferenceConvene {
+                        review: ConferenceReview {
+                            origin,
+                            sla_secs: sla,
+                            deadline,
+                        },
                         session,
                         topic,
                         seats: parsed_seats,
@@ -205,11 +251,64 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                             conference_state_label(c.state, locale),
                             c.topic
                         );
+                        let overdue = c
+                            .signoffs
+                            .iter()
+                            .filter(|s| s.overdue)
+                            .map(|s| s.target.to_string())
+                            .collect::<Vec<_>>();
+                        if !overdue.is_empty() {
+                            println!(
+                                "  {}  {}",
+                                locale.pick("逾期", "Overdue"),
+                                overdue.join(", ")
+                            );
+                        }
                     }
                 }
                 Ok(())
             }
-            Action::Show { id, json } => {
+            Action::Signoff {
+                id,
+                stance,
+                note,
+                target,
+                json,
+            } => {
+                let stance = stance.parse().map_err(anyhow::Error::msg)?;
+                let target = target.as_deref().map(Locator::parse_short).transpose()?;
+                let summary: ConferenceSummary = daemon_call(
+                    &paths,
+                    &Request::ConferenceSignoff {
+                        session,
+                        id,
+                        stance,
+                        target,
+                        note,
+                    },
+                )
+                .await?;
+                if json {
+                    return print_json(&summary);
+                }
+                print_ledger(&summary, locale);
+                Ok(())
+            }
+            Action::Show {
+                id,
+                json,
+                escalate_overdue,
+            } => {
+                if escalate_overdue {
+                    let _: ConferenceSummary = daemon_call(
+                        &paths,
+                        &Request::ConferenceEscalate {
+                            session: session.clone(),
+                            id: id.clone(),
+                        },
+                    )
+                    .await?;
+                }
                 let detail: ConferenceDetail =
                     daemon_call(&paths, &Request::ConferenceGet { session, id }).await?;
                 if json {
@@ -253,6 +352,8 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                         )
                     );
                 }
+                print_ledger(s, locale);
+                print_decision_reference(s, locale);
                 for ev in &detail.events {
                     println!("[#{} {}] {}", ev.seq, ev.from, ev.body);
                 }
@@ -350,6 +451,8 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 summary,
                 decisions,
                 action_items,
+                record_decision,
+                decision_summary,
                 json,
             } => {
                 let items = action_items
@@ -363,6 +466,10 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 let res: ConferenceSummary = daemon_call(
                     &paths,
                     &Request::ConferenceAdjourn {
+                        decision: DecisionOptions {
+                            record_decision,
+                            decision_summary,
+                        },
                         session,
                         id,
                         summary,
@@ -382,8 +489,59 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                         format!("Adjourned {} [{state}]", res.id),
                     )
                 );
+                print_decision_reference(&res, locale);
                 Ok(())
             }
         }
     })
+}
+
+fn print_ledger(summary: &ConferenceSummary, locale: Locale) {
+    if let Some(deadline) = summary.deadline {
+        println!("{}  {deadline}", locale.pick("截止时间", "Deadline"));
+    }
+    if summary.signoffs.is_empty() {
+        return;
+    }
+    println!(
+        "{:<24} {:<12} {:<24} {}",
+        locale.pick("席位", "Seat"),
+        locale.pick("签署意见", "Sign-off"),
+        locale.pick("签署人", "By"),
+        locale.pick("说明", "Note")
+    );
+    for row in &summary.signoffs {
+        let label = match &row.current {
+            Some(entry) => entry.stance.label(locale),
+            None if row.overdue => locale.pick("逾期", "Overdue"),
+            None if summary.state == ConferenceState::Adjourned => {
+                locale.pick("未回复", "No response")
+            }
+            None => locale.pick("待签署", "Pending"),
+        };
+        let by = row
+            .current
+            .as_ref()
+            .map(|s| s.by.to_string())
+            .unwrap_or_default();
+        let note = row
+            .current
+            .as_ref()
+            .and_then(|s| s.note.as_deref())
+            .unwrap_or("");
+        println!("{:<24} {label:<12} {by:<24} {note}", row.target.to_string());
+    }
+}
+
+fn print_decision_reference(summary: &ConferenceSummary, locale: Locale) {
+    if let Some(entry) = &summary.decision_record {
+        println!(
+            "{}  {} #{}  ({} #{})",
+            locale.pick("决策记录", "Decision record"),
+            entry.committee,
+            entry.record_seq,
+            locale.pick("记忆", "Memory"),
+            entry.memory_seq
+        );
+    }
 }

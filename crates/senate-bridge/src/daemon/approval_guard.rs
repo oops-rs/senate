@@ -269,6 +269,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::ChatSend { session, .. }
         | Request::ConferenceConvene { session, .. }
         | Request::ConferenceRsvp { session, .. }
+        | Request::ConferenceSignoff { session, .. }
+        | Request::ConferenceEscalate { session, .. }
         | Request::ConferenceStart { session, .. }
         | Request::ConferencePost { session, .. }
         | Request::ConferenceAdjourn { session, .. } => {
