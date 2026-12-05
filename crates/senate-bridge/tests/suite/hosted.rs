@@ -455,7 +455,7 @@ done
         committee: committee(),
         alias,
         duty: None,
-        cwd: project.clone(),
+        cwd: project.clone().into(),
         chair: false,
         secretary: false,
         prompt: None,
@@ -1368,7 +1368,7 @@ done
                 committee: committee(),
                 alias: Some(path("seat-fixture")),
                 duty: None,
-                cwd: project.clone(),
+                cwd: project.clone().into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -1497,7 +1497,7 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
                 committee: committee(),
                 alias: None,
                 duty: None,
-                cwd: fixture.project.clone(),
+                cwd: fixture.project.clone().into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -1518,6 +1518,7 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
             &Request::Stop {
                 session: Default::default(),
                 senator: fixture.seat.senator.clone().into(),
+                cleanup_worktree: false,
                 force: true,
             },
         )
@@ -1602,7 +1603,7 @@ async fn stop_cli_protects_an_attending_viewer_and_releases_the_slot() {
         committee: committee(),
         alias: None,
         duty: None,
-        cwd: fixture.project.clone(),
+        cwd: fixture.project.clone().into(),
         chair: false,
         secretary: false,
         prompt: None,
@@ -1717,6 +1718,7 @@ async fn stop_cli_protects_an_attending_viewer_and_releases_the_slot() {
         &Request::Stop {
             session: Default::default(),
             senator: restored.senator.into(),
+            cleanup_worktree: false,
             force: false,
         },
     )
@@ -1764,6 +1766,7 @@ async fn restoring_into_a_removed_directory_is_refused_with_the_way_on() {
         &Request::Stop {
             session: Default::default(),
             senator: fixture.seat.senator.clone().into(),
+            cleanup_worktree: false,
             force: false,
         },
     )
@@ -1826,6 +1829,7 @@ async fn an_unconfirmed_forced_stop_audits_the_ended_host() {
         &Request::Stop {
             session: Default::default(),
             senator: path("seat-fixture").into(),
+            cleanup_worktree: false,
             force: true,
         },
         TIMEOUT,
@@ -2725,7 +2729,7 @@ async fn one_hosted_session() -> (Harness, PathBuf) {
             committee: committee(),
             alias: None,
             duty: None,
-            cwd: project,
+            cwd: project.into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -2814,6 +2818,7 @@ async fn session_drop_uploads_binary_data_only_to_a_running_host() {
         &Request::Stop {
             session: Default::default(),
             senator: row.primary.clone().into(),
+            cleanup_worktree: false,
             force: false,
         },
     )
@@ -2935,7 +2940,7 @@ async fn watched_sessions(aliases: &[&str]) -> (Harness, PathBuf) {
                 committee: committee(),
                 alias: Some(path(alias)),
                 duty: None,
-                cwd: project.clone(),
+                cwd: project.clone().into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -2996,6 +3001,7 @@ async fn a_quoted_screenshot_drop_outlives_the_original() {
         &Request::Stop {
             session: Default::default(),
             senator: common::path(&alias).into(),
+            cleanup_worktree: false,
             force: false,
         },
     )
@@ -3118,6 +3124,7 @@ async fn spawn_attach_and_automatic_restore_use_the_hosted_session() {
         &Request::Stop {
             session: Default::default(),
             senator: senator.clone(),
+            cleanup_worktree: false,
             force: true,
         },
     )
@@ -3966,7 +3973,7 @@ async fn a_spawn_prompt_is_an_ordinary_request_to_the_new_seat() {
             committee: committee(),
             alias: Some(path("reviewer")),
             duty: Some("reviews gateway PRs".into()),
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: Some("Review the open PR on the gateway".into()),
@@ -4031,7 +4038,7 @@ fn tracked_spawn(project: PathBuf, prompt: Option<&str>) -> Request {
         committee: committee(),
         alias: None,
         duty: None,
-        cwd: project,
+        cwd: project.into(),
         chair: false,
         secretary: false,
         prompt: prompt.map(str::to_owned),
@@ -4117,7 +4124,7 @@ async fn spawn_attempt_stays_unknown_if_the_session_receipt_was_not_saved() {
     expect_spawn_outcome_unknown(&h, &request).await;
     let Request::Spawn {
         attempt_id: Some(id),
-        cwd,
+        cwd: ipc::SpawnDirectory::Existing(cwd),
         ..
     } = &request
     else {
@@ -4536,7 +4543,7 @@ async fn joining_a_new_committee_opens_it_so_a_spawn_works() {
         committee: fresh.clone(),
         alias: Some(path("main")),
         duty: None,
-        cwd: project.clone(),
+        cwd: project.clone().into(),
         chair: false,
         secretary: false,
         prompt: None,
@@ -4870,6 +4877,7 @@ async fn mail_held_while_stopped_is_pushed_once_restored() {
         &Request::Stop {
             session: Default::default(),
             senator: fixture.seat.senator.clone().into(),
+            cleanup_worktree: false,
             force: false,
         },
     )
@@ -4985,7 +4993,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
             committee: committee(),
             alias: None,
             duty: None,
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -5013,7 +5021,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
             committee: committee(),
             alias: Some(path("triage")),
             duty: None,
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -5069,6 +5077,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
         &Request::Stop {
             session: Default::default(),
             senator: path("triage").into(),
+            cleanup_worktree: false,
             force: true,
         },
     )
@@ -5124,7 +5133,7 @@ async fn a_hosted_agy_that_never_names_its_conversation_is_rolled_back() {
             committee: committee(),
             alias: None,
             duty: None,
-            cwd: project,
+            cwd: project.into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -5253,7 +5262,7 @@ async fn hosted_agy_for_switch() -> (Harness, SpawnReply, PathBuf) {
             committee: committee(),
             alias: Some(path("switcher")),
             duty: None,
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -5487,6 +5496,7 @@ async fn repair_a_legacy_hosted_agy_split_preserves_each_seats_authority_and_que
             &Request::Stop {
                 session: Default::default(),
                 senator: old.senator.clone().into(),
+                cleanup_worktree: false,
                 force: true,
             },
             TIMEOUT,
@@ -5538,7 +5548,7 @@ async fn idle_hosted_agy(alias: &str) -> (Harness, SpawnReply, PathBuf) {
             committee: committee(),
             alias: Some(path(alias)),
             duty: None,
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -6116,7 +6126,7 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
         committee: committee(),
         alias: None,
         duty: None,
-        cwd,
+        cwd: cwd.into(),
         chair: false,
         secretary: false,
         prompt: None,
@@ -6184,7 +6194,7 @@ async fn a_codex_spawn_without_an_app_server_says_the_daemon_is_not_running() {
         committee: committee(),
         alias: None,
         duty: None,
-        cwd: project,
+        cwd: project.into(),
         chair: false,
         secretary: false,
         prompt: None,
@@ -6224,7 +6234,7 @@ async fn replace_hands_the_seat_to_a_fresh_session_and_resumes_after_a_failure()
             committee: committee(),
             alias: Some(path("reviewer")),
             duty: Some("reviews gateway PRs".into()),
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -6382,7 +6392,7 @@ async fn replace_stops_the_unconnected_session_and_preserves_the_old_seat() {
             committee: committee(),
             alias: Some(path("reviewer")),
             duty: None,
-            cwd: project,
+            cwd: project.into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -6506,7 +6516,7 @@ async fn replace_refuses_an_unknown_seat_and_hands_nothing_over_when_the_spawn_f
             committee: committee(),
             alias: Some(path("reviewer")),
             duty: None,
-            cwd: project,
+            cwd: project.into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -6848,7 +6858,7 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
                 committee: committee(),
                 alias: Some(path(alias)),
                 duty: None,
-                cwd: project.clone(),
+                cwd: project.clone().into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -7067,7 +7077,7 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
                 committee: committee(),
                 alias: Some(path(alias)),
                 duty: None,
-                cwd: project.clone(),
+                cwd: project.clone().into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -7165,7 +7175,7 @@ async fn a_taken_alias_is_refused_before_anything_starts() {
         committee: committee(),
         alias: Some(path("rev")),
         duty: None,
-        cwd: project.clone(),
+        cwd: project.clone().into(),
         chair: false,
         secretary: false,
         prompt: None,
@@ -7361,7 +7371,7 @@ async fn the_attached_terminal_keeps_the_sessions_title_and_rings_when_sought() 
             committee: committee(),
             alias: Some(path("titled")),
             duty: None,
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -7450,7 +7460,7 @@ async fn attaching_a_session_senate_does_not_host_says_what_it_is() {
             committee: committee(),
             alias: Some(path("main")),
             duty: None,
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -7589,4 +7599,176 @@ async fn claude_compaction_excludes_the_older_push_from_the_next_wake() {
         messages[2]
     );
     fixture.h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_worktree_cli_stop_and_cleanup() {
+    let (mut h, project, _) = fixture_daemon(8).await;
+    git(&project, &["init", "-b", "main"]);
+    std::fs::write(project.join(".gitignore"), ".fixture-argv-*\n.senate/\n").unwrap();
+    git(&project, &["add", ".gitignore"]);
+    git(&project, &["commit", "-m", "base"]);
+    let base_dir = h
+        .paths
+        .home()
+        .canonicalize()
+        .unwrap()
+        .join("worktrees/watched");
+    let launch = |name: &str| {
+        let args = [
+            "spawn",
+            "claude",
+            "--dir",
+            project.to_str().unwrap(),
+            "--committee",
+            "refund-v2",
+            "--alias",
+            name,
+            "--worktree",
+            name,
+        ];
+        let h = &h;
+        let args = args.map(str::to_string);
+        async move { senate(h, &args.iter().map(String::as_str).collect::<Vec<_>>()).await }
+    };
+    let (ok, error) = senate(
+        &h,
+        &[
+            "spawn",
+            "claude",
+            "--dir",
+            project.to_str().unwrap(),
+            "--committee",
+            "refund-v2",
+            "--worktree",
+            "../escape",
+        ],
+    )
+    .await;
+    assert!(!ok && error.contains("worktree name"), "{error}");
+    for name in ["keep", "clean", "dirty", "ahead", "forced", "retry"] {
+        let (ok, msg) = launch(name).await;
+        assert!(ok, "{msg}");
+        let dir = base_dir.join(name);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".senate/committee"))
+                .unwrap()
+                .trim(),
+            "refund-v2"
+        );
+        let row = h
+            .store()
+            .all_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.cwd == dir)
+            .unwrap();
+        assert_eq!(row.branch.unwrap(), format!("feat/{name}"));
+        if matches!(name, "dirty" | "forced" | "retry") {
+            std::fs::write(dir.join("unfinished"), "edits").unwrap();
+        }
+        if name == "ahead" {
+            git(&dir, &["commit", "--allow-empty", "-m", "unmerged"]);
+        }
+        let mut args = vec!["session", "stop", name];
+        if name != "keep" {
+            args.push("--cleanup-worktree");
+        }
+        if name == "forced" {
+            args.push("--force");
+        }
+        let (ok, msg) = senate(&h, &args).await;
+        assert!(ok, "{msg}");
+        assert_eq!(
+            dir.is_dir(),
+            matches!(name, "keep" | "dirty" | "ahead" | "retry"),
+            "{name}: {msg}"
+        );
+        if name == "dirty" {
+            assert!(msg.contains("uncommitted"), "{msg}");
+        }
+        if name == "retry" {
+            let (ok, msg) = senate(&h, &["stop", name, "--cleanup-worktree", "--force"]).await;
+            assert!(ok && !dir.exists(), "{msg}");
+        }
+        if name == "ahead" {
+            assert!(msg.contains("unmerged"), "{msg}");
+        }
+    }
+    // A launch refused after Git creation unwinds the checkout and branch.
+    let fixture = h.dir.path().join("fixture-claude");
+    std::fs::write(&fixture, "#!/fixture-no-such-interpreter\n").unwrap();
+    let (ok, msg) = launch("rolled-back").await;
+    assert!(!ok && !base_dir.join("rolled-back").exists(), "{msg}");
+    assert!(
+        !std::process::Command::new("git")
+            .current_dir(&project)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/feat/rolled-back"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let scope = senate_bridge::cleanup::Scope {
+        ended_for_secs: 0,
+        ..Default::default()
+    };
+    let plan: senate_bridge::cleanup::Plan = call(&h, &Request::CleanupPlan { scope }).await;
+    for (name, reason) in [
+        ("keep", None),
+        ("ahead", Some("unmerged")),
+        ("dirty", Some("uncommitted")),
+    ] {
+        let tree = plan
+            .sessions
+            .iter()
+            .filter_map(|s| s.worktree.as_ref())
+            .find(|t| t.path == base_dir.join(name))
+            .unwrap();
+        assert_eq!(
+            tree.preserve
+                .as_deref()
+                .map(|s| s.contains(reason.unwrap_or(""))),
+            reason.map(|_| true)
+        );
+        assert!(tree.path.exists());
+    }
+    let report: senate_bridge::cleanup::Report = call(
+        &h,
+        &Request::CleanupApply {
+            plan: Box::new(plan),
+        },
+    )
+    .await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.removed_worktrees, vec![base_dir.join("keep")]);
+    assert!(base_dir.join("dirty/unfinished").is_file() && base_dir.join("ahead").is_dir());
+    // The test client holds the operator proof. Child CLI processes of this
+    // daemon fixture are intentionally refused a person-only CleanupApply.
+    let plan: senate_bridge::cleanup::Plan = call(
+        &h,
+        &Request::CleanupPlan {
+            scope: senate_bridge::cleanup::Scope {
+                ended_for_secs: 0,
+                force_worktrees: true,
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    assert!(plan.scope.force_worktrees);
+    let report: senate_bridge::cleanup::Report = call(
+        &h,
+        &Request::CleanupApply {
+            plan: Box::new(plan),
+        },
+    )
+    .await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert!(!base_dir.join("dirty").exists() && !base_dir.join("ahead").exists());
+    h.stop().await;
 }

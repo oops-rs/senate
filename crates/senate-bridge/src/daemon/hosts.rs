@@ -99,6 +99,7 @@ pub(super) struct RestoreTarget {
 }
 
 pub(super) struct StopTarget {
+    pub(super) ended_session: Option<String>,
     pub(super) committee: CommitteeId,
     pub(super) senator: SenatorName,
     pub(super) runtime: Runtime,
@@ -197,6 +198,7 @@ impl Shared {
         committee: CommitteeId,
         alias: Option<SenatorName>,
         cwd: PathBuf,
+        project: crate::state::HostedProject<'_>,
         model: HostedModel,
         limit: Option<usize>,
         attempt: Option<&mut SpawnAttempt>,
@@ -218,7 +220,7 @@ impl Shared {
         }
         on_heap(|| {
             self.launch_host(
-                runtime, committee, alias, cwd, None, model, limit, attempt, audit,
+                runtime, committee, alias, cwd, project, None, model, limit, attempt, audit,
             )
         })
         .await
@@ -726,6 +728,7 @@ impl Shared {
         &self,
         senator: &AliasName,
         writer: Option<&CommitteeId>,
+        allow_ended_managed: bool,
     ) -> Result<StopTarget, IpcError> {
         let session = self.find_local_senator(senator, writer).await?;
         let host_id = self
@@ -738,7 +741,21 @@ impl Shared {
                 ))
             })?;
         let paths = Paths::new(&self.home);
-        if !host::running(&paths, &host_id).map_err(IpcError::internal)? {
+        let ended = !host::running(&paths, &host_id).map_err(IpcError::internal)?;
+        if ended
+            && !(allow_ended_managed
+                && session.state == SessionState::Ended
+                && self
+                    .store
+                    .managed_worktree(&session.session_id)
+                    .map_err(internal)?
+                    .is_some()
+                && self
+                    .store
+                    .paused(&session.agent)
+                    .map_err(internal)?
+                    .is_none())
+        {
             return Err(IpcError::new(
                 codes::NO_SESSION,
                 format!(
@@ -750,6 +767,7 @@ impl Shared {
             IpcError::bad_request(format!("no committee is recorded for {senator}"))
         })?;
         Ok(StopTarget {
+            ended_session: ended.then_some(session.session_id),
             committee,
             senator: session.agent,
             runtime: session.runtime,
@@ -821,7 +839,27 @@ impl Shared {
     where
         Fut: std::future::Future<Output = Result<(), IpcError>> + Send,
     {
+        let _lifecycle = self.worktree_lifecycle.read().await;
         let mut session = target.session;
+        if self
+            .store
+            .worktree_removed(&session.session_id)
+            .map_err(internal)?
+        {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "此会话的托管工作树已清理。请启动新会话。",
+                "This session's managed worktree was removed. Start a new session.",
+            )));
+        }
+        let managed = self
+            .store
+            .managed_worktree(&session.session_id)
+            .map_err(internal)?;
+        if let Some(tree) = &managed {
+            tree.verify(self.locale)
+                .map_err(|e| IpcError::bad_request(e.to_string()))?;
+            session.cwd = tree.path.clone();
+        }
         self.refuse_running_host(&Paths::new(&self.home), &session.session_id)?;
         if !session.cwd.is_dir() {
             if session.runtime == Runtime::Agy
@@ -859,6 +897,10 @@ impl Shared {
                 target.committee,
                 None,
                 session.cwd,
+                crate::state::HostedProject {
+                    trusted_common: None,
+                    worktree: managed.as_ref(),
+                },
                 Some(HostResume {
                     recorded_model: target.model,
                     session_id: session.session_id,
@@ -1128,6 +1170,7 @@ impl Shared {
         committee: CommitteeId,
         alias: Option<SenatorName>,
         cwd: PathBuf,
+        project: crate::state::HostedProject<'_>,
         resume: Option<HostResume>,
         model: HostedModel,
         limit: Option<usize>,
@@ -1408,6 +1451,8 @@ impl Shared {
         };
         let session_runtime = Runtime::from(runtime);
         let mut reply = SpawnReply {
+            worktree_path: project.worktree.map(|w| w.path.clone()),
+            branch: project.worktree.map(|w| w.branch.clone()),
             display_name: name.clone(),
             model_warning: None,
             resolved_model: model.model.clone().filter(|id| {
@@ -1585,6 +1630,7 @@ impl Shared {
                     cursor.map(|(_, seqs)| seqs),
                     &recorded_model,
                     codex_backend.is_some(),
+                    project,
                 )
                 .map_err(internal)?;
             if !restoring {

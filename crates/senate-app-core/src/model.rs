@@ -757,6 +757,7 @@ impl Action {
             Action::StopSession { senator } => Request::Stop {
                 session,
                 senator,
+                cleanup_worktree: false,
                 force: false,
             },
             Action::RestoreSession { senator } => Request::Restore {
@@ -953,6 +954,7 @@ mod tests {
 
     fn status(streams: &[(&str, &str)]) -> StatusReply {
         StatusReply {
+            managed_worktrees: Default::default(),
             descriptors: None,
             person_guard_advisory: None,
             paused: Default::default(),

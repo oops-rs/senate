@@ -96,7 +96,7 @@ impl Bench {
                 committee: committee(),
                 alias: Some(path(alias)),
                 duty: None,
-                cwd: laptop.work.clone(),
+                cwd: laptop.work.clone().into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -279,6 +279,7 @@ async fn a_hosted_acp_session_stops_restores_pauses_and_resumes_into_its_agent_s
         .ipc(Request::Stop {
             session: Default::default(),
             senator: senator.clone(),
+            cleanup_worktree: false,
             force: true,
         })
         .await;
@@ -371,6 +372,7 @@ async fn an_agent_without_load_session_is_handed_its_checkpoint_on_restore() {
         .ipc(Request::Stop {
             session: Default::default(),
             senator: senator.clone(),
+            cleanup_worktree: false,
             force: true,
         })
         .await;
@@ -617,6 +619,7 @@ async fn live_a_real_acp_agent_answers_asks_and_is_approved_remotely() {
         .ipc(Request::Stop {
             session: Default::default(),
             senator: "live".parse().unwrap(),
+            cleanup_worktree: false,
             force: true,
         })
         .await;

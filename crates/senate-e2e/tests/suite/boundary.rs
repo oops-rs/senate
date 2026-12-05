@@ -1091,7 +1091,7 @@ async fn spawning_checks_scope_and_capacity_on_the_daemon() {
         profile: None,
         alias: None,
         duty: None,
-        cwd: dir.path().to_path_buf(),
+        cwd: dir.path().to_path_buf().into(),
         chair,
         secretary,
         prompt: None,

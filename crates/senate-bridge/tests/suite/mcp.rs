@@ -230,6 +230,33 @@ async fn chair_discovers_and_spawns_a_profile_with_existing_role_checks() {
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
     let project = h.workdir("project", Some(committee().as_str()));
+    for args in [
+        &["init", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&project)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    h.config.worktrees = Some(senate_bridge::config::WorktreesConfig {
+        root: None,
+        trusted_repos: vec![project.clone()],
+    });
     let fixture = agy_fixture(h.dir.path(), "8b135e59-a160-4ed4-a0e9-105ed957be07");
     // The daemon starts with no profile: they are added while it runs.
     let config = format!(
@@ -334,6 +361,21 @@ async fn chair_discovers_and_spawns_a_profile_with_existing_role_checks() {
             "{message}"
         );
     }
+    args["worktree"] = json!("review-copy");
+    let mut untrusted = args.clone();
+    let other_repo = h.dir.path().join("untrusted");
+    assert!(
+        std::process::Command::new("git")
+            .arg("init")
+            .arg(&other_repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    untrusted["cwd"] = json!(other_repo);
+    let (error, msg) = chair.call("spawn", untrusted).await;
+    assert!(error && msg.contains("trusted_repos"), "{msg}");
     args["attempt_id"] = json!(uuid::Uuid::now_v7().to_string());
     let (error, message) = chair.call("spawn", args.clone()).await;
     assert!(!error, "{message}");
@@ -356,7 +398,17 @@ async fn chair_discovers_and_spawns_a_profile_with_existing_role_checks() {
     )
     .await
     .unwrap();
-    let argv = hosted_fixture_argv(&terminal, &project, WAIT).await;
+    let tree = seat.worktree_path.unwrap();
+    assert_eq!(seat.branch.as_deref(), Some("feat/review-copy"));
+    assert_eq!(
+        tree,
+        h.paths
+            .home()
+            .canonicalize()
+            .unwrap()
+            .join("worktrees/project/review-copy")
+    );
+    let argv = hosted_fixture_argv(&terminal, &tree, WAIT).await;
     assert!(
         argv.contains(&"--model=gemini-3.8-flash".to_owned()),
         "{argv:?}"
@@ -420,7 +472,7 @@ async fn stop_tool_enforces_authority_and_records_the_actor() {
         committee,
         alias: Some(path(alias)),
         duty: None,
-        cwd: project.clone(),
+        cwd: project.clone().into(),
         chair: false,
         secretary: false,
         prompt: None,
@@ -591,6 +643,7 @@ async fn stop_tool_enforces_authority_and_records_the_actor() {
         &Request::Stop {
             session: Default::default(),
             senator: chair.senator.into(),
+            cleanup_worktree: false,
             force: false,
         },
         WAIT,
@@ -2380,7 +2433,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
             committee: "other".parse().unwrap(),
             alias: Some(path("main")),
             duty: None,
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -2396,6 +2449,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
         &Request::Stop {
             session: Default::default(),
             senator: "other::main".parse().unwrap(),
+            cleanup_worktree: false,
             force: false,
         },
         WAIT,
@@ -2731,6 +2785,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
         &Request::Stop {
             session: Default::default(),
             senator: "other::main".parse().unwrap(),
+            cleanup_worktree: false,
             force: false,
         },
         WAIT,

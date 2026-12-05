@@ -161,6 +161,7 @@ pub(super) async fn act(
                 &Request::Stop {
                     senator,
                     session: selector().await?,
+                    cleanup_worktree: false,
                     force: false,
                 },
             )

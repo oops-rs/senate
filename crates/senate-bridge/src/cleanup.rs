@@ -51,6 +51,8 @@ fn is_false(value: &bool) -> bool {
 /// What a run covers and how it judges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_worktrees: bool,
     /// The committees acted on; empty for all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub committees: Vec<CommitteeId>,
@@ -71,6 +73,7 @@ pub struct Scope {
 impl Default for Scope {
     fn default() -> Self {
         Self {
+            force_worktrees: false,
             committees: Vec::new(),
             older_than_secs: None,
             ended_for_secs: DEFAULT_ENDED_FOR.as_secs(),
@@ -367,6 +370,8 @@ impl CommitteePlan {
 /// longer listed, attached to or restored as it stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreePlan>,
     pub session_id: String,
     pub senator: SenatorName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -377,6 +382,14 @@ pub struct SessionPlan {
     /// Recorded stale, not ended.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreePlan {
+    pub path: std::path::PathBuf,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve: Option<String>,
 }
 
 /// What one run would do, as derived at `derived_at` for `person` on
@@ -453,10 +466,29 @@ impl Plan {
     }
 
     /// One line for the approval prompt, which shows 110 characters.
-    pub fn summary(&self) -> String {
+    pub fn summary(&self, locale: Locale) -> String {
         let totals = self.totals();
+        let worktrees = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.worktree.as_ref())
+            .filter(|w| w.preserve.is_none())
+            .count();
+        let prefix = if worktrees == 0 {
+            String::new()
+        } else if self.scope.force_worktrees {
+            locale.pick(
+                format!("强制移除 {worktrees} 个工作树及其分支。"),
+                format!("FORCE remove {worktrees} worktree(s) and branches. "),
+            )
+        } else {
+            locale.pick(
+                format!("移除 {worktrees} 个已合并工作树及其分支。"),
+                format!("Remove {worktrees} merged worktree(s) and branches. "),
+            )
+        };
         format!(
-            "Senate cleanup: unseat {}, free {} aliases, drop {} queued, archive {} threads, forget {} sessions",
+            "{prefix}Senate cleanup: unseat {}, free {} aliases, drop {} queued, archive {} threads, forget {} sessions",
             totals.seats,
             totals.aliases,
             totals.deliveries,
@@ -583,6 +615,8 @@ pub struct NotDone {
 /// What a run did. A second run finishes what is in `failed`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_worktrees: Vec<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub committees: Vec<CommitteeDone>,
     #[serde(default)]
@@ -842,6 +876,27 @@ pub fn render_plan(plan: &Plan, locale: Locale, all: bool, now: DateTime<Utc>) -
             }
         }
     }
+    for worktree in plan.sessions.iter().filter_map(|s| s.worktree.as_ref()) {
+        let path = worktree.path.display();
+        let text = match &worktree.preserve {
+            Some(why) => locale.pick(
+                format!("保留工作树 {path}：{why}"),
+                format!("Preserve worktree {path}: {why}"),
+            ),
+            None if scope.force_worktrees => locale.pick(
+                format!("强制移除工作树 {path} 和分支 {}", worktree.branch),
+                format!(
+                    "Force-remove worktree {path} and branch {}",
+                    worktree.branch
+                ),
+            ),
+            None => locale.pick(
+                format!("移除工作树 {path} 和分支 {}", worktree.branch),
+                format!("Remove worktree {path} and branch {}", worktree.branch),
+            ),
+        };
+        let _ = writeln!(out, "{text}");
+    }
     let totals = plan.totals();
     out.push('\n');
     if totals.is_empty() {
@@ -943,6 +998,14 @@ pub fn render_plan(plan: &Plan, locale: Locale, all: bool, now: DateTime<Utc>) -
 /// What a run did, as the person reads it.
 pub fn render_report(report: &Report, locale: Locale) -> String {
     let mut out = String::new();
+    for path in &report.removed_worktrees {
+        let _ = writeln!(
+            out,
+            "{} {}",
+            locale.pick("已移除工作树", "Removed worktree"),
+            path.display()
+        );
+    }
     let mut sum = CommitteeDone::default();
     for done in &report.committees {
         sum.unseated += done.unseated;
@@ -1400,6 +1463,7 @@ mod tests {
             sessions: sessions
                 .iter()
                 .map(|id| SessionPlan {
+                    worktree: None,
                     session_id: (*id).to_owned(),
                     senator: "claude-dead-1".parse().unwrap(),
                     committee: None,
@@ -1557,7 +1621,7 @@ mod tests {
             .map(|n| seat(&format!("claude-dead-{n}"), &["a", "b", "c", "d", "e"]))
             .collect();
         big.committees[0].threads = (1..=5000).map(|n| open_thread(n, n)).collect();
-        let summary = big.summary();
+        let summary = big.summary(Locale::En);
         assert_eq!(
             summary,
             "Senate cleanup: unseat 2000, free 10000 aliases, drop 0 queued, archive 5000 threads, forget 0 sessions"

@@ -133,6 +133,20 @@ Session commands accept `<committee>::chair` for that committee's current chair,
 
 `senate spawn` seats the session on `--committee` when given, else on the committee bound in `--dir`, else on this directory's; when `--dir` binds none, it says on stderr which committee it used.
 
+To start in an isolated checkout, run `senate spawn codex --dir /projects/ledger --worktree review`. The same flags work with `senate session start`. Senate creates branch `feat/review` from the source checkout’s current HEAD, under `$SENATE_HOME/worktrees/ledger/review` (normally `~/.senate/worktrees/ledger/review`). Use `--base main` to select the integration branch and `--branch <unused-name>` to name the new branch. Each checkout has its own committee binding. Existing destinations and branch names are preserved.
+
+Configure the daemon in `senate.toml` to choose a different absolute root or allow agents to work on additional repositories.
+
+```toml
+[worktrees]
+root = "/projects/senate-worktrees"
+trusted_repos = ["/projects/ledger"]
+```
+
+A person can launch in any local Git checkout. Agent launches require a trusted repository. Managed checkout refuses repositories with external Git filters or config includes. Worktree names start with an ASCII letter or digit and may contain letters, digits, dots, hyphens and underscores. Two consecutive dots are reserved.
+
+`senate session stop review` preserves the worktree. Add `--cleanup-worktree` to remove a clean checkout whose tip is reachable from its recorded base. A detached base uses its original commit. Add `--force` to discard edits and unmerged commits. `senate session cleanup --dry-run` lists each eligible ended session’s worktree and any reason for preserving it. Apply with `--yes`. Add `--force` to include dirty and unmerged worktrees. Removing a managed worktree also removes its branch and ends the ability to restore that checkout.
+
 A senator is active while present online or while its hosted terminal is running. `senate committee` shows every committee, even without active members. The pending column counts the open threads in your inbox for that committee. Only the Speaker's office can appoint a chair or desk secretary through `senate spawn`.
 
 While a terminal is attached, its title is the session's name (the agent's own title changes are kept from it), and it is restored when you detach. A second `senate attach` of the same session is refused, naming the terminal that holds it (its device and when someone last typed there) and offering `--read-only`; that terminal rings and flashes `"Senate: this terminal"` in its title for a few seconds, as `senate session find` makes it do. Only the viewer's own title and bell are touched, never the agent's screen or input.

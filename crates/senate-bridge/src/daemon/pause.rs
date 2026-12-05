@@ -52,7 +52,7 @@ impl Shared {
         let auth = self
             .authorize_host_action(&SessionSelector::default())
             .await?;
-        let target = self.resolve_stop(senator, None).await?;
+        let target = self.resolve_stop(senator, None, false).await?;
         auth.check_target(&target.committee, false)?;
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(PAUSE_TIMEOUT_SECS));
         self.pause_target(
@@ -75,7 +75,7 @@ impl Shared {
         let auth = self
             .authorize_host_action(&SessionSelector::default())
             .await?;
-        let target = self.resolve_stop(senator, None).await?;
+        let target = self.resolve_stop(senator, None, false).await?;
         auth.check_target(&target.committee, false)?;
         if target.host_id != *expected_host {
             return Err(IpcError::bad_request(
@@ -413,7 +413,7 @@ impl Shared {
             let auth = auth.clone();
             tasks.spawn(async move {
                 let name = AliasName::bare(row.primary.clone());
-                let target = match shared.resolve_stop(&name, None).await {
+                let target = match shared.resolve_stop(&name, None, false).await {
                     Ok(target) => target,
                     Err(error) => {
                         tracing::warn!(senator = %row.primary, %error, "pausing at shutdown");

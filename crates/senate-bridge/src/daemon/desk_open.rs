@@ -129,7 +129,7 @@ impl Shared {
             committee: committee.clone(),
             alias: chair.alias,
             duty: None,
-            cwd: chair.cwd,
+            cwd: chair.cwd.into(),
             chair: true,
             secretary: false,
             prompt: chair.prompt,

@@ -11,6 +11,7 @@ const ROLE_TIMEOUT: Duration = Duration::from_secs(4);
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(super) struct HostAuthority {
+    caller_session: Option<String>,
     pub(super) sender: Address,
     pub(super) acted_by: Option<SenatorName>,
     committee_scope: Option<CommitteeId>,
@@ -109,7 +110,7 @@ pub(super) struct SpawnInput {
     pub(super) alias: Option<SenatorName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) duty: Option<String>,
-    pub(super) cwd: PathBuf,
+    pub(super) cwd: crate::ipc::SpawnDirectory,
     pub(super) chair: bool,
     pub(super) secretary: bool,
     pub(super) prompt: Option<String>,
@@ -125,7 +126,7 @@ pub(super) struct SpawnOrder {
     pub(super) default_alias: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) duty: Option<String>,
-    pub(super) cwd: PathBuf,
+    pub(super) cwd: crate::ipc::SpawnDirectory,
     /// Appoint the new senator as the committee's chair.
     pub(super) chair: bool,
     /// Appoint the new senator to the Speaker’s desk.
@@ -169,6 +170,7 @@ impl Shared {
                     && !matches!(office.kind, SenatorKind::Agent | SenatorKind::BuiltIn)
             });
             return Ok(HostAuthority {
+                caller_session: None,
                 sender: Address::senior(&me.person),
                 acted_by: None,
                 committee_scope: None,
@@ -192,6 +194,7 @@ impl Shared {
                 .any(|worker| worker == &session.agent)
         }) {
             return Ok(HostAuthority {
+                caller_session: Some(session.session_id),
                 sender: Address::Speaker,
                 acted_by: Some(session.agent),
                 committee_scope: None,
@@ -210,6 +213,7 @@ impl Shared {
             return Err(not_hosting(self.locale, chair.as_ref(), desk.as_ref()));
         }
         Ok(HostAuthority {
+            caller_session: Some(session.session_id.clone()),
             sender: Address::senator(&session.agent),
             acted_by: None,
             committee_scope: Some(committee.clone()),
@@ -384,13 +388,47 @@ impl Shared {
             // wants one that has the server claim the alias mid-launch.
             self.check_alias_free(&committee, alias).await?;
         }
+        let _lifecycle = self.worktree_lifecycle.read().await;
+        let inherited = auth
+            .caller_session
+            .as_deref()
+            .map(|id| self.store.trusted_project(id))
+            .transpose()
+            .map_err(internal)?
+            .flatten();
+        let configured = self.config.worktrees.clone();
+        let default_root = self.home.join("worktrees");
+        let target_committee = committee.clone();
+        let locale = self.locale;
+        let person = auth.caller_session.is_none();
+        let convention = self.convention.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            crate::worktree::prepare(
+                cwd,
+                configured.unwrap_or_default(),
+                default_root,
+                &target_committee,
+                convention.as_ref(),
+                person,
+                inherited,
+                locale,
+            )
+        })
+        .await
+        .map_err(IpcError::internal)?
+        .map_err(|e| IpcError::bad_request(format!("{e:#}")))?;
+        let project = crate::state::HostedProject {
+            trusted_common: prepared.trusted_common.as_deref(),
+            worktree: prepared.worktree.as_ref(),
+        };
         let audit_auth = auth;
         let launch = self
             .on_spawn_with(
                 runtime,
                 committee,
                 alias,
-                cwd,
+                prepared.path,
+                project,
                 model,
                 self.config.hosted_session_limit,
                 attempt.as_deref_mut(),
@@ -399,7 +437,38 @@ impl Shared {
                         .await
                 },
             )
-            .await?;
+            .await;
+        let launch = match launch {
+            Ok(launch) => launch,
+            Err(error) => {
+                if let Some(tree) = prepared.worktree {
+                    let warnings = match tree.remove(false, self.locale) {
+                        Ok(removed) => removed.warnings,
+                        Err(reason) => vec![format!("{reason:#}")],
+                    };
+                    if !warnings.is_empty() {
+                        let why = warnings.join("; ");
+                        return Err(IpcError::new(
+                            &error.code,
+                            self.locale.pick(
+                                format!(
+                                    "{}。回滚 {} 时：{why}",
+                                    error.message,
+                                    tree.path.display()
+                                ),
+                                format!(
+                                    "{}. Rolling back {}: {why}",
+                                    error.message,
+                                    tree.path.display()
+                                ),
+                            ),
+                        ));
+                    }
+                }
+                return Err(error);
+            }
+        };
+        drop(_lifecycle);
         let mut reply = launch.finish();
         if let Some(attempt) = attempt.as_deref_mut() {
             attempt.record_created(&self.store, &reply)?;
@@ -583,6 +652,7 @@ impl Shared {
         selector: &SessionSelector,
         senator: &AliasName,
         force: bool,
+        cleanup_worktree: bool,
     ) -> Result<StopReply, IpcError> {
         if force && (selector.session_id.is_some() || selector.claude_pid.is_some()) {
             return Err(IpcError::bad_request(self.locale.pick(
@@ -592,7 +662,7 @@ impl Shared {
         }
         let auth = self.authorize_host_action(selector).await?;
         let target = self
-            .resolve_stop(senator, auth.committee_scope.as_ref())
+            .resolve_stop(senator, auth.committee_scope.as_ref(), cleanup_worktree)
             .await?;
         auth.check_target(&target.committee, false)?;
         let primary = &target.senator;
@@ -609,14 +679,45 @@ impl Shared {
                 ));
             }
         }
-        // Stopped on purpose: not to be resumed, nor started again unasked.
-        self.store.clear_paused(primary).map_err(internal)?;
-        let reply = self
-            .stop_audited(&auth, &target, force, false, false)
-            .await?;
-        self.store
-            .mark_stopped(primary, chrono::Utc::now())
-            .map_err(internal)?;
+        let mut reply = if let Some(id) = &target.ended_session {
+            StopReply {
+                senator: primary.clone(),
+                session_id: id.clone(),
+                committee: target.committee.clone(),
+                audit_pending: false,
+                worktree_result: None,
+            }
+        } else {
+            self.store.clear_paused(primary).map_err(internal)?;
+            let reply = self
+                .stop_audited(&auth, &target, force, false, false)
+                .await?;
+            self.store
+                .mark_stopped(primary, chrono::Utc::now())
+                .map_err(internal)?;
+            reply
+        };
+        if cleanup_worktree {
+            let _guard = self.worktree_lifecycle.write().await;
+            if let Some(tree) = self
+                .store
+                .managed_worktree(&reply.session_id)
+                .map_err(internal)?
+            {
+                let path = tree.path.display();
+                let message = match self.remove_ended_worktree(&reply.session_id, &tree, force).await {
+                    Ok(removed) => {
+                        let mut lines = vec![self.locale.pick(format!("已移除工作树 {path}。"),format!("Removed worktree {path}."))];
+                        lines.extend(removed.warnings);
+                        lines.join("\n")
+                    }
+                    Err(error) => self.locale.pick(
+                        format!("工作树 {path}：{error:#}。如要丢弃修改，请使用 --cleanup-worktree --force。"),
+                        format!("Worktree {path}: {error:#}. To discard changes, use --cleanup-worktree --force.")),
+                };
+                reply.worktree_result = Some(message);
+            }
+        }
         Ok(reply)
     }
 
@@ -693,6 +794,7 @@ impl Shared {
             tracing::warn!(%error, id = %event.id, "clearing a posted terminal stop notice");
         }
         Ok(StopReply {
+            worktree_result: None,
             senator: primary.clone(),
             session_id,
             committee: committee.clone(),

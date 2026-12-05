@@ -313,6 +313,12 @@ struct ShowThread {
 
 #[derive(clap::Args)]
 struct SpawnArgs {
+    #[arg(long, help = cli_help::locale().pick("为会话创建隔离的 Git 工作树。", "Create an isolated Git worktree for the session."))]
+    worktree: Option<String>,
+    #[arg(long, requires = "worktree", add = ArgValueCandidates::new(completion::base_refs), help = cli_help::locale().pick("新分支的起点（默认 HEAD）。", "Starting ref for the new branch (default HEAD)."))]
+    base: Option<String>,
+    #[arg(long, requires = "worktree", help = cli_help::locale().pick("工作树使用的分支（默认 feat/<name>）。", "Worktree branch (default feat/<name>)."))]
+    branch: Option<String>,
     /// Reuse a spawn attempt UUIDv7 with the same arguments, within seven days.
     #[arg(long)]
     attempt_id: Option<String>,
@@ -1069,7 +1075,7 @@ enum DebugCmd {
 #[derive(Subcommand)]
 enum SessionCmd {
     #[command(about = cli_help::locale().pick("启动托管会话。", "Start a hosted session."))]
-    Start(SpawnArgs),
+    Start(Box<SpawnArgs>),
     /// List this machine's named launch profiles and when to use them.
     Profiles,
     /// Start fresh: remove what ended sessions left behind, in one go.
@@ -1206,6 +1212,8 @@ enum SessionCmd {
         /// Every running session.
         #[arg(long, conflicts_with = "names")]
         all: bool,
+        #[arg(long, help = cli_help::locale().pick("移除干净且已合并的托管工作树（--force 可丢弃修改）。", "Remove a clean, merged managed worktree (--force discards changes)."))]
+        cleanup_worktree: bool,
         /// Stop even a session typed into in the last 5 minutes, or with a
         /// viewer attending it.
         #[arg(long)]
@@ -2343,12 +2351,13 @@ fn session_senator(paths: &Paths, written: &str) -> anyhow::Result<AliasName> {
 async fn stop_sessions(
     paths: &Paths,
     selector: &crate::sessions::StopSelector,
+    cleanup_worktree: bool,
     force: bool,
     locale: Locale,
 ) -> anyhow::Result<()> {
     let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
     let crate::sessions::StopPlan { stop, kept } =
-        crate::sessions::select_for_stop(&reply.rows, selector, force)
+        crate::sessions::select_for_stop_or_cleanup(&reply.rows, selector, force, cleanup_worktree)
             .map_err(anyhow::Error::msg)?;
     for (row, ago) in &kept {
         eprintln!(
@@ -2372,6 +2381,7 @@ async fn stop_sessions(
         let request = Request::Stop {
             session: session.clone(),
             senator: AliasName::bare(row.primary.clone()),
+            cleanup_worktree,
             force,
         };
         let result: Result<StopReply, _> = ipc::request(
@@ -2390,6 +2400,9 @@ async fn stop_sessions(
                         format!("stopped {}", row.label())
                     )
                 );
+                if let Some(message) = reply.worktree_result {
+                    eprintln!("{message}");
+                }
                 if reply.audit_pending {
                     eprintln!(
                         "{}",
@@ -3516,6 +3529,15 @@ fn launch(request: &Request, output: Output, attach: bool) -> anyhow::Result<()>
     let locale = Paths::from_env()
         .map(|p| BridgeConfig::locale_at(&p.config()))
         .unwrap_or_default();
+    if let (Some(path), Some(branch)) = (&reply.worktree_path, &reply.branch) {
+        eprintln!(
+            "{}",
+            locale.pick(
+                format!("工作树 {}，分支 {branch}", path.display()),
+                format!("Worktree {} on {branch}", path.display())
+            )
+        );
+    }
     if let Some(seq) = reply.request {
         eprintln!(
             "{}",
@@ -5266,6 +5288,9 @@ const REPLACE_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
     let SpawnArgs {
+        worktree,
+        base,
+        branch,
         attempt_id,
         runtime: harness,
         profile,
@@ -5337,7 +5362,8 @@ fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
             secretary,
             alias,
             duty,
-            cwd: dir,
+            cwd: ipc::SpawnDirectory::new(dir, worktree, base, branch, cli_locale())
+                .map_err(anyhow::Error::msg)?,
             session: caller.map(|c| c.selector()).unwrap_or_default(),
             prompt,
             model: crate::ipc::HostedModel::from(model).with_acp(acp.into()),
@@ -5349,7 +5375,7 @@ fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
 
 fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
     match command {
-        SessionCmd::Start(args) => run_spawn(args, output),
+        SessionCmd::Start(args) => run_spawn(*args, output),
         SessionCmd::Profiles => {
             let paths = Paths::from_env()?;
             let config = BridgeConfig::load_unchecked(&paths.config())?;
@@ -5479,6 +5505,7 @@ fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
             }))
         }
         SessionCmd::Stop {
+            cleanup_worktree,
             names,
             idle,
             all,
@@ -5494,7 +5521,13 @@ fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
                 let names = resolve_session_roles(&paths, names)?;
                 crate::sessions::StopSelector::Named(names)
             };
-            runtime(false)?.block_on(stop_sessions(&paths, &selector, force, locale))
+            runtime(false)?.block_on(stop_sessions(
+                &paths,
+                &selector,
+                cleanup_worktree,
+                force,
+                locale,
+            ))
         }
         SessionCmd::Pause {
             which,
@@ -6714,6 +6747,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
         Request::Stop {
             session: SessionSelector::default(),
             senator: bare.clone(),
+            cleanup_worktree: false,
             force: false,
         },
         Request::Restore {
@@ -6817,7 +6851,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
             secretary: false,
             alias: None,
             duty: None,
-            cwd: PathBuf::from("/tmp"),
+            cwd: PathBuf::from("/tmp").into(),
             prompt: None,
             model: ipc::HostedModel::default(),
         },

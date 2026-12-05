@@ -73,7 +73,7 @@ async fn replacing_a_hosted_chair_transfers_its_alias_and_prompt_on_the_server()
             committee: committee(),
             alias: Some(path("reviewer")),
             duty: None,
-            cwd: laptop.work.clone(),
+            cwd: laptop.work.clone().into(),
             chair: true,
             secretary: false,
             prompt: None,

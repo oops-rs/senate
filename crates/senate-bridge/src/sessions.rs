@@ -53,7 +53,22 @@ pub fn select_for_stop<'a>(
     selector: &StopSelector,
     force: bool,
 ) -> Result<StopPlan<'a>, String> {
-    let chosen = select(rows, selector, SessionRow::is_running, "running")?;
+    select_for_stop_or_cleanup(rows, selector, force, false)
+}
+
+pub(crate) fn select_for_stop_or_cleanup<'a>(
+    rows: &'a [SessionRow],
+    selector: &StopSelector,
+    force: bool,
+    cleanup_worktree: bool,
+) -> Result<StopPlan<'a>, String> {
+    let include_ended = cleanup_worktree && matches!(selector, StopSelector::Named(_));
+    let chosen = select(
+        rows,
+        selector,
+        |row| row.is_running() || (include_ended && !row.paused),
+        if include_ended { "selected" } else { "running" },
+    )?;
     let mut plan = StopPlan::default();
     for row in chosen {
         match row.typed_secs_ago {

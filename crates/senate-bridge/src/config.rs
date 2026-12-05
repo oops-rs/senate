@@ -143,6 +143,8 @@ use crate::session::Runtime;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktrees: Option<WorktreesConfig>,
     /// Base URL of the Senate server, e.g. `https://senate.example.com`.
     /// Empty in a file for a machine used alone: `senated --machine` fills
     /// it in for the Senate it hosts.
@@ -217,6 +219,13 @@ pub struct BridgeConfig {
     /// them, and the desk's forward to a seat above as the child's office.
     #[serde(skip)]
     pub uplink: Option<Uplink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorktreesConfig {
+    #[serde(default)]
+    pub trusted_repos: Vec<PathBuf>,
+    pub root: Option<PathBuf>,
 }
 
 /// `[desk]` in `senate.toml`: receiver-side execution authorization preferences.
@@ -946,6 +955,7 @@ impl BridgeConfig {
             committee_from_branch: false,
             free_after_days: default_free_after_days(),
             hosted_session_limit: None,
+            worktrees: None,
             pause_on_shutdown: false,
             resume_on_start: false,
             branch_prefix: default_branch_prefix(),

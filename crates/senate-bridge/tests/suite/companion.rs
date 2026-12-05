@@ -139,6 +139,7 @@ async fn a_question_with_no_session_is_answered_by_a_companion() {
     let refused = call(Request::Stop {
         session: selector(&sid),
         senator: path("claude").into(),
+        cleanup_worktree: false,
         force: false,
     })
     .await

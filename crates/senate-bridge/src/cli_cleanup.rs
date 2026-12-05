@@ -17,6 +17,8 @@ use crate::{Paths, mcp};
 
 #[derive(Args)]
 pub(super) struct Cleanup {
+    #[arg(long, help = super::cli_help::locale().pick("允许移除有修改或未合并的托管工作树和分支。", "Allow removing dirty or unmerged managed worktrees and branches."))]
+    force: bool,
     /// Show the plan and change nothing.
     #[arg(long)]
     dry_run: bool,
@@ -54,6 +56,7 @@ pub(super) fn run(args: Cleanup, output: Output) -> anyhow::Result<()> {
     let locale = BridgeConfig::locale_at(&paths.config());
     let rt = runtime(false)?;
     let scope = Scope {
+        force_worktrees: args.force,
         committees: args.committees,
         older_than_secs: args.older_than.map(|d| d.as_secs()),
         ended_for_secs: args.ended_for.as_secs(),

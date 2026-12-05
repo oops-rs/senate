@@ -364,6 +364,15 @@ async fn subcommand_and_static_value_completion_works_without_a_daemon() {
         let values = complete(home.path(), "bash", &["senate", group, prefix]).await;
         assert!(values.lines().any(|v| v == expected), "{group}: {values}");
     }
+    for (args, flag) in [
+        (vec!["senate", "spawn", "--work"], "--worktree"),
+        (vec!["senate", "session", "start", "--bas"], "--base"),
+        (vec!["senate", "session", "start", "--bran"], "--branch"),
+        (vec!["senate", "stop", "--cleanup"], "--cleanup-worktree"),
+    ] {
+        let values = complete(home.path(), "bash", &args).await;
+        assert!(values.lines().any(|row| row == flag), "{args:?}: {values}");
+    }
     for group in ["thread", "inbox"] {
         let list = complete(home.path(), "bash", &["senate", group, ""]).await;
         assert!(

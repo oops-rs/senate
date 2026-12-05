@@ -1903,7 +1903,7 @@ mod tests {
                 secretary: false,
                 alias: None,
                 duty: None,
-                cwd: PathBuf::from("/tmp"),
+                cwd: PathBuf::from("/tmp").into(),
                 prompt: None,
                 model: ipc::HostedModel::default(),
             },
@@ -1917,7 +1917,7 @@ mod tests {
                 secretary: true,
                 alias: None,
                 duty: None,
-                cwd: PathBuf::from("/tmp"),
+                cwd: PathBuf::from("/tmp").into(),
                 prompt: None,
                 model: ipc::HostedModel::default(),
             },
@@ -2031,6 +2031,7 @@ mod tests {
             Request::Stop {
                 session: person.clone(),
                 senator: bare.clone(),
+                cleanup_worktree: false,
                 force: false,
             },
             Request::Restore {

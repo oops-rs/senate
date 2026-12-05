@@ -125,6 +125,13 @@ CREATE TABLE IF NOT EXISTS native_process_claims (
     pending TEXT,
     pending_id TEXT
 );
+CREATE TABLE IF NOT EXISTS hosted_projects (
+    session_id TEXT PRIMARY KEY,
+    launch_dir TEXT NOT NULL,
+    trusted_common TEXT,
+    worktree TEXT,
+    worktree_removed INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS hosted_native_seats (
     session_id TEXT PRIMARY KEY,
     retired INTEGER NOT NULL
@@ -448,7 +455,14 @@ pub struct IdleAgent {
     pub items: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HostedProject<'a> {
+    pub trusted_common: Option<&'a Path>,
+    pub worktree: Option<&'a crate::worktree::ManagedWorktree>,
+}
+
 struct HostedBinding<'a> {
+    project: HostedProject<'a>,
     id: &'a EventId,
     committee: &'a CommitteeId,
     cursor: Option<(Seq, Seq)>,
@@ -472,6 +486,10 @@ pub struct Store {
 }
 
 fn prune_delivery(tx: &rusqlite::Transaction<'_>, cutoff: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM hosted_projects WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+        [],
+    )?;
     tx.execute("DELETE FROM native_process_claims WHERE pending IS NULL AND session_id NOT IN (SELECT session_id FROM sessions)", [])?;
     tx.execute("DELETE FROM hosted_codex_backends WHERE session_id NOT IN (SELECT session_id FROM sessions)", [])?;
     tx.execute(
@@ -887,6 +905,10 @@ fn retire_hosted(
     tx.execute(
         "INSERT OR REPLACE INTO hosted_native_seats (session_id, retired) VALUES (?1, 1)",
         [&first.session_id],
+    )?;
+    tx.execute(
+        "UPDATE hosted_projects SET session_id = ?2 WHERE session_id = ?1",
+        params![first.session_id, next],
     )?;
     // The same TUI runs on: so does its model.
     tx.execute(
@@ -1556,6 +1578,94 @@ impl Store {
         Ok(changed == 1)
     }
 
+    pub(crate) fn managed_worktrees(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, crate::ipc::WorktreeInfo>, StoreError> {
+        let conn = self.conn();
+        // Offline status may read an older database without migrating it.
+        if !conn.table_exists(None, "hosted_projects")? {
+            return Ok(Default::default());
+        }
+
+        let mut statement = conn.prepare(
+            "SELECT session_id,worktree FROM hosted_projects WHERE worktree IS NOT NULL",
+        )?;
+        let rows =
+            statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (id, json) = row?;
+            let tree: crate::worktree::ManagedWorktree =
+                serde_json::from_str(&json).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+            Ok((
+                id,
+                crate::ipc::WorktreeInfo {
+                    path: tree.path,
+                    source: tree.source,
+                    branch: tree.branch,
+                    base: tree.base,
+                },
+            ))
+        })
+        .collect()
+    }
+
+    pub(crate) fn hosted_launch_dirs(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, PathBuf>, StoreError> {
+        let conn = self.conn();
+        let mut query = conn.prepare("SELECT session_id, launch_dir FROM hosted_projects")?;
+        Ok(query
+            .query_map([], |row| {
+                Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?)))
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn trusted_project(&self, id: &str) -> Result<Option<PathBuf>, StoreError> {
+        let value: Option<String> = self.conn().query_row(
+            "SELECT trusted_common FROM hosted_projects WHERE session_id=?1 AND trusted_common IS NOT NULL",
+            [id], |row| row.get(0)).optional()?;
+        Ok(value.map(PathBuf::from))
+    }
+
+    pub(crate) fn managed_worktree(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::worktree::ManagedWorktree>, StoreError> {
+        let json: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT worktree FROM hosted_projects WHERE session_id=?1 AND worktree IS NOT NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.map(|json| {
+            serde_json::from_str(&json).map_err(|error| StoreError::Corrupt(error.to_string()))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn worktree_removed(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT worktree_removed FROM hosted_projects WHERE session_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub(crate) fn clear_managed_worktree(&self, id: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "UPDATE hosted_projects SET worktree=NULL, worktree_removed=1 WHERE session_id=?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
     /// Register a session or refresh it. Marks it live and active now. Keeps
     /// an earlier explicit join, and keeps socket/token/pid/ancestors when
     /// the hook did not see them this time.
@@ -1563,6 +1673,7 @@ impl Store {
         self.upsert(s, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register_hosted_session(
         &self,
         s: &SessionUpsert,
@@ -1571,10 +1682,12 @@ impl Store {
         cursor: Option<(Seq, Seq)>,
         model: &crate::ipc::HostedModel,
         private_codex: bool,
+        project: HostedProject<'_>,
     ) -> Result<Session, StoreError> {
         self.upsert(
             s,
             Some(HostedBinding {
+                project,
                 id,
                 committee,
                 cursor,
@@ -1723,6 +1836,10 @@ impl Store {
         )?;
         if changed != 0 {
             tx.execute(
+                "DELETE FROM hosted_projects WHERE session_id=?1",
+                [&launch.session_id],
+            )?;
+            tx.execute(
                 "DELETE FROM hosted_native_seats WHERE session_id = ?1",
                 [&launch.session_id],
             )?;
@@ -1793,6 +1910,7 @@ impl Store {
                 id,
                 committee,
                 cursor: None,
+                project: Default::default(),
                 transition: Some((first, notice)),
                 model: None,
                 private_codex: false,
@@ -2119,6 +2237,17 @@ impl Store {
                 }
             }
             if let Some(binding) = &hosted {
+                if binding.transition.is_none() {
+                    let json = binding
+                        .project
+                        .worktree
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                    tx.execute("INSERT INTO hosted_projects(session_id,launch_dir,trusted_common,worktree) VALUES (?1,?2,?3,?4)
+                                ON CONFLICT(session_id) DO UPDATE SET launch_dir=excluded.launch_dir",
+                        params![s.session_id,path_text(&s.cwd),binding.project.trusted_common.map(path_text),json])?;
+                }
                 if s.runtime == Runtime::Codex {
                     if binding.private_codex {
                         tx.execute(
@@ -2461,13 +2590,15 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM sessions
-             WHERE host_id IS NULL AND state IN ('ended', 'stale') AND last_seen < ?1",
+             WHERE host_id IS NULL AND state IN ('ended', 'stale') AND last_seen < ?1
+                   AND session_id NOT IN (SELECT session_id FROM hosted_projects WHERE worktree IS NOT NULL)",
             [cutoff],
         )?;
         let hosted = {
             let mut query = tx.prepare(
                 "SELECT session_id, host_id FROM sessions
                  WHERE host_id IS NOT NULL AND state IN ('ended', 'stale') AND last_seen < ?1
+                   AND session_id NOT IN (SELECT session_id FROM hosted_projects WHERE worktree IS NOT NULL)
                    AND agent NOT IN (SELECT agent FROM hosted_paused)",
             )?;
             let rows = query.query_map([cutoff], |row| {
@@ -2510,12 +2641,14 @@ impl Store {
             }
             let removed = tx.execute(
                 "DELETE FROM sessions WHERE session_id = ?1
+                   AND session_id NOT IN (SELECT session_id FROM hosted_projects WHERE worktree IS NOT NULL)
                    AND (host_id IS NULL OR agent NOT IN (SELECT agent FROM hosted_paused))",
                 [id],
             )?;
             if removed == 0 {
                 continue;
             }
+            tx.execute("DELETE FROM hosted_projects WHERE session_id=?1", [id])?;
             tx.execute("DELETE FROM history_names WHERE session_id=?1", [id])?;
             tx.execute("UPDATE queue SET status='pending', session_id=NULL WHERE session_id=?1 AND status='queued'", [id])?;
             gone += removed;
@@ -3603,7 +3736,15 @@ mod tests {
         session.runtime = Runtime::Codex;
         let store = Store::open(&path).unwrap();
         store
-            .register_hosted_session(&session, &id, &committee, None, &Default::default(), true)
+            .register_hosted_session(
+                &session,
+                &id,
+                &committee,
+                None,
+                &Default::default(),
+                true,
+                Default::default(),
+            )
             .unwrap();
         drop(store);
 
@@ -3620,6 +3761,7 @@ mod tests {
                 None,
                 &Default::default(),
                 false,
+                Default::default(),
             )
             .unwrap();
         assert_eq!(store.codex_backend(&session.session_id).unwrap(), None);
@@ -4143,6 +4285,7 @@ mod tests {
                 None,
                 &Default::default(),
                 false,
+                Default::default(),
             )
             .unwrap();
         assert!(session.is_live());
@@ -4192,6 +4335,7 @@ mod tests {
                     Some("fast".into()),
                 ),
                 false,
+                Default::default(),
             )
             .unwrap();
         let next = upsert("new");
@@ -4257,6 +4401,7 @@ mod tests {
                 None,
                 &crate::ipc::HostedModel::new(Some("opus".into()), None, None),
                 false,
+                Default::default(),
             )
             .unwrap();
         let notice = NewEvent::new(committee, Kind::Note, Address::Committee, "changed context");
@@ -4297,7 +4442,15 @@ mod tests {
         gone.ancestor_pids = vec![5];
         gone.transcript_path = Some("/t/gone.jsonl".into());
         let session = store
-            .register_hosted_session(&gone, &host, &committee(), None, &model, false)
+            .register_hosted_session(
+                &gone,
+                &host,
+                &committee(),
+                None,
+                &model,
+                false,
+                Default::default(),
+            )
             .unwrap();
         store.mark_stopped(&session.agent, Utc::now()).unwrap();
         store

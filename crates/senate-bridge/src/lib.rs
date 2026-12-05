@@ -121,6 +121,7 @@ pub mod update;
 mod win;
 #[cfg(any(windows, test))]
 mod win_scope;
+pub mod worktree;
 pub mod wsl;
 
 pub use config::BridgeConfig;

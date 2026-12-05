@@ -612,6 +612,35 @@ pub(super) fn committees() -> Vec<CompletionCandidate> {
     candidates(rows.into_iter().map(|row| row.committee.to_string()))
 }
 
+pub(super) fn base_refs() -> Vec<CompletionCandidate> {
+    let prefix = PREFIX.get().map(Vec::as_slice).unwrap_or_default();
+    let dir = prefix
+        .windows(2)
+        .find(|pair| pair[0] == "--dir")
+        .map(|pair| PathBuf::from(&pair[1]))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut values = vec!["HEAD".to_owned()];
+    if let Ok(output) = std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ])
+        .output()
+        && output.status.success()
+    {
+        values.extend(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_owned),
+        );
+    }
+    candidates(values)
+}
+
 pub(super) fn profiles() -> Vec<CompletionCandidate> {
     described(
         launch_profiles()

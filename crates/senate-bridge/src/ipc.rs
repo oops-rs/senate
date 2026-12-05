@@ -425,6 +425,67 @@ pub struct SpawnProfile {
     pub runtime: Option<HostedRuntime>,
 }
 
+/// An ordinary launch keeps the legacy string on the wire. A managed launch
+/// requires a daemon that understands the isolation request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SpawnDirectory {
+    Existing(PathBuf),
+    Worktree {
+        repo: PathBuf,
+        name: String,
+        base: Option<String>,
+        branch: Option<String>,
+    },
+}
+
+impl From<PathBuf> for SpawnDirectory {
+    fn from(path: PathBuf) -> Self {
+        Self::Existing(path)
+    }
+}
+impl From<&std::path::Path> for SpawnDirectory {
+    fn from(path: &std::path::Path) -> Self {
+        Self::Existing(path.to_owned())
+    }
+}
+impl From<String> for SpawnDirectory {
+    fn from(path: String) -> Self {
+        Self::Existing(path.into())
+    }
+}
+impl From<&str> for SpawnDirectory {
+    fn from(path: &str) -> Self {
+        Self::Existing(path.into())
+    }
+}
+
+impl SpawnDirectory {
+    pub(crate) fn new(
+        repo: PathBuf,
+        name: Option<String>,
+        base: Option<String>,
+        branch: Option<String>,
+        locale: senate_core::Locale,
+    ) -> Result<Self, String> {
+        match name {
+            Some(name) => Ok(Self::Worktree {
+                repo,
+                name,
+                base,
+                branch,
+            }),
+            None if base.is_none() && branch.is_none() => Ok(Self::Existing(repo)),
+            None => Err(locale
+                .pick(
+                    "base 和 branch 需要 worktree 名称。",
+                    "base and branch require a worktree name.",
+                )
+                .into()),
+        }
+    }
+}
+
 /// The requested model, reasoning effort and speed for a hosted session. An
 /// omitted setting leaves the runtime in control. Some runtimes resolve model
 /// aliases through their live catalog ([`HostedRuntime::efforts`] covers
@@ -501,6 +562,10 @@ pub struct WaitingReply {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Canonical model when an explicit alias was expanded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_model: Option<String>,
@@ -975,6 +1040,8 @@ impl HostState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_result: Option<String>,
     pub senator: SenatorName,
     pub session_id: String,
     pub committee: CommitteeId,
@@ -1345,7 +1412,7 @@ pub enum Request {
         /// One-line duty for the new seat on the committee, set once seated.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duty: Option<String>,
-        cwd: PathBuf,
+        cwd: SpawnDirectory,
         /// A first instruction for the new seat: sent, once it is seated,
         /// as an ordinary Senate request from whoever spawned it. Never
         /// typed into its terminal.
@@ -1394,6 +1461,8 @@ pub enum Request {
         #[serde(default)]
         session: SessionSelector,
         senator: AliasName,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cleanup_worktree: bool,
         /// Only the local operator may override an attending viewer.
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
@@ -3438,7 +3507,17 @@ pub(crate) struct ServerHealthReply {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub source: PathBuf,
+    pub branch: String,
+    pub base: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReply {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub managed_worktrees: std::collections::BTreeMap<String, WorktreeInfo>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub host_health: std::collections::BTreeMap<String, HostHealth>,
     pub pid: u32,

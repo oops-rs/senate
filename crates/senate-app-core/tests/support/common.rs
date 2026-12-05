@@ -69,6 +69,7 @@ pub const SENATE: &str = "alice-desk";
 /// holding the Speaker's seat.
 pub fn status(sessions: Vec<Session>) -> StatusReply {
     StatusReply {
+        managed_worktrees: Default::default(),
         descriptors: None,
         person_guard_advisory: None,
         paused: Default::default(),

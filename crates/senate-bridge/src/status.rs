@@ -50,6 +50,7 @@ pub struct StatusView {
     /// Agents whose hosted session is recorded paused.
     pub paused: std::collections::BTreeSet<senate_core::SenatorName>,
     pub hosted: std::collections::BTreeMap<String, Option<String>>,
+    pub managed_worktrees: std::collections::BTreeMap<String, crate::ipc::WorktreeInfo>,
     pub hosted_unbound: std::collections::BTreeMap<String, String>,
     pub host_health: std::collections::BTreeMap<String, crate::ipc::HostHealth>,
     pub hosted_viewer_unavailable: std::collections::BTreeSet<String>,
@@ -102,6 +103,17 @@ impl StatusView {
         senate_core::alias::display_name(self.aliases.as_ref(), committee, agent)
     }
 
+    fn display_directory(&self, session: &Session) -> String {
+        let cwd = home_relative(&session.cwd);
+        match self.managed_worktrees.get(&session.session_id) {
+            Some(tree) => self.locale.pick(
+                format!("{cwd}（托管工作树，基准 {}）", tree.base),
+                format!("{cwd} (managed worktree, base {})", tree.base),
+            ),
+            None => cwd,
+        }
+    }
+
     fn from_reply(reply: StatusReply, socket: PathBuf) -> Self {
         Self {
             aliases: None,
@@ -115,6 +127,7 @@ impl StatusView {
             sessions: reply.sessions,
             paused: reply.paused,
             hosted: reply.hosted,
+            managed_worktrees: reply.managed_worktrees,
             hosted_unbound: reply.hosted_unbound,
             host_health: reply.host_health,
             hosted_viewer_unavailable: reply.hosted_viewer_unavailable,
@@ -275,6 +288,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
         sessions: Vec::new(),
         paused: Default::default(),
         hosted: Default::default(),
+        managed_worktrees: Default::default(),
         hosted_unbound: Default::default(),
         host_health: Default::default(),
         hosted_viewer_unavailable: Default::default(),
@@ -292,6 +306,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
     }
     let store = Store::open_read_only(&paths.state_db())?;
     view.sessions = store.sessions()?;
+    view.managed_worktrees = store.managed_worktrees()?;
     let host_status = crate::host::status(paths, &store, &view.sessions)?;
     view.hosted = host_status.hosted;
     view.hosted_unbound = host_status.unbound;
@@ -990,7 +1005,7 @@ fn render_senate(
                     },
                     session_committee(s, l),
                     s.branch.clone().unwrap_or_else(|| "—".into()),
-                    home_relative(&s.cwd),
+                    view.display_directory(s),
                     ago(s.last_seen, now, l),
                     session_push(view, s, l),
                 ]
@@ -1070,6 +1085,7 @@ mod tests {
             sessions: Vec::new(),
             paused: Default::default(),
             hosted: Default::default(),
+            managed_worktrees: Default::default(),
             hosted_unbound: Default::default(),
             host_health: Default::default(),
             hosted_viewer_unavailable: Default::default(),

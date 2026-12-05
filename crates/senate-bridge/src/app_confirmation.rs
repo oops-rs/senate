@@ -439,7 +439,7 @@ pub(crate) fn request_reason(
             format!("向符合条件的观察者发布 {committee} #{seq} 的预览"),
             format!("Publish the preview of {committee} #{seq} to eligible observers"),
         ),
-        Request::CleanupApply { plan } => plan.summary(),
+        Request::CleanupApply { plan } => plan.summary(locale),
         Request::Secretaries {
             action,
             for_,

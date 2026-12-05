@@ -169,7 +169,7 @@ impl Shared {
             committee: committee.clone(),
             alias: Some(alias()),
             duty: None,
-            cwd: dir,
+            cwd: dir.into(),
             chair: false,
             secretary: true,
             prompt: Some(BRIEF.to_owned()),

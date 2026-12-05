@@ -95,7 +95,7 @@ impl Terminal {
                 committee: committee(),
                 alias: None,
                 duty: None,
-                cwd,
+                cwd: cwd.into(),
                 chair: false,
                 secretary: false,
                 prompt: None,
@@ -544,7 +544,7 @@ async fn a_hosted_codex_thread_is_named_after_the_senators_alias() {
         committee: committee(),
         alias: alias.map(path),
         duty: None,
-        cwd: project.clone(),
+        cwd: project.clone().into(),
         chair: false,
         secretary: false,
         prompt: None,
@@ -659,6 +659,7 @@ while IFS= read -r line; do :; done
             &Request::Stop {
                 session: Default::default(),
                 senator: senator.clone().into(),
+                cleanup_worktree: false,
                 force: true,
             },
             WAIT,
@@ -736,6 +737,7 @@ async fn hosted_codex_stop_interrupts_an_attended_turn_only_when_forced_and_wait
     let stop = |force| Request::Stop {
         session: Default::default(),
         senator: launch.senator.clone().into(),
+        cleanup_worktree: false,
         force,
     };
     let socket = h.socket();
@@ -787,6 +789,7 @@ async fn hosted_codex_stop_can_be_retried_if_the_turn_does_not_end() {
     let request = Request::Stop {
         session: Default::default(),
         senator: launch.senator.into(),
+        cleanup_worktree: false,
         force: true,
     };
     let socket = h.socket();
@@ -834,6 +837,7 @@ async fn a_hosted_codex_restore_rejoins_its_thread_and_starts_none() {
         &Request::Stop {
             session: Default::default(),
             senator: launch.senator.clone().into(),
+            cleanup_worktree: false,
             force: true,
         },
         WAIT,
@@ -1090,6 +1094,7 @@ async fn stopping_a_restored_codex_host_closes_its_notice_and_leaves_the_native_
         &Request::Stop {
             session: Default::default(),
             senator: launch.senator.into(),
+            cleanup_worktree: false,
             force: false,
         },
         WAIT,

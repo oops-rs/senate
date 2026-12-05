@@ -459,6 +459,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
         Request::Stop {
             session: person.clone(),
             senator: bare.clone(),
+            cleanup_worktree: false,
             force: false,
         },
         Request::Restore {

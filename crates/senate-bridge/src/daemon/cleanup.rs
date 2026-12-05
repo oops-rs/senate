@@ -37,6 +37,7 @@ const THREAD_PAGE: usize = 100;
 
 /// One session on record here, and whether it is still there.
 struct LocalSession {
+    launch_dir: Option<PathBuf>,
     session: Session,
     host: Option<EventId>,
     alive: bool,
@@ -264,8 +265,8 @@ impl Shared {
         }
 
         let mut sessions = Vec::new();
-        for local in &local.sessions {
-            let session = &local.session;
+        for entry in &local.sessions {
+            let session = &entry.session;
             let covered =
                 scope.committees.is_empty() || session.committee().is_some_and(|c| scope.covers(c));
             if of(&session.agent) != Standing::Dead || !covered {
@@ -275,7 +276,7 @@ impl Shared {
             // What a forgotten record no longer has; one with none of it
             // was forgotten before.
             let left = stale
-                || local.host.is_some()
+                || entry.host.is_some()
                 || session.socket.is_some()
                 || session.token.is_some()
                 || session.claude_pid.is_some()
@@ -283,12 +284,41 @@ impl Shared {
                     .store
                     .stopped_on_purpose(&session.agent)
                     .map_err(internal)?;
-            if left {
+            let worktree = match self
+                .store
+                .managed_worktree(&session.session_id)
+                .map_err(internal)?
+            {
+                Some(tree) => {
+                    let in_use = self.worktree_in_use(&local, &tree);
+                    let locale = self.locale;
+                    let force = scope.force_worktrees;
+                    Some(
+                        tokio::task::spawn_blocking(move || {
+                            let preserve = in_use.or_else(|| {
+                                tree.removable(force, locale)
+                                    .err()
+                                    .map(|e| format!("{e:#}"))
+                            });
+                            cleanup::WorktreePlan {
+                                path: tree.path,
+                                branch: tree.branch,
+                                preserve,
+                            }
+                        })
+                        .await
+                        .map_err(IpcError::internal)?,
+                    )
+                }
+                None => None,
+            };
+            if left || worktree.is_some() {
                 sessions.push(SessionPlan {
+                    worktree,
                     session_id: session.session_id.clone(),
                     senator: session.agent.clone(),
                     committee: session.committee().cloned(),
-                    hosted: local.host.is_some(),
+                    hosted: entry.host.is_some(),
                     stale,
                 });
             }
@@ -306,6 +336,59 @@ impl Shared {
         Ok((plan, me))
     }
 
+    fn worktree_in_use(
+        &self,
+        local: &Local,
+        tree: &crate::worktree::ManagedWorktree,
+    ) -> Option<String> {
+        local
+            .sessions
+            .iter()
+            .any(|entry| {
+                (entry.alive || local.paused.contains(&entry.session.agent))
+                    && (entry
+                        .launch_dir
+                        .as_ref()
+                        .is_some_and(|dir| dir.starts_with(&tree.path))
+                        || entry.session.cwd.starts_with(&tree.path)
+                        || entry.session.git_root.as_deref() == Some(&tree.path))
+            })
+            .then(|| {
+                self.locale
+                    .pick(
+                        "工作树仍有活动或已暂停的会话。",
+                        "A live or paused session still uses this worktree.",
+                    )
+                    .to_owned()
+            })
+    }
+
+    // The caller holds the lifecycle write lock, excluding both new hosts and restores.
+    pub(super) async fn remove_ended_worktree(
+        &self,
+        id: &str,
+        tree: &crate::worktree::ManagedWorktree,
+        force: bool,
+    ) -> anyhow::Result<crate::worktree::Removed> {
+        let local = self.cleanup_local()?;
+        anyhow::ensure!(
+            local.sessions.iter().any(|s| s.session.session_id == id
+                && !s.alive
+                && !local.paused.contains(&s.session.agent)),
+            "{}",
+            self.locale
+                .pick("会话仍在使用。", "Session is still in use.")
+        );
+        if let Some(why) = self.worktree_in_use(&local, tree) {
+            anyhow::bail!("{why}");
+        }
+        let tree = tree.clone();
+        let locale = self.locale;
+        let removed = tokio::task::spawn_blocking(move || tree.remove(force, locale)).await??;
+        self.store.clear_managed_worktree(id)?;
+        Ok(removed)
+    }
+
     /// The sessions on record, each checked against its process; who is
     /// paused; what waits for whom; and the notices still followed.
     fn cleanup_local(&self) -> Result<Local, IpcError> {
@@ -313,6 +396,7 @@ impl Shared {
         // Marks a live session whose process is gone as stale first.
         self.checked_live_sessions().map_err(internal)?;
         let mut sessions = Vec::new();
+        let mut launch_dirs = self.store.hosted_launch_dirs().map_err(internal)?;
         for session in self.store.all_sessions().map_err(internal)? {
             let host = self
                 .store
@@ -337,6 +421,7 @@ impl Shared {
                     }
                 };
             sessions.push(LocalSession {
+                launch_dir: launch_dirs.remove(&session.session_id),
                 session,
                 host,
                 alive,
@@ -677,6 +762,36 @@ impl Shared {
         for session in &plan.sessions {
             if refused.contains(&session.senator) {
                 continue;
+            }
+            let _lifecycle = self.worktree_lifecycle.write().await;
+            if let Some(worktree) = session.worktree.as_ref().filter(|w| w.preserve.is_none()) {
+                let remove = async {
+                    let Some(tree) = self.store.managed_worktree(&session.session_id)? else {
+                        return Ok::<(), anyhow::Error>(());
+                    };
+                    anyhow::ensure!(
+                        worktree.path == tree.path && worktree.branch == tree.branch,
+                        "{}",
+                        self.locale
+                            .pick("工作树登记已更改。", "Worktree registration changed.")
+                    );
+                    let removed = self
+                        .remove_ended_worktree(
+                            &session.session_id,
+                            &tree,
+                            plan.scope.force_worktrees,
+                        )
+                        .await?;
+                    for warning in removed.warnings {
+                        report.fail(tree.path.display().to_string(), warning);
+                    }
+                    report.removed_worktrees.push(tree.path);
+                    Ok(())
+                };
+                if let Err(error) = remove.await {
+                    report.fail(worktree.path.display().to_string(), format!("{error:#}"));
+                    continue;
+                }
             }
             match self.store.retire_session(&session.session_id, &paths) {
                 Ok(Some(host)) => {

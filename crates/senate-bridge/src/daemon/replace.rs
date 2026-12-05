@@ -374,7 +374,7 @@ impl Shared {
                     alias: record.old.clone(),
                 };
                 match self
-                    .on_hosted_stop(&SessionSelector::default(), &name, true)
+                    .on_hosted_stop(&SessionSelector::default(), &name, true, false)
                     .await
                 {
                     Ok(_) => Ok(l.pick("已停止", "stopped").into()),
@@ -414,7 +414,7 @@ impl Shared {
             alias: None,
             default_alias: false,
             duty: None,
-            cwd: record.cwd.clone(),
+            cwd: record.cwd.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -434,7 +434,7 @@ impl Shared {
                 alias: reply.senator.clone(),
             };
             let rollback = self
-                .on_hosted_stop(&SessionSelector::default(), &name, true)
+                .on_hosted_stop(&SessionSelector::default(), &name, true, false)
                 .await;
             let mut message = error.message;
             if let Err(stop) = rollback {

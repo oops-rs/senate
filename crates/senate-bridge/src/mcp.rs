@@ -578,34 +578,7 @@ pub struct SetChairParams {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars", extend("type" = "object"))]
 enum SpawnParams {
-    Spawn {
-        /// Reuse the UUIDv7 with the same arguments when retrying within seven days.
-        /// Omit for a new launch.
-        attempt_id: Option<String>,
-        /// `claude`, `codex` or `agy`. Required without a profile.
-        runtime: Option<HostedRuntime>,
-        /// A name returned by launch_profiles. Supplies the model, effort and speed.
-        profile: Option<String>,
-        /// An existing committee.
-        committee: String,
-        /// Absolute path to the project directory on this machine.
-        cwd: PathBuf,
-        /// A short role alias such as docs or reviewer. Defaults to the profile name if given.
-        alias: Option<String>,
-        /// One-line duty for the new senator on the committee, set once seated so the Speaker and chair know what it owns.
-        #[serde(default)]
-        duty: Option<String>,
-        /// Appoint the new senator as chair. For the Speaker's office.
-        #[serde(default)]
-        chair: bool,
-        /// Appoint the new senator as a secretary of the Speaker’s desk.
-        #[serde(default)]
-        secretary: bool,
-        /// A first instruction for the new senator, sent once it is seated
-        /// as an ordinary request from you.
-        #[serde(default)]
-        prompt: Option<String>,
-    },
+    Spawn(Box<SpawnLaunchParams>),
     Restore {
         /// Primary senator name or alias of a previously recorded local session
         /// (`committee::alias` names the alias on one committee).
@@ -616,6 +589,44 @@ enum SpawnParams {
         /// (`committee::alias` names the alias on one committee).
         senator: String,
     },
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars", inline)]
+struct SpawnLaunchParams {
+    /// Isolated worktree name under the configured worktree root.
+    worktree: Option<String>,
+    /// Starting ref for a new worktree branch (default HEAD).
+    base: Option<String>,
+    /// Branch for the worktree (default feat/<name>).
+    branch: Option<String>,
+    /// Reuse the UUIDv7 with the same arguments when retrying within seven days.
+    /// Omit for a new launch.
+    attempt_id: Option<String>,
+    /// `claude`, `codex` or `agy`. Required without a profile.
+    runtime: Option<HostedRuntime>,
+    /// A name returned by launch_profiles. Supplies the model, effort and speed.
+    profile: Option<String>,
+    /// An existing committee.
+    committee: String,
+    /// Absolute path to the project directory on this machine.
+    cwd: PathBuf,
+    /// A short role alias such as docs or reviewer. Defaults to the profile name if given.
+    alias: Option<String>,
+    /// One-line duty for the new senator on the committee, set once seated so the Speaker and chair know what it owns.
+    #[serde(default)]
+    duty: Option<String>,
+    /// Appoint the new senator as chair. For the Speaker's office.
+    #[serde(default)]
+    chair: bool,
+    /// Appoint the new senator as a secretary of the Speaker’s desk.
+    #[serde(default)]
+    secretary: bool,
+    /// A first instruction for the new senator, sent once it is seated
+    /// as an ordinary request from you.
+    #[serde(default)]
+    prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -2993,18 +3004,22 @@ impl SenateMcp {
             .clone()
             .with_call_timeout(self.call_timeout.max(crate::host::REQUEST_TIMEOUT));
         let request = match params.0 {
-            SpawnParams::Spawn {
-                attempt_id,
-                runtime,
-                profile,
-                committee,
-                cwd,
-                alias,
-                duty,
-                chair,
-                secretary,
-                prompt,
-            } => {
+            SpawnParams::Spawn(args) => {
+                let SpawnLaunchParams {
+                    worktree,
+                    base,
+                    branch,
+                    attempt_id,
+                    runtime,
+                    profile,
+                    committee,
+                    cwd,
+                    alias,
+                    duty,
+                    chair,
+                    secretary,
+                    prompt,
+                } = *args;
                 let (runtime, profile) = match profile {
                     Some(name) => (None, Some(crate::ipc::SpawnProfile { name, runtime })),
                     None => (runtime, None),
@@ -3018,7 +3033,7 @@ impl SenateMcp {
                         .map_err(|error| error.to_string())?,
                     alias: alias.as_deref().map(parse_senator).transpose()?,
                     duty,
-                    cwd,
+                    cwd: ipc::SpawnDirectory::new(cwd, worktree, base, branch, self.locale)?,
                     chair,
                     secretary,
                     prompt,
@@ -3035,6 +3050,7 @@ impl SenateMcp {
                     .call(&Request::Stop {
                         session,
                         senator: parse_alias_name(&senator)?,
+                        cleanup_worktree: false,
                         force: false,
                     })
                     .await
@@ -4409,6 +4425,7 @@ mod tests {
             Request::Stop {
                 session: SessionSelector::default(),
                 senator: "docs".parse().unwrap(),
+                cleanup_worktree: false,
                 force: false,
             },
             Request::SetChair {

@@ -16,7 +16,7 @@ const CLOCK_SKEW_MS: i64 = 60 * 1000;
 enum Phase {
     Prepared,
     Launching,
-    Created(SpawnReply),
+    Created(Box<SpawnReply>),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -72,10 +72,10 @@ impl SpawnAttempt {
         store: &Store,
         reply: &SpawnReply,
     ) -> Result<(), IpcError> {
-        if matches!(&self.record.phase, Phase::Created(saved) if saved == reply) {
+        if matches!(&self.record.phase, Phase::Created(saved) if saved.as_ref() == reply) {
             return Ok(());
         }
-        self.advance(store, Phase::Created(reply.clone()))
+        self.advance(store, Phase::Created(Box::new(reply.clone())))
     }
 }
 
@@ -159,7 +159,7 @@ impl Shared {
                             "no session receipt was recorded",
                         ));
                     }
-                    Phase::Created(reply) => return Ok(reply.clone()),
+                    Phase::Created(reply) => return Ok(reply.as_ref().clone()),
                 }
             }
             None => {

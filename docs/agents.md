@@ -109,3 +109,9 @@ senate session acp -- agy acp
 Type one-time confirmation or `/deny` to grant or block permission requests interactively.
 
 **A2A v1.0 (`senate senator a2a`):** Seat an HTTP/SSE A2A v1.0 agent as a Senate senator using Agent Card discovery and JSON-RPC/SSE streaming (see [`crates/senate-a2a`](../crates/senate-a2a) and `senate help senator a2a`).
+
+### Spawning a worker in a Git worktree
+
+A chair can pass `{"action":"spawn","runtime":"codex","committee":"ledger","cwd":"/projects/ledger","worktree":"review"}` to the MCP `spawn` tool. The reply includes `worktree_path` and `branch`. Pass `base` to select a starting ref and `branch` to select an unused branch name. Use the same attempt ID and arguments to retrieve the same launch receipt after a lost reply.
+
+The daemon checks the caller's committee authority and the repository's canonical Git common directory. A hosted chair or secretary can use the repository recorded at its person-authorized launch. Same-repository workers inherit that provenance. An operator can add absolute repository paths under `[worktrees] trusted_repos` for other repositories and older sessions. MCP stop preserves the worker's checkout for restore.

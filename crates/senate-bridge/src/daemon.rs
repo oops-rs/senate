@@ -570,6 +570,7 @@ pub(crate) struct Shared {
     /// A manual rebind waits for pushes and hooks using the previous seat to finish.
     session_bindings: RwLock<()>,
     hosts: hosts::Launches,
+    worktree_lifecycle: RwLock<()>,
     spawn_aliases: tokio::sync::Mutex<()>,
     /// One default-secretary ensure at a time, so two never start two.
     secretary_ensure: tokio::sync::Mutex<()>,
@@ -1289,6 +1290,7 @@ impl Shared {
             resyncs,
             session_bindings: RwLock::new(()),
             hosts: hosts::Launches::default(),
+            worktree_lifecycle: RwLock::new(()),
             spawn_aliases: tokio::sync::Mutex::new(()),
             secretary_ensure: tokio::sync::Mutex::new(()),
             spawn_attempts: tokio::sync::Mutex::new(()),
@@ -3884,8 +3886,9 @@ impl Shared {
             Request::Stop {
                 session,
                 senator,
+                cleanup_worktree,
                 force,
-            } => self.sessions_changed(wrap(on_heap(|| self.on_hosted_stop(&session, &senator, force)).await)),
+            } => self.sessions_changed(wrap(on_heap(|| self.on_hosted_stop(&session, &senator, force, cleanup_worktree)).await)),
             Request::Pause {
                 senator,
                 force,
@@ -4660,6 +4663,7 @@ impl Shared {
         }
         let person_guard_advisory = (!guard_parts.is_empty()).then(|| guard_parts.join(" "));
         Ok(StatusReply {
+            managed_worktrees: self.store.managed_worktrees().map_err(internal)?,
             descriptors: Some(crate::fd::snapshot()),
             person_guard_advisory,
             pid: std::process::id(),

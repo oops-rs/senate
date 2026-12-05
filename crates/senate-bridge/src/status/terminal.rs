@@ -243,7 +243,7 @@ pub fn render_brief(
             }
             Row {
                 cells,
-                details: vec![(cwd, home_relative(&s.cwd))],
+                details: vec![(cwd, view.display_directory(s))],
             }
         })
         .collect();
@@ -546,7 +546,7 @@ fn sessions(
             if let Some(branch) = &s.branch {
                 details.push((branch_label, branch.clone()));
             }
-            details.push((cwd, home_relative(&s.cwd)));
+            details.push((cwd, view.display_directory(s)));
             Row { cells, details }
         })
         .collect();
