@@ -6,6 +6,7 @@ mod committee_seat;
 mod conference;
 mod discovery;
 mod error;
+mod joint;
 mod roles;
 mod secretary_work;
 mod sse;
@@ -140,6 +141,8 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/v1/children/{name}/seats", put(roles::put_child_seats))
         .route("/v1/resolve", get(resolve))
+        .route("/v1/joints", get(joint::list).post(joint::open))
+        .route("/v1/joints/{name}/dissolve", post(joint::dissolve))
         .route(
             "/v1/conferences",
             get(conference::list).post(conference::create),
@@ -334,6 +337,11 @@ impl AppState {
                 )));
             }
             match &auth.mode {
+                senate_core::ExecutionAuthMode::Joint { .. } => {
+                    return Err(ApiFailure::forbidden(
+                        "joint execution authorizations are issued by the server",
+                    ));
+                }
                 senate_core::ExecutionAuthMode::Direct => {
                     let is_human = roster
                         .principal(&person.0)
@@ -836,6 +844,14 @@ fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), Ap
             "meta.{} is set by the server when it puts a message to the Speaker",
             meta::PICK
         )));
+    }
+    if [meta::JOINT, meta::JOINT_RECIPIENT, meta::JOINT_AUTHORIZER]
+        .iter()
+        .any(|key| event.meta.contains_key(*key))
+    {
+        return Err(ApiFailure::forbidden(
+            "joint provenance is issued by the server",
+        ));
     }
     if event.meta.contains_key(meta::CHAIR_DISCUSSION) {
         return Err(ApiFailure::forbidden(format!(

@@ -908,6 +908,17 @@ impl LogStore for PgStore {
         )
     }
 
+    async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
+        let inserted = sqlx::query(
+            "INSERT INTO registry (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
     async fn put_registry(
         &self,
         key: &str,

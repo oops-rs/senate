@@ -237,10 +237,16 @@ pub(super) async fn append_routed(
                 event.to = vec![address];
                 set_intended(&mut event, &locator);
                 Ok(event)
-            } else if address == Address::Chair && chair_discussion::can_start(roster, &event) {
-                set_intended(&mut event, &locator);
-                return chair_discussion::start(&state.hub, event, committee).await;
             } else {
+                set_intended(&mut event, &locator);
+                if let Some(receipt) =
+                    super::joint::route(&state.hub, &event, &committee, &address).await?
+                {
+                    return Ok(receipt);
+                }
+                if address == Address::Chair && chair_discussion::can_start(roster, &event) {
+                    return chair_discussion::start(&state.hub, event, committee).await;
+                }
                 to_desk(event, &locator)
             }
         }

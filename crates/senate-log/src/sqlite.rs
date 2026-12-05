@@ -859,6 +859,18 @@ impl LogStore for SqliteStore {
         .await
     }
 
+    async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
+        let key = key.to_owned();
+        self.run(move |conn| {
+            let inserted = conn.execute(
+                "INSERT INTO registry (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                params![key, value.to_string()],
+            )?;
+            Ok(inserted == 1)
+        })
+        .await
+    }
+
     async fn put_registry(
         &self,
         key: &str,

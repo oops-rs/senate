@@ -460,6 +460,8 @@ fn crossing(event: &Event, locale: Locale) -> String {
     {
         let badge = one_line(&auth.badge(locale));
         out.push_str(&format!(" · {badge}"));
+    } else if let Some(joint) = senate_core::joint::JointProvenance::of(event) {
+        out.push_str(&format!(" · {}", joint.badge(locale)));
     }
     out
 }
@@ -850,6 +852,7 @@ fn execution_auth_words(
 ) -> (String, String) {
     let who = Address::senior(&auth.authorized_by).in_text();
     let via = match &auth.mode {
+        senate_core::ExecutionAuthMode::Joint { .. } => auth.badge(locale),
         senate_core::ExecutionAuthMode::Direct => match locale {
             Locale::Zh => format!("已由 {who} 当面确认授权执行"),
             Locale::En => format!("execution authorized directly by {who}"),

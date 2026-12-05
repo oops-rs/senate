@@ -561,6 +561,58 @@ impl Shared {
         }
     }
 
+    pub(super) async fn joint_list(
+        &self,
+        selector: &SessionSelector,
+    ) -> Result<Vec<senate_core::joint::JointInfo>, IpcError> {
+        let mut list = self.api.joints().await.map_err(server_error)?;
+        if selector != &SessionSelector::default() {
+            let session = self.resolve(selector)?;
+            let committee = self.bound(&session)?;
+            let chairs = self.verified_chair(&committee).await?.as_ref() == Some(&session.agent);
+            list.retain(|j| {
+                j.status == senate_core::joint::JointStatus::Active
+                    && j.joint.mandate.committees.contains(&committee)
+                    && (chairs
+                        || j.joint.mandate.participants
+                            == senate_core::joint::JointParticipants::AllMembers)
+            });
+        }
+        Ok(list)
+    }
+
+    pub(super) async fn joint_propose(
+        &self,
+        selector: &SessionSelector,
+        mandate: senate_core::joint::JointMandate,
+        reason: String,
+    ) -> Result<Posted, IpcError> {
+        let (session, committee) = self.chairing(selector).await?;
+        mandate
+            .validate(chrono::Utc::now(), self.locale)
+            .map_err(IpcError::bad_request)?;
+        let me = self.api.me().await.map_err(server_error)?;
+        if reason.trim().is_empty()
+            || !mandate.committees.contains(&committee)
+            || !mandate.committees.iter().all(|c| me.committees.contains(c))
+            || me.office.is_none()
+        {
+            return Err(IpcError::bad_request(self.locale.pick("请填写理由，包含本委员会并指定未归档的委员会及有效的 Speaker 办公室。","Provide a reason and include your committee among open committees with an available Speaker.")));
+        }
+        let command = mandate.command();
+        let body = self.locale.pick(format!("提议设立联席委员会。请 Speaker 本人审阅并确认。\n{command}\n\n{reason}"),format!("Proposed joint committee. The human Speaker can confirm with\n{command}\n\n{reason}"));
+        self.post(
+            NewEvent::new(
+                committee,
+                Kind::Question,
+                Address::senator(&session.agent),
+                body,
+            )
+            .to(Address::Speaker),
+        )
+        .await
+    }
+
     pub(crate) async fn on_chair_docket(
         &self,
         selector: &SessionSelector,
@@ -1733,9 +1785,10 @@ impl Shared {
         if let Some(id) = id {
             event = event.with_id(id);
         }
-        let posted = self.post(event).await?;
+        let (posted, joint) = self.post_receipt(event).await?;
         let desk = posted.to.contains(&Address::Speaker);
         Ok(SendReply {
+            joint,
             speaker: desk.then(|| self.office().map(|o| o.speaker)).flatten(),
             senate: desk.then(|| self.senate_path()).flatten(),
             posted,

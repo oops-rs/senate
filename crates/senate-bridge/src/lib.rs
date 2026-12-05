@@ -87,6 +87,7 @@ pub mod init;
 pub mod install;
 pub mod ipc;
 pub mod joinname;
+mod joint;
 mod kernel_process;
 #[cfg(target_os = "linux")]
 mod linux_scope;

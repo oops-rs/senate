@@ -605,6 +605,18 @@ pub(super) fn directory() -> Vec<CompletionCandidate> {
     described(names)
 }
 
+pub(super) fn joints() -> Vec<CompletionCandidate> {
+    let rows = request::<Vec<senate_core::joint::JointInfo>>(&Request::JointList {
+        session: Default::default(),
+    })
+    .unwrap_or_default();
+    candidates(
+        rows.into_iter()
+            .filter(|j| j.joint.dissolved_at.is_none())
+            .map(|j| j.joint.mandate.name.to_string()),
+    )
+}
+
 pub(super) fn committees() -> Vec<CompletionCandidate> {
     let Some(rows) = request::<Vec<ipc::RosterCommittee>>(&Request::Roster) else {
         return Vec::new();

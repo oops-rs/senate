@@ -701,6 +701,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
         "escalate",
         "inbox",
         "join",
+        "joint_list",
         "launch_profiles",
         "memory_search",
         "parent_context",
@@ -2973,7 +2974,7 @@ async fn directory_and_federation_memory_from_hosted_mcp_and_cli() {
             committee: committee(),
             alias: Some(path("catalog")),
             duty: None,
-            cwd: project.clone(),
+            cwd: project.clone().into(),
             chair: false,
             secretary: false,
             prompt: None,
@@ -3069,4 +3070,37 @@ async fn directory_and_federation_memory_from_hosted_mcp_and_cli() {
     assert_eq!(remaining["points"][0]["committee"], "other");
     h.stop().await;
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joint_proposal_from_current_chair_waits_on_speakers_docket() {
+    let mut h = Harness::new().await;
+    h.server
+        .state
+        .inner
+        .lock()
+        .unwrap()
+        .roster
+        .name_speaker(Some(path("alice").into()))
+        .unwrap();
+    h.start().await;
+    let wd = h.workdir("chair", Some("refund-v2"));
+    h.hook(HookKind::SessionStart, "joint-sender", &wd, None)
+        .await;
+    let session = h.store().session("joint-sender").unwrap().unwrap();
+    let mut mcp = McpClient::start(h.socket(), selector("joint-sender")).await;
+    let args =
+        json!({"name":"review","committees":["refund-v2","other"],"reason":"Compare interfaces"});
+    h.server.state.inner.lock().unwrap().chair = Some((path("another"), true));
+    assert!(mcp.call("joint_propose", args.clone()).await.0);
+    h.server.state.inner.lock().unwrap().chair = Some((session.agent.clone(), true));
+    let (err, text) = mcp.call("joint_propose", args).await;
+    assert!(!err, "{text}");
+    let event = h.server.last_event("refund-v2");
+    assert_eq!(event.from, Address::senator(&session.agent));
+    assert!(senate_core::docket::awaits_speaker(&event));
+    assert!(event.body.contains("--participants chairs --ttl 604800s"));
+    assert!(event.body.contains("Compare interfaces"));
+    assert!(!event.meta.contains_key(meta::EXECUTION_AUTH));
+    h.stop().await;
 }

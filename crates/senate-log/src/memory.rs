@@ -374,6 +374,17 @@ impl LogStore for MemoryStore {
         Ok(self.lock().registry.get(key).cloned())
     }
 
+    async fn insert_registry(&self, key: &str, value: serde_json::Value) -> Result<bool, LogError> {
+        use std::collections::btree_map::Entry;
+        match self.lock().registry.entry(key.to_owned()) {
+            Entry::Occupied(_) => Ok(false),
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+                Ok(true)
+            }
+        }
+    }
+
     async fn put_registry(
         &self,
         key: &str,

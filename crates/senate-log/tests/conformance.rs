@@ -921,6 +921,16 @@ async fn registry_reads_one_exact_key(store: Arc<dyn LogStore>) {
         .await
         .unwrap();
     assert_eq!(store.registry_value(key).await.unwrap(), None);
+    let (first, second) = tokio::join!(
+        store.insert_registry(key, json!(1)),
+        store.insert_registry(key, json!(2))
+    );
+    let first = first.unwrap();
+    assert_ne!(first, second.unwrap());
+    assert_eq!(
+        store.registry_value(key).await.unwrap(),
+        Some(if first { json!(1) } else { json!(2) })
+    );
     store
         .put_registry(key, Some(json!({"state": "done"})))
         .await

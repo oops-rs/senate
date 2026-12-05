@@ -2309,6 +2309,21 @@ pub enum Request {
         #[serde(default)]
         linked_threads: Vec<senate_core::LinkedThread>,
     },
+    JointOpen {
+        mandate: senate_core::joint::JointMandate,
+    },
+    JointDissolve {
+        name: CommitteeId,
+    },
+    JointList {
+        #[serde(default)]
+        session: SessionSelector,
+    },
+    JointPropose {
+        session: SessionSelector,
+        mandate: senate_core::joint::JointMandate,
+        reason: String,
+    },
     ConferenceList {
         #[serde(default)]
         session: SessionSelector,
@@ -2446,6 +2461,8 @@ pub struct DeskReply {
 /// Where an agent's message went.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<senate_core::joint::JointProvenance>,
     #[serde(flatten)]
     pub posted: Posted,
     /// The qualified destination of a crossing, including direct chair discussions.

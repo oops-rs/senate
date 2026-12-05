@@ -19,6 +19,8 @@ mod cli_desk;
 mod cli_help;
 #[path = "cli_history.rs"]
 mod cli_history;
+#[path = "cli_joint.rs"]
+mod cli_joint;
 #[path = "cli_legacy.rs"]
 mod cli_legacy;
 #[path = "cli_observe.rs"]
@@ -125,6 +127,11 @@ impl Output {
 /// `senate committee archive|unarchive`.
 #[derive(Subcommand)]
 enum CommitteeCmd {
+    #[command(about = cli_help::locale().pick("管理联席委员会授权。","Manage joint committee mandates."))]
+    Joint {
+        #[command(subcommand)]
+        action: cli_joint::JointCmd,
+    },
     #[command(about = cli_help::locale().pick("列出委员会。", "List committees."))]
     List {
         #[arg(long, help = cli_help::locale().pick("列出已归档的委员会。", "List archived committees."))]
@@ -4470,6 +4477,7 @@ fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     match command {
+        CommitteeCmd::Joint { action } => cli_joint::run(action, &paths, locale),
         CommitteeCmd::Leave { alias } => {
             let (paths, settings) = settings_here();
             let cwd = std::env::current_dir()?;

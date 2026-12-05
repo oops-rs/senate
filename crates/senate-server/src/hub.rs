@@ -55,6 +55,7 @@ use crate::rules::check_may_change_state;
 use crate::seats::Seats;
 
 mod conference;
+mod joint;
 mod secretary_work;
 pub(crate) mod triggers;
 pub(crate) use conference::ConferenceError;
@@ -113,6 +114,7 @@ pub struct ServerHub {
     notes: Vec<String>,
     children: RwLock<BTreeMap<Name, ChildSenate>>,
     aliases: tokio::sync::RwLock<CommitteeAliases>,
+    pub(crate) joint_gate: tokio::sync::Mutex<()>,
     conference_gate: tokio::sync::Mutex<()>,
     secretary_updates: tokio::sync::Mutex<()>,
     secretary_gate: tokio::sync::Mutex<()>,
@@ -302,6 +304,7 @@ impl ServerHub {
             notes,
             children: RwLock::new(children),
             aliases: tokio::sync::RwLock::new(aliases),
+            joint_gate: tokio::sync::Mutex::new(()),
             conference_gate: tokio::sync::Mutex::new(()),
             secretary_updates: tokio::sync::Mutex::new(()),
             secretary_gate: tokio::sync::Mutex::new(()),

@@ -198,6 +198,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         // permission prompt without attaching.
         Request::AuthorizeNativeAuthority { .. }
         | Request::CleanupApply { .. }
+        | Request::JointOpen { .. }
+        | Request::JointDissolve { .. }
         | Request::ArchiveCommittee { .. }
         | Request::EnsureSecretary
         | Request::DeskDecide { .. }
@@ -271,6 +273,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Post { session, .. }
         | Request::Send { session, .. }
         | Request::ChatSend { session, .. }
+        | Request::JointPropose { session, .. }
         | Request::ConferenceConvene { session, .. }
         | Request::ConferenceRsvp { session, .. }
         | Request::ConferenceSignoff { session, .. }
@@ -394,6 +397,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SecretaryWork { .. }
         | Request::Roles
         | Request::Approvals
+        | Request::JointList { .. }
         | Request::ConferenceList { .. }
         | Request::ConferenceGet { .. }
         | Request::Checkpoint { .. } => SessionOrRead,
@@ -537,6 +541,10 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         | Request::SetCommitteeSeat { .. } => {
             "Aliases and seats set as the person are the person's to change: use the Senate MCP tools (`join`, `speaker_alias`, `speaker_unseat`) or ask the person to run the command from their own terminal"
         }
+        Request::JointOpen { .. } | Request::JointDissolve { .. } => locale.pick(
+            "请由 Speaker 本人确认联席授权。",
+            "Only the human Speaker can open or dissolve a joint mandate.",
+        ),
         Request::ArchiveCommittee { .. } => {
             "Archiving a committee is the Speaker's own act: use your Senate MCP tools or ask the person to run `senate committees archive` from their own terminal"
         }
@@ -641,6 +649,7 @@ pub(super) fn requires_role_proof(request: &Request) -> bool {
             | Request::Authorize { .. }
             | Request::Refuse { .. }
             | Request::SetChair { .. }
+            | Request::JointPropose { .. }
             | Request::ChairDocket { .. }
             | Request::ChairRoute { .. }
             | Request::ChairCover { .. }
@@ -693,6 +702,8 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
             decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
         } | Request::Authorize { .. }
+            | Request::JointOpen { .. }
+            | Request::JointDissolve { .. }
             | Request::Secretaries {
                 action: ipc::SecretaryOp::GrantProxy | ipc::SecretaryOp::RevokeProxy,
                 ..
@@ -2497,6 +2508,42 @@ mod tests {
         assert_eq!(request_effect(&own), RequestEffect::Presence);
         assert!(always_requires_touch(&own));
         assert!(crate::app_confirmation::required(&own));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hosted_peer_cannot_activate_or_dissolve_a_joint_mandate() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+        let (_sender, shutdown) = watch::channel(false);
+        let mandate =
+            serde_json::from_value(serde_json::json!({"name":"audit","committees":["a","b"]}))
+                .unwrap();
+        for request in [
+            Request::JointOpen { mandate },
+            Request::JointDissolve {
+                name: "audit".parse().unwrap(),
+            },
+        ] {
+            assert_eq!(request_effect(&request), RequestEffect::Presence);
+            assert!(session_selector(&request).is_none());
+            assert!(!person_confirmed_for_agent(&request));
+            let mut reader = tokio::io::BufReader::new(tokio::io::empty());
+            let reply = front
+                .app_confirmed_dispatch(
+                    PresencePeer {
+                        operator: None,
+                        session: Some(std::process::id()),
+                        signed_app: false,
+                        remote_operator: false,
+                    },
+                    request,
+                    &mut reader,
+                    shutdown.clone(),
+                )
+                .await;
+            assert_eq!(reply.error.unwrap().code, codes::NOT_A_PERSON);
+        }
     }
 
     #[cfg_attr(windows, allow(dead_code))]

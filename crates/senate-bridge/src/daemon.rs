@@ -3764,6 +3764,7 @@ impl Shared {
             Request::SecretaryWork { session, .. } => ("secretary_work", session),
             Request::SetChair { session, .. } => ("set_chair", session),
             Request::ChairDocket { session } => ("chair_docket", session),
+            Request::JointPropose { session, .. } => ("joint_propose", session),
             Request::ChairRoute { session, .. } => ("chair_route", session),
             Request::ChairCover { session, .. } => ("chair_cover", session),
             Request::SecretaryCover { session, .. } => ("secretary_cover", session),
@@ -3844,6 +3845,10 @@ impl Shared {
                 archived,
                 id,
             } => wrap(on_heap(|| self.on_archive_committee(committee, archived, id)).await),
+            Request::JointOpen { mandate } => wrap(on_heap(|| self.api.open_joint(&mandate)).await.map_err(server_error)),
+            Request::JointDissolve { name } => wrap(on_heap(|| self.api.dissolve_joint(&name)).await.map_err(server_error)),
+            Request::JointList { session } => wrap(on_heap(|| self.joint_list(&session)).await),
+            Request::JointPropose { session, mandate, reason } => wrap(on_heap(|| self.joint_propose(&session, mandate,reason)).await),
             Request::ArchivedCommittees => wrap(
                 self.api
                     .me()
@@ -5839,6 +5844,13 @@ impl Shared {
     /// Append, turning the server's `ambiguous_recipient` into an error that
     /// carries the candidates and tells the asker how to choose.
     async fn post(&self, event: NewEvent) -> Result<Posted, IpcError> {
+        self.post_receipt(event).await.map(|(posted, _)| posted)
+    }
+
+    async fn post_receipt(
+        &self,
+        event: NewEvent,
+    ) -> Result<(Posted, Option<senate_core::joint::JointProvenance>), IpcError> {
         approval_guard::check_person_author(
             event.from == self.person() || self.people().is_person_address(&event.from),
         )?;
@@ -5878,16 +5890,20 @@ impl Shared {
                 None,
             );
         }
-        Ok(Posted {
-            intended: senate_core::locator::intended(&r.event),
-            notes: self.recipient_notes(&r.event).await,
-            committee: r.event.committee,
-            seq: r.event.seq,
-            to: r.event.to,
-            thread: r.event.thread,
-            duplicate: r.duplicate,
-            unseen_escalation: None,
-        })
+        let joint = senate_core::joint::JointProvenance::of(&r.event);
+        Ok((
+            Posted {
+                intended: senate_core::locator::intended(&r.event),
+                notes: self.recipient_notes(&r.event).await,
+                committee: r.event.committee,
+                seq: r.event.seq,
+                to: r.event.to,
+                thread: r.event.thread,
+                duplicate: r.duplicate,
+                unseen_escalation: None,
+            },
+            joint,
+        ))
     }
 
     /// The agents a message just sent is for that have no session open, so

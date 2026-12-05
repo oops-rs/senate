@@ -113,7 +113,8 @@ pub const PRESIDING_TOOLS: [&str; 12] = [
 ];
 
 /// Tools requiring the chair of the calling session's committee.
-pub const CHAIR_TOOLS: [&str; 4] = [
+pub const CHAIR_TOOLS: [&str; 5] = [
+    "joint_propose",
     "chair_docket",
     "chair_route",
     "chair_cover",
@@ -744,6 +745,21 @@ const CONFERENCE_RSVP_DESC: &str = "Respond to a conference invitation as an inv
 const CONFERENCE_POST_DESC: &str = "Post a discussion message inside an `in_session` conference room (`conf-<ulid>`). Subject to deterministic anti-loop `FloorState`: a human post opens a new round (`<= 1` turn per seated agent), while agent `@mention` pushes consume the single round hop budget (`agent_hops_remaining`) until the human speaks again.";
 const CONFERENCE_READ_DESC: &str = "List conferences you participate in (when `id` is omitted) or read full conference seat status, `FloorState`, report, and isolated room events for one `conference_id` (`conf-<ulid>`). Non-participants and unrelated delegates are strictly refused.";
 const CONFERENCE_ADJOURN_DESC: &str = "Adjourn an active conference, locking its room stream read-only (`409 Conflict` on further posts) and publishing a structured `ConferenceReport` (`summary`, `decisions`, `action_items`) back to every participating chair's committee, linked threads, and ephemeral delegates.";
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct JointProposalParams {
+    pub name: String,
+    pub committees: Vec<String>,
+    /// execute (default) or discuss / 执行或讨论。
+    pub scope: Option<String>,
+    /// chairs (default) or all / 主席或全体成员。
+    pub participants: Option<String>,
+    /// Positive duration, e.g. 7d (default) / 正时长，默认 7d。
+    pub ttl: Option<String>,
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -3423,6 +3439,82 @@ impl SenateMcp {
         Ok(render_checkpoint(&reply, push, self.locale))
     }
 
+    #[tool(
+        name = "joint_propose",
+        description = "Propose a standing cross-committee mandate to the human Speaker. Include your own committee, at least one other committee and the reason for the authorization. Only a person can activate the proposal."
+    )]
+    async fn joint_propose(
+        &self,
+        Parameters(p): Parameters<JointProposalParams>,
+    ) -> Result<String, String> {
+        let name = CommitteeId::new(p.name).map_err(|e| e.to_string())?;
+        let committees = p
+            .committees
+            .into_iter()
+            .map(CommitteeId::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mandate = crate::joint::mandate(
+            name,
+            committees,
+            p.scope.as_deref().unwrap_or("execute"),
+            p.participants.as_deref().unwrap_or("chairs"),
+            Some(p.ttl.as_deref().unwrap_or("7d")),
+            self.locale,
+        )?;
+        let posted: crate::ipc::Posted = self
+            .call(&Request::JointPropose {
+                session: self.selector.clone(),
+                mandate,
+                reason: p.reason,
+            })
+            .await
+            .map_err(|e| describe(e, self.locale))?;
+        Ok(self.locale.pick(
+            format!(
+                "联席授权提案已送至 Speaker：{}#{}。",
+                posted.committee, posted.seq
+            ),
+            format!(
+                "Joint mandate proposal sent to the Speaker at {}#{}.",
+                posted.committee, posted.seq
+            ),
+        ))
+    }
+
+    #[tool(
+        name = "joint_list",
+        description = "List active standing mandates for your seat on this committee. Each entry shows the participating committees, authorized scope, eligible senders, expiry and human authorizer."
+    )]
+    async fn joint_list(&self) -> Result<String, String> {
+        if self.selector == SessionSelector::default() {
+            return Err(self
+                .locale
+                .pick("请先加入委员会会话。", "Join a committee session first.")
+                .to_owned());
+        }
+        let rows: Vec<senate_core::joint::JointInfo> = self
+            .call(&Request::JointList {
+                session: self.selector.clone(),
+            })
+            .await
+            .map_err(|e| describe(e, self.locale))?;
+        if rows.is_empty() {
+            return Ok(self
+                .locale
+                .pick(
+                    "当前席位没有生效的联席授权。",
+                    "No active joint mandates for this seat.",
+                )
+                .into());
+        }
+        Ok(rows
+            .iter()
+            .map(|row| crate::joint::describe(row, self.locale))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
     #[tool(name = "conference_convene", description = CONFERENCE_CONVENE_DESC)]
     async fn conference_convene(
         &self,
@@ -3803,16 +3895,22 @@ pub fn render_sent(reply: &SendReply, kind: SayKind, locale: Locale) -> String {
         };
     }
     if let Some(target) = reply.intended.as_ref()
-        && target.address() == &Address::Chair
         && posted.to.is_empty()
     {
         let target = target.in_text();
+        let provenance = reply
+            .joint
+            .as_ref()
+            .map(|j| format!(" ({})", j.badge(locale)))
+            .unwrap_or_default();
         return match locale {
             Locale::Zh => {
-                format!("你的{what}已直达 {target}。回复会回到 {c} 的 thread {seq}{again}。")
+                format!(
+                    "你的{what}已直达 {target}{provenance}。回复会回到 {c} 的 thread {seq}{again}。"
+                )
             }
             Locale::En => format!(
-                "Sent your {what} directly to {target}. Replies return to thread {seq} on {c}{again}."
+                "Sent your {what} directly to {target}{provenance}. Replies return to thread {seq} on {c}{again}."
             ),
         };
     }
@@ -4020,6 +4118,8 @@ fn role_description(
         return Some("按 query 搜索委员会记忆，默认当前委员会。all_committees 查询所有未归档委员会，committees 限定范围。每条结果标明来源。all 包含已替换或删除的记忆，limit 限制条数（默认 10，最多 50）。".into());
     }
     let review_help = match name {
+        "joint_propose" if locale == Locale::Zh => return Some("本委员会主席可向 Speaker 提议联席授权。请提供成员委员会、权限范围、有效期及理由，由 Speaker 本人确认。".to_owned()),
+        "joint_list" => return Some(locale.pick("查看当前席位可参与的有效联席委员会，包括成员、权限范围和有效期。",description.as_deref()?).to_owned()),
         "conference_convene" => Some(locale.pick("可用 sla_secs 或 deadline 指定签署截止时间，origin 为召集委员会。", "Set sla_secs or deadline for sign-off. Origin identifies the convening committee.")),
         "conference_read" => Some(locale.pick("signoffs 列出各席位的当前立场及逾期状态。", "The signoffs table lists each seat's current stance and overdue status.")),
         "conference_adjourn" => Some(locale.pick("record_decision 将含签署明细的决策或提议写入召集委员会记忆。", "Set record_decision to publish the decision or proposal and sign-off ledger to the origin committee's Memory.")),
@@ -4715,6 +4815,8 @@ mod tests {
                 "escalate",
                 "inbox",
                 "join",
+                "joint_list",
+                "joint_propose",
                 "launch_profiles",
                 "memory_search",
                 "open_committee",

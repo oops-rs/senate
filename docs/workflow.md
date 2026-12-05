@@ -204,6 +204,22 @@ Asked to carry work across projects, it opens one committee per project with `op
 
 ## Archiving Committees
 
+### Joint committees (联席委员会)
+
+A joint committee is a standing mandate between two or more open committees in the same Senate. Each committee keeps its own log. The human Speaker can open a mandate through the machine daemon and later dissolve it.
+
+```sh
+senate committee joint open interface-review --committees senate,commons
+senate committee joint list
+senate committee joint dissolve interface-review
+```
+
+By default, each committee’s chair can send questions, notes and execution requests to a seat in another member committee for seven days. For example, a chair can use `ask(to="commons::chair", request=true, body="Verify the interface")`. Both logs identify the mandate and the person who authorized it. Replies to forwarded requests return to the originating thread.
+
+Use `--participants all` to include seated members, `--scope discuss` for questions and notes, and `--ttl 2d` or `--no-expiry` to change the lifetime. New messages follow ordinary routing as soon as the mandate expires or is dissolved. Existing direct chair discussions continue under the usual rules. Permission prompts, appointments, host configuration and human decisions retain their own authorization checks.
+
+Chairs can send a proposal with `joint_propose(name, committees, reason, scope?, participants?, ttl?)`. The Speaker’s docket shows the reason and exact activation command. Submitting or answering the proposal grants no authority. Senators can use `joint_list` to see active mandates for their seat.
+
 A committee that has served its purpose can be archived. Nothing is deleted: archiving is an event in the committee's own log, and unarchiving undoes it.
 
 ```sh
@@ -269,7 +285,7 @@ The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `
 
 | Group | Commands |
 | :--- | :--- |
-| `senate committee` | `list` (default) · `archive` · `unarchive` · `leave` · `where` · `memory` · `stats` |
+| `senate committee` | `list` (default) · `joint` · `archive` · `unarchive` · `leave` · `where` · `memory` · `stats` |
 | `senate thread` | `show <seq>` (also `thread <seq>`) · `take` · `close` · `conference` · `chat` |
 | `senate app` | `open` · `scene` (Unix) |
 | `senate session` | `list` · `start` · `watch` · `find` · `approve` · `stop` · `restore` · `pause` · `resume` · `replace` · `restart` · `authorize` · `history` · `show` · `rebind` · `prune` · `profiles` · `cleanup` · `acp` |

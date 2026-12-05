@@ -463,6 +463,8 @@ pub struct ExecutionAuthPayload {
 pub enum ExecutionAuthMode {
     /// Confirmed directly by the human principal via signed App / Touch ID.
     Direct,
+    /// Issued by the server under an active standing mandate.
+    Joint { name: CommitteeId },
     /// Issued by a Secretary holding an active execution proxy grant from the Speaker.
     SecretaryProxy { secretary: crate::SenatorName },
 }
@@ -507,6 +509,7 @@ impl ExecutionAuthPayload {
     pub fn mode_wire(&self) -> &'static str {
         match &self.mode {
             ExecutionAuthMode::Direct => "direct",
+            ExecutionAuthMode::Joint { .. } => "joint",
             ExecutionAuthMode::SecretaryProxy { .. } => "secretary_proxy",
         }
     }
@@ -515,6 +518,11 @@ impl ExecutionAuthPayload {
     pub fn badge(&self, locale: Locale) -> String {
         let who = Address::senior(&self.authorized_by).in_text();
         match &self.mode {
+            ExecutionAuthMode::Joint { name } => crate::joint::JointProvenance {
+                name: name.clone(),
+                authorized_by: Address::senior(&self.authorized_by),
+            }
+            .badge(locale),
             ExecutionAuthMode::Direct => match locale {
                 Locale::Zh => format!("经 {who} 授权执行"),
                 Locale::En => format!("authorized by {who}"),
@@ -820,6 +828,9 @@ pub mod meta {
     pub const DESK_PERSON: &str = "desk_person";
     /// Server-verified execution authorization for a forwarded request root;
     /// written only by the Speaker's office.
+    pub const JOINT: &str = "joint";
+    pub const JOINT_RECIPIENT: &str = "joint_recipient";
+    pub const JOINT_AUTHORIZER: &str = "joint_authorizer";
     pub const EXECUTION_AUTH: &str = "execution_auth";
     /// On a person's in-person desk act ([`DESK_PERSON`], with a direct
     /// [`EXECUTION_AUTH`] when it carries one) and its receipt: the desk

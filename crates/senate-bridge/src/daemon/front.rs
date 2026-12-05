@@ -1315,6 +1315,8 @@ macro_rules! request_selector {
             | Request::Terminal { session, .. }
             | Request::SetChair { session, .. }
             | Request::ConferenceConvene { session, .. }
+            | Request::JointPropose { session, .. }
+            | Request::JointList { session }
             | Request::ConferenceList { session, .. }
             | Request::ConferenceGet { session, .. }
             | Request::ConferenceRsvp { session, .. }
@@ -1368,6 +1370,8 @@ macro_rules! request_selector {
             | Request::HostedClaudeApproval { .. }
             | Request::AcpPermission { .. }
             | Request::OpenCommittee { .. }
+            | Request::JointOpen { .. }
+            | Request::JointDissolve { .. }
             | Request::ArchiveCommittee { .. }
             | Request::ArchivedCommittees
             | Request::FindSession { .. }

@@ -250,6 +250,18 @@ pub trait LogStore: Send + Sync + 'static {
             .map(|(_, value)| value))
     }
 
+    /// Insert a registry entry only if its key has never been claimed. Returns
+    /// false on conflict and preserves the first value, including under contention.
+    async fn insert_registry(
+        &self,
+        key: &str,
+        _value: serde_json::Value,
+    ) -> Result<bool, LogError> {
+        Err(LogError::Invalid(format!(
+            "this store cannot reserve registry key {key}"
+        )))
+    }
+
     /// Set (`Some`) or remove (`None`) one registry entry. The default
     /// refuses: it keeps nothing.
     async fn put_registry(

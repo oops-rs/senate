@@ -1073,6 +1073,37 @@ impl ApiClient {
         checked(resp).await
     }
 
+    pub async fn open_joint(
+        &self,
+        mandate: &senate_core::joint::JointMandate,
+    ) -> Result<senate_core::joint::JointInfo, ApiClientError> {
+        let resp = self
+            .authed(self.http.post(self.url("/v1/joints")).json(mandate))
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+    pub async fn dissolve_joint(
+        &self,
+        name: &CommitteeId,
+    ) -> Result<senate_core::joint::JointInfo, ApiClientError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/v1/joints/{name}/dissolve"))),
+            )
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+    pub async fn joints(&self) -> Result<Vec<senate_core::joint::JointInfo>, ApiClientError> {
+        let resp = self
+            .authed(self.http.get(self.url("/v1/joints")))
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     pub async fn convene_conference(
         &self,
         request: &senate_core::CreateConferenceRequest,
