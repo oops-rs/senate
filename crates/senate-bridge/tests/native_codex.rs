@@ -459,6 +459,12 @@ fn scenario() {
         println!("native_codex: SessionStart hook joined {THREAD} to refund-v2 as senator::{name}");
 
         // A read-only tool: served from inside the session's process tree…
+        call("whoami", json!({})).await;
+        let (text, error) = tool_result(&next().await);
+        assert!(!error, "{text}");
+        let identity: senate_bridge::ipc::SessionIdentity = serde_json::from_str(&text).unwrap();
+        assert_eq!(identity.caller.session_id, THREAD);
+        assert_eq!(identity.caller.senator, path(&name));
         call("inbox", json!({})).await;
         let (text, error) = tool_result(&next().await);
         assert!(!error, "inbox from the Codex session: {text}");

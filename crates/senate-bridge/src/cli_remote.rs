@@ -119,6 +119,26 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     let rt = super::runtime(false)?;
+    // The connecting client needs no local host service. Its process tree
+    // is checked here, and the target authorizes the proposed device.
+    if matches!(command, Command::Connect { .. }) {
+        rt.block_on(crate::daemon::approval_guard::check_host_process_tree(
+            locale,
+        ))?;
+    }
+    // Changes to this host's listener and authority store use its guard.
+    if matches!(command, Command::Enable { .. })
+        || (cfg!(windows)
+            && matches!(
+                command,
+                Command::Enroll { .. }
+                    | Command::Disable
+                    | Command::Pair { .. }
+                    | Command::Revoke { .. }
+            ))
+    {
+        super::require_host_operator()?;
+    }
     match command {
         Command::InstallHelper { artifact } => {
             if cfg!(windows) {

@@ -343,12 +343,12 @@ pub(super) fn run_card(args: CardCommand) -> anyhow::Result<()> {
     } else {
         CardTarget::Own
     };
+    let paths = Paths::from_env()?;
     let request = Request::SetCard {
-        session: super::session_from_env().unwrap_or_default(),
+        session: runtime(false)?.block_on(crate::ipc::caller_selector(&paths.socket()))?,
         target,
         document,
     };
-    let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     runtime(false)?.block_on(daemon_call::<()>(&paths, &request))?;
     println!("{}", locale.pick("资料卡已更新。", "Profile card updated."));

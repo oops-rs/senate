@@ -144,14 +144,27 @@ impl Shared {
     /// Ask `/v1/me` again (bounded), and record what it says. False when
     /// it did not answer: what was known stays.
     pub(crate) async fn refresh_me(&self) -> bool {
-        let Ok(Ok(me)) = tokio::time::timeout(ROLE_TIMEOUT, self.api.me()).await else {
-            return false;
-        };
+        self.verified_me().await.is_ok()
+    }
+
+    pub(super) async fn verified_me(&self) -> Result<api::Me, IpcError> {
+        let me = tokio::time::timeout(ROLE_TIMEOUT, self.api.me())
+            .await
+            .map_err(|_| {
+                IpcError::new(
+                    codes::SERVER,
+                    self.locale.pick(
+                        "未能及时核实 Senate 角色。",
+                        "Could not verify Senate roles in time.",
+                    ),
+                )
+            })?
+            .map_err(server_error)?;
         self.note_triaged(me.triaged);
         self.note_senate(&me);
         self.note_office(&me);
-        self.note_speaker(me.speaker);
-        true
+        self.note_speaker(me.speaker.clone());
+        Ok(me)
     }
 
     /// The Senate said its Speaker's office on a stream (`data`: the
@@ -177,10 +190,19 @@ impl Shared {
     /// How `agent`, one this machine runs, works the Speaker's desk, if it
     /// does. With a server that names no office, the older seat says.
     pub(crate) fn desk_role(&self, agent: &SenatorName) -> Option<DeskRole> {
+        self.desk_role_for(agent, self.office().as_ref(), self.speaker_seat().as_ref())
+    }
+
+    pub(super) fn desk_role_for(
+        &self,
+        agent: &SenatorName,
+        office: Option<&Office>,
+        speaker: Option<&senate_core::SpeakerSeat>,
+    ) -> Option<DeskRole> {
         if !self.seating().owns(agent) {
             return None;
         }
-        match self.office() {
+        match office {
             Some(office) => {
                 if office.speaker_here() == Some(agent) && office.works_desk(agent) {
                     Some(DeskRole::Speaker)
@@ -190,8 +212,7 @@ impl Shared {
                     None
                 }
             }
-            None => self
-                .speaker_seat()
+            None => speaker
                 .filter(|seat| seat.senator() == Some(agent))
                 .map(|_| DeskRole::Speaker),
         }
@@ -495,13 +516,33 @@ impl Shared {
     }
 
     /// The session's committee, refused unless its agent chairs it.
+    pub(super) async fn verified_chair(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Option<SenatorName>, IpcError> {
+        let info = tokio::time::timeout(ROLE_TIMEOUT, self.api.chair(committee))
+            .await
+            .map_err(|_| {
+                IpcError::new(
+                    codes::SERVER,
+                    self.locale.pick(
+                        "未能及时核实委员会主席。",
+                        "Could not verify the committee chair in time.",
+                    ),
+                )
+            })?
+            .map_err(server_error)?;
+        self.note_chair(&info);
+        Ok(info.chair)
+    }
+
     async fn chairing(
         &self,
         selector: &SessionSelector,
     ) -> Result<(Session, CommitteeId), IpcError> {
         let session = self.resolve(selector)?;
         let committee = self.bound(&session)?;
-        let chair = self.current_chair(&committee).await;
+        let chair = self.verified_chair(&committee).await?;
         if chair.as_ref() != Some(&session.agent) {
             return Err(IpcError::new(
                 codes::NOT_CHAIRING,
@@ -1651,8 +1692,23 @@ impl Shared {
         if intended.is_some() {
             to = vec![Address::Speaker];
         } else if kind != SayKind::Note {
-            routing::check_ask_recipients(&to, &self.people(), self.locale)
-                .map_err(IpcError::bad_request)?;
+            // Validate a question to the chair against the actual holder, while
+            // keeping the role address in the log for handover and delivery.
+            if to.contains(&Address::Chair)
+                && let Some(holder) = self.verified_chair(&committee).await?
+            {
+                let recipients = to
+                    .iter()
+                    .map(|address| match address {
+                        Address::Chair => Address::senator(&holder),
+                        other => other.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                routing::check_ask_recipients(&recipients, &self.people(), self.locale)
+            } else {
+                routing::check_ask_recipients(&to, &self.people(), self.locale)
+            }
+            .map_err(IpcError::bad_request)?;
         }
         let me = Address::senator(&session.agent);
         if to.contains(&me) {
@@ -1936,23 +1992,23 @@ pub(crate) mod roles_text {
         let chair = chair.map(mention);
         match (locale, chair) {
             (Locale::Zh, Some(c)) => format!(
-                "{me} 不是委员会 `{committee}` 的主席（chair），{c} 才是；这个会话没有主席工具。\
+                "{me} 不是委员会 `{committee}` 的主席（chair），{c} 才是；这个会话不能使用主席工具。\
                  主席工具（chair_docket、chair_route、chair_cover、chair_escalate）用来处理\
                  等待主席的事项，只归主席使用；要找主席，用 ask 发给 `chair`。"
             ),
             (Locale::Zh, None) => format!(
-                "{me} 不是委员会 `{committee}` 的主席（chair）；这个会话没有主席工具。\
+                "{me} 不是委员会 `{committee}` 的主席（chair）；这个会话不能使用主席工具。\
                  主席工具（chair_docket、chair_route、chair_cover、chair_escalate）用来处理\
                  等待主席的事项，只归主席使用；要找主席，用 ask 发给 `chair`。"
             ),
             (Locale::En, Some(c)) => format!(
                 "{me} does not chair the committee `{committee}`: the chair of `{committee}` is \
-                 {c}, so this session has no chair tools. The chair tools (chair_docket, \
+                 {c}, so this session cannot use the chair tools. The chair tools (chair_docket, \
                  chair_route, chair_cover, chair_escalate) work what awaits the chair and are the \
                  chair's alone; to reach the chair, ask `chair`."
             ),
             (Locale::En, None) => format!(
-                "{me} does not chair the committee `{committee}`, so this session has no chair \
+                "{me} does not chair the committee `{committee}`, so this session cannot use the chair \
                  tools. The chair tools (chair_docket, chair_route, chair_cover, chair_escalate) \
                  work what awaits the chair and are the chair's alone; to reach the chair, ask \
                  `chair`."

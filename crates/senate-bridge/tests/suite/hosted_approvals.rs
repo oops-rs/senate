@@ -2280,6 +2280,269 @@ async fn session_approve_is_refused_inside_a_hosted_sessions_process_tree() {
     h.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_agy_whoami_uses_the_root_conversation_and_process_owner() {
+    let (mut h, project) = fixture(true, Locale::En).await;
+    let conversation = "3f2b8c1e-6d4a-4e7b-9c0d-1a2b3c4d5e6f";
+    let program = common::agy_fixture(h.dir.path(), conversation);
+    let script = std::fs::read_to_string(&program).unwrap();
+    let (registration, _) = script.split_once("while IFS= read").unwrap();
+    std::fs::write(
+        &program,
+        format!("{registration}\nmkfifo .rpc\n{BIN:?} mcp --runtime agy < .rpc > .result\n"),
+    )
+    .unwrap();
+    std::fs::write(h.paths.config(), format!("[agy]\nbin = {program:?}\n")).unwrap();
+    start(&mut h).await;
+    let (launch, terminal) = Terminal::spawn(&h, project.clone(), HostedRuntime::Agy).await;
+    let mut input = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(project.join(".rpc"))
+        .await
+        .unwrap();
+    for frame in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agy","version":"test"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami","arguments":{},"_meta":{"antigravity.google/root_conversation_id":conversation}}}),
+    ] {
+        input
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let reply = eventually("agy MCP identity", WAIT, || {
+        std::fs::read_to_string(project.join(".result"))
+            .ok()?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|reply| reply["id"] == 2)
+    })
+    .await;
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let identity: ipc::SessionIdentity =
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(identity.caller.senator, launch.senator);
+    assert_eq!(identity.caller.session_id, launch.session_id);
+    assert_eq!(identity.caller.committee, Some(committee()));
+    terminal.stop();
+    h.stop().await;
+}
+
+/// The same CLI child gains chair authority only for the duration of its appointment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_cli_uses_verified_identity_and_live_roles() {
+    let (mut h, project) = fixture(true, Locale::En).await;
+    let worker = project.join("worker");
+    std::fs::create_dir(&worker).unwrap();
+    std::fs::write(
+        h.dir.path().join("tui"),
+        format!(
+            r#"#!/bin/sh
+{RECORD_HOSTED_ARGV}
+if [ -d worker ]; then
+  export CLAUDE_CODE_SESSION_ID=unrelated-session
+  run() {{
+    name=$1
+    shift
+    {BIN:?} "$@" > ".$name.out" 2> ".$name.err"
+    echo "$?" > ".$name.status"
+  }}
+  while [ ! -f .member ]; do sleep 0.05; done
+  run alias senator alias reviewer
+  run duty senator duty "Verify releases"
+  run me senator me --json
+  mkfifo .mcp-in || exit 1
+  CLAUDE_CODE_SESSION_ID="$(cat .session)" {BIN:?} mcp < .mcp-in > .mcp-out &
+  exec 3>.mcp-in
+  cat .initialize >&3
+  cat .inspect-member >&3
+  run ask ask --json chair "Which release?"
+  run request ask --work chair-test "Please check"
+  run note ask --note chair-test "Review in progress"
+  run reply reply --json "$(cat .root)" "Release checked"
+  run thread thread "$(cat .root)"
+  run inbox inbox
+  run member-spawn spawn claude --dir worker --alias helper
+  run member-stop session stop reviewer
+  run impersonate thread chat send --committee refund-v2 --as-person alice "hello"
+  touch .member-done
+  while [ ! -f .chair ]; do sleep 0.05; done
+  run chair-me senator me --json
+  cat .inspect-chair >&3
+  run chair-outside spawn claude --dir worker --committee elsewhere
+  run chair-appoint spawn claude --dir worker --chair
+  run chair-secretary spawn claude --dir worker --secretary
+  run chair-spawn spawn claude --dir worker --alias helper
+  run chair-stop session stop helper
+  touch .chair-done
+  while [ ! -f .desk ]; do sleep 0.05; done
+  run desk-me senator me --json
+  cat .inspect-desk >&3
+  run desk-list desk
+  run desk-chair spawn claude --chair --dir worker --alias delegate
+  run desk-stop session stop delegate
+  run desk-secretary spawn claude --dir worker --secretary
+  touch .desk-done
+fi
+while IFS= read -r line; do :; done
+"#
+        ),
+    )
+    .unwrap();
+    start(&mut h).await;
+    let (launch, terminal) = Terminal::spawn(&h, project.clone(), HostedRuntime::Claude).await;
+    let root = h.server.append(
+        senate_core::NewEvent::new(
+            committee(),
+            senate_core::Kind::Question,
+            Address::senior(&h.config.person),
+            "What was checked?",
+        )
+        .to(Address::senator(&launch.senator)),
+    );
+    std::fs::write(project.join(".root"), root.seq.to_string()).unwrap();
+    std::fs::write(project.join(".session"), &launch.session_id).unwrap();
+    let other = ipc::request::<ipc::SessionIdentity>(
+        &h.socket(),
+        &Request::Whoami {
+            session: ipc::SessionSelector {
+                session_id: Some(launch.session_id.clone()),
+                claude_pid: None,
+            },
+        },
+        WAIT,
+        WAIT,
+    )
+    .await;
+    assert!(
+        matches!(other, Err(ipc::ClientError::Remote(e)) if e.message.contains("no verified authority"))
+    );
+    std::fs::write(project.join(".initialize"), format!("{}\n{}\n", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"test"}}}), json!({"jsonrpc":"2.0","method":"notifications/initialized"}))).unwrap();
+    for (stage, id) in [("member", 2), ("chair", 3), ("desk", 4)] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"whoami","arguments":{}}});
+        std::fs::write(
+            project.join(format!(".inspect-{stage}")),
+            format!("{request}\n"),
+        )
+        .unwrap();
+    }
+    let mcp_identity = |id: u64| {
+        let output = project.join(".mcp-out");
+        async move {
+            let response = eventually("MCP identity response", WAIT, || {
+                std::fs::read_to_string(&output)
+                    .ok()?
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .find(|reply| reply["id"] == id)
+            })
+            .await;
+            serde_json::from_str::<ipc::SessionIdentity>(
+                response["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let stage = |name: &'static str| {
+        let project = project.clone();
+        async move {
+            std::fs::write(project.join(format!(".{name}")), "").unwrap();
+            eventually(name, std::time::Duration::from_secs(45), || {
+                project.join(format!(".{name}-done")).exists().then_some(())
+            })
+            .await;
+        }
+    };
+    let check = |name: &str, success: bool| {
+        let read =
+            |suffix| std::fs::read_to_string(project.join(format!(".{name}.{suffix}"))).unwrap();
+        assert_eq!(
+            read("status").trim() == "0",
+            success,
+            "{name}: {}",
+            read("err")
+        );
+        if success { read("out") } else { read("err") }
+    };
+    stage("member").await;
+    for cmd in [
+        "alias", "duty", "ask", "request", "note", "reply", "inbox", "thread",
+    ] {
+        check(cmd, true);
+    }
+    let me: ipc::SessionIdentity = serde_json::from_str(&check("me", true)).unwrap();
+    assert_eq!(me, mcp_identity(2).await);
+    assert_eq!(me.caller.senator, launch.senator);
+    assert_eq!(me.caller.session_id, launch.session_id);
+    assert_eq!(me.caller.committee, Some(committee()));
+    assert!(me.member && me.chairs.is_empty() && me.desk.is_none());
+    assert_eq!(me.alias, Some(path("reviewer")));
+    assert_eq!(me.duty.as_deref(), Some("Verify releases"));
+    for (body, kind) in [
+        ("Which release?", senate_core::Kind::Question),
+        ("Please check", senate_core::Kind::Request),
+        ("Review in progress", senate_core::Kind::Note),
+        ("Release checked", senate_core::Kind::Answer),
+    ] {
+        assert!(h.server.events("refund-v2").iter().any(|e| e.body == body
+            && e.kind == kind
+            && e.from == Address::senator(&launch.senator)));
+    }
+    for cmd in ["member-spawn", "member-stop", "impersonate"] {
+        check(cmd, false);
+    }
+    h.server.state.inner.lock().unwrap().chair = Some((launch.senator.clone(), true));
+    stage("chair").await;
+    let me: ipc::SessionIdentity = serde_json::from_str(&check("chair-me", true)).unwrap();
+    assert_eq!(me, mcp_identity(3).await);
+    assert!(me.chairs.contains(&committee()));
+    for cmd in ["chair-outside", "chair-appoint", "chair-secretary"] {
+        check(cmd, false);
+    }
+    check("chair-spawn", true);
+    check("chair-stop", true);
+    assert!(
+        h.server
+            .events("refund-v2")
+            .iter()
+            .any(|e| e.from == Address::senator(&launch.senator)
+                && e.body.contains("stopped the hosted terminal"))
+    );
+
+    {
+        let mut inner = h.server.state.inner.lock().unwrap();
+        inner.chair = None;
+        inner
+            .roster
+            .name_speaker(Some(path("alice").into()))
+            .unwrap();
+        inner
+            .roster
+            .set_secretaries(path("alice"), vec![launch.senator.clone()])
+            .unwrap();
+    }
+    stage("desk").await;
+    let me: ipc::SessionIdentity = serde_json::from_str(&check("desk-me", true)).unwrap();
+    assert!(me.chairs.is_empty());
+    assert_eq!(me, mcp_identity(4).await);
+    assert_eq!(me.desk, Some(ipc::DeskRole::Secretary));
+    check("desk-list", true);
+    check("desk-chair", true);
+    check("desk-stop", true);
+    assert!(
+        h.server
+            .events("refund-v2")
+            .iter()
+            .any(|e| e.from == Address::Speaker
+                && e.meta.get(senate_core::meta::ACTED_BY) == Some(&json!(launch.senator))
+                && e.body.contains("stopped the hosted terminal"))
+    );
+
+    check("desk-secretary", false);
+    terminal.stop();
+    h.stop().await;
+}
+
 /// A Claude notice opened after the person had already answered by typing
 /// (the Notification came late) and whose own result never came is settled
 /// when the session's turn ends, and not by a parallel tool's result.

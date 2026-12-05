@@ -988,10 +988,11 @@ fn mcp_binary_speaks_stdio_and_reports_a_missing_daemon() {
     assert_eq!(init["serverInfo"]["name"], "senate");
     rpc(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let tools = rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
-    // The everyday tools and secretary tools. The presiding
-    // and chair tools are listed only for a session that holds those roles.
+    // Discovery works even before registration or a daemon connection.
     let tools = tools["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 28);
+    for name in ["whoami", "chair_docket", "speaker_docket", "spawn"] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
     assert!(tools.iter().any(|tool| tool["name"] == "card"));
     assert!(tools.iter().any(|tool| tool["name"] == "terminal"));
     assert!(tools.iter().any(|tool| tool["name"] == "thread"));
@@ -1246,15 +1247,58 @@ fn canonical_paths_and_compatibility_names_share_the_command_parser() {
     assert!(String::from_utf8_lossy(&help.stdout).contains("日常操作"));
 }
 
+/// Run the test daemon in its own process. A setup CLI that descends from
+/// senated is an operator-guard negative case, even in a disposable home.
+#[tokio::test]
+#[ignore = "subprocess of the setup integration test"]
+async fn setup_service_daemon_fixture() {
+    use senate_bridge::daemon::{DaemonOptions, start_with_host_binary};
+    let Ok(url) = std::env::var("SENATE_FIXTURE_SERVER") else {
+        return;
+    };
+    let paths = senate_bridge::Paths::from_env().unwrap();
+    let config = senate_bridge::BridgeConfig::new(&url, "tok-alice", "alice".parse().unwrap());
+    let handle = start_with_host_binary(
+        DaemonOptions {
+            paths: paths.clone(),
+            config,
+            timing: common::fast_timing(),
+            desktop: None,
+        },
+        BIN.into(),
+    )
+    .await
+    .unwrap();
+    std::fs::write(paths.home().join("ready"), "").unwrap();
+    tokio::task::spawn_blocking(|| {
+        let _ = std::io::stdin().read_line(&mut String::new());
+    })
+    .await
+    .unwrap();
+    handle.shutdown().await;
+}
+
 /// Doctor talks to a real fixture IPC listener. The only service manager on
 /// the child's PATH logs calls under its temporary home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirmed_setup_can_be_repeated_without_reinstalling_a_running_service() {
     use senate_bridge::service;
 
-    let mut h = Harness::new().await;
-    h.start().await;
-    // The fixture daemon already has its own in-memory config.
+    let h = Harness::new().await;
+    let mut process = tokio::process::Command::new(std::env::current_exe().unwrap());
+    senate_bridge::testenv::isolate_async(&mut process, h.dir.path());
+    let mut daemon = process
+        .args(["--exact", "cli::setup_service_daemon_fixture", "--ignored"])
+        .env("SENATE_HOME", h.paths.home())
+        .env("SENATE_FIXTURE_SERVER", &h.server.url)
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    common::eventually("the separate daemon is ready", common::WAIT, || {
+        h.paths.home().join("ready").exists().then_some(())
+    })
+    .await;
     std::fs::remove_file(h.paths.config()).unwrap();
     let home = h.dir.path();
     let bin = home.join("bin");
@@ -1341,7 +1385,8 @@ esac"#,
             .all(|call| call.starts_with("print ") || call.starts_with("--user show ")),
         "{calls}"
     );
-    h.stop().await;
+    drop(daemon.stdin.take());
+    assert!(daemon.wait().await.unwrap().success());
 }
 
 #[test]

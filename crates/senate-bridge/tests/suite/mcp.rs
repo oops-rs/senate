@@ -29,8 +29,6 @@ struct McpClient {
     lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
     writer: WriteHalf<DuplexStream>,
     next_id: u64,
-    /// `notifications/tools/list_changed` read so far.
-    list_changes: usize,
 }
 
 impl McpClient {
@@ -73,25 +71,17 @@ impl McpClient {
     ) -> Self {
         let (client, server) = tokio::io::duplex(1 << 20);
         tokio::spawn(async move {
-            // As `senate mcp` serves: the server, and beside it what tells
-            // the client when the session's tools change.
             let mcp = SenateMcp::new(daemon_socket, selector)
                 .with_locale(locale)
-                .with_pins(senate_bridge::mcp::Pins {
-                    runtime,
-                    ..Default::default()
-                });
-            let running = mcp.clone().serve(server).await.unwrap();
-            let roles = tokio::spawn(mcp.follow_roles(running.peer().clone()));
+                .with_runtime(runtime);
+            let running = mcp.serve(server).await.unwrap();
             let _ = running.waiting().await;
-            roles.abort();
         });
         let (r, w) = tokio::io::split(client);
         let mut c = Self {
             lines: BufReader::new(r).lines(),
             writer: w,
             next_id: 1,
-            list_changes: 0,
         };
         let init = c
             .request(
@@ -104,10 +94,7 @@ impl McpClient {
             )
             .await;
         assert_eq!(init["serverInfo"]["name"], "senate");
-        assert_eq!(
-            init["capabilities"]["tools"]["listChanged"], true,
-            "the tools change with what the session's agent is"
-        );
+        assert_ne!(init["capabilities"]["tools"]["listChanged"], true);
         assert!(
             init["instructions"]
                 .as_str()
@@ -132,21 +119,15 @@ impl McpClient {
         tokio::spawn(async move {
             let mcp = SenateMcp::new(daemon_socket, selector)
                 .with_locale(Locale::En)
-                .with_pins(senate_bridge::mcp::Pins {
-                    runtime,
-                    ..Default::default()
-                });
-            let running = mcp.clone().serve(server).await.unwrap();
-            let roles = tokio::spawn(mcp.follow_roles(running.peer().clone()));
+                .with_runtime(runtime);
+            let running = mcp.serve(server).await.unwrap();
             let _ = running.waiting().await;
-            roles.abort();
         });
         let (r, w) = tokio::io::split(client);
         let mut c = Self {
             lines: BufReader::new(r).lines(),
             writer: w,
             next_id: 1,
-            list_changes: 0,
         };
         let discover = c
             .request(
@@ -190,25 +171,6 @@ impl McpClient {
             let v: Value = serde_json::from_str(&line).unwrap();
             if v.get("id") == Some(&json!(id)) {
                 return v;
-            }
-            if v["method"] == "notifications/tools/list_changed" {
-                self.list_changes += 1;
-            }
-        }
-    }
-
-    /// Wait for the server to say the tool list changed.
-    async fn list_changed(&mut self) {
-        loop {
-            let line = tokio::time::timeout(WAIT, self.lines.next_line())
-                .await
-                .expect("the tool list to be said changed in time")
-                .unwrap()
-                .expect("MCP stream open");
-            let v: Value = serde_json::from_str(&line).unwrap();
-            if v["method"] == "notifications/tools/list_changed" {
-                self.list_changes += 1;
-                return;
             }
         }
     }
@@ -363,7 +325,12 @@ async fn chair_discovers_and_spawns_a_profile_with_existing_role_checks() {
         denied[field] = value;
         let (error, message) = chair.call("spawn", denied).await;
         assert!(
-            error && message.contains("only the Speaker's office"),
+            error
+                && message.contains(if field == "secretary" {
+                    "Only a person may appoint"
+                } else {
+                    "only the Speaker's office"
+                }),
             "{message}"
         );
     }
@@ -663,39 +630,43 @@ async fn ask_answer_and_catch_up_end_to_end() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        [
-            "answer",
-            "ask",
-            "card",
-            "catch_up",
-            "checkpoint",
-            "conference_adjourn",
-            "conference_convene",
-            "conference_post",
-            "conference_read",
-            "conference_rsvp",
-            "duty",
-            "escalate",
-            "inbox",
-            "join",
-            "launch_profiles",
-            "memory_search",
-            "parent_context",
-            "post",
-            "propose_decision",
-            "receipt",
-            "search",
-            "secretary",
-            "secretary_cover",
-            "secretary_work",
-            "status",
-            "take",
-            "terminal",
-            "thread"
-        ]
-    );
+    let mut expected = [
+        "answer",
+        "ask",
+        "card",
+        "catch_up",
+        "checkpoint",
+        "conference_adjourn",
+        "conference_convene",
+        "conference_post",
+        "conference_read",
+        "conference_rsvp",
+        "duty",
+        "escalate",
+        "inbox",
+        "join",
+        "launch_profiles",
+        "memory_search",
+        "parent_context",
+        "post",
+        "propose_decision",
+        "receipt",
+        "search",
+        "secretary",
+        "secretary_cover",
+        "secretary_work",
+        "status",
+        "take",
+        "terminal",
+        "thread",
+        "whoami",
+        "spawn",
+    ]
+    .to_vec();
+    expected.extend(senate_bridge::mcp::CHAIR_TOOLS);
+    expected.extend(senate_bridge::mcp::PRESIDING_TOOLS);
+    expected.sort_unstable();
+    assert_eq!(names, expected);
     let tool = |name: &str| {
         tools["tools"]
             .as_array()
@@ -1914,72 +1885,28 @@ async fn tool_results_follow_the_locale() {
     );
 }
 
-/// A client lists the tools once. When the session's agent is put on the
-/// Speaker's desk under a running session, the server says the list
-/// changed and the next listing has the presiding tools; the same when it
-/// is taken off. A session whose agent stays what it was is told nothing.
+/// Claude can use a newly granted role on its existing connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_session_whose_role_changes_is_told_its_tools_changed() {
+async fn claude_role_changes_take_effect_without_relisting() {
     let mut h = Harness::new().await;
+    h.server.set_speaker("codex");
+    h.server.state.inner.lock().unwrap().chair = Some((path("codex"), true));
     h.start().await;
+    let mut claude = McpClient::start(h.socket(), selector("c1")).await;
+    let listed = claude.tool_names().await;
+    assert!(listed.iter().any(|tool| tool == "whoami"));
+    assert!(listed.iter().any(|tool| tool == "speaker_docket"));
     let wd = h.workdir("a", Some("refund-v2"));
     h.hook(HookKind::SessionStart, "c1", &wd, None)
         .await
         .unwrap();
-    let mut env = h.env_for("x1", None);
-    env.agent = Some("codex".into());
-    h.hook_with(HookKind::SessionStart, "x1", &wd, &env)
-        .await
-        .unwrap();
-    let presiding = |listed: &[String]| {
-        senate_bridge::mcp::PRESIDING_TOOLS
-            .iter()
-            .filter(|tool| listed.iter().any(|n| n == *tool))
-            .count()
-    };
-    let mut claude = McpClient::start(h.socket(), selector("c1")).await;
-    let mut codex = McpClient::start(h.socket(), selector("x1")).await;
-    assert_eq!(presiding(&claude.tool_names().await), 0);
-    assert_eq!(presiding(&codex.tool_names().await), 0);
-
-    // claude is named the Speaker, and the daemon hears of it (asked for
-    // its status it asks the Senate again; a Senate that says its office on
-    // the stream needs no asking).
-    let learn = || async {
-        ipc::request::<Value>(
-            &h.socket(),
-            &Request::Status,
-            Duration::from_secs(1),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap()
-    };
-    h.server.set_speaker("claude");
-    learn().await;
-    claude.list_changed().await;
-    assert_eq!(
-        presiding(&claude.tool_names().await),
-        senate_bridge::mcp::PRESIDING_TOOLS.len()
-    );
-    // codex is what it was: its session is told nothing.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(presiding(&codex.tool_names().await), 0);
-    assert_eq!(codex.list_changes, 0);
-
-    // codex is named instead: claude's session loses the tools, codex's
-    // gets them, and each is told once.
-    h.server.set_speaker("codex");
-    learn().await;
-    claude.list_changed().await;
-    codex.list_changed().await;
-    assert_eq!(presiding(&claude.tool_names().await), 0);
-    assert_eq!(
-        presiding(&codex.tool_names().await),
-        senate_bridge::mcp::PRESIDING_TOOLS.len()
-    );
+    assert!(claude.call("speaker_docket", json!({})).await.0);
+    for (speaker, denied) in [("claude", false), ("codex", true)] {
+        h.server.set_speaker(speaker);
+        let (err, text) = claude.call("speaker_docket", json!({})).await;
+        assert_eq!(err, denied, "{text}");
+    }
 }
-
 /// Codex lists tools once and never again, so a Codex session is given
 /// every role's tools from the start, each led by the role it needs; a call
 /// without the role is refused, naming who holds it.
@@ -2047,12 +1974,14 @@ async fn a_codex_session_lists_every_role_tool_and_is_refused_by_role() {
     );
     assert!(text.contains("To reach the desk, ask `speaker`"), "{text}");
 
-    // Any other client is given only the tools of the roles it holds.
+    // A Claude client discovers the same catalog and annotations.
     let mut claude = McpClient::start(h.socket(), selector("x1")).await;
-    let listed = claude.tool_names().await;
-    for tool in senate_bridge::mcp::CHAIR_TOOLS {
-        assert!(!listed.iter().any(|n| n == tool), "{tool} in {listed:?}");
-    }
+    assert_eq!(
+        claude.request("tools/list", json!({})).await["tools"]
+            .as_array()
+            .unwrap(),
+        tools
+    );
 }
 
 /// The presiding tools are the presiding session's alone: listed for the
@@ -2106,7 +2035,7 @@ async fn only_the_presiding_session_is_given_the_presiding_tools() {
     let listed = names(&codex.request("tools/list", json!({})).await);
     assert!(listed.iter().any(|n| n == "ask"));
     for tool in senate_bridge::mcp::PRESIDING_TOOLS {
-        assert!(!listed.iter().any(|n| n == tool), "{tool} in {listed:?}");
+        assert!(listed.iter().any(|n| n == tool), "{tool} in {listed:?}");
     }
     let (err, text) = codex
         .call(
@@ -2140,16 +2069,8 @@ async fn only_the_presiding_session_is_given_the_presiding_tools() {
     };
     assert_eq!(e.code, "not_presiding");
 
-    // An unregistered session cannot acquire a role from the shared harness name or pin.
-    let fresh = SenateMcp::new(h.socket(), selector("not-yet"));
-    assert!(!fresh.presides().await);
-    let pinned =
-        SenateMcp::new(h.socket(), selector("not-yet")).with_pins(senate_bridge::mcp::Pins {
-            runtime: Runtime::Claude,
-            env: Some("codex".into()),
-            file: None,
-        });
-    assert!(!pinned.presides().await);
+    let mut fresh = McpClient::start(h.socket(), selector("not-yet")).await;
+    assert!(fresh.call("whoami", json!({})).await.0);
     h.stop().await;
 }
 
@@ -2602,7 +2523,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
         );
     }
 
-    // 3. Non-Codex MCP 2026-07-28 client keeps role-filtered tool lists.
+    // 3. Non-Codex MCP 2026-07-28 client sees the same role-annotated catalog.
     let mut non_codex_ordinary = McpClient::start_discover(
         h.socket(),
         selector("ordinary-fresh"),
@@ -2621,10 +2542,10 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
-    for forbidden in ["speaker_docket", "speaker_forward", "spawn", "chair_docket"] {
+    for expected in ["speaker_docket", "speaker_forward", "spawn", "chair_docket"] {
         assert!(
-            !ordinary_names.iter().any(|n| n == forbidden),
-            "ordinary non-Codex client got {forbidden}: {ordinary_names:?}"
+            ordinary_names.iter().any(|n| n == expected),
+            "ordinary client missed {expected}: {ordinary_names:?}"
         );
     }
     let mut non_codex_secretary = McpClient::start_discover(
@@ -2651,7 +2572,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
             "secretary non-Codex client missed {expected}: {sec_names:?}"
         );
     }
-    assert!(!sec_names.iter().any(|n| n == "chair_docket"));
+    assert!(sec_names.iter().any(|n| n == "chair_docket"));
 
     // Queue a cross-committee implementation request on `office` meant for
     // `other::chair` (mirroring office#101).

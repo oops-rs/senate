@@ -17,7 +17,7 @@ use senate_core::{Address, CommitteeId, Locale, Name, SenatorName};
 use crate::ipc::Request;
 use crate::{BridgeConfig, Paths};
 
-use super::{committee_here, daemon_call, print_json, runtime, session_from_env};
+use super::{committee_here, daemon_call, print_json, runtime};
 
 #[derive(Args)]
 pub(super) struct Chat {
@@ -47,7 +47,7 @@ enum Action {
         group: Option<String>,
         /// Whom it is from: you (default), or any person on the roster. It
         /// shows as simulated by you.
-        #[arg(long = "as")]
+        #[arg(long = "as", alias = "as-person")]
         as_person: Option<Name>,
         /// Act for the Speaker's office.
         #[arg(long)]
@@ -101,7 +101,7 @@ pub(super) fn run(args: Chat) -> anyhow::Result<()> {
     let locale = BridgeConfig::locale_at(&paths.config());
     // Run inside a coding session, the command is that session's agent's:
     // the daemon names it, and the server refuses it.
-    let session = session_from_env().unwrap_or_default();
+    let session = runtime(false)?.block_on(crate::ipc::caller_selector(&paths.socket()))?;
     match args.action {
         Action::Send {
             text,

@@ -2,6 +2,12 @@
 
 Senate integrates with autonomous coding agents through the **Model Context Protocol (MCP)**, runtime lifecycle hooks, **Agent Client Protocol (ACP)**, and **A2A v1.0**.
 
+## Session identity and tool discovery
+
+Claude Code, Codex and Antigravity discover the full MCP tool catalog at startup. Chair and Speaker’s desk tools describe the role each call requires. A running session can use a newly granted role immediately and loses access when the role is revoked.
+
+Call `whoami` to inspect the registered session ID, senator, committee alias, duty, chair appointments and desk role. The daemon verifies that the calling process belongs to the registered session before returning its identity.
+
 ## Core Concepts & Addressing
 
 ### Hierarchy

@@ -3850,6 +3850,10 @@ impl Shared {
                 prompt,
                 model,
             } => {
+                if secretary && session != SessionSelector::default() {
+                    return Reply::err(IpcError::new(codes::NOT_A_PERSON, self.locale.pick(
+                        "只有人员可以任命办公桌秘书。", "Only a person may appoint a desk secretary.")));
+                }
                 let input = host_policy::SpawnInput {
                     runtime,
                     profile,
@@ -3956,8 +3960,9 @@ impl Shared {
                 reply
             }
             // The front serves these: they span Senates.
-            Request::Presides { .. }
-            | Request::DeskItem { .. }
+            Request::VerifyHostOperator => Reply::ok(&()),
+            Request::CallerSession | Request::Whoami { .. } | Request::Presides { .. }
+            | Request::DeskSessionItem { .. } | Request::DeskRespond { .. } | Request::DeskItem { .. }
             | Request::DeskDecide { .. }
             | Request::Docket { .. }
             | Request::Route { .. }
@@ -4832,7 +4837,7 @@ impl Shared {
         if context_event == HookEvent::SessionStart {
             // An MCP server spawned before SessionStart may have listed tools
             // before this session's pid/agent was recorded; wake follow_roles
-            // so it re-checks roles() and notifies the client if tools moved.
+            // so role-aware displays can refresh their view.
             self.publish(WatchEvent::Roles);
         }
         if before.as_ref().is_some_and(|b| b.agent != session.agent) {
@@ -7363,6 +7368,15 @@ impl Shared {
         mut request: senate_core::chat_sim::SimulateChat,
     ) -> Result<senate_core::chat_sim::SimulatedChat, IpcError> {
         let (session, committee) = self.session_and_committee(selector, committee)?;
+        if session.is_some() && request.as_person.is_some() {
+            return Err(IpcError::new(
+                codes::NOT_A_PERSON,
+                self.locale.pick(
+                    "会话不能以人员身份发言。",
+                    "A session cannot speak as a person.",
+                ),
+            ));
+        }
         request.by = Some(match session {
             Some(session) => session.agent,
             None => SenatorName::new(self.config.person.clone())
@@ -7944,15 +7958,17 @@ async fn serve_connection(
                                 )
                             });
                         }
+                        let role_proof = approval_guard::requires_role_proof(request);
                         if !approval_guard::request_effect(request).requires_operator()
                             && let Some(selector) = front::selector_mut(request)
                                 .filter(|selector| **selector != SessionSelector::default())
                         {
-                            return match shared.verify_selector_owner(
-                                session_peer,
-                                unproven,
-                                selector,
-                            ) {
+                            let verified = if role_proof {
+                                shared.verify_bound_selector(session_peer, unproven, selector)
+                            } else {
+                                shared.verify_selector_owner(session_peer, unproven, selector)
+                            };
+                            return match verified {
                                 Ok(session_id) => {
                                     *selector = SessionSelector {
                                         session_id: Some(session_id),
@@ -8214,6 +8230,8 @@ async fn serve_connection(
                         };
                         (reply, false)
                     }
+                    Ok(Request::CallerSession) => (wrap(shared.caller_session(session_peer)), false),
+                    Ok(Request::Whoami { session }) => (wrap(Box::pin(shared.whoami(session_peer, &session)).await), false),
                     Ok(Request::Sessions) => {
                         let person = shared
                         .refuse_agent_caller(person_peer, "Read session transcript titles from your own terminal or the Senate app")
@@ -8238,7 +8256,7 @@ async fn serve_connection(
                             Ok(()) => wrap(
                                 shared
                                     .primary()
-                                    .on_desk_decide(committee, seq, item_id, id, decision)
+                                    .on_desk_decide(committee, seq, item_id, id, decision, None)
                                     .await,
                             ),
                             Err(error) => Reply::err(error),

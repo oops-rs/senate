@@ -18,6 +18,7 @@
 
 use super::*;
 use crate::ipc::{DocketReply, NativeAuthorityDetails, PresidesReply, Presiding, SenateDocket};
+use futures::{StreamExt as _, TryStreamExt as _};
 
 /// What ties a legacy session to the run it had before the upgrade.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -215,12 +216,7 @@ impl Shared {
     /// [`Front::is_legacy`].
     pub(crate) fn is_legacy(&self, session: &Session) -> bool {
         let store = &self.store;
-        let Some(anchor) = store
-            .legacy_anchor(&session.session_id)
-            .ok()
-            .flatten()
-            .and_then(|anchor| serde_json::from_str::<LegacyAnchor>(&anchor).ok())
-        else {
+        let Some(anchor) = self.legacy_anchor(session) else {
             return false;
         };
         session.is_live()
@@ -233,6 +229,13 @@ impl Shared {
                 LegacyAnchor::Process(process) => process.live(),
                 LegacyAnchor::Unanchored => true,
             }
+    }
+    fn legacy_anchor(&self, session: &Session) -> Option<LegacyAnchor> {
+        self.store
+            .legacy_anchor(&session.session_id)
+            .ok()
+            .flatten()
+            .and_then(|anchor| serde_json::from_str(&anchor).ok())
     }
 }
 
@@ -260,42 +263,175 @@ impl Front {
         Ok(session.session_id)
     }
 
+    pub(super) fn verify_bound_selector(
+        &self,
+        peer: Option<u32>,
+        unproven: Option<u32>,
+        selector: &SessionSelector,
+    ) -> Result<String, IpcError> {
+        let (_, session) = self.locate_with_activity(selector, false).ok_or_else(|| {
+            IpcError::new(
+                codes::NO_SESSION,
+                self.primary()
+                    .locale
+                    .pick("未找到已注册的调用会话。", "No registered calling session."),
+            )
+        })?;
+        if self.owns_session(&session, peer, peer.or(unproven))? {
+            Ok(session.session_id)
+        } else {
+            Err(self.no_session_authority())
+        }
+    }
+
+    fn no_session_authority(&self) -> IpcError {
+        IpcError::bad_request(self.primary().locale.pick(
+            "调用进程无权使用此会话。",
+            "The caller has no verified authority for that session",
+        ))
+    }
+
     pub(super) fn verify_session_instance(
         &self,
         peer: Option<u32>,
         session: &Session,
     ) -> Result<(), IpcError> {
-        let no_owner =
-            || IpcError::bad_request("The caller has no verified authority for that session");
-        let peer = peer.ok_or_else(no_owner)?;
+        if self.owns_session(session, peer, None)? {
+            Ok(())
+        } else {
+            Err(self.no_session_authority())
+        }
+    }
+
+    fn owns_session(
+        &self,
+        session: &Session,
+        peer: Option<u32>,
+        legacy_peer: Option<u32>,
+    ) -> Result<bool, IpcError> {
         if !session.is_live() {
-            return Err(no_owner());
+            return Ok(false);
         }
         if Shared::is_companion(session) {
-            let live = self.senates.iter().any(|shared| {
-                lock(&shared.companion).as_ref().is_some_and(|running| {
-                    running.session_id == session.session_id
-                        && running
-                            .owner
-                            .as_ref()
-                            .is_some_and(|owner| owner.contains(peer, 64))
+            return Ok(peer.is_some_and(|pid| {
+                self.senates.iter().any(|s| {
+                    lock(&s.companion).as_ref().is_some_and(|running| {
+                        running.session_id == session.session_id
+                            && running
+                                .owner
+                                .as_ref()
+                                .is_some_and(|owner| owner.contains(pid, 64))
+                    })
                 })
-            });
-            return if live { Ok(()) } else { Err(no_owner()) };
+            }));
         }
         let owner = match self.hosted_actor(&session.session_id, session.runtime)? {
-            Some(owner) => owner,
+            Some(owner) => Some(owner),
             None => self
                 .primary()
                 .store
                 .verified_native_owner(&session.session_id)
-                .map_err(internal)?
-                .ok_or_else(no_owner)?,
+                .map_err(internal)?,
         };
-        if !owner.contains(peer, 64) {
-            return Err(no_owner());
+        if let Some(owner) = owner {
+            return Ok(peer.is_some_and(|pid| owner.contains(pid, 64)));
         }
-        Ok(())
+        // Only a runtime that still has no modern binding can use the exact
+        // native process instance captured during the legacy migration.
+        Ok(legacy_peer.is_some_and(|pid| matches!(self.primary().legacy_anchor(session),
+            Some(LegacyAnchor::Process(owner)) if session.claude_pid == Some(owner.pid) && owner.contains(pid, 64))))
+    }
+
+    pub(super) fn caller_session(
+        &self,
+        peer: Option<u32>,
+    ) -> Result<Option<ipc::CallerSession>, IpcError> {
+        let Some(pid) = peer else { return Ok(None) };
+        let mut found: Option<ipc::CallerSession> = None;
+        for shared in &self.senates {
+            for session in shared.store.live_sessions().map_err(internal)? {
+                if !self.owns_session(&session, Some(pid), None)? {
+                    continue;
+                }
+                if let Some(prior) = &found {
+                    if prior.session_id == session.session_id {
+                        continue;
+                    }
+                    return Err(IpcError::bad_request(shared.locale.pick(
+                        "多个会话共用此进程，无法确定调用者。",
+                        "Multiple live sessions share this process. The calling session is ambiguous.",
+                    )));
+                }
+                found = Some(Self::caller_info(&session));
+            }
+        }
+        Ok(found)
+    }
+
+    fn caller_info(session: &Session) -> ipc::CallerSession {
+        ipc::CallerSession {
+            session_id: session.session_id.clone(),
+            senator: session.agent.clone(),
+            committee: session.committee().cloned(),
+        }
+    }
+
+    pub(super) async fn whoami(
+        &self,
+        peer: Option<u32>,
+        selector: &SessionSelector,
+    ) -> Result<ipc::SessionIdentity, IpcError> {
+        let (shared, session) = self.locate_with_activity(selector, false).ok_or_else(|| {
+            IpcError::new(
+                codes::NO_SESSION,
+                self.primary()
+                    .locale
+                    .pick("未找到已注册的调用会话。", "No registered calling session."),
+            )
+        })?;
+        self.verify_session_instance(peer, &session)?;
+        let caller = Self::caller_info(&session);
+        let me = shared.verified_me().await?;
+        let desk = shared.desk_role_for(&session.agent, me.office.as_ref(), me.speaker.as_ref());
+        let chairs = futures::stream::iter(me.committees)
+            .map(|committee| {
+                let shared = &shared;
+                let senator = &session.agent;
+                async move {
+                    let chair = shared.verified_chair(&committee).await?;
+                    Ok::<_, IpcError>((chair.as_ref() == Some(senator)).then_some(committee))
+                }
+            })
+            .buffered(8)
+            .try_filter_map(|c| std::future::ready(Ok(c)))
+            .try_collect()
+            .await?;
+        let (member, alias, duty) = if let Some(c) = &caller.committee {
+            let (aliases, presence) =
+                tokio::try_join!(shared.api.aliases(), shared.api.presence(c))
+                    .map_err(server_error)?;
+            (
+                !shared.seat_is_unseated(c, &session.agent).await?,
+                aliases.alias_of(c, &session.agent).cloned(),
+                presence.duties.get(&session.agent).cloned().or_else(|| {
+                    presence
+                        .agents
+                        .iter()
+                        .find(|p| p.agent == session.agent)
+                        .and_then(|p| p.duty.clone())
+                }),
+            )
+        } else {
+            (false, None, None)
+        };
+        Ok(ipc::SessionIdentity {
+            member,
+            caller,
+            chairs,
+            desk,
+            alias,
+            duty,
+        })
     }
 
     fn native_runtime_path(&self, runtime: Runtime) -> Option<PathBuf> {
@@ -569,7 +705,7 @@ impl Front {
                 decision,
             } => wrap(
                 self.primary()
-                    .on_desk_decide(committee, seq, item_id, id, decision)
+                    .on_desk_decide(committee, seq, item_id, id, decision, None)
                     .await,
             ),
             Request::Status => {
@@ -603,8 +739,41 @@ impl Front {
             Request::Presides {
                 session, runtime, ..
             } => wrap(on_heap(|| self.on_presides(&session, runtime)).await),
+            Request::DeskSessionItem {
+                session,
+                committee,
+                seq,
+            } => match self.presiding(&session).await {
+                Ok((seat, actor)) => {
+                    wrap(on_heap(|| seat.on_desk_item(committee, seq, Some(&actor))).await)
+                }
+                Err(e) => Reply::err(e),
+            },
+            Request::DeskRespond {
+                session,
+                committee,
+                seq,
+                item_id,
+                id,
+                response,
+            } => match self.presiding(&session).await {
+                Ok((seat, actor)) => wrap(
+                    on_heap(|| {
+                        seat.on_desk_decide(
+                            committee,
+                            seq,
+                            item_id,
+                            id,
+                            response.into(),
+                            Some(&actor),
+                        )
+                    })
+                    .await,
+                ),
+                Err(e) => Reply::err(e),
+            },
             Request::DeskItem { committee, seq } => {
-                wrap(on_heap(|| self.primary().on_desk_item(committee, seq)).await)
+                wrap(on_heap(|| self.primary().on_desk_item(committee, seq, None)).await)
             }
             Request::Docket { session, committee } => {
                 wrap(on_heap(|| self.on_docket(&session, committee)).await)
@@ -616,7 +785,7 @@ impl Front {
                 to,
                 target_committee,
                 id,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => wrap(
                     on_heap(|| seat.on_route(&speaker, committee, seq, to, target_committee, id))
                         .await,
@@ -630,7 +799,7 @@ impl Front {
                 body,
                 agent,
                 id,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => wrap(
                     on_heap(|| seat.on_cover(&speaker, committee, thread, body, agent, id)).await,
                 ),
@@ -641,7 +810,7 @@ impl Front {
                 committee,
                 seq,
                 id,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => {
                     wrap(on_heap(|| seat.on_hold(&speaker, committee, seq, id)).await)
                 }
@@ -653,7 +822,7 @@ impl Front {
                 seq,
                 reason,
                 id,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => {
                     wrap(on_heap(|| seat.on_refer(&speaker, committee, seq, reason, id)).await)
                 }
@@ -664,7 +833,7 @@ impl Front {
                 committee,
                 senator,
                 alias,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => wrap(
                     on_heap(|| seat.on_speaker_alias(&speaker, committee, senator, alias)).await,
                 ),
@@ -675,7 +844,7 @@ impl Front {
                 committee,
                 senator,
                 id,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => {
                     wrap(on_heap(|| seat.on_speaker_unseat(&speaker, committee, senator, id)).await)
                 }
@@ -688,7 +857,7 @@ impl Front {
                 authorize,
                 note,
                 id,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => wrap(
                     on_heap(|| seat.on_forward(&speaker, committee, seq, authorize, note, id))
                         .await,
@@ -711,7 +880,7 @@ impl Front {
                 committee,
                 seq,
                 note,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => {
                     wrap(on_heap(|| seat.on_authorize(&speaker, committee, seq, note)).await)
                 }
@@ -723,7 +892,7 @@ impl Front {
                 seq,
                 reason,
                 id,
-            } => match self.presiding(&session) {
+            } => match self.presiding(&session).await {
                 Ok((seat, speaker)) => {
                     wrap(on_heap(|| seat.on_refuse(&speaker, committee, seq, reason, id)).await)
                 }
@@ -736,7 +905,7 @@ impl Front {
                 committee,
                 senator,
             } if session.session_id.is_some() || session.claude_pid.is_some() => {
-                match self.presiding(&session) {
+                match self.presiding(&session).await {
                     Ok((seat, actor)) => wrap(
                         on_heap(|| seat.on_set_chair(&session, committee, senator, Some(&actor)))
                             .await,
@@ -960,7 +1129,7 @@ impl Front {
 
     /// The presiding session behind `selector`: the Senate whose seat its
     /// agent holds, and that agent. Refused for any other session.
-    pub(super) fn presiding(
+    pub(super) async fn presiding(
         &self,
         selector: &SessionSelector,
     ) -> Result<(Arc<Shared>, SenatorName), IpcError> {
@@ -971,21 +1140,25 @@ impl Front {
                 IpcError::new(codes::NO_SESSION, "no registered session matches")
             }));
         };
-        match self.seat_of(&session.agent) {
-            Some(seat) => Ok((seat.clone(), session.agent)),
-            None => {
-                let desk: Vec<SenatorName> = self
-                    .senates
-                    .iter()
-                    .filter_map(|s| s.office())
-                    .flat_map(|office| office.agent_workers().cloned().collect::<Vec<_>>())
-                    .collect();
-                Err(IpcError::new(
-                    codes::NOT_PRESIDING,
-                    crate::preside::not_presiding(&session.agent, &desk, locale),
-                ))
+        let mut desk = Vec::new();
+        for seat in &self.senates {
+            let me = seat.verified_me().await?;
+            if seat
+                .desk_role_for(&session.agent, me.office.as_ref(), me.speaker.as_ref())
+                .is_some()
+            {
+                return Ok((seat.clone(), session.agent));
+            }
+            if let Some(office) = me.office {
+                desk.extend(office.agent_workers().cloned());
+            } else if let Some(worker) = me.speaker.and_then(|s| s.senator().cloned()) {
+                desk.push(worker);
             }
         }
+        Err(IpcError::new(
+            codes::NOT_PRESIDING,
+            crate::preside::not_presiding(&session.agent, &desk, locale),
+        ))
     }
 
     async fn on_presides(
@@ -1050,7 +1223,7 @@ impl Front {
     ) -> Result<DocketReply, IpcError> {
         let named = selector.session_id.is_some() || selector.claude_pid.is_some();
         if named {
-            let (seat, speaker) = self.presiding(selector)?;
+            let (seat, speaker) = self.presiding(selector).await?;
             return Ok(DocketReply {
                 speaker: Some(speaker),
                 senates: vec![seat.docket(committee).await?],
@@ -1123,6 +1296,9 @@ macro_rules! request_selector {
             | Request::ChatSend { session, .. }
             | Request::ChatThread { session, .. }
             | Request::Thread { session, .. }
+            | Request::DeskSessionItem { session, .. }
+            | Request::DeskRespond { session, .. }
+            | Request::Whoami { session }
             | Request::Presides { session, .. }
             | Request::Docket { session, .. }
             | Request::Route { session, .. }
@@ -1146,6 +1322,8 @@ macro_rules! request_selector {
             Request::RemoteControl { .. }
             | Request::ObserveAdmin { .. }
             | Request::DeskWorker { .. }
+            | Request::VerifyHostOperator
+            | Request::CallerSession
             | Request::ServerHealth
             | Request::Ping
             | Request::Status

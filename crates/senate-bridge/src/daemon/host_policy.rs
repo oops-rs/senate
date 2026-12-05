@@ -40,6 +40,10 @@ pub(super) fn unknown_committee(committee: &CommitteeId, locale: Locale) -> Stri
 }
 
 impl HostAuthority {
+    pub(super) fn desk_holder(&self) -> String {
+        role_holder(self.desk.as_ref(), self.locale)
+    }
+
     pub(super) fn check_target(
         &self,
         committee: &CommitteeId,
@@ -53,7 +57,10 @@ impl HostAuthority {
         {
             return Err(IpcError::new(
                 codes::NOT_PRESIDING,
-                "only the Speaker's office may start a chair or secretary, or manage a hosted senator in another committee",
+                self.locale.pick(
+                    format!("只有 Speaker 办公室（{}）可以任命主席或管理其他委员会的托管会话。", self.desk_holder()),
+                    format!("only the Speaker's office may start a chair or manage a hosted senator in another committee. Desk: {}.", self.desk_holder())
+                ),
             ));
         }
         if self.archived.contains(committee) {
@@ -129,10 +136,21 @@ pub(super) struct SpawnOrder {
     pub(super) model: HostedModel,
 }
 
-fn not_hosting() -> IpcError {
+fn role_holder(senator: Option<&SenatorName>, locale: Locale) -> String {
+    senator
+        .map(|s| Address::senator(s).in_text())
+        .unwrap_or_else(|| locale.pick("空缺", "vacant").into())
+}
+
+fn not_hosting(
+    locale: Locale,
+    chair: Option<&SenatorName>,
+    desk: Option<&SenatorName>,
+) -> IpcError {
+    let (chair, desk) = (role_holder(chair, locale), role_holder(desk, locale));
     IpcError::new(
         codes::NOT_CHAIRING,
-        "only the Speaker's office or this committee's chair may start, restore, or stop a hosted senator",
+        locale.pick(format!("只有 Speaker 办公室（{desk}）或本委员会主席（{chair}）可以启动、恢复或停止托管会话。"), format!("only the Speaker's office or this committee's chair may start, restore, or stop a hosted senator. Chair: {chair}. Desk: {desk}.")),
     )
 }
 
@@ -141,10 +159,7 @@ impl Shared {
         &self,
         selector: &SessionSelector,
     ) -> Result<HostAuthority, IpcError> {
-        let me = tokio::time::timeout(ROLE_TIMEOUT, self.api.me())
-            .await
-            .map_err(|_| IpcError::new(codes::SERVER, "could not verify Senate roles in time"))?
-            .map_err(server_error)?;
+        let me = self.verified_me().await?;
         let desk = me.office.as_ref().and_then(|o| o.desk_owner()).cloned();
         // The empty selector is the person's CLI. The MCP shim must supply
         // its session identity for every hosted-session action.
@@ -187,25 +202,19 @@ impl Shared {
                 locale: self.locale,
             });
         }
-        let committee = session.committee().ok_or_else(not_hosting)?;
-        let chair = tokio::time::timeout(ROLE_TIMEOUT, self.api.chair(committee))
-            .await
-            .map_err(|_| {
-                IpcError::new(
-                    codes::SERVER,
-                    "could not verify the committee chair in time",
-                )
-            })?
-            .map_err(server_error)?;
-        if chair.chair.as_ref() != Some(&session.agent) {
-            return Err(not_hosting());
+        let committee = session
+            .committee()
+            .ok_or_else(|| not_hosting(self.locale, None, desk.as_ref()))?;
+        let chair = self.verified_chair(committee).await?;
+        if chair.as_ref() != Some(&session.agent) {
+            return Err(not_hosting(self.locale, chair.as_ref(), desk.as_ref()));
         }
         Ok(HostAuthority {
             sender: Address::senator(&session.agent),
             acted_by: None,
             committee_scope: Some(committee.clone()),
             may_appoint: false,
-            desk: None,
+            desk,
             committees: me.committees,
             archived: me.archived,
             locale: self.locale,
@@ -576,7 +585,10 @@ impl Shared {
         force: bool,
     ) -> Result<StopReply, IpcError> {
         if force && (selector.session_id.is_some() || selector.claude_pid.is_some()) {
-            return Err(IpcError::bad_request("only the local CLI may force a stop"));
+            return Err(IpcError::bad_request(self.locale.pick(
+                "只有人员可以强制停止托管会话。",
+                "Only a person may force a hosted session to stop.",
+            )));
         }
         let auth = self.authorize_host_action(selector).await?;
         let target = self

@@ -128,7 +128,8 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
         Action::Worker { command } => return super::run_desk_worker(command),
         Action::Secretary(args) => return super::cli_secretary::run(args),
         Action::List { json } => {
-            let docket = rt.block_on(docket(&paths))?;
+            let session = rt.block_on(crate::ipc::caller_selector(&paths.socket()))?;
+            let docket = rt.block_on(docket(&paths, &session))?;
             if json {
                 return print_json(&docket);
             }
@@ -136,8 +137,9 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             return Ok(());
         }
         Action::Show { item, json } => {
-            let (committee, seq) = rt.block_on(resolve(&paths, &item))?;
-            let detail = rt.block_on(detail(&paths, &committee, seq))?;
+            let session = rt.block_on(crate::ipc::caller_selector(&paths.socket()))?;
+            let (committee, seq) = rt.block_on(resolve(&paths, &session, &item))?;
+            let detail = rt.block_on(detail(&paths, &session, &committee, seq))?;
             if json {
                 return print_json(&detail);
             }
@@ -173,10 +175,11 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                 .split_once('#')
                 .and_then(|(c, seq)| Some((CommitteeId::new(c).ok()?, Seq(seq.parse().ok()?))))
                 .ok_or_else(|| anyhow::anyhow!("name the request as `committee#seq`: {item:?}"))?;
+            let session = rt.block_on(crate::ipc::caller_selector(&paths.socket()))?;
             let reply: Authorized = rt.block_on(daemon_call(
                 &paths,
                 &Request::Authorize {
-                    session: SessionSelector::default(),
+                    session,
                     committee,
                     seq,
                     note,
@@ -234,8 +237,9 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
         ),
     };
     rt.block_on(async {
-        let (committee, seq) = resolve(&paths, &item).await?;
-        let detail = detail(&paths, &committee, seq).await?;
+        let session = crate::ipc::caller_selector(&paths.socket()).await?;
+        let (committee, seq) = resolve(&paths, &session, &item).await?;
+        let detail = detail(&paths, &session, &committee, seq).await?;
         if !detail.actions.contains(&wanted) {
             anyhow::bail!(
                 "{}",
@@ -247,27 +251,97 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                     .to_owned())
             );
         }
-        let outcome: DeskOutcome = daemon_call(
-            &paths,
-            &Request::DeskDecide {
-                committee: committee.clone(),
-                seq,
-                item_id: detail.item.id.clone(),
-                id: EventId::new(),
-                decision,
-            },
-        )
-        .await?;
+        let id = EventId::new();
+        let outcome = if session != SessionSelector::default() {
+            match decision {
+                DeskDecision::Forward | DeskDecision::ForwardAndAuthorize { .. } => {
+                    let authorize = matches!(decision, DeskDecision::ForwardAndAuthorize { .. });
+                    let note = if let DeskDecision::ForwardAndAuthorize { note } = decision {
+                        note
+                    } else {
+                        None
+                    };
+                    let forwarded: crate::ipc::Forwarded = daemon_call(
+                        &paths,
+                        &Request::Forward {
+                            session,
+                            committee: committee.clone(),
+                            seq,
+                            authorize,
+                            note,
+                            id: Some(id),
+                        },
+                    )
+                    .await?;
+                    DeskOutcome::Delivered {
+                        destination: forwarded.to.to_string(),
+                        committee: forwarded.posted.committee,
+                        seq: forwarded.posted.seq,
+                    }
+                }
+                DeskDecision::Refuse { reason } => {
+                    let posted: crate::ipc::Posted = daemon_call(
+                        &paths,
+                        &Request::Refuse {
+                            session,
+                            committee: committee.clone(),
+                            seq,
+                            reason,
+                            id: Some(id),
+                        },
+                    )
+                    .await?;
+                    DeskOutcome::Refused {
+                        destination: detail.destination.unwrap_or_default(),
+                        committee: posted.committee,
+                        seq: posted.seq,
+                    }
+                }
+                decision => {
+                    let response = match decision {
+                        DeskDecision::Answer { body } => crate::ipc::DeskResponse::Answer { body },
+                        DeskDecision::Close { reason } => {
+                            crate::ipc::DeskResponse::Close { reason }
+                        }
+                        _ => unreachable!(),
+                    };
+                    daemon_call(
+                        &paths,
+                        &Request::DeskRespond {
+                            session,
+                            committee: committee.clone(),
+                            seq,
+                            item_id: detail.item.id,
+                            id,
+                            response,
+                        },
+                    )
+                    .await?
+                }
+            }
+        } else {
+            daemon_call(
+                &paths,
+                &Request::DeskDecide {
+                    committee: committee.clone(),
+                    seq,
+                    item_id: detail.item.id,
+                    id,
+                    decision,
+                },
+            )
+            .await?
+        };
         println!("{}", render_outcome(&committee, seq, &outcome, locale));
         Ok(())
     })
 }
 
-async fn docket(paths: &Paths) -> anyhow::Result<DocketReply> {
+async fn docket(paths: &Paths, session: &SessionSelector) -> anyhow::Result<DocketReply> {
     daemon_call(
         paths,
         &Request::Docket {
-            session: SessionSelector::default(),
+            session: session.clone(),
             committee: None,
         },
     )
@@ -276,17 +350,21 @@ async fn docket(paths: &Paths) -> anyhow::Result<DocketReply> {
 
 async fn detail(
     paths: &Paths,
+    session: &SessionSelector,
     committee: &CommitteeId,
     seq: Seq,
 ) -> anyhow::Result<DeskItemDetail> {
-    daemon_call(
-        paths,
-        &Request::DeskItem {
-            committee: committee.clone(),
+    let committee = committee.clone();
+    let request = if session == &SessionSelector::default() {
+        Request::DeskItem { committee, seq }
+    } else {
+        Request::DeskSessionItem {
+            session: session.clone(),
+            committee,
             seq,
-        },
-    )
-    .await
+        }
+    };
+    daemon_call(paths, &request).await
 }
 
 /// Every item on the desk: committee, seq, and a short line about it.
@@ -300,7 +378,11 @@ fn open_items(docket: &DocketReply) -> Vec<(CommitteeId, &senate_core::DocketIte
 }
 
 /// `committee#seq`, or a seq alone that names one item on the desk.
-async fn resolve(paths: &Paths, item: &str) -> anyhow::Result<(CommitteeId, Seq)> {
+async fn resolve(
+    paths: &Paths,
+    session: &SessionSelector,
+    item: &str,
+) -> anyhow::Result<(CommitteeId, Seq)> {
     let item = item.trim().trim_start_matches('#');
     if let Some((committee, seq)) = item.split_once('#') {
         return Ok((
@@ -313,7 +395,7 @@ async fn resolve(paths: &Paths, item: &str) -> anyhow::Result<(CommitteeId, Seq)
     let seq: u64 = item.parse().map_err(|_| {
         anyhow::anyhow!("name an item as `committee#seq` (`senate desk` lists them): {item:?}")
     })?;
-    let docket = docket(paths).await?;
+    let docket = docket(paths, session).await?;
     let matching: Vec<CommitteeId> = open_items(&docket)
         .into_iter()
         .filter(|(_, i)| i.event.seq == Seq(seq))

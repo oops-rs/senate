@@ -247,7 +247,7 @@ async fn anyone_may_be_simulated_by_a_person_but_never_by_an_agent() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("is an agent"), "{refused}");
+    assert!(refused.contains("会话不能以人员身份发言"), "{refused}");
 
     // Bob is not the Speaker's office.
     let refused = bob

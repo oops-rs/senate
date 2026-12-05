@@ -32,6 +32,18 @@ pub(super) fn actor(me: &Me) -> Option<SenatorName> {
     }
 }
 
+fn desk_actor(me: &Me, worker: Option<&SenatorName>) -> Option<SenatorName> {
+    match worker {
+        Some(worker) => me
+            .office
+            .as_ref()?
+            .agent_workers()
+            .find(|w| *w == worker)
+            .cloned(),
+        None => actor(me),
+    }
+}
+
 fn origin_name(item: &Event) -> Option<String> {
     Origin::of(item).map(|origin| format!("{} #{}", origin.locator, origin.thread))
 }
@@ -100,6 +112,7 @@ impl Shared {
         &self,
         committee: CommitteeId,
         seq: Seq,
+        worker: Option<&SenatorName>,
     ) -> Result<DeskItemDetail, IpcError> {
         let item = self.fetch_event(&committee, seq).await?;
         let root = match item.thread {
@@ -110,14 +123,15 @@ impl Shared {
         let me = self.api.me().await.map_err(server_error)?;
         let destination = self.desk_destination(&item).await;
         let docket = self.docket_item(&committee, seq).await;
-        let blocked = if actor(&me).is_none() {
+        let actor = desk_actor(&me, worker);
+        let blocked = if actor.is_none() {
             Some(self.desk_no_authority().message)
         } else if let Err(error) = &destination {
             Some(error.message.clone())
         } else {
             docket.as_ref().err().map(|error| error.message.clone())
         };
-        let (actions, waits_on) = match (actor(&me), &docket) {
+        let (actions, waits_on) = match (actor, &docket) {
             (None, _) => (Vec::new(), Some(self.desk_no_authority().message)),
             // Not reachable now: say only that.
             (Some(_), Err(error)) if error.code != codes::BAD_REQUEST => {
@@ -193,10 +207,11 @@ impl Shared {
         item_id: EventId,
         id: EventId,
         decision: DeskDecision,
+        worker: Option<&SenatorName>,
     ) -> Result<DeskOutcome, IpcError> {
         let _guard = self.desk_decisions.lock().await;
         let me = self.api.me().await.map_err(server_error)?;
-        let actor = actor(&me).ok_or_else(|| self.desk_no_authority())?;
+        let actor = desk_actor(&me, worker).ok_or_else(|| self.desk_no_authority())?;
         let item = self.fetch_event(&committee, seq).await?;
         if item.id != item_id {
             return Err(IpcError::bad_request(self.locale.pick(
@@ -244,7 +259,14 @@ impl Shared {
                     .meta
                     .get(meta::DESK_PERSON)
                     .and_then(serde_json::Value::as_str)
-                    == Some(me.person.as_str())
+                    == worker.is_none().then_some(me.person.as_str())
+                && worker.is_none_or(|w| {
+                    existing
+                        .meta
+                        .get(meta::ACTED_BY)
+                        .and_then(serde_json::Value::as_str)
+                        == Some(w.as_str())
+                })
                 && matches
                 && let Some(outcome) = recorded
             {
@@ -266,9 +288,12 @@ impl Shared {
         })?;
         let asker = item.on_behalf_of.clone().unwrap_or(item.from.clone());
         let office = |event: NewEvent| {
-            event
-                .with_meta(meta::ACTED_BY, serde_json::json!(actor))
-                .with_meta(meta::DESK_PERSON, serde_json::json!(me.person))
+            let event = event.with_meta(meta::ACTED_BY, serde_json::json!(actor));
+            if worker.is_none() {
+                event.with_meta(meta::DESK_PERSON, serde_json::json!(me.person))
+            } else {
+                event
+            }
         };
         let source = |kind, body| {
             office(
@@ -291,7 +316,7 @@ impl Shared {
                 let posted = self
                     .post(source(Kind::Answer, body.to_owned()).with_meta(
                         meta::DESK_OUTCOME,
-                        serde_json::json!({"kind": "answered", "by": me.person, "committee": committee, "seq": 0}),
+                        serde_json::json!({"kind": "answered", "by": worker.map_or(&me.person, SenatorName::name), "committee": committee, "seq": 0}),
                     ))
                     .await?;
                 Ok(DeskOutcome::Answered {
@@ -316,7 +341,7 @@ impl Shared {
                 )
                 .with_meta(
                     meta::DESK_OUTCOME,
-                    serde_json::json!({"kind": "closed", "by": me.person, "reason": reason, "committee": committee, "seq": 0}),
+                    serde_json::json!({"kind": "closed", "by": worker.map_or(&me.person, SenatorName::name), "reason": reason, "committee": committee, "seq": 0}),
                 );
                 let posted = self.post(event).await?;
                 Ok(DeskOutcome::Closed {

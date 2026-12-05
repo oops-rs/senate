@@ -53,8 +53,14 @@ impl Shared {
             return Err(IpcError::new(
                 codes::NOT_PRESIDING,
                 self.locale.pick(
-                    "只有为 Speaker 的 desk 工作的会话可以开设委员会。",
-                    "only a session working the Speaker's desk may open a committee",
+                    format!(
+                        "只有为 Speaker 的 desk 工作的会话可以开设委员会。办公桌：{}。",
+                        auth.desk_holder()
+                    ),
+                    format!(
+                        "only a session working the Speaker's desk may open a committee. Desk: {}.",
+                        auth.desk_holder()
+                    ),
                 ),
             ));
         }

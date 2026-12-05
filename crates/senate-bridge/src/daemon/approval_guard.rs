@@ -148,7 +148,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
     match request {
         Request::Take { .. } | Request::MemoryEdit { .. } | Request::Say { .. } => PersonWrite,
 
-        Request::OpenCommittee { .. }
+        Request::VerifyHostOperator
+        | Request::OpenCommittee { .. }
         | Request::Seen { .. }
         | Request::Watch { .. }
         | Request::Attach { .. }
@@ -366,6 +367,10 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Escalate { .. }
         | Request::ChatThread { .. }
         | Request::Inbox { .. }
+        | Request::Whoami { .. }
+        | Request::DeskSessionItem { .. }
+        | Request::DeskRespond { .. }
+        | Request::CallerSession
         | Request::Presides { .. }
         | Request::DeskItem { .. }
         | Request::Docket { .. }
@@ -431,7 +436,8 @@ fn routine_operator_action(request: &Request) -> bool {
     // desk-worker admin exercise the actual caller check in disposable fixtures too.
     if matches!(
         request,
-        Request::ObserveAdmin { .. }
+        Request::VerifyHostOperator
+            | Request::ObserveAdmin { .. }
             | Request::DeskWorker { .. }
             | Request::SetCard { .. }
             | Request::SessionForget { .. }
@@ -465,6 +471,9 @@ fn routine_operator_action(request: &Request) -> bool {
 /// for any other request.
 pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
     Some(match request {
+        Request::VerifyHostOperator => {
+            "Manage the host service or configuration from your own terminal"
+        }
         Request::SetCard { session, .. } if session == &SessionSelector::default() => {
             "Use the `card` MCP tool for your own seat or ask the person to manage profile cards from their own terminal or the Senate app"
         }
@@ -585,6 +594,35 @@ pub(crate) fn operator_only(request: &Request) -> bool {
         | Request::Docket { session, .. } => session == &SessionSelector::default(),
         _ => false,
     }
+}
+
+/// A role-bearing request must prove the live session instance, even if an
+/// old registration remains eligible for ordinary legacy session reads.
+pub(super) fn requires_role_proof(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Spawn { .. }
+            | Request::Restore { .. }
+            | Request::Stop { .. }
+            | Request::DeskOpenCommittee { .. }
+            | Request::SpeakerAlias { .. }
+            | Request::SpeakerUnseat { .. }
+            | Request::Docket { .. }
+            | Request::Route { .. }
+            | Request::Cover { .. }
+            | Request::Hold { .. }
+            | Request::Refer { .. }
+            | Request::Forward { .. }
+            | Request::Authorize { .. }
+            | Request::Refuse { .. }
+            | Request::SetChair { .. }
+            | Request::ChairDocket { .. }
+            | Request::ChairRoute { .. }
+            | Request::ChairCover { .. }
+            | Request::ChairEscalate { .. }
+            | Request::DeskSessionItem { .. }
+            | Request::DeskRespond { .. }
+    )
 }
 
 /// Every explicit session selector carries the authority of its runtime,
@@ -1173,7 +1211,7 @@ impl Front {
             } => (session, committee, *seq, note, false),
             _ => return self.dispatch(request).await,
         };
-        let (seat, secretary) = match self.presiding(session) {
+        let (seat, secretary) = match self.presiding(session).await {
             Ok(found) => found,
             Err(error) => return Reply::err(error),
         };
@@ -1540,6 +1578,32 @@ fn fd_refusal(peer: u32) -> IpcError {
 async fn process(pid: u32) -> Result<(u32, String), ProcessLookup> {
     let process = kernel_process::inspect(pid)?;
     Ok((process.parent_pid, process.name))
+}
+
+/// Bootstrap and repair must also work before a daemon is listening.
+pub(crate) async fn check_host_process_tree(locale: Locale) -> Result<(), IpcError> {
+    let refused = || {
+        IpcError::new(
+            codes::NOT_A_PERSON,
+            locale.pick(
+                "请从自己的终端管理主机服务或配置。",
+                "Manage the host service or configuration from your own terminal.",
+            ),
+        )
+    };
+    let chain = ancestry(std::process::id(), process)
+        .await
+        .map_err(|_| refused())?;
+    if runtime_owner_in_chain(&chain, &BTreeMap::new()).is_some()
+        || chain.iter().skip(1).any(|(_, name)| {
+            ["senate", "senated"]
+                .iter()
+                .any(|exe| kernel_process::matches_runtime_name(name, exe))
+        })
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// Find the first coding-session or runtime process in `chain`.

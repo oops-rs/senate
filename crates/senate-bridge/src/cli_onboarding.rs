@@ -126,6 +126,7 @@ pub(super) fn run(options: Options, output: Output) -> anyhow::Result<()> {
             return Ok(());
         }
     }
+    super::require_host_operator()?;
     let (spec, _) = service_spec()?;
     let senated =
         service::locate_senated(&exe, std::env::var_os("PATH").as_deref()).context(locale.pick(

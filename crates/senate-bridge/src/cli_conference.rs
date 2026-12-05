@@ -13,7 +13,7 @@ use senate_core::{
 use crate::ipc::Request;
 use crate::{BridgeConfig, Paths};
 
-use super::{daemon_call, print_json, runtime, session_from_env};
+use super::{daemon_call, print_json, runtime};
 
 #[derive(Args)]
 pub(super) struct Conference {
@@ -147,8 +147,8 @@ fn conference_state_label(state: ConferenceState, locale: Locale) -> &'static st
 pub(super) fn run(args: Conference) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
-    let session = session_from_env().unwrap_or_default();
     runtime(false)?.block_on(async move {
+        let session = crate::ipc::caller_selector(&paths.socket()).await?;
         match args.action {
             Action::Convene {
                 topic,

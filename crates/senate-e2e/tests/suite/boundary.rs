@@ -899,14 +899,14 @@ async fn a_chair_set_for_the_committee_picks_for_senator_any() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn chair_handover_notifies_both_sessions_and_changes_their_tools() {
+async fn chair_handover_notifies_both_sessions_and_keeps_the_catalog_stable() {
     use senate_bridge::mcp::{CHAIR_TOOLS, SenateMcp};
     use senate_core::{ChairPayload, ChairSource, Seq};
 
-    async fn has_chair_tools(mcp: &SenateMcp, expected: bool) {
-        let tools = mcp.tools().await;
+    fn has_chair_tools(mcp: &SenateMcp) {
+        let tools = mcp.tools();
         for name in CHAIR_TOOLS {
-            assert_eq!(tools.iter().any(|tool| tool.name == name), expected);
+            assert!(tools.iter().any(|tool| tool.name == name));
         }
     }
 
@@ -951,8 +951,8 @@ async fn chair_handover_notifies_both_sessions_and_changes_their_tools() {
 
         let outgoing_mcp = SenateMcp::new(desk.paths.socket(), Laptop::session("outgoing"));
         let incoming_mcp = SenateMcp::new(desk.paths.socket(), Laptop::session("incoming"));
-        has_chair_tools(&outgoing_mcp, true).await;
-        has_chair_tools(&incoming_mcp, false).await;
+        has_chair_tools(&outgoing_mcp);
+        has_chair_tools(&incoming_mcp);
 
         let info: senate_core::api::ChairInfo = desk
             .ipc(Request::SetChair {
@@ -988,8 +988,8 @@ async fn chair_handover_notifies_both_sessions_and_changes_their_tools() {
                 .iter()
                 .any(|chair| { chair.committee == info.committee && chair.chair == info.chair })
         );
-        has_chair_tools(&outgoing_mcp, false).await;
-        has_chair_tools(&incoming_mcp, true).await;
+        has_chair_tools(&outgoing_mcp);
+        has_chair_tools(&incoming_mcp);
         let old_role_call = desk
             .try_ipc::<serde_json::Value>(Request::ChairDocket {
                 session: Laptop::session("outgoing"),
@@ -1036,8 +1036,8 @@ async fn chair_handover_notifies_both_sessions_and_changes_their_tools() {
         let fallback = hub.chair(&committee()).await.unwrap();
         assert_eq!(fallback.chair, Some(path("claude")));
         assert_eq!(fallback.source, Some(ChairSource::FirstAgent));
-        has_chair_tools(&outgoing_mcp, true).await;
-        has_chair_tools(&incoming_mcp, false).await;
+        has_chair_tools(&outgoing_mcp);
+        has_chair_tools(&incoming_mcp);
         desk.stop().await;
     }
 }
@@ -1079,12 +1079,9 @@ async fn spawning_checks_scope_and_capacity_on_the_daemon() {
         .await
         .unwrap();
 
-    for (session, allowed) in [("chair", true), ("office", true), ("member", false)] {
+    for session in ["chair", "office", "member"] {
         let mcp = SenateMcp::new(desk.paths.socket(), Laptop::session(session));
-        assert_eq!(
-            mcp.tools().await.iter().any(|tool| tool.name == "spawn"),
-            allowed
-        );
+        assert!(mcp.tools().iter().any(|tool| tool.name == "spawn"));
     }
     let spawn = |session, committee, chair, secretary| Request::Spawn {
         attempt_id: None,
@@ -1146,24 +1143,24 @@ async fn spawning_checks_scope_and_capacity_on_the_daemon() {
             committee(),
             false,
             true,
-            codes::NOT_PRESIDING,
-            "start a chair or secretary",
+            codes::NOT_A_PERSON,
+            "Only a person may appoint",
         ),
         (
             "office",
             ledger(),
             false,
             true,
-            codes::BAD_REQUEST,
-            "hosted session limit (0)",
+            codes::NOT_A_PERSON,
+            "Only a person may appoint",
         ),
         (
             "office",
             ledger(),
             true,
             true,
-            codes::BAD_REQUEST,
-            "choose either chair or secretary",
+            codes::NOT_A_PERSON,
+            "Only a person may appoint",
         ),
     ] {
         let error = desk

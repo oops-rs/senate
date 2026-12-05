@@ -67,24 +67,24 @@ pub fn not_presiding(agent: &SenatorName, desk: &[SenatorName], locale: Locale) 
     match (locale, desk.is_empty()) {
         (Locale::Zh, false) => format!(
             "{me} 不在 Speaker 的办公桌工作（既不是 agent 担任的 Speaker，也不是 Speaker 的 \
-             secretary），所以这个会话没有主持工具。主持工具（speaker_*）用来代表 Speaker \
+             secretary），所以这个会话不能使用主持工具。主持工具（speaker_*）用来代表 Speaker \
              办公室处理办公桌上的事项；现在在办公桌工作的是 {desk}。要找办公桌，用 ask 发给 \
              `speaker`。"
         ),
         (Locale::Zh, true) => format!(
             "{me} 不在 Speaker 的办公桌工作（既不是 agent 担任的 Speaker，也不是 Speaker 的 \
-             secretary），所以这个会话没有主持工具。主持工具（speaker_*）用来代表 Speaker \
+             secretary），所以这个会话不能使用主持工具。主持工具（speaker_*）用来代表 Speaker \
              办公室处理办公桌上的事项；要找办公桌，用 ask 发给 `speaker`。"
         ),
         (Locale::En, false) => format!(
             "{me} does not work the Speaker's desk (it is neither an agent Speaker nor one of the \
-             Speaker's secretaries), so this session has no presiding tools. The presiding tools \
+             Speaker's secretaries), so this session cannot use the presiding tools. The presiding tools \
              (speaker_*) act for the Speaker's office on what is on its desk; the desk is worked \
              by {desk}. To reach the desk, ask `speaker`."
         ),
         (Locale::En, true) => format!(
             "{me} does not work the Speaker's desk (it is neither an agent Speaker nor one of the \
-             Speaker's secretaries), so this session has no presiding tools. The presiding tools \
+             Speaker's secretaries), so this session cannot use the presiding tools. The presiding tools \
              (speaker_*) act for the Speaker's office on what is on its desk. To reach the desk, \
              ask `speaker`."
         ),

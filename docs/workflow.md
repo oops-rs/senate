@@ -372,3 +372,9 @@ For servers, run `senated doctor --config senated.toml [--json] [--no-model]` to
 - **Colors:** Attached terminals supply fresh palette queries; headless sessions use the system palette.
 - **History & Search:** `senate session history` builds a rebuildable SQLite index in `$SENATE_HOME/history/session-search.sqlite` from runtime transcripts (source of truth). To rebuild it, stop the daemon, remove `history/session-search.sqlite` and its sidecars, and restart.
 - **Changing conversations inside a hosted terminal:** A verified Claude or agy context switch follows the new conversation while keeping the terminal's seat. For a legacy split agy registration, run `senate session rebind <old-senator-or-host-id> --to <new-senator>`. For hosted Codex (shared app-server), exit the terminal and run `senate session restore` to return to the registered thread.
+
+## Using the CLI from a hosted session
+
+Run `senate senator me` or `senate committee where` to see which senator and committee the daemon recognizes for this shell. Both accept `--json` for the session ID and structured role data. `senate ask`, `ask --work`, `ask --note`, `reply`, `thread` and `inbox` use that senator’s identity. Use `senate senator alias`, `duty` and `card` for your seat, `senate terminal` for scratch terminals, and `senate thread conference` to participate in conferences.
+
+A committee chair can spawn members and stop or restore members on its own committee. A Speaker’s desk worker can manage hosted sessions across committees, appoint chairs and use `senate desk`. Execution authorizations follow the desk’s existing proxy or one-shot confirmation rules. Permission approvals, secretary appointments, Observe grant administration, desk worker credentials and host configuration changes require a person.

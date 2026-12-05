@@ -232,8 +232,7 @@ names the paired device. A watch still uses the device's read-only scope.
 An upgrade does not strand running sessions. At startup the daemon records
 each live session with no process binding (one started before bindings
 existed) as legacy, tied to its host or runtime process. It is served as
-0.12.3 served it, also for clients that attach no proof, until it restarts;
-status and doctor say how many. A rollback opens the same state database:
+0.12.3 served ordinary requests, including clients that attach no ticket, until it restarts. Role-bearing requests require a verified process binding or a socket peer within the exact native process instance captured at upgrade. Status and doctor report the number of legacy sessions. A rollback opens the same state database:
 the new tables are additions 0.12.3 ignores.
 
 Existing pre-ticket hosts keep their old sockets until they restart. The

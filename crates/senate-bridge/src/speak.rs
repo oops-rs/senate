@@ -430,6 +430,7 @@ pub struct Sent {
     pub locale: Locale,
     /// The person's own handle.
     pub me: Name,
+    session: SessionSelector,
     /// The committee is not the one this directory binds: the commands
     /// suggested name it with `--committee`.
     pub elsewhere: bool,
@@ -483,16 +484,46 @@ pub async fn send(
     to: &str,
     text: String,
 ) -> anyhow::Result<Sent> {
+    send_as(socket, None, committee, kind, to, text).await
+}
+
+pub(crate) async fn send_as(
+    socket: &Path,
+    caller: Option<&ipc::CallerSession>,
+    committee: CommitteeId,
+    kind: SayKind,
+    to: &str,
+    text: String,
+) -> anyhow::Result<Sent> {
     let (me, locale) = who(socket).await?;
+    let me = caller.map_or(me, |c| c.senator.name().clone());
     let wrote =
         parse_target(to, &Context { me: &me }).map_err(|e| anyhow::anyhow!(e.message(locale)))?;
     let (to, at) = match wrote.as_address() {
         Some(address) => (vec![address], None),
         None => (Vec::new(), Some(wrote.clone())),
     };
-    let posted: Posted = call(
-        socket,
-        &Request::Say {
+    let session = caller.map(|c| c.selector()).unwrap_or_default();
+    let request = if let Some(caller) = caller {
+        anyhow::ensure!(
+            caller.committee.as_ref() == Some(&committee),
+            "{}",
+            locale.pick(
+                "请在当前委员会发言，跨委员会请使用带委员会的收件人。",
+                "Send from your bound committee and qualify the recipient for another committee."
+            )
+        );
+        Request::Send {
+            session: session.clone(),
+            kind,
+            to,
+            at,
+            body: text,
+            refs: None,
+            id: Some(senate_core::EventId::new()),
+        }
+    } else {
+        Request::Say {
             session: SessionSelector::default(),
             committee: Some(committee),
             kind,
@@ -501,10 +532,11 @@ pub async fn send(
             body: text,
             thread: None,
             id: Some(senate_core::EventId::new()),
-        },
-    )
-    .await
-    .map_err(|e| refusal(e, locale))?;
+        }
+    };
+    let posted: Posted = call(socket, &request)
+        .await
+        .map_err(|e| refusal(e, locale))?;
     Ok(Sent {
         kind,
         wrote,
@@ -512,6 +544,7 @@ pub async fn send(
         locale,
         me,
         elsewhere: false,
+        session,
     })
 }
 
@@ -523,10 +556,29 @@ pub async fn reply(
     thread: Seq,
     text: String,
 ) -> anyhow::Result<(Posted, Locale)> {
+    reply_as(socket, None, committee, thread, text).await
+}
+
+pub(crate) async fn reply_as(
+    socket: &Path,
+    caller: Option<&ipc::CallerSession>,
+    committee: CommitteeId,
+    thread: Seq,
+    text: String,
+) -> anyhow::Result<(Posted, Locale)> {
     let pong: Pong = call(socket, &Request::Ping).await?;
-    let posted: Posted = call(
-        socket,
-        &Request::Say {
+    let request = if let Some(caller) = caller {
+        Request::Answer {
+            session: caller.selector(),
+            committee: Some(committee),
+            thread,
+            body: text,
+            agent: None,
+            as_person: false,
+            id: Some(senate_core::EventId::new()),
+        }
+    } else {
+        Request::Say {
             session: SessionSelector::default(),
             committee: Some(committee),
             kind: SayKind::Note,
@@ -535,10 +587,11 @@ pub async fn reply(
             body: text,
             thread: Some(thread),
             id: Some(senate_core::EventId::new()),
-        },
-    )
-    .await
-    .map_err(|e| refusal(e, pong.locale))?;
+        }
+    };
+    let posted: Posted = call(socket, &request)
+        .await
+        .map_err(|e| refusal(e, pong.locale))?;
     Ok((posted, pong.locale))
 }
 
@@ -548,15 +601,24 @@ pub async fn thread(
     committee: CommitteeId,
     thread: Seq,
 ) -> anyhow::Result<(ThreadReply, Locale)> {
+    thread_as(socket, None, committee, thread).await
+}
+
+pub(crate) async fn thread_as(
+    socket: &Path,
+    caller: Option<&ipc::CallerSession>,
+    committee: CommitteeId,
+    thread: Seq,
+) -> anyhow::Result<(ThreadReply, Locale)> {
     let pong: Pong = call(socket, &Request::Ping).await?;
     let reply: ThreadReply = call(
         socket,
         &Request::Thread {
-            session: SessionSelector::default(),
+            session: caller.map(|c| c.selector()).unwrap_or_default(),
             committee: Some(committee),
             thread,
             // Showing a thread is reading it.
-            mark_seen: true,
+            mark_seen: caller.is_none(),
         },
     )
     .await
@@ -612,7 +674,7 @@ pub async fn wait_answer(
         let reply: ThreadReply = call(
             socket,
             &Request::Thread {
-                session: SessionSelector::default(),
+                session: sent.session.clone(),
                 committee: Some(sent.posted.committee.clone()),
                 thread: sent.posted.seq,
                 mark_seen: false,
@@ -631,7 +693,9 @@ pub async fn wait_answer(
                 }
         });
         if let Some(event) = back {
-            mark_seen(socket, sent, &event).await;
+            if sent.session == SessionSelector::default() {
+                mark_seen(socket, sent, &event).await;
+            }
             return Ok(Some(event));
         }
         if tokio::time::Instant::now() >= deadline {
@@ -913,6 +977,7 @@ fn a_message_sent_to_another_committee_names_it_in_the_commands_it_suggests() {
         locale: Locale::En,
         me: Name::new("alice").unwrap(),
         elsewhere,
+        session: SessionSelector::default(),
     };
     let here = sent(false).render(false);
     assert!(

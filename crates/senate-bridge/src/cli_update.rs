@@ -50,9 +50,6 @@ struct Report<'a> {
 pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
     let target = Target::current(locale)?;
     let exe = std::env::current_exe().context("locating this binary")?;
-    if let Some(dir) = exe.parent() {
-        update::remove_aside(dir, target);
-    }
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
     let want = Want {
         version: args.version.clone(),
@@ -145,6 +142,10 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
         }
     }
 
+    super::require_host_operator()?;
+    if let Some(dir) = exe.parent() {
+        update::remove_aside(dir, target);
+    }
     let installed = rt.block_on(update::install(&plan, target, locale, &mut |line| {
         eprintln!("senate update: {line}");
     }))?;

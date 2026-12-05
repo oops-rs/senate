@@ -1366,6 +1366,12 @@ enum SessionCmd {
 
 #[derive(Subcommand)]
 enum SenatorCmd {
+    /// Inspect this session's verified identity and roles.
+    #[command(about = cli_help::locale().pick("查看当前会话的身份和角色。", "Show this session's verified identity and roles."))]
+    Me {
+        #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
+        json: bool,
+    },
     /// Seat an A2A v1.0 agent (HTTP/SSE) as a senator while this runs.
     ///
     /// Reads the agent's card, sits it on the committee under its own
@@ -2289,10 +2295,11 @@ async fn stop_sessions(
             )
         );
     }
+    let session = ipc::caller_selector(&paths.socket()).await?;
     let mut failed = 0;
     for row in &stop {
         let request = Request::Stop {
-            session: SessionSelector::default(),
+            session: session.clone(),
             senator: AliasName::bare(row.primary.clone()),
             force,
         };
@@ -3483,6 +3490,35 @@ async fn inbox(
     locale: Locale,
     verbose: bool,
 ) -> anyhow::Result<String> {
+    if let Some(caller) = ipc::caller_session(&paths.socket()).await? {
+        anyhow::ensure!(
+            !mark_read
+                && matches!(
+                    filter,
+                    person::InboxViewFilter::All | person::InboxViewFilter::Threads
+                ),
+            "{}",
+            locale.pick(
+                "会话收件箱只显示自己的 thread。",
+                "The session inbox shows your own threads."
+            )
+        );
+        let threads: InboxReply = daemon_call(
+            paths,
+            &Request::Inbox {
+                session: caller.selector(),
+                committee,
+                agent: None,
+                all,
+            },
+        )
+        .await?;
+        return Ok(person::render_inbox(
+            &threads,
+            locale,
+            crate::mcp::ShowAll::Flag,
+        ));
+    }
     let committee = committee_here(committee).await?;
     // The daemon's language, as every command that speaks as the person.
     let locale = match daemon_call::<ipc::Pong>(paths, &Request::Ping).await {
@@ -3739,9 +3775,11 @@ fn speak_new(
     let paths = Paths::from_env()?;
     let text = message_text(text)?;
     runtime(false)?.block_on(async {
+        let caller = ipc::caller_session(&paths.socket()).await?;
+        let committee = committee.or_else(|| caller.as_ref()?.committee.clone());
         let (committee, elsewhere) = committee_for(&paths, committee, &to, cli_locale()).await?;
         let socket = paths.socket();
-        let mut sent = speak::send(&socket, committee, kind, &to, text).await?;
+        let mut sent = speak::send_as(&socket, caller.as_ref(), committee, kind, &to, text).await?;
         sent.elsewhere = elsewhere;
         let aliases = if !json && !output.verbose {
             daemon_call::<KnownAliases>(&paths, &Request::Aliases)
@@ -4003,7 +4041,43 @@ async fn service_readiness_requires_a_pong_before_the_deadline() {
     drop(listener);
 }
 
+fn require_host_operator() -> anyhow::Result<()> {
+    let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
+    runtime(false)?.block_on(async {
+        // A selectable socket cannot vouch for a mutation of the host OS.
+        crate::daemon::approval_guard::check_host_process_tree(locale).await?;
+        match ipc::request::<()>(
+            &paths.socket(),
+            &Request::VerifyHostOperator,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Err(ipc::ClientError::Connect { source, .. })
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                // Bootstrapping before the daemon listens uses the local check above.
+            }
+            result => result?,
+        }
+        Ok(())
+    })
+}
+
 fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result<()> {
+    if !matches!(
+        command,
+        ServiceCmd::Status
+            | ServiceCmd::Install { yes: false, .. }
+            | ServiceCmd::Uninstall { yes: false }
+    ) {
+        require_host_operator()?;
+    }
     let (spec, locale) = service_spec()?;
     match command {
         ServiceCmd::Install { yes, senated, app } => {
@@ -4188,8 +4262,12 @@ fn run_thread(command: ThreadCmd, output: Output) -> anyhow::Result<()> {
         }) => {
             let paths = Paths::from_env()?;
             runtime(false)?.block_on(async {
-                let committee = committee_here(committee).await?;
-                let (reply, locale) = speak::thread(&paths.socket(), committee, Seq(seq)).await?;
+                let caller = ipc::caller_session(&paths.socket()).await?;
+                let committee =
+                    committee_here(committee.or_else(|| caller.as_ref()?.committee.clone()))
+                        .await?;
+                let (reply, locale) =
+                    speak::thread_as(&paths.socket(), caller.as_ref(), committee, Seq(seq)).await?;
                 if json {
                     print_json(&reply)
                 } else {
@@ -4329,7 +4407,15 @@ fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Result<()> {
                 Ok(())
             }
         }
-        CommitteeCmd::Where { all: false, .. } => {
+        CommitteeCmd::Where { all: false, json } => {
+            let rt = runtime(false)?;
+            match rt.block_on(ipc::caller_session(&paths.socket())) {
+                Ok(Some(caller)) => {
+                    return rt.block_on(show_identity(&paths, &caller, json, locale));
+                }
+                Ok(None) | Err(ipc::ClientError::Connect { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
             let (paths, settings) = settings_here();
             let cwd = std::env::current_dir()?;
             let rt = runtime(false)?;
@@ -4726,9 +4812,18 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             let paths = Paths::from_env()?;
             let text = message_text(text)?;
             runtime(false)?.block_on(async {
-                let committee = committee_here(committee).await?;
-                let (posted, locale) =
-                    speak::reply(&paths.socket(), committee, Seq(thread), text).await?;
+                let caller = ipc::caller_session(&paths.socket()).await?;
+                let committee =
+                    committee_here(committee.or_else(|| caller.as_ref()?.committee.clone()))
+                        .await?;
+                let (posted, locale) = speak::reply_as(
+                    &paths.socket(),
+                    caller.as_ref(),
+                    committee,
+                    Seq(thread),
+                    text,
+                )
+                .await?;
                 if json {
                     print_json(&posted)
                 } else {
@@ -5084,7 +5179,17 @@ fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
         anyhow::bail!("the duty is empty");
     }
     let dir = std::path::absolute(dir)?;
-    let committee = runtime(false)?.block_on(spawn_committee(committee, &dir))?;
+    let paths = Paths::from_env()?;
+    let rt = runtime(false)?;
+    let caller = match rt.block_on(ipc::caller_session(&paths.socket())) {
+        Ok(caller) => caller,
+        Err(ipc::ClientError::Connect { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let committee = rt.block_on(spawn_committee(
+        committee.or_else(|| caller.as_ref()?.committee.clone()),
+        &dir,
+    ))?;
     let (runtime, profile) = match profile {
         Some(name) => (
             None,
@@ -5106,7 +5211,7 @@ fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
             alias,
             duty,
             cwd: dir,
-            session: SessionSelector::default(),
+            session: caller.map(|c| c.selector()).unwrap_or_default(),
             prompt,
             model: crate::ipc::HostedModel::from(model).with_acp(acp.into()),
         },
@@ -5361,11 +5466,12 @@ fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
             if attach {
                 require_attach_terminal()?;
             }
-            let senator = session_senator(&Paths::from_env()?, &senator)?;
+            let paths = Paths::from_env()?;
+            let senator = session_senator(&paths, &senator)?;
             launch(
                 &Request::Restore {
                     senator,
-                    session: SessionSelector::default(),
+                    session: runtime(false)?.block_on(ipc::caller_selector(&paths.socket()))?,
                     model: model.into(),
                 },
                 output,
@@ -5543,8 +5649,85 @@ fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
 }
 
 /// `senate senator …`: names, seats and duties.
+async fn show_identity(
+    paths: &Paths,
+    caller: &ipc::CallerSession,
+    json: bool,
+    locale: Locale,
+) -> anyhow::Result<()> {
+    let identity: ipc::SessionIdentity = daemon_call(
+        paths,
+        &Request::Whoami {
+            session: caller.selector(),
+        },
+    )
+    .await?;
+    if json {
+        return print_json(&identity);
+    }
+    println!(
+        "{}",
+        senate_core::Address::senator(&identity.caller.senator).in_text()
+    );
+    println!(
+        "{}  {}",
+        locale.pick("会话", "Session"),
+        identity.caller.session_id
+    );
+    if let Some(alias) = identity.alias {
+        println!("{}  {alias}", locale.pick("别名", "Alias"));
+    }
+    if let Some(c) = identity.caller.committee {
+        println!(
+            "{}  {c}",
+            if identity.member {
+                locale.pick("委员", "Member of")
+            } else {
+                locale.pick("绑定的委员会", "Bound committee")
+            }
+        );
+    }
+    if let Some(duty) = identity.duty {
+        println!("{}  {duty}", locale.pick("职责", "Duty"));
+    }
+    for c in identity.chairs {
+        println!("{}  {c}", locale.pick("担任主席", "Chair of"));
+    }
+    if let Some(desk) = identity.desk {
+        println!(
+            "{}",
+            match desk {
+                ipc::DeskRole::Speaker => locale.pick("议长", "Speaker"),
+                ipc::DeskRole::Secretary =>
+                    locale.pick("议长办公桌秘书", "Speaker’s desk secretary"),
+            }
+        );
+    }
+    Ok(())
+}
+
 fn run_senator(command: SenatorCmd, output: Output) -> anyhow::Result<()> {
     match command {
+        SenatorCmd::Me { json } => {
+            let paths = Paths::from_env()?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            runtime(false)?.block_on(async {
+                if let Some(caller) = ipc::caller_session(&paths.socket()).await? {
+                    show_identity(&paths, &caller, json, locale).await
+                } else if json {
+                    print_json(&serde_json::Value::Null)
+                } else {
+                    println!(
+                        "{}",
+                        locale.pick(
+                            "当前终端没有已验证的 Senate 会话。",
+                            "This terminal has no verified Senate session."
+                        )
+                    );
+                    Ok(())
+                }
+            })
+        }
         SenatorCmd::A2a(args) => cli_a2a::run(args),
         SenatorCmd::Card(args) => cli_observe::run_card(args),
         SenatorCmd::Observe(args) => cli_observe::run(args),
@@ -5664,8 +5847,8 @@ fn run_senator(command: SenatorCmd, output: Output) -> anyhow::Result<()> {
         } => {
             let paths = Paths::from_env()?;
             let locale = BridgeConfig::locale_at(&paths.config());
-            let session = calling_session(session, locale)?;
             runtime(false)?.block_on(async {
+                let session = own_session(&paths, session, locale).await?;
                 let committee = session_committee(&paths, &session, committee, locale).await?;
                 let line = alias_session(&paths, session, committee, alias, locale).await?;
                 output.print(&line);
@@ -5681,8 +5864,8 @@ fn run_senator(command: SenatorCmd, output: Output) -> anyhow::Result<()> {
         } => {
             let paths = Paths::from_env()?;
             let locale = BridgeConfig::locale_at(&paths.config());
-            let session = calling_session(session, locale)?;
             runtime(false)?.block_on(async {
+                let session = own_session(&paths, session, locale).await?;
                 let committee = session_committee(&paths, &session, committee, locale).await?;
                 let line = set_duty(&paths, session, committee, duty, locale).await?;
                 println!("{line}");
@@ -5732,6 +5915,16 @@ fn seat(action: CommitteeSeatAction, args: SeatArgs, output: Output) -> anyhow::
 /// `senate setup …`: this machine's profile, agents and daemon service.
 fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
     let Output { terminal, verbose } = output;
+    if matches!(
+        command,
+        SetupCmd::Init { .. }
+            | SetupCmd::Install { yes: true, .. }
+            | SetupCmd::Guard { .. }
+            | SetupCmd::Doctor { fix: true, .. }
+            | SetupCmd::Clean { yes: true, .. }
+    ) {
+        require_host_operator()?;
+    }
     match command {
         SetupCmd::Update(args) => cli_update::run(args, cli_locale()),
         SetupCmd::Completions { shell } => completion::register(shell),
@@ -5961,6 +6154,29 @@ pub fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn own_session(
+    paths: &Paths,
+    explicit: Option<String>,
+    locale: Locale,
+) -> anyhow::Result<SessionSelector> {
+    if let Some(caller) = ipc::caller_session(&paths.socket()).await? {
+        anyhow::ensure!(
+            explicit.as_ref().is_none_or(|id| id == &caller.session_id),
+            "{}",
+            locale.pick("只能使用自己的会话。", "Use your own session.")
+        );
+        return Ok(caller.selector());
+    }
+    let id = explicit.context(locale.pick(
+        "请用 --session 指定完整的会话 ID。",
+        "Specify the full session ID with --session.",
+    ))?;
+    Ok(SessionSelector {
+        session_id: Some(id),
+        claude_pid: None,
+    })
 }
 
 /// The coding session `senate` runs in: `explicit`, or the one its

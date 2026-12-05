@@ -12,7 +12,7 @@ use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use senate_core::EventId;
 
-use super::{BridgeConfig, print_json, require_terminal, runtime, session_from_env};
+use super::{BridgeConfig, print_json, require_terminal, runtime};
 use crate::Paths;
 use crate::ipc::{
     self, Request, SessionSelector, TerminalAction, TerminalReply, TerminalScreen, TerminalTarget,
@@ -146,18 +146,6 @@ enum Action {
     },
 }
 
-/// The session this command acts as: the one named, else the one this
-/// shell runs in, else nobody (the person).
-fn caller(explicit: Option<String>) -> SessionSelector {
-    explicit
-        .map(|id| SessionSelector {
-            session_id: Some(id),
-            claude_pid: None,
-        })
-        .or_else(session_from_env)
-        .unwrap_or_default()
-}
-
 async fn call(
     paths: &Paths,
     session: &SessionSelector,
@@ -194,7 +182,6 @@ fn screen_of(reply: TerminalReply) -> anyhow::Result<TerminalScreen> {
 pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
-    let session = caller(args.session);
     let json = args.json;
     let short = Duration::from_secs(20);
     let show = |screen: TerminalScreen| -> anyhow::Result<()> {
@@ -206,6 +193,13 @@ pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
         }
     };
     let rt = runtime(false)?;
+    let session = match args.session {
+        Some(id) => SessionSelector {
+            session_id: Some(id),
+            claude_pid: None,
+        },
+        None => rt.block_on(ipc::caller_selector(&paths.socket()))?,
+    };
     match args.action {
         Action::Open {
             rows,

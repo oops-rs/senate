@@ -1875,6 +1875,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         all: bool,
     },
+    /// Find the live session whose verified process contains the local socket peer.
+    CallerSession,
+    /// Check the operator before a CLI-side host configuration change.
+    VerifyHostOperator,
+    /// Inspect an identified session after verifying the calling process.
+    Whoami {
+        session: SessionSelector,
+    },
     /// Whether the session's agent presides over a Senate here.
     Presides {
         session: SessionSelector,
@@ -1886,6 +1894,20 @@ pub enum Request {
         agent_file: Option<String>,
     },
     /// What awaits the Speaker of the Senate the session presides over.
+    DeskSessionItem {
+        session: SessionSelector,
+        committee: CommitteeId,
+        seq: Seq,
+    },
+    /// Answer or close as the verified desk worker.
+    DeskRespond {
+        session: SessionSelector,
+        committee: CommitteeId,
+        seq: Seq,
+        item_id: EventId,
+        id: EventId,
+        response: DeskResponse,
+    },
     DeskItem {
         committee: CommitteeId,
         seq: Seq,
@@ -2344,6 +2366,23 @@ pub enum DeskAction {
     Close,
 }
 
+/// The session-scoped decisions available directly on a desk thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeskResponse {
+    Answer { body: String },
+    Close { reason: Option<String> },
+}
+
+impl From<DeskResponse> for DeskDecision {
+    fn from(response: DeskResponse) -> Self {
+        match response {
+            DeskResponse::Answer { body } => Self::Answer { body },
+            DeskResponse::Close { reason } => Self::Close { reason },
+        }
+    }
+}
+
 /// An outcome stored on the original request's audit event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2597,6 +2636,51 @@ pub struct ThreadReply {
     pub committee: CommitteeId,
     pub root: Seq,
     pub events: Vec<Event>,
+}
+
+/// A socket caller's verified live session, if it has one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerSession {
+    pub session_id: String,
+    pub senator: SenatorName,
+    pub committee: Option<CommitteeId>,
+}
+
+impl CallerSession {
+    pub fn selector(&self) -> SessionSelector {
+        SessionSelector {
+            session_id: Some(self.session_id.clone()),
+            claude_pid: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIdentity {
+    #[serde(flatten)]
+    pub caller: CallerSession,
+    pub alias: Option<SenatorName>,
+    pub duty: Option<String>,
+    pub member: bool,
+    pub chairs: Vec<CommitteeId>,
+    pub desk: Option<DeskRole>,
+}
+
+pub async fn caller_session(socket: &Path) -> Result<Option<CallerSession>, ClientError> {
+    request(
+        socket,
+        &Request::CallerSession,
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+pub async fn caller_selector(socket: &Path) -> Result<SessionSelector, ClientError> {
+    Ok(caller_session(socket)
+        .await?
+        .map(|caller| caller.selector())
+        .unwrap_or_default())
 }
 
 /// What `presides` found.
@@ -3482,7 +3566,11 @@ pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKi
         Some((ProofKind::Operator, !matches!(request, Request::Sessions)))
     } else if matches!(
         request,
-        Request::Hook(_) | Request::SessionHook(_) | Request::HostedSessionEnd { .. }
+        Request::CallerSession
+            | Request::Whoami { .. }
+            | Request::Hook(_)
+            | Request::SessionHook(_)
+            | Request::HostedSessionEnd { .. }
     ) || matches!(request, Request::SetCard { session, .. } if session != &SessionSelector::default())
         || crate::daemon::approval_guard::session_selector(request).is_some()
         || crate::daemon::approval_guard::session_id_claim(request).is_some()

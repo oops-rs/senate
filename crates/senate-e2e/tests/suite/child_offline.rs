@@ -94,9 +94,7 @@ async fn the_desk_answers_or_holds_a_question_for_an_offline_child_senate() {
     })
     .await;
     assert_eq!(waiting, [first.seq, second.seq]);
-    let tools = SenateMcp::new(bob.paths.socket(), Laptop::session("s-claude"))
-        .tools()
-        .await;
+    let tools = SenateMcp::new(bob.paths.socket(), Laptop::session("s-claude")).tools();
     for tool in ["speaker_cover", "speaker_hold"] {
         assert!(tools.iter().any(|t| t.name == tool), "{tool}");
     }

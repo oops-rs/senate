@@ -321,7 +321,7 @@ pub(super) fn run(args: Secretary) -> anyhow::Result<()> {
     let reply: SecretaryWorkReply = runtime(false)?.block_on(daemon_call(
         &paths,
         &Request::SecretaryWork {
-            session: SessionSelector::default(),
+            session: runtime(false)?.block_on(crate::ipc::caller_selector(&paths.socket()))?,
             principal,
             operation,
         },
