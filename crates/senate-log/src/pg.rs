@@ -501,6 +501,31 @@ impl LogStore for PgStore {
             });
         }
 
+        if let Some(receipt) = crate::store::WebhookReceipt::of(&event) {
+            let row = sqlx::query(
+                "SELECT envelope FROM events
+                 WHERE committee = $1 AND from_addr LIKE 'trigger::%'
+                   AND from_addr = $2 AND ts >= $3
+                   AND envelope #>> '{meta,trigger,payload_sha256}' IS NOT NULL
+                   AND (envelope #>> '{meta,trigger,delivery_id}' = $4
+                     OR envelope #>> '{meta,trigger,payload_sha256}' = $5)
+                 ORDER BY seq LIMIT 1",
+            )
+            .bind(committee.as_str())
+            .bind(event.from.to_string())
+            .bind(receipt.since)
+            .bind(receipt.delivery)
+            .bind(receipt.digest)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = row {
+                tx.rollback().await?;
+                return Ok(Appended {
+                    event: decode_event(&row)?,
+                    duplicate: true,
+                });
+            }
+        }
         let stored = event.into_event(seq_from_db(last_seq)?, now());
         let envelope = serde_json::to_value(&stored)
             .map_err(|e| LogError::Invalid(format!("event does not serialize: {e}")))?;

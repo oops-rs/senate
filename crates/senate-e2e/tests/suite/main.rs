@@ -49,5 +49,6 @@ mod session_replace;
 mod sqlite;
 mod supervision;
 mod tasks;
+mod triggers;
 mod two_levels;
 mod work;

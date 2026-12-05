@@ -1325,6 +1325,7 @@ macro_rules! request_selector {
             | Request::ConferenceAdjourn { session, .. } => Some(session),
             Request::RemoteControl { .. }
             | Request::ObserveAdmin { .. }
+            | Request::Schedule { .. }
             | Request::DeskWorker { .. }
             | Request::VerifyHostOperator
             | Request::CallerSession

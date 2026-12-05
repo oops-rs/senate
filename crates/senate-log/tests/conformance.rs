@@ -937,6 +937,57 @@ async fn registry_reads_one_exact_key(store: Arc<dyn LogStore>) {
     );
 }
 
+/// Change one input at a time. A transport retry has a new event id,
+/// while the provider id or signed bytes still identify the same delivery.
+async fn webhook_receipts_are_atomic_and_scoped(store: Arc<dyn LogStore>) {
+    let event = |route: &str, delivery: &str, digest: &str| {
+        NewEvent::new(
+            committee("reports"),
+            Kind::Note,
+            Address::Other(format!("trigger::{route}")),
+            "report",
+        )
+        .with_meta(
+            "trigger",
+            json!({"type":"webhook","name":route,"delivery_id":delivery,"payload_sha256":digest}),
+        )
+    };
+    let (a, b) = tokio::join!(
+        store.append(event("ci", "one", "body-a")),
+        store.append(event("ci", "one", "body-a"))
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a.duplicate, b.duplicate);
+    assert_eq!(a.event.id, b.event.id);
+    for (route, id, digest, duplicate) in [
+        ("ci", "two", "body-a", true),
+        ("ci", "one", "body-b", true),
+        ("ci", "two", "body-b", false),
+        ("other", "one", "body-a", false),
+    ] {
+        assert_eq!(
+            store
+                .append(event(route, id, digest))
+                .await
+                .unwrap()
+                .duplicate,
+            duplicate
+        );
+    }
+    // The same text from a manual trigger has no transport receipt.
+    for _ in 0..2 {
+        let mut manual = event("ci", "manual", "body-a");
+        manual
+            .meta
+            .get_mut("trigger")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("payload_sha256");
+        assert!(!store.append(manual).await.unwrap().duplicate);
+    }
+}
+
 macro_rules! conformance {
     ($($case:ident),* $(,)?) => {
         mod memory {
@@ -980,6 +1031,7 @@ conformance!(
     registry_reads_one_exact_key,
     appends_assign_gapless_seq_per_committee,
     append_is_idempotent_on_committee_and_id,
+    webhook_receipts_are_atomic_and_scoped,
     read_and_get_page_in_order,
     every_envelope_field_round_trips,
     committees_lists_only_committees_with_events_sorted,

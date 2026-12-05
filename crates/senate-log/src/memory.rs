@@ -95,6 +95,27 @@ impl LogStore for MemoryStore {
                 duplicate: true,
             });
         }
+        if let Some(receipt) = crate::store::WebhookReceipt::of(&event)
+            && let Some(prior) = log.events.iter().rev().find(|prior| {
+                if prior.ts < receipt.since || prior.from != event.from {
+                    return false;
+                }
+                prior.meta.get("trigger").is_some_and(|v| {
+                    v.get("payload_sha256")
+                        .and_then(|h| h.as_str())
+                        .is_some_and(|digest| {
+                            digest == receipt.digest
+                                || v.get("delivery_id")
+                                    .is_some_and(|id| id == receipt.delivery)
+                        })
+                })
+            })
+        {
+            return Ok(Appended {
+                event: prior.clone(),
+                duplicate: true,
+            });
+        }
         let seq = Seq(log.events.len() as u64 + 1);
         let stored = event.into_event(seq, now());
         log.by_id.insert(stored.id.clone(), seq);

@@ -718,7 +718,8 @@ impl DaemonHandle {
         peer: Option<u32>,
         request: &Request,
     ) -> Result<(), IpcError> {
-        let guidance = approval_guard::agent_refusal_guidance(request);
+        let guidance =
+            approval_guard::agent_refusal_guidance(request, self.front.primary().config.locale);
         self.front.refuse_agent_caller(peer, guidance).await
     }
 
@@ -3626,12 +3627,15 @@ impl Shared {
         );
         let shared = self.clone();
         tokio::spawn(async move {
+            let mut command = tokio::process::Command::new(&shared.companion_config.claude_bin);
+            command.env(crate::paths::HOME_ENV, &shared.home);
+            shared.config.remove_webhook_secrets(&mut command);
             let outcome = companion::run(
                 &shared.companion_config,
                 &base.session_id,
                 &base.cwd,
                 &sid,
-                &shared.home,
+                command,
                 &prompt,
                 |pid| {
                     if let Some(running) = lock(&shared.companion)
@@ -3918,6 +3922,7 @@ impl Shared {
             Request::SetCommitteeSeat { committee, request } => {
                 wrap(self.set_committee_seat(&committee, &request).await)
             }
+            Request::Schedule { command } => wrap(self.api.schedule(&command, self.config.locale).await.map_err(server_error)),
             Request::DeskWorker { command } => wrap(self.api.desk_worker(&command).await.map_err(server_error)),
             Request::ServerHealth => match self.api.me().await {
                 Ok(me) => wrap(Ok(ipc::ServerHealthReply {
@@ -8393,7 +8398,7 @@ async fn serve_connection(
                         };
                         (reply, false)
                     }
-                    Ok(request) if let Some(guidance) = approval_guard::person_only(&request) => (
+                    Ok(request) if let Some(guidance) = approval_guard::person_only_in(&request, shared.primary().config.locale) => (
                         Box::pin(approval_guard::VERIFIED_ORIGIN.scope(
                             origin,
                             shared.guarded_dispatch(person_peer, guidance, request),

@@ -33,7 +33,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
             "app",
         ],
     ),
-    ("本机管理", "Machine", &["setup", "update"]),
+    ("本机管理", "Machine", &["setup", "schedule", "update"]),
 ];
 
 const FOOTER: &str = "\

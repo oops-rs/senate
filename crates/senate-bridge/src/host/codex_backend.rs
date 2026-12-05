@@ -142,6 +142,7 @@ fn app_server_args(digest: &str, cwd: &Path) -> Vec<String> {
 
 impl Unpublished {
     pub(crate) async fn start(
+        config: &crate::BridgeConfig,
         paths: &Paths,
         id: &EventId,
         bridge: &Path,
@@ -163,6 +164,7 @@ impl Unpublished {
         let mut launcher = crate::linux_scope::command(bridge, id);
         #[cfg(not(target_os = "linux"))]
         let mut launcher = background_command(bridge);
+        config.remove_webhook_secrets(&mut launcher);
         let mut child = launcher
             .arg("session-codex-backend")
             .arg(id.to_string())

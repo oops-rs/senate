@@ -11,6 +11,7 @@ description = "Senate contracts: ids, senator paths, addresses, mentions, the ro
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true, features = ["serde"] }
 ulid = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }

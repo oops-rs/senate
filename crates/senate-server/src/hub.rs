@@ -56,6 +56,7 @@ use crate::seats::Seats;
 
 mod conference;
 mod secretary_work;
+pub(crate) mod triggers;
 pub(crate) use conference::ConferenceError;
 pub(crate) use secretary_work::SecretaryWorkError;
 

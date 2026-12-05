@@ -40,6 +40,8 @@ pub enum ConfigError {
 
 #[derive(Clone, Deserialize)]
 pub struct ServerConfig {
+    #[serde(flatten)]
+    pub triggers: senate_core::trigger::Config,
     /// This Senate's name: a slug that is not an address keyword. Absent:
     /// `senate` ([`DEFAULT_SENATE_NAME`]), so a configuration written
     /// before Senates had names still starts.
@@ -135,7 +137,9 @@ impl ServerConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_toml_str(&text)
+        let mut config = Self::from_toml_str(&text)?;
+        config.triggers.resolve_secret_files(path);
+        Ok(config)
     }
 
     /// Parse and validate config text.
@@ -149,6 +153,7 @@ impl ServerConfig {
     /// the given roster and tokens.
     pub fn new(roster: RosterConfig, tokens: Vec<TokenConfig>) -> Self {
         Self {
+            triggers: Default::default(),
             name: None,
             parent: None,
             listen: "127.0.0.1:0".into(),
@@ -202,6 +207,9 @@ impl ServerConfig {
     /// Every check: the timing keys, the Senate's name, the roster's rules,
     /// and that each token names a person in the roster.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.triggers
+            .validate(self.locale)
+            .map_err(ConfigError::Invalid)?;
         self.validate_intervals()?;
         senate_core::check_not_keyword(self.senate_name().as_str(), "a Senate")
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;

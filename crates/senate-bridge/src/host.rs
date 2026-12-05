@@ -939,7 +939,7 @@ pub(crate) fn start(
     runtime: HostedRuntime,
     cwd: &Path,
     session: &SessionCommand<'_>,
-    before_spawn: impl FnOnce() -> anyhow::Result<()>,
+    before_spawn: impl FnOnce(&mut Command) -> anyhow::Result<()>,
 ) -> anyhow::Result<(Child, File)> {
     let dir = directory(paths, id);
     #[cfg(target_os = "linux")]
@@ -1005,7 +1005,7 @@ pub(crate) fn start(
             .mode(0o600)
             .open(&path)?;
         let errors = File::open(path)?;
-        before_spawn()?;
+        before_spawn(&mut command)?;
         let child = command
             .stderr(log)
             .spawn()

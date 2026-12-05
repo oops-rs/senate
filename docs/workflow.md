@@ -402,7 +402,6 @@ For servers, run `senated doctor --config senated.toml [--json] [--no-model]` to
 Run `senate senator me` or `senate committee where` to see which senator and committee the daemon recognizes for this shell. Both accept `--json` for the session ID and structured role data. `senate ask`, `ask --work`, `ask --note`, `reply`, `thread` and `inbox` use that senator’s identity. Use `senate senator alias`, `duty` and `card` for your seat, `senate terminal` for scratch terminals, and `senate thread conference` to participate in conferences.
 
 A committee chair can spawn members and stop or restore members on its own committee. A Speaker’s desk worker can manage hosted sessions across committees, appoint chairs and use `senate desk`. Execution authorizations follow the desk’s existing proxy or one-shot confirmation rules. Permission approvals, secretary appointments, Observe grant administration, desk worker credentials and host configuration changes require a person.
-
 ## Cross-team RFC review
 
 The convening committee owns the Decision Record. A bound session uses its committee automatically. A personal CLI uses the current directory’s committee binding. To select an existing committee explicitly, pass `--origin`. Invite each team by its chair seat or name an individual senator. Use a relative SLA in seconds or an absolute RFC 3339 deadline.
@@ -426,3 +425,28 @@ senate thread conference adjourn "$id" "Reviewed compatibility" \
 The convener can close with outstanding concerns or missing responses. The record preserves each seat’s final position, author, note, and missing responses, together with the conference ID and topic. A person records a decision. An agent submits a decision proposal for human confirmation. Search the origin committee’s Memory by conference ID and follow the point’s reference to the full ledger. Ordinary adjournment publishes the existing conference report.
 
 MCP follows the same workflow with `conference_convene` (`origin`, `sla_secs` or `deadline`), `conference_signoff` (`conference_id`, `stance`, optional `note` and `target`), `conference_read`, `conference_escalate_overdue`, and `conference_adjourn` (`record_decision` and optional `decision_summary`).
+
+## Inspecting and testing triggers
+
+`senate schedule list` shows the configured schedules and webhook endpoints
+visible to your roster identity, their destinations, and last/next run status.
+Dates are printed with UTC offsets. A webhook has no scheduled next run.
+
+```sh
+senate schedule list
+senate schedule test-webhook ci --payload ./build.json
+senate schedule test-webhook ci --payload - < build.json
+senate schedule run nightly-deps
+senate schedule test-webhook ci --payload ./build.json --send
+```
+
+The preview reads the machine’s configuration and renders locally, including
+when the daemon is offline. For a fixture that exercises an event allowlist,
+include the event name in a JSON `event` field. The two manual send commands
+use the machine-hosted Senate’s private operator IPC. A standalone server
+accepts its scheduled fires and signed webhook deliveries. Define and change
+triggers in the hosting configuration described in [setup](setup.md#schedules-and-incoming-webhooks).
+
+The committee log identifies these messages as `trigger::<name>` and records
+the trigger type, name and delivery ID. Webhook fields may contain text from
+outside the team. The bridge fences this input when delivering it to an agent.

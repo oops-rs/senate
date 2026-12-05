@@ -1310,6 +1310,7 @@ impl Shared {
                 }
                 Some(
                     host::codex_backend::Unpublished::start(
+                        &self.config,
                         &paths,
                         &id,
                         &self.host_binary,
@@ -1479,7 +1480,8 @@ impl Shared {
                 runtime,
                 cwd,
                 &launch,
-                || {
+                |command| {
+                    self.config.remove_webhook_secrets(command);
                     // Codex crosses the creation boundary at thread/start.
                     if runtime != HostedRuntime::Codex
                         && let Some(attempt) = attempt.as_deref_mut()

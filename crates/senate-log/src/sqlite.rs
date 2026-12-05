@@ -53,6 +53,9 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(include_str!("../migrations-sqlite/0001_init.sql")),
     Step::FlatNames,
     Step::Sql(include_str!("../migrations-sqlite/0003_registry.sql")),
+    Step::Sql(include_str!(
+        "../migrations-sqlite/0004_webhook_receipts.sql"
+    )),
 ];
 
 /// The suffix of the copy a file is saved to before its names are
@@ -411,6 +414,23 @@ impl LogStore for SqliteStore {
                     event: stored,
                     duplicate: true,
                 });
+            }
+            if let Some(receipt) = crate::store::WebhookReceipt::of(&event) {
+                let envelope: Option<String> = tx.query_row(
+                    "SELECT envelope FROM events
+                     WHERE committee = ?1 AND from_addr GLOB 'trigger::*'
+                       AND from_addr = ?2 AND ts >= ?3
+                       AND json_extract(envelope, '$.meta.trigger.payload_sha256') IS NOT NULL
+                       AND (json_extract(envelope, '$.meta.trigger.delivery_id') = ?4
+                         OR json_extract(envelope, '$.meta.trigger.payload_sha256') = ?5)
+                     ORDER BY seq LIMIT 1",
+                    params![committee, event.from.to_string(), time_to_db(receipt.since),
+                            receipt.delivery, receipt.digest],
+                    |row| row.get(0),
+                ).optional()?;
+                if let Some(envelope) = envelope {
+                    return Ok(Appended { event: decode_event(&envelope)?, duplicate: true });
+                }
             }
             let last: Option<i64> = tx
                 .query_row(

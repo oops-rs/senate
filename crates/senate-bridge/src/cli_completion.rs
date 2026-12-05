@@ -641,6 +641,27 @@ pub(super) fn base_refs() -> Vec<CompletionCandidate> {
     candidates(values)
 }
 
+fn trigger_config() -> senate_core::trigger::Config {
+    Paths::from_env()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p.config()).ok())
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn schedules() -> Vec<CompletionCandidate> {
+    candidates(
+        trigger_config()
+            .schedules
+            .into_iter()
+            .map(|s| s.target.name),
+    )
+}
+
+pub(super) fn webhooks() -> Vec<CompletionCandidate> {
+    candidates(trigger_config().webhooks.into_iter().map(|w| w.target.name))
+}
+
 pub(super) fn profiles() -> Vec<CompletionCandidate> {
     described(
         launch_profiles()

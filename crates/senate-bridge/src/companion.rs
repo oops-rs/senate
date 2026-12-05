@@ -251,11 +251,11 @@ pub(crate) async fn run(
     resume: &str,
     cwd: &Path,
     session_id: &str,
-    home: &Path,
+    mut command: tokio::process::Command,
     prompt: &str,
     on_spawn: impl FnOnce(u32),
 ) -> Outcome {
-    let spawned = tokio::process::Command::new(&config.claude_bin)
+    let spawned = command
         .args(["-p", "--resume", resume, "--fork-session"])
         .args(["--output-format", "json"])
         .args(["--allowedTools", ALLOWED_TOOLS])
@@ -263,7 +263,6 @@ pub(crate) async fn run(
         .current_dir(cwd)
         .env(ENV_SESSION, session_id)
         .env(ENV_COMPANION, "1")
-        .env(crate::paths::HOME_ENV, home)
         // An interactive session's variables would make the shim and hooks
         // speak for that session.
         .env_remove("CLAUDE_CODE_SESSION_ID")

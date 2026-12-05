@@ -29,6 +29,8 @@ mod cli_open;
 #[cfg(unix)]
 #[path = "cli_scene.rs"]
 mod cli_scene;
+#[path = "cli_schedule.rs"]
+mod cli_schedule;
 #[path = "cli_secretary.rs"]
 mod cli_secretary;
 #[path = "cli_terminal.rs"]
@@ -414,6 +416,8 @@ enum Cmd {
         #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
         json: bool,
     },
+    #[command(about = cli_help::locale().pick("查看或运行配置的计划和 webhook。", "Inspect or run configured schedules and webhooks."))]
+    Schedule(cli_schedule::ScheduleArgs),
     #[command(about = cli_help::locale().pick("按委员会查看托管终端。", "Watch hosted terminals by committee."))]
     Watch(WatchArgs),
 
@@ -4761,6 +4765,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Senator { command } => run_senator(command, output),
         Cmd::Terminal(args) => cli_terminal::run(args),
         Cmd::Desk(args) => cli_desk::run(args),
+        Cmd::Schedule(args) => cli_schedule::run(args),
         Cmd::Update(args) => cli_update::run(args, cli_locale()),
         Cmd::Setup {
             command: Some(command),

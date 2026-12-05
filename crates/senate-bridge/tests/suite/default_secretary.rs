@@ -431,6 +431,7 @@ async fn an_agent_cannot_start_the_default_secretary() {
             "#!/bin/sh\n{RECORD_HOSTED_ARGV}\n\
              while [ ! -e .go ]; do sleep 0.05; done\n\
              {BIN:?} secretary ask 'open a committee' > .guard.tmp 2>&1; echo \"exit $?\" >> .guard.tmp; mv .guard.tmp .guard\n\
+             {BIN:?} schedule run nightly > .schedule.tmp 2>&1; echo \"exit $?\" >> .schedule.tmp; mv .schedule.tmp .schedule\n\
              {BIN:?} observe token list > .observe.tmp 2>&1; echo \"exit $?\" >> .observe.tmp; mv .observe.tmp .observe\n\
              while IFS= read -r line; do :; done\n"
         ),
@@ -464,6 +465,14 @@ async fn an_agent_cannot_start_the_default_secretary() {
         out.contains("inside the process tree of")
             && out.contains("Only the person starts the default secretary"),
         "{out}"
+    );
+    let schedule = common::eventually("the hosted schedule command came back", TIMEOUT, || {
+        std::fs::read_to_string(project.join(".schedule")).ok()
+    })
+    .await;
+    assert!(
+        schedule.contains("exit 1") && schedule.contains("inside the process tree of"),
+        "{schedule}"
     );
     let observe = common::eventually("the hosted observe command came back", TIMEOUT, || {
         std::fs::read_to_string(project.join(".observe")).ok()

@@ -186,7 +186,7 @@ pub async fn gather(paths: &Paths) -> Live {
         codex: probe_codex(paths).await,
         secretary,
     };
-    let config = match BridgeConfig::load_unchecked(&paths.config()) {
+    let mut config = match BridgeConfig::load_unchecked(&paths.config()) {
         Ok(config) => config,
         Err(e) => {
             live.config = Err(e.to_string());
@@ -195,6 +195,21 @@ pub async fn gather(paths: &Paths) -> Live {
     };
     let hosted = Hosted::load(&paths.config()).unwrap_or_default();
     live.hosted = hosted.local.is_some();
+    config.triggers.resolve_secret_files(&paths.config());
+    if let Err(e) = config.triggers.check_secrets(config.locale) {
+        live.config = Err(e);
+    }
+    if !live.hosted
+        && (!config.triggers.schedules.is_empty() || !config.triggers.webhooks.is_empty())
+    {
+        live.config = Err(config
+            .locale
+            .pick(
+                "请在托管委员会的服务器或本机 [local] 上配置触发器",
+                "Configure triggers on the hosting server or enable [local] on this machine",
+            )
+            .into());
+    }
     let served = if live.hosted {
         // The machine's own Senate runs inside the daemon.
         hosted_address(paths)

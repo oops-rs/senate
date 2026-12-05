@@ -1379,6 +1379,9 @@ pub enum Request {
         target: CardTarget,
         document: String,
     },
+    Schedule {
+        command: senate_core::trigger::Admin,
+    },
     DeskWorker {
         command: senate_core::worker::Admin,
     },

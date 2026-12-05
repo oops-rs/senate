@@ -316,8 +316,14 @@ impl ServerBuilder {
         })?;
 
         let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
+        let triggers = Arc::new(
+            crate::hub::triggers::Triggers::new(&config.triggers, hub.clone())
+                .inspect_err(|_| supervisor.stop(None))?,
+        );
+        let scheduler = triggers.start().await;
         let mut app = http::router(AppState {
             cards: observe.clone(),
+            triggers,
             machine: local_person.is_some(),
             bound: local_addr,
             workers,
@@ -361,6 +367,7 @@ impl ServerBuilder {
         tracing::info!(%local_addr, "senate server listening");
 
         Ok(Running {
+            scheduler,
             local_bridge,
             hub,
             local_addr,
@@ -516,6 +523,7 @@ async fn serve_embedded_http(
 /// A started server. Dropping it stops the server without waiting; prefer
 /// [`Running::shutdown`].
 pub struct Running {
+    scheduler: Option<JoinHandle<()>>,
     pub local_bridge: Option<LocalBridge>,
     pub hub: Arc<ServerHub>,
     pub local_addr: SocketAddr,
@@ -582,6 +590,10 @@ impl Running {
     /// Stop accepting connections, stop the supervision tree (which ends
     /// every open SSE stream), then wait for in-flight requests to finish.
     pub async fn shutdown(mut self) -> Result<(), ServerError> {
+        if let Some(task) = self.scheduler.take() {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(stop) = self.stop_http.take() {
             // Err means the HTTP task already exited; awaiting it reports why.
             if stop.send(()).is_err() {
@@ -607,6 +619,9 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        if let Some(task) = self.scheduler.take() {
+            task.abort();
+        }
         if self.supervisor_task.is_some() {
             // Not shut down explicitly: dropping `stop_http` starts the HTTP
             // shutdown; stop the tree so open streams end too.

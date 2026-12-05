@@ -212,6 +212,10 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Approve { .. }
         | Request::ApproveSession { .. } => Presence,
 
+        Request::Schedule {
+            command: senate_core::trigger::Admin::List,
+        } => SessionOrRead,
+        Request::Schedule { .. } => Operator,
         Request::DeskWorker { command } => match command {
             senate_core::worker::Admin::Issue { .. }
             | senate_core::worker::Admin::Rotate { .. } => Presence,
@@ -421,6 +425,7 @@ pub(crate) fn refused_behind_ssh(request: &Request) -> bool {
         | Request::SetCommitteeSeat { .. }
         | Request::SetCard { .. }
         | Request::ObserveAdmin { .. }
+        | Request::Schedule { .. }
         | Request::DeskWorker { .. }
         | Request::Secretaries { .. } => true,
         _ => false,
@@ -442,6 +447,7 @@ fn routine_operator_action(request: &Request) -> bool {
         request,
         Request::VerifyHostOperator
             | Request::ObserveAdmin { .. }
+            | Request::Schedule { .. }
             | Request::DeskWorker { .. }
             | Request::SetCard { .. }
             | Request::SessionForget { .. }
@@ -474,6 +480,10 @@ fn routine_operator_action(request: &Request) -> bool {
 /// What only the person does, and what to tell an agent that asks: `None`
 /// for any other request.
 pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
+    person_only_in(request, Locale::En)
+}
+
+pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'static str> {
     Some(match request {
         Request::VerifyHostOperator => {
             "Manage the host service or configuration from your own terminal"
@@ -481,6 +491,13 @@ pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
         Request::SetCard { session, .. } if session == &SessionSelector::default() => {
             "Use the `card` MCP tool for your own seat or ask the person to manage profile cards from their own terminal or the Senate app"
         }
+        Request::Schedule {
+            command:
+                senate_core::trigger::Admin::Run { .. } | senate_core::trigger::Admin::Send { .. },
+        } => locale.pick(
+            "请在本人的操作终端触发此任务",
+            "Run this trigger from your own operator terminal",
+        ),
         Request::DeskWorker { .. } => {
             "Use your Senate MCP tools or ask the person to manage desk-worker credentials from their own terminal or the Senate app"
         }
@@ -552,8 +569,8 @@ pub(crate) fn person_only(request: &Request) -> Option<&'static str> {
 
 /// Guidance shown when refusing a hosted-session caller for a person-only or
 /// Speaker-level request.
-pub(crate) fn agent_refusal_guidance(request: &Request) -> &'static str {
-    person_only(request).unwrap_or_else(|| {
+pub(crate) fn agent_refusal_guidance(request: &Request, locale: Locale) -> &'static str {
+    person_only_in(request, locale).unwrap_or_else(|| {
         if request_effect(request) == RequestEffect::Presence {
             "Use your Senate MCP tools or ask the person to run this Speaker-level command from their own terminal or the Senate app"
         } else {
@@ -581,7 +598,11 @@ pub(super) fn advisory_host_action(request: &Request) -> bool {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) fn operator_only(request: &Request) -> bool {
     match request {
-        Request::Replace { .. }
+        Request::Schedule {
+            command:
+                senate_core::trigger::Admin::Run { .. } | senate_core::trigger::Admin::Send { .. },
+        }
+        | Request::Replace { .. }
         | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::PruneHosts
@@ -873,7 +894,7 @@ impl Front {
         let requester_pid = if session_action {
             peer.session
         } else {
-            let guidance = agent_refusal_guidance(&request);
+            let guidance = agent_refusal_guidance(&request, self.primary().config.locale);
             if let Err(error) = self.refuse_agent_caller(peer.operator, guidance).await {
                 return Reply::err(error);
             }
@@ -1174,7 +1195,7 @@ impl Front {
                 return Reply::err(error);
             }
         } else {
-            let guidance = agent_refusal_guidance(&request);
+            let guidance = agent_refusal_guidance(&request, self.primary().config.locale);
             if let Err(error) = self.refuse_agent_caller(peer.operator, guidance).await {
                 return Reply::err(error);
             }
@@ -2140,7 +2161,7 @@ mod tests {
                 Some((crate::mac_scope::ProofKind::Operator, true)),
                 "expected required Operator proof for {request:?}"
             );
-            let guidance = agent_refusal_guidance(request);
+            let guidance = agent_refusal_guidance(request, Locale::En);
             check_refusal_text(guidance, request);
         }
 

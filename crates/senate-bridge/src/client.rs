@@ -407,6 +407,27 @@ impl ApiClient {
         ))
     }
 
+    pub(crate) async fn schedule(
+        &self,
+        command: &senate_core::trigger::Admin,
+        locale: senate_core::Locale,
+    ) -> Result<serde_json::Value, ApiClientError> {
+        let _permit = self.short_request().await;
+        if !matches!(command, senate_core::trigger::Admin::List) && !self.uses_local_transport() {
+            return Err(std::io::Error::other(locale.pick(
+                "手动触发需要本机托管的 Senate",
+                "Manual triggers require a machine-hosted Senate",
+            ))
+            .into());
+        }
+        let response = self
+            .authed(self.http.post(self.url(senate_core::trigger::ADMIN_PATH)))
+            .json(command)
+            .send()
+            .await?;
+        Ok(checked(response).await?.json().await?)
+    }
+
     pub(crate) async fn desk_worker(
         &self,
         command: &senate_core::worker::Admin,

@@ -9,6 +9,7 @@ mod error;
 mod roles;
 mod secretary_work;
 mod sse;
+mod triggers;
 pub(crate) mod worker;
 
 use std::sync::Arc;
@@ -42,6 +43,7 @@ pub(crate) use error::ApiFailure;
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) cards: Option<Arc<senate_observe::Registry>>,
+    pub(crate) triggers: Arc<crate::hub::triggers::Triggers>,
     pub(crate) machine: bool,
     pub(crate) bound: std::net::SocketAddr,
     pub(crate) workers: Option<std::sync::Arc<worker::Book>>,
@@ -58,7 +60,17 @@ pub(crate) struct AppState {
 
 pub(crate) fn router(state: AppState) -> Router {
     let epoch = state.epoch.clone();
-    Router::new()
+    let mut routes = Router::new();
+    if !state.triggers.hooks.is_empty() {
+        routes = routes.route(
+            "/v1/webhooks/{name}",
+            post(triggers::webhook).layer(axum::extract::DefaultBodyLimit::max(
+                senate_core::trigger::BODY_LIMIT,
+            )),
+        );
+    }
+    routes
+        .route(senate_core::trigger::ADMIN_PATH, post(triggers::admin))
         .route("/healthz", get(|| async { "ok" }))
         .route(senate_core::worker::ADMIN_PATH, post(worker::admin))
         .merge(worker::routes(state.bound))
