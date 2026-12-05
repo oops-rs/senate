@@ -1270,6 +1270,8 @@ macro_rules! request_selector {
             | Request::Join { session, .. }
             | Request::JoinAs { session, .. }
             | Request::Search { session, .. }
+            | Request::Directory { session, .. }
+            | Request::FederationMemory { session, .. }
             | Request::Memory { session, .. }
             | Request::ParentContext { session, .. }
             | Request::MemoryEdit { session, .. }

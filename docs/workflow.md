@@ -200,6 +200,12 @@ senate committee unarchive api-test           # back again
 
 An archived committee is hidden from `senate committee`, the app roster, completion, and the sidebar. It rejects new threads, seats, spawns, or agent connections, while open threads may still be answered and closed and its log, memory, and search stay readable. Archiving is refused while a hosted session on it runs or any agent is connected to it. Only the Speaker in person (outside any coding session's process tree) may archive or unarchive.
 
+## Find a committee or a remembered decision
+
+Run `senate directory` to list visible open committees and their seats. Search names, aliases, duties and card text with `senate directory storage`. Use `--committee commons` to narrow the search and `--json` for structured results. A committee match includes its whole roster. A member match shows matching seats and the committee-wide active count. Online seats and paused, resumable seats (idle) count as active. Cards appear where the server has a card registry. The directory also lists the configured parent and the seats registered by child Senates.
+
+Run `senate committee memory search "storage layout" --all-committees` to search across visible open committees on this Senate. Results carry the originating committee, point seq, timestamp and source seqs, with thread and commit references when recorded. Matches rank by matching search terms, then recency. Add `--all` to include replaced and deleted points, or `--json` for structured results. Without `--all-committees`, searches use the current committee (or `--committee`). Corrections and deletions address a single committee.
+
 ## Cleaning Up
 
 `senate session cleanup` removes leftover seats, aliases, queued messages, stopped terminals, and dead threads in one go:

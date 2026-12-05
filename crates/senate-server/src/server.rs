@@ -315,7 +315,9 @@ impl ServerBuilder {
             source,
         })?;
 
+        let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let mut app = http::router(AppState {
+            cards: observe.clone(),
             machine: local_person.is_some(),
             bound: local_addr,
             workers,
@@ -331,7 +333,6 @@ impl ServerBuilder {
                 .clone()
                 .layer(axum::Extension(http::LocalPerson(person))),
         });
-        let observe = observe.filter(|registry| embedded && registry.address() == local_addr);
         let observe_enabled = observe.is_some();
         if let Some(registry) = &observe {
             registry.attach_senate(Arc::new(crate::observe::Source::new(&hub, registry)));

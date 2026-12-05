@@ -567,6 +567,35 @@ pub(super) fn history() -> Vec<CompletionCandidate> {
     )
 }
 
+fn directory_rows() -> Vec<senate_core::api::DirectoryCommittee> {
+    request::<senate_core::api::DirectoryReply>(&Request::Directory {
+        session: Default::default(),
+        query: None,
+        committee: None,
+    })
+    .map(|r| r.committees)
+    .unwrap_or_default()
+}
+
+pub(super) fn directory_committees() -> Vec<CompletionCandidate> {
+    candidates(directory_rows().into_iter().map(|c| c.id.to_string()))
+}
+
+pub(super) fn directory() -> Vec<CompletionCandidate> {
+    let mut names = BTreeMap::new();
+    for row in directory_rows() {
+        let id = row.id.to_string();
+        names.insert(id.clone(), String::new());
+        for member in row.members {
+            names.insert(member.address.to_string(), id.clone());
+            if let Some(alias) = member.alias {
+                names.insert(alias.to_string(), id.clone());
+            }
+        }
+    }
+    described(names)
+}
+
 pub(super) fn committees() -> Vec<CompletionCandidate> {
     let Some(rows) = request::<Vec<ipc::RosterCommittee>>(&Request::Roster) else {
         return Vec::new();

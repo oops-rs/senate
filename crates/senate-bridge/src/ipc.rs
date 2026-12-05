@@ -1681,6 +1681,23 @@ pub enum Request {
         committee: CommitteeId,
         senator: SenatorName,
     },
+    /// Capability map in the Senate selected by the caller.
+    Directory {
+        #[serde(default)]
+        session: SessionSelector,
+        query: Option<String>,
+        committee: Option<CommitteeId>,
+    },
+    /// Read across open committees without changing the caller's binding.
+    FederationMemory {
+        #[serde(default)]
+        session: SessionSelector,
+        query: String,
+        limit: Option<usize>,
+        #[serde(default)]
+        all: bool,
+        committees: Option<Vec<CommitteeId>>,
+    },
     /// What the committee knows: its memory points matching `query`
     /// (empty: the newest), only those in force unless `all`.
     Memory {

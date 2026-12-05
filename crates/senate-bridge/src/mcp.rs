@@ -78,6 +78,7 @@ use crate::session::Runtime;
 
 use crate::routing;
 
+pub(crate) mod discovery;
 mod secretary_work;
 
 pub const SERVER_NAME: &str = "senate";
@@ -259,7 +260,7 @@ distilled from its discussion (and people corrected), each with the seqs of the 
 from; a newer point replaces an older one. Look here first when you need to know how something \
 was settled or who owns what; use search for the raw log and anything recent. `query`: words to \
 look for (empty for the newest points). `all`: include points that were replaced or deleted. \
-`limit`: how many (default 10, at most 50). `committee`: defaults to this session's committee.";
+`limit`: how many (default 10, at most 50). `committee`: defaults to this session's committee. Use all_committees for every open committee in this Senate or committees for a subset.";
 
 const PARENT_CONTEXT: &str = "Read, never write, what the Senate above knows on this session's \
 committee, when this Senate is a child of one and shares the committee with it: its current \
@@ -383,7 +384,21 @@ pub struct ReceiptParams {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+pub struct DirectoryParams {
+    /// Case-insensitive text in a committee, senator, alias, duty, or card.
+    pub query: Option<String>,
+    /// Restrict the directory to this committee.
+    pub committee: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 pub struct MemoryParams {
+    /// Search every open committee in this Senate.
+    #[serde(default)]
+    pub all_committees: bool,
+    /// Search this subset of open committees.
+    pub committees: Option<Vec<String>>,
     /// Words to look for; empty for the newest points.
     #[serde(default)]
     pub query: Option<String>,
@@ -2248,11 +2263,61 @@ impl SenateMcp {
         ))
     }
 
+    #[tool(
+        name = "directory",
+        description = "Find committees and senators by name, alias, duty or card text in this Senate. Discover its parent and registered child seats before routing work. Both query and committee filters are optional."
+    )]
+    async fn directory(&self, params: Parameters<DirectoryParams>) -> Result<String, String> {
+        let p = params.0;
+        let reply = self
+            .call(&Request::Directory {
+                session: self.selector.clone(),
+                query: p.query,
+                committee: committee_arg(p.committee)?,
+            })
+            .await
+            .map_err(|e| describe(e, self.locale))?;
+        Ok(discovery::directory(&reply, self.locale))
+    }
+
     #[tool(name = "memory_search", description = MEMORY_SEARCH)]
     async fn memory_search(&self, params: Parameters<MemoryParams>) -> Result<String, String> {
         let p = params.0;
         let committee = committee_arg(p.committee)?;
         let limit = p.limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+        if p.all_committees || p.committees.is_some() {
+            if committee.is_some() || (p.all_committees && p.committees.is_some()) {
+                return Err(self
+                    .locale
+                    .pick("请选择一种委员会范围。", "Choose one committee scope.")
+                    .into());
+            }
+            let committees = p
+                .committees
+                .map(|ids| {
+                    ids.into_iter()
+                        .map(|id| id.parse::<CommitteeId>().map_err(|e| e.to_string()))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            if committees.as_ref().is_some_and(Vec::is_empty) {
+                return Err(self
+                    .locale
+                    .pick("请至少指定一个委员会。", "Specify at least one committee.")
+                    .into());
+            }
+            let reply = self
+                .call(&Request::FederationMemory {
+                    session: self.selector.clone(),
+                    query: p.query.unwrap_or_default(),
+                    limit,
+                    all: p.all.unwrap_or(false),
+                    committees,
+                })
+                .await
+                .map_err(|e| describe(e, self.locale))?;
+            return Ok(discovery::memory(&reply, self.locale));
+        }
         let reply: crate::ipc::MemoryReply = self
             .call(&Request::Memory {
                 session: self.selector.clone(),
@@ -3823,6 +3888,12 @@ fn role_description(
     description: &Option<std::borrow::Cow<'static, str>>,
     locale: Locale,
 ) -> Option<String> {
+    if name == "directory" && locale == Locale::Zh {
+        return Some("按名称、别名、职责或名片查询委员会及成员，也可查看上级和已登记的下级 Senate。query 和 committee 均可省略。".into());
+    }
+    if name == "memory_search" && locale == Locale::Zh {
+        return Some("按 query 搜索委员会记忆，默认当前委员会。all_committees 查询所有未归档委员会，committees 限定范围。每条结果标明来源。all 包含已替换或删除的记忆，limit 限制条数（默认 10，最多 50）。".into());
+    }
     if name == "whoami" && locale == Locale::Zh {
         return Some(
             "查看守护进程验证的 senator 身份、别名、委员会、职责、主席任命和办公桌角色。".into(),
@@ -4500,6 +4571,7 @@ mod tests {
                 "conference_post",
                 "conference_read",
                 "conference_rsvp",
+                "directory",
                 "duty",
                 "escalate",
                 "inbox",

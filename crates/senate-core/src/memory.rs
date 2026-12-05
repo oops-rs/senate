@@ -536,34 +536,52 @@ impl MemoryFold {
     /// Up to `limit` points matching `query`, best first. An empty query
     /// lists the newest. Retired points only with `all`.
     pub fn search(&self, query: &str, limit: usize, all: bool) -> Vec<MemoryHit> {
-        let wanted = |seq: &Seq| all || !self.retired.contains_key(seq);
-        let query_terms: BTreeSet<String> = terms(query).into_iter().collect();
+        let query_terms: BTreeSet<_> = terms(query).into_iter().collect();
         if query_terms.is_empty() {
             return self
                 .points
                 .values()
                 .rev()
-                .filter(|p| wanted(&p.seq))
+                .filter(|p| all || !self.retired.contains_key(&p.seq))
                 .take(limit)
                 .map(|p| self.hit(p))
                 .collect();
         }
-        let mut scores: HashMap<Seq, usize> = HashMap::new();
-        for term in &query_terms {
-            let Some(seqs) = self.index.get(term) else {
-                continue;
-            };
-            for seq in seqs.iter().filter(|s| wanted(s)) {
-                *scores.entry(*seq).or_default() += 1;
+        self.ranked(&query_terms, limit, all, |p| p.seq)
+            .into_iter()
+            .map(|(_, hit)| hit)
+            .collect()
+    }
+
+    /// Rank by matching terms and a caller's tie breaker. The federation
+    /// uses wall time because sequences from different logs are incomparable.
+    pub fn ranked<K: Ord>(
+        &self,
+        terms: &BTreeSet<String>,
+        limit: usize,
+        all: bool,
+        tie_breaker: impl Fn(&MemoryPoint) -> K,
+    ) -> Vec<(usize, MemoryHit)> {
+        let mut scores = HashMap::<Seq, usize>::new();
+        if terms.is_empty() {
+            scores.extend(self.points.keys().map(|seq| (*seq, 0)));
+        } else {
+            for term in terms {
+                for seq in self.index.get(term).into_iter().flatten() {
+                    *scores.entry(*seq).or_default() += 1;
+                }
             }
         }
-        let mut ranked: Vec<(usize, Seq)> = scores.into_iter().map(|(s, n)| (n, s)).collect();
-        ranked.sort_by(|a, b| b.cmp(a));
+        let mut ranked: Vec<_> = scores
+            .into_iter()
+            .filter(|(seq, _)| all || !self.retired.contains_key(seq))
+            .filter_map(|(seq, score)| self.points.get(&seq).map(|p| (score, tie_breaker(p), seq)))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.cmp(a));
         ranked
             .into_iter()
             .take(limit)
-            .filter_map(|(_, seq)| self.points.get(&seq))
-            .map(|p| self.hit(p))
+            .filter_map(|(score, _, seq)| self.get(seq).map(|hit| (score, hit)))
             .collect()
     }
 }
@@ -833,6 +851,22 @@ mod tests {
         );
         assert_eq!(fold.search("", 1, false)[0].point.seq, Seq(3));
         assert!(fold.search("nothing-like-it", 5, false).is_empty());
+    }
+
+    #[test]
+    fn federation_ranking_takes_the_limit_after_comparing_wall_time() {
+        let mut older_seq = point(1, "storage", &[1], &[]);
+        let newer_seq = point(2, "storage", &[2], &[]);
+        older_seq.ts = newer_seq.ts + chrono::Duration::minutes(1);
+        let fold = fold(&[older_seq, newer_seq]);
+        assert_eq!(fold.search("storage", 1, false)[0].point.seq, Seq(2));
+        for query in ["storage", ""] {
+            let terms = terms(query).into_iter().collect();
+            assert_eq!(
+                fold.ranked(&terms, 1, false, |p| p.ts)[0].1.point.seq,
+                Seq(1)
+            );
+        }
     }
 
     #[test]

@@ -182,3 +182,128 @@ async fn a_fresh_server_rebuilds_memory_from_the_log() {
     );
     server.running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn federation_search_limits_ranked_visible_points_and_preserves_local_sources() {
+    use senate_core::api::{FEDERATION_MEMORY_PATH, FederationMemoryReply};
+    use senate_core::{CommitteeArchive, CommitteeId, EventId};
+
+    let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |config| {
+        config.roster.principals[1].committees = Some([committee()].into_iter().collect());
+    })
+    .await;
+    let hub = &server.running.hub;
+    for (id, text) in [
+        ("commons", "storage layout"),
+        ("refund-v2", "storage"),
+        ("closed", "storage layout"),
+    ] {
+        let c = CommitteeId::new(id).unwrap();
+        let root = hub
+            .append(NewEvent::new(
+                c.clone(),
+                Kind::Question,
+                person_addr("alice"),
+                "Which revision?",
+            ))
+            .await
+            .unwrap()
+            .event
+            .seq;
+        let mut answer = NewEvent::new(c.clone(), Kind::Answer, person_addr("alice"), "Reviewed");
+        answer.thread = Some(root);
+        answer.refs = Some(senate_core::Refs {
+            commit: Some("abc123".into()),
+            ..Default::default()
+        });
+        hub.append(answer).await.unwrap();
+        let mut event = point(text, &[2, 7], &[]);
+        event.committee = c;
+        hub.append(event).await.unwrap();
+    }
+    hub.append(
+        CommitteeArchive {
+            archived: true,
+            by: name("alice"),
+        }
+        .event("closed".parse().unwrap(), EventId::new(), "archived".into()),
+    )
+    .await
+    .unwrap();
+    let read = |token, params: &'static str| {
+        let request = server.request(
+            Method::GET,
+            &format!("{FEDERATION_MEMORY_PATH}?{params}"),
+            token,
+        );
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<FederationMemoryReply>()
+                .await
+                .unwrap()
+                .points
+        }
+    };
+    let both = read(ALICE, "q=storage+layout").await;
+    assert_eq!(
+        both.iter()
+            .map(|h| h.committee.as_str())
+            .collect::<Vec<_>>(),
+        ["commons", "refund-v2"]
+    );
+    assert_eq!(both[0].seq, both[1].seq);
+    assert_eq!(both[0].sources[0].seq, Seq(2));
+    assert_eq!(both[0].sources[0].thread, Some(Seq(1)));
+    assert_eq!(both[0].sources[0].commit.as_deref(), Some("abc123"));
+    assert_eq!(both[0].sources[1].seq, Seq(7));
+    assert_eq!(both[0].sources[1].commit, None);
+    assert_eq!(
+        both[0].ts,
+        hub.get(&both[0].committee, both[0].seq)
+            .await
+            .unwrap()
+            .unwrap()
+            .ts
+    );
+    assert_eq!(
+        read(ALICE, "q=storage+layout&limit=1").await[0].text,
+        "storage layout"
+    );
+    assert_eq!(
+        read(ALICE, "q=storage&committees=refund-v2,closed")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(read(BOB, "q=storage").await[0].committee, committee());
+    assert!(read(BOB, "q=storage&committees=commons").await.is_empty());
+    for (method, token, want) in [
+        (Method::POST, ALICE, StatusCode::METHOD_NOT_ALLOWED),
+        (Method::GET, "invalid", StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(
+            server
+                .request(method, FEDERATION_MEMORY_PATH, token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            want
+        );
+    }
+    assert_eq!(
+        server
+            .request(Method::GET, "/v1/committees/commons/memory", BOB)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    server.running.shutdown().await.unwrap();
+}

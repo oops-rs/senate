@@ -641,6 +641,7 @@ async fn ask_answer_and_catch_up_end_to_end() {
         "conference_post",
         "conference_read",
         "conference_rsvp",
+        "directory",
         "duty",
         "escalate",
         "inbox",
@@ -2789,4 +2790,226 @@ async fn the_person_corrects_and_deletes_memory_in_their_own_name() {
     .await;
     assert!(refused.is_err());
     h.stop().await;
+}
+
+/// Launched as the hosted runtime by the integration test below. The socket
+/// handshake waits for spawn registration and returns the actual MCP replies.
+#[tokio::test]
+#[ignore = "hosted fixture subprocess"]
+async fn directory_hosted_client() {
+    let mut control = BufReader::new(
+        tokio::net::UnixStream::connect("fixture.sock")
+            .await
+            .unwrap(),
+    );
+    let mut id = String::new();
+    control.read_line(&mut id).await.unwrap();
+    let session = selector(id.trim());
+    let socket = senate_bridge::Paths::from_env().unwrap().socket();
+    let mut mcp = McpClient::start(socket, session).await;
+    let directory = mcp.call("directory", json!({"query":"other"})).await;
+    let local = mcp.call("memory_search", json!({"query":"storage"})).await;
+    let federal = mcp
+        .call(
+            "memory_search",
+            json!({"query":"storage","all_committees":true}),
+        )
+        .await;
+    let subset = mcp
+        .call("memory_search", json!({"committees":["other"]}))
+        .await;
+    let result = json!([directory, local, federal, subset]);
+    control
+        .get_mut()
+        .write_all(format!("{result}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_and_federation_memory_from_hosted_mcp_and_cli() {
+    use senate_bridge::daemon::{DaemonOptions, start_with_host_binary};
+    use senate_bridge::ipc::{HostedRuntime, SpawnReply};
+    use senate_core::{Hub, MemoryPayload, Principal, RosterConfig};
+    use senate_log::MemoryStore;
+    use senate_server::{Server, ServerConfig, TokenConfig};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let mut h = Harness::new().await;
+    let server = Server::start(
+        ServerConfig::new(
+            RosterConfig {
+                principals: vec![Principal::new(name("alice"))],
+                ..Default::default()
+            },
+            vec![TokenConfig::with_token(name("alice"), "tok-alice")],
+        ),
+        Arc::new(MemoryStore::new()),
+    )
+    .await
+    .unwrap();
+    for id in ["refund-v2", "other"] {
+        server
+            .hub
+            .append(
+                NewEvent::new(
+                    id.parse().unwrap(),
+                    Kind::Note,
+                    Address::Speaker,
+                    format!("storage on {id}"),
+                )
+                .with_meta(
+                    meta::MEMORY,
+                    MemoryPayload::Point {
+                        refs: vec![Seq(1)],
+                        supersedes: vec![],
+                        digest: None,
+                    }
+                    .to_value(),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    // Short runtime paths also fit Darwin's sockaddr_un.
+    h.dir = tempfile::tempdir_in("/tmp").unwrap();
+    h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
+    h.paths.ensure_home().unwrap();
+    h.config.server_url = server.base_url();
+    let project = h.workdir("p", Some("refund-v2"));
+    let listener = tokio::net::UnixListener::bind(project.join("fixture.sock")).unwrap();
+    let fixture = h.dir.path().join("fixture");
+    let test = std::env::current_exe().unwrap();
+    std::fs::write(
+        &fixture,
+        "#!/bin/sh\nexec \"$0-suite\" --exact mcp::directory_hosted_client --ignored\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(test, h.dir.path().join("fixture-suite")).unwrap();
+    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        h.paths.config(),
+        format!("[companion]\nclaude_bin = {fixture:?}\n"),
+    )
+    .unwrap();
+    h.daemon = Some(
+        start_with_host_binary(
+            DaemonOptions {
+                paths: h.paths.clone(),
+                config: h.config.clone(),
+                timing: fast_timing(),
+                desktop: None,
+            },
+            env!("CARGO_BIN_EXE_senate").into(),
+        )
+        .await
+        .unwrap(),
+    );
+    let spawn: SpawnReply = ipc::request(
+        &h.socket(),
+        &Request::Spawn {
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Claude),
+            profile: None,
+            committee: committee(),
+            alias: Some(path("catalog")),
+            duty: None,
+            cwd: project.clone(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: Default::default(),
+        },
+        WAIT,
+        WAIT,
+    )
+    .await
+    .unwrap();
+    let (mut control, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    control
+        .write_all(format!("{}\n", spawn.session_id).as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(WAIT * 4, BufReader::new(control).read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let result: Value = serde_json::from_str(&line).unwrap();
+    for i in 0..4 {
+        assert_eq!(result[i][0], false, "{result}");
+    }
+    assert!(result[0][1].as_str().unwrap().contains("other"));
+    assert!(!result[1][1].as_str().unwrap().contains("storage on other"));
+    let federation = result[2][1].as_str().unwrap();
+    assert!(
+        federation.contains("storage on refund-v2") && federation.contains("from other seq 1"),
+        "{result}"
+    );
+    assert!(!result[3][1].as_str().unwrap().contains("refund-v2"));
+    assert_eq!(
+        server
+            .hub
+            .memory_search(&"other".parse().unwrap(), "storage", 10, false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let cli = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_senate"));
+        senate_bridge::testenv::isolate(&mut cmd, h.dir.path());
+        let output = cmd
+            .env("SENATE_HOME", h.paths.home())
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(cli(&["directory", "--committee", "refund-v2"]).contains("catalog"));
+    let directory: Value = serde_json::from_str(&cli(&["directory", "other", "--json"])).unwrap();
+    assert_eq!(directory["committees"].as_array().unwrap().len(), 1);
+    assert_eq!(directory["committees"][0]["id"], "other");
+    let points: Value = serde_json::from_str(&cli(&[
+        "committee",
+        "memory",
+        "search",
+        "storage",
+        "--all-committees",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(points["points"].as_array().unwrap().len(), 2);
+    cli(&[
+        "committee",
+        "memory",
+        "forget",
+        "1",
+        "--committee",
+        "refund-v2",
+    ]);
+    let remaining: Value = serde_json::from_str(&cli(&[
+        "committee",
+        "memory",
+        "storage",
+        "--all-committees",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(remaining["points"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["points"][0]["committee"], "other");
+    h.stop().await;
+    server.shutdown().await.unwrap();
 }

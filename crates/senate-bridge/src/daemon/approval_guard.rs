@@ -359,6 +359,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Aliases
         | Request::Receipt { .. }
         | Request::JoinAs { .. }
+        | Request::Directory { .. }
+        | Request::FederationMemory { .. }
         | Request::Memory { .. }
         | Request::ParentContext { .. }
         | Request::Search { .. }

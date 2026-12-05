@@ -654,7 +654,33 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
-    /// `GET .../brief`: the committee's brief, derived from its whole log.
+    /// Open committees, seats and declared federation links visible to this caller.
+    pub async fn directory(
+        &self,
+        query: &api::DirectoryQuery,
+    ) -> Result<api::DirectoryReply, ApiClientError> {
+        let _permit = self.short_request().await;
+        let response = self
+            .authed(self.http.get(self.url(api::DIRECTORY_PATH)))
+            .query(query)
+            .send()
+            .await?;
+        Ok(checked(response).await?.json().await?)
+    }
+
+    pub async fn federation_memory(
+        &self,
+        query: &api::FederationMemoryQuery,
+    ) -> Result<api::FederationMemoryReply, ApiClientError> {
+        let _permit = self.short_request().await;
+        let response = self
+            .authed(self.http.get(self.url(api::FEDERATION_MEMORY_PATH)))
+            .query(query)
+            .send()
+            .await?;
+        Ok(checked(response).await?.json().await?)
+    }
+
     /// `GET .../memory`: what the committee knows matching `query.q`.
     pub async fn memory(
         &self,

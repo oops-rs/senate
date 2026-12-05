@@ -174,17 +174,8 @@ enum CommitteeCmd {
     Memory {
         #[command(subcommand)]
         action: Option<MemoryCmd>,
-        /// Words to look for (default: the newest points).
-        words: Vec<String>,
-        /// Include points that were replaced or deleted.
-        #[arg(long)]
-        all: bool,
-        /// The committee (default: the one `senate committee where` shows for this directory).
-        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
-        committee: Option<CommitteeId>,
-        /// Print the daemon's result as JSON.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        search: MemorySearchArgs,
     },
     /// Show your recorded local Senate activity by day.
     Stats {
@@ -236,8 +227,24 @@ enum InboxCmd {
     },
 }
 
+#[derive(Args)]
+struct MemorySearchArgs {
+    #[arg(help = cli_help::locale().pick("搜索词（默认为最新记忆）。", "Words to look for (default: the newest points)."))]
+    words: Vec<String>,
+    #[arg(long, help = cli_help::locale().pick("包含已替换或删除的记忆。", "Include points that were replaced or deleted."))]
+    all: bool,
+    #[arg(long, help = cli_help::locale().pick("限定委员会（默认为当前委员会）。", "Limit the search to one committee (default: the current committee)."), add = ArgValueCandidates::new(completion::committees))]
+    committee: Option<CommitteeId>,
+    #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
+    json: bool,
+    #[arg(long, conflicts_with = "committee", help = cli_help::locale().pick("搜索所有未归档委员会。", "Search every open committee in this Senate."))]
+    all_committees: bool,
+}
+
 #[derive(Subcommand)]
 enum MemoryCmd {
+    #[command(about = cli_help::locale().pick("搜索委员会记忆。", "Search committee memory."))]
+    Search(MemorySearchArgs),
     /// Delete points (by seq) from what the committee knows.
     Forget {
         /// The points' seqs, as `senate committee memory` shows them.
@@ -392,6 +399,15 @@ struct WatchArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(about = cli_help::locale().pick("查找委员会、成员和职责。", "Find committees, senators and their duties."))]
+    Directory {
+        #[arg(help = cli_help::locale().pick("名称、别名、职责或名片内容。", "Name, alias, duty or card text."), add = ArgValueCandidates::new(completion::directory))]
+        query: Option<String>,
+        #[arg(long, help = cli_help::locale().pick("限定委员会。", "Limit results to this committee."), add = ArgValueCandidates::new(completion::directory_committees))]
+        committee: Option<CommitteeId>,
+        #[arg(long, help = cli_help::locale().pick("输出 JSON。", "Print JSON."))]
+        json: bool,
+    },
     #[command(about = cli_help::locale().pick("按委员会查看托管终端。", "Watch hosted terminals by committee."))]
     Watch(WatchArgs),
 
@@ -4516,26 +4532,34 @@ fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        CommitteeCmd::Memory {
-            action,
-            words,
-            all,
-            committee,
-            json,
-        } => {
-            let edit = match action {
-                None => None,
-                Some(MemoryCmd::Forget { seqs, committee }) => Some((
-                    committee,
-                    seqs.into_iter().map(Seq).collect::<Vec<_>>(),
-                    None,
-                )),
+        CommitteeCmd::Memory { action, search } => {
+            let (search, edit) = match action {
+                None => (search, None),
+                Some(MemoryCmd::Search(args)) => (args, None),
+                Some(MemoryCmd::Forget { seqs, committee }) => (
+                    search,
+                    Some((
+                        committee,
+                        seqs.into_iter().map(Seq).collect::<Vec<_>>(),
+                        None,
+                    )),
+                ),
                 Some(MemoryCmd::Correct {
                     seq,
                     text,
                     committee,
-                }) => Some((committee, vec![Seq(seq)], Some(text.join(" ")))),
+                }) => (
+                    search,
+                    Some((committee, vec![Seq(seq)], Some(text.join(" ")))),
+                ),
             };
+            let MemorySearchArgs {
+                words,
+                committee,
+                json,
+                all,
+                all_committees,
+            } = search;
             if let Some((at, targets, text)) = edit {
                 let posted: Posted = runtime(false)?.block_on(async {
                     let committee = committee_here(at.or(committee)).await?;
@@ -4560,6 +4584,23 @@ fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Result<()> {
                         posted.committee, posted.seq
                     ),
                 });
+                return Ok(());
+            }
+            if all_committees {
+                let reply = runtime(false)?.block_on(daemon_call(
+                    &paths,
+                    &Request::FederationMemory {
+                        session: SessionSelector::default(),
+                        query: words.join(" "),
+                        limit: None,
+                        all,
+                        committees: None,
+                    },
+                ))?;
+                if json {
+                    return print_json(&reply);
+                }
+                output.print(&mcp::discovery::memory(&reply, locale));
                 return Ok(());
             }
             let reply: ipc::MemoryReply = runtime(false)?.block_on(async {
@@ -4654,6 +4695,27 @@ fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Result<()> {
 fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
     let Output { terminal, verbose } = output;
     match command {
+        Cmd::Directory {
+            query,
+            committee,
+            json,
+        } => {
+            let (paths, settings) = settings_here();
+            let reply = runtime(false)?.block_on(daemon_call(
+                &paths,
+                &Request::Directory {
+                    session: SessionSelector::default(),
+                    query,
+                    committee,
+                },
+            ))?;
+            if json {
+                print_json(&reply)
+            } else {
+                output.print(&mcp::discovery::directory(&reply, settings.locale));
+                Ok(())
+            }
+        }
         Cmd::App { command } => run_app(command),
         Cmd::Thread {
             command: Some(command),

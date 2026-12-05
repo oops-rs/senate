@@ -4148,6 +4148,13 @@ impl Shared {
                 limit,
                 committee,
             } => wrap(on_heap(|| self.on_search(&session, committee, query, limit)).await),
+            Request::Directory { query, committee, .. } => wrap(on_heap(|| async {
+                self.api.directory(&api::DirectoryQuery { query, committee }).await.map_err(server_error)
+            }).await),
+            Request::FederationMemory { query, limit, all, committees, .. } => wrap(on_heap(|| async {
+                let committees = committees.map(|ids| ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(","));
+                self.api.federation_memory(&api::FederationMemoryQuery { q: query, limit, all, committees }).await.map_err(server_error)
+            }).await),
             Request::Memory {
                 session,
                 query,

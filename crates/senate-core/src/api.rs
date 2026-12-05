@@ -24,6 +24,8 @@
 //! | --- | --- | --- |
 //! | GET  | `/healthz` | → `"ok"` (no auth) |
 //! | GET  | `/v1/me` | → [`Me`] |
+//! | GET  | `/v1/directory?query=&committee=` | → [`DirectoryReply`] |
+//! | GET  | `/v1/memory/search?q=&committees=&limit=` | → [`FederationMemoryReply`] |
 //! | POST | `/v1/committees/{committee}/events` | [`NewEvent`] → [`AppendResponse`] |
 //! | GET  | `/v1/committees/{committee}/events?after=&limit=` | → [`EventsPage`] |
 //! | GET  | `/v1/committees/{committee}/stream?after=&senator=` | → SSE, see below |
@@ -161,6 +163,9 @@
 //! collide. A cursor never set reads as `{"seq": 0}`.
 //!
 //! Errors are a non-2xx status with an [`ApiError`] body.
+
+mod discovery;
+pub use discovery::*;
 
 use serde::{Deserialize, Serialize};
 

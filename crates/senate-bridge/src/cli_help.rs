@@ -23,7 +23,15 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
     (
         "资源",
         "Resources",
-        &["committee", "thread", "session", "senator", "desk", "app"],
+        &[
+            "committee",
+            "directory",
+            "thread",
+            "session",
+            "senator",
+            "desk",
+            "app",
+        ],
     ),
     ("本机管理", "Machine", &["setup", "update"]),
 ];

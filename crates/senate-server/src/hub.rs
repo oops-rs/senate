@@ -1454,6 +1454,36 @@ impl ServerHub {
             .map_err(log_error)
     }
 
+    pub(crate) fn agents_with_presence(
+        &self,
+        committee: &CommitteeId,
+        page: &PresencePage,
+        roster: &Roster,
+    ) -> Vec<SenatorName> {
+        let mut on: BTreeSet<_> = self.presence.agents_on(committee).into_iter().collect();
+        on.extend(page.agents.iter().map(|p| p.agent.clone()));
+        roster
+            .agents()
+            .into_iter()
+            .filter(|a| on.contains(a) && !self.presence.is_unseated(committee, a))
+            .collect()
+    }
+
+    pub(crate) async fn ranked_memory(
+        &self,
+        committee: &CommitteeId,
+        terms: &BTreeSet<String>,
+        limit: usize,
+        all: bool,
+    ) -> Result<Vec<(usize, MemoryHit)>, HubError> {
+        Ok(self
+            .folded(&self.briefs, committee)
+            .await?
+            .fold
+            .memory()
+            .ranked(terms, limit, all, |p| p.ts))
+    }
+
     /// Record activity in the committee writer's seat-change order.
     pub async fn record_heartbeat(
         &self,
@@ -1791,22 +1821,8 @@ impl Hub for ServerHub {
         &self,
         committee: &CommitteeId,
     ) -> Result<Vec<SenatorName>, HubError> {
-        let mut on: BTreeSet<SenatorName> =
-            self.presence.agents_on(committee).into_iter().collect();
-        on.extend(
-            self.presence(committee)
-                .await?
-                .agents
-                .into_iter()
-                .map(|p| p.agent),
-        );
-        Ok(self
-            .seats
-            .snapshot()
-            .agents()
-            .into_iter()
-            .filter(|a| on.contains(a) && !self.presence.is_unseated(committee, a))
-            .collect())
+        let page = self.presence(committee).await?;
+        Ok(self.agents_with_presence(committee, &page, &self.roster_now()))
     }
 
     /// An open stream, and either a heartbeat or the stream's opening within

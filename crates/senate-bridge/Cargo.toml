@@ -115,6 +115,8 @@ name = "native_codex"
 harness = false
 
 [dev-dependencies]
+senate-server.workspace = true
+senate-log.workspace = true
 axum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }

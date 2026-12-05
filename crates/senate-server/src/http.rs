@@ -4,6 +4,7 @@ mod chair_discussion;
 mod chat_sim;
 mod committee_seat;
 mod conference;
+mod discovery;
 mod error;
 mod roles;
 mod secretary_work;
@@ -40,6 +41,7 @@ pub(crate) use error::ApiFailure;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub(crate) cards: Option<Arc<senate_observe::Registry>>,
     pub(crate) machine: bool,
     pub(crate) bound: std::net::SocketAddr,
     pub(crate) workers: Option<std::sync::Arc<worker::Book>>,
@@ -60,6 +62,11 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route(senate_core::worker::ADMIN_PATH, post(worker::admin))
         .merge(worker::routes(state.bound))
+        .route(senate_core::api::DIRECTORY_PATH, get(discovery::directory))
+        .route(
+            senate_core::api::FEDERATION_MEMORY_PATH,
+            get(discovery::memory),
+        )
         .route("/v1/me", get(me))
         .route("/v1/aliases", get(list_aliases))
         .route("/v1/committee-aliases", get(committee_aliases))
@@ -1342,11 +1349,12 @@ async fn search(
 
 async fn memory(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<MemoryQuery>, QueryRejection>,
 ) -> Result<Json<MemoryResults>, ApiFailure> {
     let committee = committee_path(path)?;
+    state.require_read_committee(&person, &committee)?;
     let params = query(params)?;
     let limit = params.limit.unwrap_or(DEFAULT_SEARCH).clamp(1, MAX_SEARCH);
     let points = state
