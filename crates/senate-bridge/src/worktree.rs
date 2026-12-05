@@ -91,19 +91,28 @@ fn read(dir: &Path, args: &[&str]) -> Result<String> {
     checked(command(dir).args(args).output()?)
 }
 
+fn canonical(path: &Path) -> Result<PathBuf> {
+    Ok(crate::host::codex_backend::strip_verbatim_path(
+        &path.canonicalize()?,
+    ))
+}
+
 pub(crate) fn common_dir(dir: &Path) -> Result<PathBuf> {
     ensure!(dir.is_absolute(), "{}", dir.display());
     Directory::open(dir)?;
     match crate::git_read::read(dir) {
-        crate::git_read::Answer::Repository(repo) => return Ok(repo.common_dir),
+        crate::git_read::Answer::Repository(repo) => {
+            return Ok(crate::host::codex_backend::strip_verbatim_path(
+                &repo.common_dir,
+            ));
+        }
         crate::git_read::Answer::NotARepository => anyhow::bail!("{}", dir.display()),
         crate::git_read::Answer::Uncertain => {}
     }
-    Ok(PathBuf::from(read(
+    canonical(&PathBuf::from(read(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?)
-    .canonicalize()?)
+    )?))
 }
 
 /// Fail closed for a repository using external content conversion. Disabling
@@ -141,7 +150,10 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn repository_path(dir: &Path, flag: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(read(dir, &["rev-parse", "--path-format=absolute", flag])?).canonicalize()?)
+    canonical(&PathBuf::from(read(
+        dir,
+        &["rev-parse", "--path-format=absolute", flag],
+    )?))
 }
 
 fn read_admin_link(admin: &Path) -> Result<PathBuf> {
@@ -156,7 +168,7 @@ fn registered(source: &Path, path: &Path) -> Result<bool> {
     Ok(list
         .split('\0')
         .filter_map(|s| s.strip_prefix("worktree "))
-        .any(|s| Path::new(s).canonicalize().ok().as_deref() == Some(path)))
+        .any(|s| canonical(Path::new(s)).ok().as_deref() == Some(path)))
 }
 
 pub(crate) struct Prepared {
@@ -328,7 +340,7 @@ impl ManagedWorktree {
             .ancestors()
             .find(|p| p.exists())
             .context(locale.pick("找不到工作树根目录。", "Cannot resolve the worktree root."))?;
-        let root = ancestor.canonicalize()?.join(root.strip_prefix(ancestor)?);
+        let root = canonical(ancestor)?.join(root.strip_prefix(ancestor)?);
         ensure!(
             !root.join(label).join(name).starts_with(&source)
                 && !root.join(label).join(name).starts_with(&common),
@@ -466,15 +478,12 @@ impl ManagedWorktree {
 
     pub(crate) fn verify(&self, locale: Locale) -> Result<()> {
         let verify = || -> Result<bool> {
-            Ok(self.path.canonicalize()? == self.path
+            Ok(canonical(&self.path)? == self.path
                 && common_dir(&self.path)? == self.common
                 && common_dir(&self.source)? == self.common
                 && repository_path(&self.path, "--absolute-git-dir")? == self.admin
                 && Directory::open(&self.admin)?.read(OWNER, 65)? == self.token.as_bytes()
-                && self
-                    .admin
-                    .join(read_admin_link(&self.admin)?)
-                    .canonicalize()?
+                && canonical(&self.admin.join(read_admin_link(&self.admin)?))?
                     == self.path.join(".git")
                 && registered(&self.common, &self.path)?
                 && read(&self.path, &["symbolic-ref", "HEAD"])?
@@ -609,7 +618,7 @@ mod tests {
     fn only_a_person_or_a_matching_trusted_repository_can_start_a_managed_launch() -> Result<()> {
         use crate::ipc::SpawnDirectory;
         let temp = tempfile::tempdir()?;
-        let home = temp.path().canonicalize()?;
+        let home = canonical(temp.path())?;
         let root = home.join("configured-root");
         let repo = home.join("source");
         std::fs::create_dir(&repo)?;
@@ -667,7 +676,7 @@ mod tests {
     #[test]
     fn cleanup_requires_both_a_clean_checkout_and_a_merged_tip() -> Result<()> {
         let fixture = tempfile::tempdir()?;
-        let repo = fixture.path().canonicalize()?.join("source");
+        let repo = canonical(fixture.path())?.join("source");
         std::fs::create_dir(&repo)?;
         let git = |at: &Path, args: &[&str]| -> Result<String> {
             checked(
@@ -727,7 +736,7 @@ mod tests {
     #[test]
     fn binding_failure_rolls_back_but_a_preexisting_branch_is_preserved() -> Result<()> {
         let fixture = tempfile::tempdir()?;
-        let parent = fixture.path().canonicalize()?;
+        let parent = canonical(fixture.path())?;
         let repo = parent.join("source");
         std::fs::create_dir(&repo)?;
         read(&repo, &["init", "-b", "main"])?;
