@@ -14,6 +14,14 @@ nonisolated func L(_ key: String, _ args: CVarArg...) -> String {
     return withVaList(args) { NSString(format: format, locale: Locale.current, arguments: $0) as String }
 }
 
+/// Looks up `key` in the main bundle's string catalog, falling back to
+/// `fallback` until the key is added to `Localizable.xcstrings`.
+nonisolated func LFallback(_ key: String, _ fallback: String, _ args: CVarArg...) -> String {
+    let format = Bundle.main.localizedString(forKey: key, value: fallback, table: nil)
+    guard !args.isEmpty else { return format }
+    return withVaList(args) { NSString(format: format, locale: Locale.current, arguments: $0) as String }
+}
+
 /// The language the app was localized into: what the system language picked
 /// from the bundle's languages (`zh-Hans` or `en`), English when none fits.
 /// The core writes its texts in the same one.

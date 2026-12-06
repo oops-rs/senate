@@ -3,8 +3,8 @@ import SenateCore
 
 /// Live multi-party conference room: compact toolbar with topic & seat/state
 /// chips, full-height room transcript rendered via `ConversationPage`
-/// (`senate-markdown`), optional floating summary card (hidden by default),
-/// composer, and convener controls (Start Without Absent / Adjourn).
+/// (`senate-markdown`), composer, and convener controls (Start Without Absent /
+/// Adjourn). Metadata and seat statuses live in the right-hand inspector.
 struct ConferenceRoomView: View {
     @Bindable var store: CoreStore
     let id: String
@@ -22,7 +22,6 @@ private struct ConferenceRoomContent: View {
     @State private var showAdjournSheet = false
     @State private var adjournSummary = ""
     @State private var adjournDecisions = ""
-    @State private var showSummary = false
 
     private var summary: ConferenceSummaryView? {
         if let detail = store.conference, detail.summary.id == id {
@@ -36,68 +35,62 @@ private struct ConferenceRoomContent: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            VStack(spacing: 0) {
-                if let detail = store.conference, detail.summary.id == id {
-                    ConversationPane(store: store, source: .conference(id))
-                        .overlay(alignment: .bottom) {
-                            LinearGradient(
-                                colors: [Theme.surface.opacity(0), Theme.surface],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .frame(height: Theme.Space.xl)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                        }
-                    if let report = detail.summary.report {
-                        ReportBanner(report: report)
+        VStack(spacing: 0) {
+            if let detail = store.conference, detail.summary.id == id {
+                ConversationPane(store: store, source: .conference(id))
+                    .overlay(alignment: .bottom) {
+                        LinearGradient(
+                            colors: [Theme.surface.opacity(0), Theme.surface],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: Theme.Space.xl)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     }
-                } else if let error = store.conferenceError {
-                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        Text(verbatim: L("conference.failed"))
-                            .font(Theme.Fonts.heading)
-                            .foregroundStyle(Theme.onSurface)
-                        Text(verbatim: error)
-                            .font(Theme.Fonts.text)
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxWidth: Theme.readingWidth, alignment: .leading)
-                    .padding(Theme.Space.xl)
-                    Spacer()
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, Theme.Space.xl)
-                    Spacer()
+                if let report = detail.summary.report {
+                    ReportBanner(report: report)
                 }
-
-                if isAdjourned {
-                    Text(verbatim: L("conference.adjourned_readonly"))
-                        .font(Theme.Fonts.meta)
+            } else if let error = store.conferenceError {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text(verbatim: L("conference.failed"))
+                        .font(Theme.Fonts.heading)
+                        .foregroundStyle(Theme.onSurface)
+                    Text(verbatim: error)
+                        .font(Theme.Fonts.text)
                         .foregroundStyle(Theme.onSurfaceVariant)
-                        .padding(.vertical, Theme.Space.s)
-                } else if summary?.state == "in_session" {
-                    MessageComposer(
-                        text: Binding(
-                            get: { store.conferenceDrafts[id] ?? "" },
-                            set: { store.conferenceDrafts[id] = $0.isEmpty ? nil : $0 }
-                        ),
-                        label: L("inbox.reply"),
-                        placeholder: L("conference.reply_placeholder"),
-                        hint: nil,
-                        busy: store.isBusy("conf:\(id)"),
-                        online: store.state.online
-                    ) {
-                        Task { await store.sendConferenceMessage(id) }
-                    }
+                        .textSelection(.enabled)
                 }
+                .frame(maxWidth: Theme.readingWidth, alignment: .leading)
+                .padding(Theme.Space.xl)
+                Spacer()
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, Theme.Space.xl)
+                Spacer()
             }
 
-            if showSummary, let summary {
-                ConferenceSummaryPanel(summary: summary, isPresented: $showSummary)
+            if isAdjourned {
+                Text(verbatim: L("conference.adjourned_readonly"))
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .padding(.vertical, Theme.Space.s)
+            } else if summary?.state == "in_session" {
+                MessageComposer(
+                    text: Binding(
+                        get: { store.conferenceDrafts[id] ?? "" },
+                        set: { store.conferenceDrafts[id] = $0.isEmpty ? nil : $0 }
+                    ),
+                    label: L("inbox.reply"),
+                    placeholder: L("conference.reply_placeholder"),
+                    hint: nil,
+                    busy: store.isBusy("conf:\(id)"),
+                    online: store.state.online
+                ) {
+                    Task { await store.sendConferenceMessage(id) }
+                }
             }
         }
         .task(id: id) { await store.loadConference(id) }
@@ -173,9 +166,6 @@ private struct ConferenceRoomContent: View {
                 }
                 .disabled(busy)
             }
-            if summary != nil {
-                SummaryToggleButton(isPresented: $showSummary)
-            }
         }
     }
 
@@ -184,84 +174,6 @@ private struct ConferenceRoomContent: View {
         case "in_session": .accent
         case "convening": .attention
         default: .neutral
-        }
-    }
-}
-
-/// Floating top-trailing summary card holding conference metadata and full seat statuses.
-private struct ConferenceSummaryPanel: View {
-    let summary: ConferenceSummaryView
-    @Binding var isPresented: Bool
-
-    private func badgeColor(_ status: String) -> Color {
-        switch status {
-        case "seated", "delegate": Theme.primary
-        case "absent": Theme.onSurfaceVariant
-        default: Theme.attention
-        }
-    }
-
-    var body: some View {
-        FloatingSummaryPanel(
-            title: LFallback("summary.conference_title", "Conference"),
-            isPresented: $isPresented
-        ) {
-            SummaryRow(label: LFallback("summary.conference_title", "Conference")) {
-                Text(verbatim: summary.topic)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-
-            SummaryCopyRow(
-                label: "ID",
-                value: summary.id,
-                monospaced: true,
-                truncateMiddle: true
-            )
-
-            SummaryRow(label: LFallback("summary.convener", "Convener")) {
-                MentionText(summary.convener)
-            }
-
-            if summary.round > 0 {
-                SummaryRow(label: LFallback("summary.round", "Round")) {
-                    Text(verbatim: "\(summary.round)")
-                }
-            }
-
-            if !summary.seats.isEmpty {
-                SummaryRow(label: LFallback("summary.seats", "Seats")) {
-                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        ForEach(summary.seats, id: \.target) { seat in
-                            let color = badgeColor(seat.status)
-                            HStack(spacing: 6) {
-                                Text(verbatim: seat.target)
-                                    .font(Theme.Fonts.meta.weight(.medium))
-                                    .foregroundStyle(Theme.onSurface)
-                                Text(verbatim: "·")
-                                    .foregroundStyle(Theme.onSurfaceVariant)
-                                Text(verbatim: seat.statusLabel)
-                                    .font(Theme.Fonts.meta)
-                                    .foregroundStyle(color)
-                                if let participant = seat.participant {
-                                    Text(verbatim: Mentions.shared.plain(participant, committee: seat.committee))
-                                        .font(Theme.Fonts.meta)
-                                        .foregroundStyle(Theme.onSurfaceVariant)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-            }
-
-            SummaryRow(label: LFallback("summary.last_activity", "Last activity")) {
-                Ago(date: summary.adjournedAt ?? summary.createdAt)
-            }
         }
     }
 }

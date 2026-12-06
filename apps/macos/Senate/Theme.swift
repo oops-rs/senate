@@ -107,9 +107,6 @@ enum Theme {
         static let code = Font.system(size: 12.5, design: .monospaced)
     }
 
-    /// Added between the lines of reading text (16 pt on a 24 pt line).
-    static let readingLineSpacing: CGFloat = 5
-
     // MARK: Space and shape
 
     /// Gaps, on a 4 pt grid.
@@ -128,7 +125,6 @@ enum Theme {
         /// A pane of a split workspace (`PaneCard`).
         static let pane: CGFloat = 12
         static let card: CGFloat = 16
-        static let bubble: CGFloat = 20
         static let composer: CGFloat = 24
     }
 

@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use chrono::Utc;
 use senate_bridge::Paths;
 use senate_bridge::approvals::{Approval, Decision};
-use senate_bridge::delivery::codex::CodexConfig;
 use senate_bridge::ipc::{
     DefaultSecretary, DefaultSecretaryState, DeskDecision, DeskItemDetail, DeskOutcome,
     EnsureAction, Request, SessionRow, SessionSelector, ThreadReply, TimelineDirection,
@@ -226,7 +225,6 @@ pub fn short_session_name(display_name: String, committee: Option<String>) -> St
 
 /// Whether `committee` is the Secretary's underlying committee (defaults to
 /// `"office"` when `secretary_committee` is `None` or empty).
-#[uniffi::export]
 pub fn is_secretary_committee(
     committee: Option<String>,
     secretary_committee: Option<String>,
@@ -395,16 +393,6 @@ impl AppCore {
             .socket()
             .parent()
             .map_or_else(String::new, |p| p.display().to_string())
-    }
-
-    /// Write texts in another language from now on; the next state follows.
-    pub fn set_language(&self, language: Option<String>) {
-        let locale = locale_of(language.as_deref());
-        names::update(|n| n.locale = locale);
-        *self.locale.lock().unwrap_or_else(|e| e.into_inner()) = locale;
-        if let Some(driver) = self.driver.get() {
-            driver.set_locale(locale);
-        }
     }
 
     /// Connect to the daemon and keep connecting: from now on every change
@@ -631,25 +619,6 @@ impl AppCore {
     /// Keep this ID across retries of a single decision.
     pub fn new_desk_action_id(&self) -> String {
         EventId::new().to_string()
-    }
-
-    /// A missing reason forwards the item. A present reason refuses it.
-    /// Kept for the app until it moves to [`Self::desk_decide`].
-    #[uniffi::method(default(user_verified = false))]
-    pub async fn decide_desk_item(
-        &self,
-        committee: String,
-        seq: u64,
-        item_id: String,
-        id: String,
-        reason: Option<String>,
-        user_verified: bool,
-    ) -> Result<DeskOutcomeView, CoreError> {
-        let decision = reason.map_or(crate::reads::DeskChoice::Forward, |reason| {
-            crate::reads::DeskChoice::Refuse { reason }
-        });
-        self.desk_decide(committee, seq, item_id, id, decision, user_verified)
-            .await
     }
 
     /// Decide a desk item: forward, refuse with a reason, answer as the
@@ -1275,23 +1244,6 @@ impl AppCore {
         }
     }
 
-    pub async fn list_conferences(&self) -> Result<Vec<ConferenceSummaryView>, CoreError> {
-        let locale = self.locale();
-        let request = Request::ConferenceList {
-            session: SessionSelector::default(),
-        };
-        let reply: senate_core::ConferenceList = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        let driver = self.driver()?;
-        driver.model().set_conferences(reply.clone());
-        Ok(reply
-            .conferences
-            .iter()
-            .map(|c| conference_summary_view(c, locale))
-            .collect())
-    }
-
     pub async fn conference_detail(&self, id: String) -> Result<ConferenceDetailView, CoreError> {
         let id = self.conference_id(&id)?;
         let locale = self.locale();
@@ -1313,35 +1265,6 @@ impl AppCore {
             person.as_ref(),
             locale,
         ))
-    }
-
-    pub async fn convene_conference(
-        &self,
-        topic: String,
-        seats: Vec<String>,
-    ) -> Result<ConferenceSummaryView, CoreError> {
-        let locale = self.locale();
-        let parsed = seats
-            .into_iter()
-            .map(|raw| {
-                senate_core::Locator::parse_short(&raw)
-                    .map(|target| senate_core::ConferenceSeatInput { target })
-                    .map_err(|e| CoreError::Invalid {
-                        message: e.to_string(),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let request = Request::ConferenceConvene {
-            review: Default::default(),
-            session: SessionSelector::default(),
-            topic,
-            seats: parsed,
-            linked_threads: Vec::new(),
-        };
-        let summary: senate_core::ConferenceSummary = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(conference_summary_view(&summary, locale))
     }
 
     pub async fn start_conference(&self, id: String) -> Result<ConferenceSummaryView, CoreError> {
@@ -1414,24 +1337,6 @@ impl AppCore {
     /// session watch`).
     pub fn watch_terminal(&self) -> TerminalCommand {
         self.senate_command(&["session", "watch"])
-    }
-
-    /// What to run to open Codex in a terminal: resuming `thread_id` in its
-    /// directory, or a new Codex when `None`. Reads `[codex]` from
-    /// `senate.toml` for the binary and the `--remote` address.
-    pub fn codex_terminal(&self, thread_id: Option<String>) -> Result<TerminalCommand, CoreError> {
-        let config = CodexConfig::load(&self.paths.config())
-            .map_err(|message| CoreError::Setup { message })?;
-        let cwd = thread_id.as_ref().and_then(|id| {
-            self.driver.get().and_then(|d| {
-                d.model()
-                    .codex_sessions()
-                    .into_iter()
-                    .find(|x| &x.session_id == id)
-                    .map(|x| x.cwd.display().to_string())
-            })
-        });
-        Ok(terminal_command(&config, cwd, thread_id.as_deref()))
     }
 }
 
@@ -1638,36 +1543,6 @@ impl Sink for ListenerSink {
     }
 }
 
-/// The command line for "open in terminal" from `[codex]` in `senate.toml`.
-pub fn terminal_command(
-    config: &CodexConfig,
-    cwd: Option<String>,
-    thread: Option<&str>,
-) -> TerminalCommand {
-    let bin = config
-        .bin
-        .as_ref()
-        .map_or_else(|| "codex".to_string(), |b| b.display().to_string());
-    let remote = model::codex_remote(config.listen.as_deref());
-    let cwd = cwd.filter(|c| !c.is_empty());
-    let mut argv = vec![bin.clone()];
-    if thread.is_some() {
-        argv.push("resume".into());
-    }
-    argv.push("--remote".into());
-    argv.push(remote.clone());
-    if let Some(id) = thread {
-        argv.push(id.into());
-    }
-    let shell_line = model::codex_shell_line(&bin, &remote, cwd.as_deref(), thread);
-    TerminalCommand {
-        argv,
-        cwd,
-        apple_script: model::terminal_script(&shell_line),
-        shell_line,
-    }
-}
-
 /// Logs to stderr, `RUST_LOG` or `senate_app_core=info`; once per process.
 fn init_logging() {
     use tracing_subscriber::layer::SubscriberExt;
@@ -1706,28 +1581,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_command_resumes_in_the_thread_directory() {
-        let config = CodexConfig::default();
-        let c = terminal_command(&config, Some("/w/my repo".into()), Some("019a"));
-        assert_eq!(c.argv, ["codex", "resume", "--remote", "unix://", "019a"]);
-        assert_eq!(c.cwd.as_deref(), Some("/w/my repo"));
-        assert_eq!(
-            c.shell_line,
-            "cd '/w/my repo' && codex resume --remote unix:// 019a"
-        );
-        assert!(c.apple_script.contains("tell application \"Terminal\""));
-
-        let config = CodexConfig {
-            listen: Some("ws://127.0.0.1:4500".into()),
-            bin: Some("/opt/codex".into()),
-            ..Default::default()
-        };
-        let c = terminal_command(&config, None, None);
-        assert_eq!(c.argv, ["/opt/codex", "--remote", "ws://127.0.0.1:4500"]);
-        assert_eq!(c.cwd, None);
-    }
-
-    #[test]
     fn offline_state_before_start_in_either_language() {
         let core =
             AppCore::new(Some("/nonexistent/senate".into()), Some("zh-Hans".into())).unwrap();
@@ -1737,13 +1590,14 @@ mod tests {
         assert_eq!(s.counts.pending, 0);
         assert_eq!(core.senate_home(), "/nonexistent/senate");
         assert_eq!(core.refresh(), Err(CoreError::NotStarted));
-        core.set_language(Some("en-US".into()));
-        assert_eq!(core.snapshot().menu.title, "Senate: offline");
+
+        let en = AppCore::new(Some("/nonexistent/senate".into()), Some("en-US".into())).unwrap();
+        assert_eq!(en.snapshot().menu.title, "Senate: offline");
         // Anything that is neither language is English.
-        core.set_language(Some("fr".into()));
-        assert_eq!(core.snapshot().menu.title, "Senate: offline");
-        core.set_language(None);
-        assert_eq!(core.snapshot().menu.title, "Senate: offline");
+        let fr = AppCore::new(Some("/nonexistent/senate".into()), Some("fr".into())).unwrap();
+        assert_eq!(fr.snapshot().menu.title, "Senate: offline");
+        let default = AppCore::new(Some("/nonexistent/senate".into()), None).unwrap();
+        assert_eq!(default.snapshot().menu.title, "Senate: offline");
     }
 
     #[test]

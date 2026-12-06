@@ -223,17 +223,13 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func attachTerminal(label _: String) throws -> TerminalCommand { fatalError() }
     func attachTerminalForSession(sessionId _: String) -> TerminalCommand { fatalError() }
     func close(committee _: String, thread _: UInt64) async throws {}
-    func codexTerminal(threadId _: String?) throws -> TerminalCommand { fatalError() }
     func committeeThreads(committee _: String, includeArchived _: Bool, limit _: UInt32?, cursor _: String?) async throws -> CommitteeThreadPage { fatalError() }
     func conferenceDetail(id _: String) async throws -> ConferenceDetailView { fatalError() }
-    func conveneConference(topic _: String, seats _: [String]) async throws -> ConferenceSummaryView { fatalError() }
-    func decideDeskItem(committee _: String, seq _: UInt64, itemId _: String, id _: String, reason _: String?, userVerified _: Bool) async throws -> DeskOutcomeView { fatalError() }
     func deskDecide(committee _: String, seq _: UInt64, itemId _: String, id _: String, decision _: DeskChoice, userVerified _: Bool) async throws -> DeskOutcomeView { fatalError() }
     func deskItem(committee _: String, seq _: UInt64) async throws -> DeskItemView { fatalError() }
     func forgetSession(sessionId _: String) async throws {}
     func history(committee _: String?, before _: String?, limit _: UInt32) async throws -> HistoryPage { fatalError() }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
-    func listConferences() async throws -> [ConferenceSummaryView] { [] }
     func markRead(committee _: String, thread _: UInt64, seen _: UInt64) async throws {}
     func newDeskActionId() -> String { "id" }
     func observeEndpoint() async throws -> ObserveEndpoint { fatalError() }
@@ -251,7 +247,6 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func searchSessions(query _: String, committee _: String?, cursor _: String?, limit _: UInt32) async throws -> SearchPage { fatalError() }
     func senateHome() -> String { "" }
     func sessionDrop(sessionId _: String, name _: String, bytes _: Data) async throws -> String { "" }
-    func setLanguage(language _: String?) {}
     func setProfileCard(document _: String) async throws {}
     func setUnsafeIgnoreExecutionAuth(enabled _: Bool, userVerified _: Bool) async throws -> Bool { false }
     func spawnSession(committee _: String, profile _: String?, runtime _: String?, cwd _: String, alias _: String?, prompt _: String?) async throws -> SpawnedSession { fatalError() }
