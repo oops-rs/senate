@@ -64,6 +64,7 @@ async fn until(listener: &Listener, what: &str, ok: impl Fn(&AppState) -> bool) 
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tokio::test]
 async fn personal_stats_round_trip_through_the_core() {
     let (dir, socket, world) = setup();
@@ -521,32 +522,35 @@ async fn hosted_sessions_show_their_waiting_prompt_and_stop_and_restore() {
     );
     assert_eq!(listener.prompts.lock().unwrap().len(), 1, "notified once");
 
-    // Attaching is a terminal command; the decision is the person's, there.
-    let attach = core.attach_terminal(lead.label.clone()).unwrap();
-    assert_eq!(attach.argv, ["senate", "attach", "refund-v2::lead"]);
-    assert!(attach.shell_line.starts_with("SENATE_HOME="));
-    assert!(attach.shell_line.ends_with("senate attach refund-v2::lead"));
-    let exact = core.attach_terminal_for_session(lead.session_id.clone());
-    assert_eq!(
-        exact.argv,
-        [
-            "senate",
-            "attach",
-            &format!("--session={}", lead.session_id)
-        ]
-    );
-    assert_eq!(core.watch_terminal().argv, ["senate", "watch"]);
-    // Once the service install has put its `senate` beside the daemon, that
-    // signed copy runs, not whatever `senate` the PATH finds first.
-    let installed = dir.path().join("bin").join("senate");
-    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
-    std::fs::write(&installed, b"").unwrap();
-    let installed = installed.display().to_string();
-    assert_eq!(core.watch_terminal().argv, [installed.as_str(), "watch"]);
-    assert_eq!(
-        core.attach_terminal(lead.label.clone()).unwrap().argv,
-        [installed.as_str(), "attach", "refund-v2::lead"]
-    );
+    #[cfg(feature = "desktop")]
+    {
+        // Attaching is a terminal command; the decision is the person's, there.
+        let attach = core.attach_terminal(lead.label.clone()).unwrap();
+        assert_eq!(attach.argv, ["senate", "attach", "refund-v2::lead"]);
+        assert!(attach.shell_line.starts_with("SENATE_HOME="));
+        assert!(attach.shell_line.ends_with("senate attach refund-v2::lead"));
+        let exact = core.attach_terminal_for_session(lead.session_id.clone());
+        assert_eq!(
+            exact.argv,
+            [
+                "senate",
+                "attach",
+                &format!("--session={}", lead.session_id)
+            ]
+        );
+        assert_eq!(core.watch_terminal().argv, ["senate", "watch"]);
+        // Once the service install has put its `senate` beside the daemon, that
+        // signed copy runs, not whatever `senate` the PATH finds first.
+        let installed = dir.path().join("bin").join("senate");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, b"").unwrap();
+        let installed = installed.display().to_string();
+        assert_eq!(core.watch_terminal().argv, [installed.as_str(), "watch"]);
+        assert_eq!(
+            core.attach_terminal(lead.label.clone()).unwrap().argv,
+            [installed.as_str(), "attach", "refund-v2::lead"]
+        );
+    }
 
     // The prompt is a permission prompt: the app may answer it, as the
     // person, through the daemon.
@@ -883,6 +887,7 @@ async fn the_default_secretary_is_read_then_ensured_and_a_stopped_one_refused() 
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tokio::test]
 async fn history_pages_filters_searches_forgets_and_restores() {
     use senate_app_core::history::SearchKind;
@@ -1073,6 +1078,7 @@ async fn committee_activity_records_are_exposed_through_the_facade() {
     core.stop_activity(id);
 }
 
+#[cfg(feature = "desktop")]
 #[tokio::test]
 async fn app_links_read_the_installation_and_resolve_history_ids_without_acting() {
     let (dir, socket, world) = setup();

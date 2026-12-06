@@ -127,6 +127,7 @@ impl From<ApprovalDecision> for Decision {
 /// What to run in a terminal for a Codex thread. The app runs it (the core
 /// does not drive other apps): `apple_script` for Terminal.app, or `argv`
 /// in `cwd` for any other terminal.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TerminalCommand {
     pub argv: Vec<String>,
@@ -703,76 +704,6 @@ impl AppCore {
         Ok(reply.enabled)
     }
 
-    /// A new observer grant for a scene the person allows in this app:
-    /// metadata only, every committee now and later, this Senate's direct
-    /// links (topology) only when the scene asks for them, for 30 days. The
-    /// person-only path the `senate observe token create` command uses; the
-    /// daemon checks the caller. The bearer comes back once: keep it in the
-    /// Keychain.
-    pub async fn observe_grant(
-        &self,
-        name: String,
-        topology: bool,
-    ) -> Result<ObserveGrant, CoreError> {
-        let request = Request::ObserveAdmin {
-            command: senate_observe::AdminRequest::Create {
-                grant: senate_observe::CreateGrant {
-                    name,
-                    committees: None,
-                    all_committees: true,
-                    scope: senate_observe::Scope::Metadata,
-                    lines: None,
-                    origins: Vec::new(),
-                    topology,
-                    expires_in_days: Some(30),
-                },
-            },
-        };
-        let issued: senate_observe::IssuedGrant = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(ObserveGrant {
-            url: issued.url,
-            token: issued.token,
-            id: issued.grant.id,
-            expires_at: issued.grant.expires_at.to_rfc3339(),
-        })
-    }
-
-    /// Where this machine's Observe is now, as the daemon says over the
-    /// app's own IPC: its installation id and base URL. A scene's client
-    /// asks on every (re)connect and sends its bearer nowhere else.
-    pub async fn observe_endpoint(&self) -> Result<ObserveEndpoint, CoreError> {
-        let request = Request::ObserveAdmin {
-            command: senate_observe::AdminRequest::Identity,
-        };
-        let installation: senate_observe::Installation = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(ObserveEndpoint {
-            id: installation.id,
-            url: installation.url,
-        })
-    }
-
-    /// The observer grants the daemon holds (ids, names, expiry; no secrets).
-    pub async fn observe_grants(&self) -> Result<Vec<ObserveGrantInfo>, CoreError> {
-        let request = Request::ObserveAdmin {
-            command: senate_observe::AdminRequest::List,
-        };
-        let grants: Vec<senate_observe::GrantInfo> = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(grants
-            .into_iter()
-            .map(|g| ObserveGrantInfo {
-                id: g.id,
-                name: g.name,
-                expires_at: g.expires_at.to_rfc3339(),
-            })
-            .collect())
-    }
-
     /// Replace the person's own profile card (`document` is a JSON object,
     /// or `null` to clear it), as the person: the app has already asked
     /// them. The daemon checks the caller and the card's limits.
@@ -786,116 +717,6 @@ impl AppCore {
             move |driver| async move { driver.read::<serde_json::Value>(&request).await },
         )
         .await?;
-        Ok(())
-    }
-
-    /// Revoke an observer grant (its bearer stops working at once).
-    pub async fn observe_revoke(&self, id: String) -> Result<(), CoreError> {
-        let request = Request::ObserveAdmin {
-            command: senate_observe::AdminRequest::Revoke { id },
-        };
-        self.on_runtime(
-            move |driver| async move { driver.read::<serde_json::Value>(&request).await },
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Local personal activity for two inclusive ISO calendar dates and an
-    /// IANA timezone. The report is local to this machine.
-    pub async fn stats(
-        &self,
-        from: String,
-        to: String,
-        tz: String,
-    ) -> Result<crate::stats::StatsReport, CoreError> {
-        let date = |value: &str| {
-            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|error| {
-                CoreError::Invalid {
-                    message: error.to_string(),
-                }
-            })
-        };
-        let request = Request::Stats {
-            from: date(&from)?,
-            to: date(&to)?,
-            tz,
-        };
-        let data: senate_bridge::stats::StatsReply = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(data.into())
-    }
-
-    /// A page of ended and stopped sessions, newest first, on `committee`
-    /// (all when `None`), after the page `before` named.
-    pub async fn history(
-        &self,
-        committee: Option<String>,
-        before: Option<String>,
-        limit: u32,
-    ) -> Result<crate::history::HistoryPage, CoreError> {
-        let committee =
-            committee
-                .map(CommitteeId::new)
-                .transpose()
-                .map_err(|e| CoreError::Invalid {
-                    message: e.to_string(),
-                })?;
-        let request = Request::SessionHistory {
-            committee,
-            before,
-            limit: Some(limit as usize),
-        };
-        let reply: senate_bridge::ipc::SessionHistoryReply = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(crate::history::HistoryPage {
-            rows: reply.rows.into_iter().map(Into::into).collect(),
-            next: reply.next_before,
-        })
-    }
-
-    /// Search past and live conversations for `query`.
-    pub async fn search_sessions(
-        &self,
-        query: String,
-        committee: Option<String>,
-        cursor: Option<String>,
-        limit: u32,
-    ) -> Result<crate::history::SearchPage, CoreError> {
-        let committee =
-            committee
-                .map(CommitteeId::new)
-                .transpose()
-                .map_err(|e| CoreError::Invalid {
-                    message: e.to_string(),
-                })?;
-        let request = Request::SessionSearch {
-            query,
-            committee,
-            limit: Some(limit as usize),
-            cursor,
-        };
-        let reply: senate_bridge::ipc::SessionSearchReply = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(crate::history::SearchPage {
-            hits: reply.hits.into_iter().map(Into::into).collect(),
-            next: reply.next_cursor,
-            indexing: reply.indexing,
-            indexed: reply.progress.map(|p| p.indexed as u64),
-            total: reply.progress.map(|p| p.total as u64),
-        })
-    }
-
-    /// Forget an ended or stopped session's record (not the agent's own
-    /// transcript, which stays where its runtime keeps it).
-    pub async fn forget_session(&self, session_id: String) -> Result<(), CoreError> {
-        let request = Request::SessionForget { session_id };
-        let _: serde_json::Value = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
         Ok(())
     }
 
@@ -1319,6 +1140,190 @@ impl AppCore {
             .await?;
         Ok(conference_summary_view(&res, locale))
     }
+}
+
+#[cfg(feature = "desktop")]
+#[uniffi::export]
+impl AppCore {
+    /// A new observer grant for a scene the person allows in this app:
+    /// metadata only, every committee now and later, this Senate's direct
+    /// links (topology) only when the scene asks for them, for 30 days. The
+    /// person-only path the `senate observe token create` command uses; the
+    /// daemon checks the caller. The bearer comes back once: keep it in the
+    /// Keychain.
+    pub async fn observe_grant(
+        &self,
+        name: String,
+        topology: bool,
+    ) -> Result<ObserveGrant, CoreError> {
+        let request = Request::ObserveAdmin {
+            command: senate_observe::AdminRequest::Create {
+                grant: senate_observe::CreateGrant {
+                    name,
+                    committees: None,
+                    all_committees: true,
+                    scope: senate_observe::Scope::Metadata,
+                    lines: None,
+                    origins: Vec::new(),
+                    topology,
+                    expires_in_days: Some(30),
+                },
+            },
+        };
+        let issued: senate_observe::IssuedGrant = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(ObserveGrant {
+            url: issued.url,
+            token: issued.token,
+            id: issued.grant.id,
+            expires_at: issued.grant.expires_at.to_rfc3339(),
+        })
+    }
+
+    /// Where this machine's Observe is now, as the daemon says over the
+    /// app's own IPC: its installation id and base URL. A scene's client
+    /// asks on every (re)connect and sends its bearer nowhere else.
+    pub async fn observe_endpoint(&self) -> Result<ObserveEndpoint, CoreError> {
+        let request = Request::ObserveAdmin {
+            command: senate_observe::AdminRequest::Identity,
+        };
+        let installation: senate_observe::Installation = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(ObserveEndpoint {
+            id: installation.id,
+            url: installation.url,
+        })
+    }
+
+    /// The observer grants the daemon holds (ids, names, expiry; no secrets).
+    pub async fn observe_grants(&self) -> Result<Vec<ObserveGrantInfo>, CoreError> {
+        let request = Request::ObserveAdmin {
+            command: senate_observe::AdminRequest::List,
+        };
+        let grants: Vec<senate_observe::GrantInfo> = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(grants
+            .into_iter()
+            .map(|g| ObserveGrantInfo {
+                id: g.id,
+                name: g.name,
+                expires_at: g.expires_at.to_rfc3339(),
+            })
+            .collect())
+    }
+
+    /// Revoke an observer grant (its bearer stops working at once).
+    pub async fn observe_revoke(&self, id: String) -> Result<(), CoreError> {
+        let request = Request::ObserveAdmin {
+            command: senate_observe::AdminRequest::Revoke { id },
+        };
+        self.on_runtime(
+            move |driver| async move { driver.read::<serde_json::Value>(&request).await },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Local personal activity for two inclusive ISO calendar dates and an
+    /// IANA timezone. The report is local to this machine.
+    pub async fn stats(
+        &self,
+        from: String,
+        to: String,
+        tz: String,
+    ) -> Result<crate::stats::StatsReport, CoreError> {
+        let date = |value: &str| {
+            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|error| {
+                CoreError::Invalid {
+                    message: error.to_string(),
+                }
+            })
+        };
+        let request = Request::Stats {
+            from: date(&from)?,
+            to: date(&to)?,
+            tz,
+        };
+        let data: senate_bridge::stats::StatsReply = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(data.into())
+    }
+
+    /// A page of ended and stopped sessions, newest first, on `committee`
+    /// (all when `None`), after the page `before` named.
+    pub async fn history(
+        &self,
+        committee: Option<String>,
+        before: Option<String>,
+        limit: u32,
+    ) -> Result<crate::history::HistoryPage, CoreError> {
+        let committee =
+            committee
+                .map(CommitteeId::new)
+                .transpose()
+                .map_err(|e| CoreError::Invalid {
+                    message: e.to_string(),
+                })?;
+        let request = Request::SessionHistory {
+            committee,
+            before,
+            limit: Some(limit as usize),
+        };
+        let reply: senate_bridge::ipc::SessionHistoryReply = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(crate::history::HistoryPage {
+            rows: reply.rows.into_iter().map(Into::into).collect(),
+            next: reply.next_before,
+        })
+    }
+
+    /// Search past and live conversations for `query`.
+    pub async fn search_sessions(
+        &self,
+        query: String,
+        committee: Option<String>,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> Result<crate::history::SearchPage, CoreError> {
+        let committee =
+            committee
+                .map(CommitteeId::new)
+                .transpose()
+                .map_err(|e| CoreError::Invalid {
+                    message: e.to_string(),
+                })?;
+        let request = Request::SessionSearch {
+            query,
+            committee,
+            limit: Some(limit as usize),
+            cursor,
+        };
+        let reply: senate_bridge::ipc::SessionSearchReply = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(crate::history::SearchPage {
+            hits: reply.hits.into_iter().map(Into::into).collect(),
+            next: reply.next_cursor,
+            indexing: reply.indexing,
+            indexed: reply.progress.map(|p| p.indexed as u64),
+            total: reply.progress.map(|p| p.total as u64),
+        })
+    }
+
+    /// Forget an ended or stopped session's record (not the agent's own
+    /// transcript, which stays where its runtime keeps it).
+    pub async fn forget_session(&self, session_id: String) -> Result<(), CoreError> {
+        let request = Request::SessionForget { session_id };
+        let _: serde_json::Value = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(())
+    }
 
     /// What to run to open a hosted session's terminal: `senate attach
     /// <label>` (Ctrl-] detaches). A prompt Senate cannot answer is decided
@@ -1373,6 +1378,7 @@ impl AppCore {
     /// the one on the person's PATH: a signed daemon serves attach and watch
     /// only to a CLI that proves its caller, and the PATH may hold an older
     /// or an unsigned build.
+    #[cfg(feature = "desktop")]
     fn senate_command(&self, args: &[&str]) -> TerminalCommand {
         let home = self.senate_home();
         let installed = std::path::Path::new(&home).join("bin").join("senate");
@@ -1644,6 +1650,7 @@ mod tests {
 
 /// An observer grant issued to this app ([`AppCore::observe_grant`]): the
 /// Observe base URL and the bearer, shown once.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ObserveGrant {
     pub url: String,
@@ -1654,6 +1661,7 @@ pub struct ObserveGrant {
 }
 
 /// Where this machine's Observe is ([`AppCore::observe_endpoint`]).
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ObserveEndpoint {
     /// The installation's public id (the grant is bound to it).
@@ -1662,6 +1670,7 @@ pub struct ObserveEndpoint {
 }
 
 /// An observer grant as the daemon lists it ([`AppCore::observe_grants`]).
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ObserveGrantInfo {
     pub id: String,
@@ -1729,6 +1738,7 @@ impl From<DefaultSecretary> for SecretaryView {
 }
 
 /// A CLI request waiting for an explicit action in the signed app.
+#[cfg(feature = "desktop")]
 #[derive(uniffi::Record)]
 pub struct PersonApprovalPrompt {
     pub id: String,
@@ -1737,6 +1747,7 @@ pub struct PersonApprovalPrompt {
     pub age_seconds: u64,
 }
 
+#[cfg(feature = "desktop")]
 #[uniffi::export]
 pub fn person_approval_prompts(home: String) -> Vec<PersonApprovalPrompt> {
     senate_bridge::app_confirmation::pending(&Paths::new(home))
@@ -1750,18 +1761,21 @@ pub fn person_approval_prompts(home: String) -> Vec<PersonApprovalPrompt> {
         .collect()
 }
 
+#[cfg(feature = "desktop")]
 #[uniffi::export]
 pub fn resolve_person_approval(home: String, id: String, approved: bool) -> bool {
     id.parse()
         .is_ok_and(|id| senate_bridge::app_confirmation::respond(&Paths::new(home), id, approved))
 }
 
+#[cfg(feature = "desktop")]
 #[derive(uniffi::Record)]
 pub struct PersonSecurityStatus {
     pub approval_touch_required: bool,
     pub notice: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 #[uniffi::export]
 pub fn person_security_status(home: String) -> PersonSecurityStatus {
     let (approval_touch_required, notice) =
@@ -1772,6 +1786,7 @@ pub fn person_security_status(home: String) -> PersonSecurityStatus {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[uniffi::export]
 pub fn set_person_approval_touch(home: String, required: bool) -> bool {
     senate_bridge::app_confirmation::set_approval_touch(&Paths::new(home), required)

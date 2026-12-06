@@ -20,15 +20,21 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
 [features]
+default = ["desktop"]
+desktop = [
+    "dep:senate-observe",
+    "dep:senate-observe-protocol",
+    "dep:senate-scene",
+]
 bindgen = ["uniffi/cli"]
 
 [dependencies]
 senate-bridge = { workspace = true }
 senate-core = { workspace = true }
 senate-markdown = { workspace = true }
-senate-observe = { workspace = true }
-senate-observe-protocol = { workspace = true }
-senate-scene = { workspace = true }
+senate-observe = { workspace = true, optional = true }
+senate-observe-protocol = { workspace = true, optional = true }
+senate-scene = { workspace = true, optional = true }
 uniffi = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

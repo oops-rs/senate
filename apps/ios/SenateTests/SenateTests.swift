@@ -212,30 +212,19 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     }
 
     // Not used by these tests.
-    func observeHistorySession(id _: String) async throws -> String? { nil }
-    func observeInstallationId() async throws -> String { "" }
-    func observeSeatIdentity(id _: String, committee _: String) async throws -> String? { nil }
     func accept(committee _: String, thread _: UInt64) async throws {}
     func adjournConference(id _: String, summary _: String, decisions _: [String]) async throws -> ConferenceSummaryView { fatalError() }
     func approveSession(label _: String, decision _: ApprovalDecision, userVerified _: Bool) async throws {}
     func archivedCommittees() async throws -> [String] { [] }
     func askSession(sessionId _: String, body _: String) async throws -> SentNote { fatalError() }
-    func attachTerminal(label _: String) throws -> TerminalCommand { fatalError() }
-    func attachTerminalForSession(sessionId _: String) -> TerminalCommand { fatalError() }
     func close(committee _: String, thread _: UInt64) async throws {}
     func committeeThreads(committee _: String, includeArchived _: Bool, limit _: UInt32?, cursor _: String?) async throws -> CommitteeThreadPage { fatalError() }
     func conferenceDetail(id _: String) async throws -> ConferenceDetailView { fatalError() }
     func deskDecide(committee _: String, seq _: UInt64, itemId _: String, id _: String, decision _: DeskChoice, userVerified _: Bool) async throws -> DeskOutcomeView { fatalError() }
     func deskItem(committee _: String, seq _: UInt64) async throws -> DeskItemView { fatalError() }
-    func forgetSession(sessionId _: String) async throws {}
-    func history(committee _: String?, before _: String?, limit _: UInt32) async throws -> HistoryPage { fatalError() }
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
     func markRead(committee _: String, thread _: UInt64, seen _: UInt64) async throws {}
     func newDeskActionId() -> String { "id" }
-    func observeEndpoint() async throws -> ObserveEndpoint { fatalError() }
-    func observeGrant(name _: String, topology _: Bool) async throws -> ObserveGrant { fatalError() }
-    func observeGrants() async throws -> [ObserveGrantInfo] { [] }
-    func observeRevoke(id _: String) async throws {}
     func openAttach(sessionId _: String, rows _: UInt16, cols _: UInt16, listener _: TerminalListener) throws -> TerminalStream { fatalError() }
     func openWatch(sessionId _: String, listener _: TerminalListener) throws -> TerminalStream { fatalError() }
     func pauseSession(label _: String) async throws {}
@@ -244,14 +233,12 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func refresh() throws {}
     func restoreSession(label _: String) async throws {}
     func resumeSession(label _: String) async throws {}
-    func searchSessions(query _: String, committee _: String?, cursor _: String?, limit _: UInt32) async throws -> SearchPage { fatalError() }
     func senateHome() -> String { "" }
     func sessionDrop(sessionId _: String, name _: String, bytes _: Data) async throws -> String { "" }
     func setProfileCard(document _: String) async throws {}
     func setUnsafeIgnoreExecutionAuth(enabled _: Bool, userVerified _: Bool) async throws -> Bool { false }
     func spawnSession(committee _: String, profile _: String?, runtime _: String?, cwd _: String, alias _: String?, prompt _: String?) async throws -> SpawnedSession { fatalError() }
     func startConference(id _: String) async throws -> ConferenceSummaryView { fatalError() }
-    func stats(from _: String, to _: String, tz _: String) async throws -> StatsReport { fatalError() }
     func stopActivity(id _: UInt64) {}
     func stopSession(label _: String) async throws {}
     func stopTimeline(sessionId _: String) {}
@@ -261,7 +248,6 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func timeline(sessionId _: String, before _: UInt64?, limit _: UInt32?) async throws -> TimelinePage { fatalError() }
     func unarchiveCommittee(committee _: String) async throws {}
     func watchActivity(committees _: [String]?, after _: [String: UInt64], listener _: ActivityListener) throws -> UInt64 { 0 }
-    func watchTerminal() -> TerminalCommand { fatalError() }
     func watchTimeline(sessionId _: String, after _: UInt64, listener _: TimelineListener) throws {}
 }
 
