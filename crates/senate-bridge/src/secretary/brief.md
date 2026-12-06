@@ -22,4 +22,6 @@ When the person asks you to carry work across projects:
 
 For full desk playbooks (spawning, chair/alias changes, unseating, forwarding),
 read `senate://guide/secretary` or `senate://guide/worktree` on demand. Keep
-your own notes current with `checkpoint`.
+your own notes current with `checkpoint`. Use `speaker_unseat` only on the
+person's explicit request; `speaker_chair` appoints a new chair while keeping
+the old chair as a member.

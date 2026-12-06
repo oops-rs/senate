@@ -1144,10 +1144,7 @@ fn conference_footer(event: &Event, locale: Locale) -> Option<String> {
         && !event.meta.contains_key(meta::CONFERENCE_REPORT)
         && !event.meta.contains_key(meta::CONFERENCE_DECISION)
         && !event.meta.contains_key(meta::CONFERENCE_STATE)
-        && (event.body.starts_with("Sign-off overdue")
-            || event.body.starts_with("签署逾期")
-            || event.body.to_ascii_lowercase().contains("sign-off")
-            || event.body.contains("签署"))
+        && (event.body.starts_with("Sign-off overdue") || event.body.starts_with("签署逾期"))
     {
         return Some(match locale {
             Locale::Zh => format!(
@@ -3033,6 +3030,13 @@ fn conference_invite_and_signoff_footers() {
         .meta
         .insert(meta::CONFERENCE_REPORT.into(), serde_json::json!({}));
     assert_eq!(footer(&report, &reader, Locale::En), None);
+
+    // Ordinary conference notes that merely mention "sign-off" / "签署" should NOT match.
+    let mut discussion = overdue.clone();
+    discussion.body = "We should discuss the sign-off criteria tomorrow.".into();
+    assert_eq!(footer(&discussion, &reader, Locale::En), None);
+    discussion.body = "明天讨论签署标准。".into();
+    assert_eq!(footer(&discussion, &reader, Locale::Zh), None);
 }
 
 #[cfg(test)]

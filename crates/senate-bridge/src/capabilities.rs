@@ -289,7 +289,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         roles: ALL_ROLES,
         trigger_en: "binding team decision needs human confirmation -> propose_decision",
         trigger_zh: "重要决策需人工确认 -> propose_decision",
-        mode: CapabilityMode::OfferOnFriction,
+        mode: CapabilityMode::Silent,
         guide_topic: None,
         card_highlight: true,
     },
@@ -298,7 +298,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         roles: ALL_ROLES,
         trigger_en: "blocked or needs chair/human sign-off -> escalate",
         trigger_zh: "受阻或需主席/用户拍板 -> escalate",
-        mode: CapabilityMode::OfferOnFriction,
+        mode: CapabilityMode::Silent,
         guide_topic: None,
         card_highlight: true,
     },
@@ -435,7 +435,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         roles: CHAIR_ONLY,
         trigger_en: "escalate an unsettled committee item to the Speaker's desk -> chair_escalate",
         trigger_zh: "将委员会无法解决的事项上报 Speaker 办公桌 -> chair_escalate",
-        mode: CapabilityMode::OfferOnFriction,
+        mode: CapabilityMode::Silent,
         guide_topic: Some("chair"),
         card_highlight: false,
     },
@@ -518,7 +518,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         roles: DESK_ROLES,
         trigger_en: "surface a docket item to the human Speaker -> speaker_escalate",
         trigger_zh: "将待办事项提交给人类 Speaker -> speaker_escalate",
-        mode: CapabilityMode::OfferOnFriction,
+        mode: CapabilityMode::Silent,
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
@@ -527,7 +527,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         roles: DESK_ROLES,
         trigger_en: "forward a cross-committee item (with human-gated authorize if needed) -> speaker_forward",
         trigger_zh: "转发跨委员会事项（执行授权需人工确认）-> speaker_forward",
-        mode: CapabilityMode::OfferOnFriction,
+        mode: CapabilityMode::Silent,
         guide_topic: Some("federation"),
         card_highlight: true,
     },
@@ -955,6 +955,18 @@ mod tests {
             senator_zh.contains("senate://guide/<topic>"),
             "{senator_zh}"
         );
+
+        // Downstream-gated tools must be Silent so agents do not hesitate and stall.
+        for tool in [
+            "escalate",
+            "propose_decision",
+            "speaker_forward",
+            "chair_escalate",
+            "speaker_escalate",
+        ] {
+            let entry = CAPABILITIES.iter().find(|c| c.name == tool).unwrap();
+            assert_eq!(entry.mode, CapabilityMode::Silent, "{tool} must be Silent");
+        }
     }
 
     #[test]
