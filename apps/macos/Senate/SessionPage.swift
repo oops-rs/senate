@@ -87,7 +87,6 @@ private struct SessionPageContent: View {
     /// The share while the divider is dragged, written when it is let go.
     @State private var dragFraction: Double?
     @State private var terminalActivated = false
-    @State private var showSummary = false
     @State private var terminalController = EmbeddedTerminalController()
 
     /// The session has a terminal to show: hosted, and running.
@@ -147,18 +146,13 @@ private struct SessionPageContent: View {
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
             }
-
-            if showSummary {
-                SessionSummaryPanel(session: session, isPresented: $showSummary)
-            }
         }
         .environment(\.mentionCommittee, session.committee)
         .toolbar {
             SessionToolbar(
                 store: store,
                 session: session,
-                mode: modeBinding,
-                showSummary: $showSummary
+                mode: modeBinding
             )
         }
         .onAppear { follow(mode) }
@@ -279,76 +273,6 @@ private struct SplitHandle: View {
 
     private func clamp(_ f: Double) -> Double {
         min(max(f, SessionPaneLayout.minFraction), SessionPaneLayout.maxFraction)
-    }
-}
-
-/// Floating top-trailing summary card for lower-frequency session metadata.
-private struct SessionSummaryPanel: View {
-    let session: SessionLine
-    @Binding var isPresented: Bool
-
-    var body: some View {
-        FloatingSummaryPanel(
-            title: LFallback("summary.session_title", "Session"),
-            isPresented: $isPresented
-        ) {
-            if let warning = session.hosted?.hostWarning {
-                HStack(alignment: .top, spacing: Theme.Space.s) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Theme.attention)
-                        .font(.system(size: 13))
-                    Text(verbatim: warning)
-                        .font(Theme.Fonts.row)
-                        .foregroundStyle(Theme.attention)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(Theme.Space.s)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.attentionContainer, in: RoundedRectangle(cornerRadius: Theme.Radius.code))
-                .help(L("session.outdated_restart_help"))
-            }
-
-            if let title = session.title {
-                SummaryRow(label: LFallback("summary.session_title", "Session")) {
-                    Text(verbatim: title)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                }
-            }
-
-            let runtimeModel = [session.runtime, session.model].compactMap { $0 }.joined(separator: " · ")
-            SummaryRow(label: LFallback("summary.runtime_model", "Runtime")) {
-                Text(verbatim: runtimeModel)
-                    .textSelection(.enabled)
-            }
-
-            SummaryCopyRow(
-                label: LFallback("summary.directory", "Directory"),
-                value: session.dir,
-                monospaced: true,
-                truncateMiddle: true
-            )
-
-            if let branch = session.branch {
-                SummaryRow(label: LFallback("summary.branch", "Branch")) {
-                    Label(branch, systemImage: "arrow.triangle.branch")
-                        .labelStyle(.titleAndIcon)
-                        .font(Theme.Fonts.code)
-                        .textSelection(.enabled)
-                }
-            }
-
-            SummaryRow(label: LFallback("summary.last_activity", "Last activity")) {
-                TimedMention(date: session.lastActivity) { L("session.active_ago", $0) }
-            }
-
-            SummaryCopyRow(
-                label: LFallback("summary.session_id", "Session ID"),
-                value: session.sessionId,
-                monospaced: true,
-                truncateMiddle: true
-            )
-        }
     }
 }
 
@@ -621,69 +545,71 @@ struct SessionToolbar: ToolbarContent {
     let store: CoreStore
     let session: SessionLine
     @Binding var mode: SessionViewMode
-    @Binding var showSummary: Bool
 
     var body: some ToolbarContent {
         let s = session
         ToolbarItem(placement: .navigation) {
             HStack(spacing: Theme.Space.s) {
-                if s.hosted != nil {
-                    Picker(L("session.mode"), selection: $mode) {
-                        ForEach(SessionViewMode.allCases) { m in
-                            Label(m.title, systemImage: m.symbol)
-                                .help(m.title)
-                                .tag(m)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelStyle(.iconOnly)
-                    .labelsHidden()
-                    .fixedSize()
-                    .help(L("session.mode_help"))
-                    .disabled(!store.state.online || s.hosted?.running != true)
-                    .accessibilityIdentifier("session-mode")
-                }
                 SessionMark(runtime: s.runtime, status: s.status)
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 1) {
                     SenatorName(name: SessionPage.shortName(for: s), id: Mentions.id(s.mention))
                         .font(.headline)
                         .lineLimit(1)
-                    Text(verbatim: s.statusLabel)
-                        .font(.caption)
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                }
-                HStack(spacing: Theme.Space.xs) {
-                    if let committee = s.committee {
-                        Button {
-                            store.place = .committee(committee)
-                        } label: {
-                            Chip(text: committee)
+                    HStack(spacing: 4) {
+                        if let committee = s.committee {
+                            Button {
+                                store.place = .committee(committee)
+                            } label: {
+                                Text(verbatim: committee)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                            .help(L("committees.open", committee))
+                            Text(verbatim: "·")
                         }
-                        .buttonStyle(.plain)
-                        .help(L("committees.open", committee))
+                        if s.chair {
+                            Text(L("committees.chair"))
+                            Text(verbatim: "·")
+                        }
+                        Text(verbatim: s.statusLabel)
+                            .lineLimit(1)
+                        if s.hosted == nil {
+                            Text(verbatim: "·")
+                            Text(L("session.yours"))
+                        }
                     }
-                    if s.chair {
-                        Chip(text: L("committees.chair"), tone: .accent)
-                    }
-                    if s.hosted?.attached == true {
-                        Chip(text: L("sessions.attached"), tone: .accent)
-                    } else if s.hosted == nil {
-                        Chip(text: L("session.yours"))
-                    }
+                    .font(.caption)
+                    .foregroundStyle(Theme.onSurfaceVariant)
                 }
             }
             .padding(.horizontal, Theme.Space.xs)
         }
         .sharedBackgroundVisibility(.hidden)
+        if s.hosted != nil {
+            ToolbarItem(placement: .principal) {
+                Picker(L("session.mode"), selection: $mode) {
+                    ForEach(SessionViewMode.allCases) { m in
+                        Label(m.title, systemImage: m.symbol)
+                            .help(m.title)
+                            .tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelStyle(.iconOnly)
+                .labelsHidden()
+                .fixedSize()
+                .help(L("session.mode_help"))
+                .disabled(!store.state.online || s.hosted?.running != true)
+                .accessibilityIdentifier("session-mode")
+            }
+        }
         ToolbarSpacer(.flexible)
-        if let h = s.hosted {
-            ToolbarItemGroup(placement: .primaryAction) {
+        ToolbarItemGroup(placement: .primaryAction) {
+            if let h = s.hosted {
                 if store.isBusy("session:\(h.label)") { ProgressView().controlSize(.small) }
                 SessionActions(store: store, hosted: h, style: .toolbar)
                     .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
             }
-        }
-        ToolbarItemGroup(placement: .primaryAction) {
             Menu {
                 if let h = s.hosted {
                     if h.running {
@@ -707,11 +633,6 @@ struct SessionToolbar: ToolbarContent {
                 Label(L("thread.more"), systemImage: "ellipsis")
             }
             .menuIndicator(.hidden)
-
-            SummaryToggleButton(
-                isPresented: $showSummary,
-                hasAttention: s.hosted?.hostWarning != nil
-            )
         }
     }
 }

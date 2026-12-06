@@ -143,9 +143,9 @@ enum Theme {
 
 // SPIKE (web-rust demo): the content's face and the code token colours.
 extension Theme {
-    /// Messages' Markdown and what people typed: one value to switch back.
-    /// Monospaced (Wendell, seq 2187), with PingFang for Chinese.
-    static let contentFont = #"ui-monospace, "SF Mono", Menlo, "PingFang SC", monospace"#
+    /// Messages' Markdown and what people typed: native macOS SF Pro with
+    /// PingFang SC for Chinese (code blocks and commands keep SF Mono).
+    static let contentFont = #"-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif"#
 
     /// The renderer's token classes (`tok-*`), after Xcode's Default
     /// (Light) and Default (Dark) themes. Operators read as plain text.

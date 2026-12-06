@@ -3937,6 +3937,59 @@ impl IpcClient {
             _writer: self.writer,
         })
     }
+
+    /// Turn this connection into a `timeline_watch` stream for `session_id`
+    /// starting after sequence number `after`.
+    pub async fn timeline_watch(
+        mut self,
+        session_id: String,
+        after: u64,
+        timeout: Duration,
+    ) -> Result<TimelineStream, ClientError> {
+        let send = async {
+            let line =
+                request_line(&self.socket, &Request::TimelineWatch { session_id, after }).await?;
+            self.writer.write_all(&line).await?;
+            Ok::<_, ClientError>(())
+        };
+        tokio::time::timeout(timeout, send)
+            .await
+            .map_err(|_| ClientError::Timeout)??;
+        Ok(TimelineStream {
+            reader: self.reader,
+            _writer: self.writer,
+        })
+    }
+}
+
+/// An open `timeline_watch` connection: [`TimelineUpdate`] lines as the
+/// session's transcript grows.
+pub struct TimelineStream {
+    reader: BufReader<OwnedReadHalf>,
+    // Kept open: closing it is how the client stops watching.
+    _writer: OwnedWriteHalf,
+}
+
+impl TimelineStream {
+    /// The next timeline update; `None` when the daemon closed the stream.
+    pub async fn next(&mut self) -> Result<Option<TimelineUpdate>, ClientError> {
+        loop {
+            let Some(line) = read_line(&mut self.reader).await? else {
+                return Ok(None);
+            };
+            if let Ok(update) = serde_json::from_str::<TimelineUpdate>(&line) {
+                return Ok(Some(update));
+            }
+            if let Ok(reply) = serde_json::from_str::<Reply>(&line)
+                && !reply.ok
+            {
+                return Err(match reply.error {
+                    Some(e) => ClientError::Remote(e),
+                    None => ClientError::Protocol("error without detail".into()),
+                });
+            }
+        }
+    }
 }
 
 impl WatchStream {

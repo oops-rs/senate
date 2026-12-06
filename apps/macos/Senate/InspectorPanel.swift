@@ -15,19 +15,18 @@ struct InspectorPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             InspectorTabBar(tab: $tab, waiting: store.state.online ? store.waitingCount : 0)
-            Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.l) {
+                VStack(alignment: .leading, spacing: 12) {
                     switch tab {
                     case .context: InspectorContext(store: store)
                     case .needsYou: InspectorNeedsYou(store: store)
                     }
                 }
-                .padding(Theme.Space.m)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Theme.sidebar)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("inspector.title"))
     }
@@ -53,45 +52,79 @@ enum InspectorTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// The inspector's tabs as Xcode draws them: a row of icons, the chosen one
-/// in the accent; Needs You carries a small count while anything waits.
+/// The inspector's tabs as Xcode draws them: a native full-width segmented
+/// control (`NSSegmentedControl` with `.fillEqually`) in macOS 26/27's
+/// full-width Liquid Glass capsule style.
 private struct InspectorTabBar: View {
     @Binding var tab: InspectorTab
     let waiting: Int
 
     var body: some View {
-        HStack(spacing: Theme.Space.l) {
-            ForEach(InspectorTab.allCases) { t in
-                Button {
-                    tab = t
-                } label: {
-                    Image(systemName: tab == t ? "\(t.symbol).fill" : t.symbol)
-                        .font(.system(size: 14))
-                        .foregroundStyle(tab == t ? Theme.primary : Theme.onSurfaceVariant)
-                        .frame(width: 28, height: 24)
-                        .contentShape(Rectangle())
-                        .overlay(alignment: .topTrailing) {
-                            if t == .needsYou && waiting > 0 {
-                                Text(verbatim: waiting > 99 ? "99+" : String(waiting))
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(Theme.attention)
-                                    .padding(.horizontal, 4)
-                                    .frame(minWidth: 14, minHeight: 14)
-                                    .background(Theme.attentionContainer, in: Capsule())
-                                    .offset(x: 8, y: -5)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
-                .help(t.title)
-                .accessibilityLabel(t.title)
-                .accessibilityValue(t == .needsYou && waiting > 0 ? L("sidebar.waiting_count", Int64(waiting)) : "")
-                .accessibilityAddTraits(tab == t ? .isSelected : [])
+        FullWidthSegmentedControl(
+            selection: $tab,
+            waiting: waiting
+        )
+        .frame(height: 28)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+    }
+}
+
+private struct FullWidthSegmentedControl: NSViewRepresentable {
+    @Binding var selection: InspectorTab
+    let waiting: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl()
+        control.segmentCount = InspectorTab.allCases.count
+        control.segmentStyle = .automatic
+        control.borderShape = .capsule
+        control.segmentDistribution = .fillEqually
+        control.trackingMode = .selectOne
+        control.controlSize = .large
+        control.target = context.coordinator
+        control.action = #selector(Coordinator.changed(_:))
+        configure(control)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        configure(control)
+    }
+
+    private func configure(_ control: NSSegmentedControl) {
+        let cases = InspectorTab.allCases
+        for (i, t) in cases.enumerated() {
+            let image = NSImage(systemSymbolName: t.symbol, accessibilityDescription: t.title)
+            control.setImage(image, forSegment: i)
+            control.setImageScaling(.scaleProportionallyDown, forSegment: i)
+            if t == .needsYou && waiting > 0 {
+                control.setLabel(waiting > 99 ? "99+" : String(waiting), forSegment: i)
+            } else {
+                control.setLabel("", forSegment: i)
+            }
+            control.setToolTip(t.title, forSegment: i)
+        }
+        if let idx = cases.firstIndex(of: selection), control.selectedSegment != idx {
+            control.selectedSegment = idx
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var selection: Binding<InspectorTab>
+        init(selection: Binding<InspectorTab>) { self.selection = selection }
+
+        @MainActor @objc func changed(_ sender: NSSegmentedControl) {
+            let cases = InspectorTab.allCases
+            let idx = sender.selectedSegment
+            if cases.indices.contains(idx) {
+                selection.wrappedValue = cases[idx]
             }
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 36)
     }
 }
 
@@ -160,52 +193,58 @@ private struct InspectorContext: View {
     }
 }
 
-/// A titled group of the inspector, as Xcode's: a quiet heading, then rows.
+/// A titled group of the inspector, matching Xcode's compact section header
+/// with a hairline divider above it.
 private struct InspectorGroup<Content: View>: View {
     let title: String
     var count: Int?
+    var showsDivider = true
     @ViewBuilder let content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(spacing: Theme.Space.xs) {
+        VStack(alignment: .leading, spacing: 6) {
+            if showsDivider {
+                Divider()
+                    .padding(.bottom, 2)
+            }
+            HStack(spacing: 4) {
                 Text(verbatim: title)
-                    .font(Theme.Fonts.meta.weight(.semibold))
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
                 if let count {
                     Text(verbatim: String(count))
-                        .font(Theme.Fonts.meta)
+                        .font(.system(size: 11))
                         .monospacedDigit()
-                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .foregroundStyle(.tertiary)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, Theme.Space.xs)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 content
             }
         }
     }
 }
 
-/// A fact of the inspector: a label above its value.
+/// An Xcode-style inspector row: right-aligned muted label beside its value.
 private struct Fact<Value: View>: View {
     let label: String
     @ViewBuilder let value: Value
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(verbatim: label)
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(Theme.onSurfaceVariant)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(width: 76, alignment: .trailing)
+                .lineLimit(1)
             value
-                .font(Theme.Fonts.row)
-                .foregroundStyle(Theme.onSurface)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, Theme.Space.xs)
-        .padding(.vertical, 3)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 1.5)
         .accessibilityElement(children: .combine)
     }
 }
@@ -261,46 +300,23 @@ private struct InspectorEmpty: View {
     }
 }
 
-/// The open session: who, its state, its runtime, where it works.
+/// The open session: its workspace and runtime properties in Xcode's
+/// two-column right-aligned inspector grid.
 private struct SessionFacts: View {
     let store: CoreStore
     let session: SessionLine
 
     var body: some View {
         let s = session
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
-            HStack(spacing: Theme.Space.s) {
-                SessionMark(runtime: s.runtime, status: s.status)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(verbatim: s.shortDisplayName)
-                        .font(Theme.Fonts.heading)
-                        .foregroundStyle(Theme.onSurface)
-                        .lineLimit(1)
-                    Text(verbatim: s.statusLabel)
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(s.status == .needsYou ? Theme.attention : Theme.onSurfaceVariant)
-                }
-                Spacer(minLength: 0)
-            }
-            HStack(spacing: Theme.Space.xs) {
-                if s.chair { Chip(text: L("committees.chair"), tone: .accent) }
-                if s.sessionId == store.secretarySession?.sessionId {
-                    Chip(text: L("inspector.role_secretary"), tone: .accent)
-                }
-                if s.hosted?.attached == true { Chip(text: L("sessions.attached"), tone: .accent) }
-                if s.hosted == nil { Chip(text: L("session.yours")) }
-            }
-        }
-        .padding(.horizontal, Theme.Space.xs)
-        InspectorGroup(title: L("inspector.workspace")) {
+        InspectorGroup(title: L("inspector.workspace"), showsDivider: false) {
             Fact(label: L("inspector.runtime")) {
                 Text(verbatim: [s.runtime, s.model].compactMap { $0 }.joined(separator: " · "))
                     .textSelection(.enabled)
             }
             Fact(label: L("inspector.directory")) {
                 Text(verbatim: s.dir)
-                    .font(Theme.Fonts.code)
-                    .lineLimit(2)
+                    .font(.system(size: 11, design: .monospaced))
+                    .lineLimit(3)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                     .help(s.dir)
@@ -308,7 +324,7 @@ private struct SessionFacts: View {
             if let branch = s.branch {
                 Fact(label: L("inspector.branch")) {
                     Label(branch, systemImage: "arrow.triangle.branch")
-                        .font(Theme.Fonts.code)
+                        .font(.system(size: 11, design: .monospaced))
                         .textSelection(.enabled)
                 }
             }
@@ -551,7 +567,7 @@ private struct InspectorNeedsYou: View {
             )
         } else {
             if !permissions.isEmpty {
-                InspectorGroup(title: L("inspector.permissions"), count: permissions.count) {
+                InspectorGroup(title: L("inspector.permissions"), count: permissions.count, showsDivider: false) {
                     VStack(spacing: Theme.Space.s) {
                         ForEach(permissions) { item in
                             switch item.kind {
@@ -564,7 +580,7 @@ private struct InspectorNeedsYou: View {
                 }
             }
             if !others.isEmpty {
-                InspectorGroup(title: L("inspector.escalations"), count: others.count) {
+                InspectorGroup(title: L("inspector.escalations"), count: others.count, showsDivider: !permissions.isEmpty) {
                     ForEach(others) { item in
                         InspectorRowButton {
                             store.open(item)
@@ -669,24 +685,29 @@ private struct InspectorPromptCard: View {
             HStack(spacing: 6) {
                 if session.promptAnswerable {
                     Button(L("prompt.allow")) { decide(.allow) }
-                        .buttonStyle(CompactPill(kind: .filled))
+                        .buttonStyle(.borderedProminent)
                     Button(L("prompt.always")) { decide(.allowForSession) }
-                        .buttonStyle(CompactPill())
+                        .buttonStyle(.bordered)
                         .help(L("prompt.always_help"))
-                    Button(L("prompt.deny")) { decide(.deny) }
-                        .buttonStyle(CompactPill(kind: .danger))
+                    Button(L("prompt.deny"), role: .destructive) { decide(.deny) }
+                        .buttonStyle(.bordered)
                 } else {
                     Button(L("prompt.attach")) { store.attach(session) }
-                        .buttonStyle(CompactPill(kind: .filled))
+                        .buttonStyle(.borderedProminent)
                         .help(L("prompt.attach_help"))
                 }
                 if busy { ProgressView().controlSize(.mini) }
             }
+            .controlSize(.small)
             .disabled(busy || !store.state.online)
         }
-        .padding(Theme.Space.s)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.attentionContainer, in: RoundedRectangle(cornerRadius: Theme.Radius.code))
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.primary.opacity(0.05))
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
     }
 
     private func decide(_ decision: ApprovalDecision) {
@@ -727,19 +748,24 @@ private struct InspectorApprovalCard: View {
             }
             HStack(spacing: 6) {
                 Button(L("approvals.allow")) { decide(.allow) }
-                    .buttonStyle(CompactPill(kind: .filled))
+                    .buttonStyle(.borderedProminent)
                 Button(L("prompt.always")) { decide(.allowForSession) }
-                    .buttonStyle(CompactPill())
+                    .buttonStyle(.bordered)
                     .help(L("approvals.allow_session"))
-                Button(L("approvals.deny")) { decide(.deny) }
-                    .buttonStyle(CompactPill(kind: .danger))
+                Button(L("approvals.deny"), role: .destructive) { decide(.deny) }
+                    .buttonStyle(.bordered)
                 if busy { ProgressView().controlSize(.mini) }
             }
+            .controlSize(.small)
             .disabled(busy || !store.state.online)
         }
-        .padding(Theme.Space.s)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.attentionContainer, in: RoundedRectangle(cornerRadius: Theme.Radius.code))
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.primary.opacity(0.05))
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
     }
 
     private func decide(_ decision: ApprovalDecision) {

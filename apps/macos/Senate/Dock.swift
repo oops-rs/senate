@@ -1,4 +1,5 @@
 import AppKit
+import SenateCore
 import SwiftUI
 
 /// Whether Senate shows in the Dock, and what that makes of it.
@@ -162,5 +163,46 @@ struct SenateCommands: Commands {
                 .keyboardShortcut("i", modifiers: [.command, .option])
             Divider()
         }
+        CommandMenu(LFallback("menu.session", "Session")) {
+            let active = activeSession
+            let hosted = active?.hosted
+            let busy = hosted.map { store.isBusy("session:\($0.label)") } ?? false
+            let online = store.state.online
+            if let h = hosted {
+                if h.running {
+                    Button(L("session.pause")) { Task { await store.pause(h) } }
+                        .disabled(busy || !online)
+                    Button(L("sessions.stop")) { Task { await store.stop(h) } }
+                        .disabled(busy || !online)
+                } else if h.paused {
+                    Button(L("sessions.resume")) { Task { await store.resume(h) } }
+                        .disabled(busy || !online)
+                } else {
+                    Button(L("sessions.restore")) { Task { await store.restore(h) } }
+                        .disabled(busy || !online)
+                }
+                Divider()
+                Button(LFallback("session.open_in_terminal", "Open in Terminal.app")) {
+                    store.attach(h)
+                }
+                .disabled(!online)
+                Divider()
+            }
+            if let s = active {
+                if let label = s.hosted?.label {
+                    Button(L("copy.senator_alias")) { Mentions.copyText(label) }
+                }
+                Button(L("copy.senator_mention")) { Mentions.copyText(s.mention) }
+                Button(L("copy.session_id")) { Mentions.copyText(s.sessionId) }
+            } else {
+                Button(L("session.pause")) {}
+                    .disabled(true)
+            }
+        }
+    }
+
+    private var activeSession: SessionLine? {
+        guard case let .session(id) = store.place else { return nil }
+        return store.session(id)
     }
 }

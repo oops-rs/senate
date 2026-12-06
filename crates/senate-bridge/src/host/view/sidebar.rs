@@ -330,18 +330,13 @@ impl Viewer {
                                 ""
                             };
                             let status = s.state.label(self.locale);
-                            let attached = if s.attached {
-                                self.locale.pick(" 已连接", " attached")
-                            } else {
-                                ""
-                            };
                             let mark = match s.attention_tier {
                                 crate::ipc::AttentionTier::DoneUnread => "●",
                                 crate::ipc::AttentionTier::NeedsYou => "!",
                                 _ if s.approval.is_some() => "!",
                                 _ => " ",
                             };
-                            let badges = format!("{status}{role}{attached}");
+                            let badges = format!("{status}{role}");
                             let name_width =
                                 usize::from(width).saturating_sub(paint_width(&badges) + 4);
                             format!(" {mark}{} {badges}", fit(name, name_width).trim_end())
@@ -371,8 +366,14 @@ impl Viewer {
                     "\x1b[0;2m",
                 ),
             };
+            let content_width = width - 1;
             let out = frame.region(row, 0);
-            let _ = write!(out, "{style}{}\x1b[0m|", fit(&text, usize::from(width - 1)));
+            out.push_str(style);
+            erase(out, content_width);
+            out.push_str(&fit_with(&text, usize::from(content_width), self.widths));
+            out.push_str("\x1b[0m");
+            let border = frame.region(row, content_width);
+            border.push_str("\x1b[0;2m│\x1b[0m");
         }
     }
 }
@@ -456,7 +457,8 @@ mod tests {
         assert_eq!(v.main_tiles(), [1, 2]);
         let grid = v.paint(30, 120);
         assert!(grid.contains("Secretary") && grid.contains("desk stopped"));
-        assert!(grid.contains("peer working attached"));
+        assert!(grid.contains("peer working"));
+        assert!(!grid.contains("attached"));
         assert!(!grid.contains("archived"));
         assert_eq!(*v.tiles[1].fit.as_ref().unwrap().borrow(), Some((28, 43)));
         key(&mut v, b"j");

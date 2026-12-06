@@ -86,6 +86,7 @@ private struct SecretaryIntro: View {
                 .accessibilityAddTraits(.isHeader)
         }
         .sharedBackgroundVisibility(.hidden)
+        ToolbarSpacer(.flexible)
         if store.secretary?.state == .stopped {
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await store.restoreSecretary() } } label: {

@@ -596,9 +596,9 @@ const HELP: &[(&str, &str, &str)] = &[
     ),
     ("H L, PgUp/Dn", "上一页、下一页", "previous, next page"),
     (
-        "Tab / b",
-        "切换焦点 / 显示或隐藏侧栏",
-        "switch pane / toggle sidebar",
+        "Tab / b / t",
+        "切换焦点 / 侧栏 / 对话或终端视图",
+        "switch pane / toggle sidebar / timeline or PTY",
     ),
     (
         "g / s",

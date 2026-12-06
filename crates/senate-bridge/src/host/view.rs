@@ -62,10 +62,12 @@ use crate::paths::Paths;
 mod control;
 mod finder;
 mod sidebar;
+mod timeline;
 pub(crate) use control::remote_request;
 use control::{Action, Prompt};
 use senate_core::Locale;
 use sidebar::{Item, Sidebar};
+use timeline::{TimelineSource, TimelineState, TimelineStatus, paint_timeline};
 mod widths;
 use finder::{Edit, Finder};
 use widths::Widths;
@@ -164,6 +166,8 @@ struct Shown {
 struct Tile {
     session: Session,
     shown: Arc<Mutex<Shown>>,
+    timeline: Arc<Mutex<TimelineState>>,
+    timeline_task: Mutex<Option<JoinHandle<()>>>,
     /// The size this tile asks its session to be fitted to, rows then
     /// columns; `None` for a tile that asks for no fit (a read-only attach).
     fit: Option<tokio::sync::watch::Sender<Option<(u16, u16)>>>,
@@ -174,7 +178,19 @@ struct Tile {
 impl Drop for Tile {
     fn drop(&mut self) {
         self.watching.abort();
+        if let Some(task) = self
+            .timeline_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
     }
+}
+
+fn timeline_state(state: &Mutex<TimelineState>) -> MutexGuard<'_, TimelineState> {
+    state.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 fn shown(shown: &Mutex<Shown>) -> MutexGuard<'_, Shown> {
@@ -321,10 +337,29 @@ impl Tile {
         Self {
             session,
             shown: shown_,
+            timeline: Arc::new(Mutex::new(TimelineState::default())),
+            timeline_task: Mutex::new(None),
             fit: fits.then_some(fit),
             watching,
             viewed,
         }
+    }
+
+    fn ensure_timeline(&self, source: Option<&TimelineSource>, changed: &Arc<Notify>) {
+        let Some(source) = source else {
+            return;
+        };
+        let mut slot = self.timeline_task.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(timeline::spawn_watch(
+            source.clone(),
+            self.session.key.clone(),
+            !self.session.state.dim(),
+            self.timeline.clone(),
+            changed.clone(),
+        ));
     }
 
     /// Ask for the session to be fitted to `rows` × `cols`, when this tile
@@ -411,13 +446,19 @@ fn paint_width(text: &str) -> usize {
 
 /// `text` cut or padded to at most `width` columns on either terminal.
 fn fit(text: &str, width: usize) -> String {
+    fit_with(text, width, Widths::WIDEST)
+}
+
+/// `text` cut or padded to `width` columns according to the terminal's
+/// measured glyph `widths`.
+fn fit_with(text: &str, width: usize, widths: Widths) -> String {
     let mut out = String::new();
     let mut used = 0;
     for ch in text.chars() {
         if ch.is_control() {
             continue;
         }
-        let w = paint_width(ch.encode_utf8(&mut [0; 4]));
+        let w = widths.of(ch.encode_utf8(&mut [0; 4]));
         if used + w > width || (w == 0 && used == 0) {
             break;
         }
@@ -660,9 +701,10 @@ fn paint_note(frame: &mut Frame, area: Rect, note: &str) {
     }
 }
 
-/// Paint one tile: its header, then its session's screen or why there is
-/// none.
+/// Paint one tile: its header, then its reflowed timeline (in Timeline mode,
+/// when available) or its session's raw PTY screen.
 /// `behind`: under the finder or the help, so dimmed.
+#[allow(clippy::too_many_arguments)]
 fn paint_tile(
     frame: &mut Frame,
     tile: &Tile,
@@ -671,9 +713,29 @@ fn paint_tile(
     behind: bool,
     widths: Widths,
     gutter: bool,
+    render_mode: RenderMode,
+    locale: Locale,
+    timeline_source: Option<&TimelineSource>,
+    changed: &Arc<Notify>,
 ) -> Option<(u16, u16)> {
     let state = shown(&tile.shown);
-    let dim = tile.session.state.dim() || state.note.is_some() || behind;
+    let use_timeline = if render_mode == RenderMode::Timeline {
+        tile.ensure_timeline(timeline_source, changed);
+        timeline_state(&tile.timeline).status == TimelineStatus::Available
+    } else {
+        false
+    };
+    let scroll_badge = if use_timeline {
+        let scrolled = timeline_state(&tile.timeline).scroll_from_bottom;
+        if scrolled > 0 {
+            format!(" ↑{scrolled}")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let dim = tile.session.state.dim() || (!use_timeline && state.note.is_some()) || behind;
     let out = frame.region(area.row, area.col);
     let style = match (focused, dim) {
         (true, _) => "\x1b[0;1;7m",
@@ -681,10 +743,10 @@ fn paint_tile(
         (false, false) => "\x1b[0;4m",
     };
     let mark = if focused { "▶ " } else { "  " };
-    let title = format!("{mark}{}", tile.session.title);
+    let title = format!("{mark}{}{scroll_badge}", tile.session.title);
     out.push_str(style);
     erase(out, area.cols);
-    out.push_str(&fit(&title, usize::from(area.cols)));
+    out.push_str(&fit_with(&title, usize::from(area.cols), widths));
     out.push_str("\x1b[0m");
     let body = Rect {
         row: area.row + 1,
@@ -701,6 +763,14 @@ fn paint_tile(
         }
     }
     tile.fit_to(body.rows, body.cols);
+    if use_timeline {
+        if state.received && !dim && body.rows > 0 {
+            frame.viewed.push(tile.viewed.clone());
+        }
+        let mut tl = timeline_state(&tile.timeline);
+        paint_timeline(frame, &mut tl, body, dim, locale, widths);
+        return None;
+    }
     match (&state.mirror, &state.note) {
         (Some(mirror), None) => {
             let screen = mirror.screen();
@@ -777,6 +847,8 @@ pub(super) enum Key {
     Prev,
     /// A digit of a count.
     Digit(u8),
+    /// `t`: toggle between reflowed timeline and raw PTY terminal view.
+    ToggleView,
     /// `q`: leaves the grid; a key like any other in a read-only attach.
     Quit,
     /// Ctrl-]: leaves either.
@@ -826,6 +898,7 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
             [b'o', ..] => (Some(Key::Open(Trigger::LetterO)), 1),
             [b'\t', ..] => (Some(Key::Pane), 1),
             [b'b', ..] => (Some(Key::Sidebar), 1),
+            [b't', ..] => (Some(Key::ToggleView), 1),
             [b's', ..] => (Some(Key::Secretary), 1),
             [b'A', ..] => (Some(Key::All), 1),
             [b'a', ..] => (Some(Key::Approve), 1),
@@ -906,9 +979,20 @@ enum Mode {
     Grid,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RenderMode {
+    /// Reflowed structured conversation timeline filling the full pane width.
+    #[default]
+    Timeline,
+    /// Raw PTY terminal mirror.
+    Terminal,
+}
+
 struct Viewer {
     remote: Option<crate::remote::Client>,
+    timeline_source: Option<TimelineSource>,
     mode: Mode,
+    render_mode: RenderMode,
     sidebar: Sidebar,
     locale: Locale,
     prompt: Option<Prompt>,
@@ -937,9 +1021,12 @@ const MOST_COUNT: usize = 9999;
 
 impl Viewer {
     fn new(mode: Mode, remote: Option<crate::remote::Client>) -> Self {
+        let timeline_source = remote.clone().map(TimelineSource::Remote);
         Self {
             remote,
+            timeline_source,
             mode,
+            render_mode: RenderMode::Timeline,
             sidebar: Sidebar::default(),
             locale: Locale::En,
             prompt: None,
@@ -1065,6 +1152,14 @@ impl Viewer {
     fn key(&mut self, key: Key, rows: u16, cols: u16, dirty: &mut bool) -> Option<Left> {
         if key == Key::Detach {
             return Some(Left::Quit);
+        }
+        if key == Key::ToggleView && self.prompt.is_none() && !self.help {
+            self.render_mode = match self.render_mode {
+                RenderMode::Timeline => RenderMode::Terminal,
+                RenderMode::Terminal => RenderMode::Timeline,
+            };
+            *dirty = true;
+            return None;
         }
         // In a read-only attach every other key is typing, and typing goes
         // nowhere.
@@ -1305,26 +1400,47 @@ impl Viewer {
                     return frame;
                 };
                 let state = shown(&tile.shown);
-                match (&state.mirror, &state.note) {
-                    (Some(mirror), None) => {
-                        let screen = mirror.screen();
-                        if state.received {
-                            frame.viewed.push(tile.viewed.clone());
-                        }
-                        cursor = paint_screen(
-                            &mut frame,
-                            screen,
-                            area,
-                            top_row(screen, area.rows),
-                            false,
-                            self.widths,
-                        );
+                let use_timeline = if self.render_mode == RenderMode::Timeline {
+                    tile.ensure_timeline(self.timeline_source.as_ref(), &self.changed);
+                    timeline_state(&tile.timeline).status == TimelineStatus::Available
+                } else {
+                    false
+                };
+                if use_timeline {
+                    if state.received {
+                        frame.viewed.push(tile.viewed.clone());
                     }
-                    (_, note) => {
-                        paint_note(&mut frame, area, note.as_deref().unwrap_or("connecting…"));
+                    let mut tl = timeline_state(&tile.timeline);
+                    paint_timeline(&mut frame, &mut tl, area, false, self.locale, self.widths);
+                } else {
+                    match (&state.mirror, &state.note) {
+                        (Some(mirror), None) => {
+                            let screen = mirror.screen();
+                            if state.received {
+                                frame.viewed.push(tile.viewed.clone());
+                            }
+                            cursor = paint_screen(
+                                &mut frame,
+                                screen,
+                                area,
+                                top_row(screen, area.rows),
+                                false,
+                                self.widths,
+                            );
+                        }
+                        (_, note) => {
+                            paint_note(&mut frame, area, note.as_deref().unwrap_or("connecting…"));
+                        }
                     }
                 }
-                format!(" read-only · {} · Ctrl-] leaves", tile.session.title)
+                let view_hint = match self.render_mode {
+                    RenderMode::Timeline => self.locale.pick("t 终端", "t terminal"),
+                    RenderMode::Terminal => self.locale.pick("t 对话", "t timeline"),
+                };
+                format!(
+                    " read-only · {} · {view_hint} · Ctrl-] leaves",
+                    tile.session.title
+                )
             }
             Mode::Grid if members.is_empty() => {
                 paint_note(
@@ -1370,6 +1486,10 @@ impl Viewer {
                         self.help || self.finder.is_some(),
                         self.widths,
                         !self.sidebar.zoom,
+                        self.render_mode,
+                        self.locale,
+                        self.timeline_source.as_ref(),
+                        &self.changed,
                     );
                 }
                 let used_rows = on_page_u16.div_ceil(across);
@@ -1396,8 +1516,12 @@ impl Viewer {
                     (None, true) => " · g".to_owned(),
                     (None, false) => String::new(),
                 };
+                let view_hint = match self.render_mode {
+                    RenderMode::Timeline => self.locale.pick("t 终端", "t terminal"),
+                    RenderMode::Terminal => self.locale.pick("t 对话", "t timeline"),
+                };
                 format!(
-                    " {} {}{paging}{typed} · {} · {}",
+                    " {} {}{paging}{typed} · {} · {view_hint} · {}",
                     members.len(),
                     self.locale.pick("会话", "sessions"),
                     if side > 0 && self.sidebar.focused {
@@ -1452,7 +1576,7 @@ impl Viewer {
         let out = frame.region(status_row, 0);
         out.push_str("\x1b[0;7m");
         erase(out, cols);
-        out.push_str(&fit(&status, usize::from(cols)));
+        out.push_str(&fit_with(&status, usize::from(cols), self.widths));
         out.push_str("\x1b[0m");
         frame.cursor = cursor;
         frame
@@ -1468,6 +1592,12 @@ impl Viewer {
     }
 
     fn captures_wheel(&self) -> bool {
+        if self.render_mode == RenderMode::Timeline
+            && let Some(tile) = self.tiles.get(self.focus)
+            && timeline_state(&tile.timeline).status == TimelineStatus::Available
+        {
+            return true;
+        }
         self.focused_shown().is_some_and(|state| {
             state.note.is_none()
                 && state
@@ -1478,6 +1608,17 @@ impl Viewer {
     }
 
     fn scroll(&self, rows: Option<isize>) -> bool {
+        if self.render_mode == RenderMode::Timeline
+            && let Some(tile) = self.tiles.get(self.focus)
+        {
+            let mut tl = timeline_state(&tile.timeline);
+            if tl.status == TimelineStatus::Available {
+                return match rows {
+                    Some(rows) => tl.scroll(rows),
+                    None => tl.live(),
+                };
+            }
+        }
         self.focused_shown().is_some_and(|mut state| {
             state.mirror.as_mut().is_some_and(|mirror| match rows {
                 Some(rows) => mirror.scroll(rows),
@@ -1637,6 +1778,10 @@ pub async fn watch_one(session: Session) -> anyhow::Result<()> {
         cannot_watch(&session.alias)
     );
     let mut viewer = Viewer::new(Mode::One, None);
+    if let Ok(paths) = Paths::from_env() {
+        viewer.locale = crate::BridgeConfig::locale_at(&paths.config());
+        viewer.timeline_source = Some(TimelineSource::Local(paths));
+    }
     viewer.list(vec![session]);
     stay(&mut viewer, None).await.map(drop)
 }
@@ -1685,6 +1830,9 @@ async fn watch_grid(
         fetch: Box::new(sessions),
     };
     let mut viewer = Viewer::new(Mode::Grid, remote);
+    if viewer.timeline_source.is_none() {
+        viewer.timeline_source = Some(TimelineSource::Local(paths.clone()));
+    }
     viewer.locale = crate::BridgeConfig::locale_at(&paths.config());
     viewer.sidebar.all = all;
     viewer.list(first);
@@ -2140,6 +2288,8 @@ mod tests {
                 mirror: Some(mirror),
                 note: None,
             })),
+            timeline: Arc::new(Mutex::new(TimelineState::default())),
+            timeline_task: Mutex::new(None),
             fit: Some(tokio::sync::watch::channel(None).0),
             watching: tokio::spawn(async {}),
             viewed: Arc::new(Notify::new()),
@@ -2346,6 +2496,10 @@ mod tests {
             false,
             Widths::WIDEST,
             true,
+            RenderMode::Terminal,
+            Locale::En,
+            None,
+            &Arc::new(Notify::new()),
         );
         let before = "NNNNNNNNN\r\n".repeat(6);
         let terminal = shows(7, 9, &(before + &out.changes(None, false)));
@@ -2382,7 +2536,19 @@ mod tests {
                 mirror.apply(&Said::Output(painted.clone().into_bytes()));
             }
             let mut out = Frame::default();
-            paint_tile(&mut out, &tile, area, false, false, widths, true);
+            paint_tile(
+                &mut out,
+                &tile,
+                area,
+                false,
+                false,
+                widths,
+                true,
+                RenderMode::Terminal,
+                Locale::En,
+                None,
+                &Arc::new(Notify::new()),
+            );
             // The tile asked to be fitted to its body: the session's size.
             assert_eq!(asked(&tile), Some((3, 46)));
             let terminal = shows(4, 60, &out.changes(None, false));
@@ -2809,5 +2975,85 @@ mod tests {
         for frame in received.chunks(5) {
             assert_eq!(frame[0], 1, "only fit requests: {received:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn timeline_mode_reflows_full_width_and_toggles_to_pty() {
+        use crate::ipc::{TimelineItem, TimelineKind, TimelineReply};
+
+        let mut v = full_grid();
+        v.list(vec![viewer_session("wide")]);
+        // Simulate a narrow 40-col attached PTY mirror.
+        {
+            let mut st = shown(&v.tiles[0].shown);
+            let mut m = Mirror::default();
+            m.resize(20, 40);
+            m.output(b"raw-pty-only-line");
+            st.mirror = Some(m);
+            st.received = true;
+        }
+        // Populate structured timeline with a wide assistant message.
+        let wide_msg = "alpha beta gamma delta ".repeat(6);
+        {
+            let mut tl = timeline_state(&v.tiles[0].timeline);
+            tl.apply_page(TimelineReply {
+                session_id: "wide".into(),
+                runtime: crate::session::Runtime::Claude,
+                available: true,
+                unavailable_reason: None,
+                items: vec![
+                    TimelineItem {
+                        seq: 1,
+                        ts: None,
+                        truncated: false,
+                        kind: TimelineKind::UserMessage {
+                            text: "show wide output".into(),
+                        },
+                    },
+                    TimelineItem {
+                        seq: 2,
+                        ts: None,
+                        truncated: false,
+                        kind: TimelineKind::AssistantMessage { text: wide_msg },
+                    },
+                ],
+                first_seq: Some(1),
+                last_seq: Some(2),
+                has_older: false,
+                has_newer: false,
+                working: false,
+            });
+        }
+        assert_eq!(v.render_mode, RenderMode::Timeline);
+        assert!(v.captures_wheel());
+        let wide_screen = shows(24, 160, &v.paint(24, 160));
+        let wide_text = wide_screen.screen().contents();
+        assert!(wide_text.contains("User") && wide_text.contains("Assistant"));
+        assert!(!wide_text.contains("raw-pty-only-line"));
+        // Verify content actually spans beyond the 40-col PTY width.
+        let longest_body_line = wide_text
+            .lines()
+            .skip(1)
+            .take(22)
+            .map(|l| l.trim_end().len())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            longest_body_line > 100,
+            "expected timeline content to reflow past 100 cols, got {longest_body_line}"
+        );
+
+        // Press `t` to switch to raw PTY mirror.
+        let mut key_t = b"t".to_vec();
+        let (dirty, left) = v.input(&mut key_t, 24, 160);
+        assert!(dirty && left.is_none());
+        assert_eq!(v.render_mode, RenderMode::Terminal);
+        let pty_text = shows(24, 160, &v.paint(24, 160)).screen().contents();
+        assert!(pty_text.contains("raw-pty-only-line"));
+
+        // Press `t` again to return to reflowed timeline.
+        let mut key_t = b"t".to_vec();
+        let _ = v.input(&mut key_t, 24, 160);
+        assert_eq!(v.render_mode, RenderMode::Timeline);
     }
 }

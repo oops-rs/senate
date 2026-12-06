@@ -41,6 +41,10 @@ struct MainWindow: View {
         .inspector(isPresented: $store.inspectorShown) {
             InspectorPanel(store: store)
                 .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
+                .toolbar {
+                    ToolbarSpacer(.flexible)
+                    InspectorToolbarItem(store: store)
+                }
         }
         .background { Shortcuts(store: store) }
         // The Quick Jump palette (⌘K), over the whole window.
@@ -67,7 +71,6 @@ struct MainWindow: View {
             .background(Theme.surface.ignoresSafeArea())
             .navigationTitle(title(place))
             .toolbar(removing: .title)
-            .toolbar { WorkbenchToolbar(store: store) }
     }
 
     /// The window's name, for Mission Control and VoiceOver; it is not drawn.
@@ -157,23 +160,35 @@ struct MainWindow: View {
     }
 }
 
-/// Quick Jump and the inspector's toggle, at every page's top right after
-/// the page's own buttons.
-private struct WorkbenchToolbar: ToolbarContent {
+/// The window's right-hand inspector toggle (`sidebar.right`), placed at the
+/// trailing edge of each page's toolbar after its own actions — matching
+/// Xcode's rightmost inspector button.
+struct InspectorToolbarItem: ToolbarContent {
     let store: CoreStore
+    var hasAttention: Bool = false
 
     var body: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button {
-                store.quickJumpShown.toggle()
-            } label: {
-                Label(L("quickjump.title"), systemImage: "command")
-            }
-            .help(L("quickjump.help"))
+        if #available(macOS 26.1, *) {
+            item.visibilityPriority(.high)
+        } else {
+            item
+        }
+    }
+
+    private var item: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
             Button {
                 store.inspectorShown.toggle()
             } label: {
                 Label(L("inspector.toggle"), systemImage: "sidebar.right")
+                    .overlay(alignment: .topTrailing) {
+                        if hasAttention {
+                            Circle()
+                                .fill(Theme.attention)
+                                .frame(width: 6, height: 6)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
             }
             .help(L("inspector.toggle_help"))
         }
@@ -249,43 +264,17 @@ private struct Sidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: Theme.Space.s) {
-                // The chamber mark, no tile: its seats in the title's colour
-                // (rows fading), the Speaker's seat in the icon's amber; as
-                // tall as the title's capitals, so the two read as one.
-                ZStack {
-                    Image("SenateMark")
-                        .renderingMode(.template)
-                        .resizable()
-                        .foregroundStyle(Theme.onSurface)
-                    Image("SenateMarkSpeaker")
-                        .resizable()
-                }
-                .aspectRatio(contentMode: .fit)
-                .frame(height: 13)
-                .accessibilityHidden(true)
-                Text(verbatim: "Senate")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(Theme.onSurface)
-            }
-            .padding(.horizontal, Theme.Space.l)
-            .padding(.top, Theme.Space.xs)
-            .padding(.bottom, Theme.Space.m)
             if searching {
                 searchField
+                    .padding(.top, Theme.Space.xs)
             }
-            // What waits on you, while anything does (nothing at all when
-            // nothing waits). Above the list, not in it: rows coming and
-            // going there would change the outline beside the committees'
-            // staged rows (see `shown`).
-            NeedsYouPanel(store: store)
             list
         }
-        .background(Theme.sidebar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            // On the sidebar's tone, so a long list scrolls under it unseen.
-            AccountRow(store: store)
-                .background(Theme.sidebar)
+            VStack(spacing: 0) {
+                Divider()
+                AccountRow(store: store)
+            }
         }
         .toolbar {
             ToolbarItem {
@@ -370,7 +359,6 @@ private struct Sidebar: View {
             }
         }
         .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
         .focused($listFocused)
         .onChange(of: store.sidebarGroups, initial: true) { catchUp() }
         .onChange(of: store.folded) { catchUp() }
@@ -482,29 +470,29 @@ private struct CommitteeGroup: View {
                 if !expanded.wrappedValue, let status = group.status {
                     StatusMark(status: status)
                 }
+                // Hovered, a `+` starts a session on the committee; when not
+                // hovered, the waiting count aligns flush with session times.
+                if hovered, let committee = group.committee, let spawn {
+                    Button {
+                        spawn(committee)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("sidebar.new_session", committee))
+                    .accessibilityLabel(L("sidebar.new_session", committee))
+                    .disabled(!store.state.online)
+                }
                 if group.waiting > 0 {
                     Text(verbatim: "\(group.waiting)")
                         .font(Theme.Fonts.meta.weight(.semibold))
                         .monospacedDigit()
                         .foregroundStyle(Theme.attention)
                         .accessibilityLabel(L("sidebar.waiting_count", Int64(group.waiting)))
-                }
-                // Hovered, a `+` starts a session on the committee.
-                if let committee = group.committee, let spawn {
-                    Button {
-                        spawn(committee)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(hovered ? 1 : 0)
-                    .help(L("sidebar.new_session", committee))
-                    .accessibilityLabel(L("sidebar.new_session", committee))
-                    .disabled(!store.state.online)
                 }
             }
             .onHover { hovered = $0 }
@@ -600,19 +588,10 @@ private struct SessionRow: View {
                 .opacity(resting ? 0.7 : 1)
                 .lineLimit(1)
             if session.chair {
-                Text(verbatim: L("committees.chair"))
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Theme.onPrimaryContainer)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Theme.primaryContainer, in: Capsule())
-                    .fixedSize()
-            }
-            if session.hosted?.attached == true {
-                Image(systemName: "link")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Theme.primary)
-                    .help(L("sessions.attached"))
+                Image(systemName: "crown")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .help(L("committees.chair"))
             }
             if waits {
                 Image(systemName: "hand.raised.fill")
