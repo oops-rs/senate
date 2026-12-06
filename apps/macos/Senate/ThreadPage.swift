@@ -22,31 +22,24 @@ private struct ThreadPageContent: View {
     @Bindable var store: CoreStore
     let row: InboxThread
     @State private var confirmClose = false
-    @State private var showSummary = false
 
     var body: some View {
         // The reply box sits under the conversation rather than over it (two
         // things at one point confuse hit-testing for assistive tools); the
         // conversation fades out above it, so it reads as floating.
-        ZStack(alignment: .topTrailing) {
-            VStack(spacing: 0) {
-                Conversation(store: store, row: row)
-                    .overlay(alignment: .bottom) {
-                        LinearGradient(
-                            colors: [Theme.surface.opacity(0), Theme.surface],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: Theme.Space.xl)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    }
-                Composer(store: store, row: row)
-            }
-
-            if showSummary {
-                ThreadSummaryPanel(store: store, row: row, isPresented: $showSummary)
-            }
+        VStack(spacing: 0) {
+            Conversation(store: store, row: row)
+                .overlay(alignment: .bottom) {
+                    LinearGradient(
+                        colors: [Theme.surface.opacity(0), Theme.surface],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: Theme.Space.xl)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            Composer(store: store, row: row)
         }
         .environment(\.mentionCommittee, row.committee)
         // Read again when something new is said in it.
@@ -100,146 +93,7 @@ private struct ThreadPageContent: View {
                 Label(L("thread.more"), systemImage: "ellipsis")
             }
             .menuIndicator(.hidden)
-
-            SummaryToggleButton(
-                isPresented: $showSummary,
-                hasAttention: awaiting || row.linkedDownstream != nil
-            )
         }
-    }
-}
-
-/// Floating top-trailing summary card for lower-frequency thread metadata and
-/// delivery evidence (moved out of the conversation header).
-private struct ThreadSummaryPanel: View {
-    let store: CoreStore
-    let row: InboxThread
-    @Binding var isPresented: Bool
-
-    var body: some View {
-        let view = store.threadView(for: row)
-        let phase = row.phase ?? view?.phase
-        let artifacts = !row.artifacts.isEmpty ? row.artifacts : (view?.artifacts ?? [])
-        let nextOwner = row.nextOwner ?? view?.nextOwner
-        let awaiting = row.awaitingAcceptance || (view?.awaitingAcceptance == true)
-
-        FloatingSummaryPanel(
-            title: LFallback("summary.thread_title", "Thread"),
-            isPresented: $isPresented
-        ) {
-            SummaryRow(label: LFallback("summary.thread_title", "Thread")) {
-                MentionText(row.title)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-
-            HStack(spacing: Theme.Space.xs) {
-                if awaiting {
-                    Chip(text: L("thread.pending_acceptance"), tone: .attention)
-                }
-                if let phase {
-                    Chip(text: phase)
-                }
-                Chip(text: row.kindLabel)
-            }
-
-            SummaryCopyRow(
-                label: "ID",
-                value: "#\(row.root)",
-                monospaced: true
-            )
-
-            SummaryRow(label: LFallback("summary.committee", "Committee")) {
-                Button {
-                    store.place = .committee(row.committee)
-                } label: {
-                    Chip(text: row.committee)
-                }
-                .buttonStyle(.plain)
-                .help(L("committees.open", row.committee))
-            }
-
-            SummaryRow(label: LFallback("summary.from", "From")) {
-                MentionText(row.onBehalfOf.map { L("inbox.from_for", row.from, $0) } ?? row.from)
-            }
-
-            if !row.to.isEmpty {
-                SummaryRow(label: LFallback("summary.to", "To")) {
-                    MentionText(row.to.joined(separator: ", "))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if let owner = row.owner {
-                SummaryRow(label: LFallback("summary.owner", "Owner")) {
-                    MentionText(owner)
-                }
-            }
-
-            if let takeover = row.takeover {
-                SummaryRow(label: LFallback("summary.takeover", "Taken over")) {
-                    MentionText(takeover)
-                }
-            }
-
-            if let nextOwner {
-                SummaryRow(label: L("thread.next_owner")) {
-                    MentionText(nextOwner)
-                }
-            }
-
-            if let escalated = row.escalatedTo {
-                SummaryRow(label: LFallback("summary.escalated_to", "Escalated")) {
-                    MentionText(escalated)
-                }
-            }
-
-            if let reason = row.reason {
-                SummaryRow(label: LFallback("summary.reason", "Reason")) {
-                    Text(verbatim: reason)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                }
-            }
-
-            if !artifacts.isEmpty {
-                SummaryRow(label: LFallback("summary.artifacts", "Artifacts")) {
-                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        ForEach(artifacts, id: \.self) { artifact in
-                            Text(verbatim: "\(artifact.label): \(artifact.value)")
-                                .font(Theme.Fonts.code)
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 6))
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-            }
-
-            if let downstream = row.linkedDownstream {
-                let dPhase = downstream.phase.map { " · \($0)" } ?? ""
-                let dSteps = downstream.stepsTotal > 0 ? " · \(downstream.stepsDone)/\(downstream.stepsTotal)" : ""
-                SummaryRow(label: L("thread.downstream")) {
-                    Button {
-                        isPresented = false
-                        store.openThread(committee: downstream.committee, root: downstream.root)
-                    } label: {
-                        Text(verbatim: "\(downstream.committee) #\(downstream.root) · \(downstream.stateLabel)\(dPhase)\(dSteps)")
-                            .font(Theme.Fonts.row)
-                            .foregroundStyle(Theme.primary)
-                            .multilineTextAlignment(.leading)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            SummaryRow(label: LFallback("summary.last_activity", "Last activity")) {
-                Ago(date: row.since)
-            }
-        }
-        .environment(\.mentionCommittee, row.committee)
     }
 }
 

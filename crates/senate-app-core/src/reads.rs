@@ -141,7 +141,7 @@ impl From<senate_bridge::ipc::DeskAction> for DeskAction {
     }
 }
 
-/// A decision on a desk item ([`crate::ffi::AppCore::decide_desk_item`]).
+/// A decision on a desk item ([`crate::ffi::AppCore::desk_decide`]).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum DeskChoice {
     Forward,

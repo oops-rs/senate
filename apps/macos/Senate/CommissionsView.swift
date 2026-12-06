@@ -1,54 +1,6 @@
 import SwiftUI
 import SenateCore
 
-/// My Commissions (委派追踪): active and unread-completed tasks sponsored by you
-/// across committees, ordered Blocked → Pending acceptance → Completed (unread) → In progress.
-struct CommissionsView: View {
-    let store: CoreStore
-
-    private var filtered: [CommissionThread] {
-        let q = store.query
-        guard !q.isEmpty else { return store.state.commissions }
-        return store.state.commissions.filter { $0.matchesQuery(q) }
-    }
-
-    var body: some View {
-        content
-            .toolbar {
-                ToolbarSpacer(.flexible)
-                ToolbarItem(placement: .primaryAction) { RefreshButton(store: store) }
-            }
-    }
-
-    @ViewBuilder private var content: some View {
-        let items = filtered
-        if items.isEmpty {
-            EmptyState(
-                text: store.query.isEmpty ? L("commissions.empty") : L("sidebar.no_matches"),
-                detail: store.query.isEmpty ? L("commissions.empty_detail") : nil
-            )
-        } else {
-            ReadingColumn(spacing: Theme.Space.xs) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(verbatim: L("commissions.heading"))
-                        .font(Theme.Fonts.display)
-                        .foregroundStyle(Theme.onSurface)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: Theme.Space.m)
-                }
-                .padding(.top, Theme.Space.xxxl)
-                .padding(.leading, Theme.Space.xs)
-                Color.clear.frame(height: Theme.Space.s)
-                LazyVStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    ForEach(items, id: \.commissionKey) { item in
-                        CommissionRow(store: store, item: item)
-                    }
-                }
-            }
-        }
-    }
-}
-
 extension CommissionThread {
     var commissionKey: String { "\(committee):\(root)" }
 

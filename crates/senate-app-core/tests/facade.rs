@@ -120,12 +120,12 @@ async fn the_desk_action_returns_its_receipt_and_preserves_a_daemon_refusal() {
     assert!(full.blocked.is_none());
     let id = core.new_desk_action_id();
     let forwarded = core
-        .decide_desk_item(
+        .desk_decide(
             committee.clone(),
             60,
             full.event_id.clone(),
             id.clone(),
-            None,
+            senate_app_core::DeskChoice::Forward,
             false,
         )
         .await
@@ -133,21 +133,28 @@ async fn the_desk_action_returns_its_receipt_and_preserves_a_daemon_refusal() {
     assert_eq!(forwarded.seq, 75);
     assert!(forwarded.delivered);
     assert_eq!(
-        core.decide_desk_item(committee.clone(), 60, full.event_id, id, None, false)
-            .await
-            .unwrap(),
+        core.desk_decide(
+            committee.clone(),
+            60,
+            full.event_id,
+            id,
+            senate_app_core::DeskChoice::Forward,
+            false,
+        )
+        .await
+        .unwrap(),
         forwarded
     );
     let original = core.thread(committee.clone(), 60).await.unwrap();
     assert_eq!(original.events[0].body, full.item.body);
     let failed_item = core.desk_item(committee.clone(), 61).await.unwrap();
     let fail = core
-        .decide_desk_item(
+        .desk_decide(
             committee.clone(),
             61,
             failed_item.event_id.clone(),
             core.new_desk_action_id(),
-            None,
+            senate_app_core::DeskChoice::Forward,
             false,
         )
         .await
@@ -157,12 +164,14 @@ async fn the_desk_action_returns_its_receipt_and_preserves_a_daemon_refusal() {
         "{fail}"
     );
     let refused = core
-        .decide_desk_item(
+        .desk_decide(
             committee.clone(),
             61,
             failed_item.event_id,
             core.new_desk_action_id(),
-            Some("Outside policy".into()),
+            senate_app_core::DeskChoice::Refuse {
+                reason: "Outside policy".into(),
+            },
             false,
         )
         .await
@@ -285,11 +294,6 @@ async fn snapshots_and_actions_through_the_facade() {
     assert_eq!(s.codex[0].approvals, 1);
     assert_eq!(listener.approvals.lock().unwrap()[0].id, "019a-thread:7");
 
-    // The Codex thread's terminal command resumes it in its directory.
-    let cmd = core.codex_terminal(Some("019a-thread".into())).unwrap();
-    assert_eq!(cmd.cwd.as_deref(), Some("/Users/alice/dev/refund"));
-    assert_eq!(cmd.argv[1], "resume");
-
     // Mentions read as names: `claude` is `lead` on refund-v2 (once the
     // aliases are in), an id elsewhere.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -322,20 +326,10 @@ async fn snapshots_and_actions_through_the_facade() {
         core.reply("refund-v2".into(), 118, "  ".into()).await,
         Err(CoreError::Invalid { message }) if message == "the reply is empty"
     ));
-    core.set_language(Some("zh-Hans".into()));
-    assert!(matches!(
-        core.reply("refund-v2".into(), 118, "  ".into()).await,
-        Err(CoreError::Invalid { message }) if message == "回复内容为空"
-    ));
     assert!(matches!(
         core.take("Not A Committee".into(), 1).await,
         Err(CoreError::Invalid { .. })
     ));
-    until(&listener, "Chinese menu", |s| {
-        s.menu.title.starts_with("Senate：")
-    })
-    .await;
-    core.set_language(Some("en".into()));
 
     core.reply("refund-v2".into(), 118, "走审批。".into())
         .await

@@ -100,12 +100,6 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         try record("set-unsafe \(enabled)")
         return enabled
     }
-    func decideDeskItem(committee: String, seq: UInt64, itemId: String, id: String, reason: String?, userVerified: Bool) async throws -> DeskOutcomeView {
-        try record("desk-decide \(committee) \(seq) \(id) \(reason ?? "forward")")
-        return DeskOutcomeView(kind: reason == nil ? .delivered : .refused, delivered: reason == nil,
-                               destination: "payments::senator::ledger", destinationLabel: "ledger in payments",
-                               committee: "payments", seq: 75, reason: nil)
-    }
 
     // A paired device's core only; this one is the Mac's own.
     func isRemote() -> Bool { false }
@@ -146,10 +140,6 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     }
     func close(committee: String, thread: UInt64) async throws {
         try record("close \(committee) \(thread)")
-    }
-    func codexTerminal(threadId: String?) throws -> TerminalCommand {
-        try record("codex \(threadId ?? "new")")
-        return TerminalCommand(argv: [], cwd: nil, shellLine: "", appleScript: "")
     }
     func markRead(committee: String, thread: UInt64, seen: UInt64) async throws {
         try record("read \(committee) \(thread) \(seen)")
@@ -252,7 +242,6 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         return secretary
     }
     func senateHome() -> String { "/tmp/fake-senate" }
-    func setLanguage(language: String?) {}
     func snapshot() -> AppState { .placeholder }
     func start(listener: CoreListener) throws {
         try record("start")
@@ -382,31 +371,12 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
 
     var conferences: [String: ConferenceDetailView] = [:]
 
-    func listConferences() async throws -> [ConferenceSummaryView] {
-        try record("conferences-list")
-        return conferences.values.map(\.summary)
-    }
-
     func conferenceDetail(id: String) async throws -> ConferenceDetailView {
         try record("conference-detail \(id)")
         guard let detail = conferences[id] else {
             throw CoreError.Failed(message: "no conference \(id)")
         }
         return detail
-    }
-
-    func conveneConference(topic: String, seats: [String]) async throws -> ConferenceSummaryView {
-        try record("conference-convene \(topic)")
-        let id = "conf-01fake000000000000000000"
-        let summary = ConferenceSummaryView(
-            id: id, topic: topic, convener: "[senator::alice]", state: "convening", stateLabel: "Convening",
-            seats: seats.map {
-                ConferenceSeatView(target: $0, committee: nil, status: "pending", statusLabel: "Pending",
-                                   participant: nil, delegatedBy: nil, ephemeral: false)
-            },
-            linkedThreadsCount: 0, round: 0, agentHopsRemaining: 1, createdAt: Date(), adjournedAt: nil, report: nil)
-        conferences[id] = ConferenceDetailView(summary: summary, events: [])
-        return summary
     }
 
     func startConference(id: String) async throws -> ConferenceSummaryView {

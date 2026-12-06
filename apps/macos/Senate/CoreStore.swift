@@ -1049,12 +1049,6 @@ final class CoreStore {
         }
     }
 
-    /// Open Terminal.app running Codex: resuming `thread` in its directory,
-    /// or a new one.
-    func openTerminal(thread: String?) {
-        runInTerminal { try $0.codexTerminal(threadId: thread) }
-    }
-
     /// Open a hosted session's terminal in Terminal (`senate attach`).
     func attach(_ session: HostedSession) {
         runInTerminal { $0.attachTerminalForSession(sessionId: session.sessionId) }

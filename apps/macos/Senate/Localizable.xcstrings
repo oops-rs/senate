@@ -1,23 +1,6 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "a11y.collapsed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Collapsed"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已折叠"
-          }
-        }
-      }
-    },
     "a11y.dismiss": {
       "extractionState": "manual",
       "localizations": {
@@ -31,23 +14,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "关闭"
-          }
-        }
-      }
-    },
-    "a11y.expanded": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Expanded"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已展开"
           }
         }
       }
@@ -150,23 +116,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "个人资料"
-          }
-        }
-      }
-    },
-    "approvals.person_confirmation": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Confirm a Senate command"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "确认 Senate 命令"
           }
         }
       }
@@ -903,23 +852,6 @@
         }
       }
     },
-    "desk.forward": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Approve and forward"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "批准并转发"
-          }
-        }
-      }
-    },
     "banner.unsafe_mode": {
       "extractionState": "manual",
       "localizations": {
@@ -984,23 +916,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "仅转发"
-          }
-        }
-      }
-    },
-    "desk.forward_title": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Approve and forward"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "批准并转发"
           }
         }
       }
@@ -1086,23 +1001,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "拒绝原因"
-          }
-        }
-      }
-    },
-    "desk.refuse": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Refuse…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "拒绝…"
           }
         }
       }
@@ -1273,23 +1171,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "#%1$@ 来自 %2$@ · %3$@前"
-          }
-        }
-      }
-    },
-    "docket.note": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read-only: the presiding agent routes and covers from its own session."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "只读：转交和代答由主持的 agent 在它自己的会话里完成。"
           }
         }
       }
@@ -2094,41 +1975,6 @@
         }
       }
     },
-    "inbox.see_approvals": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld waits for your yes or no in Approvals"
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld wait for your yes or no in Approvals"
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "variations": {
-            "plural": {
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "审批里有 %lld 件事等你决定"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "inbox.send": {
       "extractionState": "manual",
       "localizations": {
@@ -2142,58 +1988,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "发送"
-          }
-        }
-      }
-    },
-    "inbox.send_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Send (⌘↩)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发送（⌘↩）"
-          }
-        }
-      }
-    },
-    "inbox.show_earlier": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "Show earlier (%lld more)"
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "Show earlier (%lld more)"
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "variations": {
-            "plural": {
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "显示更早的（还有 %lld 条）"
-                }
-              }
-            }
           }
         }
       }
@@ -3798,23 +3592,6 @@
         }
       }
     },
-    "quickjump.help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Quick Jump (⌘K)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "快速跳转（⌘K）"
-          }
-        }
-      }
-    },
     "quickjump.hint": {
       "extractionState": "manual",
       "localizations": {
@@ -4258,23 +4035,6 @@
         }
       }
     },
-    "senates.above": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Above"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "上级"
-          }
-        }
-      }
-    },
     "senates.address": {
       "extractionState": "manual",
       "localizations": {
@@ -4288,40 +4048,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "地址"
-          }
-        }
-      }
-    },
-    "senates.agents": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your agents"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你的 agent"
-          }
-        }
-      }
-    },
-    "senates.chairs": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Chairs"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "主席"
           }
         }
       }
@@ -4373,23 +4099,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有正在服务的 Senate。用 `senated --machine` 启动守护进程。"
-          }
-        }
-      }
-    },
-    "senates.inbox_note": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Inboxes and replies are for the first Senate, where your agents sit directly. The others show their streams and docket."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "收件箱和回复针对第一个 Senate（你的 agent 直接就座的那个）；其余的显示它们的连接和议程。"
           }
         }
       }
@@ -4531,75 +4240,6 @@
         }
       }
     },
-    "senates.stream_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "delivered up to seq %1$@; %2$lld session(s)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已投递到 seq %1$@；%2$lld 个会话"
-          }
-        }
-      }
-    },
-    "senates.streams": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Streams"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "消息流"
-          }
-        }
-      }
-    },
-    "senates.waiting": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld waiting"
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld waiting"
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "variations": {
-            "plural": {
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld 个等待中"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "senates.you": {
       "extractionState": "manual",
       "localizations": {
@@ -4664,23 +4304,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "显示更早的"
-          }
-        }
-      }
-    },
-    "session.empty": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nothing said in this session yet."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这个会话还没有内容。"
           }
         }
       }
@@ -4855,23 +4478,6 @@
         }
       }
     },
-    "session.open_thread": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open its thread"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开它的线程"
-          }
-        }
-      }
-    },
     "session.pause": {
       "extractionState": "manual",
       "localizations": {
@@ -4991,23 +4597,6 @@
         }
       }
     },
-    "session.todos": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "To do"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待办"
-          }
-        }
-      }
-    },
     "session.unreadable": {
       "extractionState": "manual",
       "localizations": {
@@ -5055,23 +4644,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "连接"
-          }
-        }
-      }
-    },
-    "sessions.attach_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open its terminal, restoring or resuming it if needed. Ctrl-] detaches."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开终端，必要时重新打开或恢复暂停的会话。Ctrl-] 脱离。"
           }
         }
       }
@@ -5790,23 +5362,6 @@
         }
       }
     },
-    "sidebar.committees_menu": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Committee options"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "委员会选项"
-          }
-        }
-      }
-    },
     "sidebar.filter": {
       "extractionState": "manual",
       "localizations": {
@@ -5820,58 +5375,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "筛选"
-          }
-        }
-      }
-    },
-    "sidebar.needs_more": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld more in Inbox"
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld more in Inbox"
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "variations": {
-            "plural": {
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "收件箱中还有 %lld 项"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "sidebar.needs_you": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Needs You"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待你处理"
           }
         }
       }
@@ -6812,23 +6315,6 @@
         }
       }
     },
-    "commissions.heading": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "My Commissions"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "委派追踪"
-          }
-        }
-      }
-    },
     "commissions.empty": {
       "extractionState": "manual",
       "localizations": {
@@ -7033,23 +6519,6 @@
         }
       }
     },
-    "thread.from": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "from"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "来自"
-          }
-        }
-      }
-    },
     "thread.more": {
       "extractionState": "manual",
       "localizations": {
@@ -7165,23 +6634,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "等待有人处理"
-          }
-        }
-      }
-    },
-    "thread.taken_by": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "taken by %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "由 %@ 接手"
           }
         }
       }
@@ -9771,40 +9223,6 @@
         }
       }
     },
-    "session.terminal_toggle": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Terminal"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "终端"
-          }
-        }
-      }
-    },
-    "session.terminal_toggle_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Toggle embedded terminal"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换内置终端"
-          }
-        }
-      }
-    },
     "session.terminal_unavailable": {
       "extractionState": "manual",
       "localizations": {
@@ -9835,40 +9253,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "交付物"
-          }
-        }
-      }
-    },
-    "summary.branch": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Branch"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "分支"
-          }
-        }
-      }
-    },
-    "summary.close": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Close"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关闭"
           }
         }
       }
@@ -9920,57 +9304,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "召集人"
-          }
-        }
-      }
-    },
-    "summary.copied": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copied"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已复制"
-          }
-        }
-      }
-    },
-    "summary.copy": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copy"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "复制"
-          }
-        }
-      }
-    },
-    "summary.directory": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Directory"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "工作目录"
           }
         }
       }
@@ -10077,23 +9410,6 @@
         }
       }
     },
-    "summary.runtime_model": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Runtime"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "运行时"
-          }
-        }
-      }
-    },
     "summary.seats": {
       "extractionState": "manual",
       "localizations": {
@@ -10107,40 +9423,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "席位"
-          }
-        }
-      }
-    },
-    "summary.session_id": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Session ID"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "会话 ID"
-          }
-        }
-      }
-    },
-    "summary.session_title": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Session"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "会话"
           }
         }
       }
@@ -10196,40 +9478,6 @@
         }
       }
     },
-    "summary.toggle": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Info"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "详情"
-          }
-        }
-      }
-    },
-    "summary.toggle_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Toggle summary panel"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换详情面板"
-          }
-        }
-      }
-    },
     "security.policy_change_detail": {
       "extractionState": "manual",
       "localizations": {
@@ -10260,23 +9508,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "退出码 %lld"
-          }
-        }
-      }
-    },
-    "session.outdated_restart_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Save your work, then run senate session restart --all-outdated."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保存工作后，运行 senate session restart --all-outdated。"
           }
         }
       }

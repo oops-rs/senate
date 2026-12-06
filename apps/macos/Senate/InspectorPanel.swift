@@ -130,11 +130,12 @@ private struct FullWidthSegmentedControl: NSViewRepresentable {
 
 // MARK: - Context
 
-/// What the inspector is about: the centre's session, committee or thread.
+/// What the inspector is about: the centre's session, committee, thread or conference.
 enum InspectorSubject {
     case session(SessionLine)
     case committee(String)
     case thread(committee: String, root: UInt64)
+    case conference(String)
     case none
 
     var committee: String? {
@@ -142,7 +143,7 @@ enum InspectorSubject {
         case let .session(s): s.committee
         case let .committee(name): name
         case let .thread(committee, _): committee
-        case .none: nil
+        case .conference, .none: nil
         }
     }
 
@@ -159,6 +160,8 @@ enum InspectorSubject {
             if let colon = key.lastIndex(of: ":"), let root = UInt64(key[key.index(after: colon)...]) {
                 return .thread(committee: String(key[..<colon]), root: root)
             }
+        case let .conference(id):
+            return .conference(id)
         default:
             break
         }
@@ -189,6 +192,8 @@ private struct InspectorContext: View {
         case let .thread(committee, root):
             ThreadFacts(store: store, committee: committee, root: root)
             CommitteeContext(store: store, committee: committee, currentThread: root)
+        case let .conference(id):
+            ConferenceFacts(store: store, id: id)
         }
     }
 }
@@ -380,7 +385,8 @@ private struct CommitteeFacts: View {
     }
 }
 
-/// The open thread: its title and state, who opened it and for whom.
+/// The open thread: its title, state, parties, artifacts and linked downstream
+/// in Xcode's two-column right-aligned inspector grid.
 private struct ThreadFacts: View {
     let store: CoreStore
     let committee: String
@@ -388,31 +394,218 @@ private struct ThreadFacts: View {
 
     var body: some View {
         let row = store.row("\(committee):\(root)")
+        let view = row.flatMap { store.threadView(for: $0) }
         let listed = store.threads.threads(committee).first { $0.root == root }
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            Text(verbatim: Mentions.shared.plain(row?.title ?? listed?.title ?? "#\(root)", committee: committee))
-                .font(Theme.Fonts.heading)
-                .foregroundStyle(Theme.onSurface)
-                .lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: Theme.Space.xs) {
-                Chip(text: committee)
-                Text(verbatim: "#\(root)")
-                    .font(Theme.Fonts.meta)
-                    .monospacedDigit()
-                    .foregroundStyle(Theme.onSurfaceVariant)
-                if let state = row?.stateLabel, !state.isEmpty {
-                    Chip(text: state, tone: row?.forPerson == true ? .attention : .neutral)
+        let phase = row?.phase ?? view?.phase
+        let artifacts = (row?.artifacts.isEmpty == false ? row?.artifacts : nil) ?? view?.artifacts ?? []
+        let nextOwner = row?.nextOwner ?? view?.nextOwner
+        let awaiting = (row?.awaitingAcceptance == true) || (view?.awaitingAcceptance == true)
+
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text(verbatim: Mentions.shared.plain(row?.title ?? listed?.title ?? "#\(root)", committee: committee))
+                    .font(Theme.Fonts.heading)
+                    .foregroundStyle(Theme.onSurface)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                HStack(spacing: Theme.Space.xs) {
+                    if awaiting {
+                        Chip(text: L("thread.pending_acceptance"), tone: .attention)
+                    }
+                    if let phase {
+                        Chip(text: phase)
+                    }
+                    if let state = row?.stateLabel, !state.isEmpty {
+                        Chip(text: state, tone: row?.forPerson == true ? .attention : .neutral)
+                    }
+                    if let kind = row?.kindLabel, !kind.isEmpty {
+                        Chip(text: kind)
+                    }
                 }
             }
-            if let listed {
-                Text(verbatim: ThreadParties.line(listed))
-                    .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.onSurfaceVariant)
-                    .lineLimit(2)
+            .padding(.horizontal, Theme.Space.xs)
+
+            InspectorGroup(title: LFallback("summary.thread_title", "Thread"), showsDivider: false) {
+                Fact(label: "ID") {
+                    Text(verbatim: "#\(root)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                Fact(label: LFallback("summary.committee", "Committee")) {
+                    Button {
+                        store.place = .committee(committee)
+                    } label: {
+                        Text(verbatim: committee)
+                            .foregroundStyle(Theme.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("committees.open", committee))
+                }
+                if let row {
+                    Fact(label: LFallback("summary.from", "From")) {
+                        MentionText(row.onBehalfOf.map { L("inbox.from_for", row.from, $0) } ?? row.from)
+                    }
+                    if !row.to.isEmpty {
+                        Fact(label: LFallback("summary.to", "To")) {
+                            MentionText(row.to.joined(separator: ", "))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if let owner = row.owner {
+                        Fact(label: LFallback("summary.owner", "Owner")) {
+                            MentionText(owner)
+                        }
+                    }
+                    if let takeover = row.takeover {
+                        Fact(label: LFallback("summary.takeover", "Taken over")) {
+                            MentionText(takeover)
+                        }
+                    }
+                    if let nextOwner {
+                        Fact(label: L("thread.next_owner")) {
+                            MentionText(nextOwner)
+                        }
+                    }
+                    if let escalated = row.escalatedTo {
+                        Fact(label: LFallback("summary.escalated_to", "Escalated")) {
+                            MentionText(escalated)
+                        }
+                    }
+                    if let reason = row.reason {
+                        Fact(label: LFallback("summary.reason", "Reason")) {
+                            Text(verbatim: reason)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    if let downstream = row.linkedDownstream {
+                        let dPhase = downstream.phase.map { " · \($0)" } ?? ""
+                        let dSteps = downstream.stepsTotal > 0 ? " · \(downstream.stepsDone)/\(downstream.stepsTotal)" : ""
+                        Fact(label: L("thread.downstream")) {
+                            Button {
+                                store.openThread(committee: downstream.committee, root: downstream.root)
+                            } label: {
+                                Text(verbatim: "\(downstream.committee) #\(downstream.root) · \(downstream.stateLabel)\(dPhase)\(dSteps)")
+                                    .foregroundStyle(Theme.primary)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Fact(label: LFallback("summary.last_activity", "Last activity")) {
+                        Ago(date: row.since)
+                    }
+                } else if let listed {
+                    Fact(label: LFallback("summary.from", "From")) {
+                        Text(verbatim: ThreadParties.line(listed))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if !artifacts.isEmpty {
+                InspectorGroup(title: LFallback("summary.artifacts", "Artifacts"), count: artifacts.count) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        ForEach(artifacts, id: \.self) { artifact in
+                            Text(verbatim: "\(artifact.label): \(artifact.value)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Theme.onSurfaceVariant)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 6))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
             }
         }
-        .padding(.horizontal, Theme.Space.xs)
+        .environment(\.mentionCommittee, committee)
+    }
+}
+
+/// The open conference: its metadata and seat statuses in Xcode's
+/// two-column right-aligned inspector grid.
+private struct ConferenceFacts: View {
+    let store: CoreStore
+    let id: String
+
+    private var summary: ConferenceSummaryView? {
+        if let detail = store.conference, detail.summary.id == id {
+            return detail.summary
+        }
+        return store.state.conferences.first { $0.id == id }
+    }
+
+    private func badgeColor(_ status: String) -> Color {
+        switch status {
+        case "seated", "delegate": Theme.primary
+        case "absent": Theme.onSurfaceVariant
+        default: Theme.attention
+        }
+    }
+
+    var body: some View {
+        if let summary {
+            InspectorGroup(title: LFallback("summary.conference_title", "Conference"), showsDivider: false) {
+                Fact(label: LFallback("summary.conference_title", "Conference")) {
+                    Text(verbatim: summary.topic)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                Fact(label: "ID") {
+                    Text(verbatim: summary.id)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(summary.id)
+                }
+                Fact(label: LFallback("summary.convener", "Convener")) {
+                    MentionText(summary.convener)
+                }
+                if summary.round > 0 {
+                    Fact(label: LFallback("summary.round", "Round")) {
+                        Text(verbatim: "\(summary.round)")
+                    }
+                }
+                Fact(label: LFallback("summary.last_activity", "Last activity")) {
+                    Ago(date: summary.adjournedAt ?? summary.createdAt)
+                }
+            }
+
+            if !summary.seats.isEmpty {
+                InspectorGroup(title: LFallback("summary.seats", "Seats"), count: summary.seats.count) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        ForEach(summary.seats, id: \.target) { seat in
+                            let color = badgeColor(seat.status)
+                            HStack(spacing: 6) {
+                                Text(verbatim: seat.target)
+                                    .font(Theme.Fonts.meta.weight(.medium))
+                                    .foregroundStyle(Theme.onSurface)
+                                Text(verbatim: "·")
+                                    .foregroundStyle(Theme.onSurfaceVariant)
+                                Text(verbatim: seat.statusLabel)
+                                    .font(Theme.Fonts.meta)
+                                    .foregroundStyle(color)
+                                if let participant = seat.participant {
+                                    Text(verbatim: Mentions.shared.plain(participant, committee: seat.committee))
+                                        .font(Theme.Fonts.meta)
+                                        .foregroundStyle(Theme.onSurfaceVariant)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+            }
+        } else {
+            InspectorEmpty(symbol: "person.3", text: L("tab.conferences"))
+        }
     }
 }
 
@@ -626,24 +819,6 @@ struct WaitingLine: View {
                 .foregroundStyle(Theme.onSurfaceVariant)
         }
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// The inspector's buttons: the app's pills, a size smaller.
-private struct CompactPill: ButtonStyle {
-    var kind: PillButtonStyle.Kind = .tonal
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Theme.Fonts.meta.weight(.medium))
-            .lineLimit(1)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 24)
-            .foregroundStyle(kind == .filled ? Theme.onPrimary : kind == .danger ? Theme.danger : Theme.onSurface)
-            .background(kind == .filled ? Theme.primary : Theme.containerHigh, in: Capsule())
-            .contentShape(Capsule())
-            .opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
     }
 }
 

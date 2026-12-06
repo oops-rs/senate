@@ -1,66 +1,6 @@
 import SwiftUI
 import SenateCore
 
-/// Everything waiting for your yes or no, one list in three parts: the
-/// permission prompts in hosted terminals (answered here; any other choice
-/// by attaching), Codex approval requests the daemon relays (the first
-/// answer wins across the TUI, this app and any chat platform), and the
-/// Speaker's desk: what is put to you (escalations, requests and decisions
-/// waiting on you) and what awaits the Speaker your agent holds. Each card
-/// names its session or committee and opens it.
-struct ApprovalsView: View {
-    let store: CoreStore
-
-    var body: some View {
-        content
-            .toolbar {
-                ToolbarSpacer(.flexible)
-                ToolbarItem(placement: .primaryAction) { RefreshButton(store: store) }
-            }
-    }
-
-    @ViewBuilder private var content: some View {
-        let prompts = store.prompts
-        let approvals = store.state.approvals
-        let desk = store.deskThreads
-        let docket = store.docketEntries
-        if prompts.isEmpty && approvals.isEmpty && desk.isEmpty && docket.isEmpty {
-            EmptyState(text: L("approvals.empty"))
-        } else {
-            ReadingColumn {
-                PageHeading(text: L("tab.approvals"))
-                if !prompts.isEmpty {
-                    SectionHeader(L("approvals.terminals"))
-                    ForEach(prompts, id: \.sessionId) { session in
-                        TerminalPromptCard(store: store, session: session)
-                    }
-                    Text(verbatim: L("approvals.terminals_note"))
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, Theme.Space.xs)
-                }
-                if !approvals.isEmpty {
-                    SectionHeader(L("approvals.codex"))
-                    ForEach(approvals) { approval in
-                        ApprovalCard(store: store, approval: approval)
-                    }
-                }
-                if !desk.isEmpty || !docket.isEmpty {
-                    SectionHeader(L("approvals.desk"))
-                    ForEach(desk) { thread in
-                        DeskCard(store: store, thread: thread)
-                    }
-                    ForEach(docket) { item in
-                        EntryCard(store: store, item: item)
-                            .environment(\.mentionCommittee, item.committee)
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// A hosted terminal waiting at a permission prompt, shown as a card.
 struct TerminalPromptCard: View {
     let store: CoreStore
