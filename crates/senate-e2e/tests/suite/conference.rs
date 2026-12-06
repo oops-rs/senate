@@ -247,7 +247,7 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
     .unwrap();
     assert_eq!(init["result"]["serverInfo"]["name"], "senate");
     let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
-    let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"conference_signoff","arguments":{"conference_id":id,"stance":"concern","note":"Keep legacy decoding"}}});
+    let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"conference","arguments":{"action":"signoff","conference_id":id,"stance":"concern","note":"Keep legacy decoding"}}});
     input
         .write_all(format!("{ready}\n{call}\n").as_bytes())
         .await

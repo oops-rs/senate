@@ -798,7 +798,7 @@ async fn the_desk_names_and_unseats_with_its_own_tools() {
     .await;
     assert!(out.contains("exit 1"), "{out}");
     assert!(
-        out.contains("inside the process tree of") && out.contains("speaker_alias"),
+        out.contains("inside the process tree of") && out.contains("speaker(action=\"alias\")"),
         "{out}"
     );
     h.stop().await;

@@ -2015,24 +2015,24 @@ pub(crate) mod roles_text {
         match (locale, chair) {
             (Locale::Zh, Some(c)) => format!(
                 "{me} 不是委员会 `{committee}` 的主席（chair），{c} 才是；这个会话不能使用主席工具。\
-                 主席工具（chair_docket、chair_route、chair_cover、chair_escalate）用来处理\
+                 主席工具（chair: docket、route、cover、escalate）用来处理\
                  等待主席的事项，只归主席使用；要找主席，用 ask 发给 `chair`。"
             ),
             (Locale::Zh, None) => format!(
                 "{me} 不是委员会 `{committee}` 的主席（chair）；这个会话不能使用主席工具。\
-                 主席工具（chair_docket、chair_route、chair_cover、chair_escalate）用来处理\
+                 主席工具（chair: docket、route、cover、escalate）用来处理\
                  等待主席的事项，只归主席使用；要找主席，用 ask 发给 `chair`。"
             ),
             (Locale::En, Some(c)) => format!(
                 "{me} does not chair the committee `{committee}`: the chair of `{committee}` is \
-                 {c}, so this session cannot use the chair tools. The chair tools (chair_docket, \
-                 chair_route, chair_cover, chair_escalate) work what awaits the chair and are the \
+                 {c}, so this session cannot use the chair tool. The chair tool (`chair`: docket, \
+                 route, cover, escalate) works what awaits the chair and is the \
                  chair's alone; to reach the chair, ask `chair`."
             ),
             (Locale::En, None) => format!(
                 "{me} does not chair the committee `{committee}`, so this session cannot use the chair \
-                 tools. The chair tools (chair_docket, chair_route, chair_cover, chair_escalate) \
-                 work what awaits the chair and are the chair's alone; to reach the chair, ask \
+                 tool. The chair tool (`chair`: docket, route, cover, escalate) \
+                 works what awaits the chair and is the chair's alone; to reach the chair, ask \
                  `chair`."
             ),
         }
@@ -2337,7 +2337,7 @@ mod tests {
             en.contains("the chair of `ledger` is [senator::claude]"),
             "{en}"
         );
-        assert!(en.contains("chair_docket"), "{en}");
+        assert!(en.contains("`chair`: docket"), "{en}");
         let zh = roles_text::not_chairing(&me, &c, None, Locale::Zh);
         assert!(zh.starts_with("[senator::codex] 不是委员会 `ledger` 的主席"));
     }

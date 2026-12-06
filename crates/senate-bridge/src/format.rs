@@ -892,16 +892,16 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             _ if event.meta.contains_key(meta::INTENDED) => Some(
                 locale
                     .pick(
-                        "↳ 作为 Speaker 办公室处理：它要去另一个委员会，用 mcp__senate__speaker_forward 转过去，或 speaker_refuse 说明理由退回，或留给 Speaker",
-                        "↳ deal with it for the Speaker's office: it is meant for another committee; pass it on with mcp__senate__speaker_forward, send it back with a reason with speaker_refuse, or leave it for the Speaker",
+                        "↳ 作为 Speaker 办公室处理：它要去另一个委员会，用 mcp__senate__speaker(action=\"forward\") 转过去，或 speaker(action=\"refuse\") 说明理由退回，或留给 Speaker",
+                        "↳ deal with it for the Speaker's office: it is meant for another committee; pass it on with mcp__senate__speaker(action=\"forward\"), send it back with a reason with speaker(action=\"refuse\"), or leave it for the Speaker",
                     )
                     .to_owned(),
             ),
             _ => Some(
                 locale
                     .pick(
-                        "↳ 作为 Speaker 处理：mcp__senate__speaker_docket 列出它，然后 speaker_route、                         speaker_cover 或 speaker_escalate",
-                        "↳ deal with it as Speaker: mcp__senate__speaker_docket lists it, then                          speaker_route, speaker_cover or speaker_escalate",
+                        "↳ 作为 Speaker 处理：mcp__senate__speaker(action=\"docket\") 列出它，然后 action=\"route\"、\"cover\" 或 \"escalate\"",
+                        "↳ deal with it as Speaker: mcp__senate__speaker(action=\"docket\") lists it, then action=\"route\", \"cover\" or \"escalate\"",
                     )
                     .to_owned(),
             ),
@@ -924,8 +924,8 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         return Some(
             locale
                 .pick(
-                    "↳ 作为委员会主席（chair）处理：mcp__senate__chair_docket 列出它，然后 chair_route、chair_cover 或 chair_escalate",
-                    "↳ deal with it as the committee's chair: mcp__senate__chair_docket lists it, then chair_route, chair_cover or chair_escalate",
+                    "↳ 作为委员会主席（chair）处理：mcp__senate__chair(action=\"docket\") 列出它，然后 action=\"route\"、\"cover\" 或 \"escalate\"",
+                    "↳ deal with it as the committee's chair: mcp__senate__chair(action=\"docket\") lists it, then action=\"route\", \"cover\" or \"escalate\"",
                 )
                 .to_owned(),
         );
@@ -1133,10 +1133,10 @@ fn conference_footer(event: &Event, locale: Locale) -> Option<String> {
     if event.meta.contains_key(meta::CONFERENCE_INVITE) {
         return Some(match locale {
             Locale::Zh => format!(
-                "↳ 跨委员会会议邀请（{conf_id}）：用 mcp__senate__conference_rsvp(conference_id=\"{conf_id}\", action=\"attend\" 或 \"delegate\") 应邀，或用 mcp__senate__conference_read(conference_id=\"{conf_id}\") 查看详情。"
+                "↳ 跨委员会会议邀请（{conf_id}）：用 mcp__senate__conference(action=\"rsvp\", id=\"{conf_id}\", response=\"attend\" 或 \"delegate\") 应邀，或用 mcp__senate__conference(action=\"read\", id=\"{conf_id}\") 查看详情。"
             ),
             Locale::En => format!(
-                "↳ Conference invitation ({conf_id}): respond with mcp__senate__conference_rsvp(conference_id=\"{conf_id}\", action=\"attend\" | \"delegate\"), or inspect with mcp__senate__conference_read(conference_id=\"{conf_id}\")."
+                "↳ Conference invitation ({conf_id}): respond with mcp__senate__conference(action=\"rsvp\", id=\"{conf_id}\", response=\"attend\" | \"delegate\"), or inspect with mcp__senate__conference(action=\"read\", id=\"{conf_id}\")."
             ),
         });
     }
@@ -1148,10 +1148,10 @@ fn conference_footer(event: &Event, locale: Locale) -> Option<String> {
     {
         return Some(match locale {
             Locale::Zh => format!(
-                "↳ 会议签署请求（{conf_id}）：用 mcp__senate__conference_signoff(conference_id=\"{conf_id}\", status=\"approve\" | \"concern\" | \"abstain\") 记录席位意见，或用 mcp__senate__conference_read(conference_id=\"{conf_id}\") 查看详情。"
+                "↳ 会议签署请求（{conf_id}）：用 mcp__senate__conference(action=\"signoff\", id=\"{conf_id}\", stance=\"approve\" | \"concern\" | \"abstain\") 记录席位意见，或用 mcp__senate__conference(action=\"read\", id=\"{conf_id}\") 查看详情。"
             ),
             Locale::En => format!(
-                "↳ Conference sign-off requested ({conf_id}): record your seat's position with mcp__senate__conference_signoff(conference_id=\"{conf_id}\", status=\"approve\" | \"concern\" | \"abstain\"), or inspect with mcp__senate__conference_read(conference_id=\"{conf_id}\")."
+                "↳ Conference sign-off requested ({conf_id}): record your seat's position with mcp__senate__conference(action=\"signoff\", id=\"{conf_id}\", stance=\"approve\" | \"concern\" | \"abstain\"), or inspect with mcp__senate__conference(action=\"read\", id=\"{conf_id}\")."
             ),
         });
     }
@@ -2709,7 +2709,11 @@ mod tests {
             en.contains("· for you as Speaker of the Senate [acme/north-desk]]"),
             "{en}"
         );
-        assert!(en.contains("speaker_route"), "{en}");
+        assert!(
+            en.contains("mcp__senate__speaker(action=\"docket\")"),
+            "{en}"
+        );
+        assert!(en.contains("action=\"route\""), "{en}");
         assert!(!en.contains("mcp__senate__answer"), "{en}");
         let zh = render_event(&event, &alice(), ZH);
         assert!(
@@ -3001,12 +3005,21 @@ fn conference_invite_and_signoff_footers() {
         en.starts_with("↳ Conference invitation (conf-abc):"),
         "{en}"
     );
-    assert!(en.contains("mcp__senate__conference_rsvp"), "{en}");
-    assert!(en.contains("mcp__senate__conference_read"), "{en}");
+    assert!(
+        en.contains("mcp__senate__conference(action=\"rsvp\""),
+        "{en}"
+    );
+    assert!(
+        en.contains("mcp__senate__conference(action=\"read\""),
+        "{en}"
+    );
 
     let zh = footer(&invite, &reader, Locale::Zh).unwrap();
     assert!(zh.starts_with("↳ 跨委员会会议邀请（conf-abc）"), "{zh}");
-    assert!(zh.contains("mcp__senate__conference_rsvp"), "{zh}");
+    assert!(
+        zh.contains("mcp__senate__conference(action=\"rsvp\""),
+        "{zh}"
+    );
 
     let mut overdue = invite.clone();
     overdue.meta.remove(meta::CONFERENCE_INVITE);
@@ -3018,11 +3031,17 @@ fn conference_invite_and_signoff_footers() {
         en_so.starts_with("↳ Conference sign-off requested (conf-abc):"),
         "{en_so}"
     );
-    assert!(en_so.contains("mcp__senate__conference_signoff"), "{en_so}");
+    assert!(
+        en_so.contains("mcp__senate__conference(action=\"signoff\""),
+        "{en_so}"
+    );
 
     let zh_so = footer(&overdue, &reader, Locale::Zh).unwrap();
     assert!(zh_so.starts_with("↳ 会议签署请求（conf-abc）"), "{zh_so}");
-    assert!(zh_so.contains("mcp__senate__conference_signoff"), "{zh_so}");
+    assert!(
+        zh_so.contains("mcp__senate__conference(action=\"signoff\""),
+        "{zh_so}"
+    );
 
     // Adjournment reports should NOT emit a sign-off footer.
     let mut report = overdue.clone();
