@@ -669,13 +669,23 @@ pub(crate) fn protocol_version(paths: &Paths, id: &EventId) -> Option<u32> {
 }
 
 pub(crate) fn health(paths: &Paths, id: &EventId) -> Option<ipc::HostHealth> {
-    let protocol = read_protocol(paths, id)?;
-    let outdated = protocol.version < HOST_PROTOCOL;
-    let daemon_unverified = protocol.daemon.pid != std::process::id() || !protocol.daemon.live();
-    (outdated || daemon_unverified).then_some(ipc::HostHealth {
-        started_by: protocol.started_by,
-        outdated,
-        daemon_unverified,
+    if let Some(protocol) = read_protocol(paths, id) {
+        let outdated = protocol.version < HOST_PROTOCOL;
+        let daemon_unverified =
+            protocol.daemon.pid != std::process::id() || !protocol.daemon.live();
+        return (outdated || daemon_unverified).then_some(ipc::HostHealth {
+            started_by: protocol.started_by,
+            outdated,
+            daemon_unverified,
+        });
+    }
+    let dir = directory(paths, id);
+    (!dir.join("host-protocol.json").exists() && !dir.join("host-process").exists()).then(|| {
+        ipc::HostHealth {
+            started_by: "an unrecorded host version".into(),
+            outdated: true,
+            daemon_unverified: false,
+        }
     })
 }
 
@@ -2594,6 +2604,8 @@ mod tests {
         let id = EventId::new();
         let host = directory(&paths, &id);
         std::fs::create_dir_all(&host)?;
+        assert!(health(&paths, &id).unwrap().outdated);
+        std::fs::write(host.join("host-process"), b"generation marker")?;
         assert!(health(&paths, &id).is_none());
         let owner = DaemonIdentity::capture(std::process::id())?;
         write_protocol(&paths, &id, &owner.process)?;

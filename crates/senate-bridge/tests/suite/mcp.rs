@@ -958,10 +958,14 @@ async fn join_binds_a_session_and_failures_explain_themselves() {
     let mut h = Harness::new().await;
     h.start().await;
     let wd = h.workdir("u", None);
+    let unbound_start = h
+        .hook(HookKind::SessionStart, "u1", &wd, None)
+        .await
+        .expect("an unbound SessionStart returns the one-line join hint");
+    let unbound_ctx = context(&unbound_start);
     assert!(
-        h.hook(HookKind::SessionStart, "u1", &wd, None)
-            .await
-            .is_none()
+        unbound_ctx.contains("senate join <name>"),
+        "unexpected unbound SessionStart context: {unbound_ctx}"
     );
     let mut mcp = McpClient::start(h.socket(), selector("u1")).await;
 
@@ -1360,9 +1364,19 @@ async fn the_brief_is_a_resource() {
 
     let listed = mcp.request("resources/list", json!({})).await;
     let resources = listed["resources"].as_array().unwrap();
-    assert_eq!(resources.len(), 1, "{listed}");
+    let expected_guides = senate_bridge::capabilities::GUIDES.len();
+    assert_eq!(resources.len(), 1 + expected_guides, "{listed}");
     assert_eq!(resources[0]["uri"], "senate://refund-v2/brief");
     assert_eq!(resources[0]["mimeType"], "text/markdown");
+    for guide in &resources[1..] {
+        assert!(
+            guide["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.starts_with("senate://guide/")),
+            "{guide}"
+        );
+        assert_eq!(guide["mimeType"], "text/markdown");
+    }
     let templates = mcp.request("resources/templates/list", json!({})).await;
     assert_eq!(
         templates["resourceTemplates"][0]["uriTemplate"],
@@ -1398,12 +1412,20 @@ async fn the_brief_is_a_resource() {
     let message = broken["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("brief broke"), "{broken}");
 
-    // An unbound session lists nothing, but can still read by URI.
+    // An unbound session lists only the on-demand guides (no committee brief),
+    // and can still read any committee brief by URI.
     let wd = h.workdir("n", None);
     h.hook(HookKind::SessionStart, "n1", &wd, None).await;
     let mut unbound = McpClient::start(h.socket(), selector("n1")).await;
     let listed = unbound.request("resources/list", json!({})).await;
-    assert_eq!(listed["resources"], json!([]));
+    let unbound_resources = listed["resources"].as_array().unwrap();
+    assert_eq!(unbound_resources.len(), expected_guides, "{listed}");
+    assert!(
+        unbound_resources.iter().all(|r| r["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("senate://guide/"))),
+        "{listed}"
+    );
     h.server.set_brief_broken(false);
     let read = unbound
         .request("resources/read", json!({"uri": "senate://refund-v2/brief"}))

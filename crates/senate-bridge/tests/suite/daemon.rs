@@ -523,11 +523,14 @@ async fn unbound_sessions_and_own_or_undirected_events_get_nothing() {
     let (inbox_u, inbox_s) = (h.inbox("u"), h.inbox("s"));
     let wd_u = h.workdir("u", None);
     let wd_s = h.workdir("s", Some("refund-v2"));
+    let unbound_start = h
+        .hook(HookKind::SessionStart, "u", &wd_u, Some(&inbox_u))
+        .await
+        .expect("an unbound SessionStart returns the one-line join hint");
+    let unbound_ctx = context(&unbound_start);
     assert!(
-        h.hook(HookKind::SessionStart, "u", &wd_u, Some(&inbox_u))
-            .await
-            .is_none(),
-        "an unbound session gets no context"
+        unbound_ctx.contains("senate join <name>"),
+        "unexpected unbound SessionStart context: {unbound_ctx}"
     );
     h.hook(HookKind::SessionStart, "s", &wd_s, Some(&inbox_s))
         .await;
@@ -1321,7 +1324,8 @@ async fn session_start_injects_the_brief_ahead_of_the_backlog() {
         .unwrap();
     let ctx = context(&out);
     assert!(ctx.starts_with("[senate] This session is joined"));
-    assert!(ctx.contains("mcp__senate__propose_decision"));
+    assert!(ctx.contains("[senate · capabilities]"), "{ctx}");
+    assert!(ctx.contains("senate://guide/<topic>"), "{ctx}");
     assert!(ctx.contains("# Brief: refund-v2 (through seq 0)"), "{ctx}");
     assert!(ctx.contains("None recorded yet."));
     h.wait_stream("refund-v2").await;
