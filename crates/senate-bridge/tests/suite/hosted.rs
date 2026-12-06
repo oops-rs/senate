@@ -1580,10 +1580,9 @@ async fn the_senator_group_names_a_session_and_sets_its_duty() {
     let (ok, out) = senate(h, &["senator", "duty", "", "--session", &id]).await;
     assert!(ok && out.contains("Cleared the duty on refund-v2"), "{out}");
 
-    // The old form still names the session, and says what it is now.
-    let (ok, out) = senate(h, &["join", "--alias", "again", "--session", &id]).await;
+    // Re-aliasing the session uses the canonical `senate senator alias` command.
+    let (ok, out) = senate(h, &["senator", "alias", "again", "--session", &id]).await;
     assert!(ok, "{out}");
-    assert!(out.contains("is now `senate senator alias`"), "{out}");
     assert!(out.contains("again ->"), "{out}");
 }
 
@@ -7744,7 +7743,11 @@ async fn managed_worktree_cli_stop_and_cleanup() {
             assert!(msg.contains("uncommitted"), "{msg}");
         }
         if name == "retry" {
-            let (ok, msg) = senate(&h, &["stop", name, "--cleanup-worktree", "--force"]).await;
+            let (ok, msg) = senate(
+                &h,
+                &["session", "stop", name, "--cleanup-worktree", "--force"],
+            )
+            .await;
             assert!(ok && !dir.exists(), "{msg}");
         }
         if name == "ahead" {
