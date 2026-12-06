@@ -2819,6 +2819,16 @@ pub struct SessionIdentity {
     pub desk: Option<DeskRole>,
 }
 
+/// Reply to `whoami`: the session's verified identity plus its role-scoped
+/// capabilities derived from [`crate::capabilities::CAPABILITIES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoamiReply {
+    #[serde(flatten)]
+    pub identity: SessionIdentity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<crate::capabilities::CapabilitySummary>,
+}
+
 pub async fn caller_session(socket: &Path) -> Result<Option<CallerSession>, ClientError> {
     request(
         socket,

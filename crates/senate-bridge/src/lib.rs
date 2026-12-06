@@ -64,6 +64,7 @@ pub mod agent;
 pub mod app_confirmation;
 pub mod approvals;
 pub mod binding;
+pub mod capabilities;
 pub mod catch_up;
 pub mod checkpoint;
 pub mod cleanup;
