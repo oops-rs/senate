@@ -27,7 +27,7 @@ senate inbox
 senate inbox --all
 ```
 
-Assign work with `senate ask --work codex "Review this change" --wait`. Use `senate thread show 12` to read a thread, `senate thread take 12` to take it over, and `senate thread close 12` to archive it.
+Assign work with `senate ask --work codex "Review this change" --wait`. Use `senate thread show 12` to read a thread, `senate thread take 12` to take it over, and `senate inbox close 12` to archive it.
 
 Each command works on the committee this directory is bound to, or the one named with `--committee`. Outside a bound worktree, `ask`, `ask --note`, and `ask --work` to an alias that exists on exactly one committee go to that committee, and say so on stderr (`on committee refund (where rev is an alias)`); the commands they suggest then carry `--committee`. Otherwise the error lists the committees to choose from.
 
@@ -123,7 +123,7 @@ senate session replace reviewer                   # a fresh session takes the se
 senate senator chair main --committee ibot        # make an existing senator the chair
 ```
 
-Run `senate watch` (also `senate session watch`) to see running, attached and paused sessions. The secretary stays pinned when stopped. The current worktree’s committee is selected on entry. Select a committee for its terminal grid or a session to zoom. Use `j`/`k` or the arrows to move, `h`/`l` to collapse or expand a group, `gg`/`G` for the first or last item, and `Tab` to switch panes. The sidebar folds on narrow terminals. `b` toggles it, `g` switches between grid and zoom, `s` selects the secretary, and `A` toggles stopped sessions.
+Run `senate watch` to see running, attached and paused sessions. The secretary stays pinned when stopped. The current worktree’s committee is selected on entry. Select a committee for its terminal grid or a session to zoom. Use `j`/`k` or the arrows to move, `h`/`l` to collapse or expand a group, `gg`/`G` for the first or last item, and `Tab` to switch panes. The sidebar folds on narrow terminals. `b` toggles it, `g` switches between grid and zoom, `s` selects the secretary, and `A` toggles stopped sessions.
 
 Press `/` or `Ctrl-P` to search committees and sessions, including stopped sessions. `Enter` or `o` attaches to the selection, resuming or restoring it if needed. Detach with `Ctrl-]` to return. Watch input stays in the viewer until you attach. On a session, `r` restores, `x` then `y` stops, and `a` opens a pending approval with choices for once, for this session, or deny. `?` shows the keys and `q` quits.
 
@@ -133,7 +133,7 @@ Session commands accept `<committee>::chair` for that committee's current chair,
 
 `senate spawn` seats the session on `--committee` when given, else on the committee bound in `--dir`, else on this directory's; when `--dir` binds none, it says on stderr which committee it used.
 
-To start in an isolated checkout, run `senate spawn codex --dir /projects/ledger --worktree review`. The same flags work with `senate session start`. Senate creates branch `feat/review` from the source checkout’s current HEAD, under `$SENATE_HOME/worktrees/ledger/review` (normally `~/.senate/worktrees/ledger/review`). Use `--base main` to select the integration branch and `--branch <unused-name>` to name the new branch. Each checkout has its own committee binding. Existing destinations and branch names are preserved.
+To start in an isolated checkout, run `senate spawn codex --dir /projects/ledger --worktree review`. Senate creates branch `feat/review` from the source checkout’s current HEAD, under `$SENATE_HOME/worktrees/ledger/review` (normally `~/.senate/worktrees/ledger/review`). Use `--base main` to select the integration branch and `--branch <unused-name>` to name the new branch. Each checkout has its own committee binding. Existing destinations and branch names are preserved.
 
 Configure the daemon in `senate.toml` to choose a different absolute root or allow agents to work on additional repositories.
 
@@ -224,7 +224,7 @@ A committee that has served its purpose can be archived. Nothing is deleted: arc
 
 ```sh
 senate committee archive api-test sim-relay   # lists what is hidden, asks once
-senate committee --archived                   # the archived ones
+senate committee list --archived              # the archived ones
 senate committee unarchive api-test           # back again
 ```
 
@@ -234,7 +234,7 @@ An archived committee is hidden from `senate committee`, the app roster, complet
 
 Run `senate directory` to list visible open committees and their seats. Search names, aliases, duties and card text with `senate directory storage`. Use `--committee commons` to narrow the search and `--json` for structured results. A committee match includes its whole roster. A member match shows matching seats and the committee-wide active count. Online seats and paused, resumable seats (idle) count as active. Cards appear where the server has a card registry. The directory also lists the configured parent and the seats registered by child Senates.
 
-Run `senate committee memory search "storage layout" --all-committees` to search across visible open committees on this Senate. Results carry the originating committee, point seq, timestamp and source seqs, with thread and commit references when recorded. Matches rank by matching search terms, then recency. Add `--all` to include replaced and deleted points, or `--json` for structured results. Without `--all-committees`, searches use the current committee (or `--committee`). Corrections and deletions address a single committee.
+Run `senate committee memory "storage layout" --all-committees` to search across visible open committees on this Senate. Results carry the originating committee, point seq, timestamp and source seqs, with thread and commit references when recorded. Matches rank by matching search terms, then recency. Add `--all` to include replaced and deleted points, or `--json` for structured results. Without `--all-committees`, searches use the current committee (or `--committee`). Corrections and deletions address a single committee.
 
 ## Cleaning Up
 

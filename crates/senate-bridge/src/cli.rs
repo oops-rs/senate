@@ -252,8 +252,6 @@ struct MemorySearchArgs {
 
 #[derive(Subcommand)]
 enum MemoryCmd {
-    #[command(about = cli_help::locale().pick("搜索委员会记忆。", "Search committee memory."))]
-    Search(MemorySearchArgs),
     /// Delete points (by seq) from what the committee knows.
     Forget {
         /// The points' seqs, as `senate committee memory` shows them.
@@ -396,8 +394,6 @@ enum ThreadCmd {
   senate thread chat send --committee refund-v2 \"ask bob about refunds\"
   senate thread chat thread sim:01j… --wait")]
     Chat(cli_chat::Chat),
-    #[command(flatten)]
-    Inbox(InboxCmd),
 }
 
 #[derive(clap::Args)]
@@ -480,7 +476,7 @@ enum Cmd {
         #[arg(long, hide = true)]
         duty: Option<String>,
     },
-    /// List, watch, stop or restore this machine's hosted sessions.
+    /// List, stop or restore this machine's hosted sessions.
     Session {
         #[command(subcommand)]
         command: SessionCmd,
@@ -625,59 +621,6 @@ stdin.")]
         #[arg(long)]
         json: bool,
     },
-    /// Leave a note (no answer expected).
-    ///
-    /// You speak as yourself. `<TO>` as for `ask`. Text `-` is read from stdin.
-    #[command(after_help = "Examples:
-  senate tell codex \"The retry limit is 3 now.\"
-  senate tell '*' \"main is frozen until the release is cut.\"")]
-    #[command(hide = true)]
-    Tell {
-        /// Who to tell.
-        #[arg(add = ArgValueCandidates::new(completion::recipients))]
-        to: String,
-        /// The note (`-`: read stdin).
-        #[arg(required = true, num_args = 1..)]
-        text: Vec<String>,
-        /// The committee (default: the one `senate committee where` shows for this directory).
-        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
-        committee: Option<CommitteeId>,
-        /// Print the daemon's result as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Ask an agent to do work.
-    ///
-    /// You speak as yourself. `<TO>` as for `ask`. Text `-` is read from stdin. The agent reports
-    /// on the thread and answers when it is done.
-    #[command(after_help = "Examples:
-  senate request codex \"Add a test for the empty-queue case.\"
-  senate request claude \"Review the diff on this branch.\" --wait=600")]
-    #[command(hide = true)]
-    Request {
-        /// Who to ask.
-        #[arg(add = ArgValueCandidates::new(completion::recipients))]
-        to: String,
-        /// What to do (`-`: read stdin).
-        #[arg(required = true, num_args = 1..)]
-        text: Vec<String>,
-        /// The committee (default: the one `senate committee where` shows for this directory).
-        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
-        committee: Option<CommitteeId>,
-        /// Stay until the agent answers or escalates to you in that thread
-        /// (default 120 seconds) and print it; without it, return at once.
-        #[arg(
-            long,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "120",
-            value_name = "SECONDS"
-        )]
-        wait: Option<u64>,
-        /// Print the daemon's result as JSON.
-        #[arg(long)]
-        json: bool,
-    },
     /// Say something in an existing thread.
     ///
     /// You speak as yourself: a follow-up or a correction, to whoever took part in the thread.
@@ -755,46 +698,13 @@ stdin.")]
     /// List, archive or unarchive committees, with chairs and members.
     #[command(after_help = "Examples:
   senate committee                         The open ones
-  senate committee --archived              The archived ones
+  senate committee list --archived         The archived ones
   senate committee archive api-test sim-relay
                                             Hide them (asks first on a terminal)
   senate committee unarchive api-test      Bring one back")]
     Committee {
-        /// List the archived committees instead.
-        #[arg(long)]
-        archived: bool,
         #[command(subcommand)]
         action: Option<CommitteeCmd>,
-    },
-    /// Set or rename a senator's alias on its committee.
-    #[command(hide = true)]
-    Alias {
-        /// Full senator ID, alias, or committee::alias.
-        #[arg(value_parser = mcp::parse_alias_name, add = ArgValueCandidates::new(completion::members))]
-        senator: AliasName,
-        /// The new role name.
-        alias: SenatorName,
-        /// Committee to rename the senator on, if omitted from the senator.
-        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
-        committee: Option<CommitteeId>,
-    },
-    /// Check the Codex app-server connection.
-    ///
-    /// Smoke test of the Codex app-server adapter: connect, initialize, read
-    /// a thread's status and, with --text, start or steer a turn with it.
-    #[command(hide = true)]
-    CodexSmoke {
-        /// The Codex thread id (a Codex session's id).
-        #[arg(long)]
-        thread: String,
-        /// Push this text: a new turn when the thread is idle, a steer of the
-        /// running turn when it is busy. Without it nothing is sent.
-        #[arg(long)]
-        text: Option<String>,
-        /// The app-server socket, `unix:///path` (default: `[codex] listen`
-        /// in senate.toml, else `codex app-server proxy`).
-        #[arg(long, value_name = "URL")]
-        listen: Option<String>,
     },
     /// Start a coding agent in the background as a senator.
     ///
@@ -1081,12 +991,27 @@ enum DebugCmd {
         #[arg(long)]
         text: String,
     },
+    /// Check the Codex app-server connection.
+    ///
+    /// Smoke test of the Codex app-server adapter: connect, initialize, read
+    /// a thread's status and, with --text, start or steer a turn with it.
+    CodexSmoke {
+        /// The Codex thread id (a Codex session's id).
+        #[arg(long)]
+        thread: String,
+        /// Push this text: a new turn when the thread is idle, a steer of the
+        /// running turn when it is busy. Without it nothing is sent.
+        #[arg(long)]
+        text: Option<String>,
+        /// The app-server socket, `unix:///path` (default: `[codex] listen`
+        /// in senate.toml, else `codex app-server proxy`).
+        #[arg(long, value_name = "URL")]
+        listen: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum SessionCmd {
-    #[command(about = cli_help::locale().pick("启动托管会话。", "Start a hosted session."))]
-    Start(Box<SpawnArgs>),
     /// List this machine's named launch profiles and when to use them.
     Profiles,
     /// Start fresh: remove what ended sessions left behind, in one go.
@@ -1203,8 +1128,6 @@ enum SessionCmd {
         #[arg(long)]
         all: bool,
     },
-    #[command(about = cli_help::locale().pick("按委员会查看托管终端。", "Watch hosted terminals by committee."))]
-    Watch(WatchArgs),
     /// End hosted sessions' terminals (`senate session restore` reopens one).
     ///
     /// Each TUI is asked to end, then killed. A session someone typed into
@@ -1523,8 +1446,6 @@ struct SeatArgs {
 
 #[derive(Subcommand)]
 enum SetupCmd {
-    #[command(about = cli_help::locale().pick("检查并安装 Senate 更新。", "Check for and install a Senate update."))]
-    Update(cli_update::Update),
     /// Pair and administer direct remote machines.
     Remote {
         #[command(subcommand)]
@@ -1978,7 +1899,7 @@ fn settings_here() -> (Paths, Settings) {
 }
 
 /// The hosted sessions of this machine, as
-/// `senate session watch` shows them: `senate session list`' rows, each named as
+/// `senate watch` shows them: `senate session list`' rows, each named as
 /// a command takes it.
 async fn hosted_sessions(
     paths: &Paths,
@@ -3249,7 +3170,7 @@ fn require_attach_terminal() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `command` (`senate attach`, `senate session watch`) needs a terminal;
+/// `command` (`senate attach`, `senate watch`) needs a terminal;
 /// `instead` says what works without one.
 fn require_terminal(command: &str, instead: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -4437,11 +4358,6 @@ fn run_thread(command: ThreadCmd, output: Output) -> anyhow::Result<()> {
         }
         ThreadCmd::Conference(args) => cli_conference::run(args),
         ThreadCmd::Chat(args) => cli_chat::run(args),
-        ThreadCmd::Inbox(InboxCmd::Close {
-            thread,
-            committee,
-            reason,
-        }) => close_thread(thread, committee, reason, output),
     }
 }
 
@@ -4564,11 +4480,11 @@ fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Result<()> {
                     "{}",
                     settings.locale.pick(
                         format!(
-                            "这里绑定的委员会 {committee} 已归档：用 `senate committees unarchive {committee}` 恢复，或 `senate join <另一个>`。"
+                            "这里绑定的委员会 {committee} 已归档：用 `senate committee unarchive {committee}` 恢复，或 `senate join <另一个>`。"
                         ),
                         format!(
                             "This worktree is bound to {committee}, which is archived: \
-                             `senate committees unarchive {committee}` restores it, or `senate join <another>`."
+                             `senate committee unarchive {committee}` restores it, or `senate join <another>`."
                         ),
                     )
                 );
@@ -4576,25 +4492,18 @@ fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Result<()> {
             Ok(())
         }
         CommitteeCmd::Memory { action, search } => {
-            let (search, edit) = match action {
-                None => (search, None),
-                Some(MemoryCmd::Search(args)) => (args, None),
-                Some(MemoryCmd::Forget { seqs, committee }) => (
-                    search,
-                    Some((
-                        committee,
-                        seqs.into_iter().map(Seq).collect::<Vec<_>>(),
-                        None,
-                    )),
-                ),
+            let edit = match action {
+                None => None,
+                Some(MemoryCmd::Forget { seqs, committee }) => Some((
+                    committee,
+                    seqs.into_iter().map(Seq).collect::<Vec<_>>(),
+                    None,
+                )),
                 Some(MemoryCmd::Correct {
                     seq,
                     text,
                     committee,
-                }) => (
-                    search,
-                    Some((committee, vec![Seq(seq)], Some(text.join(" ")))),
-                ),
+                }) => Some((committee, vec![Seq(seq)], Some(text.join(" ")))),
             };
             let MemorySearchArgs {
                 words,
@@ -4773,11 +4682,12 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             ),
             output,
         ),
-        Cmd::Committee { archived, action } => {
-            run_committee(action.unwrap_or(CommitteeCmd::List { archived }), output)
-        }
+        Cmd::Committee { action } => run_committee(
+            action.unwrap_or(CommitteeCmd::List { archived: false }),
+            output,
+        ),
         Cmd::Hook { .. } => Ok(()),
-        Cmd::Watch(args) => run_session(SessionCmd::Watch(args), output),
+        Cmd::Watch(args) => run_watch(args, output),
         Cmd::Session { command } => run_session(command, output),
         Cmd::Senator { command } => run_senator(command, output),
         Cmd::Terminal(args) => cli_terminal::run(args),
@@ -4952,19 +4862,6 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             };
             speak_new(kind, to, text, committee, wait, json, output)
         }
-        Cmd::Tell {
-            to,
-            text,
-            committee,
-            json,
-        } => speak_new(SayKind::Note, to, text, committee, None, json, output),
-        Cmd::Request {
-            to,
-            text,
-            committee,
-            wait,
-            json,
-        } => speak_new(SayKind::Request, to, text, committee, wait, json, output),
         Cmd::Reply {
             thread,
             text,
@@ -5163,37 +5060,6 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             };
             runtime(false)?.block_on(mcp::serve_stdio(paths.socket(), selector, locale, harness))
         }
-        Cmd::CodexSmoke {
-            thread,
-            text,
-            listen,
-        } => {
-            let paths = Paths::from_env()?;
-            let mut config =
-                codex::CodexConfig::load(&paths.config()).map_err(anyhow::Error::msg)?;
-            if listen.is_some() {
-                config.listen = listen;
-            }
-            let transport = config.transport().map_err(anyhow::Error::msg)?;
-            runtime(false)?.block_on(codex_smoke(&transport, &thread, text.as_deref()))
-        }
-        Cmd::Alias {
-            senator,
-            alias,
-            committee,
-        } => {
-            let paths = Paths::from_env()?;
-            let alias: SenatorName = runtime(false)?.block_on(daemon_call(
-                &paths,
-                &Request::SetAlias {
-                    senator,
-                    alias,
-                    committee,
-                },
-            ))?;
-            println!("{alias}");
-            Ok(())
-        }
         Cmd::Status {
             scope,
             full_ids,
@@ -5300,7 +5166,62 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Cmd::Debug {
+            command:
+                DebugCmd::CodexSmoke {
+                    thread,
+                    text,
+                    listen,
+                },
+        } => {
+            let paths = Paths::from_env()?;
+            let mut config =
+                codex::CodexConfig::load(&paths.config()).map_err(anyhow::Error::msg)?;
+            if listen.is_some() {
+                config.listen = listen;
+            }
+            let transport = config.transport().map_err(anyhow::Error::msg)?;
+            runtime(false)?.block_on(codex_smoke(&transport, &thread, text.as_deref()))
+        }
     }
+}
+
+fn run_watch(
+    WatchArgs {
+        all,
+        machine,
+        committee,
+    }: WatchArgs,
+    output: Output,
+) -> anyhow::Result<()> {
+    let paths = Paths::from_env()?;
+    let locale = BridgeConfig::locale_at(&paths.config());
+    let rt = runtime(false)?;
+    let bound = rt
+        .block_on(binding::committee_here(
+            &paths,
+            None,
+            &Settings::load(&paths.config()),
+        ))
+        .ok();
+    let bound = bound
+        .filter(|bound| committee.is_empty() || committee.contains(bound))
+        .or_else(|| committee.first().cloned());
+    if let Some(machine) = machine {
+        return rt.block_on(remote_cli::watch(
+            &paths,
+            machine,
+            all,
+            committee,
+            bound,
+            output.verbose,
+        ));
+    }
+    rt.block_on(crate::host::view::watch_all(&paths, all, bound, || {
+        let paths = paths.clone();
+        let committee = committee.clone();
+        Box::pin(async move { hosted_sessions(&paths, &committee, output.verbose, locale).await })
+    }))
 }
 
 /// `senate session …`: this machine's hosted sessions.
@@ -5397,7 +5318,6 @@ fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
 
 fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
     match command {
-        SessionCmd::Start(args) => run_spawn(*args, output),
         SessionCmd::Profiles => {
             let paths = Paths::from_env()?;
             let config = BridgeConfig::load_unchecked(&paths.config())?;
@@ -5489,42 +5409,6 @@ fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
                 rt.block_on(remote_cli::print_all(&paths, all));
             }
             Ok(())
-        }
-        SessionCmd::Watch(WatchArgs {
-            all,
-            machine,
-            committee,
-        }) => {
-            let paths = Paths::from_env()?;
-            let locale = BridgeConfig::locale_at(&paths.config());
-            let rt = runtime(false)?;
-            let bound = rt
-                .block_on(binding::committee_here(
-                    &paths,
-                    None,
-                    &Settings::load(&paths.config()),
-                ))
-                .ok();
-            let bound = bound
-                .filter(|bound| committee.is_empty() || committee.contains(bound))
-                .or_else(|| committee.first().cloned());
-            if let Some(machine) = machine {
-                return rt.block_on(remote_cli::watch(
-                    &paths,
-                    machine,
-                    all,
-                    committee,
-                    bound,
-                    output.verbose,
-                ));
-            }
-            rt.block_on(crate::host::view::watch_all(&paths, all, bound, || {
-                let paths = paths.clone();
-                let committee = committee.clone();
-                Box::pin(async move {
-                    hosted_sessions(&paths, &committee, output.verbose, locale).await
-                })
-            }))
         }
         SessionCmd::Stop {
             cleanup_worktree,
@@ -6126,7 +6010,6 @@ fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()> {
         require_host_operator()?;
     }
     match command {
-        SetupCmd::Update(args) => cli_update::run(args, cli_locale()),
         SetupCmd::Completions { shell } => completion::register(shell),
         SetupCmd::Remote { command } => remote_cli::run(command),
         SetupCmd::Init {
@@ -7007,4 +6890,54 @@ fn inbox_supports_unified_filters_and_close_subcommand() {
             ..
         })
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn one_verb_one_home_rejects_duplicates_and_accepts_canonical_paths() {
+    for removed in [
+        &["senate", "session", "start", "claude"][..],
+        &["senate", "session", "watch"],
+        &["senate", "setup", "update"],
+        &["senate", "thread", "close", "12"],
+        &["senate", "committee", "--archived"],
+        &["senate", "codex-smoke", "--thread", "t"],
+        &["senate", "tell", "claude", "hi"],
+        &["senate", "request", "claude", "hi"],
+        &["senate", "alias", "claude", "rev"],
+    ] {
+        assert!(
+            Cli::try_parse_from(removed).is_err(),
+            "`{removed:?}` should no longer parse"
+        );
+    }
+
+    // `committee memory search` is no longer a subcommand (treated as search word "search").
+    let mem = Cli::try_parse_from(["senate", "committee", "memory", "release", "day"]).unwrap();
+    assert!(matches!(
+        mem.command,
+        Some(Cmd::Committee {
+            action: Some(CommitteeCmd::Memory {
+                action: None,
+                search: MemorySearchArgs { ref words, .. },
+            }),
+        }) if words == &["release", "day"]
+    ));
+
+    for canonical in [
+        &["senate", "spawn", "claude"][..],
+        &["senate", "watch"],
+        &["senate", "update", "--check"],
+        &["senate", "inbox", "close", "12"],
+        &["senate", "committee", "list", "--archived"],
+        &["senate", "debug", "codex-smoke", "--thread", "t"],
+        &["senate", "mcp", "--agy"],
+        &["senate", "hook", "session-start", "--codex"],
+        &["senate", "hook", "session-start", "--agy"],
+    ] {
+        assert!(
+            Cli::try_parse_from(canonical).is_ok(),
+            "`{canonical:?}` should parse"
+        );
+    }
 }

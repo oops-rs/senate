@@ -1483,12 +1483,12 @@ fn orientation_with_desk(
     match locale {
         Locale::Zh => format!(
             "[senate] 这个会话已加入 {senate} 的委员会 `{committee}`，身份是 {me}。{role}\n\n\
-             {reach_zh}会以 `[senate · …]` 消息在这里找到你。你的用户也能在终端里用 `senate ask`、`senate tell`、`senate reply` 以本人身份对话。转给用户的事项会通过桌面通知和 `senate inbox` 送达并一直留在他们那里，直到他们回复或接管，所以把需要他们决定的写进 `reason`。\n\n\
+             {reach_zh}会以 `[senate · …]` 消息在这里找到你。你的用户也能在终端里用 `senate ask`、`senate ask --note`、`senate reply` 以本人身份对话。转给用户的事项会通过桌面通知和 `senate inbox` 送达并一直留在他们那里，直到他们回复或接管，所以把需要他们决定的写进 `reason`。\n\n\
              {card}"
         ),
         Locale::En => format!(
             "[senate] This session is joined to the committee `{committee}` of {senate} as {me}. {role}\n\n\
-             {reach_en} reach you here as `[senate · …]` messages. Your user can also speak to you in their own name from a terminal with `senate ask`, `senate tell` and `senate reply`. Escalations reach your user via desktop notification and `senate inbox` and stay with them until they reply or take the thread, so put what you need from them in `reason`.\n\n\
+             {reach_en} reach you here as `[senate · …]` messages. Your user can also speak to you in their own name from a terminal with `senate ask`, `senate ask --note` and `senate reply`. Escalations reach your user via desktop notification and `senate inbox` and stay with them until they reply or take the thread, so put what you need from them in `reason`.\n\n\
              {card}"
         ),
     }
@@ -9016,12 +9016,12 @@ mod tests {
         let agent: SenatorName = "codex".parse().unwrap();
         let en = orientation(&c, &agent, None, None, false, Locale::En);
         assert!(
-            en.contains("`senate ask`, `senate tell` and `senate reply`"),
+            en.contains("`senate ask`, `senate ask --note` and `senate reply`"),
             "{en}"
         );
         let zh = orientation(&c, &agent, None, None, false, Locale::Zh);
         assert!(
-            zh.contains("`senate ask`、`senate tell`、`senate reply`"),
+            zh.contains("`senate ask`、`senate ask --note`、`senate reply`"),
             "{zh}"
         );
     }

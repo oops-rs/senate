@@ -1040,66 +1040,67 @@ fn a_bare_senate_is_senate_status() {
 }
 
 #[test]
-fn each_old_command_name_still_works_and_names_the_new_one() {
+fn retired_command_names_are_rejected_and_tell_rewrites_to_ask_note() {
     let dir = tempfile::tempdir().unwrap();
-    for (old, new) in [
-        (&["watch", "--global"][..], "inbox --follow"),
-        (&["watch-all"], "session watch"),
-        (&["sessions"], "session list"),
-        (&["sessions", "stop"], "session stop"),
-        (&["sessions", "prune"], "session prune"),
-        (&["stop", "x"], "session stop"),
-        (&["restore", "x"], "session restore"),
-        (&["aliases"], "senator list"),
-        (&["alias", "rm", "x"], "senator unalias"),
-        (&["pin", "reviewer"], "join --alias"),
-        (&["unpin"], "committee leave --alias"),
-        (
-            &["seat", "join", "--committee", "c", "--senator", "x"],
-            "senator seat",
-        ),
-        (
-            &["seat", "unseat", "--committee", "c", "--senator", "x"],
-            "senator unseat",
-        ),
-        (&["list"], "committee where --all"),
-        (&["init"], "setup init"),
-        (&["install"], "setup install"),
-        (&["service", "status"], "setup service"),
-        (&["free"], "setup clean"),
-        (&["receipt", "1"], "debug receipt"),
-        (&["secretary-team", "members"], "desk secretary list"),
-        (&["secretary-team", "remove"], "desk secretary dismiss"),
-        (
-            &["secretary-team", "read", "01HZY0000000000000000000AA"],
-            "desk secretary work show",
-        ),
-        (&["join", "--alias", "x", "--session", "s"], "senator alias"),
+    for retired in [
+        &["watch-all"][..],
+        &["sessions"],
+        &["sessions", "stop"],
+        &["stop", "x"],
+        &["restore", "x"],
+        &["aliases"],
+        &["alias", "rm", "x"],
+        &["pin", "reviewer"],
+        &["unpin"],
+        &["seat", "join", "--committee", "c", "--senator", "x"],
+        &["list"],
+        &["init"],
+        &["install"],
+        &["service", "status"],
+        &["free"],
+        &["receipt", "1"],
+        &["secretary-team", "members"],
+        &["request", "claude", "hi"],
+        &["alias", "claude", "rev"],
+        &["codex-smoke", "--thread", "t"],
+        &["session", "start", "claude"],
+        &["session", "watch"],
+        &["setup", "update"],
+        &["thread", "close", "12"],
+        &["committee", "--archived"],
     ] {
-        // `--help` parses the rewritten command without running it.
         let out = bridge(dir.path(), &dir.path().join("senate"))
-            .args(old)
+            .args(retired)
             .arg("--help")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{old:?}: {out:?}");
-        let err = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(
-            err,
-            format!(
-                "senate: `senate {}` is now `senate {new}`; the old name goes in the next minor release.\n",
-                match old {
-                    ["join", ..] => "join --alias … --session …".to_owned(),
-                    ["seat", action, ..] => format!("seat {action}"),
-                    ["sessions" | "alias" | "secretary-team", action, ..] =>
-                        format!("{} {action}", old[0]),
-                    [name, ..] => (*name).to_owned(),
-                    [] => unreachable!(),
-                }
-            ),
-            "{old:?}"
+        assert!(
+            !out.status.success(),
+            "retired/duplicate `{retired:?}` should fail, got stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
         );
     }
+
+    let mem_help = bridge(dir.path(), &dir.path().join("senate"))
+        .args(["committee", "memory", "--help"])
+        .output()
+        .unwrap();
+    assert!(mem_help.status.success(), "{mem_help:?}");
+    assert!(
+        !String::from_utf8_lossy(&mem_help.stdout).contains("\n  search "),
+        "duplicate `committee memory search` subcommand should be removed"
+    );
+
+    let out = bridge(dir.path(), &dir.path().join("senate"))
+        .args(["tell", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "senate: `senate tell` is now `senate ask --note`.\n"
+    );
 }
 
 #[test]
@@ -1214,19 +1215,19 @@ fn canonical_paths_and_compatibility_names_share_the_command_parser() {
         };
         assert_eq!(String::from_utf8_lossy(&old_help.stderr), expected, "{old}");
     }
-    for name in ["tell", "request", "alias", "terminal"] {
-        let result = bridge(home, home).args([name, "--help"]).output().unwrap();
-        assert!(
-            result.status.success() && result.stderr.is_empty(),
-            "{name}: {result:?}"
-        );
-    }
+    let result = bridge(home, home)
+        .args(["terminal", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "terminal: {result:?}"
+    );
     for path in [
         "committee list",
         "thread show",
-        "thread close",
-        "session start",
-        "setup update",
+        "inbox close",
+        "debug codex-smoke",
     ] {
         let result = bridge(home, home)
             .args(path.split_whitespace())
@@ -1687,7 +1688,7 @@ async fn outside_a_worktree_the_one_committee_with_the_alias_is_used_and_named()
     let ask = |to: &str| {
         brief(h.dir.path(), h.paths.home())
             .current_dir(&unbound)
-            .args(["tell", to, "hello"])
+            .args(["ask", "--note", to, "hello"])
             .output()
             .unwrap()
     };

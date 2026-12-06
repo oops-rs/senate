@@ -984,7 +984,7 @@ impl AppCore {
     }
 
     /// Say something to the senator of a session, as the person: a note
-    /// to it in its committee's log (`senate tell`), which the daemon
+    /// to it in its committee's log (`senate ask --note`), which the daemon
     /// delivers to the session. Nothing is typed into its terminal.
     pub async fn say(&self, session_id: String, body: String) -> Result<SentNote, CoreError> {
         self.say_as(session_id, body, false).await

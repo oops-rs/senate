@@ -609,7 +609,7 @@ async fn remote_test_child() {
             .contains("no attach grant")
     );
 
-    terminal(&client, &["session", "watch", "--machine", "target"], false).await;
+    terminal(&client, &["watch", "--machine", "target"], false).await;
     let mut list = senate(client.paths.home());
     let result = list
         .args(["session", "list", "--all-machines"])

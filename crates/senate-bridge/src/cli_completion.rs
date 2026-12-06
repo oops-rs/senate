@@ -118,11 +118,6 @@ pub(super) fn complete() {
             let index = args.len();
             let _ = PREFIX.set(args.clone());
             let current = words.get(prefix.len()).cloned().unwrap_or_default();
-            let old_words = super::cli_legacy::next_words(prefix);
-            let shortcuts = old_words
-                .into_iter()
-                .filter(|word| word.starts_with(current.to_string_lossy().as_ref()))
-                .map(CompletionCandidate::new);
             args.push(current.clone());
             let here = std::env::current_dir().ok();
             if let Ok(mut rows) =
@@ -140,7 +135,6 @@ pub(super) fn complete() {
                     })
                     .collect();
                 rows.extend(canonical);
-                rows.extend(shortcuts);
                 let _ = write_candidates(shell, rows, &mut std::io::stdout().lock());
             }
         }
@@ -738,10 +732,7 @@ fn prefix_matches() -> Option<clap::ArgMatches> {
 }
 
 fn effort_runtime(args: &clap::ArgMatches) -> Option<HostedRuntime> {
-    if let Some(spawn) = args.subcommand_matches("spawn").or_else(|| {
-        args.subcommand_matches("session")?
-            .subcommand_matches("start")
-    }) {
+    if let Some(spawn) = args.subcommand_matches("spawn") {
         return spawn
             .get_one::<HostedRuntime>("runtime")
             .copied()
@@ -798,16 +789,15 @@ mod tests {
 mod watch_tests {
     use super::*;
     #[test]
-    fn watch_flags_complete_on_both_paths() {
-        for head in [vec!["senate", "watch"], vec!["senate", "session", "watch"]] {
-            let index = head.len();
-            let mut words: Vec<_> = head.into_iter().map(OsString::from).collect();
-            words.push("--".into());
-            let opts =
-                clap_complete::engine::complete(&mut Cli::command(), words, index, None).unwrap();
-            for flag in ["--all", "--committee", "--machine"] {
-                assert!(opts.iter().any(|o| o.get_value() == flag));
-            }
+    fn watch_flags_complete() {
+        let head = vec!["senate", "watch"];
+        let index = head.len();
+        let mut words: Vec<_> = head.into_iter().map(OsString::from).collect();
+        words.push("--".into());
+        let opts =
+            clap_complete::engine::complete(&mut Cli::command(), words, index, None).unwrap();
+        for flag in ["--all", "--committee", "--machine"] {
+            assert!(opts.iter().any(|o| o.get_value() == flag));
         }
     }
 }

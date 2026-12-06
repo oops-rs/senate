@@ -111,7 +111,7 @@ It checks an operator request, a sensitive request that asks you to
 authenticate, a staged hosted session's MCP tools, that chair spawning a
 member through MCP, a 0.12.3-shaped session's hook and tools (with the
 old client when given), the release's Senate.app watching the staged
-daemon, and `senate session watch` from your terminal. The app is pinned
+daemon, and `senate watch` from your terminal. The app is pinned
 in the staged home and runs as its own launchd job with
 `SENATE_APP_HEADLESS=1` (no window, Dock icon, notification or scene
 change; its menu bar icon shows for a moment): macOS then holds it

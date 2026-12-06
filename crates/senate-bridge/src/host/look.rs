@@ -1,6 +1,6 @@
 //! Reading a host's screen as text, for terminal use.
 //!
-//! The daemon looks at a terminal the way `senate session watch` does: as
+//! The daemon looks at a terminal the way `senate watch` does: as
 //! one more watcher on the host's `see` socket ([`super::watch`]), with
 //! its own copy of the screen. A watcher can type nothing, so reading a
 //! screen this way can never drive the session, and a host from before

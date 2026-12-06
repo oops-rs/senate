@@ -93,8 +93,8 @@ The default handle for a new profile comes from the login name. You can supply
 configures detected harnesses, installs the daemon service when needed, and
 runs the doctor checks. After correcting a failed step, run the same command
 again. For an individual step, use `setup init`, `setup install`,
-`setup service`, or `setup doctor`. Both `update` and `setup update`
-check for a new Senate release.
+`setup service`, or `setup doctor`. `senate update`
+checks for a new Senate release.
 
 For Codex, `senate setup install --yes` records per-hook trust in `config.toml` for the four lifecycle hooks that match Senate's installation, including the executable path, event, and timeout. Setup reports when it adds trust. Codex reviews changes to a hook's effective declaration and treats an explicit default such as `async = false` as equivalent to omitting it. If hook review blocks a hosted session, Senate alerts the chair so a person can attach.
 

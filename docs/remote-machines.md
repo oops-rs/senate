@@ -46,7 +46,7 @@ Use the paired machine:
 ```sh
 senate session list --machine wyak
 senate session list --all-machines
-senate session watch --machine wyak
+senate watch --machine wyak
 senate attach --machine wyak main
 ```
 
