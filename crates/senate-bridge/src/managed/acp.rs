@@ -159,7 +159,7 @@ impl Driver {
         job.admit_suspended(pid)?;
         let registration = match (bridge, session_id) {
             (Some(bridge), Some(session_id)) => {
-                match bridge.registry.register(
+                match bridge.register(
                     session_id,
                     agent.seat.name.clone(),
                     agent.seat.committee.clone(),
@@ -385,11 +385,11 @@ done
         .unwrap();
 
         let registry = Arc::new(managed_acp::Registry::default());
-        let bridge = BridgeContext {
-            registry: Arc::clone(&registry),
-            host_binary: PathBuf::from("/usr/local/bin/senate-test"),
-            home: dir.path().join("senate-home"),
-        };
+        let bridge = BridgeContext::for_test(
+            Arc::clone(&registry),
+            PathBuf::from("/usr/local/bin/senate-test"),
+            dir.path().join("senate-home"),
+        );
         let agent = sample_acp(
             "/bin/sh",
             vec![script.to_string_lossy().into_owned()],

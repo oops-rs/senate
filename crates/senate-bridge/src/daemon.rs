@@ -1166,11 +1166,7 @@ async fn start_bridge(
             let api = shared.api.clone();
             let health = shared.managed_health.clone();
             let data_dir = shared.home.clone();
-            let bridge = managed_acp::BridgeContext {
-                registry: Arc::clone(&shared.managed_acp),
-                host_binary: shared.host_binary.clone(),
-                home: shared.home.clone(),
-            };
+            let bridge = managed_acp::BridgeContext::for_shared(shared.clone());
             let mut shutdown = rx.clone();
             tasks.push(tokio::spawn(async move {
                 let stop = senate_a2a::CancellationToken::new();
@@ -6163,6 +6159,11 @@ impl Shared {
         acting: &Acting,
     ) -> Result<Address, IpcError> {
         if acting.as_person {
+            if session.is_some_and(Self::is_managed_acp) {
+                return Err(IpcError::bad_request(
+                    "A managed ACP seat may only act as its configured senator.",
+                ));
+            }
             return Ok(self.person());
         }
         let agent = match session {

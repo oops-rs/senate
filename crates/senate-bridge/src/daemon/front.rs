@@ -573,6 +573,15 @@ impl Front {
     }
 
     pub(super) async fn dispatch_authorized(self: &Arc<Self>, request: Request) -> Reply {
+        if let Some(selector) = selector_of(&request)
+            && *selector != SessionSelector::default()
+            && self
+                .locate_with_activity(selector, false)
+                .is_some_and(|(_, session)| Shared::is_managed_acp(&session))
+            && let Some(refused) = managed_acp::refusal(&request)
+        {
+            return Reply::err(refused);
+        }
         match request {
             Request::NativeAuthorityCandidate { session_id } => {
                 wrap(self.pending_native_details(&session_id))
