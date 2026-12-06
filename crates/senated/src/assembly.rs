@@ -116,6 +116,7 @@ pub struct Assembly {
     /// from.
     secretary_dir: Option<PathBuf>,
     config_file: Option<PathBuf>,
+    speaker: Option<SpeakerConfig>,
     secretary: Option<Arc<SecretaryConfigs>>,
     model_check: Option<ModelCheck>,
     /// No built-in session, whatever the configuration says.
@@ -139,6 +140,7 @@ impl Assembly {
             components: Vec::new(),
             secretary_dir: None,
             config_file: None,
+            speaker: None,
             secretary: None,
             model_check: None,
             without_session: false,
@@ -204,17 +206,15 @@ impl Assembly {
         self
     }
 
-    /// Configure the built-in session with `config`, replacing `[speaker]`
-    /// (read, as that table is, as if it were `secretary.toml`; it also
-    /// configures a model).
+    /// Configure the built-in session programmatically with `config`.
     pub fn speaker(mut self, config: SpeakerConfig) -> Self {
-        self.config.speaker = Some(config);
+        self.speaker = Some(config);
         self
     }
 
     /// No built-in session, whatever the configuration says.
     pub fn without_speaker(mut self) -> Self {
-        self.config.speaker = None;
+        self.speaker = None;
         self.without_session = true;
         self
     }
@@ -298,6 +298,7 @@ impl Assembly {
             components,
             secretary_dir,
             config_file,
+            speaker,
             secretary,
             model_check,
             without_session,
@@ -310,8 +311,12 @@ impl Assembly {
         if surfaces > 1 {
             return Err(AssemblyError::SeveralSurfaces(surfaces));
         }
+        let explicit_speaker = speaker.is_some();
         let secretary = secretary.unwrap_or_else(|| {
-            let base = config.secretary_base(config_file.as_deref());
+            let base = match speaker {
+                Some(speaker) => senate_speaker::BaseLayer::of_config(&speaker),
+                None => config.secretary_base(config_file.as_deref()),
+            };
             Arc::new(match model_check {
                 Some(check) => SecretaryConfigs::with_check(secretary_dir, base, check),
                 None => SecretaryConfigs::new(secretary_dir, base),
@@ -338,7 +343,7 @@ impl Assembly {
                 &secretary,
                 &roster_config,
                 &registered,
-                secretary.compat_section().is_some(),
+                explicit_speaker,
                 locale,
             )?
         };
@@ -551,7 +556,7 @@ fn decide_session(
     secretary: &SecretaryConfigs,
     roster: &RosterConfig,
     registered: &[SenatorName],
-    compat: bool,
+    explicit_speaker: bool,
     locale: Locale,
 ) -> Result<Option<SenatorName>, AssemblyError> {
     let name = secretary.name().clone();
@@ -565,7 +570,7 @@ fn decide_session(
         .flatten()
         .chain(registered)
         .any(|s| *s == name);
-    let unattended = compat && roster.speaker.is_none();
+    let unattended = explicit_speaker && roster.speaker.is_none();
     let in_force = secretary.model_in_force();
     if names_it && !in_force {
         let problems: Vec<String> = secretary

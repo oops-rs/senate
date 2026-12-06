@@ -182,7 +182,7 @@ nvm install --lts && npm install -g @openai/codex
   printf '[network]\ngenerateHosts=false\n' | sudo tee -a /etc/wsl.conf
   echo "$(getent ahostsv4 <gateway host> | awk 'NR==1{print $1}') <gateway host>" | sudo tee -a /etc/hosts
   ```
-  The pin goes stale if the gateway's address changes. Windows Codex is not affected, since it uses Windows' resolver. See also [docs/codex-aaaa-refused.md](codex-aaaa-refused.md).
+  The pin goes stale if the gateway's address changes. Windows Codex is not affected, since it uses Windows' resolver. See also [docs/archive/codex-aaaa-refused.md](archive/codex-aaaa-refused.md).
 - **Codex on WSL.** If persistent bootstrap is unavailable, setup starts the shared daemon as a background process. After the distro stops, `senate setup doctor --fix` can start it again. With `[codex] hosted_app_server = "shared"`, a hosted launch that finds the managed daemon down starts it and retries once. The default dedicated mode uses a separate app-server for each hosted session.
 
 Then set up Senate as in Mode 1. `senate setup init` and `senate setup service install` notice WSL and print the steps below.

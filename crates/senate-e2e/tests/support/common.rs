@@ -265,6 +265,7 @@ pub struct World {
     listener: std::net::TcpListener,
     pub dir: tempfile::TempDir,
     pub config: SenatedConfig,
+    speaker: Option<SpeakerConfig>,
     pub daemon: Option<Senated>,
     pub chat: Option<Arc<FakeChat>>,
     pub gateway: Option<ChatGateway>,
@@ -304,8 +305,6 @@ impl World {
                 }
             ));
         }
-        // `[speaker]` names neither data_dir nor locale: both come from the
-        // top level, as a deployment writes them once.
         let mut config = SenatedConfig::from_toml_str(&format!(
             r#"
 listen = "127.0.0.1:0"
@@ -313,10 +312,6 @@ database_url = "{database_url}"
 data_dir = "{data}"
 locale = "{locale}"
 sse_ping_secs = 1
-
-[speaker]
-answer_fallback_secs = {fallback}
-brief_top_debounce_secs = 1
 
 [[roster.principals]]
 handle = "alice"
@@ -355,28 +350,28 @@ token = "tok-carol"
 {people}"#,
             data = data.display(),
             locale = setup.locale,
-            fallback = setup.answer_fallback_secs,
         ))
         .unwrap();
         for f in setup.server {
             f(&mut config.server);
         }
         config.server.validate().unwrap();
-        let speaker = config.speaker.as_mut().expect("[speaker]");
-        assert_eq!(
-            speaker.locale, setup.locale,
-            "the Speaker follows the top level"
-        );
-        if setup.hands.is_some() {
-            speaker.card_debounce_ms = 200;
-            speaker.work = Some(WorkConfig::new(RepoAllowlist::new([REPO])));
-        }
-        for f in setup.speaker {
-            f(speaker);
-        }
-        if !setup.speaker_on {
-            config.speaker = None;
-        }
+        let speaker = if setup.speaker_on {
+            let mut speaker = SpeakerConfig::new(&config.server.data_dir);
+            speaker.locale = setup.locale;
+            speaker.answer_fallback_secs = setup.answer_fallback_secs;
+            speaker.brief_top_debounce_secs = 1;
+            if setup.hands.is_some() {
+                speaker.card_debounce_ms = 200;
+                speaker.work = Some(WorkConfig::new(RepoAllowlist::new([REPO])));
+            }
+            for f in setup.speaker {
+                f(&mut speaker);
+            }
+            Some(speaker)
+        } else {
+            None
+        };
         let listener = tokio::net::TcpListener::bind(&config.server.listen)
             .await
             .unwrap()
@@ -386,6 +381,7 @@ token = "tok-carol"
             listener,
             dir,
             config,
+            speaker,
             daemon: None,
             chat: None,
             gateway: None,
@@ -403,6 +399,9 @@ token = "tok-carol"
     async fn launch(&mut self, chat: bool) {
         let brain: Arc<dyn Brain> = self.brain.clone();
         let mut assembly = Assembly::new(self.config.clone()).brain(brain);
+        if let Some(speaker) = &self.speaker {
+            assembly = assembly.speaker(speaker.clone());
+        }
         if let Some(hands) = &self.hands {
             assembly = assembly.work(hands.runner.clone(), hands.forge.clone());
         }

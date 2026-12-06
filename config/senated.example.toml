@@ -162,66 +162,7 @@ token_sha256 = "5b88a3d16b92cd96dd5a2cf692e1c84fc3df64bbc2a56df44877f33b980b60ea
 # What it does is configured in `secretary.toml` beside this file (and
 # `<committee>.secretary.toml` there for one committee), reloaded while
 # senated runs; `senated secretary show --config <this file>` prints what is
-# in force. [speaker] below (or [secretary]) is still read, as if it were
-# `secretary.toml`; when both exist, `secretary.toml` wins.
-#
-# [speaker]
-# # Default: data_dir above. The model's workspaces live in <data_dir>/speaker/.
-# # data_dir = "data"
-# # Default: locale above.
-# # locale = "en"
-# # The model. Its provider and credential come from basis's environment
-# # (ANTHROPIC_API_KEY, or BASIS_BASE_URL + BASIS_API_KEY for a gateway).
-# # Default: basis's provider default.
-# model = "claude-sonnet-4-5"
-# # How people address the bot in chat, as the chat layer names it.
-# bot_name = "Speaker"
-# # A question to an agent with no answer after this long is answered by the
-# # Speaker on the agent's behalf; at once when the agent has no live
-# # connection.
-# answer_fallback_secs = 60
-# # A checkpoint older than this is never answered from: the question goes
-# # to people instead.
-# takeover_stale_hours = 24
-# # How long a restatement waits for its "yes".
-# confirmation_ttl_secs = 600
-# # After a decision, wait this long before rewriting the brief's top three.
-# brief_top_debounce_secs = 30
-# # Triage of each question or request to an agent gets this long; past it
-# # the verdict is "unsure" and the agent asks its person first.
-# triage_deadline_secs = 30
-# # Task-card updates are coalesced over this window; the final state lands.
-# card_debounce_ms = 2000
-# # Bounds on each model run.
-# brain_deadline_secs = 45
-# brain_token_budget = 80000
-# # "intent": one message, one operation. "agent": a conversation in the
-# # thread; one message may plan several operations, confirmed together.
-# mode = "intent"
-# # Agent mode: the most operations one message may plan.
-# agent_max_actions = 5
-#
-# # Committees whose people read another language than `locale`.
-# [speaker.locales]
-# refund-v2 = "zh"
-#
-# # Coding work on request: who may ask, and within what. Only people who
-# # are developers of the committee (one of their agents has been active on
-# # it, or they are listed below) may ask; every request is restated and
-# # runs only after the asker says yes. Defaults to the runner's
-# # allowed_repos when [work] is set and this section is not.
-# [speaker.work]
-# allowed_repos = ["example/project"]
-# # Runs at once on this server (a committee never has more than one).
-# max_concurrent_runs = 1
-# # What a run's PR merges into.
-# pr_base = "main"
-# # Branches are <branch_prefix>/<committee>/speaker-<n>.
-# branch_prefix = "senate"
-# # Wall clock and turn cap for one run.
-# budget = { wall_secs = 1800, max_turns = 200 }
-# [speaker.work.developers]
-# refund-v2 = ["alice", "bob"]
+# in force.
 #
 # # What does the work. Needs [model]. The runner: Claude Code headless in
 # # a throwaway checkout inside a container, with no credentials but the

@@ -10,9 +10,7 @@ use std::time::{Duration, SystemTime};
 use senate_core::{CommitteeId, Locale};
 
 use super::rig::{committee, refund};
-use crate::secretary::{
-    BaseLayer, Duty, ModelCheck, ModelSettings, SecretaryConfigs, Source, table_of_config,
-};
+use crate::secretary::{BaseLayer, Duty, ModelCheck, ModelSettings, SecretaryConfigs, Source};
 use crate::{SpeakerConfig, SpeakerMode};
 
 /// A temporary Senate home with the files written by the test.
@@ -316,81 +314,22 @@ fn a_committee_file_added_and_removed_at_runtime() {
     );
 }
 
-/// An old `[speaker]` table with a model key in it.
-fn compat_base(home: &Home) -> BaseLayer {
-    let mut old = SpeakerConfig::new(home.data());
-    old.answer_fallback_secs = 30;
-    old.model = Some("m-old".into());
-    let mut base = BaseLayer::new(home.data(), Locale::En)
-        .with_main_file(home.file("senated.toml"))
-        .with_compat("speaker", table_of_config(&old));
-    base.model = Some(ModelSettings {
-        provider: Some("alpha".into()),
-        ..ModelSettings::default()
-    });
-    base
-}
-
 #[test]
-fn an_old_speaker_table_is_read_as_secretary_toml_until_the_file_exists() {
-    let home = Home::new();
-    let configs = configs(&home, compat_base(&home));
-    let effective = configs.refresh(None);
-    assert_eq!(effective.speaker.answer_fallback_secs, 30);
-    let model = effective.model.clone().expect("a model");
-    assert_eq!(model.model.as_deref(), Some("m-old"), "still read");
-    assert_eq!(model.provider.as_deref(), Some("alpha"), "[model] over it");
-    let notes = configs.notes().join("\n");
-    assert!(notes.contains("[speaker] table"), "{notes}");
-    assert!(
-        notes.contains("read as if it were secretary.toml"),
-        "{notes}"
-    );
-    assert!(notes.contains("top-level [model]"), "{notes}");
-
-    // The file wins: the table's behaviour is no longer read, its model
-    // keys still are.
-    home.write("secretary.toml", "confirmation_ttl_secs = 90\n");
-    let restarted = configs_from(&home, compat_base(&home));
-    let effective = restarted.refresh(None);
-    assert_eq!(effective.speaker.answer_fallback_secs, 60);
-    assert_eq!(effective.speaker.confirmation_ttl_secs, 90);
-    assert_eq!(
-        effective.model.clone().expect("a model").model.as_deref(),
-        Some("m-old")
-    );
-    let notes = restarted.notes().join("\n");
-    assert!(notes.contains("the file wins"), "{notes}");
-}
-
-fn configs_from(home: &Home, base: BaseLayer) -> SecretaryConfigs {
-    configs(home, base)
-}
-
-#[test]
-fn a_main_tables_compat_and_model_are_read_and_both_tables_refused() {
-    let table: toml::Table = toml::from_str(
-        "[model]\nprovider = \"alpha\"\n[secretary]\nname = \"clerk\"\nbrain_deadline_secs = 20\n",
-    )
-    .expect("toml");
+fn main_table_reads_model_and_refuses_removed_speaker_and_secretary_tables() {
+    let table: toml::Table = toml::from_str("[model]\nprovider = \"alpha\"\n").expect("toml");
     let base = BaseLayer::of_main_table(&table, "/d", Locale::En).expect("reads");
-    let (section, behaviour) = base.compat.clone().expect("compat");
-    assert_eq!(section, "secretary");
-    assert_eq!(
-        behaviour.get("name").and_then(|v| v.as_str()),
-        Some("clerk")
-    );
-    assert_eq!(
-        base.compat_model.clone().expect("model keys").deadline_secs,
-        Some(20)
-    );
     assert_eq!(
         base.model.clone().expect("[model]").provider.as_deref(),
         Some("alpha")
     );
 
-    let both: toml::Table = toml::from_str("[secretary]\n[speaker]\n").expect("toml");
-    assert!(BaseLayer::of_main_table(&both, "/d", Locale::En).is_err());
+    for section in ["speaker", "secretary"] {
+        let legacy: toml::Table = toml::from_str(&format!("[{section}]\n")).expect("toml");
+        let err = BaseLayer::of_main_table(&legacy, "/d", Locale::En).unwrap_err();
+        assert!(err.contains(&format!("[{section}]")), "{err}");
+        assert!(err.contains("[model]"), "{err}");
+        assert!(err.contains("secretary.toml"), "{err}");
+    }
     let bad: toml::Table = toml::from_str("[model]\nprovidr = \"alpha\"\n").expect("toml");
     assert!(BaseLayer::of_main_table(&bad, "/d", Locale::En).is_err());
 }

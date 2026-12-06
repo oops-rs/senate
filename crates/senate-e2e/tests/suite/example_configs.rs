@@ -43,7 +43,7 @@ fn uncommented(text: &str) -> String {
 fn the_senated_example_loads_as_shipped_and_in_full() {
     let path = example("senated.example.toml");
     let shipped = SenatedConfig::load(&path).unwrap();
-    assert!(shipped.speaker.is_none());
+    assert!(shipped.model().is_none());
     assert_eq!(shipped.server.database_url, "memory:");
     let roster = shipped.server.roster().unwrap();
     assert_eq!(
@@ -58,19 +58,18 @@ fn the_senated_example_loads_as_shipped_and_in_full() {
     );
 
     let text = std::fs::read_to_string(&path).unwrap();
-    let start = text.find("# [speaker]").unwrap();
-    let full = format!("{}\n{}", &text[..start], uncommented(&text[start..]));
-    let config = SenatedConfig::from_toml_str(&full).unwrap();
-    let speaker = config.speaker.expect("[speaker]");
-    assert_eq!(speaker.locale, Locale::En, "the deployment's language");
-    assert_eq!(speaker.locale_of(&"refund-v2".parse().unwrap()), Locale::Zh);
-    assert!(
-        speaker
-            .work
-            .unwrap()
-            .allowed_repos
-            .allows("example/project")
+    let model_start = text.find("# [model]").unwrap();
+    let model_end = model_start + text[model_start..].find("\n# ----").unwrap();
+    let work_start = text.find("# [work.runner]").unwrap();
+    let full = format!(
+        "{}\n{}\n{}\n{}",
+        &text[..model_start],
+        uncommented(&text[model_start..model_end]),
+        &text[model_end..work_start],
+        uncommented(&text[work_start..]),
     );
+    let config = SenatedConfig::from_toml_str(&full).unwrap();
+    assert!(config.model().is_some());
     let work = config.work.expect("[work]");
     assert!(work.runner.allowed_repos.allows("example/project"));
     assert!(matches!(&work.forge, Some(ForgeSection::Github(gh)) if gh.always_draft));

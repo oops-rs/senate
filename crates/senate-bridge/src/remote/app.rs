@@ -95,7 +95,6 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::DefaultSecretary
         | Request::Roster
         | Request::Aliases
-        | Request::Roles
         | Request::Approvals
         | Request::Inbox { .. }
         | Request::Docket { .. }

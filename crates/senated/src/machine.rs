@@ -859,7 +859,6 @@ fn senate_config(plan: &Plan, machine: &BridgeConfig) -> Result<SenatedConfig, M
     Ok(SenatedConfig {
         managed: Default::default(),
         server,
-        speaker: None,
         work: None,
     })
 }

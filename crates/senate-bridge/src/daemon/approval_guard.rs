@@ -395,7 +395,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SecretaryCover { .. }
         | Request::ChairEscalate { .. }
         | Request::SecretaryWork { .. }
-        | Request::Roles
         | Request::Approvals
         | Request::JointList { .. }
         | Request::ConferenceList { .. }
@@ -915,7 +914,7 @@ impl Front {
         if !self.user_presence_auth {
             if session_action
                 && let Some(selector) = session_selector(&request)
-                && let Err(error) = self.verify_selector_owner(peer.session, None, selector)
+                && let Err(error) = self.verify_selector_owner(peer.session, selector)
             {
                 return Reply::err(error);
             }
@@ -1202,7 +1201,7 @@ impl Front {
             !request_effect(&request).requires_operator() && session_selector(&request).is_some();
         if session_action {
             if let Some(selector) = session_selector(&request)
-                && let Err(error) = self.verify_selector_owner(peer.session, None, selector)
+                && let Err(error) = self.verify_selector_owner(peer.session, selector)
             {
                 return Reply::err(error);
             }

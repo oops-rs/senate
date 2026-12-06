@@ -67,7 +67,6 @@
 //! | `secretary_cover` | `session`, `thread`, `body`, `agent?`, `id?` | [`Posted`] |
 //! | `send` | `session`, `kind`, `to?`, `at?`, `body`, `refs?`, `id?` | [`SendReply`] |
 //! | `secretaries` | `session`, `action`, `for?`, `secretary?` | [`SecretariesReply`] |
-//! | `roles` | — | [`RolesReply`] |
 //!
 //! | `approvals` | — | [`ApprovalsReply`] |
 //! | `approve` | `id`, `decision` | [`ApproveReply`] |
@@ -125,8 +124,7 @@
 //! `meta.intended` = the name, completed (the boundary rule: the Speaker's
 //! desk gets it); [`SendReply`] says where it went. `secretaries` lists,
 //! adds or removes a senator's secretaries (`for`: the session's agent, or
-//! without a session the person). `roles` is what `senate status` shows of
-//! the Speaker's office, the chairs and the child Senates.
+//! without a session the person).
 //!
 //! `escalate` with no `to` goes one step up: a member to its committee's
 //! chair, the chair (or a committee with no chair) to the Speaker's desk, a
@@ -155,9 +153,7 @@
 //! elsewhere first. `watch` turns the connection into a one-way stream:
 //! after its reply, every line is a [`WatchEvent`], starting with a
 //! `status` and an `approval_requested` per pending approval; the client
-//! sends nothing more and closes the connection to stop. The MCP server of
-//! a session watches too, for `roles` alone: a session's tools follow what
-//! its agent is ([`crate::mcp::SenateMcp::follow_roles`]).
+//! sends nothing more and closes the connection to stop.
 //!
 //! `inbox`, `answer`, `take`, `post` and `status` (the `task` op) also take
 //! an optional `committee`: with it they need no registered session (a
@@ -260,7 +256,6 @@ pub(crate) const SESSION_DROP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Error codes.
 pub mod codes {
     pub const VIEWER_HOST_UNREACHABLE: &str = "viewer_host_unreachable";
-    pub const LEGACY_HOST: &str = "legacy_host";
     /// The request was malformed or its arguments invalid.
     pub const BAD_REQUEST: &str = "bad_request";
     /// No registered session matches the selector.
@@ -2252,8 +2247,6 @@ pub enum Request {
         principal: Option<SenatorName>,
         operation: senate_core::secretary_work::SecretaryWorkOp,
     },
-    /// The Speaker's office, the chairs, the child Senates.
-    Roles,
     /// Codex approval requests waiting for an answer.
     Approvals,
     /// Answer a Codex approval request; the first answer wins.
