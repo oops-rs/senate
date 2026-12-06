@@ -223,6 +223,13 @@ impl Front {
                 })
             }));
         }
+        if Shared::is_managed_acp(session) {
+            return Ok(peer.is_some_and(|pid| {
+                self.senates
+                    .iter()
+                    .any(|s| s.managed_acp.owns(&session.session_id, pid))
+            }));
+        }
         let owner = match self.hosted_actor(&session.session_id, session.runtime)? {
             Some(owner) => Some(owner),
             None => self
@@ -241,7 +248,13 @@ impl Front {
         let Some(pid) = peer else { return Ok(None) };
         let mut found: Option<ipc::CallerSession> = None;
         for shared in &self.senates {
-            for session in shared.store.live_sessions().map_err(internal)? {
+            let live = shared
+                .store
+                .live_sessions()
+                .map_err(internal)?
+                .into_iter()
+                .chain(shared.managed_acp.sessions());
+            for session in live {
                 if !self.owns_session(&session, Some(pid))? {
                     continue;
                 }
@@ -284,7 +297,9 @@ impl Front {
         self.verify_session_instance(peer, &session)?;
         let caller = Self::caller_info(&session);
         let me = shared.verified_me().await?;
-        let desk = shared.desk_role_for(&session.agent, me.office.as_ref(), me.speaker.as_ref());
+        let desk = (!Shared::is_managed_acp(&session))
+            .then(|| shared.desk_role_for(&session.agent, me.office.as_ref(), me.speaker.as_ref()))
+            .flatten();
         let chairs = futures::stream::iter(me.committees)
             .map(|committee| {
                 let shared = &shared;
@@ -1032,6 +1047,12 @@ impl Front {
                 IpcError::new(codes::NO_SESSION, "no registered session matches")
             }));
         };
+        if Shared::is_managed_acp(&session) {
+            return Err(IpcError::new(
+                codes::NOT_PRESIDING,
+                crate::preside::not_presiding(&session.agent, &[], locale),
+            ));
+        }
         let mut desk = Vec::new();
         for seat in &self.senates {
             let me = seat.verified_me().await?;
@@ -1079,16 +1100,19 @@ impl Front {
         };
         // The desk may have changed since the daemon last asked.
         primary.refresh_me().await;
-        let presiding = agent.as_ref().and_then(|agent| {
-            let seat = self.seat_of(agent)?;
-            Some(Presiding {
-                speaker: agent.clone(),
-                role: seat.desk_role(agent).unwrap_or_default(),
-                office: seat.speaker_id(),
-                senate: seat.senate_name(),
-                seated: seat.seated(),
-            })
-        });
+        let presiding = (!located.as_ref().is_some_and(Shared::is_managed_acp))
+            .then_some(agent.as_ref())
+            .flatten()
+            .and_then(|agent| {
+                let seat = self.seat_of(agent)?;
+                Some(Presiding {
+                    speaker: agent.clone(),
+                    role: seat.desk_role(agent).unwrap_or_default(),
+                    office: seat.speaker_id(),
+                    senate: seat.senate_name(),
+                    seated: seat.seated(),
+                })
+            });
         let mut chairs = Vec::new();
         if let Some(agent) = &agent {
             let committee = located.and_then(|session| session.committee().cloned());

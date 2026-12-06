@@ -188,11 +188,13 @@ impl Shared {
                 "the calling session is not live",
             ));
         }
-        if me.office.is_some_and(|office| {
-            office
-                .agent_workers()
-                .any(|worker| worker == &session.agent)
-        }) {
+        if !Self::is_managed_acp(&session)
+            && me.office.is_some_and(|office| {
+                office
+                    .agent_workers()
+                    .any(|worker| worker == &session.agent)
+            })
+        {
             return Ok(HostAuthority {
                 caller_session: Some(session.session_id),
                 sender: Address::Speaker,

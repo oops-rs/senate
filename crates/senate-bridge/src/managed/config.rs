@@ -57,6 +57,8 @@ pub struct Acp {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub env_passthrough: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_senate_tools: bool,
 }
 
 fn env_name(name: &str) -> bool {
@@ -195,6 +197,10 @@ mod tests {
         assert!(config.validate().is_ok());
         assert_eq!(config.enabled().count(), 1);
         assert_eq!(config.a2a_senators[0].seat.reconnect_backoff_secs, 2);
+        assert!(!config.acp_senators[0].trust_senate_tools);
+        let trusted: Config = toml::from_str(&format!("{ACP}trust_senate_tools=true")).unwrap();
+        assert!(trusted.validate().is_ok());
+        assert!(trusted.acp_senators[0].trust_senate_tools);
         for invalid in [
             format!("{A2A}{}", ACP.replace("'local'", "'build-bot'")),
             A2A.replace("https://", "file://"),
