@@ -1,0 +1,206 @@
+use super::*;
+
+#[test]
+fn host_hook_warnings_expire_independently_of_the_drop_totals() {
+    let received = Instant::now();
+    let at = chrono::Utc::now();
+    let mut drops = HookDrops::default();
+    let host = EventId::new();
+    let first = HookDropReport {
+        kind: crate::hook::HookKind::SessionStart,
+        runtime_hint: Some(Runtime::Claude),
+        host_id: Some(host.clone()),
+        parent_pid: 1,
+    };
+    drops.record(&first, received, at);
+    let next_host = EventId::new();
+    let next = HookDropReport {
+        host_id: Some(next_host.clone()),
+        ..first
+    };
+    let next_at = at + chrono::TimeDelta::seconds(1);
+    drops.record(&next, received + Duration::from_secs(1), next_at);
+
+    // An earlier hook can finish after a timeout has been recorded.
+    drops.clear(&host, received - Duration::from_millis(1));
+    let expires = received + HookDrops::HOST_WARNING_AGE;
+    let active = drops.active_hosts(expires - Duration::from_millis(1));
+    assert_eq!(active.get(&host), Some(&at));
+    assert_eq!(active.get(&next_host), Some(&next_at));
+    assert_eq!(
+        drops.active_hosts(expires),
+        BTreeMap::from([(next_host, next_at)])
+    );
+    assert_eq!(drops.count, 2);
+    assert_eq!(drops.last, Some((next_at, next)));
+}
+
+#[test]
+fn hook_drop_logging_is_throttled_without_losing_reports() {
+    let began = Instant::now();
+    let at = chrono::Utc::now();
+    let mut drops = HookDrops::default();
+    let mut report = HookDropReport {
+        kind: crate::hook::HookKind::SessionEnd,
+        runtime_hint: None,
+        host_id: None,
+        parent_pid: 1,
+    };
+    assert!(drops.record(&report, began, at));
+    report.parent_pid = 2;
+    assert!(!drops.record(&report, began + Duration::from_secs(1), at));
+    assert_eq!(drops.count, 2);
+    assert_eq!(drops.last, Some((at, report.clone())));
+    assert!(drops.record(&report, began + HookDrops::LOG_INTERVAL, at));
+    assert_eq!(drops.count, 3);
+}
+
+#[test]
+fn retries_back_off_to_the_cap() {
+    let t = Timing::default();
+    let delays: Vec<u64> = (1..=7).map(|n| retry_delay(&t, n).as_secs()).collect();
+    assert_eq!(delays, [5, 10, 20, 40, 60, 60, 60]);
+}
+
+#[test]
+fn the_brief_context_fits_its_bound_or_is_left_out() {
+    let f = CommitteeId::new("refund-v2").unwrap();
+    let pm: Address = "senator::pm".parse().unwrap();
+    let events: Vec<Event> = (1..=40)
+        .map(|i| {
+            NewEvent::new(f.clone(), Kind::Decision, pm.clone(), "x".repeat(100))
+                .into_event(Seq(i), chrono::Utc::now())
+        })
+        .collect();
+    let brief = Brief::from_events(f, &events);
+    for locale in Locale::ALL {
+        for max in [600, 1_000, 6_000] {
+            let text = brief_context(&brief, max, locale).unwrap();
+            assert!(format::char_len(&text) <= max, "{max}");
+            // The brief itself is core's, in the same language.
+            let md = brief.to_markdown(locale, 100_000);
+            let title = md.lines().next().unwrap();
+            assert!(text.contains(title), "{title} in {text}");
+        }
+        assert_eq!(brief_context(&brief, 300, locale), None);
+    }
+    let zh = brief_context(&brief, 6_000, Locale::Zh).unwrap();
+    assert!(zh.starts_with("[senate] 下面 `refund-v2` 的简报"));
+    let en = brief_context(&brief, 6_000, Locale::En).unwrap();
+    assert!(en.starts_with("[senate] The brief of `refund-v2` below"));
+}
+
+#[test]
+fn the_orientation_names_the_agent_and_the_senate() {
+    // The Senate is named by its path (no presider, no nesting): before
+    // `/v1/me` has answered it is "this Senate".
+    let c = CommitteeId::new("refund-v2").unwrap();
+    let agent: SenatorName = "codex".parse().unwrap();
+    let en = orientation(&c, &agent, None, None, false, Locale::En);
+    assert!(en.contains("committee `refund-v2` of this Senate as [senator::codex]"));
+    let path: SenatePath = "acme/north-desk".parse().unwrap();
+    let reviewer: SenatorName = "reviewer".parse().unwrap();
+    let en = orientation(&c, &reviewer, Some(&path), None, false, Locale::En);
+    assert!(
+        en.contains("committee `refund-v2` of the Senate [acme/north-desk] as [senator::reviewer]"),
+        "{en}"
+    );
+    let zh = orientation(&c, &reviewer, Some(&path), None, false, Locale::Zh);
+    assert!(
+        zh.contains(
+            "已加入 Senate [acme/north-desk] 的委员会 `refund-v2`，身份是 [senator::reviewer]"
+        ),
+        "{zh}"
+    );
+}
+
+#[test]
+fn the_orientation_says_the_person_can_speak_from_a_terminal() {
+    let c = CommitteeId::new("refund-v2").unwrap();
+    let agent: SenatorName = "codex".parse().unwrap();
+    let en = orientation(&c, &agent, None, None, false, Locale::En);
+    assert!(
+        en.contains("`senate ask`, `senate ask --note` and `senate reply`"),
+        "{en}"
+    );
+    let zh = orientation(&c, &agent, None, None, false, Locale::Zh);
+    assert!(
+        zh.contains("`senate ask`、`senate ask --note`、`senate reply`"),
+        "{zh}"
+    );
+}
+
+#[test]
+fn a_starting_session_is_told_which_threads_wait_on_it() {
+    let c = CommitteeId::new("refund-v2").unwrap();
+    assert_eq!(owed_line(&c, &[], Locale::En), None);
+    assert_eq!(
+        owed_line(&c, &[Seq(27), Seq(31)], Locale::En).unwrap(),
+        "[senate] 2 thread(s) on `refund-v2` wait on you: seq 27, seq 31. \
+         mcp__senate__inbox lists them with their state; mcp__senate__thread reads one in \
+         full."
+    );
+    // A long list names the oldest and counts the rest.
+    let many: Vec<Seq> = (1..=20).map(Seq).collect();
+    let en = owed_line(&c, &many, Locale::En).unwrap();
+    assert!(en.contains("20 thread(s)"), "{en}");
+    assert!(en.contains("seq 12, and 8 more."), "{en}");
+    assert!(!en.contains("seq 13"), "{en}");
+    let zh = owed_line(&c, &many, Locale::Zh).unwrap();
+    assert!(zh.contains("有 20 个 thread 在等你"), "{zh}");
+    assert!(zh.contains("seq 12，另有 8 个。"), "{zh}");
+}
+
+#[test]
+fn the_orientation_mentions_the_chat_only_when_a_group_is_bound() {
+    let c = CommitteeId::new("refund-v2").unwrap();
+    let agent: SenatorName = "codex".parse().unwrap();
+    let line = |chat, l| orientation(&c, &agent, None, None, chat, l);
+    assert!(
+        line(true, Locale::En).contains("Speaker, and people in the committee's chat reach you")
+    );
+    assert!(line(false, Locale::En).contains("Teammates' agents and the Speaker reach you here"));
+    assert!(!line(false, Locale::En).contains("chat"));
+    assert!(line(true, Locale::Zh).contains("Speaker 和委员会聊天群里的人会以"));
+    assert!(line(false, Locale::Zh).contains("队友的 agent 和 Speaker 会以"));
+    assert!(!line(false, Locale::Zh).contains("聊天"));
+}
+
+#[test]
+fn detects_ephemeral_agy_swarm_worktree_paths() {
+    assert!(is_ephemeral_agy_worktree(Path::new(
+        "/Users/alice/.gemini/antigravity-cli/worktrees/442df79f-a565-400b-a774-dbeece66f1e6/swarm-dial-layer-7bd2676c"
+    )));
+    assert!(!is_ephemeral_agy_worktree(Path::new(
+        "/Users/alice/Developer/WeNext/commons"
+    )));
+    assert!(!is_ephemeral_agy_worktree(Path::new(
+        "/private/tmp/senate-worktree"
+    )));
+}
+
+#[test]
+fn an_ambiguous_recipient_reads_as_a_choice() {
+    let candidates: Vec<SenatorName> = vec!["copilot".parse().unwrap(), "aider".parse().unwrap()];
+    assert_eq!(
+        ambiguous_message(&candidates, Locale::En),
+        "[senator::*] could reach several agents on this committee: [senator::copilot], \
+         [senator::aider]. Name one of them in `to` and ask again."
+    );
+    assert!(ambiguous_message(&candidates, Locale::Zh).starts_with(
+        "[senator::*] 在这个委员会有好几个 agent 可以接：[senator::copilot], [senator::aider]"
+    ));
+}
+
+#[test]
+fn escalating_to_an_agent_is_refused_in_either_language() {
+    let copilot = Name::new("copilot").unwrap();
+    assert_eq!(
+        not_a_person(&copilot, Locale::En),
+        "[senator::copilot] is not a person of this Senate; escalate hands a thread to a \
+         person, written senator::<person>."
+    );
+    assert!(
+        not_a_person(&copilot, Locale::Zh).starts_with("[senator::copilot] 不是这个 Senate 的人")
+    );
+}

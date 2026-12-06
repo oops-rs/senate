@@ -1,0 +1,1027 @@
+use super::*;
+
+impl Shared {
+    // ---- log epochs and resyncs -------------------------------------------
+
+    pub(crate) fn resyncs(&self) -> watch::Receiver<u64> {
+        self.resyncs.subscribe()
+    }
+
+    /// Compare an epoch the server named with the recorded one. The first
+    /// epoch seen is recorded, unless cursors from another server are on
+    /// file (then it counts as a change). `None` (a server from before
+    /// epochs) tells nothing.
+    fn epoch_check(&self, observed: Option<&str>) -> Result<EpochCheck, StoreError> {
+        let Some(observed) = observed.filter(|e| !e.is_empty()) else {
+            return Ok(EpochCheck::Same);
+        };
+        let server = self.api.base_url();
+        match self.store.epoch(server)? {
+            Some(known) if known == observed => Ok(EpochCheck::Same),
+            Some(_) => Ok(EpochCheck::Changed(observed.to_string())),
+            None if self.store.has_other_epochs(server)? => {
+                Ok(EpochCheck::Changed(observed.to_string()))
+            }
+            None => {
+                self.store.set_epoch(server, observed)?;
+                tracing::info!(epoch = observed, "recorded the server's log epoch");
+                Ok(EpochCheck::Same)
+            }
+        }
+    }
+
+    /// For intake: a changed epoch stops it.
+    pub(crate) fn check_epoch(&self, observed: Option<&str>) -> Result<(), Intake> {
+        match self.epoch_check(observed)? {
+            EpochCheck::Same => Ok(()),
+            EpochCheck::Changed(new) => Err(Intake::Resync(Resync::Epoch(new))),
+        }
+    }
+
+    /// For everything else: resync now when the epoch changed.
+    pub(super) async fn note_epoch(&self, observed: Option<&str>) {
+        match self.epoch_check(observed) {
+            Ok(EpochCheck::Same) => {}
+            Ok(EpochCheck::Changed(new)) => self.resync_epoch(&new).await,
+            Err(e) => tracing::warn!("reading the recorded log epoch: {e}"),
+        }
+    }
+
+    /// What an API error means for intake: a new epoch or `cursor_ahead`
+    /// is a resync, anything else a lost connection.
+    pub(crate) fn api_failure(&self, e: ApiClientError) -> Intake {
+        if let Err(stop) = self.check_epoch(e.epoch()) {
+            return stop;
+        }
+        if e.is_cursor_ahead() {
+            Intake::Resync(Resync::CursorAhead)
+        } else {
+            Intake::Failed(e.into())
+        }
+    }
+
+    /// Hold off resyncs while intake writes; `Moved` when one happened
+    /// since `generation`.
+    pub(super) async fn intake_guard(
+        &self,
+        generation: u64,
+    ) -> Result<RwLockReadGuard<'_, u64>, Intake> {
+        let guard = self.generation.read().await;
+        if *guard == generation {
+            Ok(guard)
+        } else {
+            Err(Intake::Resync(Resync::Moved))
+        }
+    }
+
+    /// Carry out what a stream worker found, `seen` being the generation
+    /// its connection began in.
+    pub(crate) async fn resync(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        resync: Resync,
+        seen: u64,
+    ) {
+        match resync {
+            Resync::Epoch(new) => self.resync_epoch(&new).await,
+            Resync::CursorAhead => self.resync_committee(agent, committee, seen).await,
+            Resync::Moved => {}
+        }
+    }
+
+    /// The server's log was reset: drop every cursor and queue row, record
+    /// the new epoch, and make every stream reconnect (and so re-seed).
+    pub(super) async fn resync_epoch(&self, new: &str) {
+        let mut generation = self.generation.write().await;
+        let server = self.api.base_url();
+        let old = match self.store.epoch(server) {
+            Ok(old) => old,
+            Err(e) => {
+                tracing::warn!("reading the recorded log epoch: {e}");
+                return;
+            }
+        };
+        if old.as_deref() == Some(new) {
+            return; // Another worker got here first.
+        }
+        match self.store.reset_for_epoch(server, new) {
+            Ok(summary) => {
+                lock(&self.escalations).clear();
+                *generation += 1;
+                self.resyncs.send_replace(*generation);
+                for p in lock(&self.pushes).values_mut() {
+                    p.failures = 0;
+                    p.retry_at = None;
+                }
+                tracing::warn!(
+                    old = old.as_deref().unwrap_or("(none recorded)"),
+                    new,
+                    committees = summary.committees,
+                    dropped = summary.undelivered,
+                    "the server's log was reset (its epoch changed): dropped every cursor and the \
+                     undelivered items of the old log; each committee re-joins at its current head"
+                );
+            }
+            Err(e) => tracing::warn!("resetting state for the new log epoch failed: {e}"),
+        }
+    }
+
+    /// The server says `agent`'s cursor on `committee` is beyond its log:
+    /// drop that agent's cursor and queue rows there so its stream re-seeds.
+    /// Another agent's stream on the same committee finds the same and
+    /// resets its own; until then its cursor is left alone, so a stream
+    /// still connected never sees its cursor vanish under it.
+    async fn resync_committee(&self, agent: &SenatorName, committee: &CommitteeId, seen: u64) {
+        let generation = self.generation.write().await;
+        if *generation != seen {
+            return; // A full resync already happened since.
+        }
+        match self.store.reset_committee(agent, committee) {
+            Ok(dropped) => tracing::warn!(
+                %agent,
+                %committee,
+                dropped,
+                "the server says this bridge's cursor is beyond the committee's log \
+                 (cursor_ahead), so the log was reset: dropped the committee's cursor and its \
+                 undelivered items; re-joining at the current head"
+            ),
+            Err(e) => tracing::warn!(%committee, "resetting the committee failed: {e}"),
+        }
+    }
+
+    // ---- first join ------------------------------------------------------
+
+    /// Give `agent` a cursor on `committee` if it has none (first join, or
+    /// after a reset).
+    pub(crate) async fn ensure_seeded(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        generation: u64,
+    ) -> Result<(), Intake> {
+        if self.store.has_cursor(agent, committee)? {
+            return Ok(());
+        }
+        let (delivered, reported, from) = self.seed_point(agent, committee, false).await?;
+        let _guard = self.intake_guard(generation).await?;
+        if self
+            .store
+            .seed_cursor(agent, committee, delivered, reported)?
+        {
+            tracing::info!(
+                %agent,
+                %committee,
+                cursor = %delivered,
+                "first join: starting after seq {delivered} ({from}); earlier events wait for \
+                 catch_up"
+            );
+        }
+        Ok(())
+    }
+
+    /// `(delivered, reported, why)` for an agent joining a committee for the
+    /// first time.
+    pub(super) async fn seed_point(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        restoring: bool,
+    ) -> Result<(Seq, Seq, &'static str), Intake> {
+        let server = self
+            .api
+            .read_cursor(committee, api::CURSOR_DELIVERED, Some(agent), restoring)
+            .await
+            .map_err(|e| self.api_failure(e))?;
+        if server > Seq::ZERO {
+            let before = Seq(server.0 - 1);
+            if self.probe(committee, before).await? == Some(server) {
+                return Ok((
+                    server,
+                    server,
+                    "this agent's delivered cursor on the server",
+                ));
+            }
+            tracing::warn!(
+                %agent,
+                %committee,
+                cursor = %server,
+                "this agent's delivered cursor on the server is beyond the log; ignoring it"
+            );
+        }
+        Ok((
+            self.head(committee).await?,
+            Seq::ZERO,
+            "the committee's head",
+        ))
+    }
+
+    /// The seq of the first event after `after`, if any.
+    pub(super) async fn probe(
+        &self,
+        committee: &CommitteeId,
+        after: Seq,
+    ) -> Result<Option<Seq>, Intake> {
+        let page = self.page(committee, after, 1).await?;
+        Ok(page.and_then(|p| p.events.first().and_then(client::seq_of)))
+    }
+
+    /// One page, epoch-checked; `None` when the server answers
+    /// `cursor_ahead` (nothing after `after`).
+    pub(super) async fn page(
+        &self,
+        committee: &CommitteeId,
+        after: Seq,
+        limit: usize,
+    ) -> Result<Option<RawPage>, Intake> {
+        match self.api.events(committee, after, Some(limit)).await {
+            Ok(page) => {
+                self.check_epoch(page.epoch.as_deref())?;
+                Ok(Some(page))
+            }
+            Err(e) if e.is_cursor_ahead() => {
+                self.check_epoch(e.epoch())?;
+                Ok(None)
+            }
+            Err(e) => Err(self.api_failure(e)),
+        }
+    }
+
+    /// The committee's last seq: one full page for a short log, else a
+    /// gallop and bisection with one-event probes.
+    pub(super) async fn head(&self, committee: &CommitteeId) -> Result<Seq, Intake> {
+        let Some(page) = self.page(committee, Seq::ZERO, api::MAX_PAGE).await? else {
+            return Ok(Seq::ZERO);
+        };
+        let Some(mut lo) = page.events.iter().filter_map(client::seq_of).max() else {
+            return Ok(Seq::ZERO);
+        };
+        if !page.has_more {
+            return Ok(lo);
+        }
+        // `lo` holds an event; nothing comes after `hi`.
+        let mut probes = 0;
+        let mut step = lo.0.max(1);
+        let mut hi = loop {
+            let at = Seq(lo.0.saturating_add(step));
+            probes += 1;
+            match self.probe(committee, at).await? {
+                Some(s) if probes < HEAD_PROBES => {
+                    lo = s;
+                    step = step.saturating_mul(2);
+                }
+                Some(s) => return Ok(s),
+                None => break at,
+            }
+        };
+        while hi > lo && probes < HEAD_PROBES {
+            let mid = Seq(lo.0 + (hi.0 - lo.0) / 2);
+            probes += 1;
+            match self.probe(committee, mid).await? {
+                Some(s) => lo = s,
+                None => hi = mid,
+            }
+        }
+        Ok(lo)
+    }
+
+    // ---- intake (called by stream workers) -------------------------------
+
+    /// Take in one event from `agent`'s stream on `committee`: fill any gap
+    /// before it from the events API, then record it (and enqueue it for
+    /// the agent when directed to it). An undecodable event only moves the
+    /// cursor past it.
+    pub(crate) async fn take_in(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        incoming: Incoming,
+        generation: u64,
+        dirty: &Notify,
+    ) -> Result<(), Intake> {
+        let _guard = self.intake_guard(generation).await?;
+        if let Incoming::Event(e) = &incoming
+            && &e.committee != committee
+        {
+            tracing::warn!(%agent, %committee, other = %e.committee, "stream carried another committee's event; ignored");
+            return Ok(());
+        }
+        let seq = incoming.seq();
+        let cursor = self.store.delivered_cursor(agent, committee)?;
+        if seq <= cursor {
+            return Ok(());
+        }
+        if seq > cursor.next() {
+            tracing::info!(%agent, %committee, after = %cursor, next = %seq, "gap in stream; reading it from the log");
+            self.fill_gap(agent, committee, cursor, seq, dirty).await?;
+        }
+        match incoming {
+            Incoming::Event(e) => self.ingest_one(agent, &e, dirty).await?,
+            Incoming::Undecodable { seq, error } => {
+                self.skip_undecodable(agent, committee, seq, &error, dirty)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn fill_gap(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        mut after: Seq,
+        until: Seq,
+        dirty: &Notify,
+    ) -> Result<(), Intake> {
+        loop {
+            let Some(page) = self.page(committee, after, api::MAX_PAGE).await? else {
+                // Our cursor is beyond the log, yet the stream sent `until`.
+                return Err(Intake::Resync(Resync::CursorAhead));
+            };
+            let mut progressed = false;
+            for value in page.events {
+                let decoded = client::decode_event(value);
+                let Some(seq) = decoded.seq() else {
+                    tracing::warn!(%committee, after = %after, "skipped an event with no readable seq in a page");
+                    continue;
+                };
+                if seq >= until {
+                    return Ok(());
+                }
+                if seq <= after {
+                    continue;
+                }
+                after = seq;
+                progressed = true;
+                match decoded {
+                    Decoded::Event(e) if &e.committee == committee => {
+                        self.ingest_one(agent, &e, dirty).await?;
+                    }
+                    Decoded::Event(e) => {
+                        let error = format!("it belongs to committee {}", e.committee);
+                        self.skip_undecodable(agent, committee, seq, &error, dirty)?;
+                    }
+                    Decoded::Undecodable { error, .. } => {
+                        self.skip_undecodable(agent, committee, seq, &error, dirty)?;
+                    }
+                }
+            }
+            if !page.has_more || !progressed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Move the cursor past an event this build cannot read, so it is never
+    /// fetched again.
+    fn skip_undecodable(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        seq: Seq,
+        error: &str,
+        dirty: &Notify,
+    ) -> Result<(), StoreError> {
+        if self.store.advance(agent, committee, seq)? {
+            tracing::warn!(%agent, %committee, %seq, "skipped event seq {seq}: this bridge cannot decode it ({error})");
+            dirty.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Seed which agents' work on `committee` is `agent`'s from the
+    /// server's presence (a stream opened). Best effort: a failure keeps
+    /// what the stream folded so far.
+    pub(crate) async fn seed_covering(&self, agent: &SenatorName, committee: &CommitteeId) {
+        match self.api.presence(committee).await {
+            Ok(page) => {
+                lock(&self.covering).seed(agent, committee, &page.agents);
+                let mut duties = lock(&self.duties);
+                duties.retain(|(c, _), _| c != committee);
+                // The page's own duties, else what each presence carries
+                // (an older server).
+                let listed = page.duties.iter().map(|(a, d)| (a.clone(), d.clone()));
+                let carried = page
+                    .agents
+                    .iter()
+                    .filter_map(|p| Some((p.agent.clone(), p.duty.clone()?)));
+                for (agent, duty) in listed.chain(carried) {
+                    if !duty.is_empty() {
+                        duties.entry((committee.clone(), agent)).or_insert(duty);
+                    }
+                }
+            }
+            Err(e) => tracing::debug!(%committee, "presence unavailable for reassigned work: {e}"),
+        }
+    }
+
+    async fn ingest_one(
+        &self,
+        agent: &SenatorName,
+        event: &Event,
+        dirty: &Notify,
+    ) -> Result<(), StoreError> {
+        if let Some(cached) = lock(&self.escalations).get_mut(&event.committee)
+            && event.seq > cached.head
+        {
+            cached.expired = true;
+        }
+        self.activity.publish(event, true);
+        if self.observe_chair(event) {
+            self.seed_chair(&event.committee).await;
+        }
+        // Only the daemon marks a queued item as one to cover.
+        let planted;
+        let event = if event.meta.contains_key(format::COVER_META)
+            || event.meta.contains_key(format::COVER_NOTES_META)
+        {
+            let mut clean = event.clone();
+            clean.meta.remove(format::COVER_META);
+            clean.meta.remove(format::COVER_NOTES_META);
+            planted = clean;
+            &planted
+        } else {
+            event
+        };
+        self.note_cover_change(agent, event);
+        if let Some(duty) = senate_core::DutyPayload::of(event) {
+            let seat = (event.committee.clone(), duty.senator);
+            let mut duties = lock(&self.duties);
+            if duty.duty.is_empty() {
+                duties.remove(&seat);
+            } else {
+                duties.insert(seat, duty.duty);
+            }
+        }
+        let directed = {
+            let mut covering = lock(&self.covering);
+            covering.observe(event, agent);
+            routing::should_push_covering(event, agent, &covering)
+        } || self.for_speaker(agent, event)
+            || self.for_chair(agent, event)
+            || self.answered_in_my_name(agent, event);
+        let cap = if directed {
+            self.unbound_cap(agent, &event.committee)?
+        } else {
+            None
+        };
+        if let Some(dropped) = self.store.ingest(agent, event, directed, cap)? {
+            self.note_capped(agent, &event.committee, dropped);
+            dirty.notify_one();
+            self.note_thread_root_before(event);
+            self.announce_to_person(event).await;
+            self.note_thread_root_after(event);
+            if matches!(
+                event.kind,
+                Kind::Question | Kind::Request | Kind::Answer | Kind::Status | Kind::Note
+            ) {
+                self.publish(WatchEvent::Inbox {
+                    agent: agent.clone(),
+                    committee: event.committee.clone(),
+                    seq: event.seq,
+                    kind: event.kind.clone(),
+                });
+            }
+            if self.observe_task(agent, event)? {
+                self.work.notify_one();
+            }
+            if directed {
+                tracing::debug!(%agent, committee = %event.committee, seq = %event.seq, "directed event queued");
+                self.work.notify_one();
+            } else if event.is_directed_to(&Address::senator(agent))
+                && routing::names_unknown_address(event)
+            {
+                tracing::warn!(
+                    %agent,
+                    committee = %event.committee,
+                    seq = %event.seq,
+                    "event names an address this bridge does not know; not pushed (catch_up shows it)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn note_thread_root_before(&self, event: &Event) {
+        if event.thread.is_some() {
+            return;
+        }
+        let mut roots = lock(&self.thread_roots);
+        roots.insert(
+            (event.committee.clone(), event.seq),
+            senate_core::CommissionRoot::from_event(event),
+        );
+        while roots.len() > ANNOUNCED_CAP {
+            roots.pop_first();
+        }
+    }
+
+    fn note_thread_root_after(&self, event: &Event) {
+        let Some(root_seq) = event.thread else {
+            return;
+        };
+        let mut roots = lock(&self.thread_roots);
+        let Some(root) = roots.get_mut(&(event.committee.clone(), root_seq)) else {
+            return;
+        };
+        match event.kind {
+            Kind::Answer if !senate_core::is_provisional(event) => {
+                root.answered = true;
+            }
+            Kind::Question | Kind::Request | Kind::Note | Kind::Chat
+                if event.from != Address::Speaker =>
+            {
+                root.answered = false;
+            }
+            _ => {}
+        }
+    }
+
+    async fn commission_root_for(
+        &self,
+        committee: &CommitteeId,
+        root_seq: Seq,
+    ) -> Option<senate_core::CommissionRoot> {
+        if let Some(cached) = lock(&self.thread_roots)
+            .get(&(committee.clone(), root_seq))
+            .cloned()
+        {
+            return Some(cached);
+        }
+        let fetched = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.fetch_event(committee, root_seq),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let parsed = senate_core::CommissionRoot::from_event(&fetched);
+        let mut roots = lock(&self.thread_roots);
+        roots.insert((committee.clone(), root_seq), parsed.clone());
+        while roots.len() > ANNOUNCED_CAP {
+            roots.pop_first();
+        }
+        Some(parsed)
+    }
+
+    /// Tell the person what is addressed to them or signals a sponsored task's
+    /// blocker/completion: `watch` clients get a `for_person` line and, with no
+    /// client showing notifications itself, the desktop gets one notification
+    /// deduplicated across origin and destination threads.
+    async fn announce_to_person(&self, event: &Event) {
+        let direct = senate_core::attention(event, &self.config.person)
+            .or_else(|| self.role_attention(event));
+        let is_commission_candidate = event.thread.is_some()
+            && ((event.kind == Kind::Answer && !senate_core::is_provisional(event))
+                || (event.kind == Kind::Status
+                    && StatusPayload::of(event)
+                        .is_some_and(|s| s.state == StatusState::Suspended)));
+        let root = if let Some(root_seq) = event.thread.filter(|_| is_commission_candidate) {
+            self.commission_root_for(&event.committee, root_seq).await
+        } else {
+            None
+        };
+        let commission = root.as_ref().and_then(|r| {
+            senate_core::commission_signal(event, r, &self.config.person, r.answered)
+        });
+
+        let (escalated, text, signal) = if let Some(sig) = commission {
+            {
+                let mut comm_seen = lock(&self.announced_commissions);
+                if !comm_seen.insert((
+                    sig.origin_committee.clone(),
+                    sig.origin_root,
+                    sig.kind,
+                    sig.discriminator.clone(),
+                )) {
+                    return;
+                }
+                while comm_seen.len() > ANNOUNCED_CAP {
+                    comm_seen.pop_first();
+                }
+            }
+            {
+                let mut seen = lock(&self.announced_to_person);
+                seen.insert((event.committee.clone(), event.seq));
+                while seen.len() > ANNOUNCED_CAP {
+                    seen.pop_first();
+                }
+            }
+            let escalated = sig.kind == senate_core::CommissionSignalKind::Blocked
+                || direct.as_ref().is_some_and(|a| a.escalated);
+            let text = if !sig.text.trim().is_empty() {
+                sig.text
+            } else {
+                direct.map(|a| a.text).unwrap_or_default()
+            };
+            (escalated, text, Some(sig.kind))
+        } else if let Some(attention) = direct {
+            if event.kind == Kind::Answer && !senate_core::is_provisional(event) {
+                if let Some(relayed_id) = event
+                    .meta
+                    .get(meta::RELAYED_EVENT_ID)
+                    .and_then(|v| v.as_str())
+                {
+                    let mut comm_seen = lock(&self.announced_commissions);
+                    if !comm_seen.insert((
+                        event.committee.clone(),
+                        event.thread.unwrap_or(event.seq),
+                        senate_core::CommissionSignalKind::Completed,
+                        relayed_id.to_owned(),
+                    )) {
+                        return;
+                    }
+                    while comm_seen.len() > ANNOUNCED_CAP {
+                        comm_seen.pop_first();
+                    }
+                } else if let Some(origin) = root.as_ref().and_then(|r| r.origin.as_ref())
+                    && let Some(oc) = origin.locator.committee()
+                {
+                    let mut comm_seen = lock(&self.announced_commissions);
+                    comm_seen.insert((
+                        oc.clone(),
+                        origin.thread,
+                        senate_core::CommissionSignalKind::Completed,
+                        event.id.to_string(),
+                    ));
+                    while comm_seen.len() > ANNOUNCED_CAP {
+                        comm_seen.pop_first();
+                    }
+                }
+            }
+            {
+                let mut seen = lock(&self.announced_to_person);
+                if !seen.insert((event.committee.clone(), event.seq)) {
+                    return;
+                }
+                while seen.len() > ANNOUNCED_CAP {
+                    seen.pop_first();
+                }
+            }
+            (attention.escalated, attention.text, None)
+        } else {
+            return;
+        };
+        if let Some(notifications) = &self.notifications {
+            // Named as the app names them: aliases as last read, else the
+            // short form; never a bracketed id.
+            let aliases = lock(&self.display_aliases).as_ref().map(|(_, a)| a.clone());
+            let locale = self.locale;
+            let line = crate::person::notification_line(
+                &event.from,
+                event.on_behalf_of.as_ref(),
+                &event.kind,
+                escalated,
+                &text,
+                locale,
+                |m| crate::person::shown(m, Some(&event.committee), aliases.as_ref(), locale),
+            );
+            notifications.push(News {
+                committee: event.committee.clone(),
+                line,
+            });
+        }
+        self.publish(WatchEvent::ForPerson {
+            news: Box::new(event.clone()),
+            escalated,
+            text,
+            signal,
+        });
+        if event.meta.contains_key(meta::CONFERENCE_INVITE)
+            || event.meta.contains_key(meta::CONFERENCE_REPORT)
+        {
+            self.publish(WatchEvent::ConferencesChanged);
+        }
+    }
+
+    /// Triage verdicts and takeovers off `agent`'s stream (see the module
+    /// docs); each agent's stream cancels that agent's own waiting items.
+    /// Returns whether the delivery plan may have changed.
+    fn observe_task(&self, agent: &SenatorName, event: &Event) -> Result<bool, StoreError> {
+        let mut changed = false;
+        if event.from == Address::Speaker
+            && let Some(triage) = TriagePayload::of(event)
+        {
+            let root = event.thread.unwrap_or(event.seq);
+            self.store
+                .record_verdict(&event.committee, root, triage.verdict)?;
+            if triage.verdict == TriageVerdict::NeedsHuman {
+                let parked =
+                    self.store
+                        .cancel(Some(agent), &event.committee, root, false, "parked")?;
+                if !parked.is_empty() {
+                    tracing::info!(
+                        %agent,
+                        committee = %event.committee,
+                        %root,
+                        "the Speaker parked this on a person; not pushed"
+                    );
+                }
+            }
+            changed = true;
+        }
+        if let Some(root) = event.thread
+            && (answered_for_me_in_takeover(event, agent)
+                || answered_for_me_by_a_secretary(event, agent, &self.companion_config.name))
+        {
+            // The answer a secretary gave in the agent's name is itself
+            // pushed to it when it returns: only the question it answers
+            // is cancelled then, not the whole thread.
+            let whole_thread = !self.answered_in_my_name(agent, event);
+            let answered = self.store.cancel(
+                Some(agent),
+                &event.committee,
+                root,
+                whole_thread,
+                "answered",
+            )?;
+            if !answered.is_empty() {
+                tracing::info!(
+                    committee = %event.committee,
+                    %root,
+                    count = answered.len(),
+                    "the Speaker answered this for me while I was away; not pushed (the hand-back note lists it)"
+                );
+            }
+            changed = true;
+        }
+        if let (Some(root), Some(status)) = (event.thread, StatusPayload::of(event))
+            && let Some(who) = &status.takeover
+        {
+            let cancelled =
+                self.store
+                    .cancel(Some(agent), &event.committee, root, true, "takeover")?;
+            if !cancelled.is_empty() {
+                tracing::info!(
+                    committee = %event.committee,
+                    %root,
+                    %who,
+                    count = cancelled.len(),
+                    "a person took the thread over; its waiting items are cancelled"
+                );
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Where `item` goes now, among `cands`, its agent's sessions (see the
+    /// module docs).
+    pub(super) fn route<'a>(
+        &self,
+        item: &QueueItem,
+        cands: &[&'a Session],
+    ) -> Result<Route<'a>, StoreError> {
+        let event = &item.event;
+        let target = self.recipient(&item.agent, event, cands)?;
+        // A question covered for an away principal is not triaged: the
+        // principal's own copy is, when it returns.
+        if needs_triage(event, &self.people())
+            && self.triaged.load(Ordering::Relaxed)
+            && format::cover_principal(event).is_none()
+        {
+            match self.store.verdict(&event.committee, event.seq)? {
+                Some(TriageVerdict::NeedsHuman) => {
+                    self.store.cancel(
+                        Some(&item.agent),
+                        &event.committee,
+                        event.seq,
+                        false,
+                        "parked",
+                    )?;
+                    return Ok(Route::Nowhere);
+                }
+                Some(_) => {}
+                None => {
+                    let waited = (chrono::Utc::now() - item.enqueued_at)
+                        .to_std()
+                        .unwrap_or_default();
+                    if waited < self.timing.triage_wait {
+                        return Ok(Route::Wait {
+                            until: Instant::now() + (self.timing.triage_wait - waited),
+                            to: target,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(target.map_or(Route::Nowhere, Route::To))
+    }
+
+    /// The session of `agent` that `event` goes to: its thread's owner
+    /// while that is a live session of this agent, else the usual choice
+    /// ([`routing::choose`]).
+    pub(super) fn recipient<'a>(
+        &self,
+        agent: &SenatorName,
+        event: &Event,
+        cands: &[&'a Session],
+    ) -> Result<Option<&'a Session>, StoreError> {
+        if let Some(root) = event.thread
+            && let Some(owner) = self.store.owner(&event.committee, root)?
+            && &owner.agent == agent
+            && let Some(session) = cands.iter().find(|s| s.session_id == owner.session)
+        {
+            return Ok(Some(session));
+        }
+        Ok(routing::choose(event, cands, routing::cwd_contains))
+    }
+
+    /// The event as pushed to `agent`: for reassigned work it says whose
+    /// message it was; a root that went through triage carries the verdict
+    /// in `meta.triage`, so its header can say so (`unsure` when none came
+    /// in time).
+    pub(super) fn annotate(&self, agent: &SenatorName, mut event: Event) -> Event {
+        event.meta.remove(format::COVERING_META);
+        event.meta.remove(format::SPEAKER_META);
+        event.meta.remove(format::CHAIR_META);
+        // The daemon's own mark on a question queued for a secretary to
+        // cover stands; on anything addressed to the agent itself it is
+        // not ours.
+        if event.is_directed_to(&Address::senator(agent)) {
+            event.meta.remove(format::COVER_META);
+        }
+        event.meta.remove(format::COVER_NOTES_META);
+        if !event.is_directed_to(&Address::senator(agent)) && self.for_chair(agent, &event) {
+            event.meta.insert(
+                format::CHAIR_META.into(),
+                event.committee.to_string().into(),
+            );
+        }
+        if !event.is_directed_to(&Address::senator(agent)) && self.for_speaker(agent, &event) {
+            let senate = self
+                .senate_path()
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            event
+                .meta
+                .insert(format::SPEAKER_META.into(), senate.into());
+        }
+        if !event.is_directed_to(&Address::senator(agent))
+            && let Some(old) = lock(&self.covering).covered_for(&event, agent)
+        {
+            event
+                .meta
+                .insert(format::COVERING_META.into(), old.to_string().into());
+        }
+        // Where nothing triages, no verdict is not "the Speaker was too slow".
+        if needs_triage(&event, &self.people())
+            && self.triaged.load(Ordering::Relaxed)
+            && format::cover_principal(&event).is_none()
+        {
+            let verdict = self
+                .store
+                .verdict(&event.committee, event.seq)
+                .ok()
+                .flatten();
+            let triage = TriagePayload {
+                verdict: verdict.unwrap_or(TriageVerdict::Unsure),
+                p_needs_human: 0.0,
+                p_agent: 0.0,
+                p_unsure: 0.0,
+                rule: None,
+                reason: verdict
+                    .is_none()
+                    .then(|| "the Speaker gave no verdict in time".into()),
+            };
+            event.meta.insert(meta::TRIAGE.into(), triage.value());
+        }
+        event
+    }
+
+    /// The session, as `agent`, now owns the threads of the roots it was
+    /// pushed.
+    pub(super) fn own_roots(
+        &self,
+        agent: &SenatorName,
+        events: &[Event],
+        sid: &str,
+    ) -> Result<(), StoreError> {
+        let owner = TaskOwner {
+            agent: agent.clone(),
+            session: sid.to_string(),
+        };
+        for e in events.iter().filter(|e| e.thread.is_none()) {
+            self.store.set_owner(&e.committee, e.seq, &owner)?;
+        }
+        Ok(())
+    }
+
+    /// The pending cap for an item of `agent` on `committee` taken in now:
+    /// [`PENDING_CAP`] with no live session of the agent bound there, none
+    /// otherwise. The store applies it in the intake's own transaction.
+    pub(crate) fn unbound_cap(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+    ) -> Result<Option<usize>, StoreError> {
+        let bound = self
+            .store
+            .live_sessions()?
+            .iter()
+            .any(|s| &s.agent == agent && s.committee() == Some(committee));
+        Ok((!bound).then_some(PENDING_CAP))
+    }
+
+    /// Log what the cap dropped at an intake.
+    pub(crate) fn note_capped(&self, agent: &SenatorName, committee: &CommitteeId, dropped: usize) {
+        if dropped > 0 {
+            tracing::warn!(
+                %agent,
+                %committee,
+                dropped,
+                "no session is bound; dropped the oldest waiting items (keeping {PENDING_CAP}); \
+                 the next push says so"
+            );
+        }
+    }
+
+    /// `PUT` `agent`'s `delivered` cursor on `committee` when it moved.
+    pub(crate) async fn report_cursor(&self, agent: &SenatorName, committee: &CommitteeId) {
+        let row = match self.store.cursor(agent, committee) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(%agent, %committee, "reading cursor: {e}");
+                return;
+            }
+        };
+        if row.delivered <= row.reported {
+            return;
+        }
+        match self
+            .api
+            .put_cursor(committee, api::CURSOR_DELIVERED, Some(agent), row.delivered)
+            .await
+        {
+            Ok(_) => {
+                if let Err(e) = self.store.mark_reported(agent, committee, row.delivered) {
+                    tracing::warn!(%agent, %committee, "recording cursor report: {e}");
+                }
+            }
+            Err(e) => tracing::debug!(%agent, %committee, "cursor report failed: {e}"),
+        }
+    }
+
+    /// `agent`'s heartbeat on `committee`: its own live sessions there and
+    /// its own delivered cursor.
+    pub(crate) async fn heartbeat(&self, agent: &SenatorName, committee: &CommitteeId) {
+        // Its own sessions only. Every stream of every agent beats once a
+        // minute, and each beat used to check every live session of every
+        // agent to count its own: streams times sessions. The sweep still
+        // checks them all.
+        let (sessions, cursor) = match (
+            self.checked_live_sessions_of(Some(agent)),
+            self.store.delivered_cursor(agent, committee),
+        ) {
+            (Ok(s), Ok(c)) => (
+                s.iter()
+                    .filter(|s| &s.agent == agent && s.committee() == Some(committee))
+                    .count(),
+                c,
+            ),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(%agent, %committee, "reading state for heartbeat: {e}");
+                return;
+            }
+        };
+        let beat = Heartbeat {
+            paused: false,
+            agent: agent.clone(),
+            sessions: u32::try_from(sessions).unwrap_or(u32::MAX),
+            cursor,
+            left: false,
+        };
+        if let Err(e) = self.api.heartbeat(committee, &beat).await {
+            tracing::debug!(%agent, %committee, "heartbeat failed: {e}");
+        }
+    }
+
+    /// Tell the server `agent` left `committee` here: no session of it is
+    /// bound there any more, so it is away from now on.
+    pub(crate) async fn leave(&self, agent: &SenatorName, committee: &CommitteeId) {
+        let cursor = match self.store.delivered_cursor(agent, committee) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(%agent, %committee, "reading the cursor to leave: {e}");
+                return;
+            }
+        };
+        // A paused seat is away on purpose: absent and paused at once.
+        let paused = self
+            .store
+            .paused(agent)
+            .ok()
+            .flatten()
+            .is_some_and(|p| &p.committee == committee);
+        let beat = Heartbeat {
+            paused,
+            agent: agent.clone(),
+            sessions: 0,
+            cursor,
+            left: true,
+        };
+        match self.api.heartbeat(committee, &beat).await {
+            Ok(()) => tracing::info!(%agent, %committee, "told the server the agent left"),
+            Err(e) => tracing::debug!(%agent, %committee, "telling the server the agent left: {e}"),
+        }
+    }
+}
