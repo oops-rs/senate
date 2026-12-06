@@ -4169,6 +4169,13 @@ fn require_host_operator() -> anyhow::Result<()> {
             {
                 // Bootstrapping before the daemon listens uses the local check above.
             }
+            Err(ipc::ClientError::Remote(ref err))
+                if err
+                    .message
+                    .contains("unknown variant `verify_host_operator`") =>
+            {
+                // Upgrading an older (<= 0.20.0) daemon falls back to the local process-tree check above.
+            }
             result => result?,
         }
         Ok(())
