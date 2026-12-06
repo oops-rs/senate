@@ -73,9 +73,9 @@ Use a short role alias for each coding session. Hosted sessions without an expli
 # Inside a coding session (or via MCP join): name this session reviewer
 senate senator alias reviewer
 
-# Rename an existing senator by its current alias or full senator ID
-senate alias reviewer docs
-senate alias <senator-id> docs --committee refund-v2
+# Name or rename a session from another terminal
+senate senator alias docs --session <session-id>
+senate senator alias docs --session <session-id> --committee refund-v2
 
 # List active senators by committee (add --all for inactive senators)
 senate senator list

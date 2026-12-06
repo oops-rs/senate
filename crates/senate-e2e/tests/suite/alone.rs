@@ -757,7 +757,7 @@ async fn what_the_agent_hands_back_stays_in_the_persons_inbox_until_they_act() {
     };
     let shown = |reply: &InboxReply, locale| person::render_inbox(reply, locale, ShowAll::Flag);
 
-    // `senate request claude - --committee …`
+    // `senate ask --work claude - --committee …`
     let sent = senate_bridge::speak::send(
         &socket,
         committee(),

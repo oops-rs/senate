@@ -63,7 +63,7 @@ def receive(fds, pattern):
 
 def samples(senate, root, env, count):
     with terminal([senate, "attach", "probe"], root, env) as attach, terminal(
-        [senate, "session", "watch", "--all"], root, env
+        [senate, "watch", "--all"], root, env
     ) as watch:
         receive([attach], re.compile(rb"\x1b\[c"))
         os.write(attach, b"\x1b[?62;22c")

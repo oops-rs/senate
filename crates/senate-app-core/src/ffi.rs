@@ -1333,10 +1333,9 @@ impl AppCore {
         self.senate_command(&["attach", &format!("--session={session_id}")])
     }
 
-    /// What to run to watch every hosted terminal side by side (`senate
-    /// session watch`).
+    /// What to run to watch every hosted terminal side by side (`senate watch`).
     pub fn watch_terminal(&self) -> TerminalCommand {
-        self.senate_command(&["session", "watch"])
+        self.senate_command(&["watch"])
     }
 }
 

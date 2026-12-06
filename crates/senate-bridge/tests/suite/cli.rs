@@ -1063,10 +1063,6 @@ fn retired_command_names_are_rejected_and_tell_rewrites_to_ask_note() {
         &["request", "claude", "hi"],
         &["alias", "claude", "rev"],
         &["codex-smoke", "--thread", "t"],
-        &["session", "start", "claude"],
-        &["session", "watch"],
-        &["setup", "update"],
-        &["thread", "close", "12"],
         &["committee", "--archived"],
     ] {
         let out = bridge(dir.path(), &dir.path().join("senate"))
@@ -1079,6 +1075,33 @@ fn retired_command_names_are_rejected_and_tell_rewrites_to_ask_note() {
             "retired/duplicate `{retired:?}` should fail, got stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    // One-release silent rewrites for deduplicated subcommands.
+    for (old, canonical) in [
+        (&["session", "watch"][..], &["watch"][..]),
+        (&["session", "start"], &["spawn"]),
+        (&["setup", "update"], &["update"]),
+        (&["thread", "close"], &["inbox", "close"]),
+        (&["committee", "memory", "search"], &["committee", "memory"]),
+    ] {
+        let old_out = bridge(dir.path(), &dir.path().join("senate"))
+            .args(old)
+            .arg("--help")
+            .output()
+            .unwrap();
+        let new_out = bridge(dir.path(), &dir.path().join("senate"))
+            .args(canonical)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(old_out.status.success(), "{old:?}: {old_out:?}");
+        assert_eq!(old_out.stdout, new_out.stdout, "{old:?}");
+        assert!(
+            old_out.stderr.is_empty(),
+            "{old:?} should rewrite silently, got stderr={}",
+            String::from_utf8_lossy(&old_out.stderr)
         );
     }
 

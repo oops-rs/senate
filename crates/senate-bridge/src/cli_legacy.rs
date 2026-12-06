@@ -15,6 +15,13 @@ const fn r(old: &'static [&'static str], new: &'static [&'static str]) -> Rename
 
 /// Longest first where one old name begins another.
 const MOVED: &[Rename] = &[
+    // One-release silent compatibility rewrites for deduplicated subcommands.
+    r(&["committee", "memory", "search"], &["committee", "memory"]),
+    r(&["memory", "search"], &["committee", "memory"]),
+    r(&["session", "watch"], &["watch"]),
+    r(&["session", "start"], &["spawn"]),
+    r(&["setup", "update"], &["update"]),
+    r(&["thread", "close"], &["inbox", "close"]),
     r(&["tell"], &["ask", "--note"]),
     r(&["committees"], &["committee"]),
     r(&["desk-worker"], &["desk", "worker"]),
@@ -39,7 +46,18 @@ const MOVED: &[Rename] = &[
 
 /// Says on stderr that `old` is now `new`.
 pub(super) fn point(old: &str, new: &str) {
-    if matches!(old, "where" | "leave" | "open") {
+    if matches!(
+        old,
+        "where"
+            | "leave"
+            | "open"
+            | "session watch"
+            | "session start"
+            | "setup update"
+            | "thread close"
+            | "committee memory search"
+            | "memory search"
+    ) {
         return;
     }
     let locale = super::cli_locale();
@@ -97,6 +115,42 @@ mod tests {
     }
 
     const CASES: &[(&str, &str, &str, &str)] = &[
+        (
+            "session watch --all",
+            "watch --all",
+            "session watch",
+            "watch",
+        ),
+        (
+            "session start claude",
+            "spawn claude",
+            "session start",
+            "spawn",
+        ),
+        (
+            "setup update --check",
+            "update --check",
+            "setup update",
+            "update",
+        ),
+        (
+            "thread close 12",
+            "inbox close 12",
+            "thread close",
+            "inbox close",
+        ),
+        (
+            "committee memory search storage --all-committees",
+            "committee memory storage --all-committees",
+            "committee memory search",
+            "committee memory",
+        ),
+        (
+            "memory search storage",
+            "committee memory storage",
+            "memory search",
+            "committee memory",
+        ),
         (
             "tell claude hello",
             "ask --note claude hello",
