@@ -989,6 +989,9 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             });
         }
     }
+    if let Some(line) = conference_footer(event, locale) {
+        return Some(line);
+    }
     match &event.kind {
         Kind::Question | Kind::Request => Some(match (sender, &event.kind, locale) {
             (Sender::Office, Kind::Question, Locale::Zh) => format!(
@@ -1120,6 +1123,39 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+fn conference_footer(event: &Event, locale: Locale) -> Option<String> {
+    let conf_id = event
+        .meta
+        .get(meta::CONFERENCE_ID)
+        .and_then(serde_json::Value::as_str)?;
+    if event.meta.contains_key(meta::CONFERENCE_INVITE) {
+        return Some(match locale {
+            Locale::Zh => format!(
+                "↳ 跨委员会会议邀请（{conf_id}）：用 mcp__senate__conference_rsvp(conference_id=\"{conf_id}\", action=\"attend\" 或 \"delegate\") 应邀，或用 mcp__senate__conference_read(conference_id=\"{conf_id}\") 查看详情。"
+            ),
+            Locale::En => format!(
+                "↳ Conference invitation ({conf_id}): respond with mcp__senate__conference_rsvp(conference_id=\"{conf_id}\", action=\"attend\" | \"delegate\"), or inspect with mcp__senate__conference_read(conference_id=\"{conf_id}\")."
+            ),
+        });
+    }
+    if event.kind == Kind::Note
+        && !event.meta.contains_key(meta::CONFERENCE_REPORT)
+        && !event.meta.contains_key(meta::CONFERENCE_DECISION)
+        && !event.meta.contains_key(meta::CONFERENCE_STATE)
+        && (event.body.starts_with("Sign-off overdue") || event.body.starts_with("签署逾期"))
+    {
+        return Some(match locale {
+            Locale::Zh => format!(
+                "↳ 会议签署请求（{conf_id}）：用 mcp__senate__conference_signoff(conference_id=\"{conf_id}\", status=\"approve\" | \"concern\" | \"abstain\") 记录席位意见，或用 mcp__senate__conference_read(conference_id=\"{conf_id}\") 查看详情。"
+            ),
+            Locale::En => format!(
+                "↳ Conference sign-off requested ({conf_id}): record your seat's position with mcp__senate__conference_signoff(conference_id=\"{conf_id}\", status=\"approve\" | \"concern\" | \"abstain\"), or inspect with mcp__senate__conference_read(conference_id=\"{conf_id}\")."
+            ),
+        });
+    }
+    None
 }
 
 fn refs_line(event: &Event) -> Option<String> {
@@ -2926,6 +2962,81 @@ pub fn local_zone(secs: i32) -> String {
     let sign = if secs < 0 { '-' } else { '+' };
     let minutes = secs.unsigned_abs() / 60;
     format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+#[cfg(test)]
+#[test]
+fn conference_invite_and_signoff_footers() {
+    let reader = Reader::new(
+        "senator::claude".parse().unwrap(),
+        People::default(),
+        BTreeSet::new(),
+    );
+    let mut invite = Event {
+        id: senate_core::EventId::new(),
+        seq: senate_core::Seq(10),
+        ts: chrono::Utc::now(),
+        committee: CommitteeId::new("payments").unwrap(),
+        kind: Kind::Note,
+        from: Address::Speaker,
+        to: vec![Address::senator(&"claude".parse().unwrap())],
+        thread: None,
+        on_behalf_of: None,
+        refs: None,
+        mirror: None,
+        source: None,
+        body: "Conference invited: API v2 (payments::chair) — senate://conference/conf-abc".into(),
+        meta: serde_json::Map::new(),
+    };
+    invite
+        .meta
+        .insert(meta::CONFERENCE_ID.into(), serde_json::json!("conf-abc"));
+    invite.meta.insert(
+        meta::CONFERENCE_INVITE.into(),
+        serde_json::json!({"conference_id": "conf-abc"}),
+    );
+
+    let en = footer(&invite, &reader, Locale::En).unwrap();
+    assert!(
+        en.starts_with("↳ Conference invitation (conf-abc):"),
+        "{en}"
+    );
+    assert!(en.contains("mcp__senate__conference_rsvp"), "{en}");
+    assert!(en.contains("mcp__senate__conference_read"), "{en}");
+
+    let zh = footer(&invite, &reader, Locale::Zh).unwrap();
+    assert!(zh.starts_with("↳ 跨委员会会议邀请（conf-abc）"), "{zh}");
+    assert!(zh.contains("mcp__senate__conference_rsvp"), "{zh}");
+
+    let mut overdue = invite.clone();
+    overdue.meta.remove(meta::CONFERENCE_INVITE);
+    overdue.body =
+        "Sign-off overdue · API v2 (payments::chair) — senate://conference/conf-abc".into();
+
+    let en_so = footer(&overdue, &reader, Locale::En).unwrap();
+    assert!(
+        en_so.starts_with("↳ Conference sign-off requested (conf-abc):"),
+        "{en_so}"
+    );
+    assert!(en_so.contains("mcp__senate__conference_signoff"), "{en_so}");
+
+    let zh_so = footer(&overdue, &reader, Locale::Zh).unwrap();
+    assert!(zh_so.starts_with("↳ 会议签署请求（conf-abc）"), "{zh_so}");
+    assert!(zh_so.contains("mcp__senate__conference_signoff"), "{zh_so}");
+
+    // Adjournment reports should NOT emit a sign-off footer.
+    let mut report = overdue.clone();
+    report
+        .meta
+        .insert(meta::CONFERENCE_REPORT.into(), serde_json::json!({}));
+    assert_eq!(footer(&report, &reader, Locale::En), None);
+
+    // Ordinary conference notes that merely mention "sign-off" / "签署" should NOT match.
+    let mut discussion = overdue.clone();
+    discussion.body = "We should discuss the sign-off criteria tomorrow.".into();
+    assert_eq!(footer(&discussion, &reader, Locale::En), None);
+    discussion.body = "明天讨论签署标准。".into();
+    assert_eq!(footer(&discussion, &reader, Locale::Zh), None);
 }
 
 #[cfg(test)]

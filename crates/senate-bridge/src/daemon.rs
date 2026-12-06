@@ -1443,12 +1443,25 @@ pub fn senate_words(senate: Option<&SenatePath>, locale: Locale) -> String {
     }
 }
 
-/// What a starting session reads first: its seat, role and tools.
+/// What a starting session reads first: its seat, role and capability card.
+#[cfg(test)]
 fn orientation(
     committee: &CommitteeId,
     agent: &SenatorName,
     senate: Option<&SenatePath>,
     chair: Option<&SenatorName>,
+    chat: bool,
+    locale: Locale,
+) -> String {
+    orientation_with_desk(committee, agent, senate, chair, None, chat, locale)
+}
+
+fn orientation_with_desk(
+    committee: &CommitteeId,
+    agent: &SenatorName,
+    senate: Option<&SenatePath>,
+    chair: Option<&SenatorName>,
+    desk: Option<crate::ipc::DeskRole>,
     chat: bool,
     locale: Locale,
 ) -> String {
@@ -1465,34 +1478,18 @@ fn orientation(
         "Teammates' agents and the Speaker"
     };
     let role = orientation_role(agent, chair, locale);
+    let roles = crate::capabilities::roles_for(chair == Some(agent), desk);
+    let card = crate::capabilities::session_start_card(&roles, locale);
     match locale {
         Locale::Zh => format!(
             "[senate] 这个会话已加入 {senate} 的委员会 `{committee}`，身份是 {me}。{role}\n\n\
-             {reach_zh}会以 `[senate · …]` 消息在这里找到你。工具：\
-             mcp__senate__join（可用 senator 参数为当前会话选择名称），mcp__senate__ask（问队友，也可用 <委员会>::chair 直接咨询同一 Senate 的其他委员会），mcp__senate__answer（在 thread 里回复），\
-             mcp__senate__catch_up（读你错过的），mcp__senate__search（搜索整个日志），mcp__senate__thread（读一个 thread 的全文），\
-             mcp__senate__post（给团队留言），mcp__senate__propose_decision（提议一个决定，由人确认），mcp__senate__duty（设置你在委员会的职责），\
-             mcp__senate__checkpoint（留交接记录：保持 .senate/PROGRESS.md、DECISIONS.md 和 \
-             OPEN.md 是最新的）。你的用户也能在终端里用 `senate ask`、`senate tell`、\
-             `senate reply` 以本人的身份对你们说话。你回答或转给你的用户的内容，会以桌面通知、`senate inbox` \
-             和实时的 `senate inbox --follow` 送到他们面前；转给他们的事项会一直留在他们那里，直到他们回复或接管，\
-             所以把你需要他们决定的写进 reason。"
+             {reach_zh}会以 `[senate · …]` 消息在这里找到你。你的用户也能在终端里用 `senate ask`、`senate tell`、`senate reply` 以本人身份对话。转给用户的事项会通过桌面通知和 `senate inbox` 送达并一直留在他们那里，直到他们回复或接管，所以把需要他们决定的写进 `reason`。\n\n\
+             {card}"
         ),
         Locale::En => format!(
             "[senate] This session is joined to the committee `{committee}` of {senate} as {me}. {role}\n\n\
-             {reach_en} reach you here as \
-             `[senate · …]` messages. Tools: mcp__senate__join (pass senator to name this session), \
-             mcp__senate__ask (ask a teammate or reach another chair in this Senate with <committee>::chair), \
-             mcp__senate__answer (reply in a thread), mcp__senate__catch_up (read what you \
-             missed), mcp__senate__search (search the whole log), mcp__senate__thread (read a \
-             thread in full), mcp__senate__post (leave a note \
-             for the team), mcp__senate__propose_decision (propose a decision for a person to \
-             confirm), mcp__senate__duty (set your duty on the committee), mcp__senate__checkpoint (leave a handover note: keep .senate/PROGRESS.md, \
-             DECISIONS.md and OPEN.md current). Your user can also speak to you in their own \
-             name from a terminal with `senate ask`, `senate tell` and `senate reply`. What you answer \
-             or escalate to your user reaches them as a desktop notification, in `senate inbox` and \
-             live in `senate inbox --follow`; an escalation stays with them until they reply or take the \
-             thread, so put what you need from them in its reason."
+             {reach_en} reach you here as `[senate · …]` messages. Your user can also speak to you in their own name from a terminal with `senate ask`, `senate tell` and `senate reply`. Escalations reach your user via desktop notification and `senate inbox` and stay with them until they reply or take the thread, so put what you need from them in `reason`.\n\n\
+             {card}"
         ),
     }
 }
@@ -1536,20 +1533,9 @@ fn owed_line(committee: &CommitteeId, roots: &[Seq], locale: Locale) -> Option<S
 
 fn orientation_role(agent: &SenatorName, chair: Option<&SenatorName>, locale: Locale) -> String {
     if chair == Some(agent) {
-        let tools = crate::mcp::CHAIR_TOOLS
-            .into_iter()
-            .chain([crate::mcp::SPAWN_TOOL])
-            .map(|name| format!("mcp__senate__{name}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         return match locale {
-            Locale::Zh => format!(
-                "你是本委员会的主席（chair），负责主持委员会。主席工具包括 {tools}。你接受一项交付的工作时，用 mcp__senate__status 把你发出的那个 thread 设为 `archived`。"
-            ),
-            Locale::En => format!(
-                "You are the chair of this committee and are in charge of it. Your chair tools are {tools}. \
-                 When you accept work you asked for, archive that thread with mcp__senate__status (state `archived`)."
-            ),
+            Locale::Zh => "你是本委员会的主席（chair），负责静默协调委员会事务；接受交付的工作后用 mcp__senate__status 将对应 thread 设为 `archived`，绝不绕过人工确认门禁。".to_owned(),
+            Locale::En => "You chair this committee. Orchestrate routine committee routing silently, archive accepted work with mcp__senate__status (state `archived`), and never bypass human consent gates.".to_owned(),
         };
     }
     let chair = match (locale, chair) {
@@ -5286,6 +5272,12 @@ impl Shared {
         reserved: usize,
     ) -> Result<(Option<String>, usize), IpcError> {
         let Some(committee) = session.committee().cloned() else {
+            if event == HookEvent::SessionStart {
+                return Ok((
+                    Some(crate::capabilities::unbound_session_hint(self.locale)),
+                    0,
+                ));
+            }
             return Ok((None, 0));
         };
         let sid = session.session_id.as_str();
@@ -5301,11 +5293,13 @@ impl Shared {
         let mut parts = Vec::new();
         let mut budget = HOOK_CONTEXT_MAX.saturating_sub(reserved);
         if event == HookEvent::SessionStart {
-            let line = orientation(
+            let desk = self.desk_role(agent);
+            let line = orientation_with_desk(
                 &committee,
                 agent,
                 self.senate_path().as_ref(),
                 chair,
+                desk,
                 brief.is_some_and(|b| !b.groups.is_empty()),
                 self.locale,
             );
@@ -8384,7 +8378,21 @@ async fn serve_connection(
                         (reply, false)
                     }
                     Ok(Request::CallerSession) => (wrap(shared.caller_session(session_peer)), false),
-                    Ok(Request::Whoami { session }) => (wrap(Box::pin(shared.whoami(session_peer, &session)).await), false),
+                    Ok(Request::Whoami { session }) => {
+                        let reply = Box::pin(shared.whoami(session_peer, &session))
+                            .await
+                            .map(|identity| {
+                                let capabilities = crate::capabilities::for_identity(
+                                    &identity,
+                                    shared.primary().locale,
+                                );
+                                crate::ipc::WhoamiReply {
+                                    identity,
+                                    capabilities,
+                                }
+                            });
+                        (wrap(reply), false)
+                    }
                     Ok(Request::Sessions) => {
                         let person = shared
                         .refuse_agent_caller(person_peer, "Read session transcript titles from your own terminal or the Senate app")
