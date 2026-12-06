@@ -539,7 +539,7 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::SetAlias { .. }
         | Request::RemoveAlias { .. }
         | Request::SetCommitteeSeat { .. } => {
-            "Aliases and seats set as the person are the person's to change: use the Senate MCP tools (`join`, `speaker_alias`, `speaker_unseat`) or ask the person to run the command from their own terminal"
+            "Aliases and seats set as the person are the person's to change: use the Senate MCP tools (`join`, `speaker(action=\"alias\")`, `speaker(action=\"unseat\")`) or ask the person to run the command from their own terminal"
         }
         Request::JointOpen { .. } | Request::JointDissolve { .. } => locale.pick(
             "请由 Speaker 本人确认联席授权。",
@@ -2307,7 +2307,7 @@ mod tests {
         assert_eq!(
             person_only(&chair(session.clone())),
             None,
-            "the desk's speaker_chair"
+            "the desk's speaker(action=\"chair\")"
         );
         for request in [
             Request::SetAlias {
@@ -2331,7 +2331,7 @@ mod tests {
             },
         ] {
             assert!(
-                person_only(&request).is_some_and(|g| g.contains("speaker_alias")),
+                person_only(&request).is_some_and(|g| g.contains("speaker(action=\"alias\")")),
                 "{request:?}"
             );
         }

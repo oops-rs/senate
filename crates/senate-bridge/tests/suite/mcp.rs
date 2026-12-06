@@ -689,19 +689,13 @@ async fn ask_answer_and_catch_up_end_to_end() {
         "card",
         "catch_up",
         "checkpoint",
-        "conference_adjourn",
-        "conference_convene",
-        "conference_escalate_overdue",
-        "conference_post",
-        "conference_read",
-        "conference_rsvp",
-        "conference_signoff",
+        "conference",
         "directory",
         "duty",
         "escalate",
         "inbox",
         "join",
-        "joint_list",
+        "joint",
         "launch_profiles",
         "memory_search",
         "parent_context",
@@ -1953,15 +1947,15 @@ async fn claude_role_changes_take_effect_without_relisting() {
     let mut claude = McpClient::start(h.socket(), selector("c1")).await;
     let listed = claude.tool_names().await;
     assert!(listed.iter().any(|tool| tool == "whoami"));
-    assert!(listed.iter().any(|tool| tool == "speaker_docket"));
+    assert!(listed.iter().any(|tool| tool == "speaker"));
     let wd = h.workdir("a", Some("refund-v2"));
     h.hook(HookKind::SessionStart, "c1", &wd, None)
         .await
         .unwrap();
-    assert!(claude.call("speaker_docket", json!({})).await.0);
+    assert!(claude.call("speaker", json!({"action": "docket"})).await.0);
     for (speaker, denied) in [("claude", false), ("codex", true)] {
         h.server.set_speaker(speaker);
-        let (err, text) = claude.call("speaker_docket", json!({})).await;
+        let (err, text) = claude.call("speaker", json!({"action": "docket"})).await;
         assert_eq!(err, denied, "{text}");
     }
 }
@@ -2012,7 +2006,7 @@ async fn a_codex_session_lists_every_role_tool_and_is_refused_by_role() {
     assert!(tools.iter().any(|t| t["name"] == "spawn"));
     assert!(!description("ask").starts_with("If you"));
 
-    let (err, text) = codex.call("chair_docket", json!({})).await;
+    let (err, text) = codex.call("chair", json!({"action": "docket"})).await;
     assert!(err);
     assert!(
         text.contains("the chair of `refund-v2` is [senator::claude]"),
@@ -2021,8 +2015,8 @@ async fn a_codex_session_lists_every_role_tool_and_is_refused_by_role() {
     assert!(text.contains("to reach the chair, ask `chair`"), "{text}");
     let (err, text) = codex
         .call(
-            "speaker_route",
-            json!({"committee": "refund-v2", "seq": 1, "to": "claude"}),
+            "speaker",
+            json!({"action": "route", "committee": "refund-v2", "seq": 1, "to": "claude"}),
         )
         .await;
     assert!(err);
@@ -2097,8 +2091,8 @@ async fn only_the_presiding_session_is_given_the_presiding_tools() {
     }
     let (err, text) = codex
         .call(
-            "speaker_route",
-            json!({"committee": "refund-v2", "seq": 1, "to": "claude"}),
+            "speaker",
+            json!({"action": "route", "committee": "refund-v2", "seq": 1, "to": "claude"}),
         )
         .await;
     assert!(err);
@@ -2238,7 +2232,7 @@ async fn antigravity_hooks_and_mcp_use_the_same_exact_root_session() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for tool in ["chair_docket", "speaker_docket", "spawn"] {
+    for tool in ["chair", "speaker", "spawn"] {
         assert!(names.contains(&tool), "{tool} in {names:?}");
     }
     let without_root = mcp
@@ -2575,7 +2569,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for required in ["speaker_docket", "speaker_forward", "spawn", "chair_docket"] {
+    for required in ["speaker", "open_committee", "spawn", "chair"] {
         assert!(
             explicit_names.contains(&required),
             "{required} missing from explicit codex runtime list: {explicit_names:?}"
@@ -2601,7 +2595,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
-    for expected in ["speaker_docket", "speaker_forward", "spawn", "chair_docket"] {
+    for expected in ["speaker", "open_committee", "spawn", "chair"] {
         assert!(
             ordinary_names.iter().any(|n| n == expected),
             "ordinary client missed {expected}: {ordinary_names:?}"
@@ -2625,13 +2619,13 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
-    for expected in ["speaker_docket", "speaker_forward", "spawn"] {
+    for expected in ["speaker", "open_committee", "spawn"] {
         assert!(
             sec_names.iter().any(|n| n == expected),
             "secretary non-Codex client missed {expected}: {sec_names:?}"
         );
     }
-    assert!(sec_names.iter().any(|n| n == "chair_docket"));
+    assert!(sec_names.iter().any(|n| n == "chair"));
 
     // Queue a cross-committee implementation request on `office` meant for
     // `other::chair` (mirroring office#101).
@@ -2663,13 +2657,13 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
     // Ordinary Codex agent is refused desk and restore calls on the shared server.
     for (tool, args, expected) in [
         (
-            "speaker_docket",
-            json!({}),
+            "speaker",
+            json!({"action": "docket"}),
             "does not work the Speaker's desk",
         ),
         (
-            "speaker_forward",
-            json!({"committee": "office", "seq": queued.seq.0}),
+            "speaker",
+            json!({"action": "forward", "committee": "office", "seq": queued.seq.0}),
             "does not work the Speaker's desk",
         ),
         (
@@ -2694,7 +2688,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
     let docket = codex
         .request(
             "tools/call",
-            call_as("sec-resumed", "speaker_docket", json!({})),
+            call_as("sec-resumed", "speaker", json!({"action": "docket"})),
         )
         .await;
     assert_ne!(docket["isError"], json!(true), "{docket}");
@@ -2709,8 +2703,8 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
             "tools/call",
             call_as(
                 "sec-resumed",
-                "speaker_forward",
-                json!({"committee": "office", "seq": queued.seq.0}),
+                "speaker",
+                json!({"action": "forward", "committee": "office", "seq": queued.seq.0}),
             ),
         )
         .await;
@@ -2775,7 +2769,7 @@ async fn codex_discover_exposes_desk_and_spawn_tools_for_secretary_and_refuses_o
     let fresh_docket = codex
         .request(
             "tools/call",
-            call_as("sec-fresh", "speaker_docket", json!({})),
+            call_as("sec-fresh", "speaker", json!({"action": "docket"})),
         )
         .await;
     assert_ne!(fresh_docket["isError"], json!(true), "{fresh_docket}");
@@ -3089,12 +3083,11 @@ async fn joint_proposal_from_current_chair_waits_on_speakers_docket() {
         .await;
     let session = h.store().session("joint-sender").unwrap().unwrap();
     let mut mcp = McpClient::start(h.socket(), selector("joint-sender")).await;
-    let args =
-        json!({"name":"review","committees":["refund-v2","other"],"reason":"Compare interfaces"});
+    let args = json!({"action":"propose","name":"review","committees":["refund-v2","other"],"reason":"Compare interfaces"});
     h.server.state.inner.lock().unwrap().chair = Some((path("another"), true));
-    assert!(mcp.call("joint_propose", args.clone()).await.0);
+    assert!(mcp.call("joint", args.clone()).await.0);
     h.server.state.inner.lock().unwrap().chair = Some((session.agent.clone(), true));
-    let (err, text) = mcp.call("joint_propose", args).await;
+    let (err, text) = mcp.call("joint", args).await;
     assert!(!err, "{text}");
     let event = h.server.last_event("refund-v2");
     assert_eq!(event.from, Address::senator(&session.agent));

@@ -990,7 +990,7 @@ fn mcp_binary_speaks_stdio_and_reports_a_missing_daemon() {
     let tools = rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
     // Discovery works even before registration or a daemon connection.
     let tools = tools["tools"].as_array().unwrap();
-    for name in ["whoami", "chair_docket", "speaker_docket", "spawn"] {
+    for name in ["whoami", "chair", "speaker", "spawn"] {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }
     assert!(tools.iter().any(|tool| tool["name"] == "card"));

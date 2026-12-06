@@ -67,25 +67,25 @@ pub fn not_presiding(agent: &SenatorName, desk: &[SenatorName], locale: Locale) 
     match (locale, desk.is_empty()) {
         (Locale::Zh, false) => format!(
             "{me} 不在 Speaker 的办公桌工作（既不是 agent 担任的 Speaker，也不是 Speaker 的 \
-             secretary），所以这个会话不能使用主持工具。主持工具（speaker_*）用来代表 Speaker \
+             secretary），所以这个会话不能使用主持工具。主持工具（speaker）用来代表 Speaker \
              办公室处理办公桌上的事项；现在在办公桌工作的是 {desk}。要找办公桌，用 ask 发给 \
              `speaker`。"
         ),
         (Locale::Zh, true) => format!(
             "{me} 不在 Speaker 的办公桌工作（既不是 agent 担任的 Speaker，也不是 Speaker 的 \
-             secretary），所以这个会话不能使用主持工具。主持工具（speaker_*）用来代表 Speaker \
+             secretary），所以这个会话不能使用主持工具。主持工具（speaker）用来代表 Speaker \
              办公室处理办公桌上的事项；要找办公桌，用 ask 发给 `speaker`。"
         ),
         (Locale::En, false) => format!(
             "{me} does not work the Speaker's desk (it is neither an agent Speaker nor one of the \
-             Speaker's secretaries), so this session cannot use the presiding tools. The presiding tools \
-             (speaker_*) act for the Speaker's office on what is on its desk; the desk is worked \
+             Speaker's secretaries), so this session cannot use the presiding tools. The presiding tool \
+             (`speaker`) acts for the Speaker's office on what is on its desk; the desk is worked \
              by {desk}. To reach the desk, ask `speaker`."
         ),
         (Locale::En, true) => format!(
             "{me} does not work the Speaker's desk (it is neither an agent Speaker nor one of the \
-             Speaker's secretaries), so this session cannot use the presiding tools. The presiding tools \
-             (speaker_*) act for the Speaker's office on what is on its desk. To reach the desk, \
+             Speaker's secretaries), so this session cannot use the presiding tools. The presiding tool \
+             (`speaker`) acts for the Speaker's office on what is on its desk. To reach the desk, \
              ask `speaker`."
         ),
     }
@@ -127,14 +127,14 @@ pub fn orientation_as(
     let tail = match locale {
         Locale::Zh => {
             " 别的委员会的 agent 发来、要去另一个委员会的消息（标有「原本发给」），用 \
-             mcp__senate__speaker_forward 转过去，或 mcp__senate__speaker_refuse 说明理由退回；\
-             mcp__senate__speaker_chair 可以指定委员会主席（chair）；你的用户要求时，mcp__senate__open_committee \
+             mcp__senate__speaker(action=\"forward\") 转过去，或 mcp__senate__speaker(action=\"refuse\") 说明理由退回；\
+             mcp__senate__speaker(action=\"chair\") 可以指定委员会主席（chair）；你的用户要求时，mcp__senate__open_committee \
              为一个项目开设委员会并启动它的主席。你代表 Speaker 办公室写的每件事都会记下是你做的。"
         }
         Locale::En => {
             " A message an agent meant for another committee (marked \"meant for\") is \
-             passed on with mcp__senate__speaker_forward or sent back with a reason with \
-             mcp__senate__speaker_refuse; mcp__senate__speaker_chair names a committee's chair; \
+             passed on with mcp__senate__speaker(action=\"forward\") or sent back with a reason with \
+             mcp__senate__speaker(action=\"refuse\"); mcp__senate__speaker(action=\"chair\") names a committee's chair; \
              at your user's request, mcp__senate__open_committee opens a committee for a project and \
              starts its chair. Everything you write for the Speaker's office records that you acted."
         }
@@ -161,10 +161,10 @@ pub fn orientation_as(
             };
             format!(
                 "[senate] {opening}；{who}。作为 Speaker 你要做的：\
-                 有人找某人的 agent 却没说哪一个时替他选定（mcp__senate__speaker_route），\
+                 有人找某人的 agent 却没说哪一个时替他选定（mcp__senate__speaker(action=\"route\")），\
                  某个 agent 不在时依据它自己的最新 checkpoint 代它回答，绝不转给它的兄弟 agent\
-                 （mcp__senate__speaker_cover），解决不了的交给人（mcp__senate__speaker_escalate）。\
-                 用 mcp__senate__speaker_docket 查看等你处理的事项和每个 agent 的在线状态、checkpoint、\
+                 （mcp__senate__speaker(action=\"cover\")），解决不了的交给人（mcp__senate__speaker(action=\"escalate\")）。\
+                 用 mcp__senate__speaker(action=\"docket\") 查看等你处理的事项和每个 agent 的在线状态、checkpoint、\
                  未结 thread。你用其他工具说的话仍以你自己的名义。{queue}{tail}"
             )
         }
@@ -193,10 +193,10 @@ pub fn orientation_as(
             format!(
                 "[senate] {opening}; {who}. As \
                  Speaker you pick which agent gets a message written to someone's agent without \
-                 saying which (mcp__senate__speaker_route), answer for an away agent from that \
+                 saying which (mcp__senate__speaker(action=\"route\")), answer for an away agent from that \
                  agent's own latest checkpoint and never reroute it to a sibling \
-                 (mcp__senate__speaker_cover), and put what you cannot settle to the person \
-                 (mcp__senate__speaker_escalate). mcp__senate__speaker_docket lists what awaits \
+                 (mcp__senate__speaker(action=\"cover\")), and put what you cannot settle to the person \
+                 (mcp__senate__speaker(action=\"escalate\")). mcp__senate__speaker(action=\"docket\") lists what awaits \
                  you, with each agent's presence, checkpoint and open threads. What you say with \
                  the other tools is still said in your own name. {queue}{tail}"
             )
@@ -210,7 +210,7 @@ pub fn nudge(new: usize, senate: Option<&SenatePath>, locale: Locale) -> String 
     match locale {
         Locale::Zh => format!(
             "[senate] 作为 {senate} 的 Speaker，有 {new} 件新事项等你处理：调用 \
-             mcp__senate__speaker_docket 查看。"
+             mcp__senate__speaker(action=\"docket\") 查看。"
         ),
         Locale::En => {
             let items = if new == 1 {
@@ -220,7 +220,7 @@ pub fn nudge(new: usize, senate: Option<&SenatePath>, locale: Locale) -> String 
             };
             format!(
                 "[senate] As Speaker of {senate}, {new} new {items} you: call \
-                 mcp__senate__speaker_docket."
+                 mcp__senate__speaker(action=\"docket\")."
             )
         }
     }
@@ -230,31 +230,31 @@ pub fn nudge(new: usize, senate: Option<&SenatePath>, locale: Locale) -> String 
 fn why_chair(item: &DocketItem, locale: Locale) -> String {
     match (&item.awaiting, locale) {
         (Awaiting::Pick { candidates, .. }, Locale::Zh) => format!(
-            "写给 {} 但没说哪一个 agent；候选：{}。用 chair_route 选一个，或 chair_escalate 交给 Speaker 的办公桌。",
+            "写给 {} 但没说哪一个 agent；候选：{}。用 chair(action=\"route\") 选一个，或 chair(action=\"escalate\") 交给 Speaker 的办公桌。",
             Address::any_agent().in_text(),
             mentions(candidates)
         ),
         (Awaiting::Pick { candidates, .. }, Locale::En) => format!(
-            "for {}, not saying which agent; candidates: {}. Pick one with chair_route, or put it \
-             to the Speaker's desk with chair_escalate.",
+            "for {}, not saying which agent; candidates: {}. Pick one with chair(action=\"route\"), or put it \
+             to the Speaker's desk with chair(action=\"escalate\").",
             Address::any_agent().in_text(),
             mentions(candidates)
         ),
         (Awaiting::Addressed, Locale::Zh) => {
-            "写给主席（chair）的。用 chair_route 交给一个成员，或 chair_escalate 交给 Speaker 的办公桌。"
+            "写给主席（chair）的。用 chair(action=\"route\") 交给一个成员，或 chair(action=\"escalate\") 交给 Speaker 的办公桌。"
                 .to_owned()
         }
         (Awaiting::Addressed, Locale::En) => "addressed to the chair. Hand it to a member with \
-             chair_route, or put it to the Speaker's desk with chair_escalate."
+             chair(action=\"route\"), or put it to the Speaker's desk with chair(action=\"escalate\")."
             .to_owned(),
         (Awaiting::Away { agents }, Locale::Zh) => format!(
-            "问 {} 的问题，对方不在、还没人回答。依据它自己的 checkpoint 用 chair_cover 代答，\
-             或 chair_escalate 交给 Speaker 的办公桌。",
+            "问 {} 的问题，对方不在、还没人回答。依据它自己的 checkpoint 用 chair(action=\"cover\") 代答，\
+             或 chair(action=\"escalate\") 交给 Speaker 的办公桌。",
             mentions(agents)
         ),
         (Awaiting::Away { agents }, Locale::En) => format!(
             "a question to {}, who is away, not answered yet. Answer for it from its own \
-             checkpoint with chair_cover, or put it to the Speaker's desk with chair_escalate.",
+             checkpoint with chair(action=\"cover\"), or put it to the Speaker's desk with chair(action=\"escalate\").",
             mentions(agents)
         ),
         (Awaiting::ChildOffline { child }, _) => child_offline(child, locale),
@@ -265,40 +265,40 @@ fn why(item: &DocketItem, locale: Locale) -> String {
     let intended = item.intended.is_some();
     match (&item.awaiting, locale) {
         (Awaiting::Pick { candidates, .. }, Locale::Zh) => format!(
-            "写给 {} 但没说哪一个 agent；候选：{}。用 speaker_route 选一个，或 speaker_escalate 问人。",
+            "写给 {} 但没说哪一个 agent；候选：{}。用 speaker(action=\"route\") 选一个，或 speaker(action=\"escalate\") 问人。",
             Address::any_agent().in_text(),
             mentions(candidates)
         ),
         (Awaiting::Pick { candidates, .. }, Locale::En) => format!(
-            "for {}, not saying which agent; candidates: {}. Pick one with speaker_route, or \
-             ask the person with speaker_escalate.",
+            "for {}, not saying which agent; candidates: {}. Pick one with speaker(action=\"route\"), or \
+             ask the person with speaker(action=\"escalate\").",
             Address::any_agent().in_text(),
             mentions(candidates)
         ),
         (Awaiting::Addressed, _) if intended => match locale {
             Locale::Zh => "一个 agent 要发去另一个委员会的消息（边界规则让它先到办公桌）。用 \
-                 speaker_forward 转过去，speaker_refuse 说明理由退回，或留给 Speaker。"
+                 speaker(action=\"forward\") 转过去，speaker(action=\"refuse\") 说明理由退回，或留给 Speaker。"
                 .to_owned(),
             Locale::En => "an agent's message meant for another committee (the boundary rule \
-                 put it on the desk). Pass it on with speaker_forward, send it back with a reason \
-                 with speaker_refuse, or leave it for the Speaker."
+                 put it on the desk). Pass it on with speaker(action=\"forward\"), send it back with a reason \
+                 with speaker(action=\"refuse\"), or leave it for the Speaker."
                 .to_owned(),
         },
         (Awaiting::Addressed, Locale::Zh) => {
-            "写给 Speaker 的。用 speaker_route 交给一个 agent，或 speaker_escalate 交给人。"
+            "写给 Speaker 的。用 speaker(action=\"route\") 交给一个 agent，或 speaker(action=\"escalate\") 交给人。"
                 .to_owned()
         }
         (Awaiting::Addressed, Locale::En) => "addressed to the Speaker. Hand it to an agent with \
-             speaker_route, or to the person with speaker_escalate."
+             speaker(action=\"route\"), or to the person with speaker(action=\"escalate\")."
             .to_owned(),
         (Awaiting::Away { agents }, Locale::Zh) => format!(
-            "问 {} 的问题，对方不在、还没人回答。依据它自己的 checkpoint 用 speaker_cover 代答，\
-             或 speaker_escalate 交给人。",
+            "问 {} 的问题，对方不在、还没人回答。依据它自己的 checkpoint 用 speaker(action=\"cover\") 代答，\
+             或 speaker(action=\"escalate\") 交给人。",
             mentions(agents)
         ),
         (Awaiting::Away { agents }, Locale::En) => format!(
             "a question to {}, who is away, not answered yet. Answer on its behalf from its own \
-             checkpoint with speaker_cover, or put it to the person with speaker_escalate.",
+             checkpoint with speaker(action=\"cover\"), or put it to the person with speaker(action=\"escalate\").",
             mentions(agents)
         ),
         (Awaiting::ChildOffline { child }, _) => child_offline(child, locale),
@@ -311,14 +311,14 @@ fn child_offline(child: &Name, locale: Locale) -> String {
     match locale {
         Locale::Zh => format!(
             "问子 Senate [{child}] 的问题，它目前离线，还没人说明。能从这里看到的内容（brief、\
-             检查点、它申报的席位）回答时用 speaker_cover 代答；否则用 speaker_hold 告诉提问者\
+             检查点、它申报的席位）回答时用 speaker(action=\"cover\") 代答；否则用 speaker(action=\"hold\") 告诉提问者\
              已保留。它重新连接后都会收到这个问题。"
         ),
         Locale::En => format!(
             "a question for the child Senate [{child}], which is offline, with nothing said of \
-             it yet. Answer on its behalf with speaker_cover when what this Senate sees (the \
+             it yet. Answer on its behalf with speaker(action=\"cover\") when what this Senate sees (the \
              brief, checkpoints, the seats it declared) answers it; otherwise tell the asker \
-             it is held with speaker_hold. It gets the question when it reconnects either way."
+             it is held with speaker(action=\"hold\"). It gets the question when it reconnects either way."
         ),
     }
 }
@@ -444,8 +444,8 @@ fn render_items(docket: &SenateDocket, chair: bool, locale: Locale, out: &mut St
             };
             if !chair && senate_core::worker::is_intake(event) {
                 out.push_str(locale.pick(
-                    "  Desk worker 收件：可用 speaker_route 的 target_committee 转交到其他委员会。\n",
-                    "  Desk-worker intake. Use speaker_route with target_committee to route it to another committee.\n",
+                    "  Desk worker 收件：可用 speaker(action=\"route\") 的 target_committee 转交到其他委员会。\n",
+                    "  Desk-worker intake. Use speaker(action=\"route\") with target_committee to route it to another committee.\n",
                 ));
             }
             out.push_str(&format!(
@@ -586,10 +586,10 @@ mod tests {
                 "Senate [acme/north-desk]",
                 "Speaker",
                 "Senate",
-                "mcp__senate__speaker_docket",
-                "mcp__senate__speaker_route",
-                "mcp__senate__speaker_cover",
-                "mcp__senate__speaker_escalate",
+                "mcp__senate__speaker(action=\"docket\")",
+                "mcp__senate__speaker(action=\"route\")",
+                "mcp__senate__speaker(action=\"cover\")",
+                "mcp__senate__speaker(action=\"escalate\")",
                 "2",
             ] {
                 assert!(text.contains(needle), "{needle} in {text}");

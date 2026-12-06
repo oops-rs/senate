@@ -376,7 +376,11 @@ async fn one_person_chains_claude_code_and_codex_under_a_presiding_agent() {
     candidates.sort();
     assert_eq!(candidates, [path("claude"), path("codex")]);
     let put = claude.wait_for("refund retry limit").await;
-    assert!(put.contains("chair_route"), "{put}");
+    assert!(
+        put.contains("mcp__senate__chair(action=\"docket\")"),
+        "{put}"
+    );
+    assert!(put.contains("action=\"route\""), "{put}");
     // Codex may not route it: it does not chair.
     let refused = desk
         .try_ipc::<Posted>(Request::ChairRoute {

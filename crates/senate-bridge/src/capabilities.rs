@@ -40,10 +40,13 @@ pub enum CapabilityMode {
     OfferOnFriction,
 }
 
-/// Declarative entry for one Senate MCP tool or workflow capability.
+/// Declarative entry for one Senate MCP tool or action-level capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapabilityEntry {
+    /// Human-readable capability name, e.g. `"ask"`, `"speaker(docket)"`, `"chair(route)"`.
     pub name: &'static str,
+    /// Backing MCP tool name exposed by `SenateMcp::tool_router()`, e.g. `"ask"`, `"speaker"`, `"chair"`.
+    pub tool: &'static str,
     pub roles: &'static [CapabilityRole],
     pub trigger_en: &'static str,
     pub trigger_zh: &'static str,
@@ -107,14 +110,15 @@ const CHAIR_AND_DESK: &[CapabilityRole] = &[
     CapabilityRole::Speaker,
 ];
 
-/// Single declarative table of every Senate MCP tool.
+/// Single declarative table of every Senate MCP tool and action-level mode.
 ///
 /// The CI drift test in `tests::every_mcp_tool_is_in_capability_table`
-/// verifies this table stays 1:1 with `SenateMcp::tool_router().list_all()`.
+/// verifies the unique `tool` set here stays 1:1 with `SenateMcp::tool_router().list_all()`.
 pub const CAPABILITIES: &[CapabilityEntry] = &[
     // --- Core Senator capabilities ---
     CapabilityEntry {
         name: "whoami",
+        tool: "whoami",
         roles: ALL_ROLES,
         trigger_en: "verify seat/role or refresh after promotion -> whoami",
         trigger_zh: "确认身份或角色变更后刷新能力 -> whoami",
@@ -124,6 +128,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "ask",
+        tool: "ask",
         roles: ALL_ROLES,
         trigger_en: "need input from a peer or another committee (`<c>::chair`) -> ask",
         trigger_zh: "向队友或跨委员会（`<c>::chair`）提问 -> ask",
@@ -133,6 +138,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "answer",
+        tool: "answer",
         roles: ALL_ROLES,
         trigger_en: "reply on a thread -> answer",
         trigger_zh: "在 thread 中回复 -> answer",
@@ -142,6 +148,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "status",
+        tool: "status",
         roles: ALL_ROLES,
         trigger_en: "report task progress or archive accepted work -> status",
         trigger_zh: "汇报任务进度或归档已验收工作 -> status",
@@ -151,6 +158,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "inbox",
+        tool: "inbox",
         roles: ALL_ROLES,
         trigger_en: "check threads waiting on you -> inbox",
         trigger_zh: "查看等待你处理的 thread -> inbox",
@@ -160,6 +168,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "catch_up",
+        tool: "catch_up",
         roles: ALL_ROLES,
         trigger_en: "read missed committee activity -> catch_up",
         trigger_zh: "补读错过的委员会动态 -> catch_up",
@@ -169,6 +178,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "thread",
+        tool: "thread",
         roles: ALL_ROLES,
         trigger_en: "read a full thread before replying -> thread",
         trigger_zh: "阅读完整 thread 上下文 -> thread",
@@ -178,6 +188,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "search",
+        tool: "search",
         roles: ALL_ROLES,
         trigger_en: "search historical committee messages -> search",
         trigger_zh: "搜索历史委员会记录 -> search",
@@ -187,6 +198,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "memory_search",
+        tool: "memory_search",
         roles: ALL_ROLES,
         trigger_en: "look up durable committee knowledge -> memory_search",
         trigger_zh: "检索委员会沉淀记忆 -> memory_search",
@@ -196,6 +208,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "directory",
+        tool: "directory",
         roles: ALL_ROLES,
         trigger_en: "find committees, chairs, or peers by duty -> directory",
         trigger_zh: "按职责查找委员会、主席或队友 -> directory",
@@ -205,6 +218,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "parent_context",
+        tool: "parent_context",
         roles: ALL_ROLES,
         trigger_en: "inspect parent-Senate context when serving an upper committee -> parent_context",
         trigger_zh: "查看上级 Senate 委员会上下文 -> parent_context",
@@ -214,6 +228,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "post",
+        tool: "post",
         roles: ALL_ROLES,
         trigger_en: "leave a concise note for the committee -> post",
         trigger_zh: "给委员会留简短同步说明 -> post",
@@ -223,6 +238,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "checkpoint",
+        tool: "checkpoint",
         roles: ALL_ROLES,
         trigger_en: "persist handover state (PROGRESS/DECISIONS/OPEN) -> checkpoint",
         trigger_zh: "更新交接状态（PROGRESS/DECISIONS/OPEN）-> checkpoint",
@@ -232,6 +248,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "duty",
+        tool: "duty",
         roles: ALL_ROLES,
         trigger_en: "declare your current ownership on the committee -> duty",
         trigger_zh: "声明当前委员会职责 -> duty",
@@ -241,6 +258,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "card",
+        tool: "card",
         roles: ALL_ROLES,
         trigger_en: "update seat or committee profile metadata -> card",
         trigger_zh: "更新席位或委员会名片元数据 -> card",
@@ -250,6 +268,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "join",
+        tool: "join",
         roles: ALL_ROLES,
         trigger_en: "switch committee or session alias temporarily -> join",
         trigger_zh: "临时切换委员会或会话名称 -> join",
@@ -259,6 +278,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "receipt",
+        tool: "receipt",
         roles: ALL_ROLES,
         trigger_en: "check local delivery state of a sent seq -> receipt",
         trigger_zh: "查看指定 seq 的本地投递状态 -> receipt",
@@ -268,6 +288,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "take",
+        tool: "take",
         roles: ALL_ROLES,
         trigger_en: "claim an open thread you are handling -> take",
         trigger_zh: "认领你正在处理的开放 thread -> take",
@@ -277,6 +298,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "terminal",
+        tool: "terminal",
         roles: ALL_ROLES,
         trigger_en: "drive an interactive CLI/REPL/TUI opened via `senate terminal open` -> terminal",
         trigger_zh: "操作由 `senate terminal open` 打开的交互终端 -> terminal",
@@ -286,6 +308,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "propose_decision",
+        tool: "propose_decision",
         roles: ALL_ROLES,
         trigger_en: "binding team decision needs human confirmation -> propose_decision",
         trigger_zh: "重要决策需人工确认 -> propose_decision",
@@ -295,6 +318,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "escalate",
+        tool: "escalate",
         roles: ALL_ROLES,
         trigger_en: "blocked or needs chair/human sign-off -> escalate",
         trigger_zh: "受阻或需主席/用户拍板 -> escalate",
@@ -304,6 +328,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "secretary",
+        tool: "secretary",
         roles: ALL_ROLES,
         trigger_en: "delegate away-coverage to a peer secretary -> secretary",
         trigger_zh: "为离线期间指派代理 secretary -> secretary",
@@ -313,6 +338,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "secretary_cover",
+        tool: "secretary_cover",
         roles: ALL_ROLES,
         trigger_en: "answer a question for an away principal strictly from its checkpoint -> secretary_cover",
         trigger_zh: "严格依据离线主体 checkpoint 代答问题 -> secretary_cover",
@@ -320,121 +346,134 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
-    // --- Joint mandates & Conferences ---
+    // --- Joint mandates & Conferences (per-action modes) ---
     CapabilityEntry {
-        name: "joint_list",
+        name: "joint(list)",
+        tool: "joint",
         roles: ALL_ROLES,
-        trigger_en: "check active cross-committee standing mandates -> joint_list",
-        trigger_zh: "查看生效中的跨委员会常设授权 -> joint_list",
+        trigger_en: "check active cross-committee standing mandates -> joint(action=\"list\")",
+        trigger_zh: "查看生效中的跨委员会常设授权 -> joint(action=\"list\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("joint"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "joint_propose",
+        name: "joint(propose)",
+        tool: "joint",
         roles: CHAIR_ONLY,
-        trigger_en: "repeated cross-committee execution needs a standing mandate -> joint_propose",
-        trigger_zh: "高频跨委员会协作需常设授权 -> joint_propose",
+        trigger_en: "repeated cross-committee execution needs a standing mandate -> joint(action=\"propose\")",
+        trigger_zh: "高频跨委员会协作需常设授权 -> joint(action=\"propose\")",
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("joint"),
         card_highlight: true,
     },
     CapabilityEntry {
-        name: "conference_convene",
+        name: "conference(convene)",
+        tool: "conference",
         roles: ALL_ROLES,
-        trigger_en: "multi-committee design review or sign-off needed -> conference_convene",
-        trigger_zh: "需多委员会异步评审或签署 -> conference_convene",
+        trigger_en: "multi-committee design review or sign-off needed -> conference(action=\"convene\")",
+        trigger_zh: "需多委员会异步评审或签署 -> conference(action=\"convene\")",
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("conferences"),
         card_highlight: true,
     },
     CapabilityEntry {
-        name: "conference_rsvp",
+        name: "conference(rsvp)",
+        tool: "conference",
         roles: ALL_ROLES,
-        trigger_en: "respond to a conference invite (attend/delegate) -> conference_rsvp",
-        trigger_zh: "响应会议邀请（出席或委派）-> conference_rsvp",
+        trigger_en: "respond to a conference invite (attend/delegate) -> conference(action=\"rsvp\")",
+        trigger_zh: "响应会议邀请（出席或委派）-> conference(action=\"rsvp\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("conferences"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "conference_signoff",
+        name: "conference(signoff)",
+        tool: "conference",
         roles: ALL_ROLES,
-        trigger_en: "record seat sign-off (approve/concern/abstain) -> conference_signoff",
-        trigger_zh: "记录席位签署意见（同意/保留/弃权）-> conference_signoff",
+        trigger_en: "record seat sign-off (approve/concern/abstain) -> conference(action=\"signoff\")",
+        trigger_zh: "记录席位签署意见（同意/保留/弃权）-> conference(action=\"signoff\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("conferences"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "conference_escalate_overdue",
+        name: "conference(escalate_overdue)",
+        tool: "conference",
         roles: ALL_ROLES,
-        trigger_en: "remind seats that missed conference sign-off SLA -> conference_escalate_overdue",
-        trigger_zh: "提醒逾期未签署的会议席位 -> conference_escalate_overdue",
+        trigger_en: "remind seats that missed conference sign-off SLA -> conference(action=\"escalate_overdue\")",
+        trigger_zh: "提醒逾期未签署的会议席位 -> conference(action=\"escalate_overdue\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("conferences"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "conference_post",
+        name: "conference(post)",
+        tool: "conference",
         roles: ALL_ROLES,
-        trigger_en: "post in an active conference room -> conference_post",
-        trigger_zh: "在活跃会议室发言 -> conference_post",
+        trigger_en: "post in an active conference room -> conference(action=\"post\")",
+        trigger_zh: "在活跃会议室发言 -> conference(action=\"post\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("conferences"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "conference_read",
+        name: "conference(read)",
+        tool: "conference",
         roles: ALL_ROLES,
-        trigger_en: "read conference room state, sign-offs, and messages -> conference_read",
-        trigger_zh: "读取会议室状态、签署表与记录 -> conference_read",
+        trigger_en: "read conference room state, sign-offs, and messages -> conference(action=\"read\")",
+        trigger_zh: "读取会议室状态、签署表与记录 -> conference(action=\"read\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("conferences"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "conference_adjourn",
+        name: "conference(adjourn)",
+        tool: "conference",
         roles: ALL_ROLES,
-        trigger_en: "close a conference and publish its report/decision -> conference_adjourn",
-        trigger_zh: "结束会议并发布纪要或决策 -> conference_adjourn",
+        trigger_en: "close a conference and publish its report/decision -> conference(action=\"adjourn\")",
+        trigger_zh: "结束会议并发布纪要或决策 -> conference(action=\"adjourn\")",
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("conferences"),
         card_highlight: false,
     },
-    // --- Chair capabilities ---
+    // --- Chair capabilities (per-action) ---
     CapabilityEntry {
-        name: "chair_docket",
+        name: "chair(docket)",
+        tool: "chair",
         roles: CHAIR_ONLY,
-        trigger_en: "triage unrouted committee items or absent-member questions -> chair_docket",
-        trigger_zh: "查看委员会待分派事项与离线成员问题 -> chair_docket",
+        trigger_en: "triage unrouted committee items or absent-member questions -> chair(action=\"docket\")",
+        trigger_zh: "查看委员会待分派事项与离线成员问题 -> chair(action=\"docket\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("chair"),
         card_highlight: true,
     },
     CapabilityEntry {
-        name: "chair_route",
+        name: "chair(route)",
+        tool: "chair",
         roles: CHAIR_ONLY,
-        trigger_en: "assign a chair_docket item to a committee member -> chair_route",
-        trigger_zh: "将 chair_docket 事项分派给委员 -> chair_route",
+        trigger_en: "assign a chair docket item to a committee member -> chair(action=\"route\")",
+        trigger_zh: "将主席待办事项分派给委员 -> chair(action=\"route\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("chair"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "chair_cover",
+        name: "chair(cover)",
+        tool: "chair",
         roles: CHAIR_ONLY,
-        trigger_en: "answer an absent member's question from its checkpoint -> chair_cover",
-        trigger_zh: "依据离线成员 checkpoint 代答问题 -> chair_cover",
+        trigger_en: "answer an absent member's question from its checkpoint -> chair(action=\"cover\")",
+        trigger_zh: "依据离线成员 checkpoint 代答问题 -> chair(action=\"cover\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("chair"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "chair_escalate",
+        name: "chair(escalate)",
+        tool: "chair",
         roles: CHAIR_ONLY,
-        trigger_en: "escalate an unsettled committee item to the Speaker's desk -> chair_escalate",
-        trigger_zh: "将委员会无法解决的事项上报 Speaker 办公桌 -> chair_escalate",
+        trigger_en: "escalate an unsettled committee item to the Speaker's desk -> chair(action=\"escalate\")",
+        trigger_zh: "将委员会无法解决的事项上报 Speaker 办公桌 -> chair(action=\"escalate\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("chair"),
         card_highlight: false,
@@ -442,6 +481,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     // --- Chair + Desk managed-agent capabilities ---
     CapabilityEntry {
         name: "launch_profiles",
+        tool: "launch_profiles",
         roles: CHAIR_AND_DESK,
         trigger_en: "inspect available runtime/model profiles before spawning -> launch_profiles",
         trigger_zh: "启动托管会话前查看可用配置 -> launch_profiles",
@@ -451,6 +491,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "spawn",
+        tool: "spawn",
         roles: CHAIR_AND_DESK,
         trigger_en: "user asks to spawn/restore/stop a hosted senator (supports isolated worktree) -> spawn",
         trigger_zh: "用户要求启动/恢复/停止托管席位（支持隔离 worktree）-> spawn",
@@ -458,9 +499,10 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         guide_topic: Some("worktree"),
         card_highlight: true,
     },
-    // --- Speaker's desk (Secretary & Speaker) capabilities ---
+    // --- Speaker's desk (Secretary & Speaker) capabilities (per-action modes) ---
     CapabilityEntry {
         name: "open_committee",
+        tool: "open_committee",
         roles: DESK_ROLES,
         trigger_en: "user asks to fan work into a new project committee + chair -> open_committee",
         trigger_zh: "用户要求为新项目开设委员会并启动主席 -> open_committee",
@@ -470,6 +512,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         name: "secretary_work",
+        tool: "secretary_work",
         roles: DESK_ROLES,
         trigger_en: "track multi-committee desk delegations -> secretary_work",
         trigger_zh: "跟踪多委员会办公桌任务清单 -> secretary_work",
@@ -478,100 +521,111 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         card_highlight: true,
     },
     CapabilityEntry {
-        name: "speaker_docket",
+        name: "speaker(docket)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "inspect items awaiting the Speaker's desk -> speaker_docket",
-        trigger_zh: "查看 Speaker 办公桌待办事项 -> speaker_docket",
+        trigger_en: "inspect items awaiting the Speaker's desk -> speaker(action=\"docket\")",
+        trigger_zh: "查看 Speaker 办公桌待办事项 -> speaker(action=\"docket\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("secretary"),
         card_highlight: true,
     },
     CapabilityEntry {
-        name: "speaker_route",
+        name: "speaker(route)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "route a docket item to a seat -> speaker_route",
-        trigger_zh: "将办公桌事项分派给席位 -> speaker_route",
+        trigger_en: "route a docket item to a seat -> speaker(action=\"route\")",
+        trigger_zh: "将办公桌事项分派给席位 -> speaker(action=\"route\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "speaker_cover",
+        name: "speaker(cover)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "answer a docket item for an away seat from its checkpoint -> speaker_cover",
-        trigger_zh: "依据 checkpoint 为离线席位代答 -> speaker_cover",
+        trigger_en: "answer a docket item for an away seat from its checkpoint -> speaker(action=\"cover\")",
+        trigger_zh: "依据 checkpoint 为离线席位代答 -> speaker(action=\"cover\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "speaker_hold",
+        name: "speaker(hold)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "hold a docket item pending more context -> speaker_hold",
-        trigger_zh: "暂挂待办事项等待补充信息 -> speaker_hold",
+        trigger_en: "hold a docket item pending more context -> speaker(action=\"hold\")",
+        trigger_zh: "暂挂待办事项等待补充信息 -> speaker(action=\"hold\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "speaker_escalate",
+        name: "speaker(escalate)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "surface a docket item to the human Speaker -> speaker_escalate",
-        trigger_zh: "将待办事项提交给人类 Speaker -> speaker_escalate",
+        trigger_en: "surface a docket item to the human Speaker -> speaker(action=\"escalate\")",
+        trigger_zh: "将待办事项提交给人类 Speaker -> speaker(action=\"escalate\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "speaker_forward",
+        name: "speaker(forward)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "forward a cross-committee item (with human-gated authorize if needed) -> speaker_forward",
-        trigger_zh: "转发跨委员会事项（执行授权需人工确认）-> speaker_forward",
+        trigger_en: "forward a cross-committee item (with human-gated authorize if needed) -> speaker(action=\"forward\")",
+        trigger_zh: "转发跨委员会事项（执行授权需人工确认）-> speaker(action=\"forward\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("federation"),
         card_highlight: true,
     },
     CapabilityEntry {
-        name: "speaker_authorize",
+        name: "speaker(authorize)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "authorize execution on an already-forwarded request at user's request -> speaker_authorize",
-        trigger_zh: "按用户要求为已转发请求授予执行许可 -> speaker_authorize",
+        trigger_en: "authorize execution on an already-forwarded request at user's request -> speaker(action=\"authorize\")",
+        trigger_zh: "按用户要求为已转发请求授予执行许可 -> speaker(action=\"authorize\")",
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("federation"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "speaker_refuse",
+        name: "speaker(refuse)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "return a cross-committee item that should not cross -> speaker_refuse",
-        trigger_zh: "退回不应跨委员会传递的事项 -> speaker_refuse",
+        trigger_en: "return a cross-committee item that should not cross -> speaker(action=\"refuse\")",
+        trigger_zh: "退回不应跨委员会传递的事项 -> speaker(action=\"refuse\")",
         mode: CapabilityMode::Silent,
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "speaker_chair",
+        name: "speaker(chair)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "appoint a senator as committee chair -> speaker_chair",
-        trigger_zh: "指定某位 senator 担任委员会主席 -> speaker_chair",
+        trigger_en: "appoint a senator as committee chair -> speaker(action=\"chair\")",
+        trigger_zh: "指定某位 senator 担任委员会主席 -> speaker(action=\"chair\")",
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("chair"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "speaker_alias",
+        name: "speaker(alias)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "assign a short role alias on a committee at user's request -> speaker_alias",
-        trigger_zh: "按用户要求为席位设置委员会别名 -> speaker_alias",
+        trigger_en: "assign a short role alias on a committee at user's request -> speaker(action=\"alias\")",
+        trigger_zh: "按用户要求为席位设置委员会别名 -> speaker(action=\"alias\")",
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
     CapabilityEntry {
-        name: "speaker_unseat",
+        name: "speaker(unseat)",
+        tool: "speaker",
         roles: DESK_ROLES,
-        trigger_en: "remove a senator's seat only on explicit user request -> speaker_unseat",
-        trigger_zh: "仅在用户明确要求时移除席位 -> speaker_unseat",
+        trigger_en: "remove a senator's seat only on explicit user request -> speaker(action=\"unseat\")",
+        trigger_zh: "仅在用户明确要求时移除席位 -> speaker(action=\"unseat\")",
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("secretary"),
         card_highlight: false,
@@ -612,7 +666,7 @@ Use `mcp__senate__spawn` with `action: \"spawn\"` and worktree parameters when a
 - Use `directory` to discover committees, chairs, aliases, and duties across this Senate (and parent/child seats).
 - Use `ask` with `to: [\"<committee>::chair\"]` for read-only cross-committee questions and design consultations.
 - Use `parent_context` when answering a question routed down from an upper Senate committee.
-- Cross-committee **execution requests** cross a security boundary: the Speaker's office forwards them with `speaker_forward` (and `authorize: true` or `speaker_authorize` only when the human authorizes execution, or under an active standing `joint` mandate).
+- Cross-committee **execution requests** cross a security boundary: the Speaker's office forwards them with `speaker(action=\"forward\")` (and `authorize: true` or `speaker(action=\"authorize\")` only when the human authorizes execution, or under an active standing `joint` mandate).
 - Never bypass execution authorization gates.
 ",
     },
@@ -626,11 +680,11 @@ Use `mcp__senate__spawn` with `action: \"spawn\"` and worktree parameters when a
 
 Conference rooms (`conf-<ulid>`) let multiple committees align and record formal sign-offs without synchronous meetings:
 
-1. **Convene**: `conference_convene` with `topic`, invited `seats` (`<committee>::chair` or `senator::<name>`), optional `linked_threads`, and `sla_secs` / `deadline`.
-2. **RSVP**: Invited seats respond via `conference_rsvp` with `action: \"attend\"` or `\"delegate\"` (with a scoped brief).
-3. **Discuss**: Use `conference_post` and `conference_read`.
-4. **Sign-off**: Record each seat's position with `conference_signoff` (`approve`, `concern` with note, or `abstain`). The convener can nudge overdue seats once with `conference_escalate_overdue`.
-5. **Adjourn**: `conference_adjourn` publishes the structured report (and optional `record_decision`) back to the origin committee and linked threads.
+1. **Convene**: `conference(action=\"convene\")` with `topic`, invited `seats` (`<committee>::chair` or `senator::<name>`), optional `linked_threads`, and `sla_secs` / `deadline`.
+2. **RSVP**: Invited seats respond via `conference(action=\"rsvp\")` with `id` and `response: \"attend\"` or `\"delegate\"` (with a scoped brief).
+3. **Discuss**: Use `conference(action=\"post\")` and `conference(action=\"read\")`.
+4. **Sign-off**: Record each seat's position with `conference(action=\"signoff\")` (`stance: \"approve\"`, `\"concern\"` with `note`, or `\"abstain\"`). The convener can nudge overdue seats once with `conference(action=\"escalate_overdue\")`.
+5. **Adjourn**: `conference(action=\"adjourn\")` publishes the structured report (and optional `record_decision`) back to the origin committee and linked threads.
 ",
     },
     GuideEntry {
@@ -641,8 +695,8 @@ Conference rooms (`conf-<ulid>`) let multiple committees align and record formal
         markdown: "\
 # Standing Cross-Committee Mandates (Joint)
 
-- Any senator can inspect active standing mandates covering its committee with `joint_list`.
-- When two or more committees repeatedly need cross-committee execution without per-request confirmation, a **committee chair** can propose a scoped, time-bounded mandate with `joint_propose` (naming its own committee, target committees, and reason).
+- Any senator can inspect active standing mandates covering its committee with `joint(action=\"list\")`.
+- When two or more committees repeatedly need cross-committee execution without per-request confirmation, a **committee chair** can propose a scoped, time-bounded mandate with `joint(action=\"propose\")` (naming its own committee, target committees, and reason).
 - Only a human operator can activate a proposed mandate; agents never self-activate.
 ",
     },
@@ -688,10 +742,10 @@ Conference rooms (`conf-<ulid>`) let multiple committees align and record formal
         markdown: "\
 # Committee Chair Playbook
 
-- **Triage**: Use `chair_docket` to see unrouted (`senator::*`), `chair`-addressed, and absent-member items along with member checkpoints.
-- **Route / Cover / Escalate**: Hand items to a member with `chair_route`; answer absent-member questions strictly from their checkpoint with `chair_cover`; send unresolved items up to the Speaker's desk with `chair_escalate`.
+- **Triage**: Use `chair(action=\"docket\")` to see unrouted (`senator::*`), `chair`-addressed, and absent-member items along with member checkpoints.
+- **Route / Cover / Escalate**: Hand items to a member with `chair(action=\"route\")`; answer absent-member questions strictly from their checkpoint with `chair(action=\"cover\")`; send unresolved items up to the Speaker's desk with `chair(action=\"escalate\")`.
 - **Close loops**: When you accept completed work on a thread you opened, archive it with `status(state=\"archived\")`.
-- **Members**: Spawn, restore, or stop members of your own committee via `spawn` (only at your user's/Speaker's request). Propose recurring cross-committee mandates with `joint_propose`.
+- **Members**: Spawn, restore, or stop members of your own committee via `spawn` (only at your user's/Speaker's request). Propose recurring cross-committee mandates with `joint(action=\"propose\")`.
 ",
     },
     GuideEntry {
@@ -704,8 +758,8 @@ Conference rooms (`conf-<ulid>`) let multiple committees align and record formal
 
 - **Authority**: Only act on committee creation, spawning, unseating, or execution authorization at the human Speaker's / user's request — never because another agent asked.
 - **Multi-project fan-out**: Open one committee per project with `open_committee` (giving its chair a self-contained `prompt`), track each with `secretary_work`, follow up via `ask(<committee>::chair)`, and report outcomes to the user.
-- **Desk triage**: Inspect `speaker_docket`, then `speaker_route`, `speaker_cover`, `speaker_hold`, `speaker_forward`, `speaker_refuse`, or `speaker_escalate`.
-- **Seat management**: `spawn` adds members, `speaker_chair` appoints chairs, `speaker_alias` names seats, `speaker_unseat` removes seats (only on explicit user request).
+- **Desk triage**: Inspect `speaker(action=\"docket\")`, then `speaker(action=\"route\" | \"cover\" | \"hold\" | \"forward\" | \"refuse\" | \"escalate\")`.
+- **Seat management**: `spawn` adds members, `speaker(action=\"chair\")` appoints chairs, `speaker(action=\"alias\")` names seats, `speaker(action=\"unseat\")` removes seats (only on explicit user request).
 - **Away coverage**: Use `secretary_cover` strictly from the away agent's checkpoint; never guess or perform requests.
 ",
     },
@@ -846,18 +900,21 @@ mod tests {
             .into_iter()
             .map(|t| t.name.into_owned())
             .collect();
-        let declared: BTreeSet<String> = CAPABILITIES.iter().map(|c| c.name.to_owned()).collect();
+        let declared_tools: BTreeSet<String> =
+            CAPABILITIES.iter().map(|c| c.tool.to_owned()).collect();
+        let declared_names: BTreeSet<String> =
+            CAPABILITIES.iter().map(|c| c.name.to_owned()).collect();
 
-        let missing: Vec<_> = exposed.difference(&declared).collect();
-        let extra: Vec<_> = declared.difference(&exposed).collect();
+        let missing: Vec<_> = exposed.difference(&declared_tools).collect();
+        let extra: Vec<_> = declared_tools.difference(&exposed).collect();
         assert!(
             missing.is_empty() && extra.is_empty(),
             "capabilities.rs drifted from SenateMcp::tool_router!\n  missing from CAPABILITIES: {missing:?}\n  extra in CAPABILITIES: {extra:?}"
         );
         assert_eq!(
-            declared.len(),
+            declared_names.len(),
             CAPABILITIES.len(),
-            "duplicate tool names in CAPABILITIES"
+            "duplicate capability names in CAPABILITIES"
         );
     }
 
@@ -915,24 +972,30 @@ mod tests {
         let secretary_en = session_start_card(&secretary_roles, Locale::En);
 
         // Role scoping: ordinary senator does not see chair or speaker desk tools.
-        assert!(!senator_en.contains("chair_docket"), "{senator_en}");
-        assert!(!senator_en.contains("speaker_docket"), "{senator_en}");
+        assert!(!senator_en.contains("chair(action="), "{senator_en}");
+        assert!(!senator_en.contains("speaker(action="), "{senator_en}");
         assert!(!senator_en.contains("open_committee"), "{senator_en}");
         assert!(
             !senator_en.contains("chat"),
             "must not mention chat: {senator_en}"
         );
 
-        // Chair sees chair_docket, joint_propose, spawn, but not speaker_docket.
-        assert!(chair_en.contains("chair_docket"), "{chair_en}");
-        assert!(chair_en.contains("joint_propose"), "{chair_en}");
+        // Chair sees chair(action="docket"), joint(action="propose"), spawn, but not speaker(action="docket").
+        assert!(chair_en.contains("chair(action=\"docket\")"), "{chair_en}");
+        assert!(chair_en.contains("joint(action=\"propose\")"), "{chair_en}");
         assert!(chair_en.contains("spawn"), "{chair_en}");
-        assert!(!chair_en.contains("speaker_docket"), "{chair_en}");
+        assert!(!chair_en.contains("speaker(action="), "{chair_en}");
 
-        // Secretary sees open_committee, speaker_docket, speaker_forward, secretary_work.
+        // Secretary sees open_committee, speaker(action="docket"), speaker(action="forward"), secretary_work.
         assert!(secretary_en.contains("open_committee"), "{secretary_en}");
-        assert!(secretary_en.contains("speaker_docket"), "{secretary_en}");
-        assert!(secretary_en.contains("speaker_forward"), "{secretary_en}");
+        assert!(
+            secretary_en.contains("speaker(action=\"docket\")"),
+            "{secretary_en}"
+        );
+        assert!(
+            secretary_en.contains("speaker(action=\"forward\")"),
+            "{secretary_en}"
+        );
         assert!(secretary_en.contains("secretary_work"), "{secretary_en}");
 
         // Compact token budget check (~150-220 tokens; ~1 word ~= 1.3 tokens -> <= 230 words).
@@ -956,16 +1019,33 @@ mod tests {
             "{senator_zh}"
         );
 
-        // Downstream-gated tools must be Silent so agents do not hesitate and stall.
+        // Downstream-gated tools/actions must be Silent so agents do not hesitate and stall.
         for tool in [
             "escalate",
             "propose_decision",
-            "speaker_forward",
-            "chair_escalate",
-            "speaker_escalate",
+            "speaker(forward)",
+            "chair(escalate)",
+            "speaker(escalate)",
+            "speaker(docket)",
+            "speaker(route)",
         ] {
             let entry = CAPABILITIES.iter().find(|c| c.name == tool).unwrap();
             assert_eq!(entry.mode, CapabilityMode::Silent, "{tool} must be Silent");
+        }
+        // Per-action human-gated modes stay OfferOnFriction inside consolidated tools.
+        for tool in [
+            "speaker(alias)",
+            "speaker(unseat)",
+            "speaker(chair)",
+            "speaker(authorize)",
+            "joint(propose)",
+        ] {
+            let entry = CAPABILITIES.iter().find(|c| c.name == tool).unwrap();
+            assert_eq!(
+                entry.mode,
+                CapabilityMode::OfferOnFriction,
+                "{tool} must be OfferOnFriction"
+            );
         }
     }
 
