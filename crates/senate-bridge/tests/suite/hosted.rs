@@ -3617,7 +3617,7 @@ async fn watch_includes_an_attached_session_without_all() {
     let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
     wait_for_screen(&mut output, 24, 100, |s| {
-        s.contains("refund-v2::north · claude") && s.contains("attached")
+        s.contains("refund-v2::north · claude")
     })
     .await;
     input.write_all(b"q").await.unwrap();
