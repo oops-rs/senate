@@ -1,0 +1,2010 @@
+//! `senate spawn` and `senate session` subcommands.
+
+use super::*;
+
+#[derive(clap::Args)]
+pub(super) struct SpawnArgs {
+    #[arg(long, help = cli_help::locale().pick("为会话创建隔离的 Git 工作树。", "Create an isolated Git worktree for the session."))]
+    worktree: Option<String>,
+    #[arg(long, requires = "worktree", add = ArgValueCandidates::new(completion::base_refs), help = cli_help::locale().pick("新分支的起点（默认 HEAD）。", "Starting ref for the new branch (default HEAD)."))]
+    base: Option<String>,
+    #[arg(long, requires = "worktree", help = cli_help::locale().pick("工作树使用的分支（默认 feat/<name>）。", "Worktree branch (default feat/<name>)."))]
+    branch: Option<String>,
+    /// Reuse a spawn attempt UUIDv7 with the same arguments, within seven days.
+    #[arg(long)]
+    attempt_id: Option<String>,
+    /// The coding agent to start. Must agree with --profile if both are given.
+    #[arg(value_enum)]
+    runtime: Option<HostedRuntime>,
+    /// Use a named launch profile from this machine. See `senate session profiles`.
+    #[arg(long, add = ArgValueCandidates::new(completion::profiles))]
+    profile: Option<String>,
+    /// The committee to seat it on (default: the one bound at --dir,
+    /// else the one `senate committee where` shows for this directory).
+    #[arg(long, add = ArgValueCandidates::new(completion::committees))]
+    committee: Option<CommitteeId>,
+    /// A role name such as reviewer. Defaults to the profile name or a runtime name and counter.
+    #[arg(long)]
+    alias: Option<SenatorName>,
+    /// One-line duty for the new senator on the committee (shown in the brief and used by the Speaker to route questions).
+    #[arg(long)]
+    duty: Option<String>,
+    /// Appoint the new senator as the committee chair.
+    #[arg(long, conflicts_with = "secretary")]
+    chair: bool,
+    /// Appoint the new senator as a secretary of the Speaker’s desk.
+    #[arg(long)]
+    secretary: bool,
+    /// The directory where the coding session will run.
+    #[arg(long, default_value = ".")]
+    dir: PathBuf,
+    /// A first instruction for the new senator, sent once it is seated
+    /// as an ordinary Senate request from you. It is never typed into
+    /// the terminal.
+    #[arg(long, conflicts_with = "prompt_file")]
+    prompt: Option<String>,
+    /// Like --prompt, read from a file.
+    #[arg(long, value_name = "PATH")]
+    prompt_file: Option<PathBuf>,
+    /// Attach to the new terminal after it is ready. Requires a TTY.
+    #[arg(short = 'a', long)]
+    attach: bool,
+    #[command(flatten)]
+    model: ModelArgs,
+    #[command(flatten)]
+    acp: AcpArgs,
+}
+
+/// The runtime's own model, effort and speed for a hosted session. Omitted
+/// choices leave the runtime's settings in control.
+#[derive(Args)]
+pub(super) struct ModelArgs {
+    /// A model ID or family (e.g. astra). Claude Code resolves its own aliases.
+    #[arg(long, add = ArgValueCandidates::new(completion::models))]
+    model: Option<String>,
+    /// Reasoning effort. Codex: low, medium, high, xhigh.
+    /// Claude Code and agy also accept max.
+    #[arg(long, add = ArgValueCandidates::new(completion::efforts))]
+    effort: Option<String>,
+    /// Codex only: its service tier, e.g. fast, ultrafast, flex, or default
+    /// for standard speed. Codex judges the value.
+    #[arg(long, add = ArgValueCandidates::new(completion::speeds))]
+    speed: Option<String>,
+}
+
+/// How to start an ACP agent (`senate session acp`, `senate spawn acp`).
+#[derive(Args, Debug, Default)]
+pub(super) struct AcpArgs {
+    /// ACP only: a known agent by name (agy, opencode, gemini, goose, pi).
+    #[arg(long, value_name = "NAME", conflicts_with = "command", add = ArgValueCandidates::new(completion::acp_agents))]
+    agent: Option<String>,
+    /// ACP only: what the agent may do without asking: ask (default),
+    /// auto_edits, allow_all or read_only.
+    #[arg(long, value_name = "MODE", add = ArgValueCandidates::new(completion::permission_modes))]
+    permission_mode: Option<senate_acp::PermissionMode>,
+    /// ACP only: allow Senate's own MCP tools without asking.
+    #[arg(long)]
+    trust_senate_tools: bool,
+    /// ACP only: the agent's command and arguments, after --.
+    #[arg(last = true, num_args = 1.., value_name = "COMMAND")]
+    command: Vec<String>,
+}
+
+impl From<AcpArgs> for crate::ipc::AcpLaunch {
+    fn from(args: AcpArgs) -> Self {
+        Self {
+            command: args.command,
+            agent: args.agent,
+            permission_mode: args.permission_mode,
+            trust_senate_tools: args.trust_senate_tools,
+        }
+    }
+}
+
+impl From<ModelArgs> for crate::ipc::HostedModel {
+    fn from(args: ModelArgs) -> Self {
+        Self::new(args.model, args.effort, args.speed)
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum SessionCmd {
+    /// List this machine's named launch profiles and when to use them.
+    Profiles,
+    /// Start fresh: remove what ended sessions left behind, in one go.
+    ///
+    /// For every senator that is dead it removes the seat on each
+    /// committee, frees its aliases there (so they can be given again),
+    /// drops the messages queued for it, and forgets its session record.
+    /// It archives the open threads nobody is left to act on: a permission
+    /// notice whose session ended, a question to senators who are all
+    /// gone, a thread whose asker and addressees are all gone, and with
+    /// --older-than any thread in which nothing was said for that long.
+    ///
+    /// A senator is dead when it is a coding session's own identity that
+    /// you run, none of its sessions is live or paused anywhere, no
+    /// terminal of it runs, and its last activity is older than
+    /// --ended-for. A person, the Speaker and a named agent never are; a
+    /// dead chair or secretary is listed and removed only with
+    /// --include-roles.
+    ///
+    /// Nothing is deleted from the log. Removing a seat, freeing an alias
+    /// and archiving a thread are events and registry changes the server
+    /// records, each the same one `senate senator unseat`, `senate senator
+    /// unalias` and an archive make, so everything said stays readable and
+    /// searchable, and the server refuses what you may not do. A forgotten
+    /// session stays in `senate session history`, `session show` and
+    /// search whenever it has a transcript; it is no longer listed, attached to or
+    /// restored as it stands (`senate senator seat <id> --committee <c>`,
+    /// then `senate session restore <id>`, brings one back). It never
+    /// stops a running session, touches a running terminal or removes a
+    /// committee.
+    ///
+    /// On a terminal it shows the plan and asks once; applying takes one
+    /// authentication for the whole run. What changed between the plan
+    /// and its approval is left alone, and anything that fails is listed:
+    /// running it again finishes the rest. `senate setup clean` is the
+    /// other half: saved branch copies and records that expired on this
+    /// machine.
+    #[command(after_help = "Examples:
+  senate session cleanup --dry-run             What it would do, by committee
+  senate session cleanup                       Show the plan, ask once, apply
+  senate session cleanup --committee api-test  One committee only
+  senate session cleanup --older-than 2d       Archive threads quiet for 2 days
+  senate session cleanup --keep nous::main     Leave that senator as it is
+  senate session cleanup --ended-for 0s --include-roles
+                                       Every dead senator, chairs too")]
+    Cleanup(cli_cleanup::Cleanup),
+    /// Run an Agent Client Protocol agent here as a Senate session.
+    ///
+    /// Opens an inline terminal UI: replies stream into the terminal's own
+    /// scrollback, permission requests are answered in place (or from
+    /// `senate session approve` and the app), and Senate's messages arrive
+    /// between turns. Without a command, runs the named --agent or the
+    /// first known ACP agent on PATH. `senate spawn acp` hosts one instead.
+    #[command(after_help = "Examples:
+  senate session acp                     The first known ACP agent on PATH
+  senate session acp --agent opencode    A known agent (see --list-agents)
+  senate session acp -- agy acp          Any ACP agent's command
+  senate session acp --permission-mode auto_edits -- gemini --experimental-acp")]
+    Acp {
+        #[command(flatten)]
+        launch: AcpArgs,
+        /// List the known ACP agents and whether each is on PATH.
+        #[arg(long)]
+        list_agents: bool,
+        /// The session key a terminal host passes (internal).
+        #[arg(long, hide = true)]
+        session: Option<String>,
+        /// Reopen the recorded session (internal, with --session).
+        #[arg(long, hide = true, requires = "session")]
+        resume: bool,
+    },
+    /// Reauthorize a privileged native seat for its current verified process.
+    Authorize {
+        /// The native session ID awaiting reauthorization.
+        session_id: String,
+    },
+    /// Repair two agy conversation records for one hosted terminal.
+    Rebind {
+        /// The original senator by name or role, or the terminal's host ID.
+        #[arg(add = ArgValueCandidates::new(completion::sessions))]
+        host: String,
+        /// The live senator that should own this terminal, by name or role.
+        #[arg(long, add = ArgValueCandidates::new(completion::sessions))]
+        to: String,
+    },
+    /// List past sessions or search their conversations.
+    History {
+        /// Restrict history to this committee.
+        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
+        committee: Option<CommitteeId>,
+        /// Search conversation text, commands and paths.
+        #[arg(long)]
+        search: Option<String>,
+    },
+    /// Read a past conversation.
+    Show {
+        /// Session ID, name, alias or role (chair, committee::chair, secretary, speaker).
+        #[arg(add = ArgValueCandidates::new(completion::history))]
+        session: String,
+    },
+    /// List this machine's hosted sessions.
+    ///
+    /// Each session's name (`committee::alias`, else its senator),
+    /// committee, runtime, model, state, uptime, who is at its terminal,
+    /// and directory.
+    List {
+        /// List hosted sessions on this paired machine.
+        #[arg(long, conflicts_with = "all_machines", add = ArgValueCandidates::new(remote_cli::complete_machines))]
+        machine: Option<Name>,
+        /// List this machine and every paired machine.
+        #[arg(long)]
+        all_machines: bool,
+        /// Include stopped hosted sessions.
+        #[arg(long)]
+        all: bool,
+    },
+    /// End hosted sessions' terminals (`senate session restore` reopens one).
+    ///
+    /// Each TUI is asked to end, then killed. A session someone typed into
+    /// in the last 5 minutes is skipped unless --force.
+    #[command(after_help = "Examples:
+  senate session stop reviewer       Stop one, by alias or committee::alias
+  senate session stop --idle         Stop each one nobody is attached to
+  senate session stop --all --force  Stop all, even if typed into lately")]
+    Stop {
+        /// Sessions by name, alias or role (chair, committee::chair, secretary, speaker).
+        #[arg(required_unless_present_any = ["idle", "all"], add = ArgValueCandidates::new(completion::sessions))]
+        names: Vec<String>,
+        /// Every running session nobody is attached to.
+        #[arg(long, conflicts_with_all = ["names", "all"])]
+        idle: bool,
+        /// Every running session.
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+        #[arg(long, help = cli_help::locale().pick("移除干净且已合并的托管工作树（--force 可丢弃修改）。", "Remove a clean, merged managed worktree (--force discards changes)."))]
+        cleanup_worktree: bool,
+        /// Stop even a session typed into in the last 5 minutes, or with a
+        /// viewer attending it.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Make the terminal a hosted session is attached in ring and flash its
+    /// title, to find the panel that holds it.
+    ///
+    /// Only that terminal's title and bell are touched, for a few seconds;
+    /// nothing reaches the agent's screen or input. A refused `senate
+    /// attach` does the same.
+    #[command(after_help = "Examples:
+  senate session find senate::main    Which panel holds it?")]
+    Find {
+        /// The senator's alias (`committee::alias` for one on one
+        /// committee) or primary name.
+        #[arg(add = ArgValueCandidates::new(completion::hosted_names))]
+        senator: AliasName,
+    },
+    /// Answer the permission prompt waiting in a hosted session's terminal,
+    /// without attaching.
+    ///
+    /// Answered as you would in the terminal: Codex through its
+    /// app-server, Claude Code by choosing the option of its permission
+    /// dialog. A prompt Senate only saw on the screen is not answered this
+    /// way: attach to it. The answer is noted in the committee log. Refused
+    /// from inside a coding session (an agent cannot approve prompts).
+    #[command(after_help = "Examples:
+  senate session approve reviewer            Allow it once
+  senate session approve reviewer --always   Allow it for the session
+  senate session approve reviewer --deny     Refuse it
+  senate session approve --once              The only prompt waiting")]
+    Approve {
+        /// Name, alias or role (chair, committee::chair, secretary, speaker).
+        /// Without one, answer the only session with a prompt waiting. Give
+        /// --once, --always or --deny, and the command prints the prompt first.
+        #[arg(add = ArgValueCandidates::new(completion::sessions))]
+        senator: Option<String>,
+        /// Allow it this once (the default).
+        #[arg(long, conflicts_with_all = ["always", "deny"])]
+        once: bool,
+        /// Allow it, and stop asking for the same thing this session.
+        #[arg(long, conflicts_with = "deny")]
+        always: bool,
+        /// Refuse it.
+        #[arg(long)]
+        deny: bool,
+    },
+    /// Pause hosted sessions, to resume them later where they were.
+    ///
+    /// Each is sent a Senate note asking it to finish its current step and
+    /// write a checkpoint. The pause waits up to 90 s for the checkpoint
+    /// (--timeout changes that), or until the session has been quiet for
+    /// 10 s after writing it. Then its terminal is stopped as `session
+    /// stop` stops one, and it is recorded paused: its presence shows
+    /// paused, and what is sent to it waits. A session someone typed into
+    /// in the last 5 minutes is skipped unless --force. With no name and
+    /// no --all or --committee, choose one from a list (in a terminal).
+    #[command(after_help = "Examples:
+  senate session pause reviewer          Pause one, by alias or committee::alias
+  senate session pause --committee refund-v2
+  senate session pause --all --dry-run   Show what would be paused
+  senate session pause --all --timeout 30")]
+    Pause {
+        #[command(flatten)]
+        which: PauseSelection,
+        /// Pause even a session typed into in the last 5 minutes, or with a
+        /// viewer attending it.
+        #[arg(long)]
+        force: bool,
+        /// List what would be paused, and pause nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for each session's checkpoint (default 90).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+    },
+    /// Checkpoint, stop, and restart the same hosted sessions.
+    Restart {
+        /// Running sessions by name, alias, or role.
+        #[arg(required_unless_present = "all_outdated", add = ArgValueCandidates::new(completion::sessions))]
+        names: Vec<String>,
+        /// Select every running host that needs a protocol upgrade.
+        #[arg(long, conflicts_with = "names")]
+        all_outdated: bool,
+        /// Restart despite recent typing or an active or unknown turn.
+        #[arg(long)]
+        force: bool,
+        /// Show the selection and activity checks without restarting.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Resume paused hosted sessions in the same conversation.
+    ///
+    /// Each session recorded paused is restored as `session restore` does,
+    /// then sent a note pointing at its last checkpoint. A session stopped
+    /// on purpose is not paused, and is not resumed. With no name and no
+    /// --all or --committee, choose one from a list (in a terminal).
+    #[command(after_help = "Examples:
+  senate session resume reviewer
+  senate session resume --all")]
+    Resume {
+        #[command(flatten)]
+        which: PauseSelection,
+        /// List what would be resumed, and resume nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Resume a stopped hosted senator in the background.
+    ///
+    /// The recorded session reopens in a detached Senate-owned terminal. A
+    /// hosted Claude session with no saved conversation opens with its
+    /// original ID.
+    Restore {
+        /// Name, alias or role (chair, committee::chair, secretary, speaker).
+        #[arg(add = ArgValueCandidates::new(completion::sessions))]
+        senator: String,
+        /// Attach to the new terminal after it is ready. Requires a TTY.
+        #[arg(short = 'a', long)]
+        attach: bool,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
+    /// Start a fresh hosted session in a senator's place and hand it the
+    /// seat.
+    ///
+    /// The new session has the same runtime, directory and committee. Once
+    /// it is seated and connected it takes the old seat's alias on the
+    /// committee, its duty, its place among the desk workers, the chair if
+    /// the old seat held it, and its open questions and requests (each
+    /// handed over in its own thread); then the old session is stopped and
+    /// unseated. Each step is reported. If one fails, the command says
+    /// where; run it again to resume from there. If starting the new session
+    /// fails, nothing is handed over.
+    #[command(after_help = "Examples:
+  senate session replace reviewer
+  senate session replace reviewer --prompt 'Pick up the gateway review'
+  senate session replace refund-v2::reviewer --model opus --effort high")]
+    Replace {
+        /// Name, alias or role (chair, committee::chair, secretary, speaker).
+        #[arg(add = ArgValueCandidates::new(completion::sessions))]
+        senator: String,
+        /// A first instruction for the new session, sent once the seat is
+        /// handed over, as an ordinary Senate request from you.
+        #[arg(long, conflicts_with = "prompt_file")]
+        prompt: Option<String>,
+        /// Like --prompt, read from a file.
+        #[arg(long, value_name = "PATH")]
+        prompt_file: Option<PathBuf>,
+        /// Each given replaces the old session's for the new one.
+        /// Attach to the new terminal after it is ready. Requires a TTY.
+        #[arg(short = 'a', long)]
+        attach: bool,
+        #[command(flatten)]
+        model: ModelArgs,
+    },
+    /// Stop terminal hosts that no session owns, and clear ended hosts'
+    /// leftovers.
+    Prune,
+}
+
+/// Which sessions `session pause` and `resume` are for.
+#[derive(Args)]
+pub(super) struct PauseSelection {
+    /// Sessions by name, alias or role (chair, committee::chair, secretary, speaker).
+    #[arg(add = ArgValueCandidates::new(completion::sessions))]
+    names: Vec<String>,
+    /// Every one.
+    #[arg(long, conflicts_with_all = ["names", "committee"])]
+    all: bool,
+    /// Every one on this committee.
+    #[arg(long, conflicts_with = "names", add = ArgValueCandidates::new(completion::committees))]
+    committee: Option<CommitteeId>,
+}
+
+/// The committee `senate spawn` seats on: `--committee`; else, with
+/// `--dir` elsewhere, the one bound there; else this directory's. When
+/// `--dir` binds none, says on stderr which committee was used instead.
+async fn spawn_committee(
+    named: Option<CommitteeId>,
+    dir: &std::path::Path,
+) -> anyhow::Result<CommitteeId> {
+    if named.is_some() {
+        return committee_here(named).await;
+    }
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a.canonicalize()
+            .ok()
+            .is_some_and(|a| b.canonicalize().ok() == Some(a))
+    };
+    let cwd = std::env::current_dir()?;
+    if same(dir, &cwd) {
+        return committee_here(None).await;
+    }
+    let (paths, settings) = settings_here();
+    if let Some(committee) = binding::directory_committee(&paths, dir, &settings).await {
+        return Ok(committee);
+    }
+    let committee = committee_here(None).await?;
+    eprintln!(
+        "{}",
+        cli_locale().pick(
+            format!(
+                "{} 没有绑定委员会；按当前目录，坐到 {committee}（用 --committee 选别的）。",
+                dir.display()
+            ),
+            format!(
+                "{} is bound to no committee; seated on {committee}, this directory's \
+                 (--committee chooses another).",
+                dir.display()
+            ),
+        )
+    );
+    Ok(committee)
+}
+
+/// The committee a message to `to` goes to: `--committee`, else this
+/// directory's; with neither, the one committee where `to` is an alias,
+/// said on stderr so it is never a surprise. Otherwise the error names the
+/// committees to choose from. Whether it was found that way, so the
+/// commands suggested after name it.
+pub(super) async fn committee_for(
+    paths: &Paths,
+    named: Option<CommitteeId>,
+    to: &str,
+    locale: Locale,
+) -> anyhow::Result<(CommitteeId, bool)> {
+    let unbound = match committee_here(named).await {
+        Ok(committee) => return Ok((committee, false)),
+        Err(error) => error,
+    };
+    let candidates = match to.parse::<SenatorName>() {
+        Ok(alias) => match daemon_call::<KnownAliases>(paths, &Request::Aliases).await {
+            Ok(KnownAliases::Scoped(table)) => {
+                let mut committees: Vec<CommitteeId> = table
+                    .matches(&alias)
+                    .into_iter()
+                    .map(|q| q.committee)
+                    .collect();
+                committees.dedup();
+                committees
+            }
+            _ => Vec::new(),
+        },
+        // `*`, `speaker`, a qualified name: not an alias to look up.
+        Err(_) => Vec::new(),
+    };
+    match candidates.as_slice() {
+        [committee] => {
+            eprintln!(
+                "{}",
+                locale.pick(
+                    format!("在委员会 {committee} 上（{to} 是那里的别名）"),
+                    format!("on committee {committee} (where {to} is an alias)"),
+                )
+            );
+            Ok((committee.clone(), true))
+        }
+        [] => Err(unbound),
+        several => {
+            let list = several
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(anyhow::anyhow!(locale.pick(
+                format!("{to} 是多个委员会上的别名：{list}。用 --committee 选一个。"),
+                format!("{to} is an alias on more than one committee: {list}. Choose one with --committee."),
+            )))
+        }
+    }
+}
+
+/// The hosted sessions of this machine, as
+/// `senate watch` shows them: `senate session list`' rows, each named as
+/// a command takes it.
+pub(super) async fn hosted_sessions(
+    paths: &Paths,
+    committees: &[CommitteeId],
+    verbose: bool,
+    locale: Locale,
+) -> anyhow::Result<Vec<crate::host::view::Session>> {
+    let (sessions, roles, approvals) = tokio::join!(
+        daemon_call::<ipc::SessionsReply>(paths, &Request::Sessions),
+        daemon_call::<ipc::DeskReply>(paths, &Request::Desk { set: None }),
+        daemon_call::<ipc::ApprovalsReply>(paths, &Request::Approvals),
+    );
+    Ok(watch_tiles(
+        sessions?.rows,
+        &roles.map(|r| r.secretaries).unwrap_or_default(),
+        approvals.ok(),
+        committees,
+        verbose,
+        locale,
+    ))
+}
+
+/// `spawn` and `restore`: stdout carries the senator's name alone, for a
+/// script to capture; a person at a terminal is also told the next step.
+/// What an interactive command names: a bare alias several agents have is
+/// the person's to pick among its candidates, even when one is on their
+/// own committee. Anything else goes to the daemon as written.
+pub(super) fn pick_alias(name: AliasName) -> anyhow::Result<AliasName> {
+    if name.committee.is_some() || name.alias.is_session_name() {
+        return Ok(name);
+    }
+    let paths = Paths::from_env()?;
+    let known: KnownAliases = runtime(false)?
+        .block_on(ipc::request(
+            &paths.socket(),
+            &Request::Aliases,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        ))
+        .with_context(|| format!("look up alias {name}"))?;
+    match known.resolve(&name, None) {
+        AliasMatch::Ambiguous { candidates, .. } => {
+            let chosen = choose_alias(&name, candidates)?;
+            Ok(AliasName::bare(chosen.primary))
+        }
+        _ => Ok(name),
+    }
+}
+
+fn resolve_session_roles(paths: &Paths, names: Vec<String>) -> anyhow::Result<Vec<String>> {
+    names
+        .into_iter()
+        .map(|name| {
+            Ok(session_role::resolve(paths, &name, None)?
+                .map_or(name, |holder| holder.primary.to_string()))
+        })
+        .collect()
+}
+
+fn session_senator(paths: &Paths, written: &str) -> anyhow::Result<AliasName> {
+    if let Some(holder) = session_role::resolve(paths, written, None)? {
+        return Ok(AliasName::bare(holder.primary));
+    }
+    pick_alias(written.parse()?)
+}
+
+/// `senate session stop`: stops each chosen session as the daemon's `Stop`
+/// does, one after another, and says what it left and why. Fails when
+/// any stop failed.
+async fn stop_sessions(
+    paths: &Paths,
+    selector: &crate::sessions::StopSelector,
+    cleanup_worktree: bool,
+    force: bool,
+    locale: Locale,
+) -> anyhow::Result<()> {
+    let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
+    let crate::sessions::StopPlan { stop, kept } =
+        crate::sessions::select_for_stop_or_cleanup(&reply.rows, selector, force, cleanup_worktree)
+            .map_err(anyhow::Error::msg)?;
+    for (row, ago) in &kept {
+        eprintln!(
+            "{}",
+            locale.pick(
+                format!(
+                    "跳过 {}：{} 秒前有人在它的终端输入（加 --force 也停止）",
+                    row.label(),
+                    ago
+                ),
+                format!(
+                    "skipped {}: someone typed into it {ago}s ago (--force stops it too)",
+                    row.label()
+                ),
+            )
+        );
+    }
+    let session = ipc::caller_selector(&paths.socket()).await?;
+    let mut failed = 0;
+    for row in &stop {
+        let request = Request::Stop {
+            session: session.clone(),
+            senator: AliasName::bare(row.primary.clone()),
+            cleanup_worktree,
+            force,
+        };
+        let result: Result<StopReply, _> = ipc::request(
+            &paths.socket(),
+            &request,
+            Duration::from_secs(1),
+            crate::host::REQUEST_TIMEOUT,
+        )
+        .await;
+        match result {
+            Ok(reply) => {
+                println!(
+                    "{}",
+                    locale.pick(
+                        format!("已停止 {}", row.label()),
+                        format!("stopped {}", row.label())
+                    )
+                );
+                if let Some(message) = reply.worktree_result {
+                    eprintln!("{message}");
+                }
+                if reply.audit_pending {
+                    eprintln!(
+                        "{}",
+                        locale.pick(
+                            "停止记录已排队，稍后写入委员会日志。",
+                            "The stop note is queued for the committee log."
+                        )
+                    );
+                }
+            }
+            Err(error) => {
+                failed += 1;
+                eprintln!("{}: {error}", row.label());
+            }
+        }
+    }
+    if stop.is_empty() && kept.is_empty() {
+        println!(
+            "{}",
+            locale.pick("没有要停止的会话。", "No session to stop.")
+        );
+    }
+    // A session asked for by name and left running is a failure; `--idle`
+    // and `--all` only report what they skipped.
+    if matches!(selector, crate::sessions::StopSelector::Named(_)) {
+        failed += kept.len();
+    }
+    anyhow::ensure!(failed == 0, "{failed} session(s) could not be stopped");
+    Ok(())
+}
+
+/// What `session pause` (or, `paused`, `resume`) is for: the names given,
+/// each resolved as `attach` resolves one (an alias several agents have is
+/// the person's to pick), a committee, or all; with none, the session the
+/// person picks from the eligible ones. `None` when the person cancels.
+fn pause_selector(
+    which: PauseSelection,
+    paused: bool,
+) -> anyhow::Result<Option<crate::sessions::StopSelector>> {
+    use crate::sessions::StopSelector;
+    if which.all {
+        return Ok(Some(StopSelector::All));
+    }
+    if let Some(committee) = which.committee {
+        return Ok(Some(StopSelector::Committee(committee)));
+    }
+    if which.names.is_empty() {
+        let paths = Paths::from_env()?;
+        let rt = runtime(false)?;
+        let reply: crate::ipc::SessionsReply =
+            rt.block_on(daemon_call(&paths, &Request::Sessions))?;
+        let eligible: Vec<crate::ipc::SessionRow> = reply
+            .rows
+            .into_iter()
+            .filter(|r| if paused { r.paused } else { r.is_running() })
+            .collect();
+        let locale = cli_locale();
+        anyhow::ensure!(
+            !eligible.is_empty(),
+            "{}",
+            if paused {
+                locale.pick(
+                    "没有暂停的托管会话；`senate session list` 列出它们。",
+                    "no hosted session is paused; `senate session list` lists them",
+                )
+            } else {
+                locale.pick(
+                    "没有运行中的托管会话；`senate session list` 列出它们。",
+                    "no hosted session is running; `senate session list` lists them",
+                )
+            }
+        );
+        let command = if paused {
+            "senate session resume"
+        } else {
+            "senate session pause"
+        };
+        require_picker_terminal(command, &eligible, true)?;
+        let locale = cli_locale();
+        let prompt = if paused {
+            locale.pick("要恢复哪个会话？", "Resume which session?")
+        } else {
+            locale.pick("要暂停哪个会话？", "Pause which session?")
+        };
+        return Ok(rt
+            .block_on(crate::host::pick_in(
+                &session_choices(&eligible, locale),
+                prompt,
+                locale,
+            ))?
+            .map(|primary| StopSelector::Named(vec![primary.to_string()])));
+    }
+    let mut names = Vec::new();
+    let paths = Paths::from_env()?;
+    for name in which.names {
+        names.push(session_senator(&paths, &name)?.to_string());
+    }
+    Ok(Some(StopSelector::Named(names)))
+}
+
+/// How long one pause may take the daemon: its checkpoint wait, the stop,
+/// and room for the notes.
+fn pause_request_timeout(timeout: Option<u64>) -> Duration {
+    Duration::from_secs(timeout.unwrap_or(crate::ipc::PAUSE_TIMEOUT_SECS) + 60)
+}
+
+/// `senate session pause`: pauses each chosen session, all at once, and
+/// says what it left and why. Fails when any pause failed, or a session
+/// named was skipped.
+async fn pause_sessions(
+    paths: &Paths,
+    selector: &crate::sessions::StopSelector,
+    force: bool,
+    dry_run: bool,
+    timeout: Option<u64>,
+    locale: Locale,
+) -> anyhow::Result<()> {
+    let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
+    let crate::sessions::StopPlan { stop, kept } =
+        crate::sessions::select_for_stop(&reply.rows, selector, force)
+            .map_err(anyhow::Error::msg)?;
+    for (row, ago) in &kept {
+        eprintln!(
+            "{}",
+            locale.pick(
+                format!(
+                    "跳过 {}：{} 秒前有人在它的终端输入（加 --force 也暂停）",
+                    row.label(),
+                    ago
+                ),
+                format!(
+                    "skipped {}: someone typed into it {ago}s ago (--force pauses it too)",
+                    row.label()
+                ),
+            )
+        );
+    }
+    if stop.is_empty() && kept.is_empty() {
+        println!(
+            "{}",
+            locale.pick("没有要暂停的会话。", "No session to pause.")
+        );
+    }
+    if dry_run {
+        for row in &stop {
+            println!(
+                "{}",
+                locale.pick(
+                    format!("将暂停 {}", row.label()),
+                    format!("would pause {}", row.label())
+                )
+            );
+        }
+        return Ok(());
+    }
+    let pauses = stop.iter().map(|row| async move {
+        let request = Request::Pause {
+            senator: AliasName::bare(row.primary.clone()),
+            force,
+            timeout_secs: timeout,
+        };
+        let result: Result<crate::ipc::PauseReply, _> = ipc::request(
+            &paths.socket(),
+            &request,
+            Duration::from_secs(1),
+            pause_request_timeout(timeout),
+        )
+        .await;
+        (row, result)
+    });
+    let mut failed = 0;
+    for (row, result) in futures::future::join_all(pauses).await {
+        match result {
+            Ok(reply) => println!(
+                "{}",
+                match (reply.checkpoint, locale) {
+                    (Some(seq), Locale::Zh) =>
+                        format!("已暂停 {}（检查点 seq {seq}）", row.label()),
+                    (Some(seq), Locale::En) =>
+                        format!("paused {} (checkpoint seq {seq})", row.label()),
+                    (None, Locale::Zh) => format!(
+                        "已暂停 {}（{} 秒内没有新的检查点）",
+                        row.label(),
+                        reply.waited_secs
+                    ),
+                    (None, Locale::En) => format!(
+                        "paused {} (no new checkpoint in {}s)",
+                        row.label(),
+                        reply.waited_secs
+                    ),
+                }
+            ),
+            Err(error) => {
+                failed += 1;
+                eprintln!("{}: {error}", row.label());
+            }
+        }
+    }
+    if matches!(selector, crate::sessions::StopSelector::Named(_)) {
+        failed += kept.len();
+    }
+    anyhow::ensure!(failed == 0, "{failed} session(s) could not be paused");
+    Ok(())
+}
+
+/// `senate session resume`: resumes each chosen paused session, one after
+/// another. Fails when any could not be resumed.
+async fn resume_sessions(
+    paths: &Paths,
+    selector: &crate::sessions::StopSelector,
+    dry_run: bool,
+    locale: Locale,
+) -> anyhow::Result<()> {
+    let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
+    let chosen =
+        crate::sessions::select_for_resume(&reply.rows, selector).map_err(anyhow::Error::msg)?;
+    if chosen.is_empty() {
+        println!(
+            "{}",
+            locale.pick("没有要恢复的会话。", "No session to resume.")
+        );
+    }
+    let mut failed = 0;
+    for row in chosen {
+        if dry_run {
+            println!(
+                "{}",
+                locale.pick(
+                    format!("将恢复 {}", row.label()),
+                    format!("would resume {}", row.label())
+                )
+            );
+            continue;
+        }
+        let request = Request::Resume {
+            senator: AliasName::bare(row.primary.clone()),
+        };
+        let result: Result<crate::ipc::ResumeReply, _> = ipc::request(
+            &paths.socket(),
+            &request,
+            Duration::from_secs(1),
+            REPLACE_TIMEOUT,
+        )
+        .await;
+        match result {
+            Ok(reply) => println!(
+                "{}",
+                match (reply.checkpoint, locale) {
+                    (Some(seq), Locale::Zh) =>
+                        format!("已恢复 {}（检查点 seq {seq}）", row.label()),
+                    (Some(seq), Locale::En) =>
+                        format!("resumed {} (checkpoint seq {seq})", row.label()),
+                    (None, Locale::Zh) => format!("已恢复 {}", row.label()),
+                    (None, Locale::En) => format!("resumed {}", row.label()),
+                }
+            ),
+            Err(error) => {
+                failed += 1;
+                eprintln!("{}: {error}", row.label());
+            }
+        }
+    }
+    anyhow::ensure!(failed == 0, "{failed} session(s) could not be resumed");
+    Ok(())
+}
+
+async fn restart_hosts(
+    paths: &Paths,
+    names: Vec<String>,
+    all_outdated: bool,
+    force: bool,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    use crate::sessions::{StopSelector, TYPED_WINDOW_SECS, select_for_stop};
+    let sessions: ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
+    let rows: Vec<_> = if all_outdated {
+        sessions
+            .rows
+            .iter()
+            .filter(|row| {
+                row.is_running()
+                    && row
+                        .host_health
+                        .as_ref()
+                        .is_some_and(|health| health.outdated)
+            })
+            .collect()
+    } else {
+        select_for_stop(&sessions.rows, &StopSelector::Named(names), true)
+            .map_err(anyhow::Error::msg)?
+            .stop
+    };
+    let locale = BridgeConfig::locale_at(&paths.config());
+    if rows.is_empty() {
+        println!(
+            "{}",
+            locale.pick("没有运行中的旧版宿主终端。", "No running outdated hosts.")
+        );
+    }
+    let mut failures = 0;
+    for row in rows {
+        let label = row.label();
+        let busy = row.working
+            || row
+                .typed_secs_ago
+                .is_some_and(|age| age < TYPED_WINDOW_SECS);
+        if busy && !force {
+            eprintln!(
+                "{}",
+                locale.pick(
+                    format!("{label}：刚刚有输入或正在工作中。使用 --force 强制重启。"),
+                    format!("{label}: recently typed into or working. Use --force to restart."),
+                )
+            );
+            failures += 1;
+            continue;
+        }
+        if dry_run {
+            println!(
+                "{}",
+                locale.pick(
+                    format!("{label}：将请求记录检查点并重启终端"),
+                    format!("{label}: would request a checkpoint and restart the terminal"),
+                )
+            );
+            continue;
+        }
+        let request = Request::RestartHost {
+            senator: AliasName::bare(row.primary.clone()),
+            host: row.host_id.clone(),
+            force,
+        };
+        match ipc::request::<ipc::RestartHostReply>(
+            &paths.socket(),
+            &request,
+            Duration::from_secs(1),
+            REPLACE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(reply) => {
+                let checkpoint = reply.checkpoint.map_or_else(
+                    || locale.pick("无新检查点", "no new checkpoint").to_owned(),
+                    |seq| locale.pick(format!("检查点 {seq}"), format!("checkpoint {seq}")),
+                );
+                let conversation = if reply.started_empty {
+                    locale.pick(
+                        "未找到已保存的 Claude 对话记录；已使用同一 ID 空启动",
+                        "no saved Claude transcript; started empty under the same ID",
+                    )
+                } else {
+                    locale.pick(
+                        "已恢复保存的运行时对话",
+                        "restored saved runtime conversation",
+                    )
+                };
+                println!(
+                    "{}",
+                    locale.pick(
+                        format!(
+                            "{label}：已重启同一席位（{checkpoint}；{conversation}）。未发送草稿、终端屏幕、待处理对话框和进行中的轮次不会保留。"
+                        ),
+                        format!(
+                            "{label}: restarted same seat ({checkpoint}; {conversation}). Unsent drafts, terminal screen, pending dialogs and in-flight turns do not carry over."
+                        ),
+                    )
+                );
+            }
+            Err(error) => {
+                eprintln!("{label}: {error}");
+                failures += 1;
+            }
+        }
+    }
+    anyhow::ensure!(
+        failures == 0,
+        "{}",
+        locale.pick(
+            format!("{failures} 个会话未能重启"),
+            format!("{failures} session(s) could not be restarted"),
+        )
+    );
+    Ok(())
+}
+
+/// `senate session approve` with no name: the one session whose
+/// permission prompt Senate can answer, and the line saying which (and what
+/// it asks about). Refused unless the answer was given, when no prompt or
+/// several wait.
+fn the_waiting_prompt(
+    rows: &[ipc::SessionRow],
+    answer_given: bool,
+    locale: Locale,
+) -> Result<(SenatorName, String), String> {
+    let waiting: Vec<&ipc::SessionRow> = rows
+        .iter()
+        .filter(|row| row.prompt.as_ref().is_some_and(|p| !p.screen))
+        .collect();
+    let about = |row: &ipc::SessionRow| {
+        row.prompt
+            .as_ref()
+            .and_then(|p| p.tool.as_deref())
+            .map(crate::host_approval::tool_label)
+            .unwrap_or_else(|| locale.pick("（未说明）", "(not said)").to_owned())
+    };
+    match waiting.as_slice() {
+        [] => Err(locale
+            .pick(
+                "没有托管会话在等权限请求的回答；`senate session list` 列出会话。",
+                "No hosted session has a permission prompt waiting; `senate session list` lists them.",
+            )
+            .to_owned()),
+        [row] if answer_given => {
+            let name = row.display_name(false);
+            let about = about(row);
+            Ok((
+                row.primary.clone(),
+                match locale {
+                    Locale::Zh => format!("回答 {name} 的权限请求：{about}"),
+                    Locale::En => format!("Answering {name}'s prompt: {about}"),
+                },
+            ))
+        }
+        [row] => {
+            let name = row.display_name(false);
+            let about = about(row);
+            Err(match locale {
+                Locale::Zh => format!(
+                    "{name} 在等权限请求：{about}。不写名字时要写明回答：`senate session approve --once`、`--always` 或 `--deny`（或 `senate session approve {name}`）。"
+                ),
+                Locale::En => format!(
+                    "{name} has a prompt waiting: {about}. Without a name, give the answer: \
+                     `senate session approve --once`, `--always` or `--deny` (or `senate session approve {name}`)."
+                ),
+            })
+        }
+        several => {
+            let list = several
+                .iter()
+                .map(|row| format!("\n  {}  {}", row.display_name(false), about(row)))
+                .collect::<String>();
+            Err(match locale {
+                Locale::Zh => format!("有 {} 个会话在等权限请求；写出名字：{list}", several.len()),
+                Locale::En => format!(
+                    "{} sessions have a prompt waiting; name one (`senate session approve <name>`):{list}",
+                    several.len()
+                ),
+            })
+        }
+    }
+}
+
+/// How to add a launch profile, for `senate profiles` with none.
+fn profiles_example(config: &std::path::Path, locale: Locale) -> String {
+    let example = crate::config::PROFILE_EXAMPLE;
+    match locale {
+        Locale::Zh => format!(
+            "在 {} 里加一个，例如：\n\n{example}\n\n然后用 `senate spawn --profile review` 启动；不用重启 daemon。",
+            config.display()
+        ),
+        Locale::En => format!(
+            "Add one to {}, for example:\n\n{example}\n\nthen start it with `senate spawn \
+             --profile review`; the daemon needs no restart.",
+            config.display()
+        ),
+    }
+}
+
+/// What `senate session find` did.
+fn render_found(found: &ipc::FindReply, locale: Locale) -> String {
+    let name = &found.name;
+    let device = found
+        .tty
+        .as_deref()
+        .map(|t| t.trim_start_matches("/dev/").to_owned());
+    match (found.attached, device, locale) {
+        (true, Some(d), Locale::Zh) => {
+            format!("{name} 在 {d} 打开；那个终端现在会响铃，标题闪烁「Senate: this terminal」。")
+        }
+        (true, Some(d), Locale::En) => format!(
+            "{name} is attached in {d}: that terminal now rings and shows \"Senate: this terminal\" in its title."
+        ),
+        (true, None, Locale::Zh) => {
+            format!(
+                "{name} 已在一个终端里打开；那个终端现在会响铃，标题闪烁「Senate: this terminal」。"
+            )
+        }
+        (true, None, Locale::En) => format!(
+            "{name} is attached in a terminal: it now rings and shows \"Senate: this terminal\" in its title."
+        ),
+        (false, _, Locale::Zh) => {
+            format!("{name} 没有在任何终端里打开；`senate attach {name}` 在这里打开它。")
+        }
+        (false, _, Locale::En) => {
+            format!("{name} is not attached in any terminal; `senate attach {name}` opens it here.")
+        }
+    }
+}
+
+/// `senate spawn` with neither a runtime nor --profile: what to add.
+fn no_runtime(profiles: &[String], locale: Locale) -> String {
+    let first = match locale {
+        Locale::Zh => {
+            "要启动哪个 agent？写出运行时：`senate spawn claude`（或 codex、agy），".to_owned()
+        }
+        Locale::En => {
+            "Which agent? Name a runtime: `senate spawn claude` (or codex, agy), ".to_owned()
+        }
+    };
+    match (profiles.first(), locale) {
+        (None, Locale::Zh) => {
+            format!("{first}或用 --profile 选一个启动配置（`senate profiles`，目前没有）。")
+        }
+        (None, Locale::En) => format!(
+            "{first}or a launch profile with --profile (`senate profiles`; none is configured yet)."
+        ),
+        (Some(example), Locale::Zh) => format!(
+            "{first}或 `senate spawn --profile {example}`。启动配置：{}。",
+            profiles.join(", ")
+        ),
+        (Some(example), Locale::En) => format!(
+            "{first}or `senate spawn --profile {example}`. Launch profiles: {}.",
+            profiles.join(", ")
+        ),
+    }
+}
+
+/// Let the person pick one of an alias's `candidates`: on a terminal,
+/// in the picker, each line with what `senate session list` knows of that
+/// senator here; elsewhere, an error listing them to name one.
+pub(super) fn choose_alias(
+    name: &AliasName,
+    candidates: Vec<QualifiedAlias>,
+) -> anyhow::Result<QualifiedAlias> {
+    use std::io::IsTerminal as _;
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        let listed: Vec<String> = candidates
+            .iter()
+            .map(|q| {
+                format!(
+                    "  {q} -> {}",
+                    senate_core::Address::senator(&q.primary).in_text()
+                )
+            })
+            .collect();
+        anyhow::bail!(
+            "{name} is an alias on several committees; name one as committee::alias:\n{}",
+            listed.join("\n")
+        );
+    }
+    let paths = Paths::from_env()?;
+    let rt = runtime(false)?;
+    // Sessions this machine hosts say more; any other senator is listed by
+    // its alias alone.
+    let rows = rt
+        .block_on(attach_choices(&paths))
+        .map(|reply| reply.rows)
+        .ok();
+    let choices: Vec<crate::host::Choice> = candidates
+        .iter()
+        .map(|q| {
+            match rows
+                .as_ref()
+                .and_then(|rows| rows.iter().find(|row| row.primary == q.primary))
+            {
+                Some(row) => crate::host::Choice {
+                    label: q.to_string(),
+                    ..crate::host::Choice::of_row(row)
+                },
+                None => crate::host::Choice {
+                    label: q.to_string(),
+                    detail: {
+                        let primary = senate_core::Address::senator(&q.primary).in_text();
+                        if rows.is_some() {
+                            format!("{primary} · not hosted here")
+                        } else {
+                            format!("details unavailable · {primary}")
+                        }
+                    },
+                    primary: q.primary.clone(),
+                    dim: false,
+                },
+            }
+        })
+        .collect();
+    let locale = cli_locale();
+    let prompt = locale.pick(
+        format!("{name} 是多个委员会的别名：选哪一个？"),
+        format!("{name} is an alias on several committees: which one?"),
+    );
+    match rt.block_on(crate::host::pick_in(&choices, &prompt, locale))? {
+        Some(primary) => candidates
+            .into_iter()
+            .find(|q| q.primary == primary)
+            .ok_or_else(|| anyhow::anyhow!("the choice is not one of {name}'s")),
+        None => anyhow::bail!("cancelled"),
+    }
+}
+
+fn launch(request: &Request, output: Output, attach: bool) -> anyhow::Result<()> {
+    let reply: SpawnReply = if matches!(request, Request::Spawn { .. }) {
+        let paths = Paths::from_env()?;
+        let timeout = if announce_authentication(request) {
+            crate::host::REQUEST_TIMEOUT + crate::app_confirmation::LIFETIME
+        } else {
+            crate::host::REQUEST_TIMEOUT
+        };
+        runtime(false)?.block_on(ipc::request_spawn(&paths.socket(), request, timeout))?
+    } else {
+        host_call(request)?
+    };
+    let name = if output.verbose {
+        reply.senator.to_string()
+    } else {
+        reply
+            .display_name
+            .clone()
+            .unwrap_or_else(|| reply.senator.to_string())
+    };
+    println!("{name}");
+    if let Some(resolved) = &reply.resolved_model
+        && let Request::Spawn { model, .. } | Request::Restore { model, .. } = request
+        && let Some(requested) = &model.model
+    {
+        eprintln!("{requested} → {resolved}");
+    }
+    if let Some(warning) = &reply.model_warning {
+        eprintln!("{warning}");
+    }
+    let locale = Paths::from_env()
+        .map(|p| BridgeConfig::locale_at(&p.config()))
+        .unwrap_or_default();
+    if let (Some(path), Some(branch)) = (&reply.worktree_path, &reply.branch) {
+        eprintln!(
+            "{}",
+            locale.pick(
+                format!("工作树 {}，分支 {branch}", path.display()),
+                format!("Worktree {} on {branch}", path.display())
+            )
+        );
+    }
+    if let Some(seq) = reply.request {
+        eprintln!(
+            "{}",
+            locale.pick(
+                format!("已把提示作为请求发给它（{} seq {seq}）。", reply.committee),
+                format!(
+                    "Sent it the prompt as a request ({} seq {seq}).",
+                    reply.committee
+                ),
+            )
+        );
+    }
+    if attach {
+        use std::io::Write as _;
+        std::io::stdout().flush()?;
+        let paths = Paths::from_env()?;
+        return runtime(false)?.block_on(attach_launched(&paths, reply.session_id, &name));
+    }
+    if output.terminal.is_some() {
+        eprintln!(
+            "{}",
+            locale.pick(
+                format!(
+                    "已在后台运行。用 `senate attach {}` 打开它的终端（Ctrl-] 脱离）。",
+                    name
+                ),
+                format!(
+                    "Running in the background. Open its terminal with `senate attach {}` (Ctrl-] detaches).",
+                    name
+                ),
+            )
+        );
+    }
+    Ok(())
+}
+
+/// `senate session …`: this machine's hosted sessions.
+/// A replacement starts a session, waits for it to connect, and stops
+/// another: longer than one host request.
+pub(super) const REPLACE_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
+    let SpawnArgs {
+        worktree,
+        base,
+        branch,
+        attempt_id,
+        runtime: harness,
+        profile,
+        committee,
+        alias,
+        duty,
+        chair,
+        secretary,
+        dir,
+        prompt,
+        prompt_file,
+        model,
+        acp,
+        attach,
+    } = args;
+    if harness.is_none() && profile.is_none() {
+        let profiles = Paths::from_env()
+            .ok()
+            .and_then(|paths| BridgeConfig::load_unchecked(&paths.config()).ok())
+            .map(|config| config.profiles.into_keys().collect::<Vec<_>>())
+            .unwrap_or_default();
+        anyhow::bail!("{}", no_runtime(&profiles, cli_locale()));
+    }
+    if attach {
+        require_attach_terminal()?;
+    }
+    let prompt = match prompt_file {
+        Some(path) => Some(
+            std::fs::read_to_string(&path)
+                .with_context(|| format!("read the prompt file {}", path.display()))?,
+        ),
+        None => prompt,
+    };
+    if prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        anyhow::bail!("the prompt is empty");
+    }
+    if duty.as_deref().is_some_and(|d| d.trim().is_empty()) {
+        anyhow::bail!("the duty is empty");
+    }
+    let dir = std::path::absolute(dir)?;
+    let paths = Paths::from_env()?;
+    let rt = runtime(false)?;
+    let caller = match rt.block_on(ipc::caller_session(&paths.socket())) {
+        Ok(caller) => caller,
+        Err(ipc::ClientError::Connect { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let committee = rt.block_on(spawn_committee(
+        committee.or_else(|| caller.as_ref()?.committee.clone()),
+        &dir,
+    ))?;
+    let (runtime, profile) = match profile {
+        Some(name) => (
+            None,
+            Some(ipc::SpawnProfile {
+                name,
+                runtime: harness,
+            }),
+        ),
+        None => (harness, None),
+    };
+    launch(
+        &Request::Spawn {
+            attempt_id: Some(attempt_id.unwrap_or_else(ipc::new_spawn_attempt_id)),
+            runtime,
+            profile,
+            committee,
+            chair,
+            secretary,
+            alias,
+            duty,
+            cwd: ipc::SpawnDirectory::new(dir, worktree, base, branch, cli_locale())
+                .map_err(anyhow::Error::msg)?,
+            session: caller.map(|c| c.selector()).unwrap_or_default(),
+            prompt,
+            model: crate::ipc::HostedModel::from(model).with_acp(acp.into()),
+        },
+        output,
+        attach,
+    )
+}
+
+pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
+    match command {
+        SessionCmd::Profiles => {
+            let paths = Paths::from_env()?;
+            let config = BridgeConfig::load_unchecked(&paths.config())?;
+            if config.profiles.is_empty() {
+                println!("No launch profiles configured.");
+                // The how-to goes to stderr: stdout stays as scripts read it.
+                eprintln!(
+                    "{}",
+                    profiles_example(&paths.config(), BridgeConfig::locale_at(&paths.config()))
+                );
+            }
+            for (name, profile) in config.profiles {
+                println!(
+                    "{name}\t{}\t{}\t{}\t{}\t{}",
+                    crate::session::Runtime::from(profile.runtime).as_str(),
+                    profile.model.model.as_deref().unwrap_or("default"),
+                    profile.model.effort.as_deref().unwrap_or("default"),
+                    profile.model.speed.as_deref().unwrap_or("default"),
+                    profile.note
+                );
+            }
+            Ok(())
+        }
+        SessionCmd::Cleanup(args) => cli_cleanup::run(args, output),
+        SessionCmd::Acp {
+            launch,
+            list_agents,
+            session,
+            resume,
+        } => {
+            if list_agents {
+                for (name, command, found) in crate::acp::presets::detect() {
+                    let place = found.map_or_else(
+                        || "not on PATH".to_owned(),
+                        |path| path.display().to_string(),
+                    );
+                    println!("{name:<10} {:<28} {place}", command.join(" "));
+                }
+                return Ok(());
+            }
+            let paths = Paths::from_env()?;
+            runtime(true)?.block_on(crate::acp::run(
+                &paths,
+                &std::env::current_dir()?,
+                crate::acp::Options {
+                    launch: launch.into(),
+                    session,
+                    resume,
+                },
+            ))
+        }
+        SessionCmd::History { committee, search } => cli_history::history(committee, search),
+        SessionCmd::Show { session } => cli_history::show(&session),
+        SessionCmd::List {
+            all,
+            machine,
+            all_machines,
+        } => {
+            let paths = Paths::from_env()?;
+            if let Some(machine) = machine {
+                return runtime(false)?.block_on(remote_cli::print_machine(&paths, &machine, all));
+            }
+            if all_machines {
+                println!("local:");
+            }
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let rt = runtime(false)?;
+            let local: anyhow::Result<crate::ipc::SessionsReply> =
+                rt.block_on(daemon_call(&paths, &Request::Sessions));
+            match local {
+                Ok(mut reply) => {
+                    if !all {
+                        reply.rows.retain(ipc::SessionRow::is_active);
+                    }
+                    println!(
+                        "{}",
+                        crate::sessions::render_with_ids(
+                            &reply,
+                            chrono::Utc::now(),
+                            locale,
+                            output.verbose
+                        )
+                    );
+                }
+                Err(error) if all_machines => println!("  unreachable: {error}"),
+                Err(error) => return Err(error),
+            }
+            if all_machines {
+                rt.block_on(remote_cli::print_all(&paths, all));
+            }
+            Ok(())
+        }
+        SessionCmd::Stop {
+            cleanup_worktree,
+            names,
+            idle,
+            all,
+            force,
+        } => {
+            let paths = Paths::from_env()?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let selector = if all {
+                crate::sessions::StopSelector::All
+            } else if idle {
+                crate::sessions::StopSelector::Idle
+            } else {
+                let names = resolve_session_roles(&paths, names)?;
+                crate::sessions::StopSelector::Named(names)
+            };
+            runtime(false)?.block_on(stop_sessions(
+                &paths,
+                &selector,
+                cleanup_worktree,
+                force,
+                locale,
+            ))
+        }
+        SessionCmd::Pause {
+            which,
+            force,
+            dry_run,
+            timeout,
+        } => {
+            let paths = Paths::from_env()?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let Some(selector) = pause_selector(which, false)? else {
+                return Ok(());
+            };
+            runtime(false)?.block_on(pause_sessions(
+                &paths, &selector, force, dry_run, timeout, locale,
+            ))
+        }
+        SessionCmd::Restart {
+            names,
+            all_outdated,
+            force,
+            dry_run,
+        } => {
+            let paths = Paths::from_env()?;
+            let names = resolve_session_roles(&paths, names)?;
+            runtime(false)?.block_on(restart_hosts(&paths, names, all_outdated, force, dry_run))
+        }
+        SessionCmd::Authorize { session_id } => {
+            use std::io::IsTerminal as _;
+
+            let paths = Paths::from_env()?;
+            runtime(false)?.block_on(async {
+                let candidate: Option<ipc::NativeAuthorityDetails> = daemon_call(
+                    &paths,
+                    &Request::NativeAuthorityCandidate {
+                        session_id: session_id.clone(),
+                    },
+                )
+                .await?;
+                let Some(candidate) = candidate else {
+                    anyhow::bail!("No live process is waiting for authorization for this session");
+                };
+                anyhow::ensure!(
+                    std::io::stdin().is_terminal(),
+                    "Confirm this candidate from an interactive terminal on the hosting Mac"
+                );
+                eprintln!("Native seat {session_id:?}, PID {}", candidate.pid);
+                eprintln!("  Executable  {:?}", candidate.executable);
+                eprintln!(
+                    "  Signing team  {}",
+                    candidate.signing_team.as_deref().unwrap_or("none verified")
+                );
+                eprintln!("  Directory  {:?}", candidate.cwd);
+                eprintln!("  Hosted  {}", candidate.hosted);
+                eprintln!(
+                    "  Started  {}",
+                    candidate
+                        .started_at
+                        .map_or_else(|| "unavailable".into(), |time| time.to_rfc3339())
+                );
+                eprint!("Authorize this exact candidate? Type yes: ");
+                std::io::stderr().flush()?;
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                anyhow::ensure!(input.trim() == "yes", "Authorization declined");
+                let accepted: bool = daemon_call(
+                    &paths,
+                    &Request::AuthorizeNativeAuthority {
+                        session_id: session_id.clone(),
+                        approval: candidate.approval,
+                    },
+                )
+                .await?;
+                anyhow::ensure!(accepted, "The pending process changed before authorization");
+                println!(
+                    "Authorized session {session_id} for process {}",
+                    candidate.pid
+                );
+                Ok(())
+            })
+        }
+        SessionCmd::Rebind { host, to } => {
+            let paths = Paths::from_env()?;
+            let host = session_role::resolve(&paths, &host, None)?
+                .map_or(host, |holder| holder.primary.to_string());
+            let to = match session_role::resolve(&paths, &to, None)? {
+                Some(holder) => AliasName::bare(holder.primary),
+                None => to.parse()?,
+            };
+            let reply: ipc::RebindHostReply =
+                runtime(false)?.block_on(daemon_call(&paths, &Request::RebindHost { host, to }))?;
+            println!(
+                "Terminal now follows {} ({})",
+                reply.current, reply.session_id
+            );
+            println!("Undelivered for {}: {}", reply.retired, reply.undelivered);
+            for thread in reply.threads {
+                println!("  {} #{}", thread.committee, thread.seq);
+            }
+            Ok(())
+        }
+        SessionCmd::Resume { which, dry_run } => {
+            let paths = Paths::from_env()?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let Some(selector) = pause_selector(which, true)? else {
+                return Ok(());
+            };
+            runtime(false)?.block_on(resume_sessions(&paths, &selector, dry_run, locale))
+        }
+        SessionCmd::Restore {
+            senator,
+            model,
+            attach,
+        } => {
+            if attach {
+                require_attach_terminal()?;
+            }
+            let paths = Paths::from_env()?;
+            let senator = session_senator(&paths, &senator)?;
+            launch(
+                &Request::Restore {
+                    senator,
+                    session: runtime(false)?.block_on(ipc::caller_selector(&paths.socket()))?,
+                    model: model.into(),
+                },
+                output,
+                attach,
+            )
+        }
+        SessionCmd::Replace {
+            senator,
+            prompt,
+            prompt_file,
+            model,
+            attach,
+        } => {
+            if attach {
+                require_attach_terminal()?;
+            }
+            let prompt = match prompt_file {
+                Some(path) => Some(
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("read the prompt file {}", path.display()))?,
+                ),
+                None => prompt,
+            };
+            if prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
+                anyhow::bail!("the prompt is empty");
+            }
+            let paths = Paths::from_env()?;
+            let senator = session_senator(&paths, &senator)?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let reply: crate::ipc::ReplaceReply = runtime(false)?.block_on(ipc::request(
+                &paths.socket(),
+                &Request::Replace {
+                    senator,
+                    prompt,
+                    model: model.into(),
+                },
+                Duration::from_secs(1),
+                REPLACE_TIMEOUT,
+            ))?;
+            println!(
+                "{}",
+                output.text(&crate::sessions::render_replace(&reply, locale))
+            );
+            if attach {
+                use std::io::Write as _;
+                std::io::stdout().flush()?;
+                return runtime(false)?.block_on(attach_launched(
+                    &paths,
+                    reply.session_id,
+                    &reply.new.to_string(),
+                ));
+            }
+            Ok(())
+        }
+        SessionCmd::Find { senator } => {
+            let paths = Paths::from_env()?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let senator = pick_alias(senator)?;
+            let found: ipc::FindReply =
+                runtime(false)?.block_on(daemon_call(&paths, &Request::FindSession { senator }))?;
+            println!("{}", render_found(&found, locale));
+            Ok(())
+        }
+        SessionCmd::Approve {
+            senator,
+            once,
+            always,
+            deny,
+        } => {
+            use crate::approvals::Decision;
+            let paths = Paths::from_env()?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let senator = match senator {
+                Some(senator) => session_senator(&paths, &senator)?,
+                None => {
+                    let rows = runtime(false)?
+                        .block_on(daemon_call::<ipc::SessionsReply>(
+                            &paths,
+                            &Request::Sessions,
+                        ))?
+                        .rows;
+                    let (senator, announcement) =
+                        the_waiting_prompt(&rows, once || always || deny, locale)
+                            .map_err(|message| anyhow::anyhow!(message))?;
+                    // Said before the answer is sent, so it is never a surprise.
+                    eprintln!("{announcement}");
+                    AliasName::bare(senator)
+                }
+            };
+            let decision = if deny {
+                Decision::Deny
+            } else if always {
+                Decision::AllowForSession
+            } else {
+                Decision::Allow
+            };
+            let request = Request::ApproveSession { senator, decision };
+            let timeout = if announce_authentication(&request) {
+                crate::host::REQUEST_TIMEOUT + crate::app_confirmation::LIFETIME
+            } else {
+                crate::host::REQUEST_TIMEOUT
+            };
+            let reply: crate::ipc::ApproveSessionReply = runtime(false)?.block_on(ipc::request(
+                &paths.socket(),
+                &request,
+                Duration::from_secs(1),
+                timeout,
+            ))?;
+            let who = senate_core::Address::senator(&reply.senator).in_text();
+            let verb = match (decision, locale) {
+                (Decision::Allow, senate_core::Locale::En) => "allowed once",
+                (Decision::AllowForSession, senate_core::Locale::En) => "always allowed",
+                (_, senate_core::Locale::En) => "denied",
+                (Decision::Allow, senate_core::Locale::Zh) => "已允许一次",
+                (Decision::AllowForSession, senate_core::Locale::Zh) => "已始终允许",
+                (_, senate_core::Locale::Zh) => "已拒绝",
+            };
+            let tool = reply
+                .tool
+                .as_deref()
+                .map(|tool| format!(": {}", crate::host_approval::tool_label(tool)))
+                .unwrap_or_default();
+            match locale {
+                senate_core::Locale::En => println!("{verb} {who}'s prompt{tool}"),
+                senate_core::Locale::Zh => println!("{verb} {who} 的权限请求{tool}"),
+            }
+            if reply.audit_pending {
+                eprintln!(
+                    "{}",
+                    locale.pick(
+                        "记录已排队，稍后写入委员会日志。",
+                        "The note is queued for the committee log."
+                    )
+                );
+            }
+            Ok(())
+        }
+        SessionCmd::Prune => {
+            let paths = Paths::from_env()?;
+            let locale = BridgeConfig::locale_at(&paths.config());
+            let rt = runtime(false)?;
+            let reply: crate::ipc::PruneReply = rt.block_on(ipc::request(
+                &paths.socket(),
+                &Request::PruneHosts,
+                Duration::from_secs(1),
+                crate::host::REQUEST_TIMEOUT,
+            ))?;
+            for id in &reply.stopped {
+                println!(
+                    "{}",
+                    locale.pick(
+                        format!("已停止孤立的终端宿主 {id}"),
+                        format!("stopped orphaned host {id}"),
+                    )
+                );
+            }
+            println!(
+                "{}",
+                locale.pick(
+                    format!(
+                        "停止了 {} 个孤立宿主，清理了 {} 个已结束宿主的目录。",
+                        reply.stopped.len(),
+                        reply.removed.len()
+                    ),
+                    format!(
+                        "Stopped {} orphaned host(s); cleared {} ended host director(ies).",
+                        reply.stopped.len(),
+                        reply.removed.len()
+                    ),
+                )
+            );
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_session_host(
+    id: EventId,
+    harness: HostedRuntime,
+    cwd: PathBuf,
+    session_id: String,
+    program: PathBuf,
+    resume: bool,
+    codex_remote: Option<String>,
+    codex_lease: Option<PathBuf>,
+    name: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    acp: Option<String>,
+    prompt_quiet_ms: Option<u64>,
+) -> anyhow::Result<()> {
+    let paths = Paths::from_env()?;
+    // Codex's speed goes to its app-server from the daemon; the
+    // terminal host passes only command-line settings.
+    let acp = acp
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .context("--acp is not an ACP launch")?
+        .unwrap_or_default();
+    let model = crate::ipc::HostedModel::new(model, effort, None).with_acp(acp);
+    let prompt_quiet =
+        prompt_quiet_ms.map_or(crate::host::prompt::QUIET, std::time::Duration::from_millis);
+    runtime(false)?.block_on(crate::host::run(
+        &paths,
+        &id,
+        harness,
+        &cwd,
+        &crate::host::SessionCommand {
+            session_id: &session_id,
+            program: &program,
+            resume,
+            codex_remote: codex_remote.as_deref(),
+            codex_lease: codex_lease.as_deref(),
+            name: name.as_deref(),
+            model: &model,
+            prompt_quiet,
+            // Told to this process in its environment, by whoever
+            // started it.
+            test_owner: None,
+        },
+    ))
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn hosted_launch_commands_parse_attach_in_both_spellings() {
+    let spawn = Cli::try_parse_from([
+        "senate", "spawn", "codex", "--attach", "--prompt", "fixture",
+    ])
+    .unwrap();
+    assert!(matches!(
+        spawn.command,
+        Some(Cmd::Spawn(SpawnArgs { attach: true, .. }))
+    ));
+    for operation in ["replace", "restore"] {
+        let cmd =
+            Cli::try_parse_from(["senate", "session", operation, "refund-v2::reviewer", "-a"])
+                .unwrap();
+        assert!(matches!(
+            cmd.command,
+            Some(Cmd::Session {
+                command: SessionCmd::Restore { attach: true, .. }
+                    | SessionCmd::Replace { attach: true, .. }
+            })
+        ));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_spawn_without_a_runtime_names_the_runtimes_and_profiles() {
+    let none = no_runtime(&[], Locale::En);
+    assert!(
+        none.contains("`senate spawn claude` (or codex, agy)")
+            && none.contains("none is configured yet"),
+        "{none}"
+    );
+    let some = no_runtime(&["review".to_owned(), "fast".to_owned()], Locale::En);
+    assert!(
+        some.ends_with("or `senate spawn --profile review`. Launch profiles: review, fast."),
+        "{some}"
+    );
+    let zh = no_runtime(&["review".to_owned()], Locale::Zh);
+    assert!(zh.contains("`senate spawn --profile review`"), "{zh}");
+}
+
+#[cfg(test)]
+#[test]
+fn no_profiles_shows_one_to_copy_and_where() {
+    let text = profiles_example(
+        std::path::Path::new("/home/a/.senate/senate.toml"),
+        Locale::En,
+    );
+    assert!(
+        text.starts_with("Add one to /home/a/.senate/senate.toml"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[profiles.review]\nruntime = \"codex\""),
+        "{text}"
+    );
+    assert!(text.contains("`senate spawn --profile review`"), "{text}");
+    // The daemon reads the file at each use.
+    assert!(text.ends_with("the daemon needs no restart."), "{text}");
+    // What it shows parses as a profile.
+    let toml = text.split("\n\n").nth(1).unwrap();
+    let parsed: toml::Table = toml.parse().unwrap();
+    assert_eq!(
+        parsed["profiles"]["review"]["runtime"].as_str(),
+        Some("codex")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn approve_without_a_name_takes_only_the_one_waiting_prompt_and_says_so() {
+    use crate::ipc::{HostState, HostedPrompt};
+    use crate::sessions::tests::row;
+    let asking = |name: &str, alias: &str, screen: bool| {
+        let mut row = row(name, Some(alias), HostState::Running);
+        row.prompt = Some(HostedPrompt {
+            notice_id: None,
+            tool: Some("Bash".into()),
+            since: chrono::Utc::now(),
+            screen,
+        });
+        row
+    };
+    let quiet = row("codex-9", Some("quiet"), HostState::Running);
+    let one = [asking("claude-1", "reviewer", false), quiet.clone()];
+    let (senator, said) = the_waiting_prompt(&one, true, Locale::En).unwrap();
+    assert_eq!(senator.as_str(), "claude-1");
+    assert!(said.starts_with("Answering reviewer's prompt: "), "{said}");
+    // The answer is never assumed when the session is.
+    let refused = the_waiting_prompt(&one, false, Locale::En).unwrap_err();
+    assert!(
+        refused.contains("give the answer: `senate session approve --once`"),
+        "{refused}"
+    );
+    // A choice only seen on the screen is not one approve can answer.
+    let screen = [asking("claude-1", "reviewer", true), quiet.clone()];
+    assert!(
+        the_waiting_prompt(&screen, true, Locale::En)
+            .unwrap_err()
+            .starts_with("No hosted session")
+    );
+    let two = [
+        asking("claude-1", "reviewer", false),
+        asking("claude-2", "builder", false),
+    ];
+    let listed = the_waiting_prompt(&two, true, Locale::En).unwrap_err();
+    assert!(
+        listed.starts_with("2 sessions have a prompt waiting") && listed.contains("\n  builder  "),
+        "{listed}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn find_says_which_terminal_rings_or_that_none_holds_it() {
+    let found = |attached, tty: Option<&str>| ipc::FindReply {
+        name: "senate::main".into(),
+        attached,
+        tty: tty.map(str::to_owned),
+    };
+    assert_eq!(
+        render_found(&found(true, Some("/dev/ttys012")), Locale::En),
+        "senate::main is attached in ttys012: that terminal now rings and shows \"Senate: this terminal\" in its title."
+    );
+    assert_eq!(
+        render_found(&found(false, None), Locale::En),
+        "senate::main is not attached in any terminal; `senate attach senate::main` opens it here."
+    );
+}
