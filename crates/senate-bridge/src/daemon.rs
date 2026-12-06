@@ -1102,16 +1102,6 @@ async fn start_bridge(
     front.observe = observe;
     front.remote = remote.as_ref().map(|(service, _)| service.clone());
     let front = Arc::new(front);
-    match front.mark_legacy_sessions() {
-        Ok(0) => {}
-        Ok(count) => tracing::warn!(
-            count,
-            "sessions started before process bindings keep working advisorily until restarted"
-        ),
-        Err(error) => {
-            tracing::warn!(%error, "could not record sessions from before process bindings")
-        }
-    }
 
     let listener =
         local::Listener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
@@ -4106,7 +4096,6 @@ impl Shared {
                 on_heap(|| self.on_secretaries(&session, action, for_, secretary, expires_at)).await,
             ),
             Request::SetUnsafeMode { enabled } => wrap(self.on_set_unsafe_mode(enabled)),
-            Request::Roles => wrap(on_heap(|| self.on_roles()).await),
             Request::Waiting { session_id } => wrap(on_heap(|| self.on_waiting(&session_id)).await),
             Request::SessionEnd { session_id, .. } => {
                 self.sessions_changed(wrap(on_heap(|| self.on_session_end(&session_id, None)).await))
@@ -4708,18 +4697,6 @@ impl Shared {
                 && host_status.hosted.contains_key(&session.session_id)
                 && !matches!(self.store.codex_backend(&session.session_id), Ok(Some(_)))
         });
-        let legacy = sessions
-            .iter()
-            .filter(|session| self.is_legacy(session))
-            .count();
-        let legacy = (legacy > 0).then(|| match self.locale {
-            Locale::Zh => format!(
-                "{legacy} 个会话早于本版本启动，重启前仅以旧方式（提示性）识别：托管的用 senate session restart --all-outdated，原生的请自行重启。"
-            ),
-            Locale::En => format!(
-                "{legacy} session(s) started before this version are identified the old, advisory way until restarted: senate session restart --all-outdated for hosted ones; restart native ones yourself."
-            ),
-        });
         let mut guard_parts = Vec::new();
         if let Some(notice) = crate::app_confirmation::security_status(&Paths::new(&self.home)).1 {
             guard_parts.push(notice);
@@ -4739,9 +4716,6 @@ impl Shared {
             approval_guard::user_presence_auth_notice(self.locale, self.config.user_presence_auth())
         {
             guard_parts.push(notice.to_owned());
-        }
-        if let Some(legacy) = legacy {
-            guard_parts.push(legacy);
         }
         let person_guard_advisory = (!guard_parts.is_empty()).then(|| guard_parts.join(" "));
         Ok(StatusReply {
@@ -7932,18 +7906,6 @@ impl Front {
             }
             Err(error) => return Reply::err(internal(error)),
         }
-        if !self.scope_fixture
-            && crate::host::legacy_viewer(&paths, host)
-            && let Some(health) = crate::host::health(&paths, host)
-        {
-            return Reply::err(IpcError::new(
-                codes::LEGACY_HOST,
-                format!(
-                    "This terminal {}. Save your work, then run senate session restart --all-outdated.",
-                    health.notice()
-                ),
-            ));
-        }
         wrap(
             crate::host::control::grant_viewer(
                 &paths,
@@ -8090,13 +8052,6 @@ async fn serve_connection(
                         )
                     }
                 };
-                // A request without any proof: from a client that predates
-                // them (a 0.12.3 MCP server in a session still running), or
-                // an unsigned one. Its Unix peer only serves a legacy session.
-                #[cfg(target_os = "macos")]
-                let unproven = peer.filter(|_| session_peer.is_none());
-                #[cfg(not(target_os = "macos"))]
-                let unproven: Option<u32> = None;
                 #[cfg(target_os = "linux")]
                 let (line, person_peer, session_peer, signed_app, remote_operator) = {
                     let known = if crate::linux_scope::available() {
@@ -8163,22 +8118,10 @@ async fn serve_connection(
                             let paths = Paths::new(&runtime.home);
                             let owner = crate::host::host_owner(&paths, host_id);
                             let bound = runtime.store.session_host(session_id).ok().flatten();
-                            // A host from before process bindings (a legacy
-                            // session's) recorded no owner and sends no proof.
-                            let legacy = || {
-                                runtime
-                                    .store
-                                    .session(session_id)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|session| {
-                                        unproven.is_some() && shared.is_legacy(&session)
-                                    })
-                            };
                             let verified = bound.as_ref() == Some(host_id)
-                                && (owner.is_some_and(|owner| {
+                                && owner.is_some_and(|owner| {
                                     Some(owner.pid) == session_peer && owner.live()
-                                }) || legacy());
+                                });
                             return (!verified).then(|| {
                                 IpcError::bad_request(
                                     "The caller is not the session's terminal host",
@@ -8191,9 +8134,9 @@ async fn serve_connection(
                                 .filter(|selector| **selector != SessionSelector::default())
                         {
                             let verified = if role_proof {
-                                shared.verify_bound_selector(session_peer, unproven, selector)
+                                shared.verify_bound_selector(session_peer, selector)
                             } else {
-                                shared.verify_selector_owner(session_peer, unproven, selector)
+                                shared.verify_selector_owner(session_peer, selector)
                             };
                             return match verified {
                                 Ok(session_id) => {
@@ -8211,9 +8154,7 @@ async fn serve_connection(
                                 session_id: Some(id.to_owned()),
                                 claude_pid: None,
                             };
-                            shared
-                                .verify_selector_owner(session_peer, unproven, &selector)
-                                .err()
+                            shared.verify_selector_owner(session_peer, &selector).err()
                         })
                     })
                 };
@@ -8330,7 +8271,6 @@ async fn serve_connection(
                         if let Some(trace) = trace {
                             let outcome = match reply.error.as_ref().map(|error| error.code.as_str()) {
                                 None => "granted",
-                                Some(codes::LEGACY_HOST) => "legacy_socket",
                                 Some(codes::VIEWER_HOST_UNREACHABLE) => "host_unreachable",
                                 Some(_) if !admitted => "auth_refused",
                                 Some(_) => "broker_refused",
@@ -8420,25 +8360,11 @@ async fn serve_connection(
                             Request::SessionHook(report) => (report, true),
                             _ => unreachable!(),
                         };
-                        // A legacy session's hooks are taken as before the
-                        // bindings: its process is not bound until restart.
-                        let legacy = shared
-                            .primary()
-                            .store
-                            .session(&report.session_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|session| shared.is_legacy(&session));
-                        let hook_peer = if legacy {
-                            session_peer.or(unproven)
-                        } else {
-                            session_peer
-                        };
                         let checked = shared
-                            .bind_hook_process_claims(hook_peer, &mut report)
+                            .bind_hook_process_claims(session_peer, &mut report)
                             .await
                             .and_then(|()| {
-                                if fixture || legacy {
+                                if fixture {
                                     Ok(())
                                 } else {
                                     shared.record_hook_owner(session_peer, &report, native)

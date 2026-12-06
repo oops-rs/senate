@@ -100,8 +100,8 @@ argument-hint: inbox | take <seq> | join <committee> | handoff
 Senate 命令：`$ARGUMENTS`
 
 - `inbox`，或什么都不写：调用 mcp__senate__inbox，原样显示它的列表。
-- `take <seq>`：用 thread=<seq> 调用 mcp__senate__take。然后告诉我这个 thread 现在归我了：\
-它不会再交给任何 agent，由我自己在这里回答。
+- `take <seq>`：接管 thread 只能由本人在终端操作。请直接告诉我在终端里运行 `senate thread take <seq>`：\
+执行后这个 thread 就归我了，不再交给任何 agent，由我自己回答。
 - `join <committee>`：用 committee=<committee> 调用 mcp__senate__join。
 - `handoff`：我要离开一阵。先根据这个会话把三个 checkpoint 文件更新到最新：\
 `.senate/PROGRESS.md`（已完成 / 进行中 / 下一步）、`.senate/DECISIONS.md`（本地的决定，\
@@ -122,8 +122,9 @@ argument-hint: inbox | take <seq> | join <committee> | handoff
 Senate command: `$ARGUMENTS`
 
 - `inbox`, or nothing: call mcp__senate__inbox and show its list as it is.
-- `take <seq>`: call mcp__senate__take with thread=<seq>. Then tell me the thread is mine now: \
-nothing more of it goes to agents, and I answer it myself, here.
+- `take <seq>`: taking a thread is a person-only terminal command. Tell me to run \
+`senate thread take <seq>` in a terminal; once I do, the thread is mine, nothing more of it goes \
+to agents, and I answer it myself.
 - `join <committee>`: call mcp__senate__join with committee=<committee>.
 - `handoff`: I am about to step away. First bring the three checkpoint files up to date from \
 this session: `.senate/PROGRESS.md` (done / in progress / next), `.senate/DECISIONS.md` (local \
@@ -1294,14 +1295,15 @@ mod tests {
         let en = command_md(Locale::En);
         for md in [&zh, &en] {
             assert!(md.contains(COMMAND_MARKER));
-            assert!(md.contains("mcp__senate__take") && md.contains("$ARGUMENTS"));
+            assert!(md.contains("senate thread take <seq>") && md.contains("$ARGUMENTS"));
+            assert!(!md.contains("mcp__senate__take"));
             assert!(
                 md.contains("`senate ask`, `senate tell` and `senate reply`")
                     || md.contains("`senate ask`、`senate tell` 和 `senate reply`")
             );
         }
-        assert!(zh.contains("告诉我这个 thread 现在归我了"));
-        assert!(en.contains("tell me the thread is mine now"));
+        assert!(zh.contains("在终端里运行 `senate thread take <seq>`"));
+        assert!(en.contains("run `senate thread take <seq>` in a terminal"));
         std::fs::create_dir_all(claude.join("commands")).unwrap();
         // Ours in one language is rewritten in the other.
         std::fs::write(opts.command_path(), &en).unwrap();

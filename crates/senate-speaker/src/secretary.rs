@@ -97,9 +97,6 @@ pub const DEFAULT_NAME: &str = "secretary";
 pub const SECRETARY_FILE: &str = "secretary.toml";
 /// A committee's file is `<committee>` followed by this.
 pub const COMMITTEE_FILE_SUFFIX: &str = ".secretary.toml";
-/// The tables of a main configuration read as if they were
-/// `secretary.toml`, for compatibility.
-pub const COMPAT_SECTIONS: [&str; 2] = ["secretary", "speaker"];
 
 /// What the built-in session may do on the Speaker's desk without leaving it
 /// for the Speaker. A duty left out is left on the desk.
@@ -385,55 +382,19 @@ pub(crate) fn without_credentials(url: &str) -> String {
     }
 }
 
-/// The keys a `[speaker]` table held for its model, by their old names.
-const OLD_MODEL_KEYS: [&str; 4] = [
+/// Keys on [`SpeakerConfig`] that are owned by `[model]` rather than
+/// `secretary.toml` behaviour.
+const MODEL_BEHAVIOUR_KEYS: [&str; 4] = [
     "model",
     "brain_deadline_secs",
     "triage_deadline_secs",
     "brain_token_budget",
 ];
 
-/// The keys only a secretary file (or a `[secretary]` table) says, which
-/// [`SpeakerConfig`] does not hold.
+/// The keys only a secretary file says, which [`SpeakerConfig`] does not hold.
 pub const SECRETARY_KEYS: [&str; 4] = ["name", "instructions", "instructions_file", "duties"];
 
-/// A `[speaker]` (or `[secretary]`) table as the main configuration holds
-/// it: its model keys taken out (they belong under `[model]` now), the rest
-/// left as `secretary.toml` would say it. `None` for the model when the table
-/// had no model key.
-pub fn split_model_keys(mut table: toml::Table) -> (toml::Table, Option<ModelSettings>) {
-    let mut model = ModelSettings::default();
-    let mut found = false;
-    for key in OLD_MODEL_KEYS {
-        let Some(value) = table.remove(key) else {
-            continue;
-        };
-        found = true;
-        match (key, value) {
-            ("model", toml::Value::String(id)) => model.model = Some(id),
-            ("model", toml::Value::Table(inner)) => {
-                // Already the new shape inside the old table.
-                if let Ok(settings) = toml::Value::Table(inner).try_into::<ModelSettings>() {
-                    model = settings.over(&model);
-                }
-            }
-            ("brain_deadline_secs", toml::Value::Integer(n)) => {
-                model.deadline_secs = u64::try_from(n).ok();
-            }
-            ("triage_deadline_secs", toml::Value::Integer(n)) => {
-                model.triage_deadline_secs = u64::try_from(n).ok();
-            }
-            ("brain_token_budget", toml::Value::Integer(n)) => {
-                model.token_budget = u64::try_from(n).ok();
-            }
-            _ => {}
-        }
-    }
-    (table, found.then_some(model))
-}
-
-/// What `config` says that its defaults do not: the table an older
-/// caller's whole [`SpeakerConfig`] stands for. `data_dir` and `locale`
+/// What `config` says that its defaults do not: `data_dir` and `locale`
 /// are the deployment's and left out.
 pub fn table_of_config(config: &SpeakerConfig) -> toml::Table {
     let mut defaults = SpeakerConfig::new(config.data_dir.clone());
@@ -446,9 +407,8 @@ pub fn table_of_config(config: &SpeakerConfig) -> toml::Table {
     table
 }
 
-/// Whether `table` says only what a secretary file may say (its model keys
-/// already taken out: [`split_model_keys`]). The message names the first
-/// key that is wrong.
+/// Whether `table` says only what a secretary file may say. The message names
+/// the first key that is wrong.
 pub fn check_table(table: &toml::Table) -> Result<(), String> {
     toml::Value::Table(table.clone())
         .try_into::<SecretaryFile>()
@@ -470,13 +430,6 @@ pub struct BaseLayer {
     /// Other defaults the deployment gives, under every file (the rules
     /// for work a runner implies, say): keys as `secretary.toml` says them.
     pub deployment: toml::Table,
-    /// An old `[speaker]` or a `[secretary]` table, read as if it were
-    /// `secretary.toml` (model keys taken out: [`split_model_keys`]), and
-    /// which it was (`"speaker"`). Its presence configures a model (the
-    /// environment's, when it named none), as such a table always did.
-    pub compat: Option<(String, toml::Table)>,
-    /// The model keys found in the compatibility table, when it had any.
-    pub compat_model: Option<ModelSettings>,
     /// `[model]`. `Some` (even empty) says a model is configured.
     pub model: Option<ModelSettings>,
 }
@@ -503,31 +456,47 @@ impl BaseLayer {
         self
     }
 
-    /// With the compatibility table `section` (`speaker` or `secretary`) as
-    /// written: its model keys are taken out here.
-    pub fn with_compat(mut self, section: &str, table: toml::Table) -> Self {
-        let (behaviour, model) = split_model_keys(table);
-        self.compat = Some((section.to_owned(), behaviour));
-        self.compat_model = model;
-        self
-    }
-
-    /// The layer an older caller's whole [`SpeakerConfig`] makes: what it
-    /// says beyond the defaults as the compatibility table `[speaker]`.
+    /// The layer a programmatic [`SpeakerConfig`] makes: what it says beyond
+    /// the defaults in `deployment`, and its model settings under `model`.
     pub fn of_config(config: &SpeakerConfig) -> Self {
-        Self::new(config.data_dir.clone(), config.locale)
-            .with_compat("speaker", table_of_config(config))
+        let defaults = SpeakerConfig::new(&config.data_dir);
+        let mut model = ModelSettings::default();
+        if let Some(id) = config.model.clone() {
+            model.model = Some(id);
+        }
+        if config.brain_deadline_secs != defaults.brain_deadline_secs {
+            model.deadline_secs = Some(config.brain_deadline_secs);
+        }
+        if config.triage_deadline_secs != defaults.triage_deadline_secs {
+            model.triage_deadline_secs = Some(config.triage_deadline_secs);
+        }
+        if config.brain_token_budget != defaults.brain_token_budget {
+            model.token_budget = Some(config.brain_token_budget);
+        }
+        let mut table = table_of_config(config);
+        for key in MODEL_BEHAVIOUR_KEYS {
+            table.remove(key);
+        }
+        let mut base = Self::new(config.data_dir.clone(), config.locale).with_model(model);
+        base.deployment = table;
+        base
     }
 
     /// The layer a main configuration file's table makes (`senate.toml` on
-    /// a machine, `senated.toml`): its `[model]`, and its `[secretary]` or
-    /// old `[speaker]` table. Refused when one of them says something a
-    /// secretary file may not, or both compatibility tables are there.
+    /// a machine, `senated.toml`): its `[model]` table. Refuses removed
+    /// `[speaker]` and `[secretary]` tables so they are never silently ignored.
     pub fn of_main_table(
         table: &toml::Table,
         data_dir: impl Into<PathBuf>,
         locale: Locale,
     ) -> Result<Self, String> {
+        for removed in ["speaker", "secretary"] {
+            if table.contains_key(removed) {
+                return Err(format!(
+                    "[{removed}] is no longer supported; configure the model under [model] and behaviour in {SECRETARY_FILE}"
+                ));
+            }
+        }
         let mut base = Self::new(data_dir, locale);
         if let Some(model) = table.get("model") {
             let model: ModelSettings = model
@@ -536,34 +505,12 @@ impl BaseLayer {
                 .map_err(|e: toml::de::Error| format!("[model]: {e}"))?;
             base.model = Some(model);
         }
-        let found: Vec<&str> = COMPAT_SECTIONS
-            .into_iter()
-            .filter(|s| table.contains_key(*s))
-            .collect();
-        match found.as_slice() {
-            [] => {}
-            [section] => {
-                let Some(toml::Value::Table(inner)) = table.get(*section) else {
-                    return Err(format!("[{section}] must be a table"));
-                };
-                base = base.with_compat(section, inner.clone());
-                if let Some((_, behaviour)) = &base.compat {
-                    check_table(behaviour).map_err(|e| format!("[{section}]: {e}"))?;
-                }
-            }
-            _ => {
-                return Err(
-                    "[secretary] and [speaker] both configure the built-in session; keep one (better: neither, and a secretary.toml)".into(),
-                );
-            }
-        }
         Ok(base)
     }
 
-    /// Whether a model is configured here: `[model]`, or a compatibility
-    /// table.
+    /// Whether a model is configured here (`[model]`).
     pub fn configures_model(&self) -> bool {
-        self.model.is_some() || self.compat.is_some()
+        self.model.is_some()
     }
 }
 
@@ -727,9 +674,6 @@ struct Layers {
     /// `secretary.toml`'s table (its last good content).
     file_table: Option<toml::Table>,
     committee_table: Option<toml::Table>,
-    /// Whether the compatibility table's behaviour is read (no
-    /// `secretary.toml`).
-    compat_read: bool,
 }
 
 /// The built-in session's configuration, re-read as its files change. Shared
@@ -781,7 +725,6 @@ impl SecretaryConfigs {
             state: Mutex::new(State::default()),
         };
         configs.name = configs.initial_name();
-        configs.notes = configs.start_notes();
         configs
     }
 
@@ -803,15 +746,6 @@ impl SecretaryConfigs {
     /// The deployment's language.
     pub fn locale(&self) -> Locale {
         self.base.locale
-    }
-
-    /// The compatibility table the main configuration holds (`speaker` or
-    /// `secretary`), when it holds one.
-    pub fn compat_section(&self) -> Option<&str> {
-        self.base
-            .compat
-            .as_ref()
-            .map(|(section, _)| section.as_str())
     }
 
     /// `<dir>/secretary.toml`.
@@ -974,27 +908,7 @@ impl SecretaryConfigs {
         }
     }
 
-    /// The notes of a start: how the compatibility table is read.
-    fn start_notes(&self) -> Vec<String> {
-        let l = self.base.locale;
-        let mut notes = Vec::new();
-        let Some((section, _)) = &self.base.compat else {
-            return notes;
-        };
-        let main = self.main_source(None).render(l);
-        let file = self.secretary_file();
-        match file.as_ref().filter(|f| f.exists()) {
-            Some(file) => notes.push(text::compat_file_wins(l, &main, section, file)),
-            None => notes.push(text::compat_read(l, &main, section, file.as_deref())),
-        }
-        if self.base.compat_model.is_some() {
-            notes.push(text::compat_model_keys(l, &main, section));
-        }
-        notes
-    }
-
-    /// The name at start: `secretary.toml`'s, else the compatibility
-    /// table's, else [`DEFAULT_NAME`].
+    /// The name at start: `secretary.toml`'s, else [`DEFAULT_NAME`].
     fn initial_name(&self) -> SenatorName {
         let mut state = self.lock();
         let from_file = self.secretary_file().and_then(|path| {
@@ -1007,13 +921,7 @@ impl SecretaryConfigs {
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .map(|name| (name, path))
         });
-        let from_table = self.base.compat.as_ref().and_then(|(section, table)| {
-            table
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|name| (name.to_owned(), self.main_source(Some(section)).as_path()))
-        });
-        let Some((name, file)) = from_file.or(from_table) else {
+        let Some((name, file)) = from_file else {
             return default_name();
         };
         match name.parse::<SenatorName>() {
@@ -1080,15 +988,11 @@ impl SecretaryConfigs {
         };
         let file_table = table_of(state, &secretary_file);
         let committee_table = table_of(state, &committee_file);
-        let compat_read = !secretary_file
-            .as_ref()
-            .is_some_and(|path| state.files.get(path).is_some_and(|f| f.stamp.is_some()));
         Layers {
             secretary_file,
             committee_file,
             file_table,
             committee_table,
-            compat_read,
         }
     }
 
@@ -1097,12 +1001,6 @@ impl SecretaryConfigs {
     fn model_layers(&self, layers: &Layers) -> (Vec<(Source, ModelSettings)>, Vec<Problem>) {
         let mut out = Vec::new();
         let mut problems = Vec::new();
-        if let Some((section, _)) = &self.base.compat {
-            out.push((
-                self.main_source(Some(section)),
-                self.base.compat_model.clone().unwrap_or_default(),
-            ));
-        }
         if let Some(model) = &self.base.model {
             out.push((self.main_source(Some("model")), model.clone()));
         }
@@ -1146,14 +1044,8 @@ impl SecretaryConfigs {
             self.log_once(state, &note, || info!("{note}"));
         }
 
-        // Layer 2: the deployment's defaults, then the compatibility table
-        // unless secretary.toml says it all.
+        // Layer 2: the deployment's defaults.
         let mut behaviour = self.deployment_table();
-        if let Some((_, compat)) = &self.base.compat
-            && layers.compat_read
-        {
-            merge(&mut behaviour, compat);
-        }
         let (model_layers, mut problems) = self.model_layers(&layers);
         for table in [&layers.file_table, &layers.committee_table]
             .into_iter()
@@ -1269,17 +1161,7 @@ impl SecretaryConfigs {
     fn base_only(&self) -> Effective {
         let mut speaker = SpeakerConfig::new(self.base.data_dir.clone());
         speaker.locale = self.base.locale;
-        let model = self
-            .base
-            .model
-            .clone()
-            .or_else(|| {
-                self.base
-                    .compat
-                    .as_ref()
-                    .map(|_| self.base.compat_model.clone().unwrap_or_default())
-            })
-            .filter(|m| (self.check)(m).is_ok());
+        let model = self.base.model.clone().filter(|m| (self.check)(m).is_ok());
         if let Some(model) = &model {
             model.apply_to(&mut speaker);
         }
@@ -1310,7 +1192,7 @@ impl SecretaryConfigs {
             let mut flat = BTreeMap::new();
             flatten("", table, &mut flat);
             for (key, value) in flat {
-                if OLD_MODEL_KEYS.contains(&key.as_str())
+                if MODEL_BEHAVIOUR_KEYS.contains(&key.as_str())
                     || key == "model"
                     || key.starts_with("model.")
                 {
@@ -1333,11 +1215,6 @@ impl SecretaryConfigs {
         );
         put(&defaults, &Source::Default);
         put(&self.deployment_table(), &self.main_source(None));
-        if let Some((section, compat)) = &self.base.compat
-            && layers.compat_read
-        {
-            put(compat, &self.main_source(Some(section)));
-        }
         if let (Some(path), Some(table)) = (&layers.secretary_file, &layers.file_table) {
             put(table, &Source::File(path.clone()));
         }
@@ -1655,47 +1532,6 @@ pub mod text {
             (Locale::Zh, false) => format!("{var}（未设置）"),
             (Locale::En, true) => format!("{var} (set)"),
             (Locale::En, false) => format!("{var} (not set)"),
-        }
-    }
-
-    /// The compatibility table is read as `secretary.toml`.
-    pub fn compat_read(l: Locale, main: &str, section: &str, file: Option<&Path>) -> String {
-        let file = file.map_or_else(
-            || super::SECRETARY_FILE.to_owned(),
-            |f| f.display().to_string(),
-        );
-        match l {
-            Locale::Zh => format!(
-                "{main} 中的 [{section}] 表按 secretary.toml 读取（兼容旧配置）。请把它移到 {file}。"
-            ),
-            Locale::En => format!(
-                "The [{section}] table of {main} is read as if it were secretary.toml (for compatibility). Move it to {file}."
-            ),
-        }
-    }
-
-    /// Both are there: the file wins.
-    pub fn compat_file_wins(l: Locale, main: &str, section: &str, file: &Path) -> String {
-        let file = file.display();
-        match l {
-            Locale::Zh => format!(
-                "{file} 与 {main} 中的 [{section}] 表同时存在：以文件为准，[{section}] 表中除模型设置外的内容不再读取。请把仍需要的内容移入该文件。"
-            ),
-            Locale::En => format!(
-                "Both {file} and the [{section}] table of {main} exist: the file wins, and the table is no longer read (except its model keys). Move what you still need into the file."
-            ),
-        }
-    }
-
-    /// Model keys found in the compatibility table.
-    pub fn compat_model_keys(l: Locale, main: &str, section: &str) -> String {
-        match l {
-            Locale::Zh => format!(
-                "{main} 的 [{section}] 表中有模型设置（model、brain_deadline_secs 等），仍会读取；请移到顶层 [model] 表（provider、model、api_key_env、deadline_secs、triage_deadline_secs、token_budget）。"
-            ),
-            Locale::En => format!(
-                "The [{section}] table of {main} holds model keys (model, brain_deadline_secs, …); they are still read. Move them to the top-level [model] table (provider, model, api_key_env, deadline_secs, triage_deadline_secs, token_budget)."
-            ),
         }
     }
 

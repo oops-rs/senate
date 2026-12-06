@@ -1940,37 +1940,6 @@ impl Shared {
 
     // ---- what `senate status` shows ----------------------------------------------
 
-    pub(crate) async fn on_roles(&self) -> Result<RolesReply, IpcError> {
-        let me = tokio::time::timeout(ROLE_TIMEOUT, self.api.me()).await;
-        let committees = match me {
-            Ok(Ok(me)) => {
-                self.note_senate(&me);
-                self.note_office(&me);
-                self.note_speaker(me.speaker.clone());
-                me.committees
-            }
-            _ => lock(&self.chairs).keys().cloned().collect(),
-        };
-        let mut chairs = Vec::new();
-        for committee in committees {
-            match tokio::time::timeout(ROLE_TIMEOUT, self.api.chair(&committee)).await {
-                Ok(Ok(info)) => {
-                    self.note_chair(&info);
-                    chairs.push(info);
-                }
-                _ => chairs.push(ChairInfo {
-                    chair: self.chair_of(&committee),
-                    committee,
-                    source: None,
-                }),
-            }
-        }
-        Ok(RolesReply {
-            chairs,
-            ..self.roles_now()
-        })
-    }
-
     /// The roles as this side knows them now, with no request: the office
     /// and the children `/v1/me` last named, the chairs known from the
     /// log, and the registration with the Senate above.

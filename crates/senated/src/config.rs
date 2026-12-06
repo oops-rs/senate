@@ -67,17 +67,14 @@ use std::sync::Arc;
 
 use senate_core::Locale;
 use senate_server::{ConfigError, ServerConfig};
-use senate_speaker::secretary::{COMPAT_SECTIONS, SECRETARY_KEYS, table_of_config};
-use senate_speaker::{BaseLayer, ModelSettings, SecretaryConfigs, SpeakerConfig, WorkConfig};
+use senate_speaker::{BaseLayer, ModelSettings, SecretaryConfigs, WorkConfig};
 use senate_work::{DockerRunner, DockerRunnerConfig, Forge, GhForge, GhForgeConfig, Runner};
 use serde::Deserialize;
 
 /// The sections this crate reads; anything else in [`ServerConfig::extra`]
 /// belongs to someone else.
-pub const KNOWN_SECTIONS: [&str; 7] = [
+pub const KNOWN_SECTIONS: [&str; 5] = [
     "model",
-    "secretary",
-    "speaker",
     "work",
     "chat_gateway",
     "a2a_senators",
@@ -165,10 +162,6 @@ impl WorkSection {
 pub struct SenatedConfig {
     pub managed: senate_bridge::managed::Config,
     pub server: ServerConfig,
-    /// `[speaker]` (or `[secretary]`), read for compatibility as if it were
-    /// `secretary.toml`; `None` when neither is there. It also configures
-    /// a model (the environment's, unless it names one), as it always did.
-    pub speaker: Option<SpeakerConfig>,
     /// `[work]`; `None`: the built-in session does no coding work.
     pub work: Option<WorkSection>,
 }
@@ -226,8 +219,8 @@ impl SenatedConfig {
         Self::from_server(ServerConfig::from_toml_str(text)?)
     }
 
-    /// Read `[speaker]` and `[work]` out of a server config's other
-    /// sections.
+    /// Read `[model]`, `[work]`, and managed senators out of a server config's
+    /// other sections.
     pub fn from_server(server: ServerConfig) -> Result<Self, SenatedConfigError> {
         let work: Option<WorkSection> = server
             .extra
@@ -242,42 +235,10 @@ impl SenatedConfig {
                     })
             })
             .transpose()?;
-        let section = compat_section(&server.extra);
-        let speaker = match section.and_then(|s| server.extra.get(s)).cloned() {
-            None => None,
-            Some(toml::Value::Table(mut table)) => {
-                for key in SECRETARY_KEYS {
-                    table.remove(key);
-                }
-                // What the Speaker does not say is the deployment's.
-                table.entry("data_dir").or_insert_with(|| {
-                    toml::Value::String(server.data_dir.to_string_lossy().into_owned())
-                });
-                table
-                    .entry("locale")
-                    .or_insert_with(|| toml::Value::String(server.locale.as_str().to_owned()));
-                let mut speaker: SpeakerConfig =
-                    toml::Value::Table(table).try_into().map_err(|source| {
-                        SenatedConfigError::Section {
-                            section: section.unwrap_or("speaker"),
-                            source,
-                        }
-                    })?;
-                if let Some(work) = &work
-                    && speaker.work.is_none()
-                {
-                    speaker.work = Some(WorkConfig::new(work.runner.allowed_repos.clone()));
-                }
-                Some(speaker)
-            }
-            Some(_) => {
-                return Err(SenatedConfigError::NotATable(section.unwrap_or("speaker")));
-            }
-        };
-        // `[model]` and the compatibility table say only what they may.
+        // Validate `[model]` and refuse removed `[speaker]` / `[secretary]` sections.
         BaseLayer::of_main_table(&server.extra, &server.data_dir, server.locale)
             .map_err(SenatedConfigError::Secretary)?;
-        if work.is_some() && speaker.is_none() && !server.extra.contains_key("model") {
+        if work.is_some() && !server.extra.contains_key("model") {
             return Err(SenatedConfigError::WorkWithoutSpeaker);
         }
         let managed: senate_bridge::managed::Config = toml::Value::Table(server.extra.clone())
@@ -296,7 +257,6 @@ impl SenatedConfig {
         Ok(Self {
             managed,
             server,
-            speaker,
             work,
         })
     }
@@ -309,36 +269,13 @@ impl SenatedConfig {
             .and_then(|m| m.clone().try_into().ok())
     }
 
-    /// The compatibility table the configuration holds: `secretary` or
-    /// `speaker`.
-    pub fn compat_section(&self) -> Option<&'static str> {
-        compat_section(&self.server.extra)
-    }
-
     /// What this configuration says for the built-in session: the layer
     /// under its files ([`BaseLayer`]). `main_file` names this
     /// configuration in what is shown.
     pub fn secretary_base(&self, main_file: Option<&Path>) -> BaseLayer {
-        let (data_dir, locale) = match &self.speaker {
-            Some(speaker) => (speaker.data_dir.clone(), speaker.locale),
-            None => (self.server.data_dir.clone(), self.server.locale),
-        };
-        let mut base = BaseLayer::new(data_dir, locale);
+        let mut base = BaseLayer::new(self.server.data_dir.clone(), self.server.locale);
         if let Some(model) = self.model() {
             base = base.with_model(model);
-        }
-        if let Some(speaker) = &self.speaker {
-            let section = self.compat_section().unwrap_or("speaker");
-            let mut table = table_of_config(speaker);
-            // What only a secretary file says, as written.
-            if let Some(toml::Value::Table(raw)) = self.server.extra.get(section) {
-                for key in SECRETARY_KEYS {
-                    if let Some(value) = raw.get(key) {
-                        table.insert(key.to_owned(), value.clone());
-                    }
-                }
-            }
-            base = base.with_compat(section, table);
         }
         if let Some(work) = &self.work {
             // The rules for work default to the runner's repositories.
@@ -364,12 +301,6 @@ impl SenatedConfig {
             .filter(|key| !KNOWN_SECTIONS.contains(key))
             .collect()
     }
-}
-
-/// The table of the main configuration read for compatibility: `[secretary]`
-/// before `[speaker]` (both at once is refused at load).
-fn compat_section(extra: &toml::Table) -> Option<&'static str> {
-    COMPAT_SECTIONS.into_iter().find(|s| extra.contains_key(*s))
 }
 
 /// Where `secretary.toml` sits for `senated --config <file>`: beside it.
@@ -417,10 +348,6 @@ pub fn load_secretary_home(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use senate_core::Locale;
-
     use super::*;
 
     fn config(extra: &str) -> Result<SenatedConfig, SenatedConfigError> {
@@ -460,30 +387,10 @@ token = "t"
         const EXAMPLE: &str = include_str!("../../../config/senated.example.toml");
         let example = EXAMPLE.replace("\r\n", "\n");
         let plain = SenatedConfig::from_toml_str(&example).expect("the example as shipped");
-        assert!(
-            plain.speaker.is_none(),
-            "no Speaker unless [speaker] is set"
-        );
+        assert!(plain.model().is_none(), "no model unless [model] is set");
         assert!(plain.other_sections().is_empty());
 
-        let start = example.find("# [speaker]").expect("a [speaker] example");
-        let full = format!(
-            "{}\n{}",
-            &example[..start],
-            uncommented(&example, "# [speaker]")
-        );
-        let s = SenatedConfig::from_toml_str(&full).expect("the example, uncommented");
-        let speaker = s.speaker.expect("[speaker]");
-        let rules = speaker.work.expect("[speaker.work]");
-        assert!(rules.allowed_repos.allows("example/project"));
-        assert!(rules.lists_developer("refund-v2", "bob"));
-        assert_eq!(rules.budget.max_turns, 200);
-        let work = s.work.expect("[work]");
-        assert_eq!(work.runner.image, "senate-runner:latest");
-        assert!(matches!(work.forge, Some(ForgeSection::Github(_))));
-        assert!(work.hands().1.is_some());
-
-        // `[model]` alone, uncommented, with the roster's optional keys.
+        // `[model]` and `[work]` uncommented together with the roster's optional keys.
         let model_start = example.find("# [model]").expect("a [model] example");
         let model_end = model_start
             + example[model_start..]
@@ -494,45 +401,53 @@ token = "t"
             + example[roster_start..]
                 .find("\n\n")
                 .expect("the block ends");
-        let with_model = format!(
-            "{}\n{}\n{}\n{}",
+        let work_start = example
+            .find("# [work.runner]")
+            .expect("a [work.runner] example");
+        let full = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
             &example[..roster_start],
             uncommented(&example[..roster_end], "# [roster]"),
             &example[roster_end..model_start],
             uncommented(&example[..model_end], "# [model]"),
+            &example[model_end..work_start],
+            uncommented(&example, "# [work.runner]"),
         );
-        let m = SenatedConfig::from_toml_str(&with_model).expect("[model], uncommented");
-        let model = m.model().expect("[model]");
+        let s = SenatedConfig::from_toml_str(&full).expect("the example, uncommented");
+        let model = s.model().expect("[model]");
         assert_eq!(model.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
-        let roster = m.server.roster().unwrap();
+        let roster = s.server.roster().unwrap();
         assert!(roster.speaker().is_some());
+        let work = s.work.expect("[work]");
+        assert_eq!(work.runner.image, "senate-runner:latest");
+        assert!(matches!(work.forge, Some(ForgeSection::Github(_))));
+        assert!(work.hands().1.is_some());
     }
 
     #[test]
     fn no_sections_serve_the_log_alone() {
         let s = config("").unwrap();
-        assert!(s.speaker.is_none());
+        assert!(s.model().is_none());
         assert!(s.work.is_none());
     }
 
     #[test]
-    fn the_speaker_takes_the_deployments_data_dir_and_locale() {
-        let s = config("[speaker]\nanswer_fallback_secs = 30\n").unwrap();
-        let speaker = s.speaker.unwrap();
-        assert_eq!(speaker.data_dir, PathBuf::from("/var/lib/senate"));
-        assert_eq!(speaker.locale, Locale::Zh);
-        assert_eq!(speaker.answer_fallback_secs, 30);
-
-        let own = config("[speaker]\ndata_dir = \"/srv/speaker\"\nlocale = \"en\"\n").unwrap();
-        let speaker = own.speaker.unwrap();
-        assert_eq!(speaker.data_dir, PathBuf::from("/srv/speaker"));
-        assert_eq!(speaker.locale, Locale::En);
+    fn removed_speaker_and_secretary_sections_are_refused() {
+        for section in ["speaker", "secretary"] {
+            let err = config(&format!("[{section}]\nanswer_fallback_secs = 30\n"))
+                .err()
+                .expect("removed section must not be silently ignored");
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("[{section}]")), "{msg}");
+            assert!(msg.contains("[model]"), "{msg}");
+            assert!(msg.contains("secretary.toml"), "{msg}");
+        }
     }
 
     #[test]
     fn a_work_section_gives_the_speaker_hands() {
         let s = config(
-            "[speaker]\n\
+            "[model]\n\
              [work.runner]\nimage = \"senate-runner:latest\"\nwork_root = \"/runs\"\n\
              allowed_repos = [\"o/r\"]\n\
              [work.forge]\nkind = \"github\"\ntoken_file = \"/run/secrets/gh\"\nrepos = [\"o/r\"]\n",
@@ -542,22 +457,15 @@ token = "t"
         assert!(
             matches!(&work.forge, Some(ForgeSection::Github(gh)) if gh.allowed_repos.allows("o/r"))
         );
-        // The Speaker's rules default to the runner's repos.
-        assert!(s.speaker.unwrap().work.unwrap().allowed_repos.allows("o/r"));
+        // The secretary base defaults work rules to the runner's repos.
+        let base = s.secretary_base(None);
+        assert!(base.deployment.contains_key("work"));
 
         let none = config(
-            "[speaker]\n[speaker.work]\nallowed_repos = [\"a/b\"]\n\
+            "[model]\n\
              [work.runner]\nimage = \"i\"\nwork_root = \"/runs\"\n[work.forge]\nkind = \"none\"\n",
         )
         .unwrap();
-        assert!(
-            none.speaker
-                .unwrap()
-                .work
-                .unwrap()
-                .allowed_repos
-                .allows("a/b")
-        );
         assert!(none.work.unwrap().hands().1.is_none());
 
         assert!(matches!(
@@ -568,21 +476,8 @@ token = "t"
 
     #[test]
     fn a_private_layers_section_is_kept_for_it() {
-        let s = config("[speaker]\n[chat]\nendpoint = \"unix:///run/chat.sock\"\n").unwrap();
+        let s = config("[model]\n[chat]\nendpoint = \"unix:///run/chat.sock\"\n").unwrap();
         assert_eq!(s.other_sections(), ["chat"]);
         assert!(s.server.extra["chat"].get("endpoint").is_some());
-        assert!(matches!(
-            SenatedConfig::from_toml_str(
-                "speaker = 3\nlisten = \"127.0.0.1:0\"\ndatabase_url = \"memory:\"\n"
-            ),
-            Err(SenatedConfigError::NotATable("speaker"))
-        ));
-        assert!(matches!(
-            config("[speaker]\nmode = \"loud\"\n"),
-            Err(SenatedConfigError::Section {
-                section: "speaker",
-                ..
-            })
-        ));
     }
 }

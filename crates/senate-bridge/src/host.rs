@@ -659,11 +659,6 @@ fn write_protocol(
     Ok(())
 }
 
-pub(crate) fn legacy_viewer(paths: &Paths, id: &EventId) -> bool {
-    let dir = directory(paths, id);
-    !dir.join("host-protocol.json").exists() && !dir.join("host-process").exists()
-}
-
 fn read_protocol(paths: &Paths, id: &EventId) -> Option<HostProtocol> {
     let bytes = std::fs::read(directory(paths, id).join("host-protocol.json")).ok()?;
     serde_json::from_slice(&bytes).ok()
@@ -674,22 +669,13 @@ pub(crate) fn protocol_version(paths: &Paths, id: &EventId) -> Option<u32> {
 }
 
 pub(crate) fn health(paths: &Paths, id: &EventId) -> Option<ipc::HostHealth> {
-    if let Some(protocol) = read_protocol(paths, id) {
-        let outdated = protocol.version < HOST_PROTOCOL;
-        let daemon_unverified =
-            protocol.daemon.pid != std::process::id() || !protocol.daemon.live();
-        return (outdated || daemon_unverified).then_some(ipc::HostHealth {
-            started_by: protocol.started_by,
-            outdated,
-            daemon_unverified,
-        });
-    }
-    // The first ticket-aware version wrote the generation file but had
-    // no version record. Legacy hosts wrote neither.
-    legacy_viewer(paths, id).then(|| ipc::HostHealth {
-        started_by: "an unrecorded pre-ticket version".into(),
-        outdated: true,
-        daemon_unverified: false,
+    let protocol = read_protocol(paths, id)?;
+    let outdated = protocol.version < HOST_PROTOCOL;
+    let daemon_unverified = protocol.daemon.pid != std::process::id() || !protocol.daemon.live();
+    (outdated || daemon_unverified).then_some(ipc::HostHealth {
+        started_by: protocol.started_by,
+        outdated,
+        daemon_unverified,
     })
 }
 
@@ -810,13 +796,6 @@ pub(crate) async fn open_viewer(
     .await;
     let stream = match result {
         Ok(nonce) => connect_viewer(socket, &nonce).await,
-        Err(ipc::ClientError::Remote(error)) if error.code == ipc::codes::LEGACY_HOST => {
-            if let Some(trace) = trace {
-                trace.event("broker_legacy_socket", serde_json::Value::Null);
-            }
-            eprintln!("{}", error.message);
-            UnixStream::connect(socket).await.map_err(Into::into)
-        }
         Err(error) => {
             let category = match &error {
                 ipc::ClientError::Remote(error) if error.code == ipc::codes::NOT_A_PERSON => {
@@ -2609,16 +2588,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_detection_does_not_fall_back_for_ticket_aware_hosts() -> anyhow::Result<()> {
+    fn protocol_health_reports_current_host_as_healthy() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let paths = Paths::new(home.path());
         let id = EventId::new();
         let host = directory(&paths, &id);
         std::fs::create_dir_all(&host)?;
-        assert!(legacy_viewer(&paths, &id));
-        assert!(health(&paths, &id).unwrap().outdated);
-        std::fs::write(host.join("host-process"), b"generation marker")?;
-        assert!(!legacy_viewer(&paths, &id));
+        assert!(health(&paths, &id).is_none());
         let owner = DaemonIdentity::capture(std::process::id())?;
         write_protocol(&paths, &id, &owner.process)?;
         assert!(health(&paths, &id).is_none());

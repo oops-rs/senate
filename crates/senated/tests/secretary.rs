@@ -143,57 +143,21 @@ async fn a_model_nothing_refers_to_runs_nothing() {
     daemon.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_old_speaker_table_with_model_keys_still_starts_with_its_notes() {
-    let (_dir, config) = home(
-        &format!(
-            "{PEOPLE}\n[speaker]\nmodel = \"scripted-model\"\nbrain_deadline_secs = 20\nanswer_fallback_secs = 30\n"
-        ),
-        &[],
-    );
-    let daemon = start(&config).await.unwrap();
-    assert!(daemon.has_speaker(), "the Speaker of an unattended root");
-    assert_eq!(
-        daemon.built_in_session().map(|n| n.as_str()),
-        Some("secretary")
-    );
-    let notes = daemon.secretary().notes().join("\n");
-    assert!(notes.contains("[speaker] table"), "{notes}");
-    assert!(
-        notes.contains("read as if it were secretary.toml"),
-        "{notes}"
-    );
-    assert!(notes.contains("top-level [model]"), "{notes}");
-    let effective = daemon.secretary().refresh(None);
-    assert_eq!(effective.speaker.answer_fallback_secs, 30);
-    assert_eq!(effective.speaker.brain_deadline_secs, 20);
-    assert_eq!(
-        effective.model.clone().unwrap().model.as_deref(),
-        Some("scripted-model")
-    );
-    let me = me(&daemon.base_url(), "t-wendell").await;
-    let office = me.office.expect("an office");
-    assert_eq!(office.speaker.to_string(), "senator::secretary");
-    assert_eq!(office.kind, SenatorKind::BuiltIn);
-    daemon.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn secretary_toml_wins_over_an_old_speaker_table_and_says_so() {
-    let (_dir, config) = home(
-        &format!("{PEOPLE}\n[speaker]\nanswer_fallback_secs = 30\n"),
-        &[("secretary.toml", "confirmation_ttl_secs = 90\n")],
-    );
-    let daemon = start(&config).await.unwrap();
-    let effective = daemon.secretary().refresh(None);
-    assert_eq!(
-        effective.speaker.answer_fallback_secs, 60,
-        "the table is not read"
-    );
-    assert_eq!(effective.speaker.confirmation_ttl_secs, 90);
-    let notes = daemon.secretary().notes().join("\n");
-    assert!(notes.contains("the file wins"), "{notes}");
-    daemon.shutdown().await.unwrap();
+#[test]
+fn removed_speaker_and_secretary_tables_are_refused() {
+    for section in ["speaker", "secretary"] {
+        let (_dir, config) = home(
+            &format!("{PEOPLE}\n[{section}]\nanswer_fallback_secs = 30\n"),
+            &[],
+        );
+        let err = SenatedConfig::load(&config)
+            .err()
+            .expect("removed compat table must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("[{section}]")), "{msg}");
+        assert!(msg.contains("[model]"), "{msg}");
+        assert!(msg.contains("secretary.toml"), "{msg}");
+    }
 }
 
 /// `senated`, isolated from the environment running the tests.
