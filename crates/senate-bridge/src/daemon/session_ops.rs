@@ -1,0 +1,1488 @@
+use super::*;
+
+impl Shared {
+    pub(super) fn on_hook_dropped(&self, report: HookDropReport) {
+        // These are unverified diagnostic hints only. Keep session, seat,
+        // binding and approval updates in the normal hook handlers.
+        let should_log = lock(&self.hook_drops).record(&report, Instant::now(), chrono::Utc::now());
+        if should_log {
+            tracing::warn!(kind = ?report.kind, runtime_hint = ?report.runtime_hint,
+                host_hint = ?report.host_id, parent_pid_hint = report.parent_pid, "hook stdin timed out");
+        }
+    }
+
+    pub(super) fn on_host_hook_processed(&self, host: &EventId, began: Instant) {
+        lock(&self.hook_drops).clear(host, began);
+    }
+
+    fn hook_drop_status(
+        &self,
+        sessions: &[Session],
+        hosted: &BTreeMap<String, Option<String>>,
+    ) -> Result<Option<HookDropStatus>, IpcError> {
+        let drops = lock(&self.hook_drops);
+        let Some((last_at, last)) = drops.last.clone() else {
+            return Ok(None);
+        };
+        let count = drops.count;
+        let active = drops.active_hosts(Instant::now());
+        drop(drops);
+        let mut hosted_last_at = BTreeMap::new();
+        if !active.is_empty() {
+            for session in sessions.iter().filter(|session| {
+                session.runtime == Runtime::Claude && hosted.contains_key(&session.session_id)
+            }) {
+                if let Some(host) = self
+                    .store
+                    .session_host(&session.session_id)
+                    .map_err(internal)?
+                    && let Some(at) = active.get(&host)
+                {
+                    hosted_last_at.insert(session.session_id.clone(), *at);
+                }
+            }
+        }
+        Ok(Some(HookDropStatus {
+            count,
+            last_at,
+            last,
+            hosted_last_at,
+        }))
+    }
+
+    /// `senate session list`: each hosted session on record, with its host's
+    /// state now, and each host running with no session.
+    pub(super) async fn on_sessions(
+        &self,
+        include_transcript: bool,
+    ) -> Result<crate::ipc::SessionsReply, IpcError> {
+        // An alias is the Senate's to say; one that does not answer in time
+        // leaves each session under its senator's own name.
+        let aliases = tokio::time::timeout(Duration::from_secs(2), self.api.aliases())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        self.session_rows(include_transcript, aliases).await
+    }
+
+    pub(super) async fn session_rows(
+        &self,
+        include_transcript: bool,
+        aliases: Option<senate_core::alias::KnownAliases>,
+    ) -> Result<crate::ipc::SessionsReply, IpcError> {
+        use crate::ipc::{HostState, LocalSessionRow, SessionRow, SessionsReply};
+        let paths = Paths::new(&self.home);
+        let chairs: BTreeMap<_, _> = self.known_chairs().into_iter().collect();
+        let mut rows = Vec::new();
+        let mut known = BTreeSet::new();
+        let paused: BTreeSet<SenatorName> = self
+            .store
+            .all_paused()
+            .map_err(internal)?
+            .into_iter()
+            .map(|p| p.agent)
+            .collect();
+        let mut hosted = self.store.hosted_sessions().map_err(internal)?;
+        hosted.retain(|(_, host_id)| known.insert(host_id.clone()));
+        let mut local = Vec::new();
+        for session in self.store.live_sessions().map_err(internal)? {
+            if !self.hosts.unpublished(&session.session_id)
+                && self
+                    .store
+                    .session_host(&session.session_id)
+                    .map_err(internal)?
+                    .is_none()
+            {
+                local.push(session);
+            }
+        }
+        let mut transcripts = if include_transcript {
+            self.sidebar_transcripts(hosted.iter().map(|(session, _)| session).chain(&local))
+                .await
+        } else {
+            HashMap::new()
+        };
+        let needs_person = self
+            .human_attention(hosted.iter().map(|(s, _)| s).chain(&local))
+            .await;
+        let mut prompts = self.hosted_prompts();
+        let standings = self.standings();
+        for (session, host_id) in hosted {
+            let facts = crate::host::facts(&paths, &host_id).map_err(IpcError::internal)?;
+            let mut host_health = facts
+                .running
+                .then(|| crate::host::health(&paths, &host_id))
+                .flatten();
+            if host_health
+                .as_ref()
+                .is_some_and(|health| health.daemon_unverified && !health.outdated)
+            {
+                crate::host::control::refresh_daemon_identity(&paths, &host_id).await;
+                host_health = crate::host::health(&paths, &host_id);
+            }
+            let prompt = prompts.remove(&host_id);
+            let committee = session.committee().cloned();
+            let alias = committee
+                .as_ref()
+                .and_then(|c| aliases.as_ref()?.alias_of(c, &session.agent).cloned());
+            let (last_activity, title) = session_timeline::sidebar_metadata(
+                &session,
+                facts.started_at,
+                transcripts.remove(&session.session_id),
+            );
+            let prompt_at = prompt
+                .as_ref()
+                .map(|p| p.since.timestamp_millis())
+                .into_iter()
+                .chain(needs_person.get(&session.session_id).copied())
+                .min();
+            let (evidence, attention_tier, attention_since) =
+                self.session_attention(&session, prompt_at, Some(&facts))?;
+            rows.push(SessionRow {
+                attention_tier,
+                attention_since,
+                host_health: host_health.map(Box::new),
+                codex_scope_advisory: facts.running
+                    && session.runtime == Runtime::Codex
+                    && self
+                        .store
+                        .codex_backend(&session.session_id)
+                        .map_err(internal)?
+                        .is_none(),
+                tty: crate::host::socket(&paths, &host_id),
+                host_id,
+                session_id: session.session_id.clone(),
+                primary: session.agent.clone(),
+                shown_name: Some(senate_core::alias::display_name(
+                    aliases.as_ref(),
+                    committee.as_ref(),
+                    &session.agent,
+                )),
+                alias,
+                chair: committee.as_ref().and_then(|c| chairs.get(c)) == Some(&session.agent),
+                committee,
+                runtime: session.runtime,
+                model: self
+                    .store
+                    .hosted_model(&session.session_id)
+                    .map_err(internal)?,
+                dir: session.cwd.clone(),
+                branch: session.branch.clone(),
+                working: matches!(evidence, evidence::Evidence::Working(_)),
+                last_activity,
+                title,
+                state: if facts.running {
+                    HostState::Running
+                } else {
+                    HostState::Stopped
+                },
+                started_at: facts.started_at,
+                attached: facts.attached,
+                typed_secs_ago: facts.typed_secs_ago,
+                viewer_tty: facts.viewer_tty,
+                delivery: self.session_delivery(evidence, standings.get(&session.session_id)),
+                prompt,
+                paused: !facts.running && paused.contains(&session.agent),
+            });
+        }
+        rows.sort_by(|a, b| {
+            b.is_running()
+                .cmp(&a.is_running())
+                .then_with(|| a.label().cmp(&b.label()))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        let orphans = crate::host::running_ids(&paths)
+            .map_err(IpcError::internal)?
+            .into_iter()
+            // A scratch terminal has no session by design: `senate terminal
+            // list` shows those.
+            .filter(|id| {
+                !known.contains(id)
+                    && !self.hosts.launching(id)
+                    && !crate::host::scratch::is_scratch(&paths, id)
+            })
+            .collect();
+        let mut local_rows = Vec::new();
+        for session in local {
+            let committee = session.committee().cloned();
+            let alias = committee
+                .as_ref()
+                .and_then(|c| aliases.as_ref()?.alias_of(c, &session.agent).cloned());
+            let (last_activity, title) = session_timeline::sidebar_metadata(
+                &session,
+                None,
+                transcripts.remove(&session.session_id),
+            );
+            let (evidence, attention_tier, attention_since) = self.session_attention(
+                &session,
+                needs_person.get(&session.session_id).copied(),
+                None,
+            )?;
+            let working = matches!(evidence, evidence::Evidence::Working(_));
+            local_rows.push(LocalSessionRow {
+                attention_tier,
+                attention_since,
+                delivery: self.session_delivery(evidence, standings.get(&session.session_id)),
+                session_id: session.session_id,
+                shown_name: Some(senate_core::alias::display_name(
+                    aliases.as_ref(),
+                    committee.as_ref(),
+                    &session.agent,
+                )),
+                alias,
+                chair: committee.as_ref().and_then(|c| chairs.get(c)) == Some(&session.agent),
+                committee,
+                primary: session.agent,
+                runtime: session.runtime,
+                dir: session.cwd,
+                branch: session.branch,
+                working,
+                last_activity,
+                title,
+            });
+        }
+        local_rows.sort_by(|a, b| {
+            b.last_activity
+                .cmp(&a.last_activity)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(SessionsReply {
+            rows,
+            local_rows,
+            orphans,
+        })
+    }
+
+    /// `senate senator seat|unseat`, and each seat a cleanup removes: the
+    /// server's seat change, then what follows from it here.
+    pub(super) async fn set_committee_seat(
+        &self,
+        committee: &CommitteeId,
+        request: &api::SetCommitteeSeat,
+    ) -> Result<api::CommitteeSeatInfo, IpcError> {
+        let info = self
+            .api
+            .set_committee_seat(committee, request)
+            .await
+            .map_err(server_error)?;
+        self.seed_chair(committee).await;
+        // A seat given back: a stream the server refused for want of it
+        // connects now, not at its slow retry.
+        for ((_, on), worker) in lock(&self.streams).iter() {
+            if on == committee {
+                worker.retry_now();
+            }
+        }
+        Ok(info)
+    }
+
+    /// `senate session prune`: stop each orphaned host, then remove the
+    /// directories of hosts that have ended. A launch still starting is
+    /// neither.
+    pub(super) async fn on_prune_hosts(&self) -> Result<crate::ipc::PruneReply, IpcError> {
+        let paths = Paths::new(&self.home);
+        let orphans = self.on_sessions(false).await?.orphans;
+        for id in &orphans {
+            crate::host::terminate(&paths, id, Duration::from_secs(5))
+                .await
+                .map_err(IpcError::internal)?;
+        }
+        let removed = crate::host::remove_ended(&paths, |id| self.hosts.launching(id))
+            .map_err(IpcError::internal)?;
+        Ok(crate::ipc::PruneReply {
+            stopped: orphans,
+            removed,
+        })
+    }
+
+    pub(super) fn on_status(&self) -> Result<StatusReply, IpcError> {
+        let mut sessions = self.store.sessions().map_err(internal)?;
+        sessions.retain(|session| !self.hosts.unpublished(&session.session_id));
+        let cursors: BTreeMap<Seat, _> = self
+            .store
+            .cursors()
+            .map_err(internal)?
+            .into_iter()
+            .map(|(a, c, row)| ((a, c), row))
+            .collect();
+        let streams = lock(&self.streams);
+        let mut seats: BTreeSet<Seat> = streams.keys().cloned().collect();
+        seats.extend(cursors.keys().cloned());
+        let committees = seats
+            .into_iter()
+            .map(|(agent, committee)| {
+                let seat = (agent, committee);
+                let cursor = cursors.get(&seat);
+                let (agent, committee) = seat.clone();
+                CommitteeStatus {
+                    delivered: cursor.map_or(Seq::ZERO, |c| c.delivered),
+                    reported: cursor.map_or(Seq::ZERO, |c| c.reported),
+                    stream: streams.get(&seat).map(CommitteeWorker::state),
+                    configured: self.config.committees.contains(&committee),
+                    sessions: sessions
+                        .iter()
+                        .filter(|s| {
+                            s.is_live() && s.agent == agent && s.committee() == Some(&committee)
+                        })
+                        .count(),
+                    duty: lock(&self.duties)
+                        .get(&(committee.clone(), agent.clone()))
+                        .cloned(),
+                    agent,
+                    committee,
+                }
+            })
+            .collect();
+        let host_status = crate::host::status(&Paths::new(&self.home), &self.store, &sessions)
+            .map_err(internal)?;
+        let dropped_hooks = self.hook_drop_status(&sessions, &host_status.hosted)?;
+        let shared_codex = sessions.iter().any(|session| {
+            session.runtime == Runtime::Codex
+                && host_status.hosted.contains_key(&session.session_id)
+                && !matches!(self.store.codex_backend(&session.session_id), Ok(Some(_)))
+        });
+        let mut guard_parts = Vec::new();
+        if let Some(notice) = crate::app_confirmation::security_status(&Paths::new(&self.home)).1 {
+            guard_parts.push(notice);
+        } else if let Some(notice) = approval_guard::advisory_notice(self.locale) {
+            guard_parts.push(notice.to_owned());
+        } else if shared_codex {
+            guard_parts.push(
+                self.locale
+                    .pick(
+                        "共享 Codex app-server 的托管会话仅受提示性守卫保护。",
+                        "Hosted Codex sessions on the shared app-server have advisory process protection.",
+                    )
+                    .to_owned(),
+            );
+        }
+        if let Some(notice) =
+            approval_guard::user_presence_auth_notice(self.locale, self.config.user_presence_auth())
+        {
+            guard_parts.push(notice.to_owned());
+        }
+        let person_guard_advisory = (!guard_parts.is_empty()).then(|| guard_parts.join(" "));
+        Ok(StatusReply {
+            managed_senators: self
+                .managed_health
+                .snapshot()
+                .into_iter()
+                .chain(lock(&self.server_managed).iter().cloned())
+                .collect(),
+            managed_worktrees: self.store.managed_worktrees().map_err(internal)?,
+            descriptors: Some(crate::fd::snapshot()),
+            person_guard_advisory,
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            person: self.config.person.clone(),
+            senate: self.senate_path(),
+            people: self.people(),
+            locale: self.locale,
+            server_url: self.api.base_url().to_string(),
+            committees,
+            hosted: host_status.hosted,
+            hosted_unbound: host_status.unbound,
+            hosted_viewer_unavailable: host_status.viewer_unavailable,
+            delivery: self
+                .standings()
+                .into_iter()
+                .map(|(session, standing)| {
+                    (
+                        session,
+                        crate::ipc::SessionDelivery {
+                            activity: None,
+                            waiting: standing.waiting,
+                            waiting_since: standing.since,
+                            stuck: standing.stuck,
+                        },
+                    )
+                })
+                .collect(),
+            host_health: host_status.health,
+            dropped_hooks,
+            sessions,
+            paused: self
+                .store
+                .all_paused()
+                .map_err(internal)?
+                .into_iter()
+                .map(|p| p.agent)
+                .collect(),
+            queue: self.store.counts().map_err(internal)?,
+            speaker: self.speaker_seat(),
+            roles: Some(self.roles_now()),
+            unsafe_ignore_execution_auth: self.unsafe_ignore_execution_auth(),
+        })
+    }
+
+    /// Native hooks bring their session ID. Older local bridge clients report
+    /// a fixed senator selected by their harness, file or environment.
+    pub(super) async fn on_hook(
+        &self,
+        mut report: HookReport,
+        native: bool,
+    ) -> Result<HookReply, IpcError> {
+        let began = Instant::now();
+        if report.runtime.native_id(&report.session_id).is_none()
+            || (matches!(report.runtime, Runtime::Agy | Runtime::Acp) && !native)
+        {
+            return Err(IpcError::bad_request(
+                "invalid session key for this runtime",
+            ));
+        }
+        let inferred = session::infer_committee(
+            report.branch.as_deref(),
+            report.committee_file.as_deref(),
+            self.convention.as_ref(),
+        );
+        let (hint, source) = agent::choose(
+            &self.config.agents,
+            report.runtime,
+            agent::Pins {
+                env: report.agent_env.as_deref(),
+                file: report.agent_file.as_deref(),
+            },
+        );
+        let (agent, agent_source) = if native {
+            (
+                agent::session_name(report.runtime, &report.session_id),
+                AgentSource::Session,
+            )
+        } else {
+            (hint.clone(), source)
+        };
+        let people = self.people();
+        if [&hint, &agent]
+            .into_iter()
+            .any(|name| name == &self.config.person || people.is_person(name))
+        {
+            return Err(IpcError::bad_request(
+                "a session cannot register under a person's senator name",
+            ));
+        }
+        let mut upsert = SessionUpsert {
+            session_id: report.session_id.clone(),
+            cwd: report.cwd.clone(),
+            git_root: report.git_root.clone(),
+            branch: report.branch.clone(),
+            inferred_committee: inferred,
+            socket: report.socket.clone(),
+            token: report.token.take(),
+            claude_pid: report.claude_pid,
+            transcript_path: report.transcript_path.clone(),
+            ancestor_pids: if report.claude_pid.is_none() {
+                report.ancestor_pids.clone()
+            } else {
+                Vec::new()
+            },
+            runtime: report.runtime,
+            agent,
+            agent_source,
+        };
+        // An Antigravity /swarm worker runs inside an ephemeral worktree under
+        // `.gemini/antigravity-cli/worktrees/<conversation-id>/...` and can
+        // fire hooks carrying the parent conversation's session_id. Preserve
+        // the session's real project directory so later restore does not break
+        // after the swarm removes its worktree.
+        if report.runtime == Runtime::Agy
+            && is_ephemeral_agy_worktree(&upsert.cwd)
+            && let Some(existing) = self.store.session(&report.session_id).map_err(internal)?
+            && !is_ephemeral_agy_worktree(&existing.cwd)
+        {
+            upsert.cwd = existing.cwd;
+            upsert.git_root = existing.git_root;
+        }
+        // A new hosted agy's first hook names its conversation, once the
+        // host's own TUI is among the hook's ancestors.
+        if native
+            && report.runtime == Runtime::Agy
+            && let Some(host_id) = &report.host
+            && crate::host::child_pid(&Paths::new(&self.home), host_id)
+                .is_some_and(|pid| report.ancestor_pids.contains(&pid))
+        {
+            self.hosts.name_agy(host_id, &report.session_id);
+        }
+        if let Some(mut publication) = self.hosts.hook_gate(&report.session_id) {
+            publication
+                .wait_for(|published| *published)
+                .await
+                .map_err(|_| IpcError::bad_request("the hosted launch was rolled back"))?;
+        }
+        // A prompt hook is the session taking a turn: it answered whatever
+        // woke it. (A resumed agy can send SessionStart without one.)
+        if report.event == HookEvent::UserPromptSubmit {
+            self.checks.alive(&report.session_id);
+        }
+        let (_binding, switched) =
+            if native && matches!(report.runtime, Runtime::Claude | Runtime::Agy) {
+                self.bind_hosted_hook(&report, &mut upsert).await?
+            } else {
+                (self.session_bindings.read().await, None)
+            };
+        let mut host = if native {
+            self.store
+                .session_host(&report.session_id)
+                .map_err(internal)?
+        } else {
+            None
+        };
+        if let Some(id) = &host
+            && !crate::host::running(&Paths::new(&self.home), id).map_err(IpcError::internal)?
+        {
+            self.store
+                .clear_session_host(&report.session_id, id)
+                .map_err(internal)?;
+            host = None;
+        }
+        let before = self.store.session(&report.session_id).map_err(internal)?;
+        if native && matches!(report.runtime, Runtime::Claude | Runtime::Agy) {
+            match self
+                .store
+                .hosted_native_retired(&report.session_id)
+                .map_err(internal)?
+            {
+                Some(true) => {
+                    return Err(IpcError::bad_request(
+                        "this native ID was retired by a hosted seat; restore the seat's current session",
+                    ));
+                }
+                Some(false) => {
+                    let previous = before.as_ref().ok_or_else(|| {
+                        IpcError::internal("the hosted seat has no session record")
+                    })?;
+                    upsert.agent = previous.agent.clone();
+                }
+                None => {}
+            }
+        }
+        let changed_host_context = switched.is_some();
+        let (session, context_event) = match switched {
+            Some(session) => (session, HookEvent::SessionStart),
+            None => (
+                self.store.upsert_session(&upsert).map_err(internal)?,
+                report.event,
+            ),
+        };
+        if context_event == HookEvent::SessionStart {
+            // An MCP server spawned before SessionStart may have listed tools
+            // before this session's pid/agent was recorded; wake follow_roles
+            // so role-aware displays can refresh their view.
+            self.publish(WatchEvent::Roles);
+        }
+        if before.as_ref().is_some_and(|b| b.agent != session.agent) {
+            let released = self
+                .store
+                .release_held_for_others(&session.session_id, &session.agent)
+                .map_err(internal)?;
+            tracing::info!(
+                session = %session.session_id,
+                agent = %session.agent,
+                released,
+                "the session speaks as another agent now"
+            );
+        }
+        // The branch changed under the session and took its committee
+        // with it (an explicit join is not disturbed): tell it at this hook.
+        if before.as_ref().is_some_and(|b| {
+            b.branch != session.branch && b.inferred_committee != session.inferred_committee
+        }) && session.joined_committee.is_none()
+        {
+            lock(&self.rebinds).insert(
+                session.session_id.clone(),
+                (session.branch.clone(), session.inferred_committee.clone()),
+            );
+        }
+        match report.event {
+            HookEvent::UserPromptSubmit if session.runtime != Runtime::Acp => {
+                self.store
+                    .observe_hook(
+                        &session,
+                        Hook::Working,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .map_err(internal)?;
+                lock(&self.working_sessions).insert(session.session_id.clone(), began);
+            }
+            HookEvent::SessionStart if report.source.as_deref() != Some("compact") => {
+                self.store
+                    .observe_hook(&session, Hook::Ready, chrono::Utc::now().timestamp_millis())
+                    .map_err(internal)?;
+                self.no_longer_working(&session.session_id);
+            }
+            _ => {}
+        }
+        self.publish(WatchEvent::Sessions);
+        let was = before.map(|b| (b.agent.clone(), b.committee().cloned(), b.state));
+        let now = (
+            session.agent.clone(),
+            session.committee().cloned(),
+            SessionState::Live,
+        );
+        if was != Some(now) || changed_host_context {
+            self.committees_changed.notify_one();
+        }
+
+        let (brief, chair, owed) = match (context_event, session.committee()) {
+            (HookEvent::SessionStart, Some(committee)) => tokio::join!(
+                self.hook_brief(committee),
+                self.hook_chair(committee, &session.agent),
+                self.hook_owed(committee, &session.agent),
+            ),
+            _ => (None, None, None),
+        };
+        let reminder = self
+            .secretary_hook_reminder(&session)
+            .await
+            .map(|reminder| {
+                let text = secretary_work::reminder_text(self.locale, &reminder);
+                (reminder, text)
+            });
+        let owed = owed.map(|text| {
+            let room = text.chars().count() + 2;
+            (text, room)
+        });
+        let reserved = reminder
+            .as_ref()
+            .map_or(0, |(_, text)| text.chars().count() + 2)
+            + owed.as_ref().map_or(0, |(_, room)| *room);
+        self.refresh_display_aliases().await;
+        let (mut context, delivered) = self
+            .hook_context(
+                &session,
+                context_event,
+                brief.as_ref(),
+                chair.as_ref(),
+                reserved,
+            )
+            .await?;
+        if let Some((owed, _)) = owed {
+            context = Some(match context {
+                Some(text) => format!("{text}\n\n{owed}"),
+                None => owed,
+            });
+        }
+        if native
+            && !changed_host_context
+            && (source != AgentSource::Harness || hint.as_str() != report.runtime.as_str())
+        {
+            let alias = tokio::time::timeout(
+                Duration::from_millis(600),
+                self.api
+                    .set_alias(&session.agent, &hint, session.committee(), true),
+            )
+            .await;
+            let note = match alias {
+                Ok(Ok(name)) if report.event == HookEvent::SessionStart => {
+                    Some(match self.locale {
+                        Locale::En => format!(
+                            "Your senator alias is {}.",
+                            Address::senator(&name).in_text()
+                        ),
+                        Locale::Zh => format!(
+                            "你的 senator 别名是 {}。",
+                            Address::senator(&name).in_text()
+                        ),
+                    })
+                }
+                Ok(Ok(_)) => None,
+                failure => {
+                    let reason = match failure {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => self.locale.pick("服务器超时", "server timeout").into(),
+                    };
+                    Some(match self.locale {
+                        Locale::En => format!(
+                            "Could not register alias [{hint}] for {}: {reason}",
+                            Address::senator(&session.agent).in_text()
+                        ),
+                        Locale::Zh => format!(
+                            "无法为 {} 注册别名 [{hint}]：{reason}",
+                            Address::senator(&session.agent).in_text()
+                        ),
+                    })
+                }
+            };
+            if let Some(note) = note {
+                context = Some(match context {
+                    Some(text) => format!("{text}\n\n{note}"),
+                    None => note,
+                });
+            }
+        }
+        // The worktree's branch changed under this session since it last
+        // spoke: say what it is bound to now.
+        let rebound = lock(&self.rebinds).remove(&session.session_id);
+        let mut context = match rebound {
+            Some((branch, committee)) if session.joined_committee.is_none() => {
+                let note = rebind_note(self.locale, branch.as_deref(), committee.as_ref());
+                Some(match context {
+                    Some(text) => format!("{note}\n\n{text}"),
+                    None => note,
+                })
+            }
+            _ => context,
+        };
+        if let Some((reminder, text)) = reminder
+            && context.as_ref().map_or(0, |body| body.chars().count()) + reserved
+                <= HOOK_CONTEXT_MAX
+        {
+            let ack = tokio::time::timeout(
+                secretary_work::HOOK_REMINDER_TIMEOUT,
+                self.api.ack_secretary_reminder(&reminder),
+            )
+            .await;
+            if !matches!(ack, Ok(Err(error)) if error.status() == Some(403)) {
+                context = Some(match context {
+                    Some(body) => format!("{body}\n\n{text}"),
+                    None => text,
+                });
+            }
+        }
+        // The user is active in the session: a held backlog may try its
+        // inbox again right away.
+        self.note_delivered(&session.session_id);
+        self.work.notify_one();
+        if session.runtime == Runtime::Claude
+            && let Some(id) = &host
+        {
+            self.on_host_hook_processed(id, began);
+        }
+        Ok(HookReply {
+            session,
+            context,
+            delivered,
+        })
+    }
+
+    /// The committee's brief for a starting session, or `None` when
+    /// `brief_chars` is 0 or the server does not give it in time. A session
+    /// start never fails for want of it.
+    async fn hook_brief(&self, committee: &CommitteeId) -> Option<Brief> {
+        if self.config.brief_chars == 0 {
+            return None;
+        }
+        match tokio::time::timeout(HOOK_COMMITTEE_TIMEOUT, self.api.brief(committee)).await {
+            Ok(Ok(brief)) => Some(brief),
+            Ok(Err(e)) => {
+                tracing::warn!(%committee, "session start without the brief: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(%committee, "session start without the brief: the server was slow");
+                None
+            }
+        }
+    }
+
+    /// What a starting session is told of the threads that wait on its
+    /// agent ([`owed_line`]), or `None` with none or when the server does
+    /// not say in time. A session restored after a stop has no memory of
+    /// what it was asked meanwhile, or of what it had left unfinished.
+    async fn hook_owed(&self, committee: &CommitteeId, agent: &SenatorName) -> Option<String> {
+        let threads = tokio::time::timeout(
+            HOOK_COMMITTEE_TIMEOUT,
+            self.api.threads(committee, Some(agent)),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .threads;
+        let mut roots: Vec<Seq> = threads
+            .iter()
+            .filter(|t| t.is_for(agent) && t.waits() == Some(senate_core::WaitsOn::Agents))
+            .map(|t| t.root)
+            .collect();
+        roots.sort();
+        owed_line(committee, &roots, self.locale)
+    }
+
+    /// Report the starting session's presence before reading the chair.
+    /// The first agent to take a seat may become chair on that contact.
+    async fn hook_chair(
+        &self,
+        committee: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Option<SenatorName> {
+        tokio::time::timeout(HOOK_COMMITTEE_TIMEOUT, async {
+            self.heartbeat(agent, committee).await;
+            self.current_chair(committee).await
+        })
+        .await
+        .unwrap_or_else(|_| self.chair_of(committee))
+    }
+
+    /// Hand the session what is waiting for it: at SessionStart the
+    /// orientation line and the `brief`, then items held for its hooks and
+    /// pending items of its committee that routing gives to it.
+    ///
+    /// A Codex session gets no items here: Codex answers the user's prompt
+    /// and leaves hook context unanswered, so a question handed over that
+    /// way is never answered. Its backlog stays queued, and the delivery
+    /// pass the hook wakes pushes it through the app-server as a turn of
+    /// its own (a steer while the user's turn runs), like any live push.
+    ///
+    /// Nor does a hosted session at SessionStart (a spawn, or `senate
+    /// restore` resuming it): nobody types in its terminal, so what the
+    /// hook hands over sits in an idle conversation until something new
+    /// arrives. Its backlog is pushed into its inbox instead, which starts
+    /// a turn; the delivery pass this hook wakes does it.
+    /// What waits for `session`'s next hook. Claude Code and agy take it in
+    /// the hook's reply; Codex is pushed through its app-server instead.
+    fn hook_items(
+        &self,
+        session: &Session,
+        committee: &CommitteeId,
+    ) -> Result<Vec<QueueItem>, IpcError> {
+        if !matches!(session.runtime, Runtime::Claude | Runtime::Agy) {
+            return Ok(Vec::new());
+        }
+        let sid = session.session_id.as_str();
+        let agent = &session.agent;
+        let mut items = self.store.queued_for(sid).map_err(internal)?;
+        let live = self.checked_live_sessions().map_err(internal)?;
+        let cands = routing::candidates(&live, agent, committee);
+        for item in self.store.pending_for(agent, committee).map_err(internal)? {
+            if let Route::To(s) = self.route(&item, &cands).map_err(internal)?
+                && s.session_id == sid
+            {
+                items.push(item);
+            }
+        }
+        items.sort_by_key(QueueItem::key);
+        items.dedup_by_key(|i| i.key());
+        Ok(items)
+    }
+
+    /// How many messages wait for `session_id`'s next hook.
+    pub(super) async fn on_waiting(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::ipc::WaitingReply, IpcError> {
+        let stopped_at = chrono::Utc::now().timestamp_millis();
+        let turn = lock(&self.working_sessions).get(session_id).copied();
+        let session = self.store.session(session_id).map_err(internal)?;
+        // Asked by the Stop hook: the turn ended, so no dialog waits.
+        if let Err(error) = self.on_claude_turn_end(session_id).await {
+            tracing::warn!(%error, session_id, "settling hosted approvals at turn end");
+        }
+        let mut waiting = 0;
+        let mut unanswered = Vec::new();
+        if let Some(session) = &session
+            && session.is_live()
+            && let Some(committee) = session.committee()
+        {
+            if session.runtime == Runtime::Agy {
+                waiting = self.hook_items(session, committee)?.len();
+            }
+            if waiting == 0
+                && self
+                    .store
+                    .session_host(session_id)
+                    .map_err(internal)?
+                    .is_some()
+            {
+                let mut checked = Vec::new();
+                for item in self
+                    .store
+                    .delivered_relays(session_id, committee, true)
+                    .map_err(internal)?
+                {
+                    let root = item.event;
+                    let (_, events) = self.thread_events(committee, root.clone()).await?;
+                    let handled = events.iter().any(|e| relay_handled(e, &session.agent));
+                    checked.push((root, handled));
+                }
+                for (root, handled) in checked {
+                    if self
+                        .store
+                        .mark_relay_reminded(session_id, &root)
+                        .map_err(internal)?
+                        && !handled
+                    {
+                        unanswered.push(root.seq);
+                    }
+                }
+            }
+        }
+        if waiting == 0
+            && unanswered.is_empty()
+            && let Some(session) = &session
+        {
+            let mut working = lock(&self.working_sessions);
+            if working.get(session_id).copied() == turn {
+                self.store
+                    .observe_hook(session, Hook::Stopped, stopped_at)
+                    .map_err(internal)?;
+                working.remove(session_id);
+                let watch = self.watch.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(evidence::DONE_DEBOUNCE as u64)).await;
+                    let _ = watch.send(WatchEvent::Sessions);
+                });
+                self.publish(WatchEvent::Sessions);
+            }
+        }
+        Ok(crate::ipc::WaitingReply {
+            waiting,
+            unanswered,
+        })
+    }
+
+    async fn hook_context(
+        &self,
+        session: &Session,
+        event: HookEvent,
+        brief: Option<&Brief>,
+        chair: Option<&SenatorName>,
+        reserved: usize,
+    ) -> Result<(Option<String>, usize), IpcError> {
+        let Some(committee) = session.committee().cloned() else {
+            if event == HookEvent::SessionStart {
+                return Ok((
+                    Some(crate::capabilities::unbound_session_hint(self.locale)),
+                    0,
+                ));
+            }
+            return Ok((None, 0));
+        };
+        let sid = session.session_id.as_str();
+        let agent = &session.agent;
+        let hosted_start = event == HookEvent::SessionStart
+            && self.store.session_host(sid).map_err(internal)?.is_some();
+        let items = if hosted_start {
+            Vec::new()
+        } else {
+            self.hook_items(session, &committee)?
+        };
+
+        let mut parts = Vec::new();
+        let mut budget = HOOK_CONTEXT_MAX.saturating_sub(reserved);
+        if event == HookEvent::SessionStart {
+            let desk = self.desk_role(agent);
+            let line = orientation_with_desk(
+                &committee,
+                agent,
+                self.senate_path().as_ref(),
+                chair,
+                desk,
+                brief.is_some_and(|b| !b.groups.is_empty()),
+                self.locale,
+            );
+            budget = budget.saturating_sub(format::char_len(&line) + 2);
+            parts.push(line);
+        }
+        // A brief_chars near the hook's cap still leaves the backlog room.
+        let reserve = if items.is_empty() {
+            0
+        } else {
+            HOOK_BACKLOG_RESERVE
+        };
+        let room = self.config.brief_chars.min(budget.saturating_sub(reserve));
+        if let Some(text) = brief.and_then(|b| brief_context(b, room, self.locale)) {
+            budget = budget.saturating_sub(format::char_len(&text) + 2);
+            parts.push(text);
+        }
+        let mut delivered = 0;
+        if !items.is_empty() {
+            self.watch_claude_handoff(session).await;
+            let dropped = self.store.dropped(agent, &committee).map_err(internal)?;
+            let resent: Vec<ItemKey> = items
+                .iter()
+                .filter(|i| &i.agent == agent && i.redelivered)
+                .map(QueueItem::key)
+                .collect();
+            let events: Vec<Event> = items
+                .into_iter()
+                .filter(|i| &i.agent == agent)
+                .map(|i| self.annotate(agent, i.event))
+                .collect();
+            // Sized with the note when anything offered was re-sent, so the
+            // batch still fits once it is said.
+            let fit = format::render_push_noting(
+                &events,
+                &self.reader(agent),
+                budget,
+                0,
+                format::PushNotes {
+                    dropped,
+                    redelivered: !resent.is_empty(),
+                },
+                self.locale,
+            )
+            .included;
+            let keys = keys_of(agent, &events[..fit]);
+            let claimed = self
+                .store
+                .claim_for_hook(&keys, sid, session.incarnation)
+                .map_err(internal)?;
+            self.observe_routes(
+                &claimed,
+                senate_observe_protocol::RoutePhase::Delivered,
+                None,
+            );
+            let mine: Vec<Event> = events
+                .iter()
+                .filter(|e| claimed.contains(&(agent.clone(), e.committee.clone(), e.seq)))
+                .cloned()
+                .collect();
+            if !mine.is_empty() {
+                self.own_roots(agent, &mine, sid).map_err(internal)?;
+                let notes = format::PushNotes {
+                    dropped,
+                    redelivered: claimed.iter().any(|k| resent.contains(k)),
+                };
+                let rendered = format::render_push_noting(
+                    &mine,
+                    &self.reader(agent),
+                    budget,
+                    events.len() - fit,
+                    notes,
+                    self.locale,
+                );
+                parts.push(rendered.text);
+                delivered = mine.len();
+                self.store
+                    .consume_dropped(agent, &committee, dropped)
+                    .map_err(internal)?;
+            }
+        }
+        let text = parts.join("\n\n");
+        Ok(((!text.is_empty()).then_some(text), delivered))
+    }
+
+    pub(super) async fn on_session_end(
+        self: &Arc<Self>,
+        session_id: &str,
+        host_id: Option<&EventId>,
+    ) -> Result<serde_json::Value, IpcError> {
+        let began = Instant::now();
+        // A child that never published must not touch a prior session row.
+        if self.hosts.unpublished(session_id) {
+            return Ok(serde_json::json!({}));
+        }
+        let _binding = self.session_bindings.write().await;
+        let current = match host_id {
+            Some(id) => match self.store.session_for_host(id).map_err(internal)? {
+                Some(current) => current,
+                None => return Ok(serde_json::json!({})),
+            },
+            None => session_id.to_string(),
+        };
+        let session_id = current.as_str();
+        if Runtime::Acp.native_id(session_id).is_some() {
+            // Its process answered nothing more once it ended.
+            self.relay.drop_session(session_id);
+        }
+        let paths = Paths::new(&self.home);
+        let registered = self.store.session_host(session_id).map_err(internal)?;
+        if let Some(id) = host_id
+            && registered.as_ref() == Some(id)
+            && crate::host::shares_codex_thread(&paths, id)
+        {
+            self.store
+                .clear_session_host(session_id, id)
+                .map_err(internal)?;
+            return Ok(serde_json::json!({}));
+        }
+        match (host_id, registered.as_ref()) {
+            (Some(expected), actual) if Some(expected) != actual => {
+                return Ok(serde_json::json!({}));
+            }
+            (None, Some(id)) if crate::host::running(&paths, id).map_err(IpcError::internal)? => {
+                crate::host::clear_shared_codex_thread(&paths, id).map_err(IpcError::internal)?;
+                self.on_host_hook_processed(id, began);
+                return Ok(serde_json::json!({}));
+            }
+            _ => {}
+        }
+        self.no_longer_working(session_id);
+        let before = self.store.session(session_id).map_err(internal)?;
+        if self
+            .store
+            .set_session_state(session_id, SessionState::Ended)
+            .map_err(internal)?
+        {
+            // What the session opened for itself goes with it.
+            self.close_terminals_of(session_id);
+            if let Some(session) = &before
+                && let Err(error) = self.remember_history_name(session)
+            {
+                tracing::warn!(%error, "recording the ended session's display name");
+            }
+            self.committees_changed.notify_one();
+            self.work.notify_one();
+            // The hook waits for this reply; the checkpoint does not keep it.
+            if let Some(session) = before.filter(|s| {
+                s.committee().is_some() && (registered.is_none() || s.joined_committee.is_some())
+            }) {
+                let shared = self.clone();
+                tokio::spawn(async move {
+                    shared
+                        .auto_checkpoint(&session, CheckpointTrigger::SessionEnd)
+                        .await;
+                });
+            }
+        }
+        Ok(serde_json::json!({}))
+    }
+
+    // ---- checkpoints -------------------------------------------------------
+
+    /// Refresh the session's branch and binding without running the branch
+    /// file-copy workflow from the daemon's checkpoint path.
+    async fn follow_branch(&self, session: &Session, root: &Path) -> Result<Session, IpcError> {
+        let branch = checkpoint::branch(root).await;
+        let directory =
+            crate::safe_path::Directory::open(root).and_then(|dir| dir.child(".senate", false));
+        let committee_file = match directory {
+            Ok(dir) => {
+                match dir.read(crate::follow::MARKER, 4096) {
+                    Ok(bytes)
+                        if crate::follow::checkpoint_marker_matches(&bytes, branch.as_deref()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        return Err(IpcError::bad_request(
+                            "The .senate files are out of step with this branch. Run senate where in the worktree before checkpointing.",
+                        ));
+                    }
+                }
+                dir.read("committee", 4096)
+                    .ok()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(IpcError::bad_request(format!(
+                    "Cannot open the worktree .senate directory: {error}"
+                )));
+            }
+        };
+        let inferred = session::infer_committee(
+            branch.as_deref(),
+            committee_file.as_deref(),
+            self.convention.as_ref(),
+        );
+        let known = session
+            .inferred_committee
+            .clone()
+            .zip(session.committee_source);
+        if branch == session.branch && inferred == known {
+            return Ok(session.clone());
+        }
+        if let Err(e) =
+            self.store
+                .set_inferred(&session.session_id, branch.as_deref(), inferred.as_ref())
+        {
+            tracing::warn!("recording the session's branch: {e}");
+            return Ok(session.clone());
+        }
+        if branch != session.branch && session.joined_committee.is_none() {
+            lock(&self.rebinds).insert(
+                session.session_id.clone(),
+                (branch.clone(), inferred.as_ref().map(|(c, _)| c.clone())),
+            );
+        }
+        self.committees_changed.notify_one();
+        Ok(self
+            .store
+            .session(&session.session_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| session.clone()))
+    }
+
+    /// Append a snapshot as the session's agent.
+    async fn append_checkpoint(
+        &self,
+        session: &Session,
+        committee: CommitteeId,
+        payload: &CheckpointPayload,
+        summary: Option<String>,
+        id: Option<EventId>,
+    ) -> Result<Posted, IpcError> {
+        let body = summary
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_summary(payload));
+        let mut event = NewEvent::new(
+            committee,
+            Kind::Checkpoint,
+            Address::senator(&session.agent),
+            body,
+        )
+        .with_refs(Refs {
+            commit: Some(payload.commit.clone()),
+            path: None,
+            branch: Some(payload.branch.clone()),
+        })
+        .with_meta(meta::CHECKPOINT, payload.value());
+        if let Some(id) = id {
+            event = event.with_id(id);
+        }
+        let posted = self.post(event).await?;
+        tracing::info!(
+            agent = %session.agent,
+            committee = %posted.committee,
+            seq = %posted.seq,
+            trigger = payload.trigger.as_str(),
+            at = %payload.at(),
+            "checkpoint"
+        );
+        Ok(posted)
+    }
+
+    pub(super) async fn on_checkpoint(
+        &self,
+        selector: &SessionSelector,
+        summary: Option<String>,
+        mut files: CheckpointFiles,
+        push: bool,
+        id: Option<EventId>,
+    ) -> Result<CheckpointReply, IpcError> {
+        let session = self.resolve(selector)?;
+        let Some(root) = self.checkpoint_cwd(&session) else {
+            return Err(IpcError::bad_request(format!(
+                "{} is not in a git worktree; a checkpoint records a branch and a commit",
+                session.cwd.display()
+            )));
+        };
+        let session = self.follow_branch(&session, &root).await?;
+        let committee = self.bound(&session)?;
+        for text in [&mut files.progress, &mut files.decisions, &mut files.open]
+            .into_iter()
+            .flatten()
+        {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        let written = checkpoint::write_files(&root, &files).map_err(|e| {
+            IpcError::internal(format!(
+                "writing the checkpoint files under {}: {e}",
+                root.display()
+            ))
+        })?;
+        let trigger = if push {
+            CheckpointTrigger::Handoff
+        } else {
+            CheckpointTrigger::Tool
+        };
+        let (payload, truncated) = checkpoint::snapshot(
+            &root,
+            trigger,
+            session.transcript_path.as_deref(),
+            Some(files),
+        )
+        .await
+        .map_err(IpcError::bad_request)?;
+        let posted = self
+            .append_checkpoint(&session, committee, &payload, summary, id)
+            .await?;
+        if let Some(entry) = lock(&self.auto).get_mut(&(session.agent.clone(), root.clone())) {
+            entry.head.clone_from(&payload.commit);
+            entry.branch.clone_from(&session.branch);
+            entry.last = Instant::now();
+        }
+        lock(&self.tool_checkpoints).insert(session.agent.clone(), (Instant::now(), posted.seq));
+        let present = [
+            (&payload.files.progress, PROGRESS_FILE),
+            (&payload.files.decisions, DECISIONS_FILE),
+            (&payload.files.open, OPEN_FILE),
+        ]
+        .into_iter()
+        .filter(|(f, _)| f.is_some())
+        .map(|(_, name)| name.to_string())
+        .collect();
+        Ok(CheckpointReply {
+            posted,
+            branch: payload.branch,
+            commit: payload.commit,
+            pushed: payload.pushed,
+            written: written.into_iter().map(str::to_string).collect(),
+            files: present,
+            truncated,
+            push_output: None,
+            push_error: push.then(|| "Run the handoff through the session's MCP checkpoint tool to push from its process scope".into()),
+        })
+    }
+
+    /// An automatic checkpoint (see the module docs): never pushes, and is
+    /// skipped when the log's latest one of the session's agent already says
+    /// the same. Another agent's checkpoint does not count.
+    async fn auto_checkpoint(&self, session: &Session, trigger: CheckpointTrigger) {
+        let Some(root) = self.checkpoint_cwd(session) else {
+            return;
+        };
+        let Ok(session) = self.follow_branch(session, &root).await else {
+            return;
+        };
+        let session = &session;
+        let Some(committee) = session.committee().cloned() else {
+            return;
+        };
+        if trigger == CheckpointTrigger::SessionEnd
+            && self.seat_is_unseated(&committee, &session.agent).await != Ok(false)
+        {
+            return;
+        }
+        let Ok((payload, _)) =
+            checkpoint::snapshot(&root, trigger, session.transcript_path.as_deref(), None).await
+        else {
+            return;
+        };
+        match self.api.latest_checkpoint(&committee, &session.agent).await {
+            Ok(Some(latest))
+                if latest.checkpoint.commit == payload.commit
+                    && latest.checkpoint.branch == payload.branch
+                    && latest.checkpoint.pushed == payload.pushed
+                    && latest.checkpoint.files == payload.files =>
+            {
+                tracing::debug!(%committee, trigger = trigger.as_str(), "checkpoint unchanged; skipped");
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(%committee, "no automatic checkpoint: the latest is unknown ({e})");
+                return;
+            }
+        }
+        if let Err(e) = self
+            .append_checkpoint(session, committee.clone(), &payload, None, None)
+            .await
+        {
+            tracing::warn!(%committee, trigger = trigger.as_str(), "automatic checkpoint failed: {e}");
+        }
+    }
+
+    /// Poll each live bound worktree for a commit or branch change, or an
+    /// elapsed checkpoint interval.
+    pub(super) async fn poll_checkpoints(&self) {
+        let sessions = match self.checked_live_sessions() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("reading sessions for checkpoints: {e}");
+                return;
+            }
+        };
+        let mut seen = BTreeSet::new();
+        for session in sessions.iter().filter(|s| s.committee().is_some()) {
+            let Some(root) = self.checkpoint_cwd(session) else {
+                continue;
+            };
+            let key = (session.agent.clone(), root.clone());
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let Ok(refreshed) = self.follow_branch(session, &root).await else {
+                continue;
+            };
+            let session = &refreshed;
+            if session.committee().is_none() {
+                continue;
+            }
+            let Some(head) = checkpoint::head(&root).await else {
+                continue;
+            };
+            let trigger = {
+                let mut auto = lock(&self.auto);
+                let entry = auto.entry(key.clone()).or_insert_with(|| AutoCheckpoint {
+                    head: head.clone(),
+                    branch: session.branch.clone(),
+                    last: Instant::now(),
+                });
+                if entry.head != head || entry.branch != session.branch {
+                    entry.head.clone_from(&head);
+                    entry.branch.clone_from(&session.branch);
+                    Some(CheckpointTrigger::Commit)
+                } else if entry.last.elapsed() >= self.timing.checkpoint_interval {
+                    Some(CheckpointTrigger::Interval)
+                } else {
+                    None
+                }
+            };
+            if let Some(trigger) = trigger {
+                self.auto_checkpoint(session, trigger).await;
+                if let Some(entry) = lock(&self.auto).get_mut(&key) {
+                    entry.last = Instant::now();
+                }
+            }
+        }
+        lock(&self.auto).retain(|key, _| seen.contains(key));
+    }
+}
+
+impl Shared {
+    /// Resolve the worktree from a live process already bound to the session.
+    /// The hook's git_root/cwd claims are not checkpoint paths.
+    fn checkpoint_cwd(&self, session: &Session) -> Option<PathBuf> {
+        if self.scope_fixture {
+            return Some(session.git_root.as_ref().unwrap_or(&session.cwd).clone());
+        }
+        let owner = match self.store.session_host(&session.session_id).ok()? {
+            Some(host) => crate::host::actor_owner(&Paths::new(&self.home), &host)?,
+            None => self
+                .store
+                .verified_native_owner(&session.session_id)
+                .ok()??,
+        };
+        if !owner.live() {
+            return None;
+        }
+        let cwd = kernel_process::cwd(owner.pid).ok()?;
+        if !owner.live() {
+            return None;
+        }
+        for candidate in cwd.ancestors() {
+            let dir = crate::safe_path::Directory::open(candidate).ok()?;
+            if dir.has_git_entry().ok()? {
+                return Some(candidate.to_path_buf());
+            }
+        }
+        None
+    }
+}
+
+/// The one line a session is told when its worktree's branch changed under
+/// it: where it is bound now.
+fn rebind_note(locale: Locale, branch: Option<&str>, committee: Option<&CommitteeId>) -> String {
+    let (zh_at, en_at) = match branch {
+        Some(b) => (
+            format!("分支已切换到 `{b}`"),
+            format!("The branch changed to `{b}`"),
+        ),
+        None => (
+            "HEAD 已分离（detached）".to_string(),
+            "HEAD is now detached".to_string(),
+        ),
+    };
+    match (locale, committee) {
+        (Locale::Zh, Some(c)) => format!("{zh_at}：这个会话现在绑定到 {c}。"),
+        (Locale::En, Some(c)) => format!("{en_at}: this session is now bound to {c}."),
+        (Locale::Zh, None) => format!(
+            "{zh_at}：这个会话不再绑定任何委员会（这个分支没有保存的绑定；\
+             `senate join <committee>` 可以绑定）。"
+        ),
+        (Locale::En, None) => format!(
+            "{en_at}: this session is no longer bound to a committee (nothing is saved for \
+             this branch; `senate join <committee>` binds it)."
+        ),
+    }
+}
+
+/// A checkpoint's body when the agent gave none: the first line of
+/// `PROGRESS.md` that says something, else where the worktree is.
+fn default_summary(payload: &CheckpointPayload) -> String {
+    let line = payload.files.progress.as_deref().and_then(|p| {
+        p.lines()
+            .map(|l| l.trim().trim_start_matches(['#', '-', '*', ' ']).trim())
+            .find(|l| !l.is_empty())
+            .map(|l| format::truncate_chars(l, 120).0)
+    });
+    line.unwrap_or_else(|| {
+        format!(
+            "checkpoint · {} · {}",
+            payload.trigger.as_str(),
+            payload.at()
+        )
+    })
+}

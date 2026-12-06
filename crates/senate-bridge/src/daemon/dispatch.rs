@@ -1,0 +1,1266 @@
+use super::*;
+
+impl Shared {
+    // ---- IPC handlers ----------------------------------------------------
+
+    pub(super) async fn dispatch(self: &Arc<Self>, request: Request) -> Reply {
+        if let Some(refused) = self.companion_refusal(&request) {
+            return Reply::err(refused);
+        }
+        match request {
+            Request::SetSecretarySession {
+                target_session,
+                senator,
+                principal,
+                appointed,
+            } => wrap(
+                on_heap(|| self.on_set_secretary_session(target_session, senator, principal, appointed)).await,
+            ),
+            Request::Desk { set } => wrap(on_heap(|| self.on_desk(set)).await),
+            Request::SecretaryWork {
+                session,
+                principal,
+                operation,
+            } => wrap(on_heap(|| self.on_secretary_work(&session, principal, operation)).await),
+            Request::Ping => Reply::ok(&Pong {
+                protocol: ipc::PROTOCOL_VERSION,
+                pid: std::process::id(),
+                person: self.config.person.clone(),
+                locale: self.locale,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }),
+            Request::Aliases => {
+                let result = self.api.aliases().await.map_err(server_error);
+                if let Ok(aliases) = &result {
+                    *lock(&self.display_aliases) = Some((Instant::now(), aliases.clone()));
+                }
+                wrap(result)
+            }
+            Request::OpenCommittee { committee } => wrap(on_heap(|| self.on_open_committee(committee)).await),
+            Request::DeskOpenCommittee {
+                session,
+                committee,
+                cwd,
+                runtime,
+                profile,
+                alias,
+                prompt,
+            } => self.sessions_changed(wrap(
+                on_heap(|| self.on_desk_open_committee(
+                    &session,
+                    committee,
+                    desk_open::ChairOrder {
+                        cwd,
+                        runtime,
+                        profile,
+                        alias,
+                        prompt,
+                    },
+                )).await,
+            )),
+            Request::ArchiveCommittee {
+                committee,
+                archived,
+                id,
+            } => wrap(on_heap(|| self.on_archive_committee(committee, archived, id)).await),
+            Request::JointOpen { mandate } => wrap(on_heap(|| self.api.open_joint(&mandate)).await.map_err(server_error)),
+            Request::JointDissolve { name } => wrap(on_heap(|| self.api.dissolve_joint(&name)).await.map_err(server_error)),
+            Request::JointList { session } => wrap(on_heap(|| self.joint_list(&session)).await),
+            Request::JointPropose { session, mandate, reason } => wrap(on_heap(|| self.joint_propose(&session, mandate,reason)).await),
+            Request::ArchivedCommittees => wrap(
+                self.api
+                    .me()
+                    .await
+                    .map(|me| me.archived)
+                    .map_err(server_error),
+            ),
+            Request::FindSession { senator } => wrap(on_heap(|| self.on_find_session(senator)).await),
+            Request::Terminal { session, action } => {
+                wrap(on_heap(|| self.on_terminal(&session, action)).await)
+            }
+            Request::DefaultSecretary => wrap(on_heap(|| self.on_default_secretary()).await),
+            Request::EnsureSecretary => {
+                self.sessions_changed(wrap(on_heap(|| self.on_ensure_secretary()).await))
+            }
+            Request::Roster => wrap(on_heap(|| self.on_roster()).await),
+            Request::SetAlias { senator, alias, committee } => {
+                wrap(on_heap(|| self.on_set_alias(senator, alias, committee)).await)
+            }
+            Request::RemoveAlias {
+                primary,
+                alias,
+                committee,
+            } => wrap(
+                self.api
+                    .remove_alias(&primary, &alias, committee.as_ref())
+                    .await
+                    .map(|()| serde_json::json!({}))
+                    .map_err(|error| match error.status() {
+                        // No such route: a server from before aliases could be removed.
+                        Some(404 | 405) => IpcError::bad_request(self.locale.pick(
+                            "这个 Senate 的服务器版本太旧，不支持 senator unalias；请先升级它。",
+                            "This Senate's server is too old for senator unalias; upgrade it first.",
+                        )),
+                        _ => server_error(error),
+                    }),
+            ),
+            Request::Spawn {
+                attempt_id,
+                session,
+                runtime,
+                profile,
+                committee,
+                alias,
+                duty,
+                cwd,
+                chair,
+                secretary,
+                prompt,
+                model,
+            } => {
+                if secretary && session != SessionSelector::default() {
+                    return Reply::err(IpcError::new(codes::NOT_A_PERSON, self.locale.pick(
+                        "只有人员可以任命办公桌秘书。", "Only a person may appoint a desk secretary.")));
+                }
+                let input = host_policy::SpawnInput {
+                    runtime,
+                    profile,
+                    committee,
+                    alias,
+                    duty,
+                    cwd,
+                    chair,
+                    secretary,
+                    prompt,
+                    model,
+                };
+                let result = match attempt_id {
+                    Some(id) => on_heap(|| self.on_spawn_attempt(&session, input, &id)).await,
+                    None => match self.resolve_spawn_order(input) {
+                        Ok(order) => on_heap(|| self.on_hosted_spawn(&session, order)).await,
+                        Err(error) => return Reply::err(error),
+                    },
+                };
+                self.sessions_changed(wrap(result))
+            }
+            Request::RebindHost { host, to } => wrap(on_heap(|| self.repair_agy_binding(&host, &to)).await),
+            Request::Restore {
+                session,
+                senator,
+                model,
+            } => self.sessions_changed(wrap(on_heap(|| self.on_hosted_restore(&session, &senator, model)).await)),
+            Request::Stop {
+                session,
+                senator,
+                cleanup_worktree,
+                force,
+            } => self.sessions_changed(wrap(on_heap(|| self.on_hosted_stop(&session, &senator, force, cleanup_worktree)).await)),
+            Request::Pause {
+                senator,
+                force,
+                timeout_secs,
+            } => self.sessions_changed(wrap(on_heap(|| self.on_pause(&senator, force, timeout_secs)).await)),
+            Request::RestartHost { senator, host, force } => {
+                self.sessions_changed(wrap(on_heap(|| self.on_restart_host(&senator, &host, force)).await))
+            }
+            Request::Resume { senator } => {
+                self.sessions_changed(wrap(on_heap(|| self.on_resume(&senator)).await))
+            }
+            Request::Replace {
+                senator,
+                prompt,
+                model,
+            } => self.sessions_changed(wrap(on_heap(|| self.on_replace(&senator, prompt, model)).await)),
+            Request::AttachInfo { target } => wrap(on_heap(|| self.on_attach_info(target)).await),
+            Request::AttachChoices => {
+                self.refresh_display_aliases().await;
+                let aliases = lock(&self.display_aliases).as_ref().map(|(_, a)| a.clone());
+                wrap(on_heap(|| self.session_rows(false, aliases)).await)
+            }
+            Request::ResolveSessionRole { role } => wrap(on_heap(|| self.resolve_session_role(role)).await),
+            Request::SessionRoleNames => wrap(self.session_role_names()),
+            Request::Attach { senator } => wrap(on_heap(|| self.on_attach(senator)).await),
+            Request::Receipt { committee, seq } => wrap(on_heap(|| self.receipt(&committee, seq)).await),
+            Request::SetCommitteeSeat { committee, request } => {
+                wrap(self.set_committee_seat(&committee, &request).await)
+            }
+            Request::Schedule { command } => wrap(self.api.schedule(&command, self.config.locale).await.map_err(server_error)),
+            Request::DeskWorker { command } => wrap(self.api.desk_worker(&command).await.map_err(server_error)),
+            Request::ServerHealth => match self.api.me().await {
+                Ok(me) => wrap(Ok(ipc::ServerHealthReply {
+                    me,
+                    ahead: crate::doctor::cursors_ahead(&self.api, &self.store).await,
+                })),
+                Err(error) => Reply::err(server_error(error)),
+            },
+            Request::Status => wrap(self.on_status()),
+            Request::NativeAuthorityCandidate { .. } | Request::AuthorizeNativeAuthority { .. } |
+            Request::RemoteControl { .. } | Request::ObserveAdmin { .. } | Request::SetCard { .. } | Request::OpenViewer { .. } => {
+                Reply::err(IpcError::bad_request("local person socket only"))
+            }
+            Request::Profiles => wrap(self.launch_profiles()),
+            Request::Sessions => wrap(on_heap(|| self.on_sessions(false)).await),
+            Request::CommitteeThreads { committee, include_archived, limit, cursor } =>
+                wrap(on_heap(|| self.on_committee_threads(committee, include_archived, limit, cursor)).await),
+            Request::Stats { from, to, tz } => wrap(on_heap(|| self.on_stats(from, to, &tz)).await),
+            Request::SessionHistory { committee, before, limit } =>
+                wrap(on_heap(|| self.on_history(committee, before, limit)).await),
+            Request::SessionSearch { query, committee, limit, cursor } =>
+                wrap(on_heap(|| self.on_history_search(query, committee, limit, cursor)).await),
+            Request::SessionForget { session_id } =>
+                wrap(on_heap(|| self.on_history_forget(session_id)).await),
+            Request::Timeline { session_id, direction, cursor, limit } =>
+                wrap(on_heap(|| self.on_timeline(session_id, direction, cursor, limit)).await),
+            Request::PruneHosts => wrap(on_heap(|| self.on_prune_hosts()).await),
+            Request::CleanupPlan { scope } => wrap(on_heap(|| self.on_cleanup_plan(scope)).await),
+            Request::CleanupApply { plan } => {
+                self.sessions_changed(wrap(on_heap(|| self.on_cleanup_apply(*plan)).await))
+            }
+            Request::HookDropped(report) => {
+                self.on_hook_dropped(report);
+                Reply::ok(&())
+            }
+            Request::Hook(report) => wrap(on_heap(|| self.on_hook(report, false)).await),
+            Request::SessionHook(report) => {
+                let codex = report.runtime == Runtime::Codex;
+                let reply = wrap(on_heap(|| self.on_hook(report, true)).await);
+                if codex {
+                    self.reconcile_approvals();
+                }
+                reply
+            }
+            // The front serves these: they span Senates.
+            Request::VerifyHostOperator => Reply::ok(&()),
+            Request::CallerSession | Request::Whoami { .. } | Request::Presides { .. }
+            | Request::DeskSessionItem { .. } | Request::DeskRespond { .. } | Request::DeskItem { .. }
+            | Request::DeskDecide { .. }
+            | Request::Docket { .. }
+            | Request::Route { .. }
+            | Request::Cover { .. }
+            | Request::Hold { .. }
+            | Request::Refer { .. }
+            | Request::Forward { .. }
+            | Request::Authorize { .. }
+            | Request::SpeakerAlias { .. }
+            | Request::SpeakerUnseat { .. }
+            | Request::Refuse { .. } => Reply::err(IpcError::bad_request(
+                "a presiding request is served by the daemon's front",
+            )),
+            Request::SetChair {
+                session,
+                committee,
+                senator,
+            } => wrap(on_heap(|| self.on_set_chair(&session, committee, senator, None)).await),
+            Request::ChairDocket { session } => wrap(on_heap(|| self.on_chair_docket(&session)).await),
+            Request::ChairRoute {
+                session,
+                seq,
+                to,
+                id,
+            } => wrap(on_heap(|| self.on_chair_route(&session, seq, to, id)).await),
+            Request::ChairCover {
+                session,
+                thread,
+                body,
+                agent,
+                id,
+            } => wrap(on_heap(|| self.on_chair_cover(&session, thread, body, agent, id)).await),
+            Request::SecretaryCover {
+                session,
+                thread,
+                body,
+                agent,
+                id,
+            } => wrap(
+                on_heap(|| self.on_secretary_cover(&session, thread, body, agent, id)).await,
+            ),
+            Request::ChairEscalate {
+                session,
+                seq,
+                reason,
+                id,
+            } => wrap(on_heap(|| self.on_chair_escalate(&session, seq, reason, id)).await),
+            Request::Send {
+                session,
+                kind,
+                to,
+                at,
+                body,
+                refs,
+                id,
+            } => wrap(on_heap(|| self.on_send(&session, kind, to, at, body, refs, id)).await),
+            Request::Secretaries {
+                session,
+                action,
+                for_,
+                secretary,
+                expires_at,
+            } => wrap(
+                on_heap(|| self.on_secretaries(&session, action, for_, secretary, expires_at)).await,
+            ),
+            Request::SetUnsafeMode { enabled } => wrap(self.on_set_unsafe_mode(enabled)),
+            Request::Waiting { session_id } => wrap(on_heap(|| self.on_waiting(&session_id)).await),
+            Request::SessionEnd { session_id, .. } => {
+                self.sessions_changed(wrap(on_heap(|| self.on_session_end(&session_id, None)).await))
+            }
+            Request::HostedSessionEnd {
+                session_id,
+                host_id,
+            } => self.sessions_changed(wrap(on_heap(|| self.on_session_end(&session_id, Some(&host_id))).await)),
+            Request::AcpPermission {
+                session_id,
+                permission,
+                change,
+            } => wrap(self.on_acp_permission(&session_id, permission, change)),
+            Request::HostedClaudeApproval {
+                session_id,
+                host_id,
+                at,
+                signal,
+            } => wrap(
+                on_heap(|| self.on_hosted_claude_approval(&session_id, &host_id, at, signal)).await,
+            ),
+
+            Request::Checkpoint {
+                session,
+                summary,
+                progress,
+                decisions,
+                open,
+                push,
+                id,
+            } => {
+                let files = CheckpointFiles {
+                    progress,
+                    decisions,
+                    open,
+                };
+                wrap(on_heap(|| self.on_checkpoint(&session, summary, files, push, id)).await)
+            }
+            Request::ConferenceConvene {
+                review,
+                session,
+                topic,
+                seats,
+                linked_threads,
+            } => wrap(
+                on_heap(|| self.on_conference_convene(&session, topic, seats, linked_threads, review))
+                    .await,
+            ),
+            Request::ConferenceList { session } => {
+                wrap(on_heap(|| self.on_conference_list(&session)).await)
+            }
+            Request::ConferenceGet { session, id } => {
+                wrap(on_heap(|| self.on_conference_get(&session, id)).await)
+            }
+            Request::ConferenceRsvp {
+                session,
+                id,
+                action,
+            } => wrap(on_heap(|| self.on_conference_rsvp(&session, id, action)).await),
+            Request::ConferenceStart { session, id } => {
+                wrap(on_heap(|| self.on_conference_start(&session, id)).await)
+            }
+            Request::ConferencePost {
+                session,
+                id,
+                body,
+                to,
+            } => wrap(on_heap(|| self.on_conference_post(&session, id, body, to)).await),
+            Request::ConferenceSignoff { session, id, stance, note, target } => {
+                wrap(on_heap(|| self.on_conference_signoff(&session, id, stance, note, target)).await)
+            }
+            Request::ConferenceEscalate { session, id } => {
+                wrap(on_heap(|| self.on_conference_escalate(&session, id)).await)
+            }
+            Request::ConferenceAdjourn {
+                decision,
+                session,
+                id,
+                summary,
+                decisions,
+                action_items,
+            } => wrap(
+                on_heap(|| {
+                    self.on_conference_adjourn(&session, id, summary, decisions, action_items, decision)
+                })
+                .await,
+            ),
+            Request::Ask {
+                session,
+                to,
+                body,
+                refs,
+                id,
+                request,
+            } => wrap(on_heap(|| self.on_ask(&session, to, body, refs, id, request)).await),
+            Request::Answer {
+                session,
+                thread,
+                body,
+                id,
+                committee,
+                agent,
+                as_person,
+            } => {
+                let acting = Acting {
+                    committee,
+                    agent,
+                    as_person,
+                };
+                wrap(on_heap(|| self.on_answer(&session, thread, body, id, acting)).await)
+            }
+            Request::CatchUp { session, limit } => wrap(on_heap(|| self.on_catch_up(&session, limit)).await),
+            Request::Join { session, committee } => {
+                wrap(on_heap(|| self.on_join(&session, committee, None)).await)
+            }
+            Request::JoinAs {
+                session,
+                committee,
+                senator,
+            } => wrap(on_heap(|| self.on_join(&session, committee, Some(senator))).await),
+            Request::Search {
+                session,
+                query,
+                limit,
+                committee,
+            } => wrap(on_heap(|| self.on_search(&session, committee, query, limit)).await),
+            Request::Directory { query, committee, .. } => wrap(on_heap(|| async {
+                self.api.directory(&api::DirectoryQuery { query, committee }).await.map_err(server_error)
+            }).await),
+            Request::FederationMemory { query, limit, all, committees, .. } => wrap(on_heap(|| async {
+                let committees = committees.map(|ids| ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(","));
+                self.api.federation_memory(&api::FederationMemoryQuery { q: query, limit, all, committees }).await.map_err(server_error)
+            }).await),
+            Request::Memory {
+                session,
+                query,
+                limit,
+                all,
+                committee,
+            } => wrap(on_heap(|| self.on_memory(&session, committee, query, limit, all)).await),
+            Request::ParentContext { session, ask } => {
+                wrap(on_heap(|| self.on_parent_context(&session, &ask)).await)
+            }
+            Request::MemoryEdit {
+                session,
+                committee,
+                targets,
+                text,
+                id,
+            } => wrap(
+                on_heap(|| self.on_memory_edit(&session, committee, targets, text, id)).await,
+            ),
+            Request::Post {
+                session,
+                body,
+                proposal,
+                committee,
+                agent,
+                id,
+            } => wrap(
+                on_heap(|| self.on_post(&session, committee, agent, body, proposal, id)).await,
+            ),
+            Request::Duty {
+                session,
+                duty,
+                senator,
+                committee,
+                as_person,
+                id,
+            } => wrap(
+                on_heap(|| self.on_duty(&session, committee, senator, duty, as_person, id)).await,
+            ),
+            Request::Brief { session, committee } => wrap(on_heap(|| self.on_brief(&session, committee)).await),
+            Request::Bound { session } => wrap(self.on_bound(&session)),
+            Request::Task {
+                session,
+                thread,
+                status,
+                id,
+                committee,
+                agent,
+                as_person,
+            } => {
+                let acting = Acting {
+                    committee,
+                    agent,
+                    as_person,
+                };
+                wrap(on_heap(|| self.on_task(&session, thread, status, id, acting)).await)
+            }
+            Request::Escalate {
+                session,
+                thread,
+                to,
+                reason,
+                id,
+            } => wrap(on_heap(|| self.on_escalate(&session, thread, to, reason, id)).await),
+            Request::Take {
+                session,
+                thread,
+                id,
+                committee,
+            } => wrap(on_heap(|| self.on_take(&session, thread, id, committee)).await),
+            Request::Say {
+                session,
+                committee,
+                kind,
+                to,
+                at,
+                body,
+                thread,
+                id,
+            } => wrap(
+                on_heap(|| self.on_say(&session, committee, kind, to, at, body, thread, id)).await,
+            ),
+            Request::ChatSend {
+                session,
+                committee,
+                request,
+            } => wrap(on_heap(|| self.on_chat_send(&session, committee, request)).await),
+            Request::ChatThread {
+                session,
+                committee,
+                message_ref,
+            } => wrap(
+                on_heap(|| self.on_chat_thread(&session, committee, &message_ref)).await,
+            ),
+            Request::Thread {
+                session,
+                committee,
+                thread,
+                mark_seen,
+            } => wrap(on_heap(|| self.on_thread(&session, committee, thread, mark_seen)).await),
+            Request::Seen { committee, marks } => wrap(self.on_seen(&committee, &marks)),
+            Request::Inbox {
+                session,
+                committee,
+                agent,
+                all,
+            } => wrap(on_heap(|| self.on_inbox(&session, committee, agent, all)).await),
+            Request::Approvals => Reply::ok(&ApprovalsReply {
+                approvals: self.relay.list(),
+            }),
+            Request::Approve { id, decision } => wrap(
+                self.answer_desktop_approval(&id, decision, None)
+                    .await
+                    .map(|approval| ApproveReply { approval, decision }),
+            ),
+            Request::ApproveSession { senator, decision } => {
+                wrap(on_heap(|| self.on_approve_session(&senator, decision)).await)
+            }
+            // Served by the connection itself (`serve_connection`).
+            Request::SessionDrop { .. } => Reply::err(IpcError::bad_request(
+                "attachments require an upload connection on the local person socket",
+            )),
+            Request::Watch { .. } | Request::TimelineWatch { .. } | Request::ActivityWatch { .. } => Reply::err(IpcError::bad_request(
+                "watch turns a connection into a stream; send it as the connection's request",
+            )),
+        }
+    }
+}
+
+pub(super) async fn serve_ipc(
+    shared: Arc<Front>,
+    listener: local::Listener,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = shutdown.changed() => return,
+        };
+        match accepted {
+            Ok((stream, _)) => {
+                tokio::spawn(serve_connection(shared.clone(), stream, shutdown.clone()));
+            }
+            Err(e) => {
+                tracing::warn!("accepting an IPC connection: {e}");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = shutdown.changed() => return,
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn send_ipc_line<T: Serialize>(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
+    value: &T,
+) -> bool {
+    use tokio::io::AsyncWriteExt;
+
+    let Ok(mut line) = serde_json::to_vec(value) else {
+        return false;
+    };
+    line.push(b'\n');
+    write.write_all(&line).await.is_ok()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn protected_operator_class(request: &Request) -> bool {
+    #[cfg(target_os = "linux")]
+    if !crate::linux_scope::available() {
+        return false;
+    }
+    approval_guard::operator_only(request)
+}
+
+async fn serve_connection(
+    shared: Arc<Front>,
+    stream: local::Stream,
+    shutdown: watch::Receiver<bool>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    // Who is calling, from the socket: for the requests only a person makes.
+    #[cfg(unix)]
+    let (same_owner, peer) = {
+        let credentials = stream.peer_cred().ok();
+        let same_owner = credentials
+            .as_ref()
+            .is_some_and(|cred| cred.uid() == rustix::process::geteuid().as_raw());
+        let peer = credentials
+            .filter(|_| same_owner)
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok());
+        (same_owner, peer)
+    };
+    // The pipe's client as the kernel named it at accept, which also
+    // checked that it runs as this user (crate::local).
+    #[cfg(windows)]
+    let (same_owner, peer) = (true, Some(stream.peer_pid()));
+    #[cfg(target_os = "linux")]
+    let linux_peer = if crate::linux_scope::available() {
+        peer.and_then(|pid| crate::linux_scope::Peer::capture(&stream, pid).ok())
+    } else {
+        None
+    };
+    let (read, mut write) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read);
+    loop {
+        let (reply, last) = match ipc::read_line(&mut reader).await {
+            Ok(None) => return,
+            Ok(Some(line)) => {
+                let fixture = shared.scope_fixture
+                    || (cfg!(debug_assertions) && peer == Some(std::process::id()));
+                #[cfg(target_os = "macos")]
+                let (line, person_peer, session_peer, signed_app, remote_operator) = {
+                    use crate::mac_scope::ProofKind;
+                    if let Some((ticket, body)) = line
+                        .strip_prefix("SCOPE1 ")
+                        .and_then(|line| line.split_once(' '))
+                    {
+                        let attested = shared
+                            .scope
+                            .as_ref()
+                            .and_then(|scope| scope.consume(ticket, body.as_bytes()))
+                            .filter(|(sender, _)| Some(sender.pid) == peer);
+                        (
+                            body,
+                            attested
+                                .filter(|(_, kind)| {
+                                    matches!(
+                                        kind,
+                                        ProofKind::Operator
+                                            | ProofKind::App
+                                            | ProofKind::RemoteOperator
+                                    )
+                                })
+                                .map(|(sender, _)| sender.pid),
+                            attested
+                                .filter(|(_, kind)| *kind == ProofKind::Session)
+                                .map(|(sender, _)| sender.pid),
+                            attested.is_some_and(|(_, kind)| kind == ProofKind::App),
+                            attested.is_some_and(|(_, kind)| kind == ProofKind::RemoteOperator),
+                        )
+                    } else {
+                        let permitted = peer.filter(|_| {
+                            fixture || (shared.scope.is_none() && !shared.user_presence_auth)
+                        });
+                        let remote_operator = permitted
+                            .and_then(crate::mac_scope::behind_ssh)
+                            .unwrap_or(false);
+                        (
+                            line.as_str(),
+                            permitted,
+                            peer.filter(|_| fixture),
+                            false,
+                            remote_operator,
+                        )
+                    }
+                };
+                #[cfg(target_os = "linux")]
+                let (line, person_peer, session_peer, signed_app, remote_operator) = {
+                    let known = if crate::linux_scope::available() {
+                        linux_peer
+                            .as_ref()
+                            .and_then(crate::linux_scope::Peer::classify)
+                    } else {
+                        peer.map(|pid| (pid, false))
+                    };
+                    (
+                        line.as_str(),
+                        known.filter(|(_, hosted)| !hosted).map(|(pid, _)| pid),
+                        known.map(|(pid, _)| pid),
+                        false,
+                        false,
+                    )
+                };
+                // Windows: named-pipe peers outside hosted Job Objects are
+                // eligible as person_peer after refuse_agent_caller ancestry
+                // checks; OpenSSH (`sshd`) ancestry sets remote_operator.
+                #[cfg(windows)]
+                let (line, person_peer, session_peer, signed_app, remote_operator) = {
+                    if fixture {
+                        (line.as_str(), peer, peer, false, false)
+                    } else {
+                        let hosted = shared.scope.as_ref().is_some_and(|scope| {
+                            peer.is_some_and(|pid| scope.contains_process(pid).unwrap_or(true))
+                        });
+                        let candidate = peer.filter(|_| !hosted);
+                        let (person_peer, remote_operator) = match candidate {
+                            Some(pid) => match crate::win_scope::behind_ssh(pid) {
+                                Some(is_ssh) => (Some(pid), is_ssh),
+                                None => (None, false),
+                            },
+                            None => (None, false),
+                        };
+                        (line.as_str(), person_peer, peer, false, remote_operator)
+                    }
+                };
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+                let (line, person_peer, session_peer, signed_app, remote_operator) =
+                    (line.as_str(), peer, peer, false, false);
+                let mut decoded = serde_json::from_str::<Request>(line);
+                #[cfg(target_os = "macos")]
+                let person_peer = if decoded
+                    .as_ref()
+                    .is_ok_and(approval_guard::advisory_host_action)
+                {
+                    person_peer.or(peer)
+                } else {
+                    person_peer
+                };
+                let origin = if signed_app { "app" } else { "person-terminal" };
+                let identity_refusal = if fixture {
+                    None
+                } else {
+                    decoded.as_mut().ok().and_then(|request| {
+                        if let Request::HostedSessionEnd {
+                            host_id,
+                            session_id,
+                        } = request
+                        {
+                            let runtime = shared.primary();
+                            let paths = Paths::new(&runtime.home);
+                            let owner = crate::host::host_owner(&paths, host_id);
+                            let bound = runtime.store.session_host(session_id).ok().flatten();
+                            let verified = bound.as_ref() == Some(host_id)
+                                && owner.is_some_and(|owner| {
+                                    Some(owner.pid) == session_peer && owner.live()
+                                });
+                            return (!verified).then(|| {
+                                IpcError::bad_request(
+                                    "The caller is not the session's terminal host",
+                                )
+                            });
+                        }
+                        let role_proof = approval_guard::requires_role_proof(request);
+                        if !approval_guard::request_effect(request).requires_operator()
+                            && let Some(selector) = front::selector_mut(request)
+                                .filter(|selector| **selector != SessionSelector::default())
+                        {
+                            let verified = if role_proof {
+                                shared.verify_bound_selector(session_peer, selector)
+                            } else {
+                                shared.verify_selector_owner(session_peer, selector)
+                            };
+                            return match verified {
+                                Ok(session_id) => {
+                                    *selector = SessionSelector {
+                                        session_id: Some(session_id),
+                                        claude_pid: None,
+                                    };
+                                    None
+                                }
+                                Err(error) => Some(error),
+                            };
+                        }
+                        approval_guard::session_id_claim(request).and_then(|id| {
+                            let selector = SessionSelector {
+                                session_id: Some(id.to_owned()),
+                                claude_pid: None,
+                            };
+                            shared.verify_selector_owner(session_peer, &selector).err()
+                        })
+                    })
+                };
+                let diagnostic_paths;
+                let viewer_trace = match &decoded {
+                    Ok(Request::OpenViewer {
+                        host,
+                        writable,
+                        attempt_id: Some(id),
+                    }) => {
+                        diagnostic_paths = Paths::new(&shared.primary().home);
+                        let trace =
+                            crate::host::diagnostics::Trace::new(&diagnostic_paths, *id, "daemon");
+                        trace.event("request", serde_json::json!({
+                            "host": host, "writable": writable, "peer_pid": peer, "caller_pid": person_peer,
+                            "origin": if remote_operator { "ssh" } else { origin },
+                        }));
+                        Some(trace)
+                    }
+                    _ => None,
+                };
+                match decoded {
+                    Ok(_) if let Some(error) = identity_refusal => (Reply::err(error), false),
+                    Ok(request)
+                        if shared.user_presence_auth
+                            && remote_operator
+                            && approval_guard::refused_behind_ssh(&request) =>
+                    {
+                        if let Some(trace) = viewer_trace {
+                            trace.event("authorization", serde_json::json!({"outcome": "auth_refused", "reason": "ssh"}));
+                        }
+                        tracing::warn!("refused a person write from behind SSH");
+                        (Reply::err(approval_guard::behind_ssh_refusal()), false)
+                    }
+                    // A desk worker asking for an execution authorization:
+                    // its proxy, or the person's one-shot confirmation.
+                    Ok(request) if approval_guard::person_confirmed_for_agent(&request) => {
+                        let reply = Box::pin(shared.agent_initiated_dispatch(
+                            approval_guard::PresencePeer {
+                                operator: person_peer,
+                                session: session_peer,
+                                signed_app,
+                                remote_operator,
+                            },
+                            fixture,
+                            request,
+                            &mut reader,
+                            shutdown.clone(),
+                        ))
+                        .await;
+                        (reply, false)
+                    }
+                    Ok(request)
+                        if crate::app_confirmation::required(&request)
+                            && !approval_guard::advisory_host_action(&request)
+                            && (!fixture
+                                || crate::app_confirmation::fixture_requires_confirmation(
+                                    &request,
+                                )) =>
+                    {
+                        let reply = Box::pin(approval_guard::VERIFIED_ORIGIN.scope(
+                            origin,
+                            shared.app_confirmed_dispatch(
+                                approval_guard::PresencePeer {
+                                    operator: person_peer,
+                                    session: session_peer,
+                                    signed_app,
+                                    remote_operator,
+                                },
+                                request,
+                                &mut reader,
+                                shutdown.clone(),
+                            ),
+                        ))
+                        .await;
+                        (reply, false)
+                    }
+                    Ok(Request::RemoteControl { command }) => {
+                        let reply = match shared
+                            .refuse_agent_caller(
+                                person_peer,
+                                "Use your Senate MCP tools or ask the person to manage remote device pairing from their own terminal",
+                            )
+                            .await
+                        {
+                            Err(error) => Reply::err(error),
+                            Ok(()) => shared.dispatch_remote_control(command),
+                        };
+                        (reply, false)
+                    }
+                    Ok(Request::OpenViewer { host, writable, .. }) => {
+                        let trace = viewer_trace;
+                        let authorized = if shared.scope_fixture {
+                            Ok(())
+                        } else {
+                            shared
+                                .refuse_agent_caller(
+                                    person_peer,
+                                    "Use your Senate MCP tools or ask the person to open the viewer from their own terminal",
+                                )
+                                .await
+                        };
+                        // Apply the same proof requirement as the broker even in fixtures.
+                        let admitted = authorized.is_ok() && person_peer.is_some();
+                        if let Some(trace) = trace {
+                            trace.event("authorization", serde_json::json!({
+                                "outcome": if admitted { "authorized" } else { "auth_refused" },
+                            }));
+                        }
+                        let reply = match authorized {
+                            Ok(()) => shared.broker_viewer(&host, writable, person_peer, trace).await,
+                            Err(error) => Reply::err(error),
+                        };
+                        if let Some(trace) = trace {
+                            let outcome = match reply.error.as_ref().map(|error| error.code.as_str()) {
+                                None => "granted",
+                                Some(codes::VIEWER_HOST_UNREACHABLE) => "host_unreachable",
+                                Some(_) if !admitted => "auth_refused",
+                                Some(_) => "broker_refused",
+                            };
+                            trace.event("broker_result", serde_json::json!({"outcome": outcome}));
+                        }
+                        (reply, false)
+                    }
+                    Ok(Request::Watch { app }) => {
+                        if !shared.scope_fixture
+                            && let Err(error) = shared
+                                .refuse_agent_caller(
+                                    person_peer,
+                                    "Watch the Senate from your terminal or the Senate app",
+                                )
+                                .await
+                        {
+                            send_ipc_line(&mut write, &Reply::err(error)).await;
+                            return;
+                        }
+
+                        // An app that shows notifications itself keeps the
+                        // daemon quiet while it is connected.
+                        let _guard = (app && (signed_app || shared.scope_fixture))
+                            .then(|| AppClient::enter(shared.app_clients()));
+                        serve_watch(&shared, reader, write, shutdown).await;
+                        return;
+                    }
+                    Ok(request @ Request::SessionDrop { .. }) => {
+                        let mut shutdown = shutdown.clone();
+                        tokio::select! {
+                            () = Box::pin(session_drop::serve(&shared, person_peer, request, reader, write)) => {}
+                            _ = shutdown.changed() => {}
+                        }
+                        return;
+                    }
+                    Ok(Request::ActivityWatch { committees, after }) => {
+                        match shared
+                            .refuse_agent_caller(
+                                person_peer,
+                                "Read committee activity from your own terminal or the Senate app",
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                Box::pin(activity::serve(
+                                    shared.primary(),
+                                    committees,
+                                    after,
+                                    reader,
+                                    write,
+                                    shutdown,
+                                ))
+                                .await
+                            }
+                            Err(error) => {
+                                send_ipc_line(&mut write, &Reply::err(error)).await;
+                            }
+                        }
+                        return;
+                    }
+                    Ok(Request::TimelineWatch { session_id, after }) => {
+                        match shared
+                        .refuse_agent_caller(person_peer, "Stream session transcripts from your own terminal or the Senate app")
+                        .await
+                    {
+                        Ok(()) => {
+                            session_timeline::serve(
+                                shared.primary(),
+                                session_id,
+                                after,
+                                reader,
+                                write,
+                                shutdown,
+                            )
+                            .await
+                        }
+                        Err(refused) => {
+                            send_ipc_line(&mut write, &Reply::err(refused)).await;
+                        }
+                    }
+                        return;
+                    }
+                    Ok(request @ (Request::Hook(_) | Request::SessionHook(_))) => {
+                        let (mut report, native) = match request {
+                            Request::Hook(report) => (report, false),
+                            Request::SessionHook(report) => (report, true),
+                            _ => unreachable!(),
+                        };
+                        let checked = shared
+                            .bind_hook_process_claims(session_peer, &mut report)
+                            .await
+                            .and_then(|()| {
+                                if fixture {
+                                    Ok(())
+                                } else {
+                                    shared.record_hook_owner(session_peer, &report, native)
+                                }
+                            });
+                        let reply = match checked {
+                            Ok(()) => {
+                                let verified = if native {
+                                    Request::SessionHook(report)
+                                } else {
+                                    Request::Hook(report)
+                                };
+                                Box::pin(shared.dispatch(verified)).await
+                            }
+                            Err(error) => Reply::err(error),
+                        };
+                        (reply, false)
+                    }
+                    Ok(Request::CallerSession) => (wrap(shared.caller_session(session_peer)), false),
+                    Ok(Request::Whoami { session }) => {
+                        let reply = Box::pin(shared.whoami(session_peer, &session))
+                            .await
+                            .map(|identity| {
+                                let capabilities = crate::capabilities::for_identity(
+                                    &identity,
+                                    shared.primary().locale,
+                                );
+                                crate::ipc::WhoamiReply {
+                                    identity,
+                                    capabilities,
+                                }
+                            });
+                        (wrap(reply), false)
+                    }
+                    Ok(Request::Sessions) => {
+                        let person = shared
+                        .refuse_agent_caller(person_peer, "Read session transcript titles from your own terminal or the Senate app")
+                        .await
+                        .is_ok();
+                        (wrap(shared.primary().on_sessions(person).await), false)
+                    }
+                    Ok(Request::DeskDecide {
+                        committee,
+                        seq,
+                        item_id,
+                        id,
+                        decision,
+                    }) => {
+                        let reply = match shared
+                            .refuse_agent_caller(
+                                person_peer,
+                                "Use your Senate MCP tools or ask the person to decide a desk request from their own terminal or the Senate app",
+                            )
+                            .await
+                        {
+                            Ok(()) => wrap(
+                                shared
+                                    .primary()
+                                    .on_desk_decide(committee, seq, item_id, id, decision, None)
+                                    .await,
+                            ),
+                            Err(error) => Reply::err(error),
+                        };
+                        (reply, false)
+                    }
+                    // The person's own acts (see approval_guard::person_only):
+                    // refused from inside a coding session's process tree. One
+                    // boxed arm keeps this connection's future small.
+                    Ok(Request::ObserveAdmin { .. } | Request::SetCard { .. }) if !same_owner => (
+                        Reply::err(IpcError::bad_request(
+                            "Observe grants require the daemon's local user",
+                        )),
+                        false,
+                    ),
+                    Ok(Request::SetCard {
+                        session,
+                        target,
+                        document,
+                    }) if session != SessionSelector::default() => {
+                        let _binding = shared.primary().session_bindings.read().await;
+                        let reply = match shared.primary().resolve_with_activity(&session, false) {
+                            Ok(session) => {
+                                let result = if fixture {
+                                    shared.verify_card_session(peer, &session).await
+                                } else {
+                                    shared.verify_session_instance(session_peer, &session)
+                                };
+                                match result {
+                                    Ok(()) => wrap(
+                                        Box::pin(shared.set_observer_card(
+                                            Some(session),
+                                            target,
+                                            &document,
+                                        ))
+                                        .await,
+                                    ),
+                                    Err(error) => Reply::err(error),
+                                }
+                            }
+                            Err(error) => Reply::err(error),
+                        };
+                        (reply, false)
+                    }
+                    Ok(request) if let Some(guidance) = approval_guard::person_only_in(&request, shared.primary().config.locale) => (
+                        Box::pin(approval_guard::VERIFIED_ORIGIN.scope(
+                            origin,
+                            shared.guarded_dispatch(person_peer, guidance, request),
+                        ))
+                        .await,
+                        false,
+                    ),
+                    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                    Ok(request) if !shared.scope_fixture && protected_operator_class(&request) => (
+                        Box::pin(approval_guard::VERIFIED_ORIGIN.scope(
+                            origin,
+                            shared.guarded_dispatch(
+                                person_peer,
+                                "Use your Senate MCP tools or ask the person to run this command from their own terminal or the Senate app",
+                                request,
+                            ),
+                        ))
+                        .await,
+                        false,
+                    ),
+                    Ok(request)
+                        if !fixture && approval_guard::session_selector(&request).is_some() =>
+                    {
+                        (
+                            Box::pin(
+                                approval_guard::VERIFIED_ORIGIN
+                                    .scope("session", shared.dispatch(request)),
+                            )
+                            .await,
+                            false,
+                        )
+                    }
+                    Ok(request) => {
+                        let fallback_origin = if !fixture {
+                            "unverified"
+                        } else if approval_guard::session_selector(&request).is_some() {
+                            "session"
+                        } else {
+                            origin
+                        };
+                        (
+                            approval_guard::VERIFIED_ORIGIN
+                                .scope(fallback_origin, shared.dispatch(request))
+                                .await,
+                            false,
+                        )
+                    }
+                    Err(e) => (
+                        Reply::err(IpcError::bad_request(format!("unreadable request: {e}"))),
+                        false,
+                    ),
+                }
+            }
+            Err(e) => (Reply::err(IpcError::bad_request(e.to_string())), true),
+        };
+        let mut out = match serde_json::to_string(&reply) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("encoding an IPC reply: {e}");
+                return;
+            }
+        };
+        out.push('\n');
+        if write.write_all(out.as_bytes()).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+/// A `watch` connection: the reply, a snapshot (status, pending
+/// approvals), then every [`WatchEvent`] until the client closes or the
+/// daemon stops. Anything the client sends is ignored.
+pub(super) async fn serve_watch(
+    shared: &Front,
+    mut reader: impl tokio::io::AsyncBufRead + Unpin + Send,
+    mut write: impl tokio::io::AsyncWrite + Unpin + Send,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    async fn send<T: Serialize>(
+        write: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
+        value: &T,
+    ) -> bool {
+        let Ok(mut line) = serde_json::to_string(value) else {
+            return false;
+        };
+        line.push('\n');
+        write.write_all(line.as_bytes()).await.is_ok()
+    }
+
+    // Subscribe before the snapshot, so nothing falls between the two.
+    let mut events = shared.watch().subscribe();
+    if !send(
+        &mut write,
+        &Reply::ok(&serde_json::json!({"watching": true})),
+    )
+    .await
+    {
+        return;
+    }
+    let mut snapshot = Vec::new();
+    match shared.status() {
+        Ok(status) => snapshot.push(WatchEvent::Status(Box::new(status))),
+        Err(e) => tracing::debug!("status for a new watcher: {e}"),
+    }
+    snapshot.extend(
+        shared
+            .relay()
+            .list()
+            .into_iter()
+            .map(|a| WatchEvent::ApprovalRequested(Box::new(a))),
+    );
+    for event in &snapshot {
+        if !send(&mut write, event).await {
+            return;
+        }
+    }
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(missed)) => WatchEvent::Lagged { missed },
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            line = ipc::read_line(&mut reader) => match line {
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => return,
+            },
+            _ = shutdown.changed() => return,
+        };
+        if !send(&mut write, &event).await {
+            return;
+        }
+    }
+}
+
+/// Start a handler's future on the heap, made in a frame of its own.
+///
+/// The daemon's dispatch is one `match` over every request, awaiting a
+/// handler in each arm. An unoptimised build gives every one of those
+/// futures its own place in dispatch's stack frame, used or not, and again
+/// in each frame above it: about 750 KiB for dispatch alone, on a 2 MiB
+/// worker stack, before a handler had run. Here the future exists only in
+/// this function's frame, which is gone before the future is polled; the
+/// caller keeps a pointer.
+#[inline(never)]
+pub(crate) fn on_heap<'a, T, F>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>
+where
+    F: Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
