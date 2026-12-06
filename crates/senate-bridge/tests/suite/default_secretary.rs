@@ -776,7 +776,7 @@ async fn the_desk_names_and_unseats_with_its_own_tools() {
         other => panic!("expected a refusal, got {other:?}"),
     }
 
-    // An agent typing the person's alias command is refused.
+    // An agent typing the person's seat-management command is refused.
     let agent_dir = h.dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
@@ -784,7 +784,7 @@ async fn the_desk_names_and_unseats_with_its_own_tools() {
         format!(
             "#!/bin/sh\n{RECORD_HOSTED_ARGV}\n\
              while [ ! -e .go ]; do sleep 0.05; done\n\
-             {BIN:?} alias {} boss --committee refund-v2 > .guard.tmp 2>&1; echo \"exit $?\" >> .guard.tmp; mv .guard.tmp .guard\n\
+             {BIN:?} senator unseat {} --committee refund-v2 > .guard.tmp 2>&1; echo \"exit $?\" >> .guard.tmp; mv .guard.tmp .guard\n\
              while IFS= read -r line; do :; done\n",
             next.senator
         ),
@@ -792,7 +792,7 @@ async fn the_desk_names_and_unseats_with_its_own_tools() {
     .unwrap();
     let _: SpawnReply = call(&h, &spawn("typist", agent_dir.clone())).await;
     std::fs::write(agent_dir.join(".go"), "").unwrap();
-    let out = common::eventually("the TUI's alias command came back", TIMEOUT, || {
+    let out = common::eventually("the person's unseat command came back", TIMEOUT, || {
         std::fs::read_to_string(agent_dir.join(".guard")).ok()
     })
     .await;
