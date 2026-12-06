@@ -226,7 +226,7 @@ async fn codex_smoke_reads_then_starts_or_steers() {
             senate_bridge::testenv::isolate_async(&mut cmd, root);
             let out = cmd
                 .env("SENATE_HOME", home)
-                .arg("codex-smoke")
+                .args(["debug", "codex-smoke"])
                 .args(args)
                 .output()
                 .await

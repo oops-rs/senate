@@ -121,7 +121,7 @@ sessions and the inbox. At the foot, **you**: one row with your initial
 (and the online dot), your name and the Senate's address, selected while
 your profile is open. Choosing it opens the account popover: who you are
 and where, then *Profile* (⌘3), *Watch all* (every hosted terminal side
-by side, `senate session watch`), *Settings…* (⌘,), *Refresh* (⌘R) and
+by side, `senate watch`), *Settings…* (⌘,), *Refresh* (⌘R) and
 *About Senate*; arrow keys and Return work in it. Nothing is drawn
 above the content but what it needs at its top right.
 
@@ -172,7 +172,7 @@ something to you that you have not read: an accent dot at its corner),
   reading stays put); new items follow live and the page stays at the
   foot unless you scrolled up. A prompt waiting in it is a card above the
   composer. The composer says a **note** to its senator as you, in its
-  committee's log (`senate tell`); it is not typed into the terminal. A
+  committee's log (`senate ask --note`); it is not typed into the terminal. A
   session Senate cannot read (agy, ACP, no transcript yet) says why and
   offers *Attach*.
 - **Markdown** (a session's replies, a thread's messages): CommonMark and

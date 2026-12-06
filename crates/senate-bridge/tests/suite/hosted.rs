@@ -3606,7 +3606,7 @@ async fn watch_includes_an_attached_session_without_all() {
     let command = || {
         let mut cmd = tokio::process::Command::new(BIN);
         testenv::isolate_async(&mut cmd, h.dir.path());
-        cmd.args(["session", "watch"])
+        cmd.arg("watch")
             .env("SENATE_HOME", h.paths.home())
             .kill_on_drop(true);
         cmd
@@ -3709,7 +3709,7 @@ async fn viewer_diagnostics_link_success_busy_and_early_eof_without_viewer_conte
     begin_viewer(&mut held).await;
     let mut cmd = tokio::process::Command::new(BIN);
     testenv::isolate_async(&mut cmd, h.dir.path());
-    cmd.args(["session", "watch", "--all"])
+    cmd.args(["watch", "--all"])
         .env("SENATE_HOME", h.paths.home())
         .kill_on_drop(true);
     let (pty, pts) = pty_process::open().unwrap();
@@ -3924,7 +3924,7 @@ async fn watch_stop_restore_attach_returns_to_the_same_session() {
     .expect("watch stopped, restored, attached and returned");
 }
 
-/// `senate session watch` shows unattached sessions side by side, each under
+/// `senate watch` shows unattached sessions side by side, each under
 /// its name. Enter attaches to the focused one as `senate attach` does,
 /// detaching comes back to the grid, and `q` leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3932,7 +3932,7 @@ async fn watch_all_shows_every_session_and_enter_attaches_to_one() {
     let (h, typed) = watched_sessions(&["north", "south"]).await;
     let mut cmd = tokio::process::Command::new(BIN);
     testenv::isolate_async(&mut cmd, h.dir.path());
-    cmd.args(["session", "watch"])
+    cmd.arg("watch")
         .env("SENATE_HOME", h.paths.home())
         .kill_on_drop(true);
     let (pty, pts) = pty_process::open().unwrap();

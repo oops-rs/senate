@@ -152,12 +152,24 @@ async fn ask_names_an_agent_relative_to_you_and_says_where_it_went() {
 async fn the_committee_defaults_to_the_one_of_the_working_directory() {
     let h = machine(false).await;
     let wd = h.workdir("s", Some("refund-v2"));
-    let o = senate(&h, &["tell", "claude", "heads up"], None, Some(&wd)).await;
+    let o = senate(
+        &h,
+        &["ask", "--note", "claude", "heads up"],
+        None,
+        Some(&wd),
+    )
+    .await;
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(last(&h).kind, Kind::Note);
     // None here: no committee to speak on.
     let elsewhere = h.workdir("none", None);
-    let o = senate(&h, &["tell", "claude", "x"], None, Some(&elsewhere)).await;
+    let o = senate(
+        &h,
+        &["ask", "--note", "claude", "x"],
+        None,
+        Some(&elsewhere),
+    )
+    .await;
     assert!(!o.status.success());
     assert!(err(&o).contains("--committee"), "{}", err(&o));
 }
@@ -168,7 +180,8 @@ async fn tell_is_a_note_and_request_is_a_request() {
     let o = senate(
         &h,
         &[
-            "tell",
+            "ask",
+            "--note",
             "claude",
             "the",
             "retry",
@@ -201,7 +214,8 @@ async fn tell_is_a_note_and_request_is_a_request() {
     let o = senate(
         &h,
         &[
-            "request",
+            "ask",
+            "--work",
             "copilot",
             "bump",
             "the",
@@ -659,7 +673,7 @@ async fn everything_is_said_in_the_daemons_language() {
     );
     let o = senate(
         &h,
-        &["tell", "claude", "好", "--committee", "refund-v2"],
+        &["ask", "--note", "claude", "好", "--committee", "refund-v2"],
         None,
         None,
     )
@@ -910,7 +924,8 @@ async fn request_wait_returns_on_an_answer_or_an_escalation_and_otherwise_times_
     // An answer.
     let h = machine(false).await;
     let args = [
-        "request",
+        "ask",
+        "--work",
         "claude",
         "do it",
         "--committee",
@@ -938,25 +953,18 @@ async fn request_wait_returns_on_an_answer_or_an_escalation_and_otherwise_times_
         out(&o)
     );
 
-    // An escalation back to the asker ends the wait for `request` and `ask`,
+    // An escalation back to the asker ends the wait for `ask --work` and `ask`,
     // with its reason, in either language, and counts as seen.
-    for (zh, kind) in [(false, "request"), (true, "ask")] {
+    for (zh, work) in [(false, true), (true, false)] {
         let h = machine(zh).await;
-        let args = [
-            kind,
-            "claude",
-            "do it",
-            "--committee",
-            "refund-v2",
-            "--wait=20",
-        ];
+        let mut args = vec!["ask"];
+        if work {
+            args.push("--work");
+        }
+        args.extend(["claude", "do it", "--committee", "refund-v2", "--wait=20"]);
         let waiting = senate(&h, &args, None, None);
         let escalating = async {
-            let k = if kind == "ask" {
-                Kind::Question
-            } else {
-                Kind::Request
-            };
+            let k = if work { Kind::Request } else { Kind::Question };
             let r = first_thread(&h, k).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
             h.server.append(escalation_from_claude(
@@ -995,7 +1003,8 @@ async fn request_wait_returns_on_an_answer_or_an_escalation_and_otherwise_times_
     let o = senate(
         &h,
         &[
-            "request",
+            "ask",
+            "--work",
             "claude",
             "do it",
             "--committee",
@@ -1014,14 +1023,11 @@ async fn request_wait_returns_on_an_answer_or_an_escalation_and_otherwise_times_
 async fn without_wait_ask_and_request_say_how_the_person_will_hear_back() {
     for zh in [false, true] {
         let h = machine(zh).await;
-        for kind in ["ask", "request"] {
-            let o = senate(
-                &h,
-                &[kind, "claude", "x", "--committee", "refund-v2"],
-                None,
-                None,
-            )
-            .await;
+        for args in [
+            &["ask", "claude", "x", "--committee", "refund-v2"][..],
+            &["ask", "--work", "claude", "x", "--committee", "refund-v2"][..],
+        ] {
+            let o = senate(&h, args, None, None).await;
             let text = out(&o);
             for needle in if zh {
                 ["桌面通知", "`senate inbox`", "`senate inbox --follow`"]
@@ -1035,10 +1041,10 @@ async fn without_wait_ask_and_request_say_how_the_person_will_hear_back() {
                 assert!(text.contains(needle), "{needle}: {text}");
             }
         }
-        // `tell` expects no answer and promises nothing.
+        // `ask --note` expects no answer and promises nothing.
         let o = senate(
             &h,
-            &["tell", "claude", "x", "--committee", "refund-v2"],
+            &["ask", "--note", "claude", "x", "--committee", "refund-v2"],
             None,
             None,
         )

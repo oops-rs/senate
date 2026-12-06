@@ -19,7 +19,7 @@
 //!
 //! # The grid
 //!
-//! `senate session watch` lays the sessions out in as even a grid as the
+//! `senate watch` lays the sessions out in as even a grid as the
 //! terminal has room for, each tile at least [`MIN_TILE_COLS`] columns
 //! and [`MIN_TILE_ROWS`] rows; when they do not all fit, in pages. Each
 //! tile has a header naming its session; a paused or ended one is dimmed.
@@ -975,7 +975,7 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
 enum Mode {
     /// `senate attach --read-only`: show one session.
     One,
-    /// `senate session watch`.
+    /// `senate watch`.
     Grid,
 }
 
@@ -1786,7 +1786,7 @@ pub async fn watch_one(session: Session) -> anyhow::Result<()> {
     stay(&mut viewer, None).await.map(drop)
 }
 
-/// `senate session watch`: visible hosted sessions, asked again every
+/// `senate watch`: visible hosted sessions, asked again every
 /// couple of seconds, until `q` or Ctrl-]. Enter attaches to the focused
 /// one and comes back when that detaches.
 pub async fn watch_all(
@@ -2670,7 +2670,7 @@ mod tests {
     }
 
     /// A grid of tiles named `aliases` (`committee::alias`, the first of
-    /// each committee its chair), as `senate session watch` titles them.
+    /// each committee its chair), as `senate watch` titles them.
     fn named_grid(aliases: &[&str]) -> Viewer {
         let mut seen = std::collections::BTreeSet::new();
         Viewer {

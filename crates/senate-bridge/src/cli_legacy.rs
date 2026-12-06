@@ -15,6 +15,14 @@ const fn r(old: &'static [&'static str], new: &'static [&'static str]) -> Rename
 
 /// Longest first where one old name begins another.
 const MOVED: &[Rename] = &[
+    // One-release silent compatibility rewrites for deduplicated subcommands.
+    r(&["committee", "memory", "search"], &["committee", "memory"]),
+    r(&["memory", "search"], &["committee", "memory"]),
+    r(&["session", "watch"], &["watch"]),
+    r(&["session", "start"], &["spawn"]),
+    r(&["setup", "update"], &["update"]),
+    r(&["thread", "close"], &["inbox", "close"]),
+    r(&["tell"], &["ask", "--note"]),
     r(&["committees"], &["committee"]),
     r(&["desk-worker"], &["desk", "worker"]),
     r(&["profiles"], &["session", "profiles"]),
@@ -36,63 +44,28 @@ const MOVED: &[Rename] = &[
     r(&["open"], &["app", "open"]),
 ];
 
-const RENAMES: &[Rename] = &[
-    r(&["watch-all"], &["session", "watch"]),
-    r(&["sessions", "stop"], &["session", "stop"]),
-    r(&["sessions", "prune"], &["session", "prune"]),
-    r(&["sessions"], &["session", "list"]),
-    r(&["stop"], &["session", "stop"]),
-    r(&["restore"], &["session", "restore"]),
-    r(&["aliases"], &["senator", "list"]),
-    r(&["alias", "rm"], &["senator", "unalias"]),
-    r(&["pin"], &["join", "--alias"]),
-    r(&["unpin"], &["committee", "leave", "--alias"]),
-    r(&["seat", "join"], &["senator", "seat"]),
-    r(&["seat", "unseat"], &["senator", "unseat"]),
-    r(&["list"], &["committee", "where", "--all"]),
-    r(&["init"], &["setup", "init"]),
-    r(&["install"], &["setup", "install"]),
-    r(&["service"], &["setup", "service"]),
-    r(&["free"], &["setup", "clean"]),
-    r(&["receipt"], &["debug", "receipt"]),
-];
-
-/// `secretary-team <action>`: the action's new words under `secretary`.
-const SECRETARY: &[(&str, &[&str])] = &[
-    ("members", &["list"]),
-    ("appoint", &["appoint"]),
-    ("remove", &["dismiss"]),
-    ("list", &["work", "list"]),
-    ("read", &["work", "show"]),
-    ("create", &["work", "create"]),
-    ("assign", &["work", "assign"]),
-];
-
 /// Says on stderr that `old` is now `new`.
 pub(super) fn point(old: &str, new: &str) {
-    if matches!(old, "where" | "leave" | "open") {
+    if matches!(
+        old,
+        "where"
+            | "leave"
+            | "open"
+            | "session watch"
+            | "session start"
+            | "setup update"
+            | "thread close"
+            | "committee memory search"
+            | "memory search"
+    ) {
         return;
     }
     let locale = super::cli_locale();
-    if MOVED.iter().any(|rename| rename.old == [old]) {
-        eprintln!(
-            "{}",
-            locale.pick(
-                format!("senate：`senate {old}` 已改为 `senate {new}`。"),
-                format!("senate: `senate {old}` is now `senate {new}`.")
-            )
-        );
-        return;
-    }
     eprintln!(
         "{}",
         locale.pick(
-            format!(
-                "senate：`senate {old}` 已改为 `senate {new}`；旧命令将在下一个次版本中移除。"
-            ),
-            format!(
-                "senate: `senate {old}` is now `senate {new}`; the old name goes in the next minor release."
-            ),
+            format!("senate：`senate {old}` 已改为 `senate {new}`。"),
+            format!("senate: `senate {old}` is now `senate {new}`.")
         )
     );
 }
@@ -101,43 +74,6 @@ pub(super) fn point(old: &str, new: &str) {
 /// its new one, and the pointer to print for it; `None` when nothing in
 /// it is an old name.
 pub(super) fn rewrite(args: &[OsString]) -> Option<(Vec<OsString>, String, String)> {
-    rewrite_with(args, point)
-}
-
-/// Resolve a partially typed legacy invocation without printing migration hints.
-pub(super) fn completion_prefix(args: &[OsString]) -> Vec<OsString> {
-    rewrite_with(args, |_, _| {}).map_or_else(|| args.to_vec(), |(words, _, _)| words)
-}
-
-/// Words inside a multi-word shortcut, e.g. `alias rm`. Leave top-level
-/// discovery to the current CLI so retired spellings stay hidden.
-pub(super) fn next_words(args: &[OsString]) -> Vec<&'static str> {
-    let mut words = args
-        .iter()
-        .skip(1)
-        .skip_while(|a| matches!(a.to_str(), Some("-v" | "--verbose")));
-    let Some(command) = words.next().and_then(|a| a.to_str()) else {
-        return Vec::new();
-    };
-    if words.next().is_some() {
-        return Vec::new();
-    }
-    if command == "secretary-team" {
-        return SECRETARY.iter().map(|(old, _)| *old).collect();
-    }
-    RENAMES
-        .iter()
-        .filter_map(|r| match r.old {
-            [first, second] if *first == command => Some(*second),
-            _ => None,
-        })
-        .collect()
-}
-
-fn rewrite_with(
-    args: &[OsString],
-    notice: fn(&str, &str),
-) -> Option<(Vec<OsString>, String, String)> {
     // The global flag may come before the command.
     let at = 1 + args[1..]
         .iter()
@@ -148,138 +84,18 @@ fn rewrite_with(
         .iter()
         .map(|a| a.to_str().unwrap_or(""))
         .collect();
-    let (old, new, rest): (Vec<&str>, Vec<&str>, Vec<OsString>) =
-        if words.first() == Some(&"secretary-team") {
-            secretary(&words, &args[at..])?
-        } else if words.first() == Some(&"watch")
-            && words.iter().any(|w| matches!(*w, "--global" | "--json"))
-        {
-            (
-                vec!["watch"],
-                vec!["inbox", "--follow"],
-                args[at + 1..].to_vec(),
-            )
-        } else if let Some(rename) = RENAMES
-            .iter()
-            .chain(MOVED)
-            .find(|r| words.len() >= r.old.len() && words[..r.old.len()] == *r.old)
-        {
-            let mut rest: Vec<OsString> = args[at + rename.old.len()..].to_vec();
-            if rename.old[0] == "seat" {
-                // `--senator X` is the positional now.
-                rest.retain(|a| a != "--senator");
-                for a in &mut rest {
-                    if let Some(v) = a.to_str().and_then(|a| a.strip_prefix("--senator=")) {
-                        *a = v.into();
-                    }
-                }
-            }
-            (rename.old.to_vec(), rename.new.to_vec(), rest)
-        } else if words.first() == Some(&"join") && joins_another_session(&words) {
-            (
-                vec!["join", "--alias", "…", "--session", "…"],
-                vec!["senator", "alias"],
-                alias_another_session(&args[at + 1..], notice),
-            )
-        } else if words.first() == Some(&"join") && words.iter().any(|w| is_flag(w, "--senator")) {
-            // Renamed in place: `--alias` stands where `--senator` was.
-            let rest = args[at + 1..]
-                .iter()
-                .map(|a| match a.to_str() {
-                    Some("--senator") => "--alias".into(),
-                    Some(v) if v.starts_with("--senator=") => {
-                        v.replacen("--senator", "--alias", 1).into()
-                    }
-                    _ => a.clone(),
-                })
-                .collect();
-            (vec!["join", "--senator"], vec!["join", "--alias"], rest)
-        } else {
-            return None;
-        };
+    let rename = MOVED
+        .iter()
+        .find(|r| words.len() >= r.old.len() && words[..r.old.len()] == *r.old)?;
     let mut out: Vec<OsString> = args[..at].to_vec();
-    // A flag renamed in place leaves only the command word in front.
-    let head: &[&str] = if old == ["join", "--senator"] {
-        &["join"]
-    } else {
-        &new
-    };
-    out.extend(
-        head.iter()
-            .filter(|w| **w != "…")
-            .map(|w| OsString::from(*w)),
-    );
-    out.extend(rest);
-    Some((out, old.join(" "), new.join(" ")))
+    out.extend(rename.new.iter().map(|w| OsString::from(*w)));
+    out.extend(args[at + rename.old.len()..].iter().cloned());
+    Some((out, rename.old.join(" "), rename.new.join(" ")))
 }
 
-fn is_flag(word: &str, flag: &str) -> bool {
-    word == flag || word.strip_prefix(flag).is_some_and(|v| v.starts_with('='))
-}
-
-fn joins_another_session(words: &[&str]) -> bool {
-    words.iter().any(|w| is_flag(w, "--session"))
-        && words
-            .iter()
-            .any(|w| is_flag(w, "--alias") || is_flag(w, "--senator"))
-}
-
-/// Old `join [committee] --alias A --session ID [--duty D]` as the
-/// arguments of `senator alias A [--committee C] --session ID`. A duty is
-/// dropped with a word: it is `senator duty` now.
-fn alias_another_session(args: &[OsString], notice: fn(&str, &str)) -> Vec<OsString> {
-    let mut alias = None;
-    let mut out = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let text = arg.to_str().unwrap_or("");
-        let (flag, inline) = match text.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(OsString::from(value))),
-            _ => (text, None),
-        };
-        let mut value = || inline.clone().or_else(|| it.next().cloned());
-        match flag {
-            "--alias" | "--senator" => alias = value(),
-            "--session" => {
-                out.push("--session".into());
-                out.extend(value());
-            }
-            "--duty" => {
-                let _ = value();
-                notice("join --duty", "senator duty");
-            }
-            _ if text.starts_with('-') => out.push(arg.clone()),
-            _ => {
-                out.push("--committee".into());
-                out.push(arg.clone());
-            }
-        }
-    }
-    alias.into_iter().chain(out).collect()
-}
-
-fn secretary<'a>(
-    words: &[&'a str],
-    args: &[OsString],
-) -> Option<(Vec<&'a str>, Vec<&'static str>, Vec<OsString>)> {
-    // `--for P` may come before the action.
-    let mut i = 1;
-    while i < words.len() && words[i].starts_with('-') {
-        i += if words[i] == "--for" { 2 } else { 1 };
-    }
-    let action = words.get(i).copied();
-    let found = action.and_then(|a| SECRETARY.iter().find(|(old, _)| *old == a));
-    let mut new = vec!["desk", "secretary"];
-    let mut rest: Vec<OsString> = args[1..i.min(args.len())].to_vec();
-    let mut old = vec!["secretary-team"];
-    if let Some((name, words)) = found {
-        old.push(name);
-        new.extend(words.iter().copied());
-        rest.extend(args[i + 1..].iter().cloned());
-    } else {
-        rest.extend(args[i.min(args.len())..].iter().cloned());
-    }
-    Some((old, new, rest))
+/// Resolve a partially typed legacy invocation without printing migration hints.
+pub(super) fn completion_prefix(args: &[OsString]) -> Vec<OsString> {
+    rewrite(args).map_or_else(|| args.to_vec(), |(words, _, _)| words)
 }
 
 #[cfg(test)]
@@ -298,173 +114,103 @@ mod tests {
         })
     }
 
-    /// Each old command line, what it becomes, and the pointer's two names.
     const CASES: &[(&str, &str, &str, &str)] = &[
         (
-            "watch --global --json",
-            "inbox --follow --global --json",
+            "session watch --all",
+            "watch --all",
+            "session watch",
             "watch",
-            "inbox --follow",
-        ),
-        ("watch-all", "session watch", "watch-all", "session watch"),
-        ("sessions", "session list", "sessions", "session list"),
-        (
-            "sessions stop --idle",
-            "session stop --idle",
-            "sessions stop",
-            "session stop",
         ),
         (
-            "sessions prune",
-            "session prune",
-            "sessions prune",
-            "session prune",
+            "session start claude",
+            "spawn claude",
+            "session start",
+            "spawn",
         ),
         (
-            "stop reviewer --force",
-            "session stop reviewer --force",
-            "stop",
-            "session stop",
+            "setup update --check",
+            "update --check",
+            "setup update",
+            "update",
         ),
         (
-            "restore reviewer --model opus",
-            "session restore reviewer --model opus",
-            "restore",
-            "session restore",
-        ),
-        ("aliases", "senator list", "aliases", "senator list"),
-        (
-            "alias rm nous::main",
-            "senator unalias nous::main",
-            "alias rm",
-            "senator unalias",
+            "thread close 12",
+            "inbox close 12",
+            "thread close",
+            "inbox close",
         ),
         (
-            "pin reviewer",
-            "join --alias reviewer",
-            "pin",
-            "join --alias",
+            "committee memory search storage --all-committees",
+            "committee memory storage --all-committees",
+            "committee memory search",
+            "committee memory",
         ),
         (
-            "unpin",
-            "committee leave --alias",
-            "unpin",
-            "committee leave --alias",
+            "memory search storage",
+            "committee memory storage",
+            "memory search",
+            "committee memory",
         ),
         (
-            "seat join --committee c --senator codex",
-            "senator seat --committee c codex",
-            "seat join",
-            "senator seat",
+            "tell claude hello",
+            "ask --note claude hello",
+            "tell",
+            "ask --note",
         ),
         (
-            "seat unseat --committee c --senator=codex --json",
-            "senator unseat --committee c codex --json",
-            "seat unseat",
-            "senator unseat",
+            "committees list --archived",
+            "committee list --archived",
+            "committees",
+            "committee",
         ),
         (
-            "list --json",
-            "committee where --all --json",
-            "list",
+            "profiles",
+            "session profiles",
+            "profiles",
+            "session profiles",
+        ),
+        (
+            "cleanup --dry-run",
+            "session cleanup --dry-run",
+            "cleanup",
+            "session cleanup",
+        ),
+        (
+            "memory release",
+            "committee memory release",
+            "memory",
+            "committee memory",
+        ),
+        (
+            "stats --json",
+            "committee stats --json",
+            "stats",
+            "committee stats",
+        ),
+        ("take 12", "thread take 12", "take", "thread take"),
+        (
+            "where --all",
             "committee where --all",
+            "where",
+            "committee where",
         ),
         (
-            "init --local --person alice",
-            "setup init --local --person alice",
-            "init",
-            "setup init",
+            "leave --alias",
+            "committee leave --alias",
+            "leave",
+            "committee leave",
         ),
+        ("open inbox", "app open inbox", "open", "app open"),
         (
-            "install --yes",
-            "setup install --yes",
-            "install",
-            "setup install",
+            "-v profiles",
+            "-v session profiles",
+            "profiles",
+            "session profiles",
         ),
-        (
-            "service status",
-            "setup service status",
-            "service",
-            "setup service",
-        ),
-        ("free --yes", "setup clean --yes", "free", "setup clean"),
-        (
-            "receipt 12 --json",
-            "debug receipt 12 --json",
-            "receipt",
-            "debug receipt",
-        ),
-        (
-            "secretary-team members",
-            "desk secretary list",
-            "secretary-team members",
-            "desk secretary list",
-        ),
-        (
-            "secretary-team --for bob remove --senator x",
-            "desk secretary dismiss --for bob --senator x",
-            "secretary-team remove",
-            "desk secretary dismiss",
-        ),
-        (
-            "secretary-team appoint --session s",
-            "desk secretary appoint --session s",
-            "secretary-team appoint",
-            "desk secretary appoint",
-        ),
-        (
-            "secretary-team list",
-            "desk secretary work list",
-            "secretary-team list",
-            "desk secretary work list",
-        ),
-        (
-            "secretary-team read 01HZY0000000000000000000AA",
-            "desk secretary work show 01HZY0000000000000000000AA",
-            "secretary-team read",
-            "desk secretary work show",
-        ),
-        (
-            "secretary-team create title",
-            "desk secretary work create title",
-            "secretary-team create",
-            "desk secretary work create",
-        ),
-        (
-            "secretary-team assign 01HZY0000000000000000000AA --to x",
-            "desk secretary work assign 01HZY0000000000000000000AA --to x",
-            "secretary-team assign",
-            "desk secretary work assign",
-        ),
-        (
-            "join refund --alias reviewer --session abc",
-            "senator alias reviewer --committee refund --session abc",
-            "join --alias … --session …",
-            "senator alias",
-        ),
-        (
-            "join --senator=reviewer --session=abc",
-            "senator alias reviewer --session abc",
-            "join --alias … --session …",
-            "senator alias",
-        ),
-        (
-            "join --senator reviewer",
-            "join --alias reviewer",
-            "join --senator",
-            "join --alias",
-        ),
-        (
-            "join refund --senator x",
-            "join refund --alias x",
-            "join --senator",
-            "join --alias",
-        ),
-        ("-v sessions", "-v session list", "sessions", "session list"),
     ];
 
     #[test]
-    fn every_old_name_becomes_its_new_command_and_parses() {
+    fn every_moved_name_becomes_its_new_command_and_parses() {
         for (old, new, from, to) in CASES {
             let (args, said_old, said_new) =
                 rewritten(old).unwrap_or_else(|| panic!("`{old}` is not rewritten"));
@@ -478,20 +224,31 @@ mod tests {
     }
 
     #[test]
-    fn every_old_name_has_a_case() {
-        for rename in RENAMES {
-            let old = rename.old.join(" ");
-            assert!(
-                CASES.iter().any(|(_, _, from, _)| *from == old),
-                "no case for `{old}`"
-            );
-        }
-        for (name, _) in SECRETARY {
-            let old = format!("secretary-team {name}");
-            assert!(
-                CASES.iter().any(|(_, _, from, _)| *from == old),
-                "no case for `{old}`"
-            );
+    fn retired_names_are_not_rewritten() {
+        for retired in [
+            "watch-all",
+            "sessions",
+            "sessions stop",
+            "stop reviewer",
+            "restore reviewer",
+            "aliases",
+            "alias rm nous::main",
+            "pin reviewer",
+            "unpin",
+            "seat join --committee c --senator codex",
+            "list --json",
+            "init --local --person alice",
+            "install --yes",
+            "service status",
+            "free --yes",
+            "receipt 12",
+            "secretary-team members",
+            "request codex review",
+            "watch --global --json",
+            "join --senator reviewer",
+            "join refund --alias reviewer --session abc",
+        ] {
+            assert_eq!(rewritten(retired), None, "`{retired}`");
         }
     }
 

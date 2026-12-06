@@ -105,7 +105,6 @@ mod tests {
                             ..
                         },
                 }),
-            ..
         }) = cli.command
         else {
             panic!("expected joint open")

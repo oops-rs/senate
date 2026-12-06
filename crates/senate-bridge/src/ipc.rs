@@ -686,7 +686,7 @@ impl AttentionTier {
 }
 
 /// One hosted session: what `senate session list` lists, the picker offers
-/// and `senate session watch` shows.
+/// and `senate watch` shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRow {
     #[serde(default)]

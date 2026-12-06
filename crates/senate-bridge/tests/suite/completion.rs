@@ -144,11 +144,9 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             assert!(approve.contains(flag), "{approve}");
         }
         for args in [
-            vec!["senate", "stop", "webway::"],
-            vec!["senate", "sessions", "stop", "webway::"],
             vec!["senate", "attach", "webway::"],
             vec!["senate", "session", "restart", "webway::"],
-            vec!["senate", "restore", "webway::"],
+            vec!["senate", "session", "restore", "webway::"],
             vec!["senate", "session", "stop", "webway::"],
             vec!["senate", "session", "pause", "webway::"],
             vec!["senate", "session", "resume", "webway::"],
@@ -164,7 +162,12 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             );
         }
         let primary = "webway::claude-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-        let wire = complete(home.path(), shell, &["senate", "stop", "webway::cl"]).await;
+        let wire = complete(
+            home.path(),
+            shell,
+            &["senate", "session", "stop", "webway::cl"],
+        )
+        .await;
         match shell {
             "bash" => assert_eq!(wire, primary),
             "zsh" => assert_eq!(
@@ -173,7 +176,7 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             ),
             _ => assert_eq!(wire, format!("{primary}\tclaude · stopped\n")),
         }
-        for command in ["ask", "tell", "request"] {
+        for command in ["ask", "tell"] {
             let names = complete(home.path(), shell, &["senate", command, "webway::"])
                 .await
                 .replace("\\:", ":");
@@ -185,8 +188,6 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             }
         }
         for (words, expected) in [
-            (vec!["alias", "r"], "rm"),
-            (vec!["sessions", "st"], "stop"),
             (
                 vec!["open", "session/webway::r"],
                 "session/webway::reviewer",
@@ -194,9 +195,7 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             (vec!["app", "open", "thread/webway/4"], "thread/webway/42"),
             (vec!["thread", "conference", "show", "conf-"], "conf-design"),
             (vec!["session", "acp", "--agent", "open"], "opencode"),
-            (vec!["alias", "rm", "webway::r"], "webway::reviewer"),
             (vec!["senator", "unalias", "webway::r"], "webway::reviewer"),
-            (vec!["alias", "webway::r"], "webway::reviewer"),
             (
                 vec!["senator", "alias", "fresh", "--session", "test-"],
                 "test-session",
@@ -221,7 +220,10 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             (vec!["thread", "--committee", "webway", "4"], "42"),
             (vec!["reply", "--committee=webway", "4"], "42"),
             (vec!["spawn", "codex", "--model", "test-"], "test-model"),
-            (vec!["restore", "webway::reviewer", "--effort", "m"], "max"),
+            (
+                vec!["session", "restore", "webway::reviewer", "--effort", "m"],
+                "max",
+            ),
         ] {
             let words: Vec<_> = ["senate"].into_iter().chain(words).collect();
             let values = complete(home.path(), shell, &words)
@@ -276,11 +278,11 @@ async fn sourced_adapters(home: &Path) {
         spec=$(complete -p senate)
         func=${spec#* -F }
         func=${func%% *}
-        COMP_LINE='senate stop webway::ch'; COMP_POINT=${#COMP_LINE}
-        COMP_WORDS=(senate stop webway :: ch); COMP_CWORD=4
+        COMP_LINE='senate session stop webway::ch'; COMP_POINT=${#COMP_LINE}
+        COMP_WORDS=(senate session stop webway :: ch); COMP_CWORD=5
         "$func" senate ch ::
         [[ ${COMPREPLY[*]} == chair ]] || exit 1
-        COMP_WORDS=(senate stop webway::ch); COMP_CWORD=2
+        COMP_WORDS=(senate session stop webway::ch); COMP_CWORD=3
         "$func" senate ch stop
         [[ ${COMPREPLY[*]} == chair ]] || exit 2
         COMP_LINE='senate session stop webway::'; COMP_POINT=${#COMP_LINE}
@@ -296,7 +298,7 @@ async fn sourced_adapters(home: &Path) {
         senate setup completions fish | source
         senate setup completions fish | source
         test (complete -c senate | string match '*SENATE_COMPLETE*' | count) -eq 1; or exit 1
-        complete -C 'senate stop webway::ch' | string match -rq '^webway::chair(\t|$)'
+        complete -C 'senate session stop webway::ch' | string match -rq '^webway::chair(\t|$)'
     "#;
     for (shell, flags, script) in [
         ("bash", &["--noprofile", "--norc"][..], bash),
@@ -366,23 +368,29 @@ async fn subcommand_and_static_value_completion_works_without_a_daemon() {
     }
     for (args, flag) in [
         (vec!["senate", "spawn", "--work"], "--worktree"),
-        (vec!["senate", "session", "start", "--bas"], "--base"),
-        (vec!["senate", "session", "start", "--bran"], "--branch"),
-        (vec!["senate", "stop", "--cleanup"], "--cleanup-worktree"),
+        (vec!["senate", "spawn", "--bas"], "--base"),
+        (vec!["senate", "spawn", "--bran"], "--branch"),
+        (
+            vec!["senate", "session", "stop", "--cleanup"],
+            "--cleanup-worktree",
+        ),
     ] {
         let values = complete(home.path(), "bash", &args).await;
         assert!(values.lines().any(|row| row == flag), "{args:?}: {values}");
     }
-    for group in ["thread", "inbox"] {
-        let list = complete(home.path(), "bash", &["senate", group, ""]).await;
-        assert!(
-            list.lines().any(|v| v == "close") && list.lines().any(|v| v == "archive"),
-            "{list}"
-        );
-    }
+    let list = complete(home.path(), "bash", &["senate", "inbox", ""]).await;
+    assert!(
+        list.lines().any(|v| v == "close") && list.lines().any(|v| v == "archive"),
+        "{list}"
+    );
     for shell in ["bash", "zsh", "fish"] {
         assert_eq!(
-            complete(home.path(), shell, &["senate", "stop", "webway::"]).await,
+            complete(
+                home.path(),
+                shell,
+                &["senate", "session", "stop", "webway::"]
+            )
+            .await,
             ""
         );
         assert!(

@@ -1,7 +1,7 @@
 //! The terminal front end of `senate acp`: an inline TUI on the primary
 //! screen. Finished output (prompts, Markdown replies, collapsed thoughts,
 //! tool calls with their diffs) is printed once into the terminal's own
-//! scrollback, so `senate attach`, `senate session watch` and the app keep
+//! scrollback, so `senate attach`, `senate watch` and the app keep
 //! it; only a small live region at the bottom is redrawn: the streaming
 //! reply, running tools, the plan, a permission prompt, the status bar and
 //! the composer.
