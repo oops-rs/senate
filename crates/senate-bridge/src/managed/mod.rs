@@ -5,6 +5,7 @@ mod config;
 pub use config::{A2a, Acp, Config, Seat};
 
 use crate::client::ApiClient;
+use crate::daemon::managed_acp::BridgeContext;
 use anyhow::{Context as _, anyhow};
 use senate_a2a::{
     A2aClient, A2aRequestCustomizer, A2aSenator, Attribution, CancellationToken, OutboundRequest,
@@ -116,6 +117,30 @@ impl Entry {
         data_dir: &std::path::Path,
         shutdown: CancellationToken,
     ) {
+        self.supervise_inner(api, health, data_dir, None, shutdown)
+            .await;
+    }
+
+    pub(crate) async fn supervise_with_bridge(
+        &self,
+        api: ApiClient,
+        health: Health,
+        data_dir: &std::path::Path,
+        bridge: BridgeContext,
+        shutdown: CancellationToken,
+    ) {
+        self.supervise_inner(api, health, data_dir, Some(bridge), shutdown)
+            .await;
+    }
+
+    async fn supervise_inner(
+        &self,
+        api: ApiClient,
+        health: Health,
+        data_dir: &std::path::Path,
+        bridge: Option<BridgeContext>,
+        shutdown: CancellationToken,
+    ) {
         let seat = self.seat();
         let base = Duration::from_secs(seat.reconnect_backoff_secs.min(60));
         let mut delay = base;
@@ -135,7 +160,7 @@ impl Entry {
             health.set(status.clone());
             let (report, mut connection) = watch::channel(Connection::Connecting);
             let stop = shutdown.child_token();
-            let attempt = self.run(api.clone(), data_dir, report, stop.clone());
+            let attempt = self.run(api.clone(), data_dir, bridge.as_ref(), report, stop.clone());
             tokio::pin!(attempt);
             let mut online_since = None;
             let mut watching = true;
@@ -185,6 +210,7 @@ impl Entry {
         &self,
         api: ApiClient,
         data_dir: &std::path::Path,
+        bridge: Option<&BridgeContext>,
         report: watch::Sender<Connection>,
         stop: CancellationToken,
     ) -> anyhow::Result<()> {
@@ -233,7 +259,7 @@ impl Entry {
                 }
             }
             Self::Acp(decl) => {
-                let (mut driver, session) = acp::Driver::spawn(decl, data_dir)
+                let (mut driver, session) = acp::Driver::spawn(decl, data_dir, bridge)
                     .context("could not start the ACP command")?;
                 let result = async {
                     tokio::select! { ready = driver.ready() => ready?, () = stop.cancelled() => return Ok(()) }

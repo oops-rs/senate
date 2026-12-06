@@ -180,6 +180,7 @@ mod front;
 mod host_policy;
 mod hosted_approvals;
 mod hosts;
+pub(crate) mod managed_acp;
 mod model_catalog;
 mod observe;
 mod observe_tools;
@@ -529,6 +530,7 @@ impl HookDrops {
 
 pub(crate) struct Shared {
     managed_health: senate_core::managed::Health,
+    pub(super) managed_acp: Arc<managed_acp::Registry>,
     server_managed: Mutex<Vec<senate_core::managed::Status>>,
     scope_fixture: bool,
     #[cfg(target_os = "macos")]
@@ -1164,10 +1166,11 @@ async fn start_bridge(
             let api = shared.api.clone();
             let health = shared.managed_health.clone();
             let data_dir = shared.home.clone();
+            let bridge = managed_acp::BridgeContext::for_shared(shared.clone());
             let mut shutdown = rx.clone();
             tasks.push(tokio::spawn(async move {
                 let stop = senate_a2a::CancellationToken::new();
-                let run = entry.supervise(api, health, &data_dir, stop.clone());
+                let run = entry.supervise_with_bridge(api, health, &data_dir, bridge, stop.clone());
                 tokio::pin!(run);
                 tokio::select! {
                     () = &mut run => {},
@@ -1275,6 +1278,7 @@ impl Shared {
         let unsafe_ignore_execution_auth = config.effective_unsafe_ignore_execution_auth();
         Ok(Arc::new(Shared {
             managed_health: Default::default(),
+            managed_acp: Default::default(),
             server_managed: Default::default(),
             scope_fixture: common.scope_fixture,
             #[cfg(target_os = "macos")]
@@ -3748,6 +3752,14 @@ impl Shared {
         session.session_id.starts_with(companion::SESSION_PREFIX)
     }
 
+    fn is_managed_acp(session: &Session) -> bool {
+        managed_acp::is_managed_acp(session)
+    }
+
+    fn managed_acp_session(&self, selector: &SessionSelector) -> Option<Session> {
+        self.managed_acp.session(selector)
+    }
+
     /// A companion may answer and read, nothing else.
     fn companion_refusal(&self, request: &Request) -> Option<IpcError> {
         let (op, session) = match request {
@@ -5757,6 +5769,9 @@ impl Shared {
         if let Some(companion) = self.companion_session(selector) {
             return Ok(companion);
         }
+        if let Some(managed) = self.managed_acp_session(selector) {
+            return Ok(managed);
+        }
         let mut sessions = self.store.sessions().map_err(internal)?;
         sessions.retain(|session| !self.hosts.unpublished(&session.session_id));
         let below = match selector.claude_pid {
@@ -6144,6 +6159,11 @@ impl Shared {
         acting: &Acting,
     ) -> Result<Address, IpcError> {
         if acting.as_person {
+            if session.is_some_and(Self::is_managed_acp) {
+                return Err(IpcError::bad_request(
+                    "A managed ACP seat may only act as its configured senator.",
+                ));
+            }
             return Ok(self.person());
         }
         let agent = match session {
@@ -7218,6 +7238,12 @@ impl Shared {
         senator: Option<SenatorName>,
     ) -> Result<JoinReply, IpcError> {
         let session = self.resolve(selector)?;
+        if Self::is_managed_acp(&session) {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "托管 ACP 席位的委员会由配置固定，不能在会话内更改。",
+                "A managed ACP seat's committee is fixed by configuration.",
+            )));
+        }
         let warning = match tokio::time::timeout(Duration::from_secs(5), self.api.me()).await {
             Ok(Ok(me)) => {
                 self.note_triaged(me.triaged);

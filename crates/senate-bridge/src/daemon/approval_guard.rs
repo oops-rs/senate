@@ -1557,6 +1557,7 @@ impl Shared {
                 out.insert(pid, Address::senator(&session.agent).in_text());
             }
         }
+        self.managed_acp.insert_agent_processes(out);
         let paths = Paths::new(&self.home);
         for id in host::running_ids(&paths)? {
             let owner = match self.store.session_for_host(&id)? {

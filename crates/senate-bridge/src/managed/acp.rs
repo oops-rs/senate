@@ -1,4 +1,5 @@
 use super::config::Acp;
+use crate::daemon::managed_acp::{self, BridgeContext, Registration};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use senate_a2a::seat::TextAgent;
@@ -37,6 +38,7 @@ pub(super) struct Driver {
     group: Option<rustix::process::Pid>,
     #[cfg(windows)]
     job: std::sync::Arc<crate::win::JobObject>,
+    _registration: Option<Registration>,
     spawned: senate_acp::Spawned,
     prompts: mpsc::Receiver<Prompt>,
 }
@@ -51,7 +53,17 @@ impl Drop for Driver {
 }
 
 impl Driver {
-    pub fn spawn(agent: &Acp, data_dir: &Path) -> anyhow::Result<(Self, Session)> {
+    fn policy_for(agent: &Acp) -> Policy {
+        let mut policy = Policy::new(PermissionMode::ReadOnly);
+        policy.trust_senate_tools = agent.trust_senate_tools;
+        policy
+    }
+
+    pub fn spawn(
+        agent: &Acp,
+        data_dir: &Path,
+        bridge: Option<&BridgeContext>,
+    ) -> anyhow::Result<(Self, Session)> {
         let mut command = crate::acp::presets::command(&agent.command)
             .unwrap_or_else(|| vec![agent.command.clone()]);
         command.extend(agent.args.clone());
@@ -64,14 +76,22 @@ impl Driver {
                 dir
             }
         };
+        let (session_id, mcp_servers) = match bridge {
+            Some(bridge) => {
+                let session_id = managed_acp::new_session_id();
+                let servers = vec![bridge.mcp_server_entry(&session_id)];
+                (Some(session_id), servers)
+            }
+            None => (None, Vec::new()),
+        };
         let config = senate_acp::Config {
             cwd: cwd
                 .canonicalize()
                 .context("ACP working directory unavailable")?,
-            policy: Policy::new(PermissionMode::ReadOnly),
+            policy: Self::policy_for(agent),
             client_name: "senated".into(),
             client_version: env!("CARGO_PKG_VERSION").into(),
-            mcp_servers: Vec::new(),
+            mcp_servers,
             resume: None,
         };
         let mut env = BTreeMap::new();
@@ -137,6 +157,32 @@ impl Driver {
         let group = rustix::process::Pid::from_raw(i32::try_from(pid)?);
         #[cfg(windows)]
         job.admit_suspended(pid)?;
+        let registration = match (bridge, session_id) {
+            (Some(bridge), Some(session_id)) => {
+                match bridge.register(
+                    session_id,
+                    agent.seat.name.clone(),
+                    agent.seat.committee.clone(),
+                    config.cwd.clone(),
+                    pid,
+                ) {
+                    Ok(registration) => Some(registration),
+                    Err(error) => {
+                        #[cfg(unix)]
+                        if let Some(group) = group {
+                            let _ = rustix::process::kill_process_group(
+                                group,
+                                rustix::process::Signal::KILL,
+                            );
+                        }
+                        #[cfg(windows)]
+                        let _ = job.terminate(1);
+                        return Err(error).context("binding managed ACP seat process");
+                    }
+                }
+            }
+            _ => None,
+        };
         let stdin = child.stdin.take().context("missing ACP stdin")?;
         let stdout = child.stdout.take().context("missing ACP stdout")?;
         let spawned = senate_acp::start(stdout, stdin, config, None);
@@ -148,6 +194,7 @@ impl Driver {
                 group,
                 #[cfg(windows)]
                 job,
+                _registration: registration,
                 spawned,
                 prompts,
             },
@@ -224,5 +271,176 @@ impl Driver {
         let _ = self.child.wait().await;
         self.spawned.task.abort();
         let _ = (&mut self.spawned.task).await;
+        self._registration = None;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::managed::config::Seat;
+    use senate_acp::{PermissionOutcome, PermissionRequest, Verdict};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn sample_acp(command: &str, args: Vec<String>, cwd: Option<PathBuf>) -> Acp {
+        Acp {
+            seat: Seat {
+                name: "local-helper".parse().unwrap(),
+                committee: "ops".parse().unwrap(),
+                duty: Some("Local helper".into()),
+                enabled: true,
+                reconnect_backoff_secs: 1,
+            },
+            command: command.into(),
+            args,
+            cwd,
+            env: BTreeMap::new(),
+            env_passthrough: Vec::new(),
+            trust_senate_tools: false,
+        }
+    }
+
+    fn permission_request(kind: &str, title: &str) -> PermissionRequest {
+        PermissionRequest::parse(&json!({
+            "toolCall": {"toolCallId": "c", "title": title, "kind": kind},
+            "options": [
+                {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn selected(id: &str) -> Verdict {
+        Verdict::Answer(PermissionOutcome::Selected {
+            option_id: id.into(),
+        })
+    }
+
+    #[test]
+    fn policy_stays_read_only_and_only_trusts_senate_tools_when_opted_in() {
+        let read = permission_request("read", "Read lib.rs");
+        let senate_tool = permission_request("other", "mcp__senate__whoami");
+        let lookalike = permission_request("other", "mcp__senatex__whoami");
+        let edit = permission_request("edit", "Edit lib.rs");
+        let exec = permission_request("execute", "senate: rm -rf /");
+
+        let default_agent = sample_acp("goose", vec![], None);
+        let default_policy = Driver::policy_for(&default_agent);
+        assert_eq!(default_policy.mode, PermissionMode::ReadOnly);
+        assert!(!default_policy.trust_senate_tools);
+        assert!(!default_policy.may_write());
+        assert!(!default_policy.may_run());
+        assert!(!default_policy.may_leave_workspace());
+        assert_eq!(default_policy.decide(&read), selected("once"));
+        assert_eq!(default_policy.decide(&senate_tool), selected("no"));
+        assert_eq!(default_policy.decide(&lookalike), selected("no"));
+        assert_eq!(default_policy.decide(&edit), selected("no"));
+        assert_eq!(default_policy.decide(&exec), selected("no"));
+
+        let mut opt_in_agent = default_agent;
+        opt_in_agent.trust_senate_tools = true;
+        let opt_in_policy = Driver::policy_for(&opt_in_agent);
+        assert_eq!(opt_in_policy.mode, PermissionMode::ReadOnly);
+        assert!(opt_in_policy.trust_senate_tools);
+        assert!(!opt_in_policy.may_write());
+        assert!(!opt_in_policy.may_run());
+        assert!(!opt_in_policy.may_leave_workspace());
+        assert_eq!(opt_in_policy.decide(&read), selected("once"));
+        assert_eq!(opt_in_policy.decide(&senate_tool), selected("once"));
+        assert_eq!(opt_in_policy.decide(&lookalike), selected("no"));
+        assert_eq!(opt_in_policy.decide(&edit), selected("no"));
+        assert_eq!(opt_in_policy.decide(&exec), selected("no"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_mounts_bound_senate_mcp_and_unregisters_on_stop() {
+        use crate::ipc::SessionSelector;
+        use crate::session::Runtime;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let script = dir.path().join("agent.sh");
+        std::fs::write(
+            &script,
+            r#"
+set -eu
+echo "$$" > pid
+while IFS= read -r frame; do
+    case "$frame" in
+        *initialize*) result='{"protocolVersion":1,"agentCapabilities":{}}' ;;
+        *session/new*)
+            printf '%s\n' "$frame" > session_new.json
+            result='{"sessionId":"fake"}' ;;
+        *) continue ;;
+    esac
+    id=$(echo "$frame" | sed -E 's/.*"id":([0-9]+).*/\1/')
+    echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+done
+"#,
+        )
+        .unwrap();
+
+        let registry = Arc::new(managed_acp::Registry::default());
+        let bridge = BridgeContext::for_test(
+            Arc::clone(&registry),
+            PathBuf::from("/usr/local/bin/senate-test"),
+            dir.path().join("senate-home"),
+        );
+        let agent = sample_acp(
+            "/bin/sh",
+            vec![script.to_string_lossy().into_owned()],
+            Some(dir.path().to_path_buf()),
+        );
+        let (mut driver, _session) = Driver::spawn(&agent, dir.path(), Some(&bridge)).unwrap();
+        driver.ready().await.unwrap();
+
+        let frame: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("session_new.json")).unwrap(),
+        )
+        .unwrap();
+        let servers = frame["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "senate");
+        assert_eq!(servers[0]["command"], "/usr/local/bin/senate-test");
+        let args = servers[0]["args"].as_array().unwrap();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "mcp");
+        assert_eq!(args[1], "--acp-session");
+        let session_id = args[2].as_str().unwrap();
+        assert!(session_id.starts_with(managed_acp::SESSION_PREFIX));
+        assert!(Runtime::Acp.native_id(session_id).is_some());
+        assert_eq!(
+            servers[0]["env"],
+            json!([{"name": crate::paths::HOME_ENV, "value": bridge.home}])
+        );
+
+        let child_pid: u32 = std::fs::read_to_string(dir.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let selector = SessionSelector {
+            session_id: Some(session_id.to_owned()),
+            claude_pid: None,
+        };
+        let registered = registry
+            .session(&selector)
+            .expect("managed ACP session registered");
+        assert_eq!(registered.runtime, Runtime::Acp);
+        assert_eq!(registered.agent.as_str(), "local-helper");
+        assert_eq!(
+            registered.committee().map(senate_core::CommitteeId::as_str),
+            Some("ops")
+        );
+        assert!(registry.owns(session_id, child_pid));
+        assert!(!registry.owns(session_id, std::process::id()));
+
+        driver.stop().await;
+        assert!(registry.session(&selector).is_none());
+        assert!(!registry.owns(session_id, child_pid));
     }
 }
