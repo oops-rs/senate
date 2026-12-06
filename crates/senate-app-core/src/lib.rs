@@ -39,8 +39,10 @@
 #![allow(unsafe_code)]
 
 pub mod activity;
+#[cfg(feature = "desktop")]
 pub mod app_link;
 pub mod ffi;
+#[cfg(feature = "desktop")]
 pub mod history;
 pub mod link;
 pub mod markdown;
@@ -51,18 +53,23 @@ pub mod oslog;
 pub mod perf;
 pub mod reads;
 pub mod remote;
+#[cfg(feature = "desktop")]
 pub mod scene;
 pub mod state;
+#[cfg(feature = "desktop")]
 pub mod stats;
 pub mod text;
 pub mod timeline;
 pub mod tree;
 
+#[cfg(feature = "desktop")]
 pub use app_link::{AppLinkRoute, AppRoute, parse_app_link};
+#[cfg(feature = "desktop")]
+pub use ffi::TerminalCommand;
 pub use ffi::{
-    AppCore, ApprovalDecision, CoreError, CoreListener, MentionKind, TerminalCommand, TextPart,
-    TimelineListener, filter_inbox_items, is_secretary_committee, non_secretary_committees,
-    project_inbox_feed, short_session_name, split_mentions, visible_committee_groups,
+    AppCore, ApprovalDecision, CoreError, CoreListener, MentionKind, TextPart, TimelineListener,
+    filter_inbox_items, is_secretary_committee, non_secretary_committees, project_inbox_feed,
+    short_session_name, split_mentions, visible_committee_groups,
 };
 pub use reads::{
     ConferenceDetailView, DeskAction, DeskChoice, DeskItemView, DeskOutcomeKind, DeskOutcomeView,

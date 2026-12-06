@@ -52,7 +52,7 @@ esac
 
 for triple in "${triples[@]}"; do
   echo "build-core.sh: cargo build -p $crate ($profile, $triple)"
-  cargo build --manifest-path "$root/Cargo.toml" -p "$crate" --lib \
+  cargo build --manifest-path "$root/Cargo.toml" -p "$crate" --lib --no-default-features \
     --target-dir "$target_dir" --target "$triple" ${cargo_profile[@]+"${cargo_profile[@]}"}
 done
 
@@ -64,7 +64,7 @@ trap 'rm -rf "$staged"' EXIT
 # the same for every slice.
 first="$target_dir/${triples[0]}/$profile/$lib"
 cargo run --quiet --manifest-path "$root/Cargo.toml" -p "$crate" \
-  --target-dir "$target_dir" --features bindgen --bin uniffi-bindgen -- \
+  --target-dir "$target_dir" --no-default-features --features bindgen --bin uniffi-bindgen -- \
   generate --library "$first" --language swift --out-dir "$staged/bindings" >/dev/null
 
 headers="$staged/headers"
