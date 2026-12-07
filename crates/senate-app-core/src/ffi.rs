@@ -1068,10 +1068,10 @@ impl AppCore {
     pub async fn conference_detail(&self, id: String) -> Result<ConferenceDetailView, CoreError> {
         let id = self.conference_id(&id)?;
         let locale = self.locale();
-        let request = Request::ConferenceGet {
+        let request = Request::Conference(senate_bridge::ipc::ConferenceRequest::Get {
             session: SessionSelector::default(),
             id,
-        };
+        });
         let detail: senate_core::ConferenceDetail = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
@@ -1091,10 +1091,10 @@ impl AppCore {
     pub async fn start_conference(&self, id: String) -> Result<ConferenceSummaryView, CoreError> {
         let id = self.conference_id(&id)?;
         let locale = self.locale();
-        let request = Request::ConferenceStart {
+        let request = Request::Conference(senate_bridge::ipc::ConferenceRequest::Start {
             session: SessionSelector::default(),
             id,
-        };
+        });
         let summary: senate_core::ConferenceSummary = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
@@ -1107,12 +1107,12 @@ impl AppCore {
         body: String,
     ) -> Result<ConferenceDetailView, CoreError> {
         let conf_id = self.conference_id(&id)?;
-        let post_req = Request::ConferencePost {
+        let post_req = Request::Conference(senate_bridge::ipc::ConferenceRequest::Post {
             session: SessionSelector::default(),
             id: conf_id.clone(),
             body,
             to: Vec::new(),
-        };
+        });
         let _: senate_core::PostConferenceEventResponse = self
             .on_runtime(move |driver| async move { driver.read(&post_req).await })
             .await?;
@@ -1127,14 +1127,14 @@ impl AppCore {
     ) -> Result<ConferenceSummaryView, CoreError> {
         let id = self.conference_id(&id)?;
         let locale = self.locale();
-        let request = Request::ConferenceAdjourn {
+        let request = Request::Conference(senate_bridge::ipc::ConferenceRequest::Adjourn {
             decision: Default::default(),
             session: SessionSelector::default(),
             id,
             summary,
             decisions,
             action_items: Vec::new(),
-        };
+        });
         let res: senate_core::ConferenceSummary = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;

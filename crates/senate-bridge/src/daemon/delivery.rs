@@ -741,7 +741,9 @@ impl Shared {
             Request::SecretaryWork { session, .. } => ("secretary_work", session),
             Request::SetChair { session, .. } => ("set_chair", session),
             Request::ChairDocket { session } => ("chair(docket)", session),
-            Request::JointPropose { session, .. } => ("joint(propose)", session),
+            Request::Joint(ipc::JointRequest::Propose { session, .. }) => {
+                ("joint(propose)", session)
+            }
             Request::ChairRoute { session, .. } => ("chair(route)", session),
             Request::ChairCover { session, .. } => ("chair(cover)", session),
             Request::SecretaryCover { session, .. } => ("secretary_cover", session),

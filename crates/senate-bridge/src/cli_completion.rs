@@ -434,9 +434,11 @@ pub(super) fn open_conferences() -> Vec<CompletionCandidate> {
 }
 
 fn conference_candidates(open_only: bool) -> Vec<CompletionCandidate> {
-    let Some(list) = request::<senate_core::ConferenceList>(&Request::ConferenceList {
-        session: super::session_from_env().unwrap_or_default(),
-    }) else {
+    let Some(list) = request::<senate_core::ConferenceList>(&Request::Conference(
+        ipc::ConferenceRequest::List {
+            session: super::session_from_env().unwrap_or_default(),
+        },
+    )) else {
         return Vec::new();
     };
     described(
@@ -600,10 +602,11 @@ pub(super) fn directory() -> Vec<CompletionCandidate> {
 }
 
 pub(super) fn joints() -> Vec<CompletionCandidate> {
-    let rows = request::<Vec<senate_core::joint::JointInfo>>(&Request::JointList {
-        session: Default::default(),
-    })
-    .unwrap_or_default();
+    let rows =
+        request::<Vec<senate_core::joint::JointInfo>>(&Request::Joint(ipc::JointRequest::List {
+            session: Default::default(),
+        }))
+        .unwrap_or_default();
     candidates(
         rows.into_iter()
             .filter(|j| j.joint.dissolved_at.is_none())

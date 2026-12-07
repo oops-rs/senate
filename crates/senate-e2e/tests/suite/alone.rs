@@ -9,8 +9,7 @@ use crate::common;
 
 use common::fake_codex::input_text;
 use common::*;
-use senate_bridge::ipc::{ClientError, DocketReply, Posted, PresidesReply, Request};
-use senate_bridge::session::Runtime;
+use senate_bridge::ipc::{ClientError, DocketReply, Posted, Request, StatusReply, codes};
 use senate_core::{
     Address, Awaiting, Hub, Kind, Locale, NewEvent, PickPayload, SenatePath, Seq, SpeakerSeat,
     is_takeover,
@@ -300,16 +299,26 @@ async fn one_person_chains_claude_code_and_codex_under_a_presiding_agent() {
     codex.idle("thread-codex");
     desk.wait_connected("claude", true).await;
     desk.wait_connected("codex", true).await;
-    let presides: PresidesReply = desk
-        .ipc(Request::Presides {
+    let status: StatusReply = desk.ipc(Request::Status).await;
+    assert_eq!(
+        status
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "thread-codex")
+            .map(|s| s.agent.clone()),
+        Some(path("codex"))
+    );
+    let err = desk
+        .try_ipc::<DocketReply>(Request::Docket {
             session: Laptop::session("thread-codex"),
-            runtime: Runtime::Codex,
-            agent_env: None,
-            agent_file: None,
+            committee: None,
         })
-        .await;
-    assert_eq!(presides.agent, Some(path("codex")));
-    assert!(presides.presiding.is_none());
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::Remote(ref e) if e.code == codes::NOT_PRESIDING),
+        "expected not_presiding, got {err:?}"
+    );
 
     // Codex asks Claude and gets an answer, at once: no verdict is awaited.
     let asked = desk

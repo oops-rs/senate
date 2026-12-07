@@ -40,7 +40,7 @@ pub(super) fn run(action: JointCmd, paths: &Paths, locale: Locale) -> anyhow::Re
             no_expiry,
         } => {
             let duration = (!no_expiry).then(|| ttl.as_deref().unwrap_or("7d"));
-            Request::JointOpen {
+            Request::Joint(crate::ipc::JointRequest::Open {
                 mandate: crate::joint::mandate(
                     name,
                     committees,
@@ -50,15 +50,15 @@ pub(super) fn run(action: JointCmd, paths: &Paths, locale: Locale) -> anyhow::Re
                     locale,
                 )
                 .map_err(anyhow::Error::msg)?,
-            }
+            })
         }
-        JointCmd::Dissolve { name } => Request::JointDissolve { name },
+        JointCmd::Dissolve { name } => Request::Joint(crate::ipc::JointRequest::Dissolve { name }),
         JointCmd::List => {
             let rows: Vec<JointInfo> = rt.block_on(daemon_call(
                 paths,
-                &Request::JointList {
+                &Request::Joint(crate::ipc::JointRequest::List {
                     session: Default::default(),
-                },
+                }),
             ))?;
             if rows.is_empty() {
                 println!(

@@ -17,7 +17,7 @@
 //! as well, marked as such.
 
 use super::*;
-use crate::ipc::{DocketReply, NativeAuthorityDetails, PresidesReply, Presiding, SenateDocket};
+use crate::ipc::{DocketReply, NativeAuthorityDetails, SenateDocket};
 use futures::{StreamExt as _, TryStreamExt as _};
 
 pub(crate) struct Front {
@@ -652,9 +652,6 @@ impl Front {
                 }
                 reply
             }
-            Request::Presides {
-                session, runtime, ..
-            } => wrap(on_heap(|| self.on_presides(&session, runtime)).await),
             Request::DeskSessionItem {
                 session,
                 committee,
@@ -1083,61 +1080,6 @@ impl Front {
         ))
     }
 
-    async fn on_presides(
-        &self,
-        selector: &SessionSelector,
-        runtime: Runtime,
-    ) -> Result<PresidesReply, IpcError> {
-        let primary = self.primary();
-        let located = self.locate(selector).map(|(_, session)| session);
-        let agent = if let Some(session) = &located {
-            Some(session.agent.clone())
-        } else if let Some(id) = selector.session_id.as_deref()
-            && !primary.hosts.unpublished(id)
-        {
-            match primary.store.hosted_native_retired(id).map_err(internal)? {
-                Some(false) => primary
-                    .store
-                    .session(id)
-                    .map_err(internal)?
-                    .map(|s| s.agent),
-                Some(true) => None,
-                None => Some(agent::session_name(runtime, id)),
-            }
-        } else {
-            None
-        };
-        // The desk may have changed since the daemon last asked.
-        primary.refresh_me().await;
-        let presiding = (!located.as_ref().is_some_and(Shared::is_managed_acp))
-            .then_some(agent.as_ref())
-            .flatten()
-            .and_then(|agent| {
-                let seat = self.seat_of(agent)?;
-                Some(Presiding {
-                    speaker: agent.clone(),
-                    role: seat.desk_role(agent).unwrap_or_default(),
-                    office: seat.speaker_id(),
-                    senate: seat.senate_name(),
-                    seated: seat.seated(),
-                })
-            });
-        let mut chairs = Vec::new();
-        if let Some(agent) = &agent {
-            let committee = located.and_then(|session| session.committee().cloned());
-            if let Some(committee) = committee
-                && primary.current_chair(&committee).await.as_ref() == Some(agent)
-            {
-                chairs.push(committee);
-            }
-        }
-        Ok(PresidesReply {
-            agent,
-            presiding,
-            chairs,
-        })
-    }
-
     /// A presiding session's docket of the Senate it presides over; without
     /// a session, the person's read of it when one of their agents
     /// presides.
@@ -1226,7 +1168,6 @@ macro_rules! request_selector {
             | Request::DeskSessionItem { session, .. }
             | Request::DeskRespond { session, .. }
             | Request::Whoami { session }
-            | Request::Presides { session, .. }
             | Request::Docket { session, .. }
             | Request::Route { session, .. }
             | Request::Cover { session, .. }
@@ -1239,17 +1180,20 @@ macro_rules! request_selector {
             | Request::Refuse { session, .. }
             | Request::Terminal { session, .. }
             | Request::SetChair { session, .. }
-            | Request::ConferenceConvene { session, .. }
-            | Request::JointPropose { session, .. }
-            | Request::JointList { session }
-            | Request::ConferenceList { session, .. }
-            | Request::ConferenceGet { session, .. }
-            | Request::ConferenceRsvp { session, .. }
-            | Request::ConferenceSignoff { session, .. }
-            | Request::ConferenceEscalate { session, .. }
-            | Request::ConferenceStart { session, .. }
-            | Request::ConferencePost { session, .. }
-            | Request::ConferenceAdjourn { session, .. } => Some(session),
+            | Request::Conference(
+                ipc::ConferenceRequest::Convene { session, .. }
+                | ipc::ConferenceRequest::List { session }
+                | ipc::ConferenceRequest::Get { session, .. }
+                | ipc::ConferenceRequest::Rsvp { session, .. }
+                | ipc::ConferenceRequest::Signoff { session, .. }
+                | ipc::ConferenceRequest::Escalate { session, .. }
+                | ipc::ConferenceRequest::Start { session, .. }
+                | ipc::ConferenceRequest::Post { session, .. }
+                | ipc::ConferenceRequest::Adjourn { session, .. },
+            )
+            | Request::Joint(
+                ipc::JointRequest::Propose { session, .. } | ipc::JointRequest::List { session },
+            ) => Some(session),
             Request::RemoteControl { .. }
             | Request::ObserveAdmin { .. }
             | Request::Schedule { .. }
@@ -1295,8 +1239,7 @@ macro_rules! request_selector {
             | Request::HostedClaudeApproval { .. }
             | Request::AcpPermission { .. }
             | Request::OpenCommittee { .. }
-            | Request::JointOpen { .. }
-            | Request::JointDissolve { .. }
+            | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })
             | Request::ArchiveCommittee { .. }
             | Request::ArchivedCommittees
             | Request::FindSession { .. }

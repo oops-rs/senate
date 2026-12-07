@@ -99,8 +99,9 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Inbox { .. }
         | Request::Docket { .. }
         | Request::DeskItem { .. }
-        | Request::ConferenceList { .. }
-        | Request::ConferenceGet { .. }
+        | Request::Conference(
+            crate::ipc::ConferenceRequest::List { .. } | crate::ipc::ConferenceRequest::Get { .. },
+        )
         | Request::Search { .. }
         | Request::Brief { .. }
         | Request::ChatThread { .. }
@@ -126,13 +127,15 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Send { .. }
         | Request::Escalate { .. }
         | Request::Duty { .. }
-        | Request::ConferenceConvene { .. }
-        | Request::ConferenceRsvp { .. }
-        | Request::ConferenceSignoff { .. }
-        | Request::ConferenceEscalate { .. }
-        | Request::ConferenceStart { .. }
-        | Request::ConferencePost { .. }
-        | Request::ConferenceAdjourn { .. }
+        | Request::Conference(
+            crate::ipc::ConferenceRequest::Convene { .. }
+            | crate::ipc::ConferenceRequest::Rsvp { .. }
+            | crate::ipc::ConferenceRequest::Signoff { .. }
+            | crate::ipc::ConferenceRequest::Escalate { .. }
+            | crate::ipc::ConferenceRequest::Start { .. }
+            | crate::ipc::ConferenceRequest::Post { .. }
+            | crate::ipc::ConferenceRequest::Adjourn { .. },
+        )
         | Request::Pause { .. }
         | Request::Resume { .. }
         | Request::Stop { .. }

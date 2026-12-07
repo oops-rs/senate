@@ -72,7 +72,7 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
                     json!({"rows":[{"committee":"webway","root":42,"title":"Review scope","kind":"request",
                         "opener":"speaker","addressees":[],"state":"active","last_seq":49}],"next_cursor":null})
                 }
-                "conference_list" => {
+                "conference" if req["do"] == "list" => {
                     json!({"conferences":[{"id":"conf-design","topic":"Design review","convener":"speaker","state":"convening","seats":[],"floor":{"round":0,"agent_hops_remaining":1},"created_at":"2026-01-01T00:00:00Z"}]})
                 }
                 "inbox" => json!({"committee":"webway","agents":[],"person":"bob","threads":[]}),
