@@ -63,7 +63,7 @@ impl BridgeContext {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn for_test(registry: Arc<Registry>, host_binary: PathBuf, home: PathBuf) -> Self {
         Self {
             registry,

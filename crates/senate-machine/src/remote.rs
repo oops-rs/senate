@@ -535,7 +535,7 @@ pub fn authority_for(paths: &Paths) -> anyhow::Result<authority::Store> {
 }
 
 #[cfg(windows)]
-pub(crate) fn authorize_user(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
+pub fn authorize_user(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
     paths.ensure_home()?;
     let store = match test_root(paths)? {
         Some(root) => authority::Store::isolated(&root),
