@@ -24,8 +24,8 @@ use crate::paths::Paths;
 
 const INITIAL_LIMIT: usize = 120;
 const MAX_ITEMS: usize = 400;
-const MAX_REASONING_LINES: usize = 6;
-const MAX_TOOL_OUTPUT_LINES: usize = 5;
+const MAX_REASONING_LINES: usize = 4;
+const MAX_TOOL_OUTPUT_LINES: usize = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -132,7 +132,16 @@ impl TimelineState {
         let key = (self.generation, cols, dim, locale);
         let stale = self.cache.as_ref().is_none_or(|c| c.key != key);
         if stale {
-            let lines = render_timeline(&self.items, self.working, cols, dim, locale, widths);
+            let lines = if self.status == TimelineStatus::Loading {
+                let label = locale.pick("  ⋯ 加载对话中…", "  ⋯ loading timeline…");
+                vec![clip_ansi(
+                    &format!("\x1b[0;2m{label}\x1b[0m"),
+                    usize::from(cols).max(4),
+                    widths,
+                )]
+            } else {
+                render_timeline(&self.items, self.working, cols, dim, locale, widths)
+            };
             self.cache = Some(CachedLines { key, lines });
         }
         &self.cache.as_ref().expect("cache populated").lines
@@ -337,7 +346,7 @@ fn render_timeline(
     widths: Widths,
 ) -> Vec<String> {
     let width = usize::from(cols).max(4);
-    let content_width = width.saturating_sub(2).max(2);
+    let content_width = width.saturating_sub(3).max(2);
     let color = if dim { Color::None } else { Color::Ansi256 };
     let terminal = Terminal::new(content_width, color);
     let mut out = Vec::new();
@@ -356,9 +365,19 @@ fn render_timeline(
         return out;
     }
 
+    let rule_w = widths.of("─").max(1);
+    let rule_cols = width.saturating_sub(4);
+    let turn_rule = format!("\x1b[0;2m  {}\x1b[0m", "─".repeat(rule_cols / rule_w));
+
     for (index, item) in items.iter().enumerate() {
-        if index > 0 && needs_gap(&items[index - 1].kind, &item.kind) {
-            out.push(String::new());
+        if index > 0 {
+            if is_turn_start(&item.kind) {
+                out.push(String::new());
+                out.push(clip_ansi(&turn_rule, width, widths));
+                out.push(String::new());
+            } else if needs_gap(&items[index - 1].kind, &item.kind) {
+                out.push(String::new());
+            }
         }
         render_item(
             item,
@@ -376,7 +395,7 @@ fn render_timeline(
         out.push(String::new());
         let label = locale.pick("⋯ 工作中…", "⋯ working…");
         out.push(clip_ansi(
-            &format!("\x1b[0;2;33m {label}\x1b[0m"),
+            &format!("\x1b[0;2;33m  {label}\x1b[0m"),
             width,
             widths,
         ));
@@ -384,11 +403,47 @@ fn render_timeline(
     out
 }
 
+fn is_turn_start(kind: &TimelineKind) -> bool {
+    matches!(
+        kind,
+        TimelineKind::UserMessage { .. } | TimelineKind::SenateMessage { .. }
+    )
+}
+
 fn needs_gap(prev: &TimelineKind, next: &TimelineKind) -> bool {
     !matches!(
         (prev, next),
         (TimelineKind::ToolCall { .. }, TimelineKind::ToolCall { .. })
     )
+}
+
+fn format_ts(ts: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
+    ts.map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+}
+
+fn header_line(
+    style: &str,
+    label: &str,
+    ts: Option<chrono::DateTime<chrono::Utc>>,
+    width: usize,
+    widths: Widths,
+) -> String {
+    let left = format!("  {label}");
+    let Some(stamp) = format_ts(ts) else {
+        return clip_ansi(&format!("{style}{left}\x1b[0m"), width, widths);
+    };
+    let left_w = widths.of(&left);
+    let stamp_w = widths.of(&stamp);
+    if width > left_w + stamp_w + 3 {
+        let gap = width.saturating_sub(left_w + stamp_w + 2);
+        clip_ansi(
+            &format!("{style}{left}\x1b[0;2m{}{stamp}\x1b[0m", " ".repeat(gap)),
+            width,
+            widths,
+        )
+    } else {
+        clip_ansi(&format!("{style}{left}\x1b[0m"), width, widths)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -407,17 +462,13 @@ fn render_item(
         TimelineKind::UserMessage { text } => {
             let header = locale.pick("▸ 用户", "▸ User");
             let style = if dim { "\x1b[0;2;1m" } else { "\x1b[0;1;36m" };
-            out.push(clip_ansi(
-                &format!("{style} {header}\x1b[0m"),
-                width,
-                widths,
-            ));
+            out.push(header_line(style, header, item.ts, width, widths));
             let bar = if dim {
-                "\x1b[0;2m │ \x1b[0;2m"
+                "\x1b[0;2m  ▎ \x1b[0;2m"
             } else {
-                "\x1b[0;36m │ \x1b[0m"
+                "\x1b[0;36m  ▎ \x1b[0m"
             };
-            let wrap_width = width.saturating_sub(3).max(2);
+            let wrap_width = width.saturating_sub(5).max(2);
             for raw in text.lines() {
                 if raw.trim().is_empty() {
                     out.push(clip_ansi(bar, width, widths));
@@ -431,15 +482,11 @@ fn render_item(
         TimelineKind::AssistantMessage { text } => {
             let header = locale.pick("◆ 助手", "◆ Assistant");
             let style = if dim { "\x1b[0;2;1m" } else { "\x1b[0;1;32m" };
-            out.push(clip_ansi(
-                &format!("{style} {header}\x1b[0m"),
-                width,
-                widths,
-            ));
+            out.push(header_line(style, header, item.ts, width, widths));
             let rendered = crate::format::markdown_for(terminal, text);
             for line in rendered.lines() {
                 out.push(clip_ansi(
-                    &format!("{dim_prefix} {line}\x1b[0m"),
+                    &format!("{dim_prefix}  {line}\x1b[0m"),
                     width,
                     widths,
                 ));
@@ -448,11 +495,11 @@ fn render_item(
         TimelineKind::Reasoning { text } => {
             let header = locale.pick("◇ 思考", "◇ Thinking");
             out.push(clip_ansi(
-                &format!("\x1b[0;2;3m {header}\x1b[0m"),
+                &format!("\x1b[0;2;3m  {header}\x1b[0m"),
                 width,
                 widths,
             ));
-            let wrap_width = content_width.saturating_sub(2).max(2);
+            let wrap_width = content_width.saturating_sub(3).max(2);
             let mut lines = Vec::new();
             for raw in text.lines() {
                 let trimmed = raw.trim();
@@ -466,7 +513,7 @@ fn render_item(
             let total = lines.len();
             for line in lines.into_iter().take(MAX_REASONING_LINES) {
                 out.push(clip_ansi(
-                    &format!("\x1b[0;2m   {line}\x1b[0m"),
+                    &format!("\x1b[0;2m    {line}\x1b[0m"),
                     width,
                     widths,
                 ));
@@ -474,8 +521,8 @@ fn render_item(
             if total > MAX_REASONING_LINES {
                 let more = total - MAX_REASONING_LINES;
                 let note = locale.pick(
-                    format!("   … 另外 {more} 行思考"),
-                    format!("   … {more} more reasoning lines"),
+                    format!("    … +{more} 行思考"),
+                    format!("    … +{more} reasoning lines"),
                 );
                 out.push(clip_ansi(&format!("\x1b[0;2m{note}\x1b[0m"), width, widths));
             }
@@ -505,13 +552,19 @@ fn render_item(
                 TimelineToolDetail::Other { summary } => (one_line(summary), None),
             };
             let line = if summary.is_empty() {
-                format!("\x1b[0;{color_code}m {icon} \x1b[0;1m{name}\x1b[0m")
+                format!("\x1b[0;{color_code}m  {icon} \x1b[0;1m{name}\x1b[0m")
             } else {
-                format!("\x1b[0;{color_code}m {icon} \x1b[0;1m{name}\x1b[0;2m {summary}\x1b[0m")
+                format!("\x1b[0;{color_code}m  {icon} \x1b[0;1m{name}\x1b[0;2m {summary}\x1b[0m")
             };
             out.push(clip_ansi(&line, width, widths));
-            if let Some(body) = shell_output.or(output.as_deref()) {
-                let wrap_width = content_width.saturating_sub(2).max(2);
+            // Keep completed tool calls compact (1-line, matching the native app);
+            // expand trailing output only while running or on failure.
+            let expand_output = matches!(
+                status,
+                TimelineToolStatus::Running | TimelineToolStatus::Failed
+            );
+            if expand_output && let Some(body) = shell_output.or(output.as_deref()) {
+                let wrap_width = content_width.saturating_sub(4).max(2);
                 let mut body_lines = Vec::new();
                 for raw in body.lines() {
                     if raw.trim().is_empty() {
@@ -522,16 +575,20 @@ fn render_item(
                     }
                 }
                 let total = body_lines.len();
-                for b in body_lines.into_iter().take(MAX_TOOL_OUTPUT_LINES) {
-                    out.push(clip_ansi(&format!("\x1b[0;2m   {b}\x1b[0m"), width, widths));
-                }
-                if total > MAX_TOOL_OUTPUT_LINES {
-                    let more = total - MAX_TOOL_OUTPUT_LINES;
+                let skip = total.saturating_sub(MAX_TOOL_OUTPUT_LINES);
+                if skip > 0 {
                     let note = locale.pick(
-                        format!("   … 省略 {more} 行输出"),
-                        format!("   … {more} more output lines"),
+                        format!("    │ … 省略前 {skip} 行"),
+                        format!("    │ … {skip} earlier lines"),
                     );
                     out.push(clip_ansi(&format!("\x1b[0;2m{note}\x1b[0m"), width, widths));
+                }
+                for b in body_lines.into_iter().skip(skip) {
+                    out.push(clip_ansi(
+                        &format!("\x1b[0;2m    │ {b}\x1b[0m"),
+                        width,
+                        widths,
+                    ));
                 }
             }
         }
@@ -555,13 +612,13 @@ fn render_item(
                 label.push_str(f);
             }
             let style = if dim { "\x1b[0;2;1m" } else { "\x1b[0;1;35m" };
-            out.push(clip_ansi(&format!("{style} {label}\x1b[0m"), width, widths));
+            out.push(header_line(style, &label, item.ts, width, widths));
             let bar = if dim {
-                "\x1b[0;2m │ "
+                "\x1b[0;2m  ▎ "
             } else {
-                "\x1b[0;35m │ \x1b[0m"
+                "\x1b[0;35m  ▎ \x1b[0m"
             };
-            let wrap_width = width.saturating_sub(3).max(2);
+            let wrap_width = width.saturating_sub(5).max(2);
             for raw in text.lines() {
                 if raw.trim().is_empty() {
                     continue;
@@ -575,11 +632,11 @@ fn render_item(
             let header = locale.pick("☑ 待办", "☑ To do");
             let style = if dim { "\x1b[0;2;1m" } else { "\x1b[0;1;34m" };
             out.push(clip_ansi(
-                &format!("{style} {header}\x1b[0m"),
+                &format!("{style}  {header}\x1b[0m"),
                 width,
                 widths,
             ));
-            let wrap_width = width.saturating_sub(6).max(2);
+            let wrap_width = width.saturating_sub(7).max(2);
             for todo in items {
                 let mark = match todo.status.as_str() {
                     "completed" | "done" => "[x]",
@@ -591,9 +648,9 @@ fn render_item(
                     .enumerate()
                 {
                     let prefix = if i == 0 {
-                        format!("  {mark} ")
+                        format!("   {mark} ")
                     } else {
-                        "      ".into()
+                        "       ".into()
                     };
                     out.push(clip_ansi(
                         &format!("{dim_prefix}{prefix}{wrapped}\x1b[0m"),
@@ -607,14 +664,14 @@ fn render_item(
             let header = locale.pick("ℹ 提示", "ℹ Notice");
             let style = if dim { "\x1b[0;2m" } else { "\x1b[0;33m" };
             out.push(clip_ansi(
-                &format!("{style} {header}\x1b[0m"),
+                &format!("{style}  {header}\x1b[0m"),
                 width,
                 widths,
             ));
             for raw in text.lines() {
                 for wrapped in textwrap::wrap(raw, content_width) {
                     out.push(clip_ansi(
-                        &format!("\x1b[0;2m {wrapped}\x1b[0m"),
+                        &format!("\x1b[0;2m  {wrapped}\x1b[0m"),
                         width,
                         widths,
                     ));

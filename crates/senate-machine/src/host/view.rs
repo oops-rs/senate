@@ -720,14 +720,16 @@ fn paint_tile(
     let state = shown(&tile.shown);
     let use_timeline = if render_mode == RenderMode::Timeline {
         tile.ensure_timeline(timeline_source, changed);
-        timeline_state(&tile.timeline).status == TimelineStatus::Available
+        let status = timeline_state(&tile.timeline).status;
+        status == TimelineStatus::Available
+            || (status == TimelineStatus::Loading && timeline_source.is_some())
     } else {
         false
     };
     let scroll_badge = if use_timeline {
         let scrolled = timeline_state(&tile.timeline).scroll_from_bottom;
         if scrolled > 0 {
-            format!(" ↑{scrolled}")
+            format!("↑{scrolled} ")
         } else {
             String::new()
         }
@@ -742,10 +744,17 @@ fn paint_tile(
         (false, false) => "\x1b[0;4m",
     };
     let mark = if focused { "▶ " } else { "  " };
-    let title = format!("{mark}{}{scroll_badge}", tile.session.title);
+    let title_left = format!("{mark}{}", tile.session.title);
+    let total_cols = usize::from(area.cols);
     out.push_str(style);
     erase(out, area.cols);
-    out.push_str(&fit_with(&title, usize::from(area.cols), widths));
+    if !scroll_badge.is_empty() && total_cols > widths.of(&scroll_badge) + 4 {
+        let rw = widths.of(&scroll_badge);
+        out.push_str(&fit_with(&title_left, total_cols - rw, widths));
+        out.push_str(&scroll_badge);
+    } else {
+        out.push_str(&fit_with(&title_left, total_cols, widths));
+    }
     out.push_str("\x1b[0m");
     let body = Rect {
         row: area.row + 1,
@@ -761,7 +770,6 @@ fn paint_tile(
             erase(gutter, 1);
         }
     }
-    tile.fit_to(body.rows, body.cols);
     if use_timeline {
         if state.received && !dim && body.rows > 0 {
             frame.viewed.push(tile.viewed.clone());
@@ -770,6 +778,7 @@ fn paint_tile(
         paint_timeline(frame, &mut tl, body, dim, locale, widths);
         return None;
     }
+    tile.fit_to(body.rows, body.cols);
     match (&state.mirror, &state.note) {
         (Some(mirror), None) => {
             let screen = mirror.screen();
@@ -1164,6 +1173,10 @@ impl Viewer {
                     dirty |= self.scroll(Some(rows));
                     continue;
                 }
+                if let Some(scrolled) = self.timeline_scroll_key(key, rows, cols) {
+                    dirty |= scrolled;
+                    continue;
+                }
                 dirty |= self.scroll(None);
                 if let Some(left) = self.key(key, rows, cols, &mut dirty) {
                     return (dirty, Some(left));
@@ -1429,7 +1442,9 @@ impl Viewer {
                 let state = shown(&tile.shown);
                 let use_timeline = if self.render_mode == RenderMode::Timeline {
                     tile.ensure_timeline(self.timeline_source.as_ref(), &self.changed);
-                    timeline_state(&tile.timeline).status == TimelineStatus::Available
+                    let status = timeline_state(&tile.timeline).status;
+                    status == TimelineStatus::Available
+                        || (status == TimelineStatus::Loading && self.timeline_source.is_some())
                 } else {
                     false
                 };
@@ -1643,6 +1658,34 @@ impl Viewer {
                     .as_ref()
                     .is_some_and(|mirror| !mirror.screen().alternate_screen())
         })
+    }
+
+    fn timeline_scroll_key(&self, key: Key, rows: u16, cols: u16) -> Option<bool> {
+        if self.render_mode != RenderMode::Timeline || self.help || self.prompt.is_some() {
+            return None;
+        }
+        let focused_timeline = self
+            .tiles
+            .get(self.focus)
+            .is_some_and(|t| timeline_state(&t.timeline).status == TimelineStatus::Available);
+        if !focused_timeline {
+            return None;
+        }
+        let in_timeline_pane = self.mode == Mode::One
+            || ((!self.sidebar.focused || self.sidebar.width(cols) == 0)
+                && self.main_tiles().len() == 1);
+        if !in_timeline_pane {
+            return None;
+        }
+        let half_page = isize::try_from((rows / 2).max(1)).unwrap_or(1);
+        match key {
+            Key::Up => Some(self.scroll(Some(3))),
+            Key::Down => Some(self.scroll(Some(-3))),
+            Key::PageUp => Some(self.scroll(Some(half_page))),
+            Key::PageDown => Some(self.scroll(Some(-half_page))),
+            Key::Last => Some(self.scroll(None)),
+            _ => None,
+        }
     }
 
     fn scroll(&self, rows: Option<isize>) -> bool {
