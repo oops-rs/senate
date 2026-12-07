@@ -168,11 +168,7 @@ struct InspectorToolbarItem: ToolbarContent {
     var hasAttention: Bool = false
 
     var body: some ToolbarContent {
-        if #available(macOS 26.1, *) {
-            item.visibilityPriority(.high)
-        } else {
-            item
-        }
+        item
     }
 
     private var item: some ToolbarContent {
