@@ -114,7 +114,7 @@ impl Peer {
     }
 }
 
-pub(crate) fn install(source: Option<&Path>, expected: &str) -> anyhow::Result<()> {
+pub fn install(source: Option<&Path>, expected: &str) -> anyhow::Result<()> {
     ensure!(
         rustix::process::geteuid().as_raw() == 0,
         "Run sudo senate setup guard with the trusted helper checksum"
