@@ -612,8 +612,6 @@ async fn plan(
     builder.mode(0o700);
     builder.create(&dir).map_err(io(&dir))?;
     let token_file = dir.join("token");
-    senate_bridge::config::check_legacy_person_token_consumers(paths)
-        .map_err(MachineError::Invalid)?;
     let migrating = token_file.exists();
     if migrating
         && senate_bridge::local::Stream::connect(paths.socket())
