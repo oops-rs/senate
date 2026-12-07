@@ -465,7 +465,7 @@ impl Watch {
         if stamp.main.id != self.id {
             return Err(Error::Reset);
         }
-        if self.queued.is_empty() && self.stamp != Some(stamp) {
+        while self.queued.is_empty() && self.stamp != Some(stamp) {
             match self.read_changes(stamp) {
                 Ok(()) => {}
                 // Do not reset a watch on transient writer contention.
@@ -662,4 +662,119 @@ pub(super) fn stats_usage(path: &Path, high: &mut Option<i64>) -> Result<Vec<cra
         }
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_int(field: u32, v: u64, out: &mut Vec<u8>) {
+        varint((field as u64) << 3, out);
+        varint(v, out);
+    }
+
+    fn pb_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
+        varint(((field as u64) << 3) | 2, out);
+        varint(data.len() as u64, out);
+        out.extend_from_slice(data);
+    }
+
+    #[test]
+    fn watch_updates_scans_past_more_than_one_page_of_cleared_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("442df79f-a565-400b-a774-dbeece66f1e6.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA user_version = 1;
+             CREATE TABLE battle_mode_infos(idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE executor_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+             CREATE TABLE parent_references(idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE steps(
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER,
+                 status INTEGER,
+                 has_subtrajectory NUMERIC,
+                 metadata BLOB,
+                 error_details BLOB,
+                 permissions BLOB,
+                 task_details BLOB,
+                 render_info BLOB,
+                 step_payload BLOB,
+                 step_format INTEGER
+             );
+             CREATE TABLE trajectory_meta(
+                 trajectory_id TEXT PRIMARY KEY,
+                 cascade_id TEXT,
+                 trajectory_type INTEGER,
+                 source INTEGER
+             );
+             CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);
+             INSERT INTO trajectory_meta VALUES ('traj-1', '442df79f-a565-400b-a774-dbeece66f1e6', 1, 1);
+             INSERT INTO trajectory_metadata_blob VALUES ('main', X'');",
+        )
+        .unwrap();
+
+        // Insert more than ROWS_PER_POLL (64) cleared steps (status = 5), which
+        // proto::items skips and emits zero TimelineItems for.
+        let skipped = ROWS_PER_POLL + 10;
+        for idx in 0..skipped {
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status, metadata, step_payload, step_format)
+                 VALUES (?1, 132, 5, X'', X'', 0)",
+                [idx],
+            )
+            .unwrap();
+        }
+
+        // Append a USER (14), status=3 step with source=SYSTEM_SDK (6) carrying a Senate message.
+        let mut meta = Vec::new();
+        pb_int(3, 6, &mut meta);
+        let msg = "[senate · commons · seq 416 · from [speaker] · note in thread 415]\n│ delivered";
+        let mut text_item = Vec::new();
+        pb_bytes(1, msg.as_bytes(), &mut text_item);
+        let mut user_input = Vec::new();
+        pb_bytes(3, &text_item, &mut user_input);
+        let mut payload = Vec::new();
+        pb_int(1, 14, &mut payload);
+        pb_int(4, 3, &mut payload);
+        pb_bytes(19, &user_input, &mut payload);
+
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, metadata, step_payload, step_format)
+             VALUES (?1, 14, 3, ?2, ?3, 0)",
+            params![skipped, meta, payload],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut watch = Watch::open(db_path.clone(), 0).unwrap();
+        let items = watch.updates(&db_path).unwrap();
+        assert!(
+            items.iter().any(|item| matches!(
+                &item.kind,
+                TimelineKind::SenateMessage {
+                    committee: Some(c),
+                    seq: Some(416),
+                    ..
+                } if c == "commons"
+            )),
+            "expected updates() to scan past {skipped} cleared steps and find seq 416, got: {items:?}"
+        );
+    }
 }
