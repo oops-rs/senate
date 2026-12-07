@@ -77,13 +77,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use senate_bridge::client::{ApiClient, ApiClientError, Decoded, decode_event};
-use senate_bridge::ipc::{Registration, UplinkStatus};
 use senate_core::{
     Address, ChildSeat, ChildSeats, CommitteeId, Event, EventId, Hub, Kind, Locale, Locator, Name,
     NewEvent, Origin, PresenceState, SenatePath, SenatorId, SenatorName, Seq, is_provisional, meta,
 };
 use senate_log::LogStore;
+use senate_machine::client::{ApiClient, ApiClientError, Decoded, decode_event};
+use senate_machine::ipc::{Registration, UplinkStatus};
 use senate_server::ServerHub;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;

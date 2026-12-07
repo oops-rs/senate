@@ -15,7 +15,7 @@ fn no_model_skips_provider_calls_and_preserves_other_json_checks() {
         dir.path(), provider.local_addr().unwrap(),
     )).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_senated"));
-    let output = senate_bridge::testenv::isolate(&mut cmd, dir.path())
+    let output = senate_machine::testenv::isolate(&mut cmd, dir.path())
         .args(["doctor", "--config"])
         .arg(config)
         .args(["--no-model", "--json"])

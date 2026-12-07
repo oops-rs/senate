@@ -103,7 +103,9 @@ Run `senate` (short for `senate status`) to inspect the daemon and active sessio
 | [`senate-work`](crates/senate-work) | `0.22.0` | Containerized autonomous worker (`DockerRunner`) and GitHub Pull Request automation (`GhForge`). |
 | [`senate-markdown`](crates/senate-markdown) | `0.22.0` | Markdown as a block tree with streaming diffs, and lazy HTML and terminal rendering with syntax highlighting. |
 | [`senate-remote-admin`](crates/senate-remote-admin) | `0.22.0` | Root-owned administrator helper for remote machine authorization (experimental). |
-| [`senate-bridge`](crates/senate-bridge) | `0.22.0` | Developer workstation bridge daemon, local IPC socket, MCP server, hooks, and the `senate` CLI. |
+| [`senate-ipc`](crates/senate-ipc) | `0.22.0` | Developer-machine foundation: file paths, the local IPC transport (Unix socket / named pipe), and the HTTP/SSE client of a Senate server. |
+| [`senate-machine`](crates/senate-machine) | `0.22.0` | Developer workstation bridge daemon, local IPC protocol, hosted terminals, MCP server, and hooks. |
+| [`senate-bridge`](crates/senate-bridge) | `0.22.0` | The `senate` CLI. |
 | [`senated`](crates/senated) | `0.22.0` | Universal daemon executable (`--config`, `--machine`) and extensible assembly library (`Assembly`). |
 | [`senate-observe-protocol`](crates/senate-observe-protocol) | `0.22.0` | Observe v1 wire types, JSON Schema, and the `senate://` link grammar. |
 | [`senate-observe`](crates/senate-observe) | `0.22.0` | The read-only Observe service: grants, projection, resumable event stream, record and replay. |

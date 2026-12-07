@@ -73,8 +73,8 @@ cargo publish --manifest-path shim/senate/Cargo.toml
 The workspace first, then the shim: `shim/senate` is the `senate` package on
 crates.io, outside the workspace, and depends on the `senate-bridge` just
 published. Within the workspace cargo orders the crates by their
-dependencies (`senate-remote-admin` before `senate-bridge`, which depends
-on it).
+dependencies (`senate-remote-admin` and `senate-ipc` before
+`senate-machine`, and that before `senate-bridge`, which depends on it).
 
 A published version cannot be replaced. If something is wrong after this
 step, the fix is the next patch version.

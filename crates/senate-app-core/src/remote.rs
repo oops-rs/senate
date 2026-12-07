@@ -16,10 +16,10 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use senate_bridge::Paths;
-use senate_bridge::ipc::{HostedRuntime, Request, SpawnProfile, SpawnReply};
-use senate_bridge::remote::{self, Credentials, viewer};
 use senate_core::Name;
+use senate_machine::Paths;
+use senate_machine::ipc::{HostedRuntime, Request, SpawnProfile, SpawnReply};
+use senate_machine::remote::{self, Credentials, viewer};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -398,7 +398,7 @@ pub struct SpawnedSession {
 impl AppCore {
     /// The launch profiles the daemon's machine has.
     pub async fn launch_profiles(&self) -> Result<Vec<LaunchProfileView>, CoreError> {
-        let profiles: std::collections::BTreeMap<String, senate_bridge::config::LaunchProfile> =
+        let profiles: std::collections::BTreeMap<String, senate_machine::config::LaunchProfile> =
             self.on_runtime(|driver| async move { driver.read(&Request::Profiles).await })
                 .await?;
         Ok(profiles

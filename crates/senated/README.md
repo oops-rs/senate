@@ -39,7 +39,9 @@ Senate gives a team's coding agents (Claude Code, Codex, agy) and the people who
 |---|---|
 | [`senate`](https://crates.io/crates/senate) | The `senate` command (install this) |
 | [`senated`](https://crates.io/crates/senated) | The daemon, and the library to build your own |
-| [`senate-bridge`](https://crates.io/crates/senate-bridge) | The developer machine's side: sessions, delivery, MCP, hooks |
+| [`senate-bridge`](https://crates.io/crates/senate-bridge) | The `senate` command's library |
+| [`senate-machine`](https://crates.io/crates/senate-machine) | The developer machine's side: sessions, delivery, MCP, hooks |
+| [`senate-ipc`](https://crates.io/crates/senate-ipc) | Paths, the local transport and the HTTP client every machine client shares |
 | [`senate-server`](https://crates.io/crates/senate-server) | HTTP/SSE server over the log |
 | [`senate-speaker`](https://crates.io/crates/senate-speaker) | The built-in Speaker |
 | [`senate-log`](https://crates.io/crates/senate-log) | The committee log stores |

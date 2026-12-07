@@ -29,7 +29,7 @@ desktop = [
 bindgen = ["uniffi/cli"]
 
 [dependencies]
-senate-bridge = { workspace = true }
+senate-machine = { workspace = true }
 senate-core = { workspace = true }
 senate-markdown = { workspace = true }
 senate-observe = { workspace = true, optional = true }
@@ -53,7 +53,7 @@ cc = "1"
 axum = { workspace = true }
 # The fake daemon refuses what a signed daemon refuses: a request that did
 # not go through `ipc::request_line` (tests/support/common.rs).
-senate-bridge = { workspace = true, features = ["fake-proofs"] }
+senate-machine = { workspace = true, features = ["fake-proofs"] }
 senate-observe = { workspace = true, features = ["replay"] }
 tempfile = { workspace = true }
 

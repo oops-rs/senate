@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use senate_bridge::ipc::{LocalSessionRow, SessionActivity, SessionDelivery, SessionRow};
-use senate_bridge::session::Runtime;
 use senate_core::{Address, Locale, SenatorName};
+use senate_machine::ipc::{LocalSessionRow, SessionActivity, SessionDelivery, SessionRow};
+use senate_machine::session::Runtime;
 
 use crate::model::{Model, Waiting};
 use crate::state::HostedSession;
@@ -21,7 +21,7 @@ use crate::text;
 
 /// The committee that hosts the machine's default secretary (`office`),
 /// hidden from the Committees sidebar/tab because Secretary has its own row.
-pub const DEFAULT_SECRETARY_COMMITTEE: &str = senate_bridge::daemon::default_secretary::COMMITTEE;
+pub const DEFAULT_SECRETARY_COMMITTEE: &str = senate_machine::daemon::default_secretary::COMMITTEE;
 
 /// Canonical short session name inside a committee section (e.g. `main`
 /// instead of `commons::main` when inside `commons`; falls back to

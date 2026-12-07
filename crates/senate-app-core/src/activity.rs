@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use senate_bridge::ipc;
+use senate_machine::ipc;
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct CommitteeThreadPage {

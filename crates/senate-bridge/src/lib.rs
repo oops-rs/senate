@@ -1,133 +1,68 @@
-//! The developer-machine side of Senate: joining a person's coding-agent
-//! sessions to committee logs, across every Senate the machine serves. It
-//! runs inside `senated --machine` (`senated::machine`), and is the `senate`
-//! command (`install`, `status`, `inbox`, `take`, `join`, `leave`, `pin`,
-//! `unpin`, `where`, `list`, `free`, `init --local`, `service` (keep the
-//! daemon running), and the MCP server and hooks Claude Code and Codex
-//! run). A worktree's `.senate/` follows its branch ([`follow`]).
+//! The `senate` command for people and agents on a developer machine
+//! (`install`, `status`, `inbox`, `take`, `join`, `leave`, `pin`, `unpin`,
+//! `where`, `list`, `free`, `init --local`, `service` (keep the daemon
+//! running), `update`, and the MCP server and hooks Claude Code and Codex
+//! run): [`cli`].
 //!
-//! # One Senate, one daemon
+//! The machine side it drives is senate-machine (the daemon `senated
+//! --machine` runs, its IPC, sessions, hooks and MCP tools), and below that
+//! senate-ipc (paths, the local transport, the HTTP client of a server).
+//! Every module of senate-machine is re-exported here under its own name,
+//! so `senate_bridge::ipc`, `senate_bridge::daemon` and the rest still name
+//! what they always did.
 //!
-//! A machine serves one Senate ([`config`]: `server_url` and `token`, or
-//! the one `senated --machine` hosts). Its agents are flat names in it
-//! ([`agent`]); a pinned path (`claude/reviewer`) is not a name and is
-//! ignored. A seat on another committee or in another Senate is reached by
-//! a qualified name (`ledger::codex`), which the server resolves.
-//!
-//! # Presiding
-//!
-//! The session of an agent that holds a Senate's Speaker's seat presides
-//! ([`preside`]): it sits in that Senate and is its Speaker too, is pushed
-//! what is put to the Speaker, and gets
-//! the presiding tools (`speaker_docket`, `speaker_route`, `speaker_cover`,
-//! `speaker_escalate`). No other session sees them.
-//!
-//! # A machine is a person running agents
-//!
-//! The bridge authenticates as a **person** (`senate.toml`'s token) and seats
-//! one junior senator per kind of coding agent it serves ([`agent`]): a
-//! Claude Code session speaks as `<person>/claude`, a Codex session as
-//! `<person>/codex`, unless `senate.toml` renames them or a session pins its
-//! own name. Each agent has its own stream, cursors, heartbeat, checkpoints
-//! and inbox; a message for one agent never reaches another agent's session.
-//!
-//! # Shape
-//!
-//! ```text
-//!  Senate server ──SSE per committee──▶ daemon ──inbox socket──▶ Claude Code session
-//!        ▲                              │  ▲
-//!        └──── HTTPS appends ───────────┘  └── bridge.sock (IPC) ◀── hooks, MCP shim, status
-//! ```
-//!
-//! - [`daemon`] is the one long-running process. It holds one SSE stream per
-//!   (agent, joined committee), records a durable `delivered` cursor for each
-//!   in `state.db`, routes each directed event to exactly one session of its
-//!   agent ([`routing`]), batches it ([`mod@format`]) and hands it to the
-//!   [`delivery`] ladder.
-//! - [`hook`] and [`mcp`] are thin clients of the daemon over the local
-//!   [`ipc`] socket. Hooks register sessions and pick up queued items; the MCP
-//!   server gives the agent `ask` / `answer` / `catch_up` / `join` and the
-//!   rest.
-//! - [`install`] wires the hooks and the MCP server into Claude Code and
-//!   Codex; [`status`] renders what the daemon is doing; [`init`] writes the
-//!   profile for using Senate alone on one machine.
-//!
-//! Everything written for a person or an agent to read is in the locale of
-//! `senate.toml` ([`senate_core::Locale`]); identifiers (addresses, kinds,
-//! tool names, JSON fields) are the same in every language.
-//!
-//! Every path the bridge touches lives under [`paths::Paths`]
-//! (`~/.senate`, or `$SENATE_HOME`).
+//! Crates on the machine side that need no command line (`senated`, the
+//! native apps' core) depend on senate-machine, and build none of the
+//! command's own dependencies (`clap`, completions, the updater's archive
+//! formats, QR codes).
 
-pub mod acp;
-pub mod agent;
-pub mod app_confirmation;
-pub mod approvals;
-pub mod binding;
-pub mod capabilities;
-pub mod catch_up;
-pub mod checkpoint;
-pub mod cleanup;
+pub use senate_machine::*;
+
 pub mod cli;
-pub mod client;
-pub mod companion;
-pub mod config;
-pub mod daemon;
-pub mod delivery;
-pub mod doctor;
-#[allow(unsafe_code)]
-pub mod fd;
-pub mod follow;
-pub mod format;
-mod fsmode;
-mod git_read;
-pub mod hook;
-pub mod host;
-mod host_approval;
 pub mod init;
-pub mod install;
-pub mod ipc;
-pub mod joinname;
-mod joint;
-mod kernel_process;
-#[cfg(target_os = "linux")]
-mod linux_scope;
-pub mod local;
-#[cfg(target_os = "macos")]
-mod mac_scope;
-pub mod managed;
-pub mod mcp;
-pub mod notify;
-pub mod parent;
-pub mod paths;
-pub mod person;
-pub mod preside;
-#[doc(hidden)]
-pub mod remote;
-pub mod routing;
-#[cfg_attr(windows, path = "safe_path_windows.rs")]
-mod safe_path;
-pub mod service;
-pub mod session;
-pub mod sessions;
 pub mod speak;
-pub mod state;
-pub mod stats;
-pub mod status;
-mod stream;
-pub mod terminal;
-pub mod terminal_use;
-pub mod testenv;
-mod timeline;
 pub mod update;
-#[cfg(windows)]
-mod win;
-#[cfg(any(windows, test))]
-mod win_scope;
-pub mod worktree;
-pub mod wsl;
 
-pub use config::BridgeConfig;
-pub use daemon::{DaemonHandle, DaemonOptions, Timing};
-pub use paths::Paths;
-pub use session::{Session, SessionState};
+/// What the command's own unit tests build their fixtures from (the
+/// machine's are behind its `cfg(test)`).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use senate_core::{CommitteeId, EventId};
+
+    use crate::ipc::{HostState, SessionRow};
+    use crate::session::Runtime;
+
+    /// A hosted session's row in `senate session list`, as the machine's
+    /// `sessions` tests make one.
+    pub(crate) fn row(name: &str, alias: Option<&str>, state: HostState) -> SessionRow {
+        SessionRow {
+            attention_tier: Default::default(),
+            attention_since: None,
+            host_health: None,
+            codex_scope_advisory: false,
+            paused: false,
+            delivery: crate::ipc::SessionDelivery::default(),
+            chair: false,
+            shown_name: None,
+            host_id: EventId::new(),
+            session_id: format!("s-{name}"),
+            primary: name.parse().unwrap(),
+            alias: alias.map(|a| a.parse().unwrap()),
+            committee: Some(CommitteeId::new("refund-v2").unwrap()),
+            runtime: Runtime::Codex,
+            working: false,
+            last_activity: chrono::DateTime::default(),
+            title: None,
+            branch: None,
+            model: crate::ipc::HostedModel::default(),
+            dir: "/work/refund".into(),
+            state,
+            started_at: None,
+            attached: false,
+            typed_secs_ago: None,
+            viewer_tty: None,
+            tty: "/home/hosts/x/tty".into(),
+            prompt: None,
+        }
+    }
+}

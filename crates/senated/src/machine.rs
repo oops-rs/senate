@@ -13,7 +13,7 @@
 //!   port kept across restarts; it knows one person, authenticated by a
 //!   token generated here, kept in that directory (mode 0600) and never sent
 //!   anywhere else;
-//! - **the developer-machine side** (`senate_bridge::daemon`): sessions,
+//! - **the developer-machine side** (`senate_machine::daemon`): sessions,
 //!   delivery, MCP and hooks, over that Senate (or, with no `[local]`, over
 //!   the Senate at `server_url`), as a supervised [`Component`] of the
 //!   hosted Senate's assembly; with none hosted, on its own under the same
@@ -73,13 +73,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use senate_bridge::config::{Hosted, OfficeNote, Uplink};
-use senate_bridge::daemon::{self, DaemonOptions, Timing};
-use senate_bridge::paths::HOSTED_KEY;
-use senate_bridge::{BridgeConfig, Paths};
 use senate_core::{
     EventId, Locale, Name, Principal, RosterConfig, SenatePath, SenatorName, SpeakerName,
 };
+use senate_machine::config::{Hosted, OfficeNote, Uplink};
+use senate_machine::daemon::{self, DaemonOptions, Timing};
+use senate_machine::paths::HOSTED_KEY;
+use senate_machine::{BridgeConfig, Paths};
 use senate_server::{ServerConfig, ServerError, TokenConfig};
 use tokio::net::TcpListener;
 
@@ -90,7 +90,7 @@ use crate::config::SenatedConfig;
 #[derive(Debug, thiserror::Error)]
 pub enum MachineError {
     #[error(transparent)]
-    Config(#[from] senate_bridge::config::ConfigError),
+    Config(#[from] senate_machine::config::ConfigError),
     #[error("{0}")]
     Invalid(String),
     #[error("{path}: {source}")]
@@ -121,12 +121,12 @@ pub struct HostedSenate {
 
 impl HostedSenate {
     /// The co-resident bridge capability. External clients use Senate IPC.
-    pub fn local_api(&self) -> anyhow::Result<senate_bridge::client::ApiClient> {
+    pub fn local_api(&self) -> anyhow::Result<senate_machine::client::ApiClient> {
         let routes = self
             .daemon
             .local_bridge()
             .ok_or_else(|| anyhow::anyhow!("No in-process bridge; use Senate IPC"))?;
-        Ok(senate_bridge::client::ApiClient::with_local_transport(
+        Ok(senate_machine::client::ApiClient::with_local_transport(
             &self.url,
             Arc::new(move |request| {
                 let routes = routes.clone();
@@ -192,7 +192,7 @@ impl Machine {
     pub async fn start_desktop(
         paths: Paths,
         timing: Timing,
-        desktop: senate_bridge::notify::Desktop,
+        desktop: senate_machine::notify::Desktop,
     ) -> Result<Self, MachineError> {
         let path = paths.config();
         let config = BridgeConfig::load_unchecked(&path)?;
@@ -238,7 +238,7 @@ impl Machine {
         mut config: BridgeConfig,
         hosted: Hosted,
         timing: Timing,
-        desktop: Option<senate_bridge::notify::Desktop>,
+        desktop: Option<senate_machine::notify::Desktop>,
         brain: Option<Arc<dyn senate_speaker::Brain>>,
         fixture: bool,
     ) -> Result<Self, MachineError> {
@@ -277,7 +277,7 @@ impl Machine {
                 .office_config(&config.person, parent.as_ref())
                 .map_err(|e| MachineError::Invalid(e.text(locale)))?;
             let own_agents = [config.agents.claude.clone(), config.agents.codex.clone()];
-            senate_bridge::config::check_speaker_above(
+            senate_machine::config::check_speaker_above(
                 &speaker.id,
                 &config.person,
                 above.as_ref().map_or(&[][..], |me| me.agents.as_slice()),
@@ -614,7 +614,7 @@ async fn plan(
     let token_file = dir.join("token");
     let migrating = token_file.exists();
     if migrating
-        && senate_bridge::local::Stream::connect(paths.socket())
+        && senate_machine::local::Stream::connect(paths.socket())
             .await
             .is_ok()
     {
@@ -626,7 +626,7 @@ async fn plan(
     let listen_file = dir.join("listen");
     let listener = match listen {
         Some(listen) => {
-            senate_bridge::config::check_loopback(listen).map_err(MachineError::Invalid)?;
+            senate_machine::config::check_loopback(listen).map_err(MachineError::Invalid)?;
             TcpListener::bind(listen)
                 .await
                 .map_err(|source| MachineError::Senate {
@@ -678,7 +678,7 @@ async fn plan(
 /// [`PARENT_TIMEOUT`]. `None`, said once in the machine's language, when it
 /// does not answer: the machine's Senate starts with no parent.
 async fn parent_me(config: &BridgeConfig) -> Option<senate_core::api::Me> {
-    let client = senate_bridge::client::ApiClient::new(&config.server_url, &config.token).ok()?;
+    let client = senate_machine::client::ApiClient::new(&config.server_url, &config.token).ok()?;
     let error = match tokio::time::timeout(PARENT_TIMEOUT, client.me()).await {
         Ok(Ok(me)) => return Some(me),
         Ok(Err(e)) => e.to_string(),
@@ -725,7 +725,7 @@ fn secretary_home(paths: &Paths, plan: &Plan) -> Option<Arc<senate_speaker::Secr
 /// files (a few `stat` calls), or the bridge's sweep period when shorter.
 pub const SECRETARY_WATCH: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Keeps [`senate_bridge::ipc::SecretaryProblems::FILE`] in the hosted
+/// Keeps [`senate_machine::ipc::SecretaryProblems::FILE`] in the hosted
 /// Senate's directory what is wrong with the built-in session's
 /// configuration files now: for `senate status`, with the daemon up or
 /// down. The Speaker is told of a change by the engine, when the session
@@ -771,13 +771,13 @@ impl SecretaryWatch {
 fn write_secretary_problems(
     secretary: &senate_speaker::SecretaryConfigs,
     dir: &Path,
-    last: Option<senate_bridge::ipc::SecretaryProblems>,
-) -> Option<senate_bridge::ipc::SecretaryProblems> {
-    let now = senate_bridge::ipc::SecretaryProblems {
+    last: Option<senate_machine::ipc::SecretaryProblems>,
+) -> Option<senate_machine::ipc::SecretaryProblems> {
+    let now = senate_machine::ipc::SecretaryProblems {
         problems: secretary
             .check_all()
             .into_iter()
-            .map(|p| senate_bridge::ipc::SecretaryProblem {
+            .map(|p| senate_machine::ipc::SecretaryProblem {
                 file: p.file,
                 line: p.line,
                 message: p.message,
@@ -930,7 +930,7 @@ impl Component for DeveloperMachine {
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("Machine-private router is unavailable"))?
                 .clone();
-            let local: senate_bridge::client::LocalTransport = Arc::new(move |request| {
+            let local: senate_machine::client::LocalTransport = Arc::new(move |request| {
                 let routes = routes.clone();
                 Box::pin(async move { routes.send(request).await })
             });
@@ -1205,7 +1205,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn observer_credentials_are_only_accepted_on_the_machine_observe_routes()
     -> anyhow::Result<()> {
-        use senate_bridge::ipc::{IpcClient, Request};
+        use senate_machine::ipc::{IpcClient, Request};
         use senate_observe::{AdminRequest, CreateGrant, IssuedGrant, LinePolicy, Preview, Scope};
         use senate_observe_protocol::{Event, Snapshot};
         use std::time::Duration;
@@ -1225,7 +1225,7 @@ mod tests {
         let mut ipc = tokio::time::timeout(wait, async {
             loop {
                 match IpcClient::connect(&socket, wait).await {
-                    Err(senate_bridge::ipc::ClientError::Connect { source, .. })
+                    Err(senate_machine::ipc::ClientError::Connect { source, .. })
                         if matches!(
                             source.kind(),
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
@@ -1261,15 +1261,15 @@ mod tests {
             lines: None,
         };
         let card = r#"{"fixture":{"palette":2}}"#;
-        let refused = |error: senate_bridge::ipc::ClientError| {
-            matches!(error, senate_bridge::ipc::ClientError::Remote(error)
-                if error.code == senate_bridge::ipc::codes::NOT_A_PERSON)
+        let refused = |error: senate_machine::ipc::ClientError| {
+            matches!(error, senate_machine::ipc::ClientError::Remote(error)
+                if error.code == senate_machine::ipc::codes::NOT_A_PERSON)
         };
         // Person card writes use terminal-origin proof without an auth prompt.
         ipc.call::<()>(
             &Request::SetCard {
                 session: Default::default(),
-                target: senate_bridge::ipc::CardTarget::Own,
+                target: senate_machine::ipc::CardTarget::Own,
                 document: card.into(),
             },
             wait,
@@ -1357,12 +1357,12 @@ mod tests {
         };
         assert_eq!(resume(&other.token).send().await?.status(), 409);
 
-        let committed: senate_bridge::ipc::Posted = ipc
+        let committed: senate_machine::ipc::Posted = ipc
             .call(
                 &Request::Say {
                     session: Default::default(),
                     committee: Some(visible.clone()),
-                    kind: senate_bridge::ipc::SayKind::Question,
+                    kind: senate_machine::ipc::SayKind::Question,
                     to: vec![senate_core::Address::Speaker],
                     at: None,
                     body: "first-line-canary\nbody-canary".into(),
@@ -1697,7 +1697,7 @@ mod tests {
         );
         let marker = paths.hosted("top").join("OFFICE-NOTE");
         let said = std::fs::read_to_string(&marker).expect("the note is remembered");
-        let note = senate_bridge::config::OfficeNote::AgentWasSpeaker {
+        let note = senate_machine::config::OfficeNote::AgentWasSpeaker {
             agent: claude,
             speaker: "senator::alice".parse().unwrap(),
         };
@@ -1844,7 +1844,7 @@ mod tests {
         assert_eq!(after, before);
     }
 
-    // A named pipe has no path limit (senate_bridge::local).
+    // A named pipe has no path limit (senate_machine::local).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_home_too_long_for_the_socket_fails_once_and_hosts_nothing() {

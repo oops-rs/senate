@@ -163,7 +163,7 @@ fn removed_speaker_and_secretary_tables_are_refused() {
 /// `senated`, isolated from the environment running the tests.
 fn senated(root: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_senated"));
-    senate_bridge::testenv::isolate(&mut cmd, root);
+    senate_machine::testenv::isolate(&mut cmd, root);
     cmd
 }
 

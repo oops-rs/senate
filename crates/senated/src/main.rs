@@ -42,9 +42,9 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use senate_bridge::Paths;
-use senate_bridge::daemon::Timing;
 use senate_core::CommitteeId;
+use senate_machine::Paths;
+use senate_machine::daemon::Timing;
 use senated::{Assembly, Machine, SenatedConfig};
 use tracing_subscriber::EnvFilter;
 
@@ -146,7 +146,7 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--person-presence-helper"))
     {
-        return senate_bridge::app_confirmation::run_presence_helper();
+        return senate_machine::app_confirmation::run_presence_helper();
     }
 
     let cli = Cli::parse();
@@ -174,7 +174,7 @@ async fn main() -> anyhow::Result<()> {
         }) => return check_model(config, home, committee.as_ref(), json).await,
         None => {}
     }
-    senate_bridge::fd::raise_daemon_limit();
+    senate_machine::fd::raise_daemon_limit();
     if cli.machine {
         let paths = match cli.home {
             Some(home) => Paths::new(home),
@@ -183,7 +183,7 @@ async fn main() -> anyhow::Result<()> {
         let machine = Machine::start_desktop(
             paths.clone(),
             Timing::default(),
-            senate_bridge::notify::Desktop::system(),
+            senate_machine::notify::Desktop::system(),
         )
         .await
         .with_context(|| format!("starting the machine from {}", paths.config().display()))?;
@@ -221,7 +221,7 @@ async fn doctor(config: &std::path::Path, json: bool, no_model: bool) -> anyhow:
     let locale = SenatedConfig::load(config)
         .map(|c| c.server.locale)
         .unwrap_or_default();
-    let report = senate_bridge::doctor::Report::new(checks);
+    let report = senate_machine::doctor::Report::new(checks);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -312,7 +312,7 @@ fn load_secretary(
                 Some(home) => Paths::new(home),
                 None => Paths::from_env()?,
             };
-            let data_dir = paths.hosted(senate_bridge::paths::HOSTED_KEY).join("data");
+            let data_dir = paths.hosted(senate_machine::paths::HOSTED_KEY).join("data");
             senated::config::load_secretary_home(paths.home(), &data_dir)?
         }
     })

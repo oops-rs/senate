@@ -14,9 +14,9 @@ use std::time::Duration;
 use senate_app_core::{
     AppCore, AppState, ApprovalDecision, ApprovalRequest, CoreError, CoreListener, HostedSession,
 };
-use senate_bridge::approvals::Decision;
-use senate_bridge::ipc::Request;
 use senate_core::Seq;
+use senate_machine::approvals::Decision;
+use senate_machine::ipc::Request;
 
 use common::{FakeDaemon, setup};
 
@@ -383,7 +383,7 @@ async fn snapshots_and_actions_through_the_facade() {
 /// another test may change them meanwhile, which is the one push allowed.)
 #[tokio::test]
 async fn a_state_the_listener_already_has_is_not_pushed_again() {
-    use senate_bridge::ipc::WatchEvent;
+    use senate_machine::ipc::WatchEvent;
     use std::sync::atomic::Ordering;
 
     let (dir, socket, world) = setup();
@@ -787,7 +787,7 @@ async fn sessions_by_committee_their_timelines_and_the_composer() {
         vec![senate_core::Address::senator(&common::path("claude"))]
     );
     assert_eq!(body, "Ship it.");
-    assert_eq!(kind, senate_bridge::ipc::SayKind::Note);
+    assert_eq!(kind, senate_machine::ipc::SayKind::Note);
     assert!(
         matches!(
             core.say("scratch-1".into(), "hi".into()).await,
@@ -875,7 +875,7 @@ async fn the_default_secretary_is_read_then_ensured_and_a_stopped_one_refused() 
     // Stopped on purpose: refused, with the daemon's words.
     common::seat_secretary(
         &mut world.lock().unwrap(),
-        senate_bridge::ipc::DefaultSecretaryState::Stopped,
+        senate_machine::ipc::DefaultSecretaryState::Stopped,
     );
     match core.ensure_secretary(false).await {
         Err(e) => assert!(

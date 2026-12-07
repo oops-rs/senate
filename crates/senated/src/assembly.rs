@@ -474,7 +474,7 @@ impl Assembly {
                 .get(&owner)
                 .cloned()
                 .ok_or_else(|| AssemblyError::Managed("missing seat transport".into()))?;
-            let api = senate_bridge::client::ApiClient::with_local_transport(
+            let api = senate_machine::client::ApiClient::with_local_transport(
                 &running.base_url(),
                 Arc::new(move |request| {
                     let transport = transport.clone();

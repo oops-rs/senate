@@ -5,8 +5,8 @@
 
 use std::time::SystemTime;
 
-use senate_bridge::ipc::{DeskItemDetail, DeskOutcome, ThreadReply};
 use senate_core::{Address, Event, Locale, Name};
+use senate_machine::ipc::{DeskItemDetail, DeskOutcome, ThreadReply};
 
 use crate::state::{ArtifactItem, ConferenceSummaryView, conference_summary_view};
 use crate::text;
@@ -128,9 +128,9 @@ pub enum DeskAction {
     Close,
 }
 
-impl From<senate_bridge::ipc::DeskAction> for DeskAction {
-    fn from(action: senate_bridge::ipc::DeskAction) -> Self {
-        use senate_bridge::ipc::DeskAction as A;
+impl From<senate_machine::ipc::DeskAction> for DeskAction {
+    fn from(action: senate_machine::ipc::DeskAction) -> Self {
+        use senate_machine::ipc::DeskAction as A;
         match action {
             A::Forward => Self::Forward,
             A::ForwardAndAuthorize => Self::ForwardAndAuthorize,
@@ -161,7 +161,7 @@ pub enum DeskChoice {
     },
 }
 
-impl From<DeskChoice> for senate_bridge::ipc::DeskDecision {
+impl From<DeskChoice> for senate_machine::ipc::DeskDecision {
     fn from(choice: DeskChoice) -> Self {
         match choice {
             DeskChoice::Forward => Self::Forward,

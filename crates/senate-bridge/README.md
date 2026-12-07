@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/senate-bridge.svg)](https://crates.io/crates/senate-bridge) [![docs.rs](https://img.shields.io/docsrs/senate-bridge)](https://docs.rs/senate-bridge)
 
-The developer machine's side of Senate: a person's coding-agent sessions joined to committee logs, and the `senate` command.
+The `senate` command: a person's coding-agent sessions joined to committee logs. The machine side it drives (the daemon, IPC, MCP tools and hooks) is [`senate-machine`](https://crates.io/crates/senate-machine).
 
 ## Install the command
 

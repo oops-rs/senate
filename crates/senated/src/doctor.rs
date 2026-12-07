@@ -7,8 +7,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use senate_bridge::doctor::Check;
 use senate_core::Locale;
+use senate_machine::doctor::Check;
 use senate_speaker::{ModelReport, ModelVerdict};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -268,7 +268,7 @@ fn gateway_checks(config: &SenatedConfig, running: bool, l: Locale) -> Vec<Check
             use std::os::unix::fs::FileTypeExt;
             std::fs::metadata(socket).is_ok_and(|m| m.file_type().is_socket())
         };
-        // A pipe's listener marks its path with a file (senate_bridge::local).
+        // A pipe's listener marks its path with a file (senate_machine::local).
         #[cfg(windows)]
         let listening = std::fs::metadata(socket).is_ok_and(|m| m.is_file());
         checks.push(if listening {
@@ -384,7 +384,7 @@ fn parked_check(status: &GatewayStatus, l: Locale) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use senate_bridge::doctor::Status;
+    use senate_machine::doctor::Status;
 
     #[test]
     fn model_verdict_and_deadline_determine_severity_and_fix() {

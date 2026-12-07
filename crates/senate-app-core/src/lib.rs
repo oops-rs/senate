@@ -94,7 +94,7 @@ pub use tree::{DEFAULT_SECRETARY_COMMITTEE, SessionGroup, SessionLine, SessionSt
 
 uniffi::setup_scaffolding!();
 
-pub use senate_bridge::ipc::AttentionTier;
+pub use senate_machine::ipc::AttentionTier;
 
 #[uniffi::remote(Enum)]
 pub enum AttentionTier {

@@ -1,0 +1,47 @@
+[package]
+name = "senate-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The foundation every client of a Senate developer machine shares: where its files live (`paths`), the local transport to its daemon (`local`: a Unix socket, a named pipe on Windows), and the HTTP and SSE client of a Senate server (`client`)."
+
+[dependencies]
+senate-core = { workspace = true }
+# `client::ApiClient` is the seat driver's `SenateApi`.
+senate-a2a = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "sync", "io-util"] }
+futures = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+dirs = { workspace = true }
+
+# The named pipe's name and the Windows security layer (`win`).
+[target.'cfg(windows)'.dependencies]
+sha2 = { workspace = true }
+hex = { workspace = true }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs"] }
+
+[lints]
+workspace = true

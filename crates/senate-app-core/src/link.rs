@@ -19,16 +19,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use senate_bridge::approvals::Approval;
-use senate_bridge::ipc::{
+use senate_core::alias::KnownAliases;
+use senate_core::{CommitteeId, Locale, SenatorName};
+use senate_machine::approvals::Approval;
+use senate_machine::ipc::{
     self, ActivityBatch, ApprovalsReply, ApproveReply, ClientError, DocketReply, InboxReply,
     MAX_LINE, Posted, Reply, Request, SessionRow, SessionSelector, SessionsReply, TimelineUpdate,
     WatchEvent,
 };
-use senate_bridge::local::Stream as UnixStream;
-use senate_bridge::remote::{self, AppStream, Credentials};
-use senate_core::alias::KnownAliases;
-use senate_core::{CommitteeId, Locale, SenatorName};
+use senate_machine::local::Stream as UnixStream;
+use senate_machine::remote::{self, AppStream, Credentials};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -49,10 +49,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Ops that append to the server's log through the daemon.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A pause: the daemon's own wait for the checkpoint, and a margin.
-const PAUSE_TIMEOUT: Duration = Duration::from_secs(senate_bridge::ipc::PAUSE_TIMEOUT_SECS + 15);
+const PAUSE_TIMEOUT: Duration = Duration::from_secs(senate_machine::ipc::PAUSE_TIMEOUT_SECS + 15);
 /// Ensuring the default secretary may start it: as long as a spawn.
 const SPAWN_TIMEOUT: Duration =
-    Duration::from_secs(senate_bridge::host::REQUEST_TIMEOUT.as_secs() + 15);
+    Duration::from_secs(senate_machine::host::REQUEST_TIMEOUT.as_secs() + 15);
 
 tokio::task_local! {
     /// The person verified themselves on this device (Face ID, Touch ID)
@@ -188,7 +188,7 @@ impl Link {
             Request::EnsureSecretary | Request::Spawn { .. } => SPAWN_TIMEOUT,
             _ => READ_TIMEOUT,
         };
-        if senate_bridge::app_confirmation::required(request) {
+        if senate_machine::app_confirmation::required(request) {
             timeout += Duration::from_secs(65);
         }
         match self {
@@ -955,7 +955,7 @@ impl<S: Sink> Driver<S> {
     pub(crate) async fn refresh_status(&self) {
         if let Ok(reply) = self
             .link
-            .call::<senate_bridge::ipc::StatusReply>(&Request::Status)
+            .call::<senate_machine::ipc::StatusReply>(&Request::Status)
             .await
         {
             self.model().status = Some(reply);

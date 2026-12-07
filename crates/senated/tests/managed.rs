@@ -122,7 +122,7 @@ reconnect_backoff_secs = 1
         .await
         .unwrap();
     let api =
-        senate_bridge::client::ApiClient::new(&baseline.base_url(), "fixture-senate").unwrap();
+        senate_machine::client::ApiClient::new(&baseline.base_url(), "fixture-senate").unwrap();
     assert!(api.me().await.unwrap().managed_senators.is_empty());
     baseline.shutdown().await.unwrap();
     assert_eq!(discoveries.load(Ordering::SeqCst), 0);
@@ -134,7 +134,7 @@ reconnect_backoff_secs = 1
         .start()
         .await
         .unwrap();
-    let api = senate_bridge::client::ApiClient::new(&server.base_url(), "fixture-senate").unwrap();
+    let api = senate_machine::client::ApiClient::new(&server.base_url(), "fixture-senate").unwrap();
     until(async || {
         api.me()
             .await
@@ -197,7 +197,7 @@ reconnect_backoff_secs = 1
         .start()
         .await
         .unwrap();
-    let api = senate_bridge::client::ApiClient::new(&server.base_url(), "fixture-senate").unwrap();
+    let api = senate_machine::client::ApiClient::new(&server.base_url(), "fixture-senate").unwrap();
     until(async || {
         api.me()
             .await
@@ -223,7 +223,7 @@ reconnect_backoff_secs = 1
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn machine_restarts_acp_and_reaps_the_process_on_shutdown() {
-    use senate_bridge::{Paths, daemon::Timing, status};
+    use senate_machine::{Paths, daemon::Timing, status};
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let paths = Paths::new(dir.path());
     std::fs::write(dir.path().join("agent.sh"), r#"
@@ -327,9 +327,9 @@ enabled = false
     machine.shutdown().await;
     let descendants = std::fs::read_to_string(dir.path().join("descendants")).unwrap();
     for pid in descendants.lines().map(|s| s.parse().unwrap()) {
-        until(async || !senate_bridge::session::pid_alive(pid)).await;
+        until(async || !senate_machine::session::pid_alive(pid)).await;
     }
     for pid in pids {
-        assert!(!senate_bridge::session::pid_alive(pid));
+        assert!(!senate_machine::session::pid_alive(pid));
     }
 }

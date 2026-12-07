@@ -1,12 +1,12 @@
 //! The chat gateway's endpoint on Windows: a named pipe through
-//! [`senate_bridge::local`], owner-only and refusing a second holder of
+//! [`senate_machine::local`], owner-only and refusing a second holder of
 //! its name, so the Unix version's directory and stale-socket checks have
 //! nothing left to guard. The listener removes its marker when dropped.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use senate_bridge::local::Listener as UnixListener;
+use senate_machine::local::Listener as UnixListener;
 
 pub(super) struct BoundSocket {
     pub(super) listener: UnixListener,

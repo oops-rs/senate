@@ -16,8 +16,8 @@ use senate_app_core::{
     AppCore, AppState, ApprovalDecision, ApprovalRequest, CoreError, CoreListener, HostedSession,
     RemoteConfig,
 };
-use senate_bridge::ipc::Request;
-use senate_bridge::remote::{Scopes, fake};
+use senate_machine::ipc::Request;
+use senate_machine::remote::{Scopes, fake};
 
 use common::{FakeDaemon, setup};
 

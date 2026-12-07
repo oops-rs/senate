@@ -20,17 +20,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
-use senate_bridge::approvals::{Approval, Decision};
-use senate_bridge::ipc::{
-    ApprovalsReply, ClientError, DocketReply, InboxReply, Request, SessionRow, SessionSelector,
-    SessionsReply, StatusReply, WatchEvent,
-};
-use senate_bridge::session::{Runtime, Session, SessionState};
 use senate_core::alias::AliasName;
 use senate_core::{
     CommissionBucket, CommitteeId, Directed, Locale, SenatorName, Seq, SpeakerSeat, StatusPayload,
     StatusState, ThreadSummary,
 };
+use senate_machine::approvals::{Approval, Decision};
+use senate_machine::ipc::{
+    ApprovalsReply, ClientError, DocketReply, InboxReply, Request, SessionRow, SessionSelector,
+    SessionsReply, StatusReply, WatchEvent,
+};
+use senate_machine::session::{Runtime, Session, SessionState};
 
 use crate::text;
 
@@ -201,7 +201,7 @@ pub struct Model {
     /// since connecting.
     pub sessions: Option<SessionsReply>,
     pub last_error: Option<Failure>,
-    pub roster: Vec<senate_bridge::ipc::RosterCommittee>,
+    pub roster: Vec<senate_machine::ipc::RosterCommittee>,
     pub conferences: Vec<senate_core::ConferenceSummary>,
     /// Approvals already notified about, so a reconnect does not repeat them.
     notified: BTreeSet<String>,
@@ -334,7 +334,7 @@ impl Model {
             } => {
                 // Named as everywhere in the app: never a bracketed id.
                 let names = crate::names::current();
-                let body = senate_bridge::person::notification_line(
+                let body = senate_machine::person::notification_line(
                     &news.from,
                     news.on_behalf_of.as_ref(),
                     &news.kind,
@@ -745,7 +745,7 @@ impl Action {
                 seen,
             } => Request::Seen {
                 committee,
-                marks: vec![senate_bridge::ipc::ThreadSeen { thread, seen }],
+                marks: vec![senate_machine::ipc::ThreadSeen { thread, seen }],
             },
             Action::Approvals => Request::Approvals,
             Action::Docket => Request::Docket {
@@ -787,9 +787,9 @@ impl Action {
                     session,
                     committee: Some(committee),
                     kind: if question {
-                        senate_bridge::ipc::SayKind::Question
+                        senate_machine::ipc::SayKind::Question
                     } else {
-                        senate_bridge::ipc::SayKind::Note
+                        senate_machine::ipc::SayKind::Note
                     },
                     to: vec![senate_core::Address::senator(&to)],
                     at: None,
@@ -939,9 +939,9 @@ fn applescript_escape(s: &str) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use senate_bridge::approvals::ResolvedBy;
-    use senate_bridge::ipc::{CommitteeStatus, StreamState};
     use senate_core::{Address, Kind, Name};
+    use senate_machine::approvals::ResolvedBy;
+    use senate_machine::ipc::{CommitteeStatus, StreamState};
 
     fn committee(c: &str) -> CommitteeId {
         CommitteeId::new(c).unwrap()
@@ -1003,7 +1003,7 @@ mod tests {
         use crate::state::{speaker_is_person, speaker_mention};
         let mut s = status(&[]);
         s.speaker = Some(SpeakerSeat::Senator(path("claude-bd42dec6")));
-        s.roles = Some(senate_bridge::ipc::RolesReply {
+        s.roles = Some(senate_machine::ipc::RolesReply {
             office: Some(senate_core::Office {
                 speaker: senate_core::SenatorId::of("/senate".parse().unwrap(), path("alice")),
                 kind: senate_core::SenatorKind::Person,
@@ -1016,7 +1016,7 @@ mod tests {
         assert_eq!(speaker_mention(&s).as_deref(), Some("[senator::alice]"));
         assert!(speaker_is_person(&s));
         // An agent Speaker of this Senate: itself, not the person.
-        s.roles = Some(senate_bridge::ipc::RolesReply {
+        s.roles = Some(senate_machine::ipc::RolesReply {
             office: Some(senate_core::Office {
                 speaker: senate_core::SenatorId::here(path("claude")),
                 kind: senate_core::SenatorKind::Agent,
@@ -1295,7 +1295,7 @@ mod tests {
         assert_eq!(m.unread_threads(), 2);
         assert_eq!(m.pending_threads(), 2);
         // The person reads thread 3: only the later one is left.
-        reply.seen = vec![senate_bridge::ipc::ThreadSeen {
+        reply.seen = vec![senate_machine::ipc::ThreadSeen {
             thread: Seq(3),
             seen: Seq(4),
         }];
@@ -1330,7 +1330,7 @@ mod tests {
         m.set_inbox(reply.clone());
         let w = m.waiting();
         assert!(w[0].escalated && w[0].unread.as_ref().unwrap().escalated);
-        reply.seen = vec![senate_bridge::ipc::ThreadSeen {
+        reply.seen = vec![senate_machine::ipc::ThreadSeen {
             thread: Seq(3),
             seen: Seq(9),
         }];
@@ -1398,7 +1398,7 @@ mod tests {
         t.updated = Seq(6);
         let mut reply = inbox("claude", "a", &[]);
         reply.threads = vec![t];
-        reply.seen = vec![senate_bridge::ipc::ThreadSeen {
+        reply.seen = vec![senate_machine::ipc::ThreadSeen {
             thread: Seq(3),
             seen: Seq(4),
         }];
@@ -1423,7 +1423,7 @@ mod tests {
         assert!(matches!(
             r,
             Request::Seen { committee: c, marks } if c == committee("a")
-                && marks == vec![senate_bridge::ipc::ThreadSeen { thread: Seq(3), seen: Seq(9) }]
+                && marks == vec![senate_machine::ipc::ThreadSeen { thread: Seq(3), seen: Seq(9) }]
         ));
     }
 
@@ -1478,7 +1478,7 @@ mod tests {
         let approval = |id: &str| Approval {
             id: id.into(),
             session_id: "thr".into(),
-            kind: senate_bridge::approvals::ApprovalKind::Command,
+            kind: senate_machine::approvals::ApprovalKind::Command,
             method: "m".into(),
             summary: "run: cargo test".into(),
             command: None,
@@ -1559,7 +1559,7 @@ mod tests {
         dst.threads[3].answered = true;
         dst.threads[3].answer_seq = Some(Seq(26));
         dst.threads[3].updated = Seq(26);
-        dst.seen.push(senate_bridge::ipc::ThreadSeen {
+        dst.seen.push(senate_machine::ipc::ThreadSeen {
             thread: Seq(23),
             seen: Seq(26),
         });
@@ -1744,7 +1744,7 @@ mod tests {
         .into_event(Seq(11), Utc::now());
 
         let view = crate::reads::thread_view(
-            senate_bridge::ipc::ThreadReply {
+            senate_machine::ipc::ThreadReply {
                 committee: c.clone(),
                 root: Seq(10),
                 events: vec![req, st_ev],

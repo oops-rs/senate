@@ -4,7 +4,7 @@
 //! an `id:` selector names, and which ended session an Observe History link
 //! means). A link only says where to look; nothing here acts.
 
-use senate_bridge::ipc::Request;
+use senate_machine::ipc::Request;
 use senate_observe::AdminRequest;
 use senate_observe_protocol::link::{AppLink, Target};
 use serde::Deserialize;
