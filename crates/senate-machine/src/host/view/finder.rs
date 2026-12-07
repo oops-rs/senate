@@ -17,7 +17,7 @@
 
 use super::super::scroll::{self, Mouse};
 use super::super::terminal::split_input;
-use super::{Frame, Rect, erase, fit, paint_width};
+use super::{Frame, Rect, Widths, erase, fit_with};
 
 // ----- matching --------------------------------------------------------------
 
@@ -445,13 +445,24 @@ pub(super) fn centred(rows: u16, cols: u16, height: u16, most_width: u16) -> Rec
 
 const PLAIN: &str = "\x1b[0m";
 const PLAIN_MATCH: &str = "\x1b[0;1;4m";
+const DIM_PLAIN: &str = "\x1b[0;2m";
+const DIM_MATCH: &str = "\x1b[0;1;2;4m";
 const CHOSEN: &str = "\x1b[0;7m";
 const CHOSEN_MATCH: &str = "\x1b[0;1;4;7m";
-const HEADER: &str = "\x1b[0;1;7m";
+
+/// Maximum number of result rows shown in the floating finder modal.
+const MAX_LIST_ROWS: usize = 14;
 
 /// `text` cut or padded to `width` columns, the characters at `positions`
 /// in `marked`, the rest in `plain`.
-fn fit_marked(text: &str, positions: &[usize], width: usize, plain: &str, marked: &str) -> String {
+fn fit_marked(
+    text: &str,
+    positions: &[usize],
+    width: usize,
+    plain: &str,
+    marked: &str,
+    widths: Widths,
+) -> String {
     let mut out = String::from(plain);
     let mut used = 0;
     let mut on = false;
@@ -459,7 +470,7 @@ fn fit_marked(text: &str, positions: &[usize], width: usize, plain: &str, marked
         if ch.is_control() {
             continue;
         }
-        let w = paint_width(ch.encode_utf8(&mut [0; 4]));
+        let w = widths.of(ch.encode_utf8(&mut [0; 4]));
         if used + w > width || (w == 0 && used == 0) {
             break;
         }
@@ -478,83 +489,123 @@ fn fit_marked(text: &str, positions: &[usize], width: usize, plain: &str, marked
     out
 }
 
-/// The rows the finder takes for `lines` lines: its header, the query,
-/// then the list.
+/// The rows the finder takes for `lines` lines: top border, query, divider,
+/// up to [`MAX_LIST_ROWS`] result rows, and bottom border.
 pub(super) fn height(lines: usize) -> u16 {
-    u16::try_from(lines.max(1))
-        .unwrap_or(u16::MAX)
-        .saturating_add(2)
+    let list = lines.clamp(1, MAX_LIST_ROWS);
+    u16::try_from(list).unwrap_or(u16::MAX).saturating_add(4)
 }
 
-/// Paint the finder over `area`: a header with how many lines match, the
-/// query, then the matching lines with the chosen one shown inverted and
-/// the matched characters bold and underlined. Returns where the cursor
-/// stands, at the end of the query.
+/// Paint the finder over `area`: a rounded box border with header & count,
+/// query line, divider, then the matching lines (dimming stopped/paused rows)
+/// with the chosen one inverted and matched characters bold and underlined.
+/// Returns where the cursor stands, at the end of the query.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     frame: &mut Frame,
     area: Rect,
     finder: &Finder,
     found: &[(usize, Match)],
     titles: &[&str],
+    dimmed: &[bool],
     locale: senate_core::Locale,
+    widths: Widths,
 ) -> Option<(u16, u16)> {
-    let width = usize::from(area.cols);
-    let mut lines: Vec<String> = Vec::new();
-    let count = format!("{}/{} ", found.len(), titles.len());
-    let header = locale.pick(" 查找会话或委员会", " Find a session or committee");
-    let room = width.saturating_sub(paint_width_str(&count));
-    lines.push(format!(
-        "{HEADER}{}{}",
-        fit(header, room),
-        fit(&count, width - room)
-    ));
-    // The query, its end kept in view.
-    let prompt = "> ";
-    let room = width.saturating_sub(prompt.len() + 1);
+    let total = usize::from(area.cols);
+    if total < 4 || area.rows < 4 {
+        return None;
+    }
+    let inner = total - 2; // space between left `│` and right `│`
+    let rule_w = widths.of("─").max(1);
+    let make_rule = |cols: usize| -> String {
+        format!("{}{}", "─".repeat(cols / rule_w), " ".repeat(cols % rule_w))
+    };
+
+    let mut lines: Vec<String> = Vec::with_capacity(usize::from(area.rows));
+
+    // Row 0: ╭─ Find a session or committee ─────── 154/154 ─╮
+    let header = locale.pick(" 查找会话或委员会 ", " Find a session or committee ");
+    let count = format!(" {}/{} ", found.len(), titles.len());
+    let count_w = widths.of(&count);
+    let show_count = inner > count_w + rule_w * 3 + 4;
+    let title_budget = if show_count {
+        inner.saturating_sub(rule_w * 2 + count_w + 1)
+    } else {
+        inner.saturating_sub(rule_w + 1)
+    };
+    let header_fit = fit_with(header, title_budget, widths);
+    let header_trimmed = header_fit.trim_end_matches(' ');
+    let header_w = widths.of(header_trimmed);
+    if show_count {
+        let mid_cols = inner.saturating_sub(rule_w * 2 + header_w + count_w);
+        lines.push(format!(
+            "\x1b[0;2m╭─\x1b[0;1m{header_trimmed}\x1b[0;2m{}{count}─╮\x1b[0m",
+            make_rule(mid_cols)
+        ));
+    } else {
+        let right_cols = inner.saturating_sub(rule_w + header_w);
+        lines.push(format!(
+            "\x1b[0;2m╭─\x1b[0;1m{header_trimmed}\x1b[0;2m{}╮\x1b[0m",
+            make_rule(right_cols)
+        ));
+    }
+
+    // Row 1: │ > <query>                                     │
+    let prompt = " > ";
+    let prompt_w = widths.of(prompt);
+    let room = inner.saturating_sub(prompt_w + 1);
     let mut shown: Vec<char> = finder.query.chars().collect();
-    while paint_width_str(&shown.iter().collect::<String>()) > room && !shown.is_empty() {
+    while widths.of(&shown.iter().collect::<String>()) > room && !shown.is_empty() {
         shown.remove(0);
     }
     let shown: String = shown.into_iter().collect();
-    let query_cols = prompt.len() + paint_width_str(&shown);
-    lines.push(format!(
-        "{PLAIN}{}",
-        fit(&format!("{prompt}{shown}"), width)
-    ));
-    let list = usize::from(area.rows.saturating_sub(2));
+    let query_cols = prompt_w + widths.of(&shown);
+    let query_line = fit_with(&format!("{prompt}{shown}"), inner, widths);
+    lines.push(format!("\x1b[0;2m│\x1b[0m{query_line}\x1b[0;2m│\x1b[0m"));
+
+    // Row 2: ├───────────────────────────────────────────────┤
+    lines.push(format!("\x1b[0;2m├{}┤\x1b[0m", make_rule(inner)));
+
+    // Rows 3..(rows - 1): result list
+    let list = usize::from(area.rows.saturating_sub(4));
     let selected = finder.selected.min(found.len().saturating_sub(1));
     let first = (selected + 1).saturating_sub(list);
     for line in 0..list {
-        let text = match found.get(first + line) {
+        let body = match found.get(first + line) {
             Some((tile, matched)) => {
                 let chosen = first + line == selected;
-                let (plain, marked) = if chosen {
-                    (CHOSEN, CHOSEN_MATCH)
-                } else {
-                    (PLAIN, PLAIN_MATCH)
+                let is_dim = dimmed.get(*tile).copied().unwrap_or(false);
+                let (plain, marked) = match (chosen, is_dim) {
+                    (true, _) => (CHOSEN, CHOSEN_MATCH),
+                    (false, true) => (DIM_PLAIN, DIM_MATCH),
+                    (false, false) => (PLAIN, PLAIN_MATCH),
                 };
-                let mark = if chosen { "▸ " } else { "  " };
-                // The marker takes two columns: the matched positions
-                // shift with it.
-                let positions: Vec<usize> = matched.positions.iter().map(|p| p + 2).collect();
+                let mark = if chosen { " ▸ " } else { "   " };
+                // The 3-char marker shifts matched positions by 3.
+                let positions: Vec<usize> = matched.positions.iter().map(|p| p + 3).collect();
                 fit_marked(
                     &format!("{mark}{}", titles[*tile]),
                     &positions,
-                    width,
+                    inner,
                     plain,
                     marked,
+                    widths,
                 )
             }
             None if line == 0 && found.is_empty() => {
                 format!(
                     "\x1b[0;2m{}",
-                    fit(locale.pick("  无匹配", "  no matches"), width)
+                    fit_with(locale.pick("   无匹配", "   no matches"), inner, widths)
                 )
             }
-            None => format!("{PLAIN}{}", fit("", width)),
+            None => format!("{PLAIN}{}", " ".repeat(inner)),
         };
-        lines.push(text);
+        lines.push(format!("\x1b[0;2m│\x1b[0m{body}\x1b[0;2m│\x1b[0m"));
     }
+
+    // Bottom border: ╰───────────────────────────────────────────────╯
+    lines.push(format!("\x1b[0;2m╰{}╯\x1b[0m", make_rule(inner)));
+
     for (row, text) in (area.row..area.row + area.rows).zip(lines) {
         let out = frame.region(row, area.col);
         out.push_str(PLAIN);
@@ -562,18 +613,12 @@ pub(super) fn paint(
         out.push_str(&text);
         out.push_str(PLAIN);
     }
-    (area.rows >= 2 && query_cols < width).then(|| {
+    (area.rows >= 4 && query_cols < inner).then(|| {
         (
             area.row + 1,
-            area.col + u16::try_from(query_cols).unwrap_or(area.cols),
+            area.col + 1 + u16::try_from(query_cols).unwrap_or(area.cols),
         )
     })
-}
-
-fn paint_width_str(text: &str) -> usize {
-    text.chars()
-        .map(|c| paint_width(c.encode_utf8(&mut [0; 4])))
-        .sum()
 }
 
 /// What `?` shows.
@@ -633,27 +678,75 @@ const HELP: &[(&str, &str, &str)] = &[
     ("Esc, Ctrl-C", "关闭", "close"),
 ];
 
-/// Paint the help over `area`.
-pub(super) fn paint_help(frame: &mut Frame, area: Rect, locale: senate_core::Locale) {
-    let width = usize::from(area.cols);
-    let keys = HELP
+/// Paint the help over `area`, framed with a rounded box border and aligned
+/// using the terminal's measured glyph `widths`.
+pub(super) fn paint_help(
+    frame: &mut Frame,
+    area: Rect,
+    locale: senate_core::Locale,
+    widths: Widths,
+) {
+    let total = usize::from(area.cols);
+    if total < 4 || area.rows < 3 {
+        return;
+    }
+    let inner = total - 2; // space between left `│` and right `│`
+    let key_col = HELP
         .iter()
-        .map(|(key, _, _)| paint_width_str(key))
+        .filter(|(key, _, _)| !key.is_empty())
+        .map(|(key, _, _)| widths.of(key))
         .max()
         .unwrap_or(0)
-        .min(width / 2);
-    let mut lines = vec![format!(
-        "{HEADER}{}",
-        fit(
-            locale.pick(" 按键 · 任意键关闭", " Keys · any key closes"),
-            width
-        )
-    )];
+        .min(inner / 2);
+
+    let title = locale.pick(" 按键 · 任意键关闭 ", " Keys · any key closes ");
+    let rule_w = widths.of("─").max(1);
+    let title_fit = fit_with(title, inner.saturating_sub(rule_w + 1), widths);
+    let title_trimmed = title_fit.trim_end_matches(' ');
+    let title_w = widths.of(title_trimmed);
+    let right_rule_cols = inner.saturating_sub(rule_w + title_w);
+    let top_rule = format!(
+        "{}{}",
+        "─".repeat(right_rule_cols / rule_w),
+        " ".repeat(right_rule_cols % rule_w)
+    );
+    let bottom_rule = format!(
+        "{}{}",
+        "─".repeat(inner / rule_w),
+        " ".repeat(inner % rule_w)
+    );
+
+    let mut lines: Vec<String> = Vec::with_capacity(usize::from(help_height()));
+    // Top border: ╭─ Keys · any key closes ──────╮
+    lines.push(format!(
+        "\x1b[0;2m╭─\x1b[0;1m{title_trimmed}\x1b[0;2m{top_rule}╮\x1b[0m",
+    ));
+    let blank_row = format!("\x1b[0;2m│\x1b[0m{}\x1b[0;2m│\x1b[0m", " ".repeat(inner));
+    lines.push(blank_row.clone());
+
     for (key, zh, en) in HELP {
         let does = locale.pick(zh, en);
-        let key = fit(key, keys);
-        lines.push(format!("{PLAIN}{}", fit(&format!(" {key}  {does}"), width)));
+        if key.is_empty() {
+            // Section subheader (e.g. Finder / 查找器)
+            lines.push(blank_row.clone());
+            let label = fit_with(&format!("  {does}"), inner, widths);
+            lines.push(format!("\x1b[0;2m│\x1b[0;2;1m{label}\x1b[0;2m│\x1b[0m"));
+            continue;
+        }
+        // Layout inside `│ ... │`: "  " + key(key_col) + "   " + desc
+        let pad_left = 2;
+        let gap = 3;
+        let key_str = fit_with(key, key_col, widths);
+        let desc_budget = inner.saturating_sub(pad_left + key_col + gap);
+        let desc_str = fit_with(does, desc_budget, widths);
+        lines.push(format!(
+            "\x1b[0;2m│\x1b[0m  \x1b[0;1m{key_str}\x1b[0m   {desc_str}\x1b[0;2m│\x1b[0m"
+        ));
     }
+
+    lines.push(blank_row);
+    lines.push(format!("\x1b[0;2m╰{bottom_rule}╯\x1b[0m"));
+
     for (line, text) in lines.into_iter().take(usize::from(area.rows)).enumerate() {
         let out = frame.region(area.row + u16::try_from(line).unwrap_or(0), area.col);
         out.push_str(PLAIN);
@@ -663,9 +756,11 @@ pub(super) fn paint_help(frame: &mut Frame, area: Rect, locale: senate_core::Loc
     }
 }
 
-/// The rows the help takes.
+/// The rows the help takes (top/bottom border + top/bottom padding + blank
+/// separator above each section subheader).
 pub(super) fn help_height() -> u16 {
-    u16::try_from(HELP.len() + 1).unwrap_or(u16::MAX)
+    let sections = HELP.iter().filter(|(k, _, _)| k.is_empty()).count();
+    u16::try_from(HELP.len() + sections + 4).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]
@@ -723,7 +818,7 @@ mod tests {
     fn wide_characters_match_and_paint_by_their_width() {
         let m = fuzzy("审阅", "评审::审阅者 · claude").unwrap();
         assert_eq!(m.positions, [4, 5]);
-        let painted = fit_marked("审阅者 x", &[0], 5, PLAIN, PLAIN_MATCH);
+        let painted = fit_marked("审阅者 x", &[0], 5, PLAIN, PLAIN_MATCH, Widths::WIDEST);
         let shown = vt100_rows(&painted, 1, 10);
         assert_eq!(shown[0], "审阅 ", "a wide character cut in half is a blank");
     }

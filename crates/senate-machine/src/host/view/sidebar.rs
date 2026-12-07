@@ -285,96 +285,314 @@ impl Viewer {
         if width == 0 {
             return;
         }
+        let content_width = width - 1;
+        let cw = usize::from(content_width);
         let rows = self.sidebar.rows(&self.tiles);
         let pinned = rows
             .first()
             .copied()
             .filter(|r| self.tiles[r.index()].session.pinned);
+        let groups_map = self.sidebar.groups(&self.tiles);
         let groups = &rows[usize::from(pinned.is_some())..];
-        let room = usize::from(height.saturating_sub(3));
+        let visible_sessions = self
+            .tiles
+            .iter()
+            .filter(|t| self.sidebar.includes(&t.session))
+            .count();
+
+        let body_top: u16 = 5;
+        let room = usize::from(height.saturating_sub(body_top));
         let selected = groups
             .iter()
             .position(|&r| self.selected_row(r))
             .unwrap_or(0);
         let start = (selected + 1).saturating_sub(room);
+
         for row in 0..height {
-            let item = match row {
-                1 => pinned,
-                3.. => groups.get(start + usize::from(row - 3)).copied(),
-                _ => None,
-            };
-            let (text, style) = match item {
-                Some(item) => {
-                    let s = &self.tiles[item.index()].session;
-                    let text = match item {
-                        Item::Header(_) => format!(
-                            "{} {}",
-                            if self.sidebar.collapsed.contains(&s.committee) {
-                                "+"
-                            } else {
-                                "-"
-                            },
-                            if s.committee.is_empty() {
-                                self.locale.pick("未绑定", "Unbound")
-                            } else {
-                                &s.committee
-                            }
-                        ),
-                        Item::Session(_) => {
-                            let name = s.alias.rsplit("::").next().unwrap_or(&s.alias);
-                            let role = if s.chair {
-                                self.locale.pick(" 主席", " chair")
-                            } else if s.secretary && !s.pinned {
-                                self.locale.pick(" 秘书", " sec")
-                            } else {
-                                ""
-                            };
-                            let status = s.state.label(self.locale);
-                            let mark = match s.attention_tier {
-                                crate::ipc::AttentionTier::DoneUnread => "●",
-                                crate::ipc::AttentionTier::NeedsYou => "!",
-                                _ if s.approval.is_some() => "!",
-                                _ => " ",
-                            };
-                            let badges = format!("{status}{role}");
-                            let name_width =
-                                usize::from(width).saturating_sub(paint_width(&badges) + 4);
-                            format!(" {mark}{} {badges}", fit(name, name_width).trim_end())
-                        }
-                    };
-                    let style = match (
-                        self.selected_row(item),
-                        s.approval.is_some() && matches!(item, Item::Session(_)),
-                    ) {
-                        (true, true) => "\x1b[0;1;7;33m",
-                        (true, false) => "\x1b[0;7m",
-                        (false, true) => "\x1b[0;1;33m",
-                        _ => "\x1b[0m",
-                    };
-                    (text, style)
-                }
-                None => (
-                    match row {
-                        0 => self.locale.pick("秘书", "Secretary").into(),
-                        1 => self
-                            .locale
-                            .pick("  无托管会话", "  No hosted session")
-                            .into(),
-                        2 => format!("─ {}", self.locale.pick("委员会", "Committees")),
-                        _ => String::new(),
-                    },
-                    "\x1b[0;2m",
-                ),
-            };
-            let content_width = width - 1;
             let out = frame.region(row, 0);
-            out.push_str(style);
-            erase(out, content_width);
-            out.push_str(&fit_with(&text, usize::from(content_width), self.widths));
-            out.push_str("\x1b[0m");
+            match row {
+                0 => {
+                    let bar_style = if self.sidebar.focused {
+                        "\x1b[0;1;7m"
+                    } else {
+                        "\x1b[0;2;7m"
+                    };
+                    let right = if self.sidebar.all {
+                        format!("{} {visible_sessions}", self.locale.pick("全部", "all"))
+                    } else {
+                        visible_sessions.to_string()
+                    };
+                    out.push_str(bar_style);
+                    erase(out, content_width);
+                    paint_lr(out, " Senate", &right, cw, self.widths);
+                    out.push_str("\x1b[0m");
+                }
+                1 => {
+                    out.push_str("\x1b[0;2m");
+                    erase(out, content_width);
+                    out.push_str(&fit_with(
+                        self.locale.pick(" 秘书", " SECRETARY"),
+                        cw,
+                        self.widths,
+                    ));
+                    out.push_str("\x1b[0m");
+                }
+                2 => {
+                    if let Some(item) = pinned {
+                        self.paint_session_row(out, item, 2, content_width);
+                    } else {
+                        out.push_str("\x1b[0;2m");
+                        erase(out, content_width);
+                        out.push_str(&fit_with(
+                            self.locale.pick("   无托管会话", "   No hosted session"),
+                            cw,
+                            self.widths,
+                        ));
+                        out.push_str("\x1b[0m");
+                    }
+                }
+                3 => {
+                    out.push_str("\x1b[0m");
+                    erase(out, content_width);
+                }
+                4 => {
+                    out.push_str("\x1b[0;2m");
+                    erase(out, content_width);
+                    out.push_str(&fit_with(
+                        self.locale.pick(" 委员会", " COMMITTEES"),
+                        cw,
+                        self.widths,
+                    ));
+                    out.push_str("\x1b[0m");
+                }
+                _ => {
+                    if let Some(item) = groups.get(start + usize::from(row - body_top)).copied() {
+                        match item {
+                            Item::Header(_) => {
+                                let committee = &self.tiles[item.index()].session.committee;
+                                let count = groups_map.get(committee.as_str()).map_or(0, Vec::len);
+                                self.paint_header_row(out, item, count, content_width);
+                            }
+                            Item::Session(_) => {
+                                self.paint_session_row(out, item, 3, content_width);
+                            }
+                        }
+                    } else {
+                        out.push_str("\x1b[0m");
+                        erase(out, content_width);
+                    }
+                }
+            }
             let border = frame.region(row, content_width);
             border.push_str("\x1b[0;2m│\x1b[0m");
         }
+    }
+
+    fn paint_header_row(&self, out: &mut String, item: Item, count: usize, content_width: u16) {
+        let cw = usize::from(content_width);
+        let s = &self.tiles[item.index()].session;
+        let collapsed = self.sidebar.collapsed.contains(&s.committee);
+        let chevron = if collapsed { "▸" } else { "▾" };
+        let label = if s.committee.is_empty() {
+            self.locale.pick("未绑定", "Unbound")
+        } else {
+            &s.committee
+        };
+        let count_str = count.to_string();
+        let selected = self.selected_row(item);
+
+        let right_w = self.widths.of(&count_str);
+        // Layout: " " + chevron(1) + " " + label + gap(>=1) + count + " "
+        let prefix = format!(" {chevron} ");
+        let prefix_w = self.widths.of(&prefix);
+        let suffix_total = if cw > prefix_w + right_w + 3 {
+            right_w + 2 // gap(1) + count + right margin(1)
+        } else {
+            0
+        };
+        let name_budget = cw.saturating_sub(prefix_w + suffix_total);
+        let name = truncate_ellipsis(label, name_budget, self.widths);
+        let name_w = self.widths.of(&name);
+        let gap = if suffix_total > 0 {
+            cw.saturating_sub(prefix_w + name_w + right_w + 1)
+        } else {
+            cw.saturating_sub(prefix_w + name_w)
+        };
+
+        if selected {
+            let style = if self.sidebar.focused {
+                "\x1b[0;1;7m"
+            } else {
+                "\x1b[0;2;7m"
+            };
+            out.push_str(style);
+            erase(out, content_width);
+            out.push_str(&prefix);
+            out.push_str(&name);
+            out.extend(std::iter::repeat_n(' ', gap));
+            if suffix_total > 0 {
+                out.push_str(&count_str);
+                out.push(' ');
+            }
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str("\x1b[0m");
+            erase(out, content_width);
+            out.push_str("\x1b[0;2m");
+            out.push_str(&prefix);
+            out.push_str("\x1b[0;1m");
+            out.push_str(&name);
+            out.push_str("\x1b[0;2m");
+            out.extend(std::iter::repeat_n(' ', gap));
+            if suffix_total > 0 {
+                out.push_str(&count_str);
+                out.push(' ');
+            }
+            out.push_str("\x1b[0m");
+        }
+    }
+
+    fn paint_session_row(&self, out: &mut String, item: Item, indent: usize, content_width: u16) {
+        let cw = usize::from(content_width);
+        let idx = item.index();
+        let s = &self.tiles[idx].session;
+        let selected = self.selected_row(item);
+        let active = self.focus == idx;
+        let approval = s.approval.is_some();
+
+        let (glyph, glyph_color) = session_glyph(s);
+        let raw_name = s.alias.rsplit("::").next().unwrap_or(&s.alias);
+        let tag = session_tag(s, self.locale);
+
+        // Layout: indent + glyph(1) + " " + name + gap(>=1) + tag + " "
+        let glyph_w = self.widths.of(glyph);
+        let prefix_w = indent + glyph_w + 1;
+        let tag_w = self.widths.of(tag);
+        let show_tag = !tag.is_empty() && cw > prefix_w + tag_w + 4;
+        let right_reserve = if show_tag { tag_w + 2 } else { 1 };
+        let name_budget = cw.saturating_sub(prefix_w + right_reserve);
+        let name = truncate_ellipsis(raw_name, name_budget, self.widths);
+        let name_w = self.widths.of(&name);
+        let gap = if show_tag {
+            cw.saturating_sub(prefix_w + name_w + tag_w + 1)
+        } else {
+            cw.saturating_sub(prefix_w + name_w)
+        };
+
+        if selected {
+            let style = match (self.sidebar.focused, approval) {
+                (true, true) => "\x1b[0;1;7;33m",
+                (true, false) => "\x1b[0;7m",
+                (false, true) => "\x1b[0;2;7;33m",
+                (false, false) => "\x1b[0;2;7m",
+            };
+            out.push_str(style);
+            erase(out, content_width);
+            out.extend(std::iter::repeat_n(' ', indent));
+            out.push_str(glyph);
+            out.push(' ');
+            out.push_str(&name);
+            out.extend(std::iter::repeat_n(' ', gap));
+            if show_tag {
+                out.push_str(tag);
+                out.push(' ');
+            }
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str("\x1b[0m");
+            erase(out, content_width);
+            out.extend(std::iter::repeat_n(' ', indent));
+            out.push_str(glyph_color);
+            out.push_str(glyph);
+            let name_style = if approval {
+                "\x1b[0;1;33m"
+            } else if active {
+                "\x1b[0;1m"
+            } else if s.state.dim() {
+                "\x1b[0;2m"
+            } else {
+                "\x1b[0m"
+            };
+            out.push_str(name_style);
+            out.push(' ');
+            out.push_str(&name);
+            if show_tag {
+                out.push_str("\x1b[0;2m");
+                out.extend(std::iter::repeat_n(' ', gap));
+                out.push_str(tag);
+                out.push(' ');
+            } else {
+                out.push_str("\x1b[0m");
+                out.extend(std::iter::repeat_n(' ', gap));
+            }
+            out.push_str("\x1b[0m");
+        }
+    }
+}
+
+fn session_glyph(s: &Session) -> (&'static str, &'static str) {
+    if s.approval.is_some() || s.attention_tier == crate::ipc::AttentionTier::NeedsYou {
+        return ("!", "\x1b[0;1;33m");
+    }
+    if s.attention_tier == crate::ipc::AttentionTier::DoneUnread {
+        return ("●", "\x1b[0;1;36m");
+    }
+    match s.state {
+        State::Working => ("●", "\x1b[0;32m"),
+        State::Running => ("●", "\x1b[0;34m"),
+        State::Idle => ("○", "\x1b[0;2m"),
+        State::Paused => ("◌", "\x1b[0;2m"),
+        State::Stopped => ("·", "\x1b[0;2m"),
+    }
+}
+
+fn session_tag(s: &Session, locale: Locale) -> &'static str {
+    match s.state {
+        State::Stopped | State::Paused => s.state.label(locale),
+        _ if s.chair => locale.pick("主席", "chair"),
+        _ if s.secretary && !s.pinned => locale.pick("秘书", "sec"),
+        _ => "",
+    }
+}
+
+fn truncate_ellipsis(text: &str, max_width: usize, widths: Widths) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    if widths.of(&clean) <= max_width {
+        return clean;
+    }
+    if max_width == 1 {
+        return "…".into();
+    }
+    let target = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in clean.chars() {
+        let w = widths.of(ch.encode_utf8(&mut [0; 4]));
+        if used + w > target {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn paint_lr(out: &mut String, left: &str, right: &str, width: usize, widths: Widths) {
+    let rw = widths.of(right);
+    if width > rw + 3 {
+        let left_fit = truncate_ellipsis(left, width - rw - 2, widths);
+        let lw = widths.of(&left_fit);
+        let gap = width.saturating_sub(lw + rw + 1);
+        out.push_str(&left_fit);
+        out.extend(std::iter::repeat_n(' ', gap));
+        out.push_str(right);
+        out.push(' ');
+    } else {
+        out.push_str(&fit_with(left, width, widths));
     }
 }
 
@@ -456,10 +674,11 @@ mod tests {
         let mut v = viewer();
         assert_eq!(v.main_tiles(), [1, 2]);
         let grid = v.paint(30, 120);
-        assert!(grid.contains("Secretary") && grid.contains("desk stopped"));
-        assert!(grid.contains("peer working"));
+        assert!(grid.contains("SECRETARY") && grid.contains("desk") && grid.contains("stopped"));
+        assert!(grid.contains("peer") && grid.contains("●"));
         assert!(!grid.contains("attached"));
         assert!(!grid.contains("archived"));
+        assert!(!grid.contains("peer working"));
         assert_eq!(*v.tiles[1].fit.as_ref().unwrap().borrow(), Some((28, 43)));
         key(&mut v, b"j");
         v.paint(30, 120);
@@ -487,7 +706,7 @@ mod tests {
                 .any(|r| matches!(r, Item::Session(1)))
         );
         key(&mut v, b"b");
-        assert!(!v.paint(30, 120).contains("Secretary"));
+        assert!(!v.paint(30, 120).contains("SECRETARY"));
         assert_eq!(*v.tiles[1].fit.as_ref().unwrap().borrow(), Some((28, 59)));
         assert_eq!(Sidebar::default().width(70), 0);
         assert_eq!(Sidebar::default().width(120), 32);
@@ -497,6 +716,69 @@ mod tests {
             matches!(key(&mut v,b"\r"),Some(Left::Attach(s,_)) if s.pinned && s.state==State::Stopped)
         );
         assert!(matches!(key(&mut v,b"r"),Some(Left::Control(s,Action::Restore)) if s.pinned));
+    }
+
+    #[tokio::test]
+    async fn sidebar_layout_aligns_hierarchy_glyphs_and_right_tags() {
+        let mut v = Viewer::new(Mode::Grid, None);
+        v.list(vec![
+            Session {
+                pinned: true,
+                secretary: true,
+                chair: true,
+                ..row("secretary", "office", State::Running)
+            },
+            Session {
+                chair: true,
+                ..row(
+                    "commons-knowledge",
+                    "commons-remote-knowledge",
+                    State::Running,
+                )
+            },
+            Session {
+                chair: true,
+                ..row("release-maintainer", "ludo-ios-release", State::Idle)
+            },
+            Session {
+                chair: true,
+                ..row("main", "mobile-e2e", State::Working)
+            },
+            Session {
+                chair: true,
+                ..row("senate-main", "senate", State::Idle)
+            },
+        ]);
+        v.sidebar.collapsed.insert("senate".into());
+        v.initial(Some("mobile-e2e"));
+
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(16).unwrap(),
+            std::num::NonZeroU16::new(120).unwrap(),
+            0,
+        );
+        parser.process(v.paint(16, 120).as_bytes());
+        let screen = parser.screen();
+        let side = |r: u16| -> String {
+            (0..32)
+                .map(|c| {
+                    let s = screen.cell(r, c).map_or("", |cell| cell.contents());
+                    if s.is_empty() { " " } else { s }
+                })
+                .collect::<String>()
+        };
+        assert_eq!(side(0), " Senate                      5 │");
+        assert_eq!(side(1), " SECRETARY                     │");
+        assert_eq!(side(2), "  ● secretary           chair  │");
+        assert_eq!(side(3), "                               │");
+        assert_eq!(side(4), " COMMITTEES                    │");
+        assert_eq!(side(5), " ▾ commons-remote-knowledge  1 │");
+        assert_eq!(side(6), "   ● commons-knowledge  chair  │");
+        assert_eq!(side(7), " ▾ ludo-ios-release          1 │");
+        assert_eq!(side(8), "   ○ release-maintainer chair  │");
+        assert_eq!(side(9), " ▾ mobile-e2e                1 │");
+        assert_eq!(side(10), "   ● main               chair  │");
+        assert_eq!(side(11), " ▸ senate                    1 │");
     }
 
     #[tokio::test]

@@ -438,8 +438,7 @@ fn rect(slot: u16, on_page: u16, across: u16, down: u16, rows: u16, cols: u16) -
 
 // ----- painting --------------------------------------------------------------
 
-/// Budget for text the view writes itself (headers, notes, the finder):
-/// as wide as any terminal may draw it ([`Widths::WIDEST`]).
+#[cfg(test)]
 fn paint_width(text: &str) -> usize {
     Widths::WIDEST.of(text)
 }
@@ -1071,10 +1070,38 @@ impl Viewer {
         titles
     }
 
-    /// The tiles the finder's query matches, best first.
+    fn find_tier(&self, idx: usize) -> u8 {
+        match self.tiles.get(idx) {
+            Some(t) => match t.session.state {
+                State::Working => 0,
+                State::Running => 1,
+                State::Idle => 2,
+                State::Paused => 3,
+                State::Stopped => 4,
+            },
+            None => 2,
+        }
+    }
+
+    fn finder_dimmed(&self, total: usize) -> Vec<bool> {
+        (0..total)
+            .map(|i| self.tiles.get(i).is_some_and(|t| t.session.state.dim()))
+            .collect()
+    }
+
+    /// The tiles the finder's query matches, live sessions first then best match.
     fn found(&self) -> Vec<(usize, finder::Match)> {
         let query = self.finder.as_ref().map_or("", |f| f.query.as_str());
-        finder::rank(query, self.titles())
+        let mut ranked = finder::rank(query, self.titles());
+        if query.trim().is_empty() {
+            ranked.sort_by_key(|&(idx, _)| (self.find_tier(idx), idx));
+        } else {
+            ranked.sort_by_key(|&(idx, ref m)| {
+                let tier = self.find_tier(idx);
+                (tier >= 3, std::cmp::Reverse(m.score), tier, idx)
+            });
+        }
+        ranked
     }
 
     /// The next tile after the focus (or before it, `back`), round the end,
@@ -1530,8 +1557,8 @@ impl Viewer {
                         self.locale.pick("终端", "terminal")
                     },
                     self.locale.pick(
-                        "Tab 切换 · / 查找 · ? 帮助 · q 退出",
-                        "Tab pane · / find · ? help · q quit"
+                        "b 侧栏 · / 查找 · ? 帮助 · q 退出",
+                        "b sidebar · / find · ? help · q quit"
                     )
                 )
             }
@@ -1542,6 +1569,7 @@ impl Viewer {
                 &mut frame,
                 finder::centred(rows, cols, finder::help_height(), 72),
                 self.locale,
+                self.widths,
             );
             self.locale
                 .pick(" ? 帮助 · 任意键关闭", " ? help · any key closes")
@@ -1552,7 +1580,17 @@ impl Viewer {
             frame.overlay = Some(frame.regions.len());
             let area = finder::centred(rows, cols, finder::height(self.titles().len()), 84);
             let titles = self.titles();
-            cursor = finder::paint(&mut frame, area, open, &self.found(), &titles, self.locale);
+            let dimmed = self.finder_dimmed(titles.len());
+            cursor = finder::paint(
+                &mut frame,
+                area,
+                open,
+                &self.found(),
+                &titles,
+                &dimmed,
+                self.locale,
+                self.widths,
+            );
             self.locale
                 .pick(
                     " 查找 · Enter 连接 · Tab 显示 · Esc 关闭",
@@ -2832,21 +2870,27 @@ mod tests {
             .iter()
             .position(|l| l.contains("Find a session"))
             .unwrap();
-        assert!(lines[header].contains("2/4"), "{:?}", lines[header]);
-        assert!(lines[header + 1].contains("> led"));
         assert!(
-            lines[header + 2].contains("▸ payments::ledger · claude"),
+            lines[header].contains("╭─") && lines[header].contains("2/4"),
+            "{:?}",
+            lines[header]
+        );
+        assert!(lines[header + 1].contains("> led"));
+        assert!(lines[header + 2].contains("├──"));
+        assert!(
+            lines[header + 3].contains("▸ payments::ledger · claude"),
             "best first"
         );
         assert!(
-            lines[header + 3].contains("[chair] payments::lead"),
+            lines[header + 4].contains("[chair] payments::lead"),
             "the chair marked"
         );
         // Centred: as far from the left edge as from the right.
-        let left = lines[header].find("Find").unwrap() - 1;
-        assert_eq!(left, (100 - 84) / 2);
+        let left = lines[header].find('╭').unwrap();
+        let left_cols = lines[header][..left].chars().count();
+        assert_eq!(left_cols, (100 - 84) / 2);
         // The chosen line is inverted, a matched letter bold.
-        let chosen = header + 2;
+        let chosen = header + 3;
         let at = lines[chosen].find("ledger").unwrap();
         let col = u16::try_from(lines[chosen][..at].chars().count()).unwrap();
         let row = u16::try_from(chosen).unwrap();
@@ -2856,10 +2900,13 @@ mod tests {
             !terminal.screen().cell(row, col + 3).unwrap().bold(),
             "g is not"
         );
-        // The cursor stands after the query.
+        // The cursor stands after `│ > led`.
         assert_eq!(
             terminal.screen().cursor_position(),
-            (row - 1, u16::try_from(left + 2 + 3).unwrap())
+            (
+                u16::try_from(header + 1).unwrap(),
+                u16::try_from(left_cols + 1 + 3 + 3).unwrap()
+            )
         );
         // Wide characters in the query and the list.
         type_in(&mut v, "\x15审阅".as_bytes());
@@ -2890,6 +2937,46 @@ mod tests {
                 .screen()
                 .contents()
         );
+    }
+
+    #[tokio::test]
+    async fn finder_sorts_running_above_stopped_and_caps_height() {
+        let mut v = Viewer::new(Mode::Grid, None);
+        let mk = |name: &str, state: State| Session {
+            key: name.into(),
+            primary: name.into(),
+            alias: name.into(),
+            title: format!("{name} · agy · default · {}", state.label(Locale::En)),
+            committee: "c".into(),
+            state,
+            tty: PathBuf::from(format!("/no-host/{name}/tty")),
+            ..Session::default()
+        };
+        v.list(vec![
+            mk("aaa-stopped", State::Stopped),
+            mk("bbb-paused", State::Paused),
+            mk("ccc-idle", State::Idle),
+            mk("ddd-running", State::Running),
+            mk("eee-working", State::Working),
+        ]);
+        type_in(&mut v, b"/");
+        let order: Vec<&str> = v
+            .found()
+            .into_iter()
+            .filter_map(|(i, _)| v.tiles.get(i).map(|t| t.session.key.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "eee-working",
+                "ddd-running",
+                "ccc-idle",
+                "bbb-paused",
+                "aaa-stopped"
+            ]
+        );
+        // Height is capped for large session lists (14 list rows + 4 chrome rows = 18).
+        assert_eq!(finder::height(154), 18);
     }
 
     #[tokio::test]
