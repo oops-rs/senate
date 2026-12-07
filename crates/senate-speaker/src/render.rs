@@ -2230,9 +2230,11 @@ pub(crate) fn today_card(l: Locale, today: &Today<'_>) -> Card {
 }
 
 /// Items per list of a people group's announcement.
-const ANNOUNCEMENT_ITEMS: usize = 5;
+const ANNOUNCEMENT_ITEMS: usize = 3;
 /// Points of the memory's latest digest in the announcement.
-const ANNOUNCEMENT_LATELY: usize = 7;
+const ANNOUNCEMENT_LATELY: usize = 3;
+/// Maximum characters for a single digest/memory point in an announcement.
+const ANNOUNCEMENT_POINT_CHARS: usize = 80;
 
 /// What the Speaker's section of a people group's announcement lists. All
 /// of it is the committee's state now, with nothing relative to the time,
@@ -2253,77 +2255,143 @@ pub(crate) struct AnnouncementParts<'a> {
     pub(crate) known: Vec<String>,
 }
 
-/// One digest or memory point as an announcement line: one line, cut.
+/// One digest or memory point as an announcement line: one line, compact.
 pub(crate) fn announcement_point(text: &str) -> String {
-    item(text)
+    cut(&one_line(text), ANNOUNCEMENT_POINT_CHARS)
 }
 
-/// The Speaker's section of a people group's announcement: the committee,
-/// how to reach the Speaker, the seats, what waits on people, recent
-/// decisions. Built from the lines `/status` and the pinned cards use.
+fn announcement_seat_name(seat: &crate::brain::CommitteeSeat) -> &str {
+    seat.shown.as_deref().unwrap_or(&seat.target)
+}
+
+fn announcement_seat_lines(l: Locale, seats: &[crate::brain::CommitteeSeat]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut offline = Vec::new();
+    for seat in seats {
+        let name = announcement_seat_name(seat);
+        if seat.online {
+            let mut line = format!("{name} · {}", l.pick("在线", "online"));
+            if let Some(duty) = seat.duty.as_deref().filter(|d| !d.trim().is_empty()) {
+                let _ = write!(line, " · {}", cut(&one_line(duty), 40));
+            }
+            lines.push(line);
+        } else {
+            let detail = match seat.presence {
+                Some(PresenceState::Disconnected) => Some(l.pick("失联", "disconnected")),
+                _ if seat.paused => Some(l.pick("已暂停", "paused")),
+                _ => None,
+            };
+            offline.push(match detail {
+                Some(state) => match l {
+                    Locale::Zh => format!("{name}（{state}）"),
+                    Locale::En => format!("{name} ({state})"),
+                },
+                None => name.to_owned(),
+            });
+        }
+    }
+    if !offline.is_empty() {
+        let count = offline.len();
+        let joined = offline.join(l.pick("、", ", "));
+        lines.push(match l {
+            Locale::Zh => format!("离线（{count}）：{joined}"),
+            Locale::En => format!("Offline ({count}): {joined}"),
+        });
+    }
+    lines
+}
+
+fn announcement_section(
+    markdown: &mut String,
+    l: Locale,
+    title: &str,
+    lines: &[String],
+    cap: usize,
+    more_cmd: Option<&str>,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let _ = writeln!(markdown, "### {title}\n");
+    for line in lines.iter().take(cap) {
+        let _ = writeln!(markdown, "- {line}");
+    }
+    if lines.len() > cap {
+        let n = lines.len() - cap;
+        match (l, more_cmd) {
+            (Locale::Zh, Some(cmd)) => {
+                let _ = writeln!(markdown, "（还有 {n} 条，发送 `{cmd}` 查看）");
+            }
+            (Locale::En, Some(cmd)) => {
+                let _ = writeln!(markdown, "({n} more — send `{cmd}` for full list)");
+            }
+            (_, None) => {
+                let _ = writeln!(markdown, "{}", more(l, n));
+            }
+        }
+    }
+    markdown.push('\n');
+}
+
+/// The Speaker's section of a people group's announcement: a short usage
+/// line, seats (online first, offline folded), and non-empty status sections
+/// with proper CommonMark `###` headings.
 pub(crate) fn announcement(l: Locale, parts: &AnnouncementParts<'_>) -> AnnouncementSection {
     let mut markdown = String::new();
-    let none = l.pick("无。", "None.");
-    let _ = writeln!(markdown, "**{}**", l.pick("怎么用", "How to use"));
     let _ = writeln!(
         markdown,
-        "{}{}\n",
+        "{}\n",
         l.pick(
-            "在群里 @Speaker 提问或交代事情。",
-            "Mention @Speaker here to ask or to hand over work. "
-        ),
-        usage(l)
+            "在群里 @Speaker 提问或派活；`/brief` 查看摘要，`/status` 查看席位，`/help` 查看全部命令。",
+            "Mention @Speaker to ask or assign work; `/brief` for summary, `/status` for seats, `/help` for all commands.",
+        )
     );
-    let seats: Vec<String> = parts.seats.iter().map(|s| seat_line(l, s)).collect();
-    list_section(
+    let seats = announcement_seat_lines(l, parts.seats);
+    announcement_section(
         &mut markdown,
         l,
         l.pick("席位", "Seats"),
         &seats,
-        none,
         usize::MAX,
+        None,
     );
-    list_section(
+    announcement_section(
         &mut markdown,
         l,
         l.pick("等人处理", "Waiting on people"),
         &waiting_lines(l, &parts.waiting),
-        nothing_waiting(l),
         ANNOUNCEMENT_ITEMS,
+        Some("/brief"),
     );
     let decisions: Vec<String> = parts
         .decisions
         .iter()
         .map(|d| decision_line(l, d))
         .collect();
-    list_section(
+    announcement_section(
         &mut markdown,
         l,
         l.pick("最近的决策", "Recent decisions"),
         &decisions,
-        none,
         ANNOUNCEMENT_ITEMS,
+        Some("/brief"),
     );
-    if !parts.lately.is_empty() {
-        list_section(
-            &mut markdown,
-            l,
-            l.pick("近况", "Lately"),
-            &parts.lately,
-            none,
-            ANNOUNCEMENT_LATELY,
-        );
-    }
-    if !parts.known.is_empty() {
-        list_section(
-            &mut markdown,
-            l,
-            l.pick("我们知道的", "What we know"),
-            &parts.known,
-            none,
-            ANNOUNCEMENT_ITEMS,
-        );
-    }
+    announcement_section(
+        &mut markdown,
+        l,
+        l.pick("近况", "Lately"),
+        &parts.lately,
+        ANNOUNCEMENT_LATELY,
+        Some("/memory"),
+    );
+    announcement_section(
+        &mut markdown,
+        l,
+        l.pick("我们知道的", "What we know"),
+        &parts.known,
+        ANNOUNCEMENT_ITEMS,
+        Some("/memory"),
+    );
     AnnouncementSection {
         title: match l {
             Locale::Zh => format!("委员会 {}", parts.committee),
@@ -2517,25 +2585,20 @@ mod tests {
         };
         let section = announcement(Locale::Zh, &parts);
         assert_eq!(section.title, "委员会 refund");
-        let usage = crate::syntax::usage(Locale::Zh);
         assert_eq!(
             section.markdown,
             format!(
-                "**怎么用**\n在群里 @Speaker 提问或交代事情。{usage}\n\n\
-                 **席位**\n\
-                 - {}\n\
+                "在群里 @Speaker 提问或派活；`/brief` 查看摘要，`/status` 查看席位，`/help` 查看全部命令。\n\n\
+                 ### 席位\n\n\
+                 - refund-dev（alice-desk） · 在线 · 退款后端\n\
+                 - 离线（1）：alice-desk::archivist\n\n\
+                 ### 等人处理\n\n\
                  - {}\n\n\
-                 **等人处理**\n\
-                 - {}\n\n\
-                 **最近的决策**\n\
+                 ### 最近的决策\n\n\
                  - seq 107：决策 7\n\
                  - seq 106：决策 6\n\
                  - seq 105：决策 5\n\
-                 - seq 104：决策 4\n\
-                 - seq 103：决策 3\n\
-                 （还有 2 条）",
-                seat_line(Locale::Zh, &seats[0]),
-                seat_line(Locale::Zh, &seats[1]),
+                 （还有 4 条，发送 `/brief` 查看）",
                 waiting_lines(Locale::Zh, &[&waiting])[0],
             )
         );
@@ -2545,6 +2608,12 @@ mod tests {
                 .contains(&waiting_lines(Locale::Zh, &[&waiting])[0])
         );
         assert!(!section.markdown.contains("近况"));
+        let seats_block = section
+            .markdown
+            .split("### 等人处理")
+            .next()
+            .unwrap_or_default();
+        assert!(!seats_block.contains("[senator::"));
 
         parts.waiting.clear();
         parts.decisions.clear();
@@ -2552,12 +2621,12 @@ mod tests {
         parts.known = vec!["退款走异步队列".into()];
         let section = announcement(Locale::En, &parts);
         assert_eq!(section.title, "Committee refund");
+        assert!(!section.markdown.contains("Waiting on people"));
+        assert!(!section.markdown.contains("Recent decisions"));
         assert!(
             section.markdown.ends_with(
-                "**Waiting on people**\nNothing is waiting on a person.\n\n\
-                 **Recent decisions**\nNone.\n\n\
-                 **Lately**\n- 网关改用 Idempotency-Key\n\n\
-                 **What we know**\n- 退款走异步队列"
+                "### Lately\n\n- 网关改用 Idempotency-Key\n\n\
+                 ### What we know\n\n- 退款走异步队列"
             ),
             "{}",
             section.markdown

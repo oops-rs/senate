@@ -62,10 +62,10 @@ async fn only_people_groups_get_one_edit_after_a_burst_of_decisions() {
     let (group, first, _) = &sent[0];
     assert_eq!(group, GROUP);
     assert_eq!(first.title, "委员会 refund-v2");
-    assert!(first.markdown.starts_with("**怎么用**\n在群里 @Speaker"));
+    assert!(first.markdown.starts_with("在群里 @Speaker 提问或派活"));
     assert!(
-        first.markdown.contains("**最近的决策**\n无。"),
-        "{}",
+        !first.markdown.contains("### 最近的决策"),
+        "empty decisions section is omitted: {}",
         first.markdown
     );
 
@@ -145,7 +145,7 @@ async fn it_is_sent_only_when_what_it_shows_changed() {
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(
         sent[1].1.markdown.contains(&format!(
-            "**等人处理**\n- seq {} · 把网关 header",
+            "### 等人处理\n\n- seq {} · 把网关 header",
             asked.seq
         )),
         "{}",
@@ -303,15 +303,15 @@ async fn the_latest_digest_and_what_we_know_join_the_section() {
     let sent = surface.announcements();
     let latest = &sent.last().unwrap().1.markdown;
     assert!(
-        latest.contains("**近况**\n- 讨论了发布日期，倾向周一"),
+        latest.contains("### 近况\n\n- 讨论了发布日期，倾向周一"),
         "{latest}"
     );
     assert!(
-        latest.contains("**我们知道的**\n- 发布改到周一"),
+        latest.contains("### 我们知道的\n\n- 发布改到周一"),
         "{latest}"
     );
     assert!(
-        latest.find("**最近的决策**") < latest.find("**近况**"),
+        latest.find("### 最近的决策") < latest.find("### 近况"),
         "after the decisions: {latest}"
     );
     rig.stop().await;
@@ -340,26 +340,20 @@ async fn quiet_child_reports_update_the_same_seat_line_as_status() {
     pass(&rig, DEBOUNCE).await;
     let edits = rig.surface.announcements();
     assert_eq!(edits.len(), 2);
-    let line = edits[1]
-        .1
-        .markdown
-        .lines()
-        .find(|l| l.contains("delegate] 在线"))
-        .unwrap()
-        .trim_start_matches("- ");
+    assert!(edits[1].1.markdown.contains("- east::delegate · 在线"));
     rig.append(mention("pm", "/status", "status1")).await;
     rig.settle().await;
     assert!(
         rig.surface
             .posts()
             .iter()
-            .any(|p| p.markdown.contains(line))
+            .any(|p| p.markdown.contains("delegate] 在线"))
     );
 
     rig.hub
         .child_seen("east", Some(chrono::DateTime::UNIX_EPOCH));
     pass(&rig, DEBOUNCE).await;
-    assert!(last_markdown(&rig).contains("delegate] 失联"));
+    assert!(last_markdown(&rig).contains("离线（1）：east::delegate（失联）"));
     rig.hub
         .declare_seats("east", &refund(), &[("delegate", PresenceState::Online)]);
     pass(&rig, DEBOUNCE).await;
@@ -384,7 +378,7 @@ async fn quiet_child_reports_update_the_same_seat_line_as_status() {
     pass(&rig, DEBOUNCE).await;
     rig.hub.pause_child_seat("east", &refund(), "delegate");
     pass(&rig, DEBOUNCE).await;
-    assert!(last_markdown(&rig).contains("delegate] 已暂停"));
+    assert!(last_markdown(&rig).contains("离线（1）：east::delegate（已暂停）"));
     rig.hub.declare_seats("east", &refund(), &[]);
     pass(&rig, DEBOUNCE).await;
     assert!(!last_markdown(&rig).contains("delegate"));
