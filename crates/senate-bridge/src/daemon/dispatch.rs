@@ -63,10 +63,22 @@ impl Shared {
                 archived,
                 id,
             } => wrap(on_heap(|| self.on_archive_committee(committee, archived, id)).await),
-            Request::JointOpen { mandate } => wrap(on_heap(|| self.api.open_joint(&mandate)).await.map_err(server_error)),
-            Request::JointDissolve { name } => wrap(on_heap(|| self.api.dissolve_joint(&name)).await.map_err(server_error)),
-            Request::JointList { session } => wrap(on_heap(|| self.joint_list(&session)).await),
-            Request::JointPropose { session, mandate, reason } => wrap(on_heap(|| self.joint_propose(&session, mandate,reason)).await),
+            Request::Joint(joint) => match joint {
+                ipc::JointRequest::Open { mandate } => {
+                    wrap(on_heap(|| self.api.open_joint(&mandate)).await.map_err(server_error))
+                }
+                ipc::JointRequest::Dissolve { name } => {
+                    wrap(on_heap(|| self.api.dissolve_joint(&name)).await.map_err(server_error))
+                }
+                ipc::JointRequest::List { session } => {
+                    wrap(on_heap(|| self.joint_list(&session)).await)
+                }
+                ipc::JointRequest::Propose {
+                    session,
+                    mandate,
+                    reason,
+                } => wrap(on_heap(|| self.joint_propose(&session, mandate, reason)).await),
+            },
             Request::ArchivedCommittees => wrap(
                 self.api
                     .me()
@@ -231,7 +243,7 @@ impl Shared {
             }
             // The front serves these: they span Senates.
             Request::VerifyHostOperator => Reply::ok(&()),
-            Request::CallerSession | Request::Whoami { .. } | Request::Presides { .. }
+            Request::CallerSession | Request::Whoami { .. }
             | Request::DeskSessionItem { .. } | Request::DeskRespond { .. } | Request::DeskItem { .. }
             | Request::DeskDecide { .. }
             | Request::Docket { .. }
@@ -337,55 +349,73 @@ impl Shared {
                 };
                 wrap(on_heap(|| self.on_checkpoint(&session, summary, files, push, id)).await)
             }
-            Request::ConferenceConvene {
-                review,
-                session,
-                topic,
-                seats,
-                linked_threads,
-            } => wrap(
-                on_heap(|| self.on_conference_convene(&session, topic, seats, linked_threads, review))
+            Request::Conference(conference) => match conference {
+                ipc::ConferenceRequest::Convene {
+                    review,
+                    session,
+                    topic,
+                    seats,
+                    linked_threads,
+                } => wrap(
+                    on_heap(|| {
+                        self.on_conference_convene(&session, topic, seats, linked_threads, review)
+                    })
                     .await,
-            ),
-            Request::ConferenceList { session } => {
-                wrap(on_heap(|| self.on_conference_list(&session)).await)
-            }
-            Request::ConferenceGet { session, id } => {
-                wrap(on_heap(|| self.on_conference_get(&session, id)).await)
-            }
-            Request::ConferenceRsvp {
-                session,
-                id,
-                action,
-            } => wrap(on_heap(|| self.on_conference_rsvp(&session, id, action)).await),
-            Request::ConferenceStart { session, id } => {
-                wrap(on_heap(|| self.on_conference_start(&session, id)).await)
-            }
-            Request::ConferencePost {
-                session,
-                id,
-                body,
-                to,
-            } => wrap(on_heap(|| self.on_conference_post(&session, id, body, to)).await),
-            Request::ConferenceSignoff { session, id, stance, note, target } => {
-                wrap(on_heap(|| self.on_conference_signoff(&session, id, stance, note, target)).await)
-            }
-            Request::ConferenceEscalate { session, id } => {
-                wrap(on_heap(|| self.on_conference_escalate(&session, id)).await)
-            }
-            Request::ConferenceAdjourn {
-                decision,
-                session,
-                id,
-                summary,
-                decisions,
-                action_items,
-            } => wrap(
-                on_heap(|| {
-                    self.on_conference_adjourn(&session, id, summary, decisions, action_items, decision)
-                })
-                .await,
-            ),
+                ),
+                ipc::ConferenceRequest::List { session } => {
+                    wrap(on_heap(|| self.on_conference_list(&session)).await)
+                }
+                ipc::ConferenceRequest::Get { session, id } => {
+                    wrap(on_heap(|| self.on_conference_get(&session, id)).await)
+                }
+                ipc::ConferenceRequest::Rsvp {
+                    session,
+                    id,
+                    action,
+                } => wrap(on_heap(|| self.on_conference_rsvp(&session, id, action)).await),
+                ipc::ConferenceRequest::Start { session, id } => {
+                    wrap(on_heap(|| self.on_conference_start(&session, id)).await)
+                }
+                ipc::ConferenceRequest::Post {
+                    session,
+                    id,
+                    body,
+                    to,
+                } => wrap(on_heap(|| self.on_conference_post(&session, id, body, to)).await),
+                ipc::ConferenceRequest::Signoff {
+                    session,
+                    id,
+                    stance,
+                    note,
+                    target,
+                } => wrap(
+                    on_heap(|| self.on_conference_signoff(&session, id, stance, note, target))
+                        .await,
+                ),
+                ipc::ConferenceRequest::Escalate { session, id } => {
+                    wrap(on_heap(|| self.on_conference_escalate(&session, id)).await)
+                }
+                ipc::ConferenceRequest::Adjourn {
+                    decision,
+                    session,
+                    id,
+                    summary,
+                    decisions,
+                    action_items,
+                } => wrap(
+                    on_heap(|| {
+                        self.on_conference_adjourn(
+                            &session,
+                            id,
+                            summary,
+                            decisions,
+                            action_items,
+                            decision,
+                        )
+                    })
+                    .await,
+                ),
+            },
             Request::Ask {
                 session,
                 to,

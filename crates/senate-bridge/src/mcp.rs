@@ -3127,9 +3127,9 @@ impl SenateMcp {
         match p.action.trim().to_ascii_lowercase().as_str() {
             "list" => {
                 let rows: Vec<senate_core::joint::JointInfo> = self
-                    .call(&Request::JointList {
+                    .call(&Request::Joint(crate::ipc::JointRequest::List {
                         session: self.selector.clone(),
-                    })
+                    }))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
                 if rows.is_empty() {
@@ -3168,11 +3168,11 @@ impl SenateMcp {
                     self.locale,
                 )?;
                 let posted: crate::ipc::Posted = self
-                    .call(&Request::JointPropose {
+                    .call(&Request::Joint(crate::ipc::JointRequest::Propose {
                         session: self.selector.clone(),
                         mandate,
                         reason,
-                    })
+                    }))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
                 Ok(self.locale.pick(
@@ -3229,28 +3229,33 @@ impl SenateMcp {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let reply: senate_core::ConferenceSummary = self
-                    .call(&Request::ConferenceConvene {
-                        review: senate_core::conference::ConferenceReview {
-                            origin: p
-                                .origin
-                                .map(CommitteeId::new)
-                                .transpose()
-                                .map_err(|e| e.to_string())?,
-                            sla_secs: p.sla_secs,
-                            deadline: p.deadline.as_deref().map(str::parse).transpose().map_err(
-                                |_| {
-                                    self.locale.pick(
-                                        "截止时间必须采用 RFC 3339 格式",
-                                        "Deadline must use RFC 3339",
-                                    )
-                                },
-                            )?,
+                    .call(&Request::Conference(
+                        crate::ipc::ConferenceRequest::Convene {
+                            review: senate_core::conference::ConferenceReview {
+                                origin: p
+                                    .origin
+                                    .map(CommitteeId::new)
+                                    .transpose()
+                                    .map_err(|e| e.to_string())?,
+                                sla_secs: p.sla_secs,
+                                deadline: p
+                                    .deadline
+                                    .as_deref()
+                                    .map(str::parse)
+                                    .transpose()
+                                    .map_err(|_| {
+                                        self.locale.pick(
+                                            "截止时间必须采用 RFC 3339 格式",
+                                            "Deadline must use RFC 3339",
+                                        )
+                                    })?,
+                            },
+                            session: self.selector.clone(),
+                            topic,
+                            seats,
+                            linked_threads,
                         },
-                        session: self.selector.clone(),
-                        topic,
-                        seats,
-                        linked_threads,
-                    })
+                    ))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
                 serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
@@ -3291,11 +3296,11 @@ impl SenateMcp {
                     }
                 };
                 let reply: senate_core::ConferenceSummary = self
-                    .call(&Request::ConferenceRsvp {
+                    .call(&Request::Conference(crate::ipc::ConferenceRequest::Rsvp {
                         session: self.selector.clone(),
                         id,
                         action,
-                    })
+                    }))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
                 serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
@@ -3318,13 +3323,15 @@ impl SenateMcp {
                     .transpose()
                     .map_err(|e| e.to_string())?;
                 let reply: senate_core::ConferenceSummary = self
-                    .call(&Request::ConferenceSignoff {
-                        session: self.selector.clone(),
-                        id,
-                        stance,
-                        target,
-                        note: p.note,
-                    })
+                    .call(&Request::Conference(
+                        crate::ipc::ConferenceRequest::Signoff {
+                            session: self.selector.clone(),
+                            id,
+                            stance,
+                            target,
+                            note: p.note,
+                        },
+                    ))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
                 serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
@@ -3332,10 +3339,12 @@ impl SenateMcp {
             "escalate_overdue" => {
                 let id = req_id(p.id, "escalate_overdue")?;
                 let reply: senate_core::ConferenceSummary = self
-                    .call(&Request::ConferenceEscalate {
-                        session: self.selector.clone(),
-                        id,
-                    })
+                    .call(&Request::Conference(
+                        crate::ipc::ConferenceRequest::Escalate {
+                            session: self.selector.clone(),
+                            id,
+                        },
+                    ))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
                 serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
@@ -3349,12 +3358,12 @@ impl SenateMcp {
                         .map(|raw| parse_senator(&raw).map(|s| Address::senator(&s)))
                         .collect::<Result<Vec<_>, _>>()?;
                 let reply: senate_core::PostConferenceEventResponse = self
-                    .call(&Request::ConferencePost {
+                    .call(&Request::Conference(crate::ipc::ConferenceRequest::Post {
                         session: self.selector.clone(),
                         id,
                         body,
                         to,
-                    })
+                    }))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
                 serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
@@ -3365,19 +3374,19 @@ impl SenateMcp {
                         .parse::<senate_core::ConferenceId>()
                         .map_err(|e| e.to_string())?;
                     let detail: senate_core::ConferenceDetail = self
-                        .call(&Request::ConferenceGet {
+                        .call(&Request::Conference(crate::ipc::ConferenceRequest::Get {
                             session: self.selector.clone(),
                             id,
-                        })
+                        }))
                         .await
                         .map_err(|e| describe(e, self.locale))?;
                     serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())
                 }
                 None => {
                     let list: senate_core::ConferenceList = self
-                        .call(&Request::ConferenceList {
+                        .call(&Request::Conference(crate::ipc::ConferenceRequest::List {
                             session: self.selector.clone(),
-                        })
+                        }))
                         .await
                         .map_err(|e| describe(e, self.locale))?;
                     serde_json::to_string_pretty(&list).map_err(|e| e.to_string())
@@ -3397,17 +3406,19 @@ impl SenateMcp {
                     })
                     .collect();
                 let reply: senate_core::ConferenceSummary = self
-                    .call(&Request::ConferenceAdjourn {
-                        decision: senate_core::conference::DecisionOptions {
-                            record_decision: p.record_decision,
-                            decision_summary: p.decision_summary,
+                    .call(&Request::Conference(
+                        crate::ipc::ConferenceRequest::Adjourn {
+                            decision: senate_core::conference::DecisionOptions {
+                                record_decision: p.record_decision,
+                                decision_summary: p.decision_summary,
+                            },
+                            session: self.selector.clone(),
+                            id,
+                            summary,
+                            decisions: p.decisions.unwrap_or_default(),
+                            action_items,
                         },
-                        session: self.selector.clone(),
-                        id,
-                        summary,
-                        decisions: p.decisions.unwrap_or_default(),
-                        action_items,
-                    })
+                    ))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
                 serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())

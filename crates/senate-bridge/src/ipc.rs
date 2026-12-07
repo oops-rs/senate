@@ -51,7 +51,7 @@
 //! | `bound` | `session` | [`BoundReply`] |
 //! | `checkpoint` | `session`, `summary?`, `progress?`, `decisions?`, `open?`, `push?`, `id?` | [`CheckpointReply`] |
 //!
-//! | `presides` | `session`, `runtime?`, `agent_env?`, `agent_file?` | [`PresidesReply`] |
+//! | `whoami` | `session` | [`WhoamiReply`] |
 //! | `docket` | `session`, `committee?` | [`DocketReply`] |
 //! | `route` | `session`, `committee`, `seq`, `to`, `id?` | [`Posted`] |
 //! | `cover` | `session`, `committee`, `thread`, `body`, `agent?`, `id?` | [`Posted`] |
@@ -74,11 +74,9 @@
 //!
 //! # Presiding
 //!
-//! `presides` says whether the calling session's agent holds the Speaker's
-//! seat of a Senate this machine serves (the session need not be
-//! registered yet: the agent is then worked out from `runtime`,
-//! `agent_env` and `agent_file` as a hook would). The MCP shim lists the
-//! presiding tools only when it does.
+//! `whoami` reports the calling session's verified identity, desk role,
+//! chaired committees, and role-scoped capabilities. The MCP shim uses it
+//! to expose presiding tools only when the session works the Speaker's desk.
 //!
 //! `docket`, `route`, `cover` and `refer` are the presiding session's: each
 //! acts on the Senate its agent presides over, writing as `speaker` with
@@ -1997,16 +1995,6 @@ pub enum Request {
     Whoami {
         session: SessionSelector,
     },
-    /// Whether the session's agent presides over a Senate here.
-    Presides {
-        session: SessionSelector,
-        #[serde(default)]
-        runtime: Runtime,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_env: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_file: Option<String>,
-    },
     /// What awaits the Speaker of the Senate the session presides over.
     DeskSessionItem {
         session: SessionSelector,
@@ -2292,7 +2280,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<EventId>,
     },
-    ConferenceConvene {
+    Conference(ConferenceRequest),
+    Joint(JointRequest),
+}
+
+/// Conference operations routed through [`Request::Conference`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum ConferenceRequest {
+    Convene {
         #[serde(flatten)]
         review: senate_core::conference::ConferenceReview,
         #[serde(default)]
@@ -2302,42 +2298,27 @@ pub enum Request {
         #[serde(default)]
         linked_threads: Vec<senate_core::LinkedThread>,
     },
-    JointOpen {
-        mandate: senate_core::joint::JointMandate,
-    },
-    JointDissolve {
-        name: CommitteeId,
-    },
-    JointList {
+    List {
         #[serde(default)]
         session: SessionSelector,
     },
-    JointPropose {
-        session: SessionSelector,
-        mandate: senate_core::joint::JointMandate,
-        reason: String,
-    },
-    ConferenceList {
-        #[serde(default)]
-        session: SessionSelector,
-    },
-    ConferenceGet {
+    Get {
         #[serde(default)]
         session: SessionSelector,
         id: senate_core::ConferenceId,
     },
-    ConferenceRsvp {
+    Rsvp {
         #[serde(default)]
         session: SessionSelector,
         id: senate_core::ConferenceId,
         action: senate_core::ConferenceRsvpAction,
     },
-    ConferenceStart {
+    Start {
         #[serde(default)]
         session: SessionSelector,
         id: senate_core::ConferenceId,
     },
-    ConferencePost {
+    Post {
         #[serde(default)]
         session: SessionSelector,
         id: senate_core::ConferenceId,
@@ -2345,7 +2326,7 @@ pub enum Request {
         #[serde(default)]
         to: Vec<Address>,
     },
-    ConferenceSignoff {
+    Signoff {
         #[serde(default)]
         session: SessionSelector,
         id: senate_core::ConferenceId,
@@ -2353,12 +2334,12 @@ pub enum Request {
         target: Option<senate_core::Locator>,
         note: Option<String>,
     },
-    ConferenceEscalate {
+    Escalate {
         #[serde(default)]
         session: SessionSelector,
         id: senate_core::ConferenceId,
     },
-    ConferenceAdjourn {
+    Adjourn {
         #[serde(flatten)]
         decision: senate_core::conference::DecisionOptions,
         #[serde(default)]
@@ -2369,6 +2350,27 @@ pub enum Request {
         decisions: Vec<String>,
         #[serde(default)]
         action_items: Vec<senate_core::ConferenceActionItem>,
+    },
+}
+
+/// Joint-committee operations routed through [`Request::Joint`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum JointRequest {
+    Open {
+        mandate: senate_core::joint::JointMandate,
+    },
+    Dissolve {
+        name: CommitteeId,
+    },
+    List {
+        #[serde(default)]
+        session: SessionSelector,
+    },
+    Propose {
+        session: SessionSelector,
+        mandate: senate_core::joint::JointMandate,
+        reason: String,
     },
 }
 
@@ -2839,20 +2841,6 @@ pub async fn caller_selector(socket: &Path) -> Result<SessionSelector, ClientErr
         .unwrap_or_default())
 }
 
-/// What `presides` found.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PresidesReply {
-    /// The session's agent, registered or worked out.
-    #[serde(default)]
-    pub agent: Option<SenatorName>,
-    /// The Senate it presides over, if it does.
-    #[serde(default)]
-    pub presiding: Option<Presiding>,
-    /// The committees its agent chairs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub chairs: Vec<CommitteeId>,
-}
-
 /// How a session's agent works the Speaker's desk.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2862,25 +2850,6 @@ pub enum DeskRole {
     Speaker,
     /// It is one of the Speaker's secretaries.
     Secretary,
-}
-
-/// A Senate a session presides over.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Presiding {
-    /// The presiding agent: the one working the Speaker's desk.
-    pub speaker: SenatorName,
-    /// As the Speaker itself, or as a secretary.
-    #[serde(default)]
-    pub role: DeskRole,
-    /// The Speaker, as a senator id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub office: Option<senate_core::SenatorId>,
-    /// That Senate's name, as `/v1/me` gave it.
-    #[serde(default)]
-    pub senate: Option<Name>,
-    /// The agents seated there.
-    #[serde(default)]
-    pub seated: Vec<SenatorName>,
 }
 
 /// One Senate's docket on each of its committees.
@@ -4175,6 +4144,163 @@ mod tests {
         let escalate: Request =
             serde_json::from_str(r#"{"op":"escalate","session":{},"thread":3,"to":"pm"}"#).unwrap();
         assert!(matches!(escalate, Request::Escalate { to: Some(p), .. } if p.as_str() == "pm"));
+    }
+
+    #[test]
+    fn nested_conference_and_joint_requests_roundtrip() {
+        let session = SessionSelector {
+            session_id: Some("sess-1".into()),
+            claude_pid: None,
+        };
+        let conf_id = senate_core::ConferenceId::new("conf-design").unwrap();
+        let committee = CommitteeId::new("refund").unwrap();
+        let target: senate_core::Locator = "refund::senator::alice".parse().unwrap();
+
+        let conference_cases: [(&str, Request); 9] = [
+            (
+                "convene",
+                Request::Conference(ConferenceRequest::Convene {
+                    review: senate_core::conference::ConferenceReview {
+                        origin: Some(committee.clone()),
+                        sla_secs: Some(300),
+                        deadline: None,
+                    },
+                    session: session.clone(),
+                    topic: "API review".into(),
+                    seats: vec![senate_core::ConferenceSeatInput {
+                        target: target.clone(),
+                    }],
+                    linked_threads: vec![senate_core::LinkedThread {
+                        committee: committee.clone(),
+                        root: Seq(7),
+                    }],
+                }),
+            ),
+            (
+                "list",
+                Request::Conference(ConferenceRequest::List {
+                    session: session.clone(),
+                }),
+            ),
+            (
+                "get",
+                Request::Conference(ConferenceRequest::Get {
+                    session: session.clone(),
+                    id: conf_id.clone(),
+                }),
+            ),
+            (
+                "rsvp",
+                Request::Conference(ConferenceRequest::Rsvp {
+                    session: session.clone(),
+                    id: conf_id.clone(),
+                    action: senate_core::ConferenceRsvpAction::Attend {
+                        target: Some(target.clone()),
+                        participant: None,
+                    },
+                }),
+            ),
+            (
+                "start",
+                Request::Conference(ConferenceRequest::Start {
+                    session: session.clone(),
+                    id: conf_id.clone(),
+                }),
+            ),
+            (
+                "post",
+                Request::Conference(ConferenceRequest::Post {
+                    session: session.clone(),
+                    id: conf_id.clone(),
+                    body: "looks good".into(),
+                    to: vec![Address::senator(&"alice".parse().unwrap())],
+                }),
+            ),
+            (
+                "signoff",
+                Request::Conference(ConferenceRequest::Signoff {
+                    session: session.clone(),
+                    id: conf_id.clone(),
+                    stance: senate_core::conference::Stance::Approve,
+                    target: Some(target.clone()),
+                    note: Some("ship it".into()),
+                }),
+            ),
+            (
+                "escalate",
+                Request::Conference(ConferenceRequest::Escalate {
+                    session: session.clone(),
+                    id: conf_id.clone(),
+                }),
+            ),
+            (
+                "adjourn",
+                Request::Conference(ConferenceRequest::Adjourn {
+                    decision: senate_core::conference::DecisionOptions {
+                        record_decision: true,
+                        decision_summary: Some("approved".into()),
+                    },
+                    session: session.clone(),
+                    id: conf_id,
+                    summary: "done".into(),
+                    decisions: vec!["proceed".into()],
+                    action_items: vec![],
+                }),
+            ),
+        ];
+
+        for (expected_do, req) in conference_cases {
+            let json = serde_json::to_value(&req).unwrap();
+            assert_eq!(json["op"], "conference");
+            assert_eq!(json["do"], expected_do);
+            let roundtrip: Request = serde_json::from_value(json).unwrap();
+            assert_eq!(roundtrip, req);
+        }
+
+        let mandate = senate_core::joint::JointMandate {
+            name: CommitteeId::new("joint-release").unwrap(),
+            committees: vec![committee.clone(), CommitteeId::new("billing").unwrap()],
+            scope: senate_core::joint::JointScope::Discuss,
+            participants: senate_core::joint::JointParticipants::Chairs,
+            ttl_secs: Some(3600),
+        };
+
+        let joint_cases: [(&str, Request); 4] = [
+            (
+                "open",
+                Request::Joint(JointRequest::Open {
+                    mandate: mandate.clone(),
+                }),
+            ),
+            (
+                "dissolve",
+                Request::Joint(JointRequest::Dissolve {
+                    name: CommitteeId::new("joint-release").unwrap(),
+                }),
+            ),
+            (
+                "list",
+                Request::Joint(JointRequest::List {
+                    session: session.clone(),
+                }),
+            ),
+            (
+                "propose",
+                Request::Joint(JointRequest::Propose {
+                    session,
+                    mandate,
+                    reason: "cross-team effort".into(),
+                }),
+            ),
+        ];
+
+        for (expected_do, req) in joint_cases {
+            let json = serde_json::to_value(&req).unwrap();
+            assert_eq!(json["op"], "joint");
+            assert_eq!(json["do"], expected_do);
+            let roundtrip: Request = serde_json::from_value(json).unwrap();
+            assert_eq!(roundtrip, req);
+        }
     }
 
     /// A receipt says how far the message got to each recipient here, not

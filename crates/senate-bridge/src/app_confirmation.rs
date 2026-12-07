@@ -609,11 +609,11 @@ pub(crate) fn request_reason(
             format!("将 {senator} 从 {committee} 撤席"),
             format!("Unseat {senator} from {committee}"),
         ),
-        Request::JointOpen { mandate } => locale.pick(
+        Request::Joint(crate::ipc::JointRequest::Open { mandate }) => locale.pick(
             format!("确认联席授权 {}", mandate.command()),
             format!("Confirm joint mandate {}", mandate.command()),
         ),
-        Request::JointDissolve { name } => locale.pick(
+        Request::Joint(crate::ipc::JointRequest::Dissolve { name }) => locale.pick(
             format!("解散联席委员会 {name}"),
             format!("Dissolve joint committee {name}"),
         ),

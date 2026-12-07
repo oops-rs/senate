@@ -1907,9 +1907,9 @@ async fn the_host_retains_an_accepted_stop_audit_without_its_daemon() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail() {
-    use senate_bridge::ipc::{HookEvent, HookReply, PresidesReply, SessionSelector, StatusReply};
+    use senate_bridge::SessionState;
+    use senate_bridge::ipc::{HookEvent, HookReply, SessionsReply, StatusReply};
     use senate_bridge::state::ItemStatus;
-    use senate_bridge::{SessionState, session::Runtime};
     use senate_core::{Address, Kind, NewEvent};
 
     let mut fixture = HostedClaude::launch(true).await;
@@ -2126,24 +2126,18 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
     fixture.end_terminal().await;
     wait_for_session_end(h, "resumed").await;
 
-    let presides = |id: &str| Request::Presides {
-        session: SessionSelector {
-            session_id: Some(id.into()),
-            claude_pid: None,
-        },
-        runtime: Runtime::Claude,
-        agent_env: None,
-        agent_file: None,
-    };
+    let sessions: SessionsReply = call(h, &Request::Sessions).await;
     assert_eq!(
-        call::<PresidesReply>(h, &presides(&spawned.session_id))
-            .await
-            .agent,
-        None
+        sessions
+            .rows
+            .iter()
+            .find(|r| r.primary == *primary)
+            .map(|r| r.session_id.as_str()),
+        Some("resumed")
     );
     assert_eq!(
-        call::<PresidesReply>(h, &presides("resumed")).await.agent,
-        Some(primary.clone())
+        h.store().session("resumed").unwrap().unwrap().agent,
+        *primary
     );
 
     // Make a retired row newer than the current one to exercise the

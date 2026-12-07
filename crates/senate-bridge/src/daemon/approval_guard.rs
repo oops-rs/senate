@@ -198,8 +198,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         // permission prompt without attaching.
         Request::AuthorizeNativeAuthority { .. }
         | Request::CleanupApply { .. }
-        | Request::JointOpen { .. }
-        | Request::JointDissolve { .. }
         | Request::ArchiveCommittee { .. }
         | Request::EnsureSecretary
         | Request::DeskDecide { .. }
@@ -272,21 +270,42 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         Request::Ask { session, .. }
         | Request::Post { session, .. }
         | Request::Send { session, .. }
-        | Request::ChatSend { session, .. }
-        | Request::JointPropose { session, .. }
-        | Request::ConferenceConvene { session, .. }
-        | Request::ConferenceRsvp { session, .. }
-        | Request::ConferenceSignoff { session, .. }
-        | Request::ConferenceEscalate { session, .. }
-        | Request::ConferenceStart { session, .. }
-        | Request::ConferencePost { session, .. }
-        | Request::ConferenceAdjourn { session, .. } => {
+        | Request::ChatSend { session, .. } => {
             if session == &SessionSelector::default() {
                 PersonWrite
             } else {
                 SessionOrRead
             }
         }
+        Request::Joint(joint) => match joint {
+            ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. } => Presence,
+            ipc::JointRequest::Propose { session, .. } => {
+                if session == &SessionSelector::default() {
+                    PersonWrite
+                } else {
+                    SessionOrRead
+                }
+            }
+            ipc::JointRequest::List { .. } => SessionOrRead,
+        },
+        Request::Conference(conference) => match conference {
+            ipc::ConferenceRequest::Convene { session, .. }
+            | ipc::ConferenceRequest::Rsvp { session, .. }
+            | ipc::ConferenceRequest::Signoff { session, .. }
+            | ipc::ConferenceRequest::Escalate { session, .. }
+            | ipc::ConferenceRequest::Start { session, .. }
+            | ipc::ConferenceRequest::Post { session, .. }
+            | ipc::ConferenceRequest::Adjourn { session, .. } => {
+                if session == &SessionSelector::default() {
+                    PersonWrite
+                } else {
+                    SessionOrRead
+                }
+            }
+            ipc::ConferenceRequest::List { .. } | ipc::ConferenceRequest::Get { .. } => {
+                SessionOrRead
+            }
+        },
         Request::Thread { mark_seen, .. } => {
             if *mark_seen {
                 Operator
@@ -382,7 +401,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::DeskSessionItem { .. }
         | Request::DeskRespond { .. }
         | Request::CallerSession
-        | Request::Presides { .. }
         | Request::DeskItem { .. }
         | Request::Docket { .. }
         | Request::Route { .. }
@@ -396,9 +414,6 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::ChairEscalate { .. }
         | Request::SecretaryWork { .. }
         | Request::Approvals
-        | Request::JointList { .. }
-        | Request::ConferenceList { .. }
-        | Request::ConferenceGet { .. }
         | Request::Checkpoint { .. } => SessionOrRead,
     }
 }
@@ -541,10 +556,12 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         | Request::SetCommitteeSeat { .. } => {
             "Aliases and seats set as the person are the person's to change: use the Senate MCP tools (`join`, `speaker(action=\"alias\")`, `speaker(action=\"unseat\")`) or ask the person to run the command from their own terminal"
         }
-        Request::JointOpen { .. } | Request::JointDissolve { .. } => locale.pick(
-            "请由 Speaker 本人确认联席授权。",
-            "Only the human Speaker can open or dissolve a joint mandate.",
-        ),
+        Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. }) => {
+            locale.pick(
+                "请由 Speaker 本人确认联席授权。",
+                "Only the human Speaker can open or dissolve a joint mandate.",
+            )
+        }
         Request::ArchiveCommittee { .. } => {
             "Archiving a committee is the Speaker's own act: use your Senate MCP tools or ask the person to run `senate committees archive` from their own terminal"
         }
@@ -649,7 +666,7 @@ pub(super) fn requires_role_proof(request: &Request) -> bool {
             | Request::Authorize { .. }
             | Request::Refuse { .. }
             | Request::SetChair { .. }
-            | Request::JointPropose { .. }
+            | Request::Joint(ipc::JointRequest::Propose { .. })
             | Request::ChairDocket { .. }
             | Request::ChairRoute { .. }
             | Request::ChairCover { .. }
@@ -702,8 +719,7 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
             decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
         } | Request::Authorize { .. }
-            | Request::JointOpen { .. }
-            | Request::JointDissolve { .. }
+            | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })
             | Request::Secretaries {
                 action: ipc::SecretaryOp::GrantProxy | ipc::SecretaryOp::RevokeProxy,
                 ..
@@ -2521,10 +2537,10 @@ mod tests {
             serde_json::from_value(serde_json::json!({"name":"audit","committees":["a","b"]}))
                 .unwrap();
         for request in [
-            Request::JointOpen { mandate },
-            Request::JointDissolve {
+            Request::Joint(ipc::JointRequest::Open { mandate }),
+            Request::Joint(ipc::JointRequest::Dissolve {
                 name: "audit".parse().unwrap(),
-            },
+            }),
         ] {
             assert_eq!(request_effect(&request), RequestEffect::Presence);
             assert!(session_selector(&request).is_none());

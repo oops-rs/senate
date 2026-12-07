@@ -211,7 +211,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let summary: ConferenceSummary = daemon_call(
                     &paths,
-                    &Request::ConferenceConvene {
+                    &Request::Conference(crate::ipc::ConferenceRequest::Convene {
                         review: ConferenceReview {
                             origin,
                             sla_secs: sla,
@@ -221,7 +221,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                         topic,
                         seats: parsed_seats,
                         linked_threads,
-                    },
+                    }),
                 )
                 .await?;
                 if json {
@@ -236,8 +236,11 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 Ok(())
             }
             Action::List { json } => {
-                let list: ConferenceList =
-                    daemon_call(&paths, &Request::ConferenceList { session }).await?;
+                let list: ConferenceList = daemon_call(
+                    &paths,
+                    &Request::Conference(crate::ipc::ConferenceRequest::List { session }),
+                )
+                .await?;
                 if json {
                     return print_json(&list);
                 }
@@ -279,13 +282,13 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 let target = target.as_deref().map(Locator::parse_short).transpose()?;
                 let summary: ConferenceSummary = daemon_call(
                     &paths,
-                    &Request::ConferenceSignoff {
+                    &Request::Conference(crate::ipc::ConferenceRequest::Signoff {
                         session,
                         id,
                         stance,
                         target,
                         note,
-                    },
+                    }),
                 )
                 .await?;
                 if json {
@@ -302,15 +305,18 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 if escalate_overdue {
                     let _: ConferenceSummary = daemon_call(
                         &paths,
-                        &Request::ConferenceEscalate {
+                        &Request::Conference(crate::ipc::ConferenceRequest::Escalate {
                             session: session.clone(),
                             id: id.clone(),
-                        },
+                        }),
                     )
                     .await?;
                 }
-                let detail: ConferenceDetail =
-                    daemon_call(&paths, &Request::ConferenceGet { session, id }).await?;
+                let detail: ConferenceDetail = daemon_call(
+                    &paths,
+                    &Request::Conference(crate::ipc::ConferenceRequest::Get { session, id }),
+                )
+                .await?;
                 if json {
                     return print_json(&detail);
                 }
@@ -383,11 +389,11 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 };
                 let summary: ConferenceSummary = daemon_call(
                     &paths,
-                    &Request::ConferenceRsvp {
+                    &Request::Conference(crate::ipc::ConferenceRequest::Rsvp {
                         session,
                         id,
                         action,
-                    },
+                    }),
                 )
                 .await?;
                 if json {
@@ -401,8 +407,11 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 Ok(())
             }
             Action::Start { id, json } => {
-                let summary: ConferenceSummary =
-                    daemon_call(&paths, &Request::ConferenceStart { session, id }).await?;
+                let summary: ConferenceSummary = daemon_call(
+                    &paths,
+                    &Request::Conference(crate::ipc::ConferenceRequest::Start { session, id }),
+                )
+                .await?;
                 if json {
                     return print_json(&summary);
                 }
@@ -420,12 +429,12 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let resp: PostConferenceEventResponse = daemon_call(
                     &paths,
-                    &Request::ConferencePost {
+                    &Request::Conference(crate::ipc::ConferenceRequest::Post {
                         session,
                         id,
                         body: text.join(" "),
                         to,
-                    },
+                    }),
                 )
                 .await?;
                 if json {
@@ -465,7 +474,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     .collect();
                 let res: ConferenceSummary = daemon_call(
                     &paths,
-                    &Request::ConferenceAdjourn {
+                    &Request::Conference(crate::ipc::ConferenceRequest::Adjourn {
                         decision: DecisionOptions {
                             record_decision,
                             decision_summary,
@@ -475,7 +484,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                         summary,
                         decisions,
                         action_items: items,
-                    },
+                    }),
                 )
                 .await?;
                 if json {

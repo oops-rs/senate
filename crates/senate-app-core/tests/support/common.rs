@@ -1409,16 +1409,18 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
         Request::ObserveAdmin {
             command: senate_observe::AdminRequest::SeatIdentity { id, committee: c },
         } => Reply::ok(&(id == FAKE_SEAT && c == committee()).then(|| path("claude"))),
-        Request::ConferenceList { .. } => Reply::ok(&senate_core::ConferenceList {
-            conferences: w.conferences.iter().map(|c| c.summary.clone()).collect(),
-        }),
-        Request::ConferenceGet { id, .. } => {
+        Request::Conference(senate_bridge::ipc::ConferenceRequest::List { .. }) => {
+            Reply::ok(&senate_core::ConferenceList {
+                conferences: w.conferences.iter().map(|c| c.summary.clone()).collect(),
+            })
+        }
+        Request::Conference(senate_bridge::ipc::ConferenceRequest::Get { id, .. }) => {
             match w.conferences.iter().find(|c| c.summary.id == id) {
                 Some(detail) => Reply::ok(detail),
                 None => Reply::err(IpcError::new("not_found", format!("no conference {id}"))),
             }
         }
-        Request::ConferenceStart { id, .. } => {
+        Request::Conference(senate_bridge::ipc::ConferenceRequest::Start { id, .. }) => {
             if let Some(detail) = w.conferences.iter_mut().find(|c| c.summary.id == id) {
                 detail.summary.state = senate_core::ConferenceState::InSession;
                 Reply::ok(&detail.summary)
@@ -1426,7 +1428,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 Reply::err(IpcError::new("not_found", format!("no conference {id}")))
             }
         }
-        Request::ConferencePost { id, body, .. } => {
+        Request::Conference(senate_bridge::ipc::ConferenceRequest::Post { id, body, .. }) => {
             let from = Address::senior(&w.status.person);
             if let Some(detail) = w.conferences.iter_mut().find(|c| c.summary.id == id) {
                 if detail.summary.state == senate_core::ConferenceState::Adjourned {
@@ -1465,13 +1467,13 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 Reply::err(IpcError::new("not_found", format!("no conference {id}")))
             }
         }
-        Request::ConferenceAdjourn {
+        Request::Conference(senate_bridge::ipc::ConferenceRequest::Adjourn {
             id,
             summary,
             decisions,
             action_items,
             ..
-        } => {
+        }) => {
             if let Some(detail) = w.conferences.iter_mut().find(|c| c.summary.id == id) {
                 detail.summary.state = senate_core::ConferenceState::Adjourned;
                 detail.summary.adjourned_at = Some(Utc::now());

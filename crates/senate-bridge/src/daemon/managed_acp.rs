@@ -281,7 +281,6 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
     match request {
         // Allowed ordinary senator read/deliberation tools.
         Request::Whoami { .. }
-        | Request::Presides { .. }
         | Request::Ask { .. }
         | Request::CatchUp { .. }
         | Request::Search { .. }
@@ -297,18 +296,30 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Checkpoint { .. }
         | Request::Send { .. }
         | Request::ChatThread { .. }
-        | Request::Thread { .. }
-        | Request::ConferenceConvene { .. }
-        | Request::ConferenceList { .. }
-        | Request::ConferenceGet { .. }
-        | Request::ConferenceRsvp { .. }
-        | Request::ConferenceSignoff { .. }
-        | Request::ConferenceEscalate { .. }
-        | Request::ConferenceStart { .. }
-        | Request::ConferencePost { .. }
-        | Request::ConferenceAdjourn { .. }
-        | Request::JointPropose { .. }
-        | Request::JointList { .. } => None,
+        | Request::Thread { .. } => None,
+
+        Request::Conference(conference) => match conference {
+            crate::ipc::ConferenceRequest::Convene { .. }
+            | crate::ipc::ConferenceRequest::List { .. }
+            | crate::ipc::ConferenceRequest::Get { .. }
+            | crate::ipc::ConferenceRequest::Rsvp { .. }
+            | crate::ipc::ConferenceRequest::Signoff { .. }
+            | crate::ipc::ConferenceRequest::Escalate { .. }
+            | crate::ipc::ConferenceRequest::Start { .. }
+            | crate::ipc::ConferenceRequest::Post { .. }
+            | crate::ipc::ConferenceRequest::Adjourn { .. } => None,
+        },
+
+        Request::Joint(joint) => {
+            match joint {
+                crate::ipc::JointRequest::Propose { .. }
+                | crate::ipc::JointRequest::List { .. } => None,
+                crate::ipc::JointRequest::Open { .. }
+                | crate::ipc::JointRequest::Dissolve { .. } => Some(forbidden(
+                    "Managed ACP seats cannot perform person-only or daemon administrative operations.",
+                )),
+            }
+        }
 
         // Senator write tools that must never act as the person or another agent.
         Request::Answer {
@@ -415,8 +426,6 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::HostedSessionEnd { .. }
         | Request::HostedClaudeApproval { .. }
         | Request::AcpPermission { .. }
-        | Request::JointOpen { .. }
-        | Request::JointDissolve { .. }
         | Request::ArchiveCommittee { .. }
         | Request::ArchivedCommittees
         | Request::FindSession { .. }

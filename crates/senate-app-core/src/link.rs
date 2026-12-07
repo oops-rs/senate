@@ -174,13 +174,15 @@ impl Link {
             | Request::Stop { .. }
             | Request::Restore { .. }
             | Request::Say { .. }
-            | Request::ConferenceConvene { .. }
-            | Request::ConferenceRsvp { .. }
-            | Request::ConferenceSignoff { .. }
-            | Request::ConferenceEscalate { .. }
-            | Request::ConferenceStart { .. }
-            | Request::ConferencePost { .. }
-            | Request::ConferenceAdjourn { .. } => WRITE_TIMEOUT,
+            | Request::Conference(
+                ipc::ConferenceRequest::Convene { .. }
+                | ipc::ConferenceRequest::Rsvp { .. }
+                | ipc::ConferenceRequest::Signoff { .. }
+                | ipc::ConferenceRequest::Escalate { .. }
+                | ipc::ConferenceRequest::Start { .. }
+                | ipc::ConferenceRequest::Post { .. }
+                | ipc::ConferenceRequest::Adjourn { .. },
+            ) => WRITE_TIMEOUT,
             // It waits for the agent's checkpoint (90 s at most).
             Request::Pause { .. } => PAUSE_TIMEOUT,
             Request::EnsureSecretary | Request::Spawn { .. } => SPAWN_TIMEOUT,
@@ -860,9 +862,9 @@ impl<S: Sink> Driver<S> {
     }
 
     async fn refresh_conferences(&self) {
-        let request = Request::ConferenceList {
+        let request = Request::Conference(ipc::ConferenceRequest::List {
             session: SessionSelector::default(),
-        };
+        });
         if let Ok(reply) = self
             .link
             .call::<senate_core::ConferenceList>(&request)
