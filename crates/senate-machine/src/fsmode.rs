@@ -13,7 +13,7 @@ use std::path::Path;
 pub use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 #[cfg(windows)]
-pub(crate) trait OpenOptionsExt {
+pub trait OpenOptionsExt {
     fn mode(&mut self, mode: u32) -> &mut Self;
 }
 
@@ -25,7 +25,7 @@ impl OpenOptionsExt for std::fs::OpenOptions {
 }
 
 #[cfg(windows)]
-pub(crate) trait DirBuilderExt {
+pub trait DirBuilderExt {
     fn mode(&mut self, mode: u32) -> &mut Self;
 }
 
