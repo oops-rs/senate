@@ -589,8 +589,13 @@ final class ConversationPage: NSObject {
             NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
                 for (key, color) in colors {
                     let c = NSColor(color).usingColorSpace(.sRGB) ?? .gray
-                    vars["\(prefix)-\(key)"] = String(format: "rgb(%d %d %d)", Int(c.redComponent * 255),
-                                                      Int(c.greenComponent * 255), Int(c.blueComponent * 255))
+                    let r = Int((c.redComponent * 255).rounded())
+                    let g = Int((c.greenComponent * 255).rounded())
+                    let b = Int((c.blueComponent * 255).rounded())
+                    let a = c.alphaComponent
+                    vars["\(prefix)-\(key)"] = a >= 0.999
+                        ? "rgb(\(r) \(g) \(b))"
+                        : String(format: "rgb(%d %d %d / %.3f)", r, g, b, a)
                 }
             }
         }

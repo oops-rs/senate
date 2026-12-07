@@ -5,33 +5,34 @@ import SwiftUI
 /// views use comes from here, so the window reads as one thing in both
 /// appearances.
 ///
-/// Surfaces are near-neutral greys that step in tone instead of being
-/// separated by lines. The accent (the blue of Senate's icon) is spent
-/// sparingly: the one filled button in a view, the unread dot, the caret.
-/// What a state means (something waits, something failed, something is
-/// live) has its own colours, apart from the accent.
+/// Surfaces, text, and hairlines come from native macOS semantic `NSColor`s so
+/// the window tracks Light, Dark, and Increase Contrast automatically. The
+/// accent (the blue of Senate's icon) is spent sparingly: the one filled button
+/// in a view, the unread dot, the caret. What a state means (something waits,
+/// something failed, something is live) has its own colours, apart from the
+/// accent.
 enum Theme {
     // MARK: Surfaces
 
     /// The content column.
-    static let surface = dynamic(0xFBFBFA, 0x151516)
+    static let surface = Color(nsColor: .textBackgroundColor)
     /// The sidebar: one step from the content.
-    static let sidebar = dynamic(0xF1F1F0, 0x1C1C1E)
+    static let sidebar = Color(nsColor: .underPageBackgroundColor)
     /// What is set apart on the surface: your own messages, cards.
-    static let container = dynamic(0xF3F3F2, 0x222224)
+    static let container = Color(nsColor: .tertiarySystemFill)
     /// What is set apart on a container: chips, code, a hovered row.
-    static let containerHigh = dynamic(0xE8E8E7, 0x2E2E31)
+    static let containerHigh = Color(nsColor: .secondarySystemFill)
     /// The selected sidebar row.
-    static let selection = dynamic(0xDBDBDA, 0x38383C)
+    static let selection = Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
     /// What floats over the content: the reply box.
-    static let bright = dynamic(0xFFFFFF, 0x242426)
+    static let bright = Color(nsColor: .controlBackgroundColor)
 
     // MARK: Text and lines
 
-    static let onSurface = dynamic(0x161617, 0xEDEDEE, contrast: (0x000000, 0xFFFFFF))
-    static let onSurfaceVariant = dynamic(0x6B6B6E, 0xA3A3A8, contrast: (0x3F3F43, 0xD0D0D5))
+    static let onSurface = Color(nsColor: .labelColor)
+    static let onSurfaceVariant = Color(nsColor: .secondaryLabelColor)
     /// The rare hairline, where tone alone would not show an edge.
-    static let outline = dynamic(0xDFDFDE, 0x343437, contrast: (0x85858A, 0x8A8A90))
+    static let outline = Color(nsColor: .separatorColor)
 
     // MARK: Accent
 
