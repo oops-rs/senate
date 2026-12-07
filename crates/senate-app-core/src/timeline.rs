@@ -1,16 +1,16 @@
 //! A session's conversation, as the daemon reads it from the runtime's
-//! transcript ([`senate_bridge::ipc::TimelineReply`]): pages read on demand
+//! transcript ([`senate_machine::ipc::TimelineReply`]): pages read on demand
 //! and a watch that follows it live. Like the snapshot, what is written for
 //! people is in the app's language, and senators are bracketed mentions.
 
 use std::time::SystemTime;
 
-use senate_bridge::ipc::{
+use senate_core::Locale;
+use senate_machine::ipc::{
     TimelineItem, TimelineKind, TimelineReply, TimelineToolDetail, TimelineToolStatus,
     TimelineUnavailable, TimelineUpdate,
 };
-use senate_bridge::session::Runtime;
-use senate_core::Locale;
+use senate_machine::session::Runtime;
 
 /// One page of a session's conversation, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -347,7 +347,7 @@ fn replace_diff(old: Option<&str>, new: Option<&str>) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use senate_bridge::ipc::TimelineTodo;
+    use senate_machine::ipc::TimelineTodo;
 
     fn item(kind: TimelineKind) -> TimelineItem {
         TimelineItem {

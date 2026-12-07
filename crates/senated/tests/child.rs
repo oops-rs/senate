@@ -8,12 +8,12 @@
 
 use std::time::Duration;
 
-use senate_bridge::client::ApiClient;
-use senate_bridge::config::Hosted;
-use senate_bridge::daemon::Timing;
-use senate_bridge::ipc::{Registration, UplinkStatus};
-use senate_bridge::{BridgeConfig, Paths};
 use senate_core::Locale;
+use senate_machine::client::ApiClient;
+use senate_machine::config::Hosted;
+use senate_machine::daemon::Timing;
+use senate_machine::ipc::{Registration, UplinkStatus};
+use senate_machine::{BridgeConfig, Paths};
 use senated::{Assembly, Machine, SenatedConfig};
 
 /// The Senate above: `acme`, alice and bob its people, no built-in session.
@@ -654,7 +654,7 @@ token = "tok-bob"
     // `senate status` asks the daemon, which asks the Senate again.
     let mut senate = String::new();
     for _ in 0..100 {
-        let view = senate_bridge::status::collect(&paths).await;
+        let view = senate_machine::status::collect(&paths).await;
         if let Some(path) = view.ok().and_then(|v| v.senate) {
             senate = path.to_string();
             if senate == "/acme/alice-desk" {

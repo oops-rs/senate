@@ -4,10 +4,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use senate_bridge::config::Hosted;
-use senate_bridge::daemon::Timing;
-use senate_bridge::{BridgeConfig, Paths};
 use senate_core::{Hub, Name, SenatorKind};
+use senate_machine::config::Hosted;
+use senate_machine::daemon::Timing;
+use senate_machine::{BridgeConfig, Paths};
 use senated::Machine;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -79,14 +79,14 @@ async fn without_a_model_no_built_in_session_runs_on_a_machine() {
 }
 
 /// `senate status`'s view, once the daemon has made its state.
-async fn collect(paths: &Paths) -> senate_bridge::status::StatusView {
+async fn collect(paths: &Paths) -> senate_machine::status::StatusView {
     for _ in 0..100 {
-        if let Ok(view) = senate_bridge::status::collect(paths).await {
+        if let Ok(view) = senate_machine::status::collect(paths).await {
             return view;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    senate_bridge::status::collect(paths).await.unwrap()
+    senate_machine::status::collect(paths).await.unwrap()
 }
 
 /// A broken `secretary.toml` or `<committee>.secretary.toml` is listed by
@@ -121,7 +121,7 @@ async fn senate_status_lists_a_broken_secretary_file_until_it_is_fixed() {
     assert_eq!(status.secretary_problems.len(), 1, "{status:?}");
     assert_eq!(status.secretary_problems[0].file, secretary);
     assert_eq!(status.secretary_problems[0].line, Some(2));
-    let text = senate_bridge::status::render(&status, chrono::Utc::now());
+    let text = senate_machine::status::render(&status, chrono::Utc::now());
     assert!(text.contains("secretary.toml:2: "), "{text}");
 
     // A committee's file that breaks later is picked up without anything

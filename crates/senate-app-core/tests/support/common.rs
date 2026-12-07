@@ -15,22 +15,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use senate_bridge::agent::AgentSource;
-use senate_bridge::approvals::{Approval, ApprovalKind, ResolvedBy};
-use senate_bridge::ipc::{
+use senate_core::{
+    Address, Awaiting, CheckpointFacts, CommitteeId, DocketItem, DocketPage, Event, EventId, Kind,
+    Locale, Name, People, SeatFacts, SenatorName, Seq, SpeakerSeat, StatusState, ThreadSummary,
+    TriageVerdict,
+};
+use senate_machine::agent::AgentSource;
+use senate_machine::approvals::{Approval, ApprovalKind, ResolvedBy};
+use senate_machine::ipc::{
     ActivityBatch, ActivityEntry, ApprovalsReply, ApproveReply, CommitteeStatus, CommitteeThread,
     CommitteeThreadPage, DeskAction, DeskDecision, DeskItemDetail, DeskOutcome, DocketReply,
     HostState, HostedModel, HostedPrompt, InboxReply, IpcError, Posted, Reply, Request,
     SenateDocket, SessionRow, SessionsReply, StatusReply, StreamState, ThreadReply,
     TimelineDirection, TimelineItem, TimelineKind, TimelineReply, TimelineUpdate, WatchEvent,
 };
-use senate_bridge::session::{Runtime, Session, SessionState};
-use senate_bridge::state::QueueCounts;
-use senate_core::{
-    Address, Awaiting, CheckpointFacts, CommitteeId, DocketItem, DocketPage, Event, EventId, Kind,
-    Locale, Name, People, SeatFacts, SenatorName, Seq, SpeakerSeat, StatusState, ThreadSummary,
-    TriageVerdict,
-};
+use senate_machine::session::{Runtime, Session, SessionState};
+use senate_machine::state::QueueCounts;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
@@ -106,9 +106,9 @@ pub fn status(sessions: Vec<Session>) -> StatusReply {
 /// The Senate's roles: `claude` chairs refund-v2, and one child Senate,
 /// `carol-desk`, declares its `refund-dev` seat there; this Senate is
 /// registered with the one above.
-pub fn roles() -> senate_bridge::ipc::RolesReply {
-    use senate_bridge::ipc::{Registration, RolesReply, UplinkStatus};
+pub fn roles() -> senate_machine::ipc::RolesReply {
     use senate_core::{ChildSeat, ChildSenate, PresenceState, api::ChairInfo};
+    use senate_machine::ipc::{Registration, RolesReply, UplinkStatus};
     RolesReply {
         senate: Some(SENATE.parse().unwrap()),
         office: None,
@@ -336,7 +336,7 @@ pub struct World {
     /// The Senate's aliases; `None` is `claude` as `lead` on refund-v2.
     pub aliases: Option<senate_core::alias::KnownAliases>,
     /// The `roster` reply: empty unless a world sets one.
-    pub roster: Vec<senate_bridge::ipc::RosterCommittee>,
+    pub roster: Vec<senate_machine::ipc::RosterCommittee>,
     /// Each session's timeline, by session id ([`crate::timelines`]).
     pub timelines: std::collections::BTreeMap<String, Vec<TimelineItem>>,
     /// What a watched timeline does next, by session id: one step each
@@ -348,9 +348,9 @@ pub struct World {
     /// to `max` milliseconds (a reply streamed a few characters at a time).
     pub stream_ms: std::collections::BTreeMap<String, (u64, u64)>,
     /// Ended and stopped sessions, as `session_history` lists them.
-    pub history: Vec<senate_bridge::ipc::SessionHistoryRow>,
+    pub history: Vec<senate_machine::ipc::SessionHistoryRow>,
     /// The machine's default secretary, as `default_secretary` reads it.
-    pub secretary: senate_bridge::ipc::DefaultSecretaryState,
+    pub secretary: senate_machine::ipc::DefaultSecretaryState,
     /// The archived committees, as `archived_committees` reads them.
     pub archived: Vec<senate_core::CommitteeId>,
     /// Notes said to a session are taken but not delivered (it is not
@@ -405,7 +405,7 @@ impl World {
             growth: Default::default(),
             grow_every: None,
             stream_ms: Default::default(),
-            secretary: senate_bridge::ipc::DefaultSecretaryState::NotRecorded,
+            secretary: senate_machine::ipc::DefaultSecretaryState::NotRecorded,
             history: Vec::new(),
             archived: Vec::new(),
             hold_says: false,
@@ -431,11 +431,11 @@ pub struct FakeDaemon {
 impl FakeDaemon {
     /// A fake for a client in this process. It refuses a request without
     /// the proof `ipc::request_line` gives it, as a signed daemon does
-    /// ([`senate_bridge::ipc::fake_proofs`]): a request the app writes to
+    /// ([`senate_machine::ipc::fake_proofs`]): a request the app writes to
     /// the socket by hand fails here, not first on a person's Mac.
     #[allow(dead_code)] // the example uses `start_unproven`
     pub fn start(socket: &Path, world: Arc<Mutex<World>>) -> Self {
-        senate_bridge::ipc::fake_proofs::enable();
+        senate_machine::ipc::fake_proofs::enable();
         Self::serve(socket, world, true)
     }
 
@@ -534,7 +534,7 @@ async fn observe_serve(
         return Ok(registry.create(grant, Default::default())?);
     }
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let home = senate_bridge::Paths::from_env()?
+    let home = senate_machine::Paths::from_env()?
         .home()
         .join("observe-fake");
     std::fs::create_dir_all(&home)?;
@@ -565,7 +565,7 @@ fn proved(line: &str, proofs: bool) -> (Request, bool) {
         None => (None, line),
     };
     let request: Request = serde_json::from_str(body).unwrap();
-    let expected = senate_bridge::ipc::fake_proofs::ticket(&request, body.as_bytes());
+    let expected = senate_machine::ipc::fake_proofs::ticket(&request, body.as_bytes());
     let ok = !proofs || ticket == expected.as_deref();
     (request, ok)
 }
@@ -584,7 +584,7 @@ async fn serve(
             // What a signed daemon answers a request without its proof.
             world.lock().unwrap().unproven.push(request);
             let reply = Reply::err(IpcError::new(
-                senate_bridge::ipc::codes::NOT_A_PERSON,
+                senate_machine::ipc::codes::NOT_A_PERSON,
                 "the daemon could not tell which process sent this request: it carried no caller proof",
             ));
             let _ = w
@@ -626,7 +626,7 @@ async fn serve(
         } = &request
         {
             world.lock().unwrap().requests.push(request.clone());
-            let refusal = if *size > senate_bridge::ipc::MAX_SESSION_DROP_BYTES {
+            let refusal = if *size > senate_machine::ipc::MAX_SESSION_DROP_BYTES {
                 Some("attachments are limited to 20 MiB")
             } else if session_id == "unknown" {
                 Some("no registered session with that ID")
@@ -1146,7 +1146,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 Some(row) if row.prompt.as_ref().is_some_and(|p| !p.screen) => {
                     let tool = row.prompt.take().and_then(|p| p.tool);
                     let _ = events.send(WatchEvent::Sessions);
-                    Reply::ok(&senate_bridge::ipc::ApproveSessionReply {
+                    Reply::ok(&senate_machine::ipc::ApproveSessionReply {
                         senator: row.primary.clone(),
                         committee: row.committee.clone().unwrap_or_else(committee),
                         runtime: row.runtime,
@@ -1271,7 +1271,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             let limit = limit.unwrap_or(30).max(1);
             let page: Vec<_> = rows.iter().skip(from).take(limit).cloned().collect();
             let next = (from + page.len() < rows.len()).then(|| (from + page.len()).to_string());
-            Reply::ok(&senate_bridge::ipc::SessionHistoryReply {
+            Reply::ok(&senate_machine::ipc::SessionHistoryReply {
                 rows: page,
                 next_before: next,
             })
@@ -1287,7 +1287,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             let limit = limit.unwrap_or(30).max(1);
             let page: Vec<_> = hits.iter().skip(from).take(limit).cloned().collect();
             let next = (from + page.len() < hits.len()).then(|| (from + page.len()).to_string());
-            Reply::ok(&senate_bridge::ipc::SessionSearchReply {
+            Reply::ok(&senate_machine::ipc::SessionSearchReply {
                 hits: page,
                 next_cursor: next,
                 indexing: false,
@@ -1328,7 +1328,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             })
         }
         Request::EnsureSecretary => {
-            use senate_bridge::ipc::{DefaultSecretaryState as St, EnsureAction};
+            use senate_machine::ipc::{DefaultSecretaryState as St, EnsureAction};
             let action = match w.secretary {
                 St::Stopped => {
                     return Reply::err(IpcError::bad_request(
@@ -1353,7 +1353,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
         Request::Restore { senator, .. } => {
             let label = senator.to_string();
             if label == "office::secretary" {
-                seat_secretary(&mut w, senate_bridge::ipc::DefaultSecretaryState::Running);
+                seat_secretary(&mut w, senate_machine::ipc::DefaultSecretaryState::Running);
             }
             // A session from History: it runs again, and leaves History.
             if let Some(at) = w.history.iter().position(|r| history_label(r) == label) {
@@ -1409,18 +1409,18 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
         Request::ObserveAdmin {
             command: senate_observe::AdminRequest::SeatIdentity { id, committee: c },
         } => Reply::ok(&(id == FAKE_SEAT && c == committee()).then(|| path("claude"))),
-        Request::Conference(senate_bridge::ipc::ConferenceRequest::List { .. }) => {
+        Request::Conference(senate_machine::ipc::ConferenceRequest::List { .. }) => {
             Reply::ok(&senate_core::ConferenceList {
                 conferences: w.conferences.iter().map(|c| c.summary.clone()).collect(),
             })
         }
-        Request::Conference(senate_bridge::ipc::ConferenceRequest::Get { id, .. }) => {
+        Request::Conference(senate_machine::ipc::ConferenceRequest::Get { id, .. }) => {
             match w.conferences.iter().find(|c| c.summary.id == id) {
                 Some(detail) => Reply::ok(detail),
                 None => Reply::err(IpcError::new("not_found", format!("no conference {id}"))),
             }
         }
-        Request::Conference(senate_bridge::ipc::ConferenceRequest::Start { id, .. }) => {
+        Request::Conference(senate_machine::ipc::ConferenceRequest::Start { id, .. }) => {
             if let Some(detail) = w.conferences.iter_mut().find(|c| c.summary.id == id) {
                 detail.summary.state = senate_core::ConferenceState::InSession;
                 Reply::ok(&detail.summary)
@@ -1428,7 +1428,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 Reply::err(IpcError::new("not_found", format!("no conference {id}")))
             }
         }
-        Request::Conference(senate_bridge::ipc::ConferenceRequest::Post { id, body, .. }) => {
+        Request::Conference(senate_machine::ipc::ConferenceRequest::Post { id, body, .. }) => {
             let from = Address::senior(&w.status.person);
             if let Some(detail) = w.conferences.iter_mut().find(|c| c.summary.id == id) {
                 if detail.summary.state == senate_core::ConferenceState::Adjourned {
@@ -1467,7 +1467,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 Reply::err(IpcError::new("not_found", format!("no conference {id}")))
             }
         }
-        Request::Conference(senate_bridge::ipc::ConferenceRequest::Adjourn {
+        Request::Conference(senate_machine::ipc::ConferenceRequest::Adjourn {
             id,
             summary,
             decisions,
@@ -1693,8 +1693,8 @@ pub fn desk_fixture(w: &mut World) {
 
 pub fn busy_senate(w: &mut World) {
     desk_fixture(w);
-    use senate_bridge::ipc::{RosterCommittee, RosterMember};
     use senate_core::{Directed, Escalation};
+    use senate_machine::ipc::{RosterCommittee, RosterMember};
 
     let c = |name: &str| CommitteeId::new(name).unwrap();
     let ledger = "codex-01a206b8-8ed9-7a73-934c-f967b877774a";
@@ -1882,7 +1882,7 @@ pub fn busy_senate(w: &mut World) {
         senator: path(id),
         display_name: name.into(),
         active,
-        runtime: Some(senate_bridge::session::Runtime::Claude),
+        runtime: Some(senate_machine::session::Runtime::Claude),
         session_state: Some(if active { "idle" } else { "away" }.into()),
         status_title: None,
         session_id: None,
@@ -2130,7 +2130,7 @@ async fn watch_timeline(
 /// state, on every committee and on none, and their timelines. Call after
 /// `busy_senate`.
 pub fn session_tree(w: &mut World) {
-    use senate_bridge::ipc::LocalSessionRow;
+    use senate_machine::ipc::LocalSessionRow;
 
     let ledger = "codex-01a206b8-8ed9-7a73-934c-f967b877774a";
     let auditor = "claude-3f1d9a20-5b7e-4c11-9e0a-2d6c8b41f7aa";
@@ -2278,7 +2278,7 @@ pub fn session_tree(w: &mut World) {
 /// work. Watched, `lead`'s call completes, a Senate message arrives and it
 /// answers; `ledger` finishes its command.
 fn timelines(w: &mut World) {
-    use senate_bridge::ipc::{TimelineTodo, TimelineToolDetail as D, TimelineToolStatus as S};
+    use senate_machine::ipc::{TimelineTodo, TimelineToolDetail as D, TimelineToolStatus as S};
 
     let user = |text: &str| TimelineKind::UserMessage { text: text.into() };
     let said = |text: &str| TimelineKind::AssistantMessage { text: text.into() };
@@ -2686,7 +2686,7 @@ fn timelines(w: &mut World) {
 /// output grows in place, then completes, then the next. `FAKE_BIG=N` in
 /// the fake daemon; what `SENATE_APP_PERF=session` measures.
 pub fn marathon(w: &mut World, n: usize) {
-    use senate_bridge::ipc::{
+    use senate_machine::ipc::{
         LocalSessionRow, TimelineTodo, TimelineToolDetail as D, TimelineToolStatus as S,
     };
     let id = "marathon-1";
@@ -2900,7 +2900,7 @@ pub fn marathon(w: &mut World, n: usize) {
 /// committee, cycling Claude Code, Codex, Antigravity and ACP: the
 /// sidebar's working marks, to look at and to measure.
 pub fn working_sessions(w: &mut World, n: usize) {
-    use senate_bridge::ipc::LocalSessionRow;
+    use senate_machine::ipc::LocalSessionRow;
     let runtimes = [Runtime::Claude, Runtime::Codex, Runtime::Agy, Runtime::Acp];
     for i in 0..n {
         let runtime = runtimes[i % runtimes.len()];
@@ -2934,7 +2934,7 @@ pub fn working_sessions(w: &mut World, n: usize) {
 /// table, a list; then another request, and the reply again. Real sessions
 /// deliver whole messages; this shows the renderer's streaming path.
 pub fn streaming(w: &mut World) {
-    use senate_bridge::ipc::LocalSessionRow;
+    use senate_machine::ipc::LocalSessionRow;
     let id = "stream-1";
     w.sessions.local_rows.push(LocalSessionRow {
         attention_tier: Default::default(),
@@ -2994,10 +2994,10 @@ pub const SECRETARY: &str = "claude-5ec2e7a1-0b1c-4d2e-8f3a-4b5c6d7e8f90";
 
 fn secretary_reply(
     w: &World,
-    action: Option<senate_bridge::ipc::EnsureAction>,
-) -> senate_bridge::ipc::DefaultSecretary {
-    use senate_bridge::ipc::DefaultSecretaryState as St;
-    senate_bridge::ipc::DefaultSecretary {
+    action: Option<senate_machine::ipc::EnsureAction>,
+) -> senate_machine::ipc::DefaultSecretary {
+    use senate_machine::ipc::DefaultSecretaryState as St;
+    senate_machine::ipc::DefaultSecretary {
         committee: CommitteeId::new("office").unwrap(),
         alias: "secretary".parse().unwrap(),
         senator: (w.secretary != St::NotRecorded).then(|| SECRETARY.parse().unwrap()),
@@ -3010,8 +3010,8 @@ fn secretary_reply(
 /// `ended`, `stopped`, `elsewhere`; none recorded by default), and what an
 /// ensure leaves: its session, on `office`, as `secretary`, on this machine
 /// unless its seat is elsewhere.
-pub fn seat_secretary(w: &mut World, state: senate_bridge::ipc::DefaultSecretaryState) {
-    use senate_bridge::ipc::{DefaultSecretaryState as St, LocalSessionRow};
+pub fn seat_secretary(w: &mut World, state: senate_machine::ipc::DefaultSecretaryState) {
+    use senate_machine::ipc::{DefaultSecretaryState as St, LocalSessionRow};
     w.secretary = state;
     let id = "secretary-1";
     w.sessions.rows.retain(|r| r.session_id != id);
@@ -3080,7 +3080,7 @@ pub fn seat_secretary(w: &mut World, state: senate_bridge::ipc::DefaultSecretary
     });
 }
 
-fn history_label(r: &senate_bridge::ipc::SessionHistoryRow) -> String {
+fn history_label(r: &senate_machine::ipc::SessionHistoryRow) -> String {
     match (&r.committee, &r.alias) {
         (Some(c), Some(a)) => format!("{c}::{a}"),
         _ => r.primary.to_string(),
@@ -3088,8 +3088,8 @@ fn history_label(r: &senate_bridge::ipc::SessionHistoryRow) -> String {
 }
 
 /// A History session restored: hosted and running again, in the sidebar.
-fn revive(w: &mut World, r: &senate_bridge::ipc::SessionHistoryRow) {
-    use senate_bridge::ipc::LocalSessionRow;
+fn revive(w: &mut World, r: &senate_machine::ipc::SessionHistoryRow) {
+    use senate_machine::ipc::LocalSessionRow;
     w.sessions.rows.push(SessionRow {
         attention_tier: Default::default(),
         attention_since: None,
@@ -3139,8 +3139,8 @@ fn revive(w: &mut World, r: &senate_bridge::ipc::SessionHistoryRow) {
 }
 
 /// The searchable text of a timeline item, and what kind it is.
-fn item_text(kind: &TimelineKind) -> Option<(senate_bridge::ipc::SessionSearchKind, String)> {
-    use senate_bridge::ipc::{SessionSearchKind as K, TimelineToolDetail as D};
+fn item_text(kind: &TimelineKind) -> Option<(senate_machine::ipc::SessionSearchKind, String)> {
+    use senate_machine::ipc::{SessionSearchKind as K, TimelineToolDetail as D};
     match kind {
         TimelineKind::UserMessage { text } => Some((K::UserMessage, text.clone())),
         TimelineKind::AssistantMessage { text } => Some((K::AssistantMessage, text.clone())),
@@ -3163,7 +3163,7 @@ fn search_sessions(
     w: &World,
     query: &str,
     committee: Option<&CommitteeId>,
-) -> Vec<senate_bridge::ipc::SessionSearchHit> {
+) -> Vec<senate_machine::ipc::SessionSearchHit> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
@@ -3218,7 +3218,7 @@ fn search_sessions(
             if end < text.len() {
                 snippet.push('…');
             }
-            hits.push(senate_bridge::ipc::SessionSearchHit {
+            hits.push(senate_machine::ipc::SessionSearchHit {
                 session_id: id.clone(),
                 seq: it.seq,
                 kind,
@@ -3237,7 +3237,9 @@ fn search_sessions(
 /// a short conversation the search can find; every ninth is unreadable
 /// (its transcript gone), and only Claude Code and Codex ones restore.
 pub fn history(w: &mut World, n: usize) {
-    use senate_bridge::ipc::{SessionHistoryRow, TimelineToolDetail as D, TimelineToolStatus as S};
+    use senate_machine::ipc::{
+        SessionHistoryRow, TimelineToolDetail as D, TimelineToolStatus as S,
+    };
     let committees = ["refund-v2", "payments", "infra", "docs", ""];
     let runtimes = [Runtime::Claude, Runtime::Codex, Runtime::Agy, Runtime::Acp];
     let subjects = [
@@ -3410,8 +3412,8 @@ fn sample_stats(
     from: chrono::NaiveDate,
     to: chrono::NaiveDate,
     tz: String,
-) -> senate_bridge::stats::StatsReply {
-    use senate_bridge::stats::{
+) -> senate_machine::stats::StatsReply {
+    use senate_machine::stats::{
         Counts, Progress, Rank, SessionCounts, StatsDay, StatsReply, Tokens,
     };
     let breakdown = SessionCounts {

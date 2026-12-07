@@ -5,11 +5,11 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use senate_bridge::agent::AgentSource;
-use senate_bridge::ipc::{self, Pong, Request, StatusReply, StreamState};
-use senate_bridge::session::Runtime;
-use senate_bridge::state::{SessionUpsert, Store};
-use senate_bridge::{Paths, testenv};
+use senate_machine::agent::AgentSource;
+use senate_machine::ipc::{self, Pong, Request, StatusReply, StreamState};
+use senate_machine::session::Runtime;
+use senate_machine::state::{SessionUpsert, Store};
+use senate_machine::{Paths, testenv};
 
 const AGENTS: usize = 10;
 const COMMITTEES: usize = 25;

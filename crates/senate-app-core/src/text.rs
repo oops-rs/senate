@@ -11,8 +11,8 @@
 //! the language of `senate.toml`; they are not translated again here.
 
 use chrono::{DateTime, Utc};
-use senate_bridge::ipc::StreamState;
 use senate_core::{Kind, Locale, StatusState, TriageVerdict};
+use senate_machine::ipc::StreamState;
 
 /// `Senate: online as alice` / `Senate：已作为 alice 在线`.
 pub fn online_title(locale: Locale, person: &str) -> String {
@@ -231,8 +231,8 @@ pub fn approvals_word(locale: Locale) -> &'static str {
 }
 
 /// This Senate's registration with the Senate above.
-pub fn uplink(locale: Locale, u: &senate_bridge::ipc::UplinkStatus) -> String {
-    use senate_bridge::ipc::Registration;
+pub fn uplink(locale: Locale, u: &senate_machine::ipc::UplinkStatus) -> String {
+    use senate_machine::ipc::Registration;
     let above = u
         .parent
         .as_ref()
@@ -284,7 +284,7 @@ pub fn prompts_line(locale: Locale, prompts: usize) -> String {
 
 /// A hosted session's model, effort and speed, those that are not the
 /// runtime's default: `opus · high`, `gpt-6.2-sol · high · ultrafast`.
-pub fn model_label(model: &senate_bridge::ipc::HostedModel) -> Option<String> {
+pub fn model_label(model: &senate_machine::ipc::HostedModel) -> Option<String> {
     let parts: Vec<&str> = [&model.model, &model.effort, &model.speed]
         .into_iter()
         .filter_map(Option::as_deref)
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn a_model_label_shows_only_what_was_chosen() {
         let label = |model: Option<&str>, effort: Option<&str>, speed: Option<&str>| {
-            model_label(&senate_bridge::ipc::HostedModel::new(
+            model_label(&senate_machine::ipc::HostedModel::new(
                 model.map(str::to_owned),
                 effort.map(str::to_owned),
                 speed.map(str::to_owned),

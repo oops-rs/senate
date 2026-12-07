@@ -3,8 +3,8 @@
 
 use std::time::SystemTime;
 
-use senate_bridge::ipc::{SessionHistoryRow, SessionSearchHit, SessionSearchKind};
 use senate_core::alias::short_name;
+use senate_machine::ipc::{SessionHistoryRow, SessionSearchHit, SessionSearchKind};
 
 use crate::text;
 

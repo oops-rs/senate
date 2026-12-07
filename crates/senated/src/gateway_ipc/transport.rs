@@ -17,12 +17,12 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
-#[cfg(windows)]
-use senate_bridge::local::Stream as UnixStream;
 use senate_core::{
     AdoptedGroup, AnnouncementSection, Card, ChatSurface, CreatedGroup, NewGroup, PostTarget,
     Posted, SurfaceError,
 };
+#[cfg(windows)]
+use senate_machine::local::Stream as UnixStream;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};

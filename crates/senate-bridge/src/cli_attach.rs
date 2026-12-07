@@ -605,7 +605,7 @@ pub(super) fn run_attach(
 #[test]
 fn a_list_without_a_terminal_names_the_command_and_the_sessions() {
     use crate::ipc::HostState;
-    use crate::sessions::tests::row;
+    use crate::test_support::row;
     let rows = [
         row("claude-1", Some("reviewer"), HostState::Running),
         row("codex-2", Some("builder"), HostState::Running),
@@ -633,7 +633,7 @@ fn a_list_without_a_terminal_names_the_command_and_the_sessions() {
 #[test]
 fn the_picker_names_sessions_as_the_list_does() {
     use crate::ipc::HostState;
-    use crate::sessions::tests::row;
+    use crate::test_support::row;
     let named = row("claude-1", Some("reviewer"), HostState::Running);
     let unnamed = row(
         "claude-5bde5f64-db8f-4881-bd49-7c2dd8107ed3",

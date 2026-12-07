@@ -16,9 +16,9 @@ use chrono::Utc;
 use senate_app_core::AppState;
 use senate_app_core::link::{Backoff, Driver, Link, PUBLISH_EVERY, Sink};
 use senate_app_core::model::{Action, Failure, Model};
-use senate_bridge::approvals::{Approval, Decision, ResolvedBy};
-use senate_bridge::ipc::{Request, WatchEvent};
 use senate_core::{Locale, Seq, StatusState};
+use senate_machine::approvals::{Approval, Decision, ResolvedBy};
+use senate_machine::ipc::{Request, WatchEvent};
 
 use common::{FakeDaemon, World, alice, approval, committee, path, setup, suspended};
 
@@ -516,7 +516,7 @@ async fn reconnect_now_cuts_a_long_wait_short() {
 /// does, when it comes back.
 #[tokio::test]
 async fn a_line_that_only_asks_for_a_read_hands_over_nothing_itself() {
-    use senate_bridge::ipc::{Request, WatchEvent};
+    use senate_machine::ipc::{Request, WatchEvent};
 
     let (_dir, socket, world) = setup();
     world.lock().unwrap().sessions = common::hosted_sessions();
@@ -699,7 +699,7 @@ async fn a_request_without_its_caller_proof_is_refused_as_a_signed_daemon_refuse
     assert!(watch.next().await.unwrap().is_some());
     let session = world.lock().unwrap().sessions.rows[0].session_id.clone();
     let _ = link.timeline_watch(&session, 0).await;
-    let _: senate_bridge::ipc::SessionsReply = link.call(&Request::Sessions).await.unwrap();
+    let _: senate_machine::ipc::SessionsReply = link.call(&Request::Sessions).await.unwrap();
     let unproven = world.lock().unwrap().unproven.clone();
     assert_eq!(unproven.len(), refused, "refused: {unproven:?}");
 }

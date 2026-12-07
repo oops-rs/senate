@@ -1951,7 +1951,7 @@ fn no_profiles_shows_one_to_copy_and_where() {
 #[test]
 fn approve_without_a_name_takes_only_the_one_waiting_prompt_and_says_so() {
     use crate::ipc::{HostState, HostedPrompt};
-    use crate::sessions::tests::row;
+    use crate::test_support::row;
     let asking = |name: &str, alias: &str, screen: bool| {
         let mut row = row(name, Some(alias), HostState::Running);
         row.prompt = Some(HostedPrompt {

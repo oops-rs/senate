@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The developer-machine side of Senate: sessions, delivery, MCP tools and hooks for a person's coding agents, across every Senate the machine serves; and the `senate` command."
+description = "The `senate` command: install, status, inbox, take, sessions, the MCP server and hooks Claude Code and Codex run, for a person's coding agents on a developer machine. The machine side itself is senate-machine."
 
 # The `senate` command for people and agents on a developer machine:
 # install, status, inbox, take, init, and the MCP server and hooks that
@@ -18,43 +18,31 @@ path = "src/main.rs"
 default = ["observe-cli"]
 observe-cli = ["dep:axum", "dep:senate-observe-client", "senate-observe/replay"]
 # Stand-in caller proofs for a client's tests against a fake daemon
-# (`ipc::fake_proofs`); only senate-app-core's dev-dependency turns it on.
-fake-proofs = []
+# (`ipc::fake_proofs`, in senate-machine).
+fake-proofs = ["senate-machine/fake-proofs"]
 
 [dependencies]
+# Everything but the command: the daemon, sessions, hooks, MCP tools.
+senate-machine = { workspace = true, features = ["clap"] }
 axum = { workspace = true, optional = true }
 senate-observe-client = { workspace = true, optional = true }
 senate-observe.workspace = true
 senate-observe-protocol.workspace = true
-senate-remote-admin.workspace = true
 senate-core = { workspace = true }
 senate-markdown = { workspace = true }
 senate-acp = { workspace = true }
 senate-a2a = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util"] }
 futures = { workspace = true }
-async-trait = { workspace = true }
 reqwest = { workspace = true }
-eventsource-stream = { workspace = true }
-rmcp = { workspace = true }
-rusqlite = { workspace = true }
 dirs = { workspace = true }
-uuid = { workspace = true }
-vt100 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
-strsim = { workspace = true }
-terminal_size = { workspace = true }
-textwrap = { workspace = true }
-unicode-width = "0.2"
 serde = { workspace = true }
-# No `preserve_order`: it would change map order for every crate built with
-# this one. `install` keeps settings.json's key order itself.
 serde_json = { workspace = true }
 toml = { workspace = true }
-toml_edit = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 iana-time-zone = "0.1"
@@ -64,11 +52,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 base64 = "0.22"
-getrandom = "0.4"
-subtle = "2"
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tempfile = { workspace = true }
 # `senate update`.
 flate2 = { workspace = true }
@@ -78,36 +61,9 @@ semver = { workspace = true }
 # `senate setup remote pair --qr`: the pairing link for a phone's camera.
 qrcode = { version = "0.14", default-features = false }
 
-# Unix-only for now: hosted terminals (PTY, process groups, termios),
-# peer credentials and pid probing. See docs/windows-plan.md.
 [target.'cfg(unix)'.dependencies]
 # `senate scene`: its folder checks are Unix only.
 senate-scene.workspace = true
-libc = { workspace = true }
-pty-process = { workspace = true }
-rustix = { workspace = true }
-
-# Named pipes, SIDs and security descriptors, process facts: src/win.rs.
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Console",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_JobObjects",
-    "Win32_System_Performance",
-    "Win32_System_Pipes",
-    "Win32_System_Threading",
-] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = { version = "3.7", default-features = false }
-
-[build-dependencies]
-cc = "1"
 
 # A native Codex session end to end; also its own fake `codex` (no libtest).
 [[test]]
@@ -115,11 +71,22 @@ name = "native_codex"
 harness = false
 
 [dev-dependencies]
+# The integration tests read state.db, speak MCP and drive PTYs themselves.
+rusqlite = { workspace = true }
+rmcp = { workspace = true }
+uuid = { workspace = true }
+vt100 = { workspace = true }
+senate-remote-admin.workspace = true
 senate-server.workspace = true
 senate-log.workspace = true
 axum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+pty-process = { workspace = true }
+rustix = { workspace = true }
 
 [lints]
 workspace = true

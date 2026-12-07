@@ -64,16 +64,19 @@ impl Names {
             // the app knows.
             Mention::Locator(loc) if loc.senate().is_some() => self.locator(loc),
             // Everything else as the daemon's notifications name it too.
-            _ => {
-                senate_bridge::person::shown(mention, committee, self.aliases.as_ref(), self.locale)
-            }
+            _ => senate_machine::person::shown(
+                mention,
+                committee,
+                self.aliases.as_ref(),
+                self.locale,
+            ),
         }
     }
 
     /// `text` with every mention in it as people are shown it on
     /// `committee`: what a notification, which shows plain text, says.
     pub fn plain(&self, text: &str, committee: Option<&CommitteeId>) -> String {
-        senate_bridge::person::plain(text, |m| self.display(m, committee))
+        senate_machine::person::plain(text, |m| self.display(m, committee))
     }
 
     /// A local desk destination uses the seat's name on its own committee.

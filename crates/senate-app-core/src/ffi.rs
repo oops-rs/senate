@@ -15,15 +15,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Utc;
-use senate_bridge::Paths;
-use senate_bridge::approvals::{Approval, Decision};
-use senate_bridge::ipc::{
+use senate_core::alias::AliasName;
+use senate_core::{CommitteeId, EventId, Locale, Mention, Seq};
+use senate_machine::Paths;
+use senate_machine::approvals::{Approval, Decision};
+use senate_machine::ipc::{
     DefaultSecretary, DefaultSecretaryState, DeskDecision, DeskItemDetail, DeskOutcome,
     EnsureAction, Request, SessionRow, SessionSelector, ThreadReply, TimelineDirection,
     TimelineReply,
 };
-use senate_core::alias::AliasName;
-use senate_core::{CommitteeId, EventId, Locale, Mention, Seq};
 use tokio::runtime::{Handle, Runtime};
 
 use crate::activity::{ActivityListener, CommitteeThreadPage};
@@ -694,7 +694,7 @@ impl AppCore {
         enabled: bool,
         user_verified: bool,
     ) -> Result<bool, CoreError> {
-        let reply: senate_bridge::ipc::UnsafeModeReply = self
+        let reply: senate_machine::ipc::UnsafeModeReply = self
             .on_runtime_as(user_verified, move |driver| async move {
                 let reply = driver.read(&Request::SetUnsafeMode { enabled }).await?;
                 tokio::spawn(async move { driver.refresh_status().await });
@@ -710,7 +710,7 @@ impl AppCore {
     pub async fn set_profile_card(&self, document: String) -> Result<(), CoreError> {
         let request = Request::SetCard {
             session: SessionSelector::default(),
-            target: senate_bridge::ipc::CardTarget::Own,
+            target: senate_machine::ipc::CardTarget::Own,
             document,
         };
         self.on_runtime(
@@ -865,7 +865,7 @@ impl AppCore {
                     .await
             })
             .await?;
-        let posted: senate_bridge::ipc::Posted =
+        let posted: senate_machine::ipc::Posted =
             serde_json::from_value(posted).map_err(|e| CoreError::Failed {
                 message: e.to_string(),
             })?;
@@ -1001,7 +1001,7 @@ impl AppCore {
             limit: limit.map(|limit| limit as usize),
             cursor,
         };
-        let reply: senate_bridge::ipc::CommitteeThreadPage = self
+        let reply: senate_machine::ipc::CommitteeThreadPage = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
         Ok(reply.into())
@@ -1068,7 +1068,7 @@ impl AppCore {
     pub async fn conference_detail(&self, id: String) -> Result<ConferenceDetailView, CoreError> {
         let id = self.conference_id(&id)?;
         let locale = self.locale();
-        let request = Request::Conference(senate_bridge::ipc::ConferenceRequest::Get {
+        let request = Request::Conference(senate_machine::ipc::ConferenceRequest::Get {
             session: SessionSelector::default(),
             id,
         });
@@ -1091,7 +1091,7 @@ impl AppCore {
     pub async fn start_conference(&self, id: String) -> Result<ConferenceSummaryView, CoreError> {
         let id = self.conference_id(&id)?;
         let locale = self.locale();
-        let request = Request::Conference(senate_bridge::ipc::ConferenceRequest::Start {
+        let request = Request::Conference(senate_machine::ipc::ConferenceRequest::Start {
             session: SessionSelector::default(),
             id,
         });
@@ -1107,7 +1107,7 @@ impl AppCore {
         body: String,
     ) -> Result<ConferenceDetailView, CoreError> {
         let conf_id = self.conference_id(&id)?;
-        let post_req = Request::Conference(senate_bridge::ipc::ConferenceRequest::Post {
+        let post_req = Request::Conference(senate_machine::ipc::ConferenceRequest::Post {
             session: SessionSelector::default(),
             id: conf_id.clone(),
             body,
@@ -1127,7 +1127,7 @@ impl AppCore {
     ) -> Result<ConferenceSummaryView, CoreError> {
         let id = self.conference_id(&id)?;
         let locale = self.locale();
-        let request = Request::Conference(senate_bridge::ipc::ConferenceRequest::Adjourn {
+        let request = Request::Conference(senate_machine::ipc::ConferenceRequest::Adjourn {
             decision: Default::default(),
             session: SessionSelector::default(),
             id,
@@ -1247,7 +1247,7 @@ impl AppCore {
             to: date(&to)?,
             tz,
         };
-        let data: senate_bridge::stats::StatsReply = self
+        let data: senate_machine::stats::StatsReply = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
         Ok(data.into())
@@ -1273,7 +1273,7 @@ impl AppCore {
             before,
             limit: Some(limit as usize),
         };
-        let reply: senate_bridge::ipc::SessionHistoryReply = self
+        let reply: senate_machine::ipc::SessionHistoryReply = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
         Ok(crate::history::HistoryPage {
@@ -1303,7 +1303,7 @@ impl AppCore {
             limit: Some(limit as usize),
             cursor,
         };
-        let reply: senate_bridge::ipc::SessionSearchReply = self
+        let reply: senate_machine::ipc::SessionSearchReply = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
         Ok(crate::history::SearchPage {
@@ -1555,7 +1555,7 @@ fn init_logging() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "senate_app_core=info,senate_bridge=warn".into());
+            .unwrap_or_else(|_| "senate_app_core=info,senate_machine=warn".into());
         // stderr for a run from a shell (`RUST_LOG`); the unified log for
         // every run, where Console and `log stream` find it.
         let stderr = tracing_subscriber::fmt::layer()
@@ -1750,7 +1750,7 @@ pub struct PersonApprovalPrompt {
 #[cfg(feature = "desktop")]
 #[uniffi::export]
 pub fn person_approval_prompts(home: String) -> Vec<PersonApprovalPrompt> {
-    senate_bridge::app_confirmation::pending(&Paths::new(home))
+    senate_machine::app_confirmation::pending(&Paths::new(home))
         .into_iter()
         .map(|prompt| PersonApprovalPrompt {
             id: prompt.id.to_string(),
@@ -1765,7 +1765,7 @@ pub fn person_approval_prompts(home: String) -> Vec<PersonApprovalPrompt> {
 #[uniffi::export]
 pub fn resolve_person_approval(home: String, id: String, approved: bool) -> bool {
     id.parse()
-        .is_ok_and(|id| senate_bridge::app_confirmation::respond(&Paths::new(home), id, approved))
+        .is_ok_and(|id| senate_machine::app_confirmation::respond(&Paths::new(home), id, approved))
 }
 
 #[cfg(feature = "desktop")]
@@ -1779,7 +1779,7 @@ pub struct PersonSecurityStatus {
 #[uniffi::export]
 pub fn person_security_status(home: String) -> PersonSecurityStatus {
     let (approval_touch_required, notice) =
-        senate_bridge::app_confirmation::security_status(&Paths::new(home));
+        senate_machine::app_confirmation::security_status(&Paths::new(home));
     PersonSecurityStatus {
         approval_touch_required,
         notice,
@@ -1789,5 +1789,5 @@ pub fn person_security_status(home: String) -> PersonSecurityStatus {
 #[cfg(feature = "desktop")]
 #[uniffi::export]
 pub fn set_person_approval_touch(home: String, required: bool) -> bool {
-    senate_bridge::app_confirmation::set_approval_touch(&Paths::new(home), required)
+    senate_machine::app_confirmation::set_approval_touch(&Paths::new(home), required)
 }

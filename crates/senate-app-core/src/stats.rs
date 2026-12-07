@@ -41,9 +41,9 @@ pub struct StatsReport {
     pub notes: Vec<String>,
 }
 
-impl From<senate_bridge::stats::StatsReply> for StatsReport {
-    fn from(reply: senate_bridge::stats::StatsReply) -> Self {
-        let ranks = |rows: Vec<senate_bridge::stats::Rank>| {
+impl From<senate_machine::stats::StatsReply> for StatsReport {
+    fn from(reply: senate_machine::stats::StatsReply) -> Self {
+        let ranks = |rows: Vec<senate_machine::stats::Rank>| {
             rows.into_iter()
                 .map(|row| StatsRank {
                     name: row.name,

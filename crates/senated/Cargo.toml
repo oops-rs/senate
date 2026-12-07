@@ -22,7 +22,7 @@ senate-log = { workspace = true }
 senate-server = { workspace = true }
 senate-speaker = { workspace = true }
 senate-work = { workspace = true }
-senate-bridge = { workspace = true }
+senate-machine = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

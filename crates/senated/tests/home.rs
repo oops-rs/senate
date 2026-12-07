@@ -9,10 +9,10 @@
 use std::path::Path;
 
 use rusqlite::{Connection, params};
-use senate_bridge::config::Hosted;
-use senate_bridge::daemon::Timing;
-use senate_bridge::{BridgeConfig, Paths};
 use senate_core::{CommitteeId, Hub, Seq};
+use senate_machine::config::Hosted;
+use senate_machine::daemon::Timing;
+use senate_machine::{BridgeConfig, Paths};
 use senated::Machine;
 
 const LOG_V1: &str = include_str!("../../senate-log/migrations-sqlite/0001_init.sql");
@@ -194,7 +194,7 @@ async fn an_old_home_starts_with_its_log_read_marks_and_queue_intact() {
     machine.shutdown().await;
 
     // state.db: the read mark and codex's queued item are still there.
-    let store = senate_bridge::state::Store::open(&paths.state_db()).unwrap();
+    let store = senate_machine::state::Store::open(&paths.state_db()).unwrap();
     assert_eq!(store.seen(&refund).unwrap(), vec![(Seq(1), Seq(2))]);
     let codex = "codex".parse().unwrap();
     let item = store.item(&codex, &refund, Seq(3)).unwrap().unwrap();

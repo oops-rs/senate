@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-#[cfg(windows)]
-use senate_bridge::local::Stream as UnixStream;
 use senate_core::{
     AnnouncementSection, Card, ChatSurface, CreatedGroup, Link, Locale, NewGroup, PostTarget,
     StatusState, Step, SurfaceError,
 };
+#[cfg(windows)]
+use senate_machine::local::Stream as UnixStream;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]

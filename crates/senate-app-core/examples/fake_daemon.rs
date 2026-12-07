@@ -32,9 +32,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
-use senate_bridge::Paths;
+use senate_machine::Paths;
 #[cfg(unix)]
-use senate_bridge::ipc::WatchEvent;
+use senate_machine::ipc::WatchEvent;
 
 #[cfg(not(unix))]
 fn main() {
@@ -45,7 +45,7 @@ fn main() {
 #[tokio::main]
 async fn main() {
     assert!(
-        std::env::var_os(senate_bridge::paths::HOME_ENV).is_some_and(|v| !v.is_empty()),
+        std::env::var_os(senate_machine::paths::HOME_ENV).is_some_and(|v| !v.is_empty()),
         "set SENATE_HOME to a scratch directory: this fake must not run in the real home"
     );
     let paths = Paths::from_env().expect("a Senate home");
@@ -109,7 +109,7 @@ async fn main() {
     // FAKE_SECRETARY=<state>: the default secretary already there
     // (running, paused, ended, stopped, elsewhere); none by default.
     if let Ok(v) = std::env::var("FAKE_SECRETARY") {
-        use senate_bridge::ipc::DefaultSecretaryState as St;
+        use senate_machine::ipc::DefaultSecretaryState as St;
         let state = match v.as_str() {
             "running" => St::Running,
             "paused" => St::Paused,

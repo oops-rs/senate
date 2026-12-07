@@ -10,14 +10,14 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use senate_bridge::approvals::Approval;
-use senate_bridge::ipc::{SenateDocket, SessionRow, StatusReply, StreamState};
-use senate_bridge::session::Runtime;
 use senate_core::{
     Address, Awaiting, CommissionBucket, ConferenceActionItem, ConferenceReport, ConferenceState,
     ConferenceSummary, DocketItem, Kind, Locale, Mention, SeatStatus, SenatorName, SpeakerSeat,
     ThreadSummary,
 };
+use senate_machine::approvals::Approval;
+use senate_machine::ipc::{SenateDocket, SessionRow, StatusReply, StreamState};
+use senate_machine::session::Runtime;
 use serde::Serialize;
 
 use crate::model::{CommissionEntry, Model, Waiting, escalated_to_now, presider_of};
@@ -312,7 +312,7 @@ impl From<&SessionRow> for HostedSession {
             host_warning: r
                 .host_health
                 .as_deref()
-                .map(senate_bridge::ipc::HostHealth::notice),
+                .map(senate_machine::ipc::HostHealth::notice),
         }
     }
 }
@@ -1348,7 +1348,7 @@ fn senate_info(s: &StatusReply, primary: bool, locale: Locale, now: DateTime<Utc
     }
 }
 
-fn roster_committee(c: &senate_bridge::ipc::RosterCommittee) -> RosterCommittee {
+fn roster_committee(c: &senate_machine::ipc::RosterCommittee) -> RosterCommittee {
     RosterCommittee {
         committee: c.committee.to_string(),
         chair_id: c.chair.as_ref().map(ToString::to_string),
@@ -1457,7 +1457,7 @@ fn agents(model: &Model, waiting: &[Waiting]) -> Vec<AgentInfo> {
                 .sessions
                 .iter()
                 .filter(|x| {
-                    &x.agent == path && x.state != senate_bridge::session::SessionState::Ended
+                    &x.agent == path && x.state != senate_machine::session::SessionState::Ended
                 })
                 .collect();
             let active = i == 0

@@ -160,7 +160,7 @@ impl WorkSection {
 /// [`secretary_dir`]).
 #[derive(Clone)]
 pub struct SenatedConfig {
-    pub managed: senate_bridge::managed::Config,
+    pub managed: senate_machine::managed::Config,
     pub server: ServerConfig,
     /// `[work]`; `None`: the built-in session does no coding work.
     pub work: Option<WorkSection>,
@@ -168,7 +168,7 @@ pub struct SenatedConfig {
 
 /// The regular Senate routes authorize every seat operation as its owner.
 pub(crate) fn seat_owner(
-    seat: &senate_bridge::managed::Seat,
+    seat: &senate_machine::managed::Seat,
     roster: &senate_core::RosterConfig,
 ) -> Result<senate_core::Name, String> {
     if roster
@@ -241,7 +241,7 @@ impl SenatedConfig {
         if work.is_some() && !server.extra.contains_key("model") {
             return Err(SenatedConfigError::WorkWithoutSpeaker);
         }
-        let managed: senate_bridge::managed::Config = toml::Value::Table(server.extra.clone())
+        let managed: senate_machine::managed::Config = toml::Value::Table(server.extra.clone())
             .try_into()
             .map_err(|source| SenatedConfigError::Section {
                 section: "managed senators",
