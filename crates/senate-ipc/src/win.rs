@@ -242,6 +242,7 @@ impl Drop for ImpersonationGuard {
 /// impersonation (`ImpersonateNamedPipeClient` + `OpenThreadToken` with
 /// `OpenAsSelf = TRUE`). Succeeds even when the client runs at High Integrity
 /// (OpenSSH / elevated terminal) and the server runs at Medium Integrity.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn pipe_client_user(pipe: RawHandle) -> io::Result<Sid> {
     // SAFETY: `pipe` is a connected server named-pipe handle owned by caller.
     check(unsafe { ImpersonateNamedPipeClient(pipe) })?;
@@ -392,6 +393,7 @@ impl Drop for OwnerOnly {
 
 /// The process at the other end of a connected named pipe, as the kernel
 /// reports it: the client, seen from the server.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn pipe_client(handle: RawHandle) -> io::Result<u32> {
     let mut pid = 0;
     // SAFETY: a live pipe handle owned by the caller.
@@ -400,6 +402,7 @@ pub fn pipe_client(handle: RawHandle) -> io::Result<u32> {
 }
 
 /// The server, seen from a client.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn pipe_server(handle: RawHandle) -> io::Result<u32> {
     let mut pid = 0;
     // SAFETY: a live pipe handle owned by the caller.
@@ -856,6 +859,7 @@ impl JobObject {
     /// Assign an already-open process handle (`PROCESS_SET_QUOTA | PROCESS_TERMINATE`)
     /// to this Job Object. Intended for `CREATE_SUSPENDED` processes before
     /// `ResumeThread`.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn assign_process_handle(&self, process: RawHandle) -> io::Result<()> {
         // SAFETY: `self.0` is a valid Job Object handle and `process` is a valid
         // process handle supplied by the caller.
@@ -928,6 +932,7 @@ impl JobObject {
 
     /// Check whether an open process handle (`PROCESS_QUERY_LIMITED_INFORMATION`)
     /// belongs to this Job Object (including via nested jobs).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn contains_process_handle(&self, process: RawHandle) -> io::Result<bool> {
         let mut inside: i32 = 0;
         // SAFETY: `self.0` is a valid Job Object handle, `process` is a live

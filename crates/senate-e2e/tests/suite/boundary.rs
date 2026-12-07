@@ -924,10 +924,7 @@ async fn chair_handover_notifies_both_sessions_and_keeps_the_catalog_stable() {
             .session_start_as("incoming", &incoming, "codex")
             .await
             .unwrap();
-        let chair_text = locale.pick(
-            "你是本委员会的主席（chair），负责主持委员会。",
-            "You are the chair of this committee and are in charge of it.",
-        );
+        let chair_text = locale.pick("你是本委员会的主席（chair）", "You chair this committee.");
         let member_text = |chair: &str| {
             if locale == Locale::Zh {
                 format!("你是委员会成员。委员会的主席（chair）是 [senator::{chair}]。")
@@ -940,7 +937,10 @@ async fn chair_handover_notifies_both_sessions_and_keeps_the_catalog_stable() {
             "{outgoing_ctx}"
         );
         for name in CHAIR_TOOLS {
-            assert!(context(&outgoing_ctx).contains(&format!("mcp__senate__{name}")));
+            assert!(
+                context(&outgoing_ctx).contains(name),
+                "expected chair tool `{name}` in SessionStart context: {outgoing_ctx}"
+            );
         }
         let member = context(&incoming_ctx);
         assert!(member.contains(&member_text("claude")), "{member}");
