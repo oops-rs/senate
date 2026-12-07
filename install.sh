@@ -7,14 +7,14 @@
 #
 # Environment variables:
 #   SENATE_VERSION      Release tag to install (default: latest release)
-#   SENATE_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
+#   SENATE_INSTALL_DIR  Destination directory (default: /usr/local/bin on Linux when writable, else $HOME/.local/bin)
 #   SENATE_REPO         GitHub repository (default: oops-rs/senate)
 
 set -eu
 
 REPO="${SENATE_REPO:-oops-rs/senate}"
 VERSION="${SENATE_VERSION:-}"
-INSTALL_DIR="${SENATE_INSTALL_DIR:-$HOME/.local/bin}"
+INSTALL_DIR="${SENATE_INSTALL_DIR:-}"
 DRY_RUN=0
 
 say() {
@@ -39,7 +39,7 @@ Usage:
 
 Options:
   -v, --version <tag>   Release tag or version to install (e.g. v0.15.0 or 0.15.0)
-  -d, --dir <path>      Install directory (default: ~/.local/bin)
+  -d, --dir <path>      Install directory (default: /usr/local/bin on Linux when writable, else ~/.local/bin)
   --dry-run             Print resolved target, version, URLs, and exit
   -h, --help            Show this help message
 
@@ -171,6 +171,25 @@ verify_sha256() {
     say "verified SHA-256 (${actual})"
 }
 
+default_install_dir() {
+    os="$(uname -s 2>/dev/null || echo unknown)"
+    if [ "$os" = "Linux" ]; then
+        if [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ] || { [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; }; then
+            case ":${PATH:-}:" in
+                *":/usr/local/bin:"*)
+                    echo "/usr/local/bin"
+                    return
+                    ;;
+            esac
+        fi
+    fi
+    echo "${HOME}/.local/bin"
+}
+
+if [ -z "$INSTALL_DIR" ]; then
+    INSTALL_DIR="$(default_install_dir)"
+fi
+
 TARGET="$(detect_target)"
 
 if [ -z "$VERSION" ]; then
@@ -247,5 +266,5 @@ case ":${PATH:-}:" in
 esac
 
 printf '\nNext steps:\n'
-printf '  First time:  senate setup init --local --person <you> && senate setup install --yes && senate setup service install --yes\n'
+printf '  First time:  senate setup\n'
 printf '  Upgrading:   senate setup service install --yes && senate setup doctor\n'
