@@ -135,6 +135,7 @@ pub(super) fn complete() {
                     })
                     .collect();
                 rows.extend(canonical);
+                let rows = prioritize_committee_scopes(rows, &current.to_string_lossy());
                 let _ = write_candidates(shell, rows, &mut std::io::stdout().lock());
             }
         }
@@ -191,6 +192,8 @@ pub(super) fn register(shell: Shell) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
     if matches!(shell, Shell::Bash) {
         stdout.write_all(include_bytes!("cli_completion.bash"))?;
+    } else if matches!(shell, Shell::Zsh) {
+        stdout.write_all(include_bytes!("cli_completion.zsh"))?;
     } else if matches!(shell, Shell::Fish) {
         // Fish appends a rule each time `complete` is called. Guard only
         // our registration so sourcing it preserves user-defined rules.
@@ -279,6 +282,50 @@ pub(super) fn request<T: serde::de::DeserializeOwned>(request: &Request) -> Opti
     // The one-shot completion process must not wait for it at shutdown.
     rt.shutdown_background();
     reply
+}
+
+fn prioritize_committee_scopes(
+    rows: Vec<CompletionCandidate>,
+    current: &str,
+) -> Vec<CompletionCandidate> {
+    if let Some((scope, _)) = current.split_once("::") {
+        let prefix = format!("{scope}::");
+        return rows
+            .into_iter()
+            .filter(|row| {
+                let value = row.get_value().to_string_lossy();
+                value
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.is_empty())
+            })
+            .collect();
+    }
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &rows {
+        let value = row.get_value().to_string_lossy();
+        if let Some((committee, member)) = value.split_once("::")
+            && !committee.is_empty()
+            && !member.is_empty()
+            && committee != "senator"
+            && committee.starts_with(current)
+        {
+            *counts.entry(committee.to_owned()).or_insert(0) += 1;
+        }
+    }
+    if counts.is_empty() {
+        return rows;
+    }
+
+    let mut out = Vec::with_capacity(counts.len() + rows.len());
+    for (committee, count) in counts {
+        out.push(
+            CompletionCandidate::new(format!("{committee}::"))
+                .help(Some(format!("committee ({count})").into())),
+        );
+    }
+    out.extend(rows);
+    out
 }
 
 fn candidates(values: impl IntoIterator<Item = String>) -> Vec<CompletionCandidate> {
@@ -785,6 +832,49 @@ mod tests {
             write_candidates(shell, rows(), &mut output).expect("writing to a vector");
             assert_eq!(output, expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn committee_prefixes_sort_before_full_senator_names_and_scope_filters_members() {
+        let rows = || {
+            described([
+                ("commons-knowledge".into(), "codex · running".into()),
+                (
+                    "commons-remote-knowledge::commons-knowledge".into(),
+                    "codex · running".into(),
+                ),
+                ("commons::chair".into(), "hosted role".into()),
+                ("commons::dial-client".into(), "agy · stopped".into()),
+                ("senator::alice".into(), "commons".into()),
+            ])
+        };
+
+        // Before `::`: matching committee prefixes appear first, never `senator::`.
+        let before = prioritize_committee_scopes(rows(), "com");
+        let values: Vec<String> = before
+            .iter()
+            .map(|c| c.get_value().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "commons::",
+                "commons-remote-knowledge::",
+                "commons-knowledge",
+                "commons-remote-knowledge::commons-knowledge",
+                "commons::chair",
+                "commons::dial-client",
+                "senator::alice",
+            ]
+        );
+
+        // After `commons::`: only senators inside `commons::` remain.
+        let scoped = prioritize_committee_scopes(rows(), "commons::");
+        let scoped_values: Vec<String> = scoped
+            .iter()
+            .map(|c| c.get_value().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(scoped_values, ["commons::chair", "commons::dial-client"]);
     }
 }
 
