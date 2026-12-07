@@ -471,8 +471,6 @@ pub(super) fn run_service(command: ServiceCmd, output: Output) -> anyhow::Result
             let plan = service::plan_install(&spec, &senated);
             if yes {
                 let paths = Paths::new(&spec.senate_home);
-                crate::config::check_legacy_person_token_consumers(&paths)
-                    .map_err(anyhow::Error::msg)?;
                 if paths
                     .hosted(crate::paths::HOSTED_KEY)
                     .join("token")
