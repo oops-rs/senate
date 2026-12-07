@@ -153,7 +153,8 @@ pub(super) fn spawn_watch(
         loop {
             let page = match fetch_page(&source, &session_id).await {
                 Ok(page) => page,
-                Err(_) => {
+                Err(error) => {
+                    tracing::debug!(session_id, %error, "timeline fetch failed");
                     {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.status == TimelineStatus::Loading {
@@ -199,13 +200,17 @@ enum StreamEnd {
     Closed,
 }
 
-async fn fetch_page(source: &TimelineSource, session_id: &str) -> anyhow::Result<TimelineReply> {
-    let request = Request::Timeline {
+fn initial_page_request(session_id: &str) -> Request {
+    Request::Timeline {
         session_id: session_id.to_owned(),
-        direction: TimelineDirection::Before,
+        direction: TimelineDirection::Tail,
         cursor: None,
         limit: Some(INITIAL_LIMIT),
-    };
+    }
+}
+
+async fn fetch_page(source: &TimelineSource, session_id: &str) -> anyhow::Result<TimelineReply> {
+    let request = initial_page_request(session_id);
     match source {
         TimelineSource::Local(paths) => {
             let reply: TimelineReply =
@@ -764,5 +769,17 @@ mod tests {
         let lines = state.lines(100, false, Locale::En, Widths::WIDEST);
         assert!(lines.iter().any(|l| l.contains("✓") && l.contains("Bash")));
         assert!(lines.iter().any(|l| l.contains("working")));
+    }
+
+    #[test]
+    fn initial_page_uses_tail_direction_without_cursor() {
+        assert!(matches!(
+            initial_page_request("s-1"),
+            Request::Timeline {
+                direction: TimelineDirection::Tail,
+                cursor: None,
+                ..
+            }
+        ));
     }
 }

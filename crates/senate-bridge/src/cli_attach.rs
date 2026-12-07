@@ -424,7 +424,7 @@ pub(super) async fn attach_target(
         if read_only {
             return crate::host::view::watch_one(crate::host::view::Session {
                 title: label.clone(),
-                key: label.clone(),
+                key: info.session_id,
                 alias: label,
                 attached: false,
                 tty,
