@@ -3,22 +3,6 @@ import SenateCore
 
 extension CommissionThread {
     var commissionKey: String { "\(committee):\(root)" }
-
-    func matchesQuery(_ q: String) -> Bool {
-        guard !q.isEmpty else { return true }
-        return title.localizedCaseInsensitiveContains(q)
-            || committee.localizedCaseInsensitiveContains(q)
-            || (phase?.localizedCaseInsensitiveContains(q) ?? false)
-            || (nextOwner?.localizedCaseInsensitiveContains(q) ?? false)
-            || (summaryLine?.localizedCaseInsensitiveContains(q) ?? false)
-            || (originLabel?.localizedCaseInsensitiveContains(q) ?? false)
-            || (owner?.localizedCaseInsensitiveContains(q) ?? false)
-            || artifacts.contains {
-                $0.label.localizedCaseInsensitiveContains(q)
-                    || $0.value.localizedCaseInsensitiveContains(q)
-            }
-            || "\(root)" == q
-    }
 }
 
 struct CommissionRow: View {
