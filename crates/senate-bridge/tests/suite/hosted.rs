@@ -3890,7 +3890,7 @@ async fn watch_stop_restore_attach_returns_to_the_same_session() {
         input.write_all(b"jx").await.unwrap();
         wait_terminal_output(&mut output, b"Stop refund-v2::reviewer?").await;
         input.write_all(b"n").await.unwrap();
-        wait_terminal_output(&mut output, b"Tab pane").await;
+        wait_terminal_output(&mut output, b"b sidebar").await;
         input.write_all(b"x").await.unwrap();
         wait_terminal_output(&mut output, b"Stop refund-v2::reviewer?").await;
         input.write_all(b"y").await.unwrap();
@@ -3902,7 +3902,7 @@ async fn watch_stop_restore_attach_returns_to_the_same_session() {
         input.write_all(b"watch-restored\rpaint\r").await.unwrap();
         wait_terminal_output(&mut output, b"fixture TUI").await;
         input.write_all(b"\x1d").await.unwrap();
-        wait_terminal_output(&mut output, b"Tab pane").await;
+        wait_terminal_output(&mut output, b"b sidebar").await;
         input.write_all(b"q").await.unwrap();
         assert!(
             tokio::time::timeout(TIMEOUT, child.wait())
