@@ -2033,14 +2033,14 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "senate"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "senate-bridge",
 ]
 
 [[package]]
 name = "senate-a2a"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "senate-acp"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2068,7 +2068,7 @@ dependencies = [
 
 [[package]]
 name = "senate-bridge"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "senate-core"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "senate-ipc"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "senate-machine"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "senate-markdown"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "comrak",
  "senate-core",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-client"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "senate-observe-protocol"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "chrono",
  "schemars",
@@ -2258,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "senate-remote-admin"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "senate-scene"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "hex",
  "rustix",
