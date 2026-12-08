@@ -1306,18 +1306,43 @@ impl Viewer {
             .collect()
     }
 
-    /// The tiles the finder's query matches, live sessions first then best match.
+    /// Matching senators in the current committee first, followed by the
+    /// rest of the results in live-session and fuzzy-match order.
     fn found(&self) -> Vec<(usize, finder::Match)> {
         let query = self.finder.as_ref().map_or("", |f| f.query.as_str());
+        let committee = self
+            .tiles
+            .get(self.focus)
+            .map(|t| &t.session)
+            .filter(|session| {
+                !session.pinned
+                    && !session.committee.is_empty()
+                    && self.conferences.room.is_none()
+                    && !self.conferences.ephemeral(session)
+            })
+            .map(|session| session.committee.as_str());
         let mut ranked = finder::rank(query, self.titles());
-        if query.trim().is_empty() {
-            ranked.sort_by_key(|&(idx, _)| (self.find_tier(idx), idx));
-        } else {
-            ranked.sort_by_key(|&(idx, ref m)| {
-                let tier = self.find_tier(idx);
-                (tier >= 3, std::cmp::Reverse(m.score), tier, idx)
-            });
-        }
+        ranked.sort_by_key(|&(idx, ref m)| {
+            let local =
+                self.tiles.get(idx).map(|t| &t.session).filter(|session| {
+                    !session.pinned && Some(session.committee.as_str()) == committee
+                });
+            let priority = match local {
+                Some(session) if session.chair => 0,
+                Some(_) => 1,
+                None => 2,
+            };
+            let attention = local.map(|s| s.attention_tier.sort_key(s.attention_since));
+            let tier = self.find_tier(idx);
+            (
+                priority,
+                attention,
+                tier >= 3,
+                std::cmp::Reverse(m.score),
+                tier,
+                idx,
+            )
+        });
         ranked
     }
 
@@ -1593,7 +1618,7 @@ impl Viewer {
                 let count = &mut self.unknown_csi[class as usize];
                 *count = count.saturating_add(1);
             }
-            Key::Find => self.finder = Some(Finder::new(self.focus)),
+            Key::Find => self.finder = Some(Finder::default()),
             Key::Help => self.help = true,
             Key::Next | Key::Prev => {
                 for _ in 0..count.unwrap_or(1) {
@@ -1639,15 +1664,14 @@ impl Viewer {
     fn edit(&mut self, edit: Edit) -> Option<Left> {
         let found = self.found();
         let finder = self.finder.as_mut()?;
+        let last = found.len().saturating_sub(1);
         match edit {
-            Edit::Up => finder.selected = finder.selected.min(found.len()).saturating_sub(1),
-            Edit::Down => {
-                finder.selected = (finder.selected + 1).min(found.len().saturating_sub(1));
-            }
+            Edit::Up => finder.selected = finder.selected.saturating_add(1).min(last),
+            Edit::Down => finder.selected = finder.selected.min(last).saturating_sub(1),
             Edit::Detach => return Some(Left::Quit),
             Edit::Close => self.finder = None,
             Edit::Accept | Edit::Show => {
-                let chosen = found.get(finder.selected.min(found.len().saturating_sub(1)));
+                let chosen = found.get(finder.selected.min(last));
                 // Nothing matches: the finder stays open.
                 let (tile, _) = chosen?;
                 let tile = *tile;
@@ -3417,7 +3441,7 @@ mod tests {
         type_in(&mut v, b"\t");
         assert!(v.finder.is_none());
         assert_eq!(focused(&v), "senate::reviewer");
-        // Ctrl-P opens it too; Ctrl-N/J and arrows move; Enter attaches.
+        // Ctrl-P opens it too, Up selects the next match, and Enter attaches.
         type_in(&mut v, b"\x10pay led");
         let found: Vec<&str> = v
             .found()
@@ -3425,7 +3449,7 @@ mod tests {
             .map(|(tile, _)| v.tiles[*tile].session.alias.as_str())
             .collect();
         assert_eq!(found, ["payments::ledger", "payments::lead"], "best first");
-        type_in(&mut v, b"\x0e");
+        type_in(&mut v, b"\x1b[A");
         assert_eq!(
             attached(type_in(&mut v, b"\r")).as_deref(),
             Some("payments::lead")
@@ -3476,14 +3500,17 @@ mod tests {
             "{:?}",
             lines[header]
         );
-        assert!(lines[header + 1].contains("> led"));
-        assert!(lines[header + 2].contains("├──"));
+        let prompt = lines
+            .iter()
+            .position(|line| line.contains("> led"))
+            .unwrap();
+        assert!(lines[prompt + 1].contains("╰─"));
         assert!(
-            lines[header + 3].contains("▸ payments::ledger · claude"),
-            "best first"
+            lines[prompt - 1].contains("▸ payments::ledger · claude"),
+            "best match sits closest to the prompt"
         );
         assert!(
-            lines[header + 4].contains("♛ payments::lead"),
+            lines[prompt - 2].contains("♛ payments::lead"),
             "the chair marked"
         );
         // Centred: as far from the left edge as from the right.
@@ -3491,9 +3518,9 @@ mod tests {
         let left_cols = lines[header][..left].chars().count();
         assert_eq!(left_cols, (100 - 84) / 2);
         // The chosen line is inverted, a matched letter bold.
-        let chosen = header + 3;
+        let chosen = prompt - 1;
         let at = lines[chosen].find("ledger").unwrap();
-        let col = u16::try_from(lines[chosen][..at].chars().count()).unwrap();
+        let col = u16::try_from(Widths::measured([1, 1, 1]).of(&lines[chosen][..at])).unwrap();
         let row = u16::try_from(chosen).unwrap();
         assert!(terminal.screen().cell(row, col).unwrap().inverse());
         assert!(terminal.screen().cell(row, col).unwrap().bold(), "l of led");
@@ -3505,7 +3532,7 @@ mod tests {
         assert_eq!(
             terminal.screen().cursor_position(),
             (
-                u16::try_from(header + 1).unwrap(),
+                u16::try_from(prompt).unwrap(),
                 u16::try_from(left_cols + 1 + 3 + 3).unwrap()
             )
         );
@@ -3571,8 +3598,66 @@ mod tests {
                 "aaa-stopped"
             ]
         );
-        // Height is capped for large session lists (14 list rows + 4 chrome rows = 18).
-        assert_eq!(finder::height(154), 18);
+        // The list is capped at 14 results, plus the prompt and two borders.
+        assert_eq!(finder::height(154), 17);
+    }
+
+    #[tokio::test]
+    async fn finder_prefers_the_current_committee_and_moves_up_from_its_chair() {
+        use crate::ipc::AttentionTier;
+
+        let mut v = named_grid(&[
+            "other::outside",
+            "local::chair",
+            "local::quiet",
+            "local::working",
+            "local::approval",
+            "local::secretary",
+        ]);
+        for tile in &mut v.tiles {
+            let (committee, _) = tile.session.alias.split_once("::").unwrap();
+            tile.session.committee = committee.into();
+        }
+        v.tiles[0].session.state = State::Working;
+        v.tiles[3].session.attention_tier = AttentionTier::Working;
+        v.tiles[4].session.attention_tier = AttentionTier::NeedsYou;
+        v.tiles[5].session.pinned = true;
+        v.focus = 3;
+
+        type_in(&mut v, b"/");
+        let order: Vec<_> = v.found().into_iter().map(|(i, _)| i).collect();
+        assert_eq!(&order[..4], &[1, 4, 3, 2]);
+
+        let selected = |v: &Viewer| {
+            let frame = v.compose(24, 100);
+            let prompt = usize::from(frame.cursor.unwrap().0);
+            let terminal = shows(24, 100, &frame.changes(None, false));
+            let lines: Vec<_> = terminal.screen().rows(0, 100).collect();
+            assert!(lines[prompt].contains("> "));
+            assert!(lines[prompt + 1].contains("╰─"));
+            assert!(lines[prompt - 1].contains("local::chair"));
+            assert!(lines[prompt - 2].contains("local::approval"));
+            assert!(lines[prompt - 3].contains("local::working"));
+            lines.into_iter().find(|line| line.contains('▸')).unwrap()
+        };
+        assert!(selected(&v).contains("▸ ♛ local::chair"));
+        type_in(&mut v, b"\x1b[B");
+        assert!(selected(&v).contains("▸ ♛ local::chair"));
+        type_in(&mut v, b"\x1b[A");
+        assert!(selected(&v).contains("▸ local::approval"));
+        type_in(&mut v, b"\x1b[B");
+        assert!(selected(&v).contains("▸ ♛ local::chair"));
+
+        type_in(&mut v, b"approval");
+        assert_eq!(v.found()[0].0, 4, "the query still filters the chair");
+        type_in(&mut v, b"\x1b");
+        v.focus = 5;
+        type_in(&mut v, b"/");
+        assert_eq!(
+            v.found()[0].0,
+            0,
+            "the pinned focus gives no committee priority"
+        );
     }
 
     #[tokio::test]
