@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
+use senate_core::conference::Stance;
 use senate_core::{
     Address, Awaiting, CommissionBucket, ConferenceActionItem, ConferenceReport, ConferenceState,
     ConferenceSummary, DocketItem, Kind, Locale, Mention, SeatStatus, SenatorName, SpeakerSeat,
@@ -78,6 +79,9 @@ pub struct ConferenceSeatView {
     pub participant: Option<String>,
     pub delegated_by: Option<String>,
     pub ephemeral: bool,
+    /// The latest recorded stance, or "overdue" for a missed sign-off.
+    #[uniffi(default = None)]
+    pub signoff_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -143,69 +147,56 @@ pub(crate) fn conference_summary_view(
     let seats = conf
         .seats
         .iter()
-        .map(|s| match &s.status {
-            SeatStatus::Pending => ConferenceSeatView {
+        .map(|s| {
+            let (status, label, participant, delegated_by, ephemeral) = match &s.status {
+                SeatStatus::Pending => (
+                    "pending",
+                    locale.pick("待入席", "Pending"),
+                    None,
+                    None,
+                    false,
+                ),
+                SeatStatus::Absent => ("absent", locale.pick("缺席", "Absent"), None, None, false),
+                SeatStatus::Seated {
+                    participant,
+                    delegated_by,
+                    ephemeral,
+                } => {
+                    let (status, label) = match (delegated_by.is_some(), *ephemeral) {
+                        (false, _) => ("seated", locale.pick("已入席", "Seated")),
+                        (true, false) => ("delegate", locale.pick("代表", "Delegate")),
+                        (true, true) => ("delegate", locale.pick("临时代表", "Ephemeral Delegate")),
+                    };
+                    (
+                        status,
+                        label,
+                        Some(participant.in_text()),
+                        delegated_by.as_ref().map(Address::in_text),
+                        *ephemeral,
+                    )
+                }
+            };
+            let row = conf.signoffs.iter().find(|row| row.target == s.target);
+            let current = row
+                .and_then(|row| row.current.as_ref())
+                .or_else(|| s.signoffs.last());
+            let signoff_status = match current.map(|signoff| signoff.stance) {
+                Some(Stance::Approve) => Some("approve"),
+                Some(Stance::Concern) => Some("concern"),
+                Some(Stance::Abstain) => Some("abstain"),
+                None if row.is_some_and(|row| row.overdue) => Some("overdue"),
+                None => None,
+            }
+            .map(str::to_owned);
+            ConferenceSeatView {
                 target: s.target.to_string(),
                 committee: s.committee.as_ref().map(ToString::to_string),
-                status: "pending".to_owned(),
-                status_label: match locale {
-                    Locale::Zh => "待入席",
-                    Locale::En => "Pending",
-                }
-                .to_owned(),
-                participant: None,
-                delegated_by: None,
-                ephemeral: false,
-            },
-            SeatStatus::Absent => ConferenceSeatView {
-                target: s.target.to_string(),
-                committee: s.committee.as_ref().map(ToString::to_string),
-                status: "absent".to_owned(),
-                status_label: match locale {
-                    Locale::Zh => "缺席",
-                    Locale::En => "Absent",
-                }
-                .to_owned(),
-                participant: None,
-                delegated_by: None,
-                ephemeral: false,
-            },
-            SeatStatus::Seated {
+                status: status.to_owned(),
+                status_label: label.to_owned(),
                 participant,
                 delegated_by,
                 ephemeral,
-            } => {
-                let is_del = delegated_by.is_some();
-                let (status, status_label) = if is_del {
-                    (
-                        "delegate".to_owned(),
-                        match (locale, *ephemeral) {
-                            (Locale::Zh, true) => "临时代表",
-                            (Locale::Zh, false) => "代表",
-                            (Locale::En, true) => "Ephemeral Delegate",
-                            (Locale::En, false) => "Delegate",
-                        }
-                        .to_owned(),
-                    )
-                } else {
-                    (
-                        "seated".to_owned(),
-                        match locale {
-                            Locale::Zh => "已入席",
-                            Locale::En => "Seated",
-                        }
-                        .to_owned(),
-                    )
-                };
-                ConferenceSeatView {
-                    target: s.target.to_string(),
-                    committee: s.committee.as_ref().map(ToString::to_string),
-                    status,
-                    status_label,
-                    participant: Some(participant.in_text()),
-                    delegated_by: delegated_by.as_ref().map(Address::in_text),
-                    ephemeral: *ephemeral,
-                }
+                signoff_status,
             }
         })
         .collect();
@@ -1827,7 +1818,78 @@ fn count(n: usize) -> u32 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use senate_core::InvitedSeat;
+    use senate_core::conference::{Signoff, SignoffRow};
     use std::time::Duration;
+
+    #[test]
+    fn conference_seats_expose_their_latest_signoff() {
+        let now = Utc::now();
+        let participant = Address::senator(&"delegate".parse().unwrap());
+        let mut summary: ConferenceSummary = serde_json::from_value(serde_json::json!({
+            "id": "conf-review",
+            "topic": "Review",
+            "convener": Address::senator(&"convener".parse().unwrap()),
+            "state": "in_session",
+            "seats": [],
+            "floor": senate_core::FloorState::default(),
+            "created_at": now,
+        }))
+        .unwrap();
+        summary.seats = vec![
+            InvitedSeat {
+                target: "senate::chair".parse().unwrap(),
+                committee: Some("senate".parse().unwrap()),
+                status: SeatStatus::Seated {
+                    participant: participant.clone(),
+                    delegated_by: Some(Address::senator(&"chair-agent".parse().unwrap())),
+                    ephemeral: true,
+                },
+                signoffs: vec![
+                    Signoff {
+                        stance: Stance::Concern,
+                        by: participant.clone(),
+                        updated_at: now - chrono::TimeDelta::seconds(1),
+                        note: Some("Needs review".into()),
+                    },
+                    Signoff {
+                        stance: Stance::Approve,
+                        by: participant,
+                        updated_at: now,
+                        note: None,
+                    },
+                ],
+            },
+            InvitedSeat {
+                target: "commons::chair".parse().unwrap(),
+                committee: Some("commons".parse().unwrap()),
+                status: SeatStatus::Pending,
+                signoffs: vec![],
+            },
+        ];
+        let view = conference_summary_view(&summary, Locale::En);
+        assert_eq!(view.seats[0].signoff_status.as_deref(), Some("approve"));
+        assert_eq!(view.seats[1].signoff_status, None);
+        assert_eq!(
+            view.seats[0].participant.as_deref(),
+            Some("[senator::delegate]")
+        );
+        summary.signoffs = vec![
+            SignoffRow {
+                target: summary.seats[0].target.clone(),
+                current: Some(summary.seats[0].signoffs[0].clone()),
+                overdue: false,
+            },
+            SignoffRow {
+                target: summary.seats[1].target.clone(),
+                current: None,
+                overdue: true,
+            },
+        ];
+        let view = conference_summary_view(&summary, Locale::En);
+        assert_eq!(view.seats[0].signoff_status.as_deref(), Some("concern"));
+        assert_eq!(view.seats[1].signoff_status.as_deref(), Some("overdue"));
+    }
 
     fn ts(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)

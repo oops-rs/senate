@@ -531,11 +531,24 @@ final class CoreStore {
         secretary?.committee ?? secretarySession?.committee ?? "office"
     }
 
-    /// Committees shown in the sidebar: active committees excluding the
-    /// Secretary's underlying committee, powered by `senate-app-core`.
+    /// The sidebar's committees, with temporary delegates filed under their
+    /// active conference. The full session tree still backs SessionPage.
     var sidebarGroups: [SessionGroup] {
-        visibleCommitteeGroups(
-            groups: state.groups,
+        let delegates = Set(state.conferences.lazy.filter(\.isActive)
+            .flatMap(\.seats).filter(\.ephemeral).compactMap(\.participant))
+        let groups = delegates.isEmpty ? state.groups : state.groups.map { group in
+            var group = group
+            let remaining = group.sessions.filter { !delegates.contains($0.mention) }
+            if remaining.count != group.sessions.count {
+                group.sessions = remaining
+                let statuses = Set(remaining.map(\.status))
+                group.status = [.needsYou, .notResponding, .working, .unread, .idle, .paused, .stopped]
+                    .first { statuses.contains($0) }
+            }
+            return group
+        }
+        return visibleCommitteeGroups(
+            groups: groups,
             secretaryCommittee: secretaryCommittee,
             showInactive: showInactive,
             query: query.isEmpty ? nil : query
@@ -554,21 +567,28 @@ final class CoreStore {
         )
     }
 
-    /// Active (or all, with Show inactive) conferences shown alongside
-    /// Committees in the sidebar, narrowed by the sidebar search.
+    /// Active conferences and, with Show inactive, their archives.
     var sidebarConferences: [ConferenceSummaryView] {
         let q = query
         return state.conferences.filter { conf in
-            (showInactive || conf.state != "adjourned")
+            (showInactive || conf.isActive)
                 && (q.isEmpty
                     || conf.topic.localizedCaseInsensitiveContains(q)
                     || conf.id.localizedCaseInsensitiveContains(q)
                     || conf.convener.localizedCaseInsensitiveContains(q)
                     || conf.seats.contains {
                         $0.target.localizedCaseInsensitiveContains(q)
+                            || ($0.committee?.localizedCaseInsensitiveContains(q) ?? false)
                             || ($0.participant?.localizedCaseInsensitiveContains(q) ?? false)
                     })
         }
+    }
+
+    /// Match the wire identity used by both the seat and the session tree.
+    /// Session IDs are the navigation keys, and only readable sessions have chat.
+    func conferenceDelegateSession(for seat: ConferenceSeatView) -> SessionLine? {
+        guard seat.ephemeral || seat.status == "delegate", let participant = seat.participant else { return nil }
+        return state.groups.lazy.flatMap(\.sessions).first { $0.readable && $0.mention == participant }
     }
 
     /// Every session visible in the sidebar's Committees list, top to bottom.
@@ -626,7 +646,7 @@ final class CoreStore {
         switch section {
         case .inbox: Int(state.inboxFeed.counts.actionableBadge)
         case .commissions: state.commissions.filter { $0.bucket != "in_progress" }.count
-        case .conferences: state.conferences.filter { $0.state != "adjourned" }.count
+        case .conferences: state.conferences.count(where: \.isActive)
         case .approvals: approvalsCount
         case .senates, .history: 0
         }
@@ -1251,6 +1271,15 @@ final class CoreStore {
             return false
         }
     }
+}
+
+extension ConferenceSummaryView {
+    var isActive: Bool { state == "convening" || state == "in_session" }
+    var seatedCount: Int { seats.count { $0.participant != nil } }
+}
+
+extension ConferenceSeatView {
+    var committeeLabel: String { committee ?? target }
 }
 
 /// What the core tells the app, in the order it says it.
