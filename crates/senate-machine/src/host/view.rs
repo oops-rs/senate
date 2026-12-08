@@ -814,7 +814,7 @@ fn paint_tile(
         out.push_str(&fit_with(&format!("{mark}{title}"), title_cols, widths));
     }
     if with_badge {
-        if working {
+        if working && !focused {
             out.push_str("\x1b[38;2;245;158;11m");
         }
         out.push_str(&badge);
