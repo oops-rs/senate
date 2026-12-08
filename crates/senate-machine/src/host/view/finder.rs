@@ -4,7 +4,7 @@
 //! | key | does |
 //! | --- | --- |
 //! | text | narrows the list ([`fuzzy`]) |
-//! | Ctrl-N, Ctrl-J, ↓ / Ctrl-P, Ctrl-K, ↑ | the next, the previous line |
+//! | Ctrl-N, Ctrl-J, ↓ / Ctrl-P, Ctrl-K, ↑ | move down / up on screen |
 //! | Enter | attach to the chosen session |
 //! | Tab | focus its tile, on its page, and close the list |
 //! | Ctrl-U | clear what was typed |
@@ -206,14 +206,6 @@ pub(super) struct Finder {
 }
 
 impl Finder {
-    /// Opened with the line `selected` chosen.
-    pub fn new(selected: usize) -> Self {
-        Self {
-            selected,
-            ..Self::default()
-        }
-    }
-
     /// Apply an edit of the query; moving and leaving are the viewer's.
     pub fn edit(&mut self, edit: Edit) {
         match edit {
@@ -489,16 +481,15 @@ fn fit_marked(
     out
 }
 
-/// The rows the finder takes for `lines` lines: top border, query, divider,
-/// up to [`MAX_LIST_ROWS`] result rows, and bottom border.
+/// The rows the finder takes for `lines` lines, including its borders and prompt.
 pub(super) fn height(lines: usize) -> u16 {
     let list = lines.clamp(1, MAX_LIST_ROWS);
-    u16::try_from(list).unwrap_or(u16::MAX).saturating_add(4)
+    u16::try_from(list).unwrap_or(u16::MAX).saturating_add(3)
 }
 
 /// Paint the finder over `area`: a rounded box border with header & count,
-/// query line, divider, then the matching lines (dimming stopped/paused rows)
-/// with the chosen one inverted and matched characters bold and underlined.
+/// match rows in reverse rank order, and the prompt under the results. Dim
+/// stopped/paused rows, invert the chosen row, and emphasize matched characters.
 /// Returns where the cursor stands, at the end of the query.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
@@ -550,27 +541,11 @@ pub(super) fn paint(
         ));
     }
 
-    // Row 1: │ > <query>                                     │
-    let prompt = " > ";
-    let prompt_w = widths.of(prompt);
-    let room = inner.saturating_sub(prompt_w + 1);
-    let mut shown: Vec<char> = finder.query.chars().collect();
-    while widths.of(&shown.iter().collect::<String>()) > room && !shown.is_empty() {
-        shown.remove(0);
-    }
-    let shown: String = shown.into_iter().collect();
-    let query_cols = prompt_w + widths.of(&shown);
-    let query_line = fit_with(&format!("{prompt}{shown}"), inner, widths);
-    lines.push(format!("\x1b[0;2m│\x1b[0m{query_line}\x1b[0;2m│\x1b[0m"));
-
-    // Row 2: ├───────────────────────────────────────────────┤
-    lines.push(format!("\x1b[0;2m├{}┤\x1b[0m", make_rule(inner)));
-
-    // Rows 3..(rows - 1): result list
-    let list = usize::from(area.rows.saturating_sub(4));
+    // Fill from the prompt upward so the highest-ranked visible match is nearest.
+    let list = usize::from(area.rows - 3);
     let selected = finder.selected.min(found.len().saturating_sub(1));
     let first = (selected + 1).saturating_sub(list);
-    for line in 0..list {
+    for line in (0..list).rev() {
         let body = match found.get(first + line) {
             Some((tile, matched)) => {
                 let chosen = first + line == selected;
@@ -603,6 +578,18 @@ pub(super) fn paint(
         lines.push(format!("\x1b[0;2m│\x1b[0m{body}\x1b[0;2m│\x1b[0m"));
     }
 
+    let prompt = " > ";
+    let prompt_w = widths.of(prompt);
+    let room = inner.saturating_sub(prompt_w + 1);
+    let mut shown: Vec<char> = finder.query.chars().collect();
+    while widths.of(&shown.iter().collect::<String>()) > room && !shown.is_empty() {
+        shown.remove(0);
+    }
+    let shown: String = shown.into_iter().collect();
+    let query_cols = prompt_w + widths.of(&shown);
+    let query_line = fit_with(&format!("{prompt}{shown}"), inner, widths);
+    lines.push(format!("\x1b[0;2m│\x1b[0m{query_line}\x1b[0;2m│\x1b[0m"));
+
     // Bottom border: ╰───────────────────────────────────────────────╯
     lines.push(format!("\x1b[0;2m╰{}╯\x1b[0m", make_rule(inner)));
 
@@ -613,9 +600,9 @@ pub(super) fn paint(
         out.push_str(&text);
         out.push_str(PLAIN);
     }
-    (area.rows >= 4 && query_cols < inner).then(|| {
+    (query_cols < inner).then(|| {
         (
-            area.row + 1,
+            area.row + area.rows - 2,
             area.col + 1 + u16::try_from(query_cols).unwrap_or(area.cols),
         )
     })
@@ -632,8 +619,19 @@ const HELP: &[(&str, &str, &str)] = &[
     ("Ctrl+K", "打开秘书", "Open the Secretary"),
     (
         "Tab",
-        "切换消息目标（输入为空时）",
-        "Cycle targets when the composer is empty",
+        "切换任务（输入为空时）",
+        "Cycle tasks when the composer is empty",
+    ),
+    (
+        "Ctrl+P / Ctrl+←/→",
+        "在浮窗中切换任务",
+        "Cycle tasks in the overlay",
+    ),
+    ("Alt+1–9", "打开编号任务", "Open a numbered task"),
+    (
+        "Ctrl+W",
+        "关闭当前浮窗任务",
+        "Close the current overlay task",
     ),
     ("Ctrl+N", "开始新话题", "Start a new thread"),
     (

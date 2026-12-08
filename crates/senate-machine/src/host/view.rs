@@ -745,7 +745,8 @@ fn paint_tile(
     } else {
         None
     };
-    let working = timeline.as_ref().is_some_and(|t| t.working);
+    let working =
+        tile.session.state == State::Working || timeline.as_ref().is_some_and(|t| t.working);
     let mut badge = String::new();
     if working {
         badge.push_str(locale.pick("● 工作中 ⋯ ", "● working … "));
@@ -773,11 +774,6 @@ fn paint_tile(
         area.row
     };
     let out = frame.region(header_row, area.col);
-    let style = match (focused, dim) {
-        (true, _) => "\x1b[0;1;7m",
-        (false, true) => "\x1b[0;2;4m",
-        (false, false) => "\x1b[0;4m",
-    };
     let mark = if focused { "▶ " } else { "  " };
     let title = tile.session.title.as_str();
     let title = if working {
@@ -790,36 +786,38 @@ fn paint_tile(
     let total_cols = usize::from(area.cols);
     let badge_width = widths.of(&badge);
     let with_badge = !badge.is_empty() && total_cols > badge_width + 4;
-    let title_cols = if with_badge {
-        total_cols - badge_width
-    } else {
-        total_cols
-    };
-    out.push_str(style);
+    let mut title_cols = total_cols - if with_badge { badge_width } else { 0 };
+    out.push_str("\x1b[0m");
     erase(out, area.cols);
+    out.push_str(if focused { "\x1b[1;36m" } else { "\x1b[0;2m" });
+    out.push_str(&fit_with(mark, widths.of(mark).min(title_cols), widths));
+    title_cols = title_cols.saturating_sub(widths.of(mark));
     let crown = "♛ ";
-    if let Some(name) = title.strip_prefix(crown)
-        && tile.session.chair
-        && widths.of(mark) + widths.of(crown) <= title_cols
+    let title = if tile.session.chair
+        && let Some(title) = title.strip_prefix(crown)
+        && widths.of(crown) <= title_cols
     {
-        out.push_str(mark);
-        if !focused {
-            out.push_str("\x1b[38;2;245;158;11m");
-        }
+        out.push_str("\x1b[0;38;2;245;158;11m");
         out.push_str(crown);
-        out.push_str(style);
-        out.push_str(&fit_with(
-            name,
-            title_cols - widths.of(mark) - widths.of(crown),
-            widths,
-        ));
+        title_cols -= widths.of(crown);
+        title
     } else {
-        out.push_str(&fit_with(&format!("{mark}{title}"), title_cols, widths));
-    }
+        title
+    };
+    let (name, metadata) = title
+        .find(" · ")
+        .map_or((title, ""), |at| title.split_at(at));
+    let name_cols = widths.of(name).min(title_cols);
+    out.push_str(match (focused, dim) {
+        (true, _) => "\x1b[0;1m",
+        (false, true) => "\x1b[0;2m",
+        _ => "\x1b[0m",
+    });
+    out.push_str(&fit_with(name, name_cols, widths));
+    out.push_str("\x1b[0;2m");
+    out.push_str(&fit_with(metadata, title_cols - name_cols, widths));
     if with_badge {
-        if working && !focused {
-            out.push_str("\x1b[38;2;245;158;11m");
-        }
+        out.push_str(if working { "\x1b[0;33m" } else { "\x1b[0;2m" });
         out.push_str(&badge);
     }
     out.push_str("\x1b[0m");
@@ -907,6 +905,7 @@ pub(super) enum Key {
     Sidebar,
     Secretary,
     SecretaryOverlay,
+    OverlayTask(usize),
     All,
     Approve,
     Restore,
@@ -937,6 +936,23 @@ pub(super) enum Key {
     Quit,
     /// Ctrl-]: leaves either.
     Detach,
+}
+
+/// Alt+1 through Alt+9 in legacy and Kitty keyboard encodings.
+fn alt_task(key: &[u8]) -> Option<usize> {
+    let digit = match key {
+        [0x1b, digit] => *digit,
+        [0x1b, b'[', a, b, b';', b'3', b'u']
+        | [0x1b, b'[', a, b, b';', b'3', b':', b'1' | b'2', b'u']
+            if a.is_ascii_digit() && b.is_ascii_digit() =>
+        {
+            (a - b'0') * 10 + b - b'0'
+        }
+        _ => return None,
+    };
+    (b'1'..=b'9')
+        .contains(&digit)
+        .then(|| usize::from(digit - b'1'))
 }
 
 /// The keys in `pending`, leaving behind only the start of one that may
@@ -1053,19 +1069,23 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
                     } else {
                         CsiClass::Other
                     };
-                    (unknown.map(|_| Key::UnknownCsi(class)), end + 3)
+                    let len = end + 3;
+                    let key = alt_task(&rest[..len]).map(Key::OverlayTask);
+                    (key.or(unknown.map(|_| Key::UnknownCsi(class))), len)
                 }
                 None if !detach => break,
                 None => (unknown, rest.len()),
             },
             [0x1b, b'O', _, ..] => (unknown, 3),
-            [0x1b, _, ..] => (unknown, 2),
+            [0x1b, _, ..] => (alt_task(&rest[..2]).map(Key::OverlayTask).or(unknown), 2),
             _ => (unknown, 1),
         };
         out.extend(key);
         at += len;
-        if matches!(key, Some(Key::Find | Key::SecretaryOverlay))
-            || (unknown.is_some() && matches!(key, Some(Key::Message | Key::Open(Trigger::Enter))))
+        if matches!(
+            key,
+            Some(Key::Find | Key::SecretaryOverlay | Key::OverlayTask(_))
+        ) || (unknown.is_some() && matches!(key, Some(Key::Message | Key::Open(Trigger::Enter))))
         {
             break;
         }
@@ -1109,6 +1129,36 @@ enum RenderMode {
     Terminal,
 }
 
+/// Edge used for the messaging panel and its task pills.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayAnchor {
+    #[default]
+    Left,
+    Right,
+}
+
+/// Options for a Watch viewer, including the placement of its message overlay.
+#[derive(Default)]
+pub struct WatchOptions {
+    secretary: SecretaryOptions,
+    overlay_anchor: OverlayAnchor,
+}
+
+impl From<SecretaryOptions> for WatchOptions {
+    fn from(secretary: SecretaryOptions) -> Self {
+        secretary.with_overlay_anchor(OverlayAnchor::default())
+    }
+}
+
+impl SecretaryOptions {
+    pub fn with_overlay_anchor(self, overlay_anchor: OverlayAnchor) -> WatchOptions {
+        WatchOptions {
+            secretary: self,
+            overlay_anchor,
+        }
+    }
+}
+
 struct Viewer {
     remote: Option<crate::remote::Client>,
     timeline_source: Option<TimelineSource>,
@@ -1117,6 +1167,7 @@ struct Viewer {
     sidebar: Sidebar,
     conferences: Conferences,
     secretary: Secretary,
+    overlay_anchor: OverlayAnchor,
     secretary_peek: bool,
     locale: Locale,
     prompt: Option<Prompt>,
@@ -1154,6 +1205,7 @@ impl Viewer {
             sidebar: Sidebar::default(),
             conferences: Conferences::default(),
             secretary: Secretary::default(),
+            overlay_anchor: OverlayAnchor::default(),
             secretary_peek: false,
             locale: Locale::En,
             prompt: None,
@@ -1172,7 +1224,12 @@ impl Viewer {
         }
     }
 
-    fn configure_secretary(&mut self, options: SecretaryOptions) {
+    fn configure_secretary(&mut self, options: impl Into<WatchOptions>) {
+        let WatchOptions {
+            secretary: options,
+            overlay_anchor,
+        } = options.into();
+        self.overlay_anchor = overlay_anchor;
         self.secretary.bridge = options.bridge;
         self.secretary_peek = options.secretary_peek;
         if let Some(prompt) = options.initial_secretary_prompt {
@@ -1182,6 +1239,18 @@ impl Viewer {
                 self.locale,
             );
         }
+    }
+
+    fn sidebar_width(&self, cols: u16) -> u16 {
+        if self.mode == Mode::Grid {
+            self.sidebar.width(cols)
+        } else {
+            0
+        }
+    }
+
+    fn overlay_panel(&self, rows: u16, cols: u16) -> Rect {
+        secretary::panel((rows, cols), self.sidebar_width(cols), self.overlay_anchor)
     }
 
     fn open_secretary(&mut self) {
@@ -1237,18 +1306,43 @@ impl Viewer {
             .collect()
     }
 
-    /// The tiles the finder's query matches, live sessions first then best match.
+    /// Matching senators in the current committee first, followed by the
+    /// rest of the results in live-session and fuzzy-match order.
     fn found(&self) -> Vec<(usize, finder::Match)> {
         let query = self.finder.as_ref().map_or("", |f| f.query.as_str());
+        let committee = self
+            .tiles
+            .get(self.focus)
+            .map(|t| &t.session)
+            .filter(|session| {
+                !session.pinned
+                    && !session.committee.is_empty()
+                    && self.conferences.room.is_none()
+                    && !self.conferences.ephemeral(session)
+            })
+            .map(|session| session.committee.as_str());
         let mut ranked = finder::rank(query, self.titles());
-        if query.trim().is_empty() {
-            ranked.sort_by_key(|&(idx, _)| (self.find_tier(idx), idx));
-        } else {
-            ranked.sort_by_key(|&(idx, ref m)| {
-                let tier = self.find_tier(idx);
-                (tier >= 3, std::cmp::Reverse(m.score), tier, idx)
-            });
-        }
+        ranked.sort_by_key(|&(idx, ref m)| {
+            let local =
+                self.tiles.get(idx).map(|t| &t.session).filter(|session| {
+                    !session.pinned && Some(session.committee.as_str()) == committee
+                });
+            let priority = match local {
+                Some(session) if session.chair => 0,
+                Some(_) => 1,
+                None => 2,
+            };
+            let attention = local.map(|s| s.attention_tier.sort_key(s.attention_since));
+            let tier = self.find_tier(idx);
+            (
+                priority,
+                attention,
+                tier >= 3,
+                std::cmp::Reverse(m.score),
+                tier,
+                idx,
+            )
+        });
         ranked
     }
 
@@ -1282,9 +1376,10 @@ impl Viewer {
         }
         loop {
             if self.secretary.expanded {
+                let panel = self.overlay_panel(rows, cols);
                 let (changed, leave) =
                     self.secretary
-                        .input(pending, (rows, cols), self.locale, self.widths);
+                        .input(pending, panel, self.locale, self.widths);
                 dirty |= changed;
                 if self.mode == Mode::One && matches!(leave, Some(Left::Attach(..))) {
                     self.secretary.expanded = true;
@@ -1403,6 +1498,14 @@ impl Viewer {
             // terminal input path consumes it immediately while prompting.
             return prompt.answer(key);
         }
+        if let Key::OverlayTask(index) = key {
+            if index == 0 && !self.secretary.has_tasks() {
+                self.open_secretary();
+            } else {
+                self.secretary.select(index);
+            }
+            return None;
+        }
         // In a read-only attach every other key is typing, and typing goes
         // nowhere.
         if self.mode == Mode::One {
@@ -1515,7 +1618,7 @@ impl Viewer {
                 let count = &mut self.unknown_csi[class as usize];
                 *count = count.saturating_add(1);
             }
-            Key::Find => self.finder = Some(Finder::new(self.focus)),
+            Key::Find => self.finder = Some(Finder::default()),
             Key::Help => self.help = true,
             Key::Next | Key::Prev => {
                 for _ in 0..count.unwrap_or(1) {
@@ -1561,15 +1664,14 @@ impl Viewer {
     fn edit(&mut self, edit: Edit) -> Option<Left> {
         let found = self.found();
         let finder = self.finder.as_mut()?;
+        let last = found.len().saturating_sub(1);
         match edit {
-            Edit::Up => finder.selected = finder.selected.min(found.len()).saturating_sub(1),
-            Edit::Down => {
-                finder.selected = (finder.selected + 1).min(found.len().saturating_sub(1));
-            }
+            Edit::Up => finder.selected = finder.selected.saturating_add(1).min(last),
+            Edit::Down => finder.selected = finder.selected.min(last).saturating_sub(1),
             Edit::Detach => return Some(Left::Quit),
             Edit::Close => self.finder = None,
             Edit::Accept | Edit::Show => {
-                let chosen = found.get(finder.selected.min(found.len().saturating_sub(1)));
+                let chosen = found.get(finder.selected.min(last));
                 // Nothing matches: the finder stays open.
                 let (tile, _) = chosen?;
                 let tile = *tile;
@@ -1679,11 +1781,7 @@ impl Viewer {
         };
         let status_row = rows.saturating_sub(1);
         let mut cursor = None;
-        let side = if self.mode == Mode::Grid {
-            self.sidebar.width(cols)
-        } else {
-            0
-        };
+        let side = self.sidebar_width(cols);
         let members = self.main_tiles();
         let width = cols - side;
         self.paint_sidebar(&mut frame, status_row, side);
@@ -1908,7 +2006,12 @@ impl Viewer {
             status
         };
         if self.secretary.expanded {
-            cursor = self.secretary.paint(&mut frame, self.locale, self.widths);
+            cursor = self.secretary.paint(
+                &mut frame,
+                self.overlay_panel(rows, cols),
+                self.locale,
+                self.widths,
+            );
         }
         self.paint_footer(&mut frame, status_row, cols, &status);
         frame.cursor = cursor;
@@ -1917,45 +2020,65 @@ impl Viewer {
 
     fn paint_footer(&self, frame: &mut Frame, status_row: u16, cols: u16, status: &str) {
         let width = usize::from(cols);
+        let out = frame.region(status_row, 0);
+        out.push_str("\x1b[0m");
+        erase(out, cols);
         if (self.notice.is_some() || self.attach_failure.is_some())
             && !self.help
             && self.finder.is_none()
             && self.prompt.is_none()
         {
-            let out = frame.region(status_row, 0);
-            out.push_str("\x1b[0;7m");
-            erase(out, cols);
             out.push_str(&fit_with(status, width, self.widths));
-            out.push_str("\x1b[0m");
             return;
         }
-        let focused = self
-            .tiles
-            .get(self.focus)
-            .filter(|_| self.conferences.room.is_none())
-            .map(|tile| &tile.session);
-        let mut badge =
-            self.secretary
-                .badge(self.locale, focused, self.render_mode == RenderMode::Chat);
-        if self.widths.of(&badge) + 1 > width {
-            badge = badge
-                .split_whitespace()
-                .last()
-                .filter(|text| matches!(*text, "[i]" | "[^K]"))
-                .unwrap_or("·")
-                .to_owned();
+
+        let max_pill = width.min(32);
+        let pills: Vec<_> = self
+            .secretary
+            .pills(self.locale, max_pill, self.widths)
+            .map(|(label, style)| {
+                let cols = self.widths.of(label.trim_end());
+                (label, style, cols)
+            })
+            .collect();
+        let focused = self.secretary.focused_task().unwrap_or(0);
+        let reserved = pills[focused].2.min(width);
+        let hints = fit_with(
+            status.trim_start(),
+            width.saturating_sub(reserved + 2),
+            self.widths,
+        );
+        let hints = hints.trim_end();
+        let hint_cols = self.widths.of(hints);
+        let pill_cols = width.saturating_sub(if hint_cols == 0 { 0 } else { hint_cols + 2 });
+        let mut first = 0;
+        let mut needed = pills[..=focused].iter().map(|p| p.2).sum::<usize>() + 2 * focused;
+        while needed > pill_cols && first < focused {
+            needed -= pills[first].2 + 2;
+            first += 1;
         }
-        let badge_width = self.widths.of(&badge);
-        let out = frame.region(status_row, 0);
-        out.push_str("\x1b[0;7m");
-        erase(out, cols);
-        if badge_width + 1 < width {
-            out.push_str(&fit_with(status, width - badge_width - 1, self.widths));
-            out.push(' ');
-            out.push_str("\x1b[0;1;7m");
-            out.push_str(&badge);
-        } else {
-            out.push_str(&fit_with(&badge, width, self.widths));
+        let mut used = 0;
+        for (label, style, len) in &pills[first..] {
+            if *len == 0 || used + len > pill_cols {
+                break;
+            }
+            let col = match self.overlay_anchor {
+                OverlayAnchor::Left => used,
+                OverlayAnchor::Right => width - used - len,
+            };
+            at(out, status_row, col as u16);
+            out.push_str(style);
+            out.push_str(label.trim_end());
+            used += len + 2;
+        }
+        if !hints.is_empty() {
+            let col = match self.overlay_anchor {
+                OverlayAnchor::Left => width - hint_cols,
+                OverlayAnchor::Right => 0,
+            };
+            at(out, status_row, col as u16);
+            out.push_str("\x1b[0;2m");
+            out.push_str(hints);
         }
         out.push_str("\x1b[0m");
     }
@@ -2267,7 +2390,7 @@ pub async fn watch_one(session: Session) -> anyhow::Result<()> {
 
 pub async fn watch_one_with_secretary(
     session: Session,
-    secretary: SecretaryOptions,
+    secretary: impl Into<WatchOptions>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         session.watch_socket().exists() || !session.tty.exists(),
@@ -2303,7 +2426,7 @@ pub async fn watch_all_with_secretary(
     all: bool,
     preferred: Option<senate_core::CommitteeId>,
     sessions: impl FnMut() -> Listing + Send,
-    secretary: SecretaryOptions,
+    secretary: impl Into<WatchOptions>,
 ) -> anyhow::Result<()> {
     watch_grid(paths, all, preferred, sessions, None, secretary).await
 }
@@ -2341,7 +2464,7 @@ async fn watch_grid(
     preferred: Option<senate_core::CommitteeId>,
     mut sessions: impl FnMut() -> Listing + Send,
     remote: Option<crate::remote::Client>,
-    secretary: SecretaryOptions,
+    secretary: impl Into<WatchOptions>,
 ) -> anyhow::Result<()> {
     let first = sessions().await?;
     let mut grid = GridListing {
@@ -2689,6 +2812,7 @@ mod tests {
                 tile("gamma", "screen gamma", false),
             ],
             focus: 0,
+            widths: Widths::measured([1, 1, 1]),
             ..full_grid()
         };
         // 30 x 120: 2x2 grid with 3 tiles -> alpha & beta share row 0 (60 cols each,
@@ -2706,8 +2830,8 @@ mod tests {
         assert!(right_header.starts_with("  beta"), "{:?}", right_header);
         assert!(lines[14].starts_with('─'), "{:?}", lines[14]);
         assert!(lines[15].starts_with("  gamma"), "{:?}", lines[15]);
-        // Gamma's header underline spans past column 60 into the second half.
-        assert!(terminal.screen().cell(15, 90).unwrap().underline());
+        assert!(!terminal.screen().cell(15, 90).unwrap().underline());
+        assert_eq!(terminal.screen().cell(14, 90).unwrap().contents(), "─");
 
         // Resizing narrower to 31 x 70 forces 1 column (MIN_TILE_COLS = 40)
         // and fits 3 rows (MIN_TILE_ROWS = 10): each tile gets full 70-col width (body 69),
@@ -2897,14 +3021,21 @@ mod tests {
             "on the next page"
         );
         assert!(
-            lines[20].contains("[i]say · [t]erminal · [?]help · page 1/2")
-                && lines[20].ends_with("✦ sec [^K]"),
+            lines[20].starts_with("[1] ✦ sec")
+                && lines[20].ends_with("[i]say · [t]erminal · [?]help · page 1/2"),
             "{:?}",
             lines[20]
         );
         // The focused header stands out; a dimmed session is dim all over.
         let focused = terminal.screen().cell(0, 42).unwrap();
-        assert!(focused.inverse() && focused.bold());
+        assert!(focused.bold() && !focused.inverse() && !focused.underline());
+        assert_eq!(focused.bgcolor(), vt100::Color::Default);
+        assert!(terminal.screen().cell(0, 44).unwrap().dim());
+        for col in 0..cols {
+            let cell = terminal.screen().cell(20, col).unwrap();
+            assert!(!cell.inverse());
+            assert_eq!(cell.bgcolor(), vt100::Color::Default);
+        }
         assert!(!terminal.screen().cell(0, 2).unwrap().inverse());
         assert!(terminal.screen().cell(10, 2).unwrap().dim());
         assert!(terminal.screen().cell(11, 0).unwrap().dim());
@@ -3310,7 +3441,7 @@ mod tests {
         type_in(&mut v, b"\t");
         assert!(v.finder.is_none());
         assert_eq!(focused(&v), "senate::reviewer");
-        // Ctrl-P opens it too; Ctrl-N/J and arrows move; Enter attaches.
+        // Ctrl-P opens it too, Up selects the next match, and Enter attaches.
         type_in(&mut v, b"\x10pay led");
         let found: Vec<&str> = v
             .found()
@@ -3318,7 +3449,7 @@ mod tests {
             .map(|(tile, _)| v.tiles[*tile].session.alias.as_str())
             .collect();
         assert_eq!(found, ["payments::ledger", "payments::lead"], "best first");
-        type_in(&mut v, b"\x0e");
+        type_in(&mut v, b"\x1b[A");
         assert_eq!(
             attached(type_in(&mut v, b"\r")).as_deref(),
             Some("payments::lead")
@@ -3369,14 +3500,17 @@ mod tests {
             "{:?}",
             lines[header]
         );
-        assert!(lines[header + 1].contains("> led"));
-        assert!(lines[header + 2].contains("├──"));
+        let prompt = lines
+            .iter()
+            .position(|line| line.contains("> led"))
+            .unwrap();
+        assert!(lines[prompt + 1].contains("╰─"));
         assert!(
-            lines[header + 3].contains("▸ payments::ledger · claude"),
-            "best first"
+            lines[prompt - 1].contains("▸ payments::ledger · claude"),
+            "best match sits closest to the prompt"
         );
         assert!(
-            lines[header + 4].contains("♛ payments::lead"),
+            lines[prompt - 2].contains("♛ payments::lead"),
             "the chair marked"
         );
         // Centred: as far from the left edge as from the right.
@@ -3384,9 +3518,9 @@ mod tests {
         let left_cols = lines[header][..left].chars().count();
         assert_eq!(left_cols, (100 - 84) / 2);
         // The chosen line is inverted, a matched letter bold.
-        let chosen = header + 3;
+        let chosen = prompt - 1;
         let at = lines[chosen].find("ledger").unwrap();
-        let col = u16::try_from(lines[chosen][..at].chars().count()).unwrap();
+        let col = u16::try_from(Widths::measured([1, 1, 1]).of(&lines[chosen][..at])).unwrap();
         let row = u16::try_from(chosen).unwrap();
         assert!(terminal.screen().cell(row, col).unwrap().inverse());
         assert!(terminal.screen().cell(row, col).unwrap().bold(), "l of led");
@@ -3398,7 +3532,7 @@ mod tests {
         assert_eq!(
             terminal.screen().cursor_position(),
             (
-                u16::try_from(header + 1).unwrap(),
+                u16::try_from(prompt).unwrap(),
                 u16::try_from(left_cols + 1 + 3 + 3).unwrap()
             )
         );
@@ -3464,8 +3598,66 @@ mod tests {
                 "aaa-stopped"
             ]
         );
-        // Height is capped for large session lists (14 list rows + 4 chrome rows = 18).
-        assert_eq!(finder::height(154), 18);
+        // The list is capped at 14 results, plus the prompt and two borders.
+        assert_eq!(finder::height(154), 17);
+    }
+
+    #[tokio::test]
+    async fn finder_prefers_the_current_committee_and_moves_up_from_its_chair() {
+        use crate::ipc::AttentionTier;
+
+        let mut v = named_grid(&[
+            "other::outside",
+            "local::chair",
+            "local::quiet",
+            "local::working",
+            "local::approval",
+            "local::secretary",
+        ]);
+        for tile in &mut v.tiles {
+            let (committee, _) = tile.session.alias.split_once("::").unwrap();
+            tile.session.committee = committee.into();
+        }
+        v.tiles[0].session.state = State::Working;
+        v.tiles[3].session.attention_tier = AttentionTier::Working;
+        v.tiles[4].session.attention_tier = AttentionTier::NeedsYou;
+        v.tiles[5].session.pinned = true;
+        v.focus = 3;
+
+        type_in(&mut v, b"/");
+        let order: Vec<_> = v.found().into_iter().map(|(i, _)| i).collect();
+        assert_eq!(&order[..4], &[1, 4, 3, 2]);
+
+        let selected = |v: &Viewer| {
+            let frame = v.compose(24, 100);
+            let prompt = usize::from(frame.cursor.unwrap().0);
+            let terminal = shows(24, 100, &frame.changes(None, false));
+            let lines: Vec<_> = terminal.screen().rows(0, 100).collect();
+            assert!(lines[prompt].contains("> "));
+            assert!(lines[prompt + 1].contains("╰─"));
+            assert!(lines[prompt - 1].contains("local::chair"));
+            assert!(lines[prompt - 2].contains("local::approval"));
+            assert!(lines[prompt - 3].contains("local::working"));
+            lines.into_iter().find(|line| line.contains('▸')).unwrap()
+        };
+        assert!(selected(&v).contains("▸ ♛ local::chair"));
+        type_in(&mut v, b"\x1b[B");
+        assert!(selected(&v).contains("▸ ♛ local::chair"));
+        type_in(&mut v, b"\x1b[A");
+        assert!(selected(&v).contains("▸ local::approval"));
+        type_in(&mut v, b"\x1b[B");
+        assert!(selected(&v).contains("▸ ♛ local::chair"));
+
+        type_in(&mut v, b"approval");
+        assert_eq!(v.found()[0].0, 4, "the query still filters the chair");
+        type_in(&mut v, b"\x1b");
+        v.focus = 5;
+        type_in(&mut v, b"/");
+        assert_eq!(
+            v.found()[0].0,
+            0,
+            "the pinned focus gives no committee priority"
+        );
     }
 
     #[tokio::test]
@@ -3479,6 +3671,8 @@ mod tests {
             "Ctrl+K",
             "Ctrl+N",
             "Ctrl+O",
+            "Alt+1–9",
+            "Ctrl+W",
             "View",
             "Toggle Chat / Terminal",
             "Find a session",
@@ -3571,7 +3765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secretary_uses_a_bottom_trailing_overlay_without_refitting_tiles() {
+    async fn secretary_anchors_the_overlay_and_pills_without_refitting_tiles() {
         let mut v = full_grid();
         v.render_mode = RenderMode::Terminal;
         v.list(vec![viewer_session("demo")]);
@@ -3585,24 +3779,58 @@ mod tests {
         let open = v.compose(rows, cols);
         let overlay = open.overlay.unwrap();
         assert_eq!(overlay, closed.regions.len() - 1);
-        assert_eq!(open.regions[overlay].0, (20, 45));
+        assert_eq!(open.regions[overlay].0, (20, 0));
         assert_eq!(open.regions[..overlay], closed.regions[..overlay]);
         assert_eq!(asked(&v.tiles[0]), fit);
         assert_eq!(open.regions.len() - overlay - 1, 3);
         assert!(open.regions[overlay].1.contains("✦ sec"));
         assert!(open.regions[overlay + 1].1.contains("❯"));
         assert!(open.regions[overlay + 2].1.contains("╰"));
-        assert!(open.regions.last().unwrap().1.contains("✦ sec [^K]"));
+        let lines: Vec<_> = shows(rows, cols, &open.changes(None, false))
+            .screen()
+            .rows(0, cols)
+            .collect();
+        assert!(lines[23].starts_with("[1] ✦ sec"));
+        assert!(lines[23].ends_with("[t]chat · [?]help"));
 
         type_in(&mut v, b"\x1b");
         let closed_again = v.compose(rows, cols);
         assert_eq!(closed_again.regions, closed.regions);
         assert!(closed_again.changes(Some(&open), false).contains("\x1b[2J"));
 
+        assert!(type_in(&mut v, b"\x1b[49;3uhello").is_none());
+        assert!(v.paint(rows, cols).contains("❯ hello"));
+        type_in(&mut v, b"\x1b");
+        v.secretary
+            .open_conference("conf-example".parse().unwrap(), "Planning");
+        v.configure_secretary(
+            SecretaryOptions::default().with_overlay_anchor(OverlayAnchor::Right),
+        );
+        let right = v.compose(rows, cols);
+        let right_overlay = right.overlay.unwrap();
+        assert_eq!(right.regions[right_overlay].0, (20, 28));
+        let lines: Vec<_> = shows(rows, cols, &right.changes(None, false))
+            .screen()
+            .rows(0, cols)
+            .collect();
+        assert!(lines[23].starts_with("[t]chat · [?]help"));
+        assert!(
+            lines[23].ends_with("[2] ↳ Planning  [1] ✦ sec"),
+            "{:?}",
+            lines[23]
+        );
+
+        v.notice = Some("Full width notice".into());
+        let lines: Vec<_> = shows(rows, cols, &v.paint(rows, cols))
+            .screen()
+            .rows(0, cols)
+            .collect();
+        assert_eq!(lines[23].trim_end(), "Full width notice");
+        v.notice = None;
         v.locale = Locale::Zh;
         let zh = v.compose(rows, cols);
         assert!(zh.regions.last().unwrap().1.contains("[t]对话 · [?]帮助"));
-        assert!(zh.regions.last().unwrap().1.ends_with("✦ 秘书 [^K]\x1b[0m"));
+        assert!(zh.regions.last().unwrap().1.contains("[1] ✦ 秘书"));
 
         let mut one = Viewer::new(Mode::One, None);
         one.list(vec![viewer_session("demo")]);
@@ -3657,6 +3885,12 @@ mod tests {
         );
         assert_eq!(
             attached(type_in(&mut view, b"t\r")).as_deref(),
+            Some("west::builder")
+        );
+        view.focus = 0;
+        assert!(type_in(&mut view, b"\x1b2").is_none());
+        assert_eq!(
+            attached(type_in(&mut view, b"\x0f")).as_deref(),
             Some("west::builder")
         );
     }

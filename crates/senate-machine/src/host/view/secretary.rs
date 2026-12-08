@@ -1,6 +1,5 @@
 //! The viewer's messaging overlay. IPC stays behind the bridge.
 
-use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,7 +13,10 @@ use senate_markdown::{Color, Terminal};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{Frame, Left, Rect, Session, Trigger, Widths, fit_with, scroll};
+use super::timeline::clip_ansi;
+use super::{
+    Frame, Left, OverlayAnchor, Rect, Session, Trigger, Widths, alt_task, at, fit_with, scroll,
+};
 
 pub type SecretaryCall<'a, T = ()> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
@@ -118,28 +120,32 @@ enum Input {
     Insert(char),
     Backspace,
     Clear,
-    Switch,
+    Tab,
+    Cycle(isize),
+    Task(usize),
+    Dismiss,
     Secretary,
     Send,
     Close,
     New,
     Open,
     Scroll(isize),
+    Page(isize),
 }
 
 #[derive(Default)]
 pub(super) struct Secretary {
     pub(super) expanded: bool,
     pub(super) bridge: Option<Arc<dyn SecretaryBridge>>,
-    target: Target,
-    selected: Option<Session>,
-    conversations: BTreeMap<Target, Conversation>,
+    tasks: Vec<(Target, Conversation)>,
+    active: usize,
     pasting: bool,
 }
 
 #[derive(Default)]
 struct Conversation {
     label: String,
+    session: Option<Session>,
     draft: String,
     scroll: usize,
     started: Option<Instant>,
@@ -167,11 +173,11 @@ impl Drop for ActiveRequest {
 
 impl Secretary {
     pub(super) fn working(&self) -> bool {
-        self.conversations.values().any(Conversation::working)
+        self.tasks.iter().any(|(_, task)| task.working())
     }
 
     pub(super) fn recently_active(&self, now: Instant) -> bool {
-        self.conversations.iter().any(|(target, conversation)| {
+        self.tasks.iter().any(|(target, conversation)| {
             !matches!(target, Target::Senator(_) | Target::Conference(_))
                 && (conversation.working()
                     || conversation.last_activity.is_some_and(|last| {
@@ -180,48 +186,49 @@ impl Secretary {
         })
     }
 
-    fn select(&mut self, target: Target) {
-        self.target = target;
-        let conversation = self.conversations.entry(self.target.clone()).or_default();
-        conversation.unread = false;
-        if matches!(self.target, Target::Senator(_))
-            && let Some(session) = &self.selected
-        {
-            let mark = if session.chair { "♛" } else { "●" };
-            conversation.label = format!("{mark} {}", alias(session));
+    fn open_target(&mut self, target: Target) {
+        let index = self.tasks.iter().position(|(key, _)| *key == target);
+        self.active = index.unwrap_or_else(|| {
+            let index = self.tasks.len();
+            self.tasks.push((target, Conversation::default()));
+            index
+        });
+        self.select(self.active);
+    }
+
+    pub(super) fn select(&mut self, index: usize) {
+        if let Some((_, task)) = self.tasks.get_mut(index) {
+            task.unread = false;
+            self.active = index;
+            self.expanded = true;
         }
     }
 
-    fn context_target(&self) -> Target {
-        match &self.selected {
+    pub(super) fn open(&mut self, selected: Option<&Session>) {
+        let target = match selected {
             Some(session) if !session.committee.is_empty() => Target::Context(SecretaryContext {
                 committee: session.committee.clone(),
                 alias: alias(session).to_owned(),
             }),
             _ => Target::Secretary,
-        }
-    }
-
-    pub(super) fn open(&mut self, selected: Option<&Session>) {
-        self.expanded = true;
-        self.selected = selected.cloned();
-        self.select(self.context_target());
+        };
+        self.open_target(target);
     }
 
     pub(super) fn open_senator(&mut self, session: &Session) -> bool {
         let Some(senator) = SenatorTarget::of(session) else {
             return false;
         };
-        self.expanded = true;
-        self.selected = Some(session.clone());
-        self.select(Target::Senator(senator));
+        self.open_target(Target::Senator(senator));
+        let task = self.current_mut();
+        let mark = if session.chair { "♛" } else { "●" };
+        task.label = format!("{mark} {}", alias(session));
+        task.session = Some(session.clone());
         true
     }
 
     pub(super) fn open_conference(&mut self, id: ConferenceId, topic: &str) {
-        self.expanded = true;
-        self.selected = None;
-        self.select(Target::Conference(id));
+        self.open_target(Target::Conference(id));
         self.current_mut().label = format!("↳ {topic}");
     }
 
@@ -232,26 +239,35 @@ impl Secretary {
     }
 
     fn current_mut(&mut self) -> &mut Conversation {
-        self.conversations.entry(self.target.clone()).or_default()
+        &mut self.tasks[self.active].1
     }
 
-    fn switch(&mut self) {
-        let target = match &self.target {
-            Target::Senator(_) => self.context_target(),
-            Target::Context(_) => Target::Secretary,
-            Target::Conference(_) => return,
-            Target::Secretary => self
-                .selected
-                .as_ref()
-                .and_then(SenatorTarget::of)
-                .map_or_else(|| self.context_target(), Target::Senator),
-        };
-        self.select(target);
+    fn cycle(&mut self, delta: isize) {
+        let index = (self.active as isize + delta).rem_euclid(self.tasks.len() as isize);
+        self.select(index as usize);
+    }
+
+    fn dismiss(&mut self) {
+        self.tasks.remove(self.active);
+        if self.tasks.is_empty() {
+            self.active = 0;
+            self.expanded = false;
+        } else {
+            self.select(self.active.min(self.tasks.len() - 1));
+        }
+    }
+
+    pub(super) fn focused_task(&self) -> Option<usize> {
+        self.expanded.then_some(self.active)
+    }
+
+    pub(super) fn has_tasks(&self) -> bool {
+        !self.tasks.is_empty()
     }
 
     fn send(&mut self, locale: Locale) {
         let bridge = self.bridge.clone();
-        let target = self.target.clone();
+        let target = self.tasks[self.active].0.clone();
         let (senator, context) = match &target {
             Target::Senator(senator) => (Some(senator.clone()), None),
             Target::Context(context) => (None, Some(context.clone())),
@@ -282,6 +298,7 @@ impl Secretary {
         let now = Instant::now();
         *conversation = Conversation {
             label: std::mem::take(&mut conversation.label),
+            session: conversation.session.take(),
             started: Some(now),
             last_activity: Some(now),
             thread: conversation.thread.take(),
@@ -296,8 +313,8 @@ impl Secretary {
 
     pub(super) async fn receive(&mut self, locale: Locale) {
         poll_fn(|cx| {
-            for (target, conversation) in &mut self.conversations {
-                let visible = self.expanded && *target == self.target;
+            for (i, (_, conversation)) in self.tasks.iter_mut().enumerate() {
+                let visible = self.expanded && i == self.active;
                 if let Poll::Ready(posted) = conversation.poll_receive(cx, visible, locale) {
                     if visible && posted && conversation.draft.is_empty() {
                         self.expanded = false;
@@ -311,53 +328,75 @@ impl Secretary {
     }
 
     pub(super) fn set_error(&mut self, error: String) {
+        if self.tasks.is_empty() {
+            self.open(None);
+        }
         let conversation = self.current_mut();
         conversation.error = Some(error);
         conversation.scroll = 0;
     }
 
-    pub(super) fn badge(&self, locale: Locale, focused: Option<&Session>, chat: bool) -> String {
-        let secretary = secretary_label(locale);
-        if self.expanded {
-            return format!("{secretary} [^K]");
-        }
-        let is_focused = |senator: &SenatorTarget| {
-            focused.is_some_and(|session| {
-                senator.committee.as_str() == session.committee
-                    && senator.primary.as_str() == session.primary
-            })
-        };
-        // [i] always opens the current focus. Keep other pending replies
-        // visible in the footer without suggesting that [i] changes focus.
-        let active = self
-            .conversations
-            .iter()
-            .filter(|(_, c)| c.working() || c.unread)
-            .max_by_key(|(target, c)| {
-                let priority = match target {
-                    Target::Senator(s) if is_focused(s) => 2,
-                    Target::Senator(_) => 1,
-                    _ => 0,
-                };
-                (priority, c.last_activity)
-            });
-        let Some((target, c)) = active else {
-            return format!("{secretary} [^K]");
-        };
-        let (label, shortcut) = match target {
-            Target::Senator(s) => (
-                c.label.as_str(),
-                if chat && is_focused(s) { " [i]" } else { "" },
-            ),
-            _ => (secretary, " [^K]"),
-        };
-        format!("{label} · {}{shortcut}", c.indicator())
+    pub(super) fn pills(
+        &self,
+        locale: Locale,
+        width: usize,
+        widths: Widths,
+    ) -> impl Iterator<Item = (String, &'static str)> {
+        let default = (
+            fit_with(&format!("[1] {}", secretary_label(locale)), width, widths),
+            "\x1b[0;2m",
+        );
+        self.tasks.is_empty().then_some(default).into_iter().chain(
+            self.tasks
+                .iter()
+                .enumerate()
+                .map(move |(i, (target, task))| {
+                    let mut pill = if i < 9 {
+                        format!("[{}] ", i + 1)
+                    } else {
+                        String::new()
+                    };
+                    match target {
+                        Target::Secretary => pill.push_str(secretary_label(locale)),
+                        Target::Context(context) => {
+                            pill.push_str(secretary_label(locale));
+                            pill.push_str(" · ");
+                            pill.push_str(&context.alias);
+                        }
+                        Target::Senator(_) | Target::Conference(_) => pill.push_str(&task.label),
+                    }
+                    let state = if task.working() {
+                        " ◌"
+                    } else if task.error.is_some() {
+                        " !"
+                    } else if task.reply.is_some() {
+                        " ✓"
+                    } else {
+                        ""
+                    };
+                    let state = if widths.of(state) + 4 <= width {
+                        state
+                    } else {
+                        ""
+                    };
+                    let label = fit_with(&pill, width - widths.of(state), widths);
+                    let pill = format!("{}{state}", label.trim_end());
+                    let style = if self.expanded && i == self.active {
+                        "\x1b[0;1;36m"
+                    } else if task.error.is_some() || task.unread {
+                        "\x1b[0;1;33m"
+                    } else {
+                        "\x1b[0;2m"
+                    };
+                    (pill, style)
+                }),
+        )
     }
 
     pub(super) fn input(
         &mut self,
         pending: &mut Vec<u8>,
-        size: (u16, u16),
+        panel: Rect,
         locale: Locale,
         widths: Widths,
     ) -> (bool, Option<super::Left>) {
@@ -375,32 +414,37 @@ impl Secretary {
             consumed += len;
             let Some(input) = input else { continue };
             dirty = true;
-            let conference = matches!(self.target, Target::Conference(_));
-            let targeted = conference || matches!(self.target, Target::Senator(_));
-            let conversation = self.current_mut();
+            let (target, conversation) = &mut self.tasks[self.active];
+            let conference = matches!(target, Target::Conference(_));
+            let targeted = conference || matches!(target, Target::Senator(_));
             match input {
                 Input::Insert(ch) => conversation.draft.push(ch),
                 Input::Backspace => {
                     conversation.draft.pop();
                 }
                 Input::Clear => conversation.draft.clear(),
-                Input::Switch if conversation.draft.is_empty() => self.switch(),
-                Input::Switch => {}
+                Input::Tab if conversation.draft.is_empty() => self.cycle(1),
+                Input::Tab => {}
+                Input::Cycle(delta) => self.cycle(delta),
+                Input::Task(index) => self.select(index),
+                Input::Dismiss => self.dismiss(),
                 Input::Send => self.send(locale),
                 Input::Close => self.expanded = false,
                 Input::Secretary if targeted => {
-                    self.select(self.context_target());
+                    let session = conversation.session.clone();
+                    self.open(session.as_ref());
                 }
                 Input::Secretary => self.expanded = false,
                 Input::New if conference && conversation.working() => {}
                 Input::New => {
                     *conversation = Conversation {
                         label: std::mem::take(&mut conversation.label),
+                        session: conversation.session.take(),
                         ..Conversation::default()
                     };
                 }
                 Input::Open => {
-                    let leave = match (&self.target, &self.selected) {
+                    let leave = match (target, &conversation.session) {
                         (Target::Senator(_), Some(session))
                             if session.tty.as_os_str().is_empty() =>
                         {
@@ -423,12 +467,18 @@ impl Secretary {
                         return (dirty, leave);
                     }
                 }
-                Input::Scroll(delta) => {
-                    let (width, cap) = panel_limits(size);
-                    let lines = conversation
-                        .lines(widths, content_width(width, widths).max(1))
-                        .len();
-                    let room = usize::from(panel_height(lines, cap).saturating_sub(3));
+                Input::Scroll(delta) | Input::Page(delta) => {
+                    let inner = content_width(panel.cols, widths);
+                    if inner == 0 || panel.rows <= 3 {
+                        continue;
+                    }
+                    let lines = conversation.lines(widths, inner).len();
+                    let room = usize::from(panel_height(lines, panel.rows) - 3);
+                    let delta = if matches!(input, Input::Page(_)) {
+                        delta * room as isize
+                    } else {
+                        delta
+                    };
                     conversation.scroll = conversation
                         .scroll
                         .min(lines.saturating_sub(room))
@@ -471,16 +521,19 @@ impl Secretary {
                         let input = match key {
                             b"\x1b[A" => Some(Scroll(1)),
                             b"\x1b[B" => Some(Scroll(-1)),
-                            b"\x1b[5~" => Some(Scroll(5)),
-                            b"\x1b[6~" => Some(Scroll(-5)),
+                            b"\x1b[5~" => Some(Page(1)),
+                            b"\x1b[6~" => Some(Page(-1)),
                             b"\x1b[13u" | b"\x1b[13;1u" | b"\x1b[13;1:1u" => Some(Send),
-                            b"\x1b[9u" | b"\x1b[9;1u" | b"\x1b[9;1:1u" => Some(Switch),
+                            b"\x1b[9u" | b"\x1b[9;1u" | b"\x1b[9;1:1u" => Some(Tab),
                             b"\x1b[27u" | b"\x1b[27;1u" | b"\x1b[27;1:1u" => Some(Close),
                             b"\x1b[107;5u" | b"\x1b[107;5:1u" => Some(Secretary),
                             b"\x1b[110;5u" | b"\x1b[110;5:1u" => Some(New),
                             b"\x1b[111;5u" | b"\x1b[111;5:1u" => Some(Open),
                             b"\x1b[127u" | b"\x1b[127;1u" | b"\x1b[127;1:1u" => Some(Backspace),
-                            _ => None,
+                            b"\x1b[1;5C" | b"\x1b[112;5u" | b"\x1b[112;5:1u" => Some(Cycle(1)),
+                            b"\x1b[1;5D" => Some(Cycle(-1)),
+                            b"\x1b[119;5u" | b"\x1b[119;5:1u" => Some(Dismiss),
+                            _ => alt_task(key).map(Task),
                         };
                         return Some((end, input));
                     }
@@ -496,7 +549,12 @@ impl Secretary {
                 };
                 return Some((3, input.filter(|_| !self.pasting)));
             }
-            return Some((2, None));
+            let input = if self.pasting {
+                None
+            } else {
+                alt_task(&bytes[..2]).map(Task)
+            };
+            return Some((2, input));
         }
         if bytes[0].is_ascii_control() {
             let input = if self.pasting {
@@ -507,10 +565,12 @@ impl Secretary {
                     0x0b => Some(Secretary),
                     0x0e => Some(New),
                     0x0f => Some(Open),
+                    0x10 => Some(Cycle(1)),
                     0x15 => Some(Clear),
+                    0x17 => Some(Dismiss),
                     0x08 | 0x7f => Some(Backspace),
                     b'\r' | b'\n' => Some(Send),
-                    b'\t' => Some(Switch),
+                    b'\t' => Some(Tab),
                     _ => None,
                 }
             };
@@ -534,30 +594,25 @@ impl Secretary {
     pub(super) fn paint(
         &self,
         frame: &mut Frame,
+        mut area: Rect,
         locale: Locale,
         widths: Widths,
     ) -> Option<(u16, u16)> {
-        let (rows, cols) = frame.size;
-        let (width, cap) = panel_limits(frame.size);
-        let conversation = self.conversations.get(&self.target)?;
-        let inner = content_width(width, widths);
-        if !self.expanded || cap < 3 || inner < 1 {
+        let (target, conversation) = self.tasks.get(self.active)?;
+        let inner = content_width(area.cols, widths);
+        if !self.expanded || area.rows < 3 || inner == 0 {
             return None;
         }
         let lines = conversation.lines(widths, inner);
-        let height = panel_height(lines.len(), cap);
-        let area = Rect {
-            row: rows - 1 - height,
-            col: cols - width,
-            rows: height,
-            cols: width,
-        };
+        let height = panel_height(lines.len(), area.rows);
+        area.row += area.rows - height;
+        area.rows = height;
         frame.overlay.get_or_insert(frame.regions.len());
 
         const BORDER: &str = "\x1b[0;2m";
         const GOLD: &str = "\x1b[0;1;33m";
         const TITLE: &str = "\x1b[0;1m";
-        let header = match &self.target {
+        let header = match target {
             Target::Senator(_) | Target::Conference(_) => conversation.label.clone(),
             Target::Context(ctx) => format!("{} · {}", secretary_label(locale), ctx.committee),
             Target::Secretary => secretary_label(locale).to_owned(),
@@ -610,7 +665,12 @@ impl Secretary {
         for (i, text) in lines[end.saturating_sub(room)..end].iter().enumerate() {
             let out = row(frame, area, i as u16 + 1, BORDER);
             out.push_str("│\x1b[0m");
-            out.push_str(&fit_with(text, inner, widths));
+            out.push_str(text);
+            at(
+                out,
+                area.row + i as u16 + 1,
+                area.col + area.cols - widths.of("│") as u16,
+            );
             out.push_str(BORDER);
             out.push_str("│\x1b[0m");
         }
@@ -726,11 +786,12 @@ impl Conversation {
                 .chars()
                 .filter(|&ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
                 .collect();
-            let markdown = crate::format::markdown_for(Terminal::new(width, Color::None), &clean);
+            let markdown =
+                crate::format::markdown_for(Terminal::new(width, Color::Ansi256), &clean);
             if !lines.is_empty() {
                 lines.push(String::new());
             }
-            push_wrapped(&mut lines, &markdown, widths, width);
+            lines.extend(markdown.lines().map(|line| clip_ansi(line, width, widths)));
         }
         if let Some(error) = &self.error {
             push_wrapped(&mut lines, error, widths, width);
@@ -739,14 +800,24 @@ impl Conversation {
     }
 }
 
-fn panel_limits((rows, cols): (u16, u16)) -> (u16, u16) {
-    let width = 58
-        .min((u32::from(cols) * 55 / 100).max(36) as u16)
-        .min(cols);
-    let cap = (u32::from(rows) * 45 / 100)
+pub(super) fn panel((rows, cols): (u16, u16), side: u16, anchor: OverlayAnchor) -> Rect {
+    let available = cols - side;
+    let side = if available >= 48 { side } else { 0 };
+    let available = cols - side;
+    let percent = if side == 0 { 72 } else { 80 };
+    let width = ((u32::from(available) * percent / 100).clamp(48, 96) as u16).min(available);
+    let height = ((u32::from(rows) * 60 / 100) as u16)
         .max(3)
-        .min(u32::from(rows.saturating_sub(1))) as u16;
-    (width, cap)
+        .min(rows.saturating_sub(2));
+    Rect {
+        row: rows.saturating_sub(1 + height),
+        col: match anchor {
+            OverlayAnchor::Left => side,
+            OverlayAnchor::Right => cols - width,
+        },
+        rows: height,
+        cols: width,
+    }
 }
 
 fn content_width(width: u16, widths: Widths) -> usize {
@@ -754,7 +825,7 @@ fn content_width(width: u16, widths: Widths) -> usize {
 }
 
 fn panel_height(lines: usize, cap: u16) -> u16 {
-    (lines.saturating_add(3).min(14) as u16).min(cap)
+    lines.saturating_add(3).min(usize::from(cap)) as u16
 }
 
 fn row<'a>(frame: &'a mut Frame, area: Rect, offset: u16, style: &str) -> &'a mut String {
@@ -845,26 +916,31 @@ mod tests {
         );
         assert!(first.thread.is_none());
         let input = |secretary: &mut Secretary, keys: &[u8]| {
-            secretary.input(&mut keys.to_vec(), (24, 100), Locale::En, Widths::WIDEST)
+            secretary.input(
+                &mut keys.to_vec(),
+                panel((24, 100), 0, OverlayAnchor::Left),
+                Locale::En,
+                Widths::WIDEST,
+            )
         };
         input(&mut secretary, b"\x1b");
         secretary.receive(Locale::En).await;
         secretary.receive(Locale::En).await;
-        assert!(
+        let pill = |secretary: &Secretary, locale| {
             secretary
-                .badge(Locale::En, Some(&selected), true)
-                .starts_with("✦ sec · ◌ ")
-        );
+                .pills(locale, 80, Widths::WIDEST)
+                .next()
+                .unwrap()
+                .0
+        };
+        assert_eq!(pill(&secretary, Locale::En), "[1] ✦ sec · builder ◌");
         secretary.receive(Locale::En).await;
-        assert_eq!(
-            secretary.badge(Locale::Zh, Some(&selected), true),
-            "✦ 秘书 · ✓ [^K]"
-        );
+        assert_eq!(pill(&secretary, Locale::Zh), "[1] ✦ 秘书 · builder ✓");
 
         secretary.open(Some(&selected));
         let lines = secretary.current_mut().lines(Widths::WIDEST, 55);
         assert!(lines.contains(&"▸ Read inventory".into()));
-        assert!(lines.contains(&"Ready".into()));
+        assert!(lines.iter().any(|line| line.contains("\x1b[1mReady")));
         secretary.receive(Locale::En).await;
         input(&mut secretary, b"follow-up\r");
         let next = prompts.recv().await.unwrap();
@@ -897,53 +973,127 @@ mod tests {
             ..Session::default()
         };
         let input = |overlay: &mut Secretary, keys: &[u8]| {
-            overlay.input(&mut keys.to_vec(), (24, 100), Locale::En, Widths::WIDEST)
+            overlay.input(
+                &mut keys.to_vec(),
+                panel((24, 100), 0, OverlayAnchor::Left),
+                Locale::En,
+                Widths::WIDEST,
+            )
         };
+        overlay.open(None);
+        input(&mut overlay, b"status\r");
+        let secretary = prompts.recv().await.unwrap();
+        assert!(secretary.senator.is_none() && secretary.thread.is_none());
+
         assert!(overlay.open_senator(&selected));
         input(&mut overlay, b"hello\r");
         let first = prompts.recv().await.unwrap();
         assert_eq!(first.senator, SenatorTarget::of(&selected));
         assert!(first.context.is_none() && first.thread.is_none());
 
-        input(&mut overlay, b"\tstatus\r");
-        let second = prompts.recv().await.unwrap();
-        assert!(second.senator.is_none() && second.thread.is_none());
-        assert_eq!(second.context.unwrap().committee, "alpha");
-        input(&mut overlay, b"\tgeneral\r");
-        let third = prompts.recv().await.unwrap();
-        assert!(third.senator.is_none() && third.context.is_none() && third.thread.is_none());
+        overlay.open_conference("conf-example".parse().unwrap(), "Planning");
+        input(&mut overlay, b"remember this");
+        input(&mut overlay, b"\t");
+        assert_eq!(overlay.active, 2, "Tab preserves the composer with a draft");
+        input(&mut overlay, b"\x10");
+        assert_eq!(overlay.active, 0);
+        input(&mut overlay, b"\x1b[1;5D");
+        assert_eq!(overlay.current_mut().draft, "remember this");
+        input(&mut overlay, b"\x1b2");
+        assert_eq!(overlay.active, 1);
         input(&mut overlay, b"\x1b");
 
-        assert!(
+        let pills = |overlay: &Secretary| {
             overlay
-                .badge(Locale::En, Some(&selected), true)
-                .starts_with("♛ lead · ◌ ")
+                .pills(Locale::En, 80, Widths::WIDEST)
+                .map(|p| p.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pills(&overlay),
+            ["[1] ✦ sec ◌", "[2] ♛ lead ◌", "[3] ↳ Planning"]
         );
-        for _ in 0..12 {
+        for _ in 0..8 {
             overlay.receive(Locale::En).await;
         }
         assert_eq!(
-            overlay.badge(Locale::En, Some(&selected), true),
-            "♛ lead · ✓ [i]"
+            pills(&overlay),
+            ["[1] ✦ sec ✓", "[2] ♛ lead ✓", "[3] ↳ Planning"]
         );
-        assert!(overlay.open_senator(&selected));
+        assert!(overlay.tasks[0].1.unread && overlay.tasks[1].1.unread);
+        overlay.select(1);
+        assert!(overlay.tasks[0].1.unread && !overlay.tasks[1].1.unread);
         input(&mut overlay, b"again\r");
         let next = prompts.recv().await.unwrap();
         assert_eq!(next.senator, first.senator);
         assert_eq!(next.thread.unwrap().committee.as_str(), "alpha");
         input(&mut overlay, b"\x0enew\r");
         assert!(prompts.recv().await.unwrap().thread.is_none());
+        input(&mut overlay, b"\x17");
+        assert_eq!(pills(&overlay), ["[1] ✦ sec ✓", "[2] ↳ Planning"]);
+        assert_eq!(overlay.current_mut().draft, "remember this");
+        input(&mut overlay, b"\x1b[119;5u");
+        input(&mut overlay, b"\x17");
+        assert!(!overlay.expanded && !overlay.has_tasks());
     }
 
     #[test]
     fn panel_bounds_fit_tiny_and_wide_viewports() {
-        assert_eq!(panel_limits((1, 5)), (5, 0));
-        assert_eq!(panel_limits((4, 20)), (20, 3));
-        assert_eq!(panel_limits((15, 60)), (36, 6));
+        let left = |r, c, side| panel((r, c), side, OverlayAnchor::Left);
+        assert_eq!((left(1, 5, 0).cols, left(1, 5, 0).rows), (5, 0));
+        assert_eq!((left(5, 20, 0).cols, left(5, 20, 0).rows), (20, 3));
+        assert_eq!(
+            left(15, 60, 30).col,
+            0,
+            "use the full width budget when the sidebar crowds the panel"
+        );
+        assert_eq!(left(20, 100, 0).cols, 72);
+        assert_eq!(left(20, 100, 32).cols, 54);
+        assert_eq!(left(20, 100, 32).col, 32);
+        assert_eq!(left(120, u16::MAX, 0).cols, 96);
         assert_eq!(panel_height(0, 9), 3);
         assert_eq!(panel_height(1, 9), 4);
-        assert_eq!(panel_limits((20, 100)), (55, 9));
-        assert_eq!(panel_limits((120, u16::MAX)), (58, 54));
-        assert_eq!(panel_height(50, 54), 14);
+        assert_eq!(panel_height(50, left(40, 100, 0).rows), 24);
+    }
+
+    #[test]
+    fn markdown_expands_the_panel_and_scrolls_through_the_reply() {
+        let mut overlay = Secretary::default();
+        overlay.open(None);
+        overlay.current_mut().reply = Some(format!(
+            "### A heading\n\n- **Strong** `inline`\n\n```rust\nlet value = 5;\n```\n\n{}",
+            (0..40).map(|n| format!("line {n}\n\n")).collect::<String>()
+        ));
+        let widths = Widths::measured([1, 1, 1]);
+        let size = (40, 100);
+        let panel = panel(size, 32, OverlayAnchor::Left);
+        let paint = |overlay: &Secretary| {
+            let mut frame = Frame {
+                size,
+                ..Frame::default()
+            };
+            overlay.paint(&mut frame, panel, Locale::En, widths);
+            frame
+        };
+        let last = paint(&overlay);
+        assert_eq!(last.regions.len(), 24);
+        assert_eq!(last.regions[0].0, (15, 32));
+        assert!(
+            last.regions
+                .iter()
+                .any(|(_, line)| line.contains("line 39"))
+        );
+        overlay.input(&mut b"\x1b[A".to_vec(), panel, Locale::En, widths);
+        assert_eq!(overlay.current_mut().scroll, 1);
+        overlay.input(&mut b"\x1b[5~".to_vec(), panel, Locale::En, widths);
+        assert_eq!(overlay.current_mut().scroll, 22);
+        overlay.input(&mut b"\x1b[5~".repeat(8), panel, Locale::En, widths);
+        let first = paint(&overlay).changes(None, false);
+        for rendered in ["\x1b[1;36mA heading", "\x1b[1mStrong", "inline", "value"] {
+            assert!(first.contains(rendered), "{rendered:?}");
+        }
+        assert!(!first.contains("###") && !first.contains("**") && !first.contains("```"));
+        overlay.input(&mut b"\x1b[6~".repeat(8), panel, Locale::En, widths);
+        assert_eq!(overlay.current_mut().scroll, 0);
     }
 }
