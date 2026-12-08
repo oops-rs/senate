@@ -391,15 +391,6 @@ fn render_timeline(
         );
     }
 
-    if working {
-        out.push(String::new());
-        let label = locale.pick("⋯ 工作中…", "⋯ working…");
-        out.push(clip_ansi(
-            &format!("\x1b[0;2;33m  {label}\x1b[0m"),
-            width,
-            widths,
-        ));
-    }
     out
 }
 
@@ -825,7 +816,9 @@ mod tests {
         assert_eq!(state.items.len(), 1);
         let lines = state.lines(100, false, Locale::En, Widths::WIDEST);
         assert!(lines.iter().any(|l| l.contains("✓") && l.contains("Bash")));
-        assert!(lines.iter().any(|l| l.contains("working")));
+        assert!(!lines.iter().any(|l| l.contains("working")));
+        let empty = render_timeline(&[], true, 100, false, Locale::En, Widths::WIDEST);
+        assert!(empty.iter().any(|line| line.contains("working")));
     }
 
     #[test]

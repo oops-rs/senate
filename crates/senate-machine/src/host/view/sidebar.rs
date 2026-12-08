@@ -3,6 +3,11 @@
 use super::*;
 use std::collections::BTreeSet;
 
+const REVEAL: Duration = Duration::from_millis(500);
+const SETTLE: Duration = Duration::from_millis(700);
+const PEEK: Duration = Duration::from_millis(2500);
+const GOLD: &str = "\x1b[27;38;2;245;158;11m";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Item {
     Header(usize),
@@ -17,6 +22,12 @@ impl Item {
     }
 }
 
+struct Peek {
+    until: Instant,
+    committee: String,
+    senator: String,
+}
+
 pub(super) struct Sidebar {
     pub all: bool,
     pub header: bool,
@@ -24,6 +35,9 @@ pub(super) struct Sidebar {
     pub focused: bool,
     pub visible: Option<bool>,
     collapsed: BTreeSet<String>,
+    peek: Option<Peek>,
+    new_committees: BTreeMap<String, Instant>,
+    new_senators: BTreeMap<String, Instant>,
 }
 
 impl Default for Sidebar {
@@ -35,16 +49,91 @@ impl Default for Sidebar {
             focused: true,
             visible: None,
             collapsed: BTreeSet::new(),
+            peek: None,
+            new_committees: BTreeMap::new(),
+            new_senators: BTreeMap::new(),
         }
     }
 }
 
 impl Sidebar {
+    pub(super) fn panel_width(cols: u16) -> u16 {
+        32.min(cols / 2)
+    }
+
     pub fn width(&self, cols: u16) -> u16 {
         if self.visible.unwrap_or(cols >= 92) {
-            32.min(cols / 2)
+            Self::panel_width(cols)
         } else {
             0
+        }
+    }
+
+    pub(super) fn peeking(&self) -> bool {
+        self.peek.is_some()
+    }
+
+    pub(super) fn note_arrivals(&mut self, old: &[Tile], new: &[Session], cols: u16, now: Instant) {
+        let committees: BTreeSet<_> = old
+            .iter()
+            .filter(|t| !t.session.pinned && self.includes(&t.session))
+            .map(|t| t.session.committee.as_str())
+            .collect();
+        let senators: BTreeSet<_> = old
+            .iter()
+            .filter(|t| self.includes(&t.session))
+            .map(|t| senator_key(&t.session))
+            .collect();
+        let mut arrival = None;
+        for session in new {
+            if !self.includes(session) {
+                continue;
+            }
+            if !session.pinned && !committees.contains(session.committee.as_str()) {
+                self.new_committees.insert(session.committee.clone(), now);
+                arrival = Some(session);
+            }
+            if !senators.contains(&senator_key(session)) {
+                self.new_senators
+                    .insert(senator_key(session).to_owned(), now);
+                arrival = Some(session);
+            }
+        }
+        if let Some(session) = arrival
+            && self.width(cols) == 0
+        {
+            self.peek = Some(Peek {
+                until: now + PEEK,
+                committee: session.committee.clone(),
+                senator: senator_key(session).to_owned(),
+            });
+        }
+    }
+
+    pub(super) fn next_tick(&self, now: Instant) -> Option<Duration> {
+        let animation = self
+            .new_committees
+            .values()
+            .chain(self.new_senators.values())
+            .any(|&start| now.saturating_duration_since(start) < SETTLE);
+        if animation {
+            Some(FRAME)
+        } else if !self.new_committees.is_empty() || !self.new_senators.is_empty() {
+            Some(Duration::ZERO)
+        } else {
+            self.peek
+                .as_ref()
+                .map(|peek| peek.until.saturating_duration_since(now))
+        }
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        self.new_committees
+            .retain(|_, start| now.saturating_duration_since(*start) < SETTLE);
+        self.new_senators
+            .retain(|_, start| now.saturating_duration_since(*start) < SETTLE);
+        if self.peek.as_ref().is_some_and(|peek| peek.until <= now) {
+            self.peek = None;
         }
     }
 
@@ -169,14 +258,17 @@ impl Viewer {
         page: usize,
     ) {
         let shown = self.sidebar.width(cols) > 0;
+        let peeking = self.sidebar.peeking();
         let sidebar_focus = shown && self.sidebar.focused;
         let repeats = count.unwrap_or(1);
         match key {
             Key::Sidebar => {
-                self.sidebar.visible = Some(!shown);
-                self.sidebar.focused = !shown;
+                self.sidebar.peek = None;
+                self.sidebar.visible = Some(!(shown || peeking));
+                self.sidebar.focused = !(shown || peeking);
             }
             Key::Pane => {
+                self.sidebar.peek = None;
                 if !shown {
                     self.sidebar.visible = Some(true);
                     self.sidebar.focused = true;
@@ -185,6 +277,9 @@ impl Viewer {
                 }
             }
             Key::Secretary => {
+                if self.sidebar.peek.take().is_some() {
+                    self.sidebar.visible = Some(true);
+                }
                 self.sidebar.focused = true;
                 if let Some(i) = self.tiles.iter().position(|t| t.session.pinned) {
                     self.select(Item::Session(i));
@@ -286,6 +381,7 @@ impl Viewer {
             return;
         }
         let content_width = width - 1;
+        let now = Instant::now();
         let cw = usize::from(content_width);
         let rows = self.sidebar.rows(&self.tiles);
         let pinned = rows
@@ -306,13 +402,27 @@ impl Viewer {
             .iter()
             .position(|&r| self.selected_row(r))
             .unwrap_or(0);
-        let start = (selected + 1).saturating_sub(room);
+        let anchor = self
+            .sidebar
+            .peek
+            .as_ref()
+            .and_then(|peek| {
+                groups.iter().rposition(|&item| {
+                    let session = &self.tiles[item.index()].session;
+                    match item {
+                        Item::Header(_) => session.committee == peek.committee,
+                        Item::Session(_) => senator_key(session) == peek.senator,
+                    }
+                })
+            })
+            .unwrap_or(selected);
+        let start = (anchor + 1).saturating_sub(room);
 
         for row in 0..height {
             let out = frame.region(row, 0);
             match row {
                 0 => {
-                    let bar_style = if self.sidebar.focused {
+                    let bar_style = if self.sidebar.focused && !self.sidebar.peeking() {
                         "\x1b[0;1;7m"
                     } else {
                         "\x1b[0;2;7m"
@@ -339,7 +449,7 @@ impl Viewer {
                 }
                 2 => {
                     if let Some(item) = pinned {
-                        self.paint_session_row(out, item, 2, content_width);
+                        self.paint_session_row(out, item, 2, content_width, now);
                     } else {
                         out.push_str("\x1b[0;2m");
                         erase(out, content_width);
@@ -371,10 +481,10 @@ impl Viewer {
                             Item::Header(_) => {
                                 let committee = &self.tiles[item.index()].session.committee;
                                 let count = groups_map.get(committee.as_str()).map_or(0, Vec::len);
-                                self.paint_header_row(out, item, count, content_width);
+                                self.paint_header_row(out, item, count, content_width, now);
                             }
                             Item::Session(_) => {
-                                self.paint_session_row(out, item, 3, content_width);
+                                self.paint_session_row(out, item, 3, content_width, now);
                             }
                         }
                     } else {
@@ -388,7 +498,14 @@ impl Viewer {
         }
     }
 
-    fn paint_header_row(&self, out: &mut String, item: Item, count: usize, content_width: u16) {
+    fn paint_header_row(
+        &self,
+        out: &mut String,
+        item: Item,
+        count: usize,
+        content_width: u16,
+        now: Instant,
+    ) {
         let cw = usize::from(content_width);
         let s = &self.tiles[item.index()].session;
         let collapsed = self.sidebar.collapsed.contains(&s.committee);
@@ -405,22 +522,31 @@ impl Viewer {
         // Layout: " " + chevron(1) + " " + label + gap(>=1) + count + " "
         let prefix = format!(" {chevron} ");
         let prefix_w = self.widths.of(&prefix);
+        if prefix_w > cw {
+            out.push_str(&fit_with(&prefix, cw, self.widths));
+            return;
+        }
         let suffix_total = if cw > prefix_w + right_w + 3 {
             right_w + 2 // gap(1) + count + right margin(1)
         } else {
             0
         };
         let name_budget = cw.saturating_sub(prefix_w + suffix_total);
-        let name = truncate_ellipsis(label, name_budget, self.widths);
-        let name_w = self.widths.of(&name);
+        let arrival = self.sidebar.new_committees.get(&s.committee);
+        let name = reveal_name(
+            label,
+            name_budget,
+            self.widths,
+            arrival.map(|&start| now.saturating_duration_since(start)),
+        );
         let gap = if suffix_total > 0 {
-            cw.saturating_sub(prefix_w + name_w + right_w + 1)
+            cw.saturating_sub(prefix_w + name.width + right_w + 1)
         } else {
-            cw.saturating_sub(prefix_w + name_w)
+            cw.saturating_sub(prefix_w + name.width)
         };
 
         if selected {
-            let style = if self.sidebar.focused {
+            let style = if self.sidebar.focused && !self.sidebar.peeking() {
                 "\x1b[0;1;7m"
             } else {
                 "\x1b[0;2;7m"
@@ -428,7 +554,7 @@ impl Viewer {
             out.push_str(style);
             erase(out, content_width);
             out.push_str(&prefix);
-            out.push_str(&name);
+            name.paint(out, style);
             out.extend(std::iter::repeat_n(' ', gap));
             if suffix_total > 0 {
                 out.push_str(&count_str);
@@ -441,7 +567,7 @@ impl Viewer {
             out.push_str("\x1b[0;2m");
             out.push_str(&prefix);
             out.push_str("\x1b[0;1m");
-            out.push_str(&name);
+            name.paint(out, "\x1b[0;1m");
             out.push_str("\x1b[0;2m");
             out.extend(std::iter::repeat_n(' ', gap));
             if suffix_total > 0 {
@@ -452,7 +578,14 @@ impl Viewer {
         }
     }
 
-    fn paint_session_row(&self, out: &mut String, item: Item, indent: usize, content_width: u16) {
+    fn paint_session_row(
+        &self,
+        out: &mut String,
+        item: Item,
+        indent: usize,
+        content_width: u16,
+        now: Instant,
+    ) {
         let cw = usize::from(content_width);
         let idx = item.index();
         let s = &self.tiles[idx].session;
@@ -467,20 +600,33 @@ impl Viewer {
         // Layout: indent + glyph(1) + " " + name + gap(>=1) + tag + " "
         let glyph_w = self.widths.of(glyph);
         let prefix_w = indent + glyph_w + 1;
+        if prefix_w > cw {
+            out.push_str(&fit_with(
+                &format!("{}{glyph} ", " ".repeat(indent)),
+                cw,
+                self.widths,
+            ));
+            return;
+        }
         let tag_w = self.widths.of(tag);
         let show_tag = !tag.is_empty() && cw > prefix_w + tag_w + 4;
         let right_reserve = if show_tag { tag_w + 2 } else { 1 };
         let name_budget = cw.saturating_sub(prefix_w + right_reserve);
-        let name = truncate_ellipsis(raw_name, name_budget, self.widths);
-        let name_w = self.widths.of(&name);
+        let arrival = self.sidebar.new_senators.get(senator_key(s));
+        let name = reveal_name(
+            raw_name,
+            name_budget,
+            self.widths,
+            arrival.map(|&start| now.saturating_duration_since(start)),
+        );
         let gap = if show_tag {
-            cw.saturating_sub(prefix_w + name_w + tag_w + 1)
+            cw.saturating_sub(prefix_w + name.width + tag_w + 1)
         } else {
-            cw.saturating_sub(prefix_w + name_w)
+            cw.saturating_sub(prefix_w + name.width)
         };
 
         if selected {
-            let style = match (self.sidebar.focused, approval) {
+            let style = match (self.sidebar.focused && !self.sidebar.peeking(), approval) {
                 (true, true) => "\x1b[0;1;7;33m",
                 (true, false) => "\x1b[0;7m",
                 (false, true) => "\x1b[0;2;7;33m",
@@ -491,9 +637,12 @@ impl Viewer {
             out.extend(std::iter::repeat_n(' ', indent));
             out.push_str(glyph);
             out.push(' ');
-            out.push_str(&name);
+            name.paint(out, style);
             out.extend(std::iter::repeat_n(' ', gap));
             if show_tag {
+                if tag == "♛" {
+                    out.push_str(GOLD);
+                }
                 out.push_str(tag);
                 out.push(' ');
             }
@@ -515,10 +664,13 @@ impl Viewer {
             };
             out.push_str(name_style);
             out.push(' ');
-            out.push_str(&name);
+            name.paint(out, name_style);
             if show_tag {
                 out.push_str("\x1b[0;2m");
                 out.extend(std::iter::repeat_n(' ', gap));
+                if tag == "♛" {
+                    out.push_str(GOLD);
+                }
                 out.push_str(tag);
                 out.push(' ');
             } else {
@@ -528,6 +680,93 @@ impl Viewer {
             out.push_str("\x1b[0m");
         }
     }
+}
+
+fn senator_key(session: &Session) -> &str {
+    if session.primary.is_empty() {
+        &session.key
+    } else {
+        &session.primary
+    }
+}
+
+struct RevealedName {
+    text: String,
+    width: usize,
+    widths: Widths,
+    age: Option<Duration>,
+}
+
+fn reveal_name(text: &str, budget: usize, widths: Widths, age: Option<Duration>) -> RevealedName {
+    let age = age.filter(|&age| age < SETTLE);
+    let star = widths.of(" ✦");
+    let reserve = if age.is_some() && budget > star {
+        star
+    } else {
+        0
+    };
+    let text = truncate_ellipsis(text, budget - reserve, widths);
+    let width = widths.of(&text) + reserve;
+    RevealedName {
+        text,
+        width,
+        widths,
+        age,
+    }
+}
+
+impl RevealedName {
+    fn paint(&self, out: &mut String, style: &str) {
+        let Some(age) = self.age else {
+            out.push_str(&self.text);
+            return;
+        };
+        let (visible, gradient_from) = if age < REVEAL {
+            (
+                (self.width * age.as_millis() as usize).div_ceil(REVEAL.as_millis() as usize),
+                0,
+            )
+        } else {
+            let settled = self.width * (age - REVEAL).as_millis() as usize
+                / (SETTLE - REVEAL).as_millis() as usize;
+            (self.width, settled)
+        };
+        let mut cols = 0;
+        for ch in self.text.chars() {
+            let w = self.widths.of(ch.encode_utf8(&mut [0; 4]));
+            if cols + w > visible {
+                break;
+            }
+            if cols >= gradient_from {
+                let (r, g, b) = reveal_color(cols, self.widths.of(&self.text));
+                let _ = write!(out, "\x1b[27;38;2;{r};{g};{b}m");
+            }
+            out.push(ch);
+            cols += w;
+        }
+        let room = self.width.saturating_sub(cols);
+        if age >= REVEAL && room >= self.widths.of(" ✦") {
+            out.push_str(GOLD);
+            out.push_str(" ✦");
+            out.push_str(style);
+            out.extend(std::iter::repeat_n(' ', room - self.widths.of(" ✦")));
+        } else {
+            out.push_str(style);
+            out.extend(std::iter::repeat_n(' ', room));
+        }
+    }
+}
+
+fn reveal_color(col: usize, width: usize) -> (u8, u8, u8) {
+    let stops = [[56, 189, 248], [168, 85, 247], [245, 158, 11]];
+    let span = width.saturating_sub(1).max(1);
+    let position = (col * 2).min(span * 2);
+    let segment = usize::from(position >= span);
+    let mix = position - segment * span;
+    let [r, g, b] = std::array::from_fn(|i| {
+        ((stops[segment][i] * (span - mix) + stops[segment + 1][i] * mix) / span) as u8
+    });
+    (r, g, b)
 }
 
 fn session_glyph(s: &Session) -> (&'static str, &'static str) {
@@ -549,7 +788,7 @@ fn session_glyph(s: &Session) -> (&'static str, &'static str) {
 fn session_tag(s: &Session, locale: Locale) -> &'static str {
     match s.state {
         State::Stopped | State::Paused => s.state.label(locale),
-        _ if s.chair => locale.pick("主席", "chair"),
+        _ if s.chair => "♛",
         _ if s.secretary && !s.pinned => locale.pick("秘书", "sec"),
         _ => "",
     }
@@ -563,10 +802,12 @@ fn truncate_ellipsis(text: &str, max_width: usize, widths: Widths) -> String {
     if widths.of(&clean) <= max_width {
         return clean;
     }
-    if max_width == 1 {
-        return "…".into();
-    }
-    let target = max_width - 1;
+    let ellipsis = if widths.of("…") <= max_width {
+        "…"
+    } else {
+        "."
+    };
+    let target = max_width - widths.of(ellipsis);
     let mut out = String::new();
     let mut used = 0;
     for ch in clean.chars() {
@@ -577,7 +818,7 @@ fn truncate_ellipsis(text: &str, max_width: usize, widths: Widths) -> String {
         out.push(ch);
         used += w;
     }
-    out.push('…');
+    out.push_str(ellipsis);
     out
 }
 
@@ -757,7 +998,9 @@ mod tests {
             std::num::NonZeroU16::new(120).unwrap(),
             0,
         );
-        parser.process(v.paint(16, 120).as_bytes());
+        let painted = v.paint(16, 120);
+        assert!(painted.contains(&format!("{GOLD}♛")));
+        parser.process(painted.as_bytes());
         let screen = parser.screen();
         let side = |r: u16| -> String {
             (0..32)
@@ -769,16 +1012,112 @@ mod tests {
         };
         assert_eq!(side(0), " Senate                      5 │");
         assert_eq!(side(1), " SECRETARY                     │");
-        assert_eq!(side(2), "  ● secretary           chair  │");
+        assert_eq!(side(2), "  ● secretary               ♛  │");
         assert_eq!(side(3), "                               │");
         assert_eq!(side(4), " COMMITTEES                    │");
         assert_eq!(side(5), " ▾ commons-remote-knowledge  1 │");
-        assert_eq!(side(6), "   ● commons-knowledge  chair  │");
+        assert_eq!(side(6), "   ● commons-knowledge      ♛  │");
         assert_eq!(side(7), " ▾ ludo-ios-release          1 │");
-        assert_eq!(side(8), "   ○ release-maintainer chair  │");
+        assert_eq!(side(8), "   ○ release-maintainer     ♛  │");
         assert_eq!(side(9), " ▾ mobile-e2e                1 │");
-        assert_eq!(side(10), "   ● main               chair  │");
+        assert_eq!(side(10), "   ● main                   ♛  │");
         assert_eq!(side(11), " ▸ senate                    1 │");
+    }
+
+    #[tokio::test]
+    async fn secretary_peek_reveals_arrivals_and_respects_focus_and_expiry() {
+        let mut v = Viewer::new(Mode::Grid, None);
+        v.sidebar.visible = Some(false);
+        v.sidebar.focused = false;
+        let existing = row("existing", "alpha", State::Running);
+        let newcomer = row("worker", "beta", State::Running);
+        v.list(vec![existing.clone()]);
+        let now = Instant::now();
+
+        // Default-off, and merely opening the composer does not start work.
+        v.sync(vec![existing.clone(), newcomer.clone()], 100, now);
+        assert!(!v.sidebar.peeking());
+        v.secretary_peek = true;
+        v.open_secretary();
+        v.sync(vec![existing.clone()], 100, now);
+        v.sync(vec![existing.clone(), newcomer.clone()], 100, now);
+        assert!(!v.sidebar.peeking());
+
+        struct PendingSecretary;
+        impl SecretaryBridge for PendingSecretary {
+            fn ask(
+                &self,
+                _prompt: SecretaryPrompt,
+                _updates: tokio::sync::mpsc::UnboundedSender<SecretaryUpdate>,
+            ) -> SecretaryCall<'_> {
+                Box::pin(std::future::pending())
+            }
+
+            fn open_session(&self) -> SecretaryCall<'_> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        v.list(vec![existing.clone()]);
+        v.configure_secretary(SecretaryOptions {
+            bridge: Some(Arc::new(PendingSecretary)),
+            initial_secretary_prompt: Some("Set up a project".into()),
+            secretary_peek: false,
+        });
+        v.sync(vec![existing.clone(), newcomer.clone()], 100, now);
+        assert!(
+            !v.sidebar.peeking(),
+            "an active Secretary respects the opt-in"
+        );
+
+        v.secretary_peek = true;
+        v.list(vec![existing.clone()]);
+        v.sync(vec![existing, newcomer.clone()], 100, now);
+        assert!(v.sidebar.peeking());
+        assert!(!v.sidebar.focused);
+        assert_eq!(
+            v.sidebar.width(100),
+            0,
+            "a peek does not change tile geometry"
+        );
+        assert_eq!(v.sidebar.next_tick(now), Some(FRAME));
+        assert!(v.sidebar.new_committees.contains_key("beta"));
+        assert!(v.sidebar.new_senators.contains_key(senator_key(&newcomer)));
+        let another = row("another", "beta", State::Running);
+        v.sidebar
+            .note_arrivals(&v.tiles, &[another], 100, now + Duration::from_secs(1));
+        v.sidebar.expire(now + PEEK);
+        assert!(v.sidebar.peeking(), "the most recent arrival extended it");
+        v.sidebar.expire(now + PEEK + Duration::from_secs(1));
+        assert!(!v.sidebar.peeking());
+        assert_eq!(
+            v.sidebar.next_tick(now + PEEK + Duration::from_secs(1)),
+            None
+        );
+        v.sidebar
+            .note_arrivals(&v.tiles[..1], &[newcomer], 100, now);
+        v.sidebar_key(Key::Pane, 100, None, 1, 1);
+        assert!(v.sidebar.focused);
+        v.sidebar.expire(now + PEEK);
+        assert_eq!(v.sidebar.width(100), 32, "focusing pins the sidebar");
+    }
+
+    #[test]
+    fn arrival_reveal_progresses_by_display_columns_and_settles() {
+        let widths = Widths::measured([1, 1, 1]);
+        let draw = |age| {
+            let name = reveal_name("新senator", 20, widths, Some(Duration::from_millis(age)));
+            let mut out = String::new();
+            name.paint(&mut out, "\x1b[0m");
+            out
+        };
+        assert!(!draw(0).contains('新'));
+        assert!(draw(250).contains("\x1b[27;38;2;56;189;248m新"));
+        assert!(!draw(250).contains('r'));
+        let settled = draw(500);
+        assert!(settled.contains("\x1b[27;38;2;245;158;11mr"));
+        assert!(settled.contains(" ✦"));
+        assert_eq!(draw(700), "新senator");
+        assert_eq!(reveal_color(4, 9), (168, 85, 247));
     }
 
     #[tokio::test]

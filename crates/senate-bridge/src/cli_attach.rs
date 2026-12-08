@@ -1,6 +1,14 @@
 //! `senate attach`, `senate watch`, and interactive session pickers.
 
+use std::sync::Arc;
+
 use super::*;
+use crate::host::view::{
+    SecretaryBridge, SecretaryCall, SecretaryOptions, SecretaryPrompt, SecretaryThread,
+    SecretaryUpdate,
+};
+use senate_core::{Address, Kind, StatusPayload, is_provisional};
+use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(clap::Args)]
 pub(super) struct WatchArgs {
@@ -85,11 +93,7 @@ pub(super) fn watch_tiles(
             } else {
                 row.display_name(verbose)
             };
-            let chair = if row.chair {
-                locale.pick("[主席] ", "[chair] ")
-            } else {
-                ""
-            };
+            let chair = if row.chair { "♛ " } else { "" };
             Session {
                 title: format!(
                     "{chair}{name} · {} · {} · {}",
@@ -151,9 +155,9 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
         labels,
         ["east::lead", "east::builder", "west::lead", "west::builder"]
     );
-    assert!(tiles[0].title.starts_with("[chair] "));
-    assert!(tiles[2].title.starts_with("[chair] "));
-    assert!(!tiles[1].title.starts_with("[chair] "));
+    assert!(tiles[0].title.starts_with("♛ "));
+    assert!(tiles[2].title.starts_with("♛ "));
+    assert!(!tiles[1].title.starts_with("♛ "));
 
     let mut secretary = row("office", "secretary", false);
     secretary.state = ipc::HostState::Stopped;
@@ -422,15 +426,34 @@ pub(super) async fn attach_target(
     let label = label.unwrap_or_else(|| info.primary.to_string());
     if let Some(tty) = info.tty {
         if read_only {
-            return crate::host::view::watch_one(crate::host::view::Session {
+            let row = ipc::request::<ipc::SessionsReply>(
+                &paths.socket(),
+                &Request::Sessions,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .await
+            .ok()
+            .and_then(|inventory| {
+                inventory
+                    .rows
+                    .into_iter()
+                    .find(|row| row.session_id == info.session_id)
+            });
+            let session = crate::host::view::Session {
                 title: label.clone(),
                 key: info.session_id,
-                alias: label,
-                attached: false,
+                primary: info.primary.to_string(),
+                alias: row.as_ref().map_or(label, ipc::SessionRow::label),
+                committee: row
+                    .and_then(|row| row.committee)
+                    .map(|committee| committee.to_string())
+                    .unwrap_or_default(),
                 tty,
                 ..Default::default()
-            })
-            .await;
+            };
+            let secretary = LocalSecretary::options(paths, None, false);
+            return crate::host::view::watch_one_with_secretary(session, secretary).await;
         }
         return match crate::host::attach_local(&tty, &label, trace).await {
             Err(error) if error.downcast_ref::<crate::host::Busy>().is_some() => {
@@ -507,13 +530,19 @@ pub(super) async fn attach_target(
     attach_launched(paths, native, &label).await
 }
 
-pub(super) fn run_watch(
+pub(super) fn run_watch(args: WatchArgs, output: Output) -> anyhow::Result<()> {
+    watch(args, output, None, false)
+}
+
+pub(super) fn watch(
     WatchArgs {
         all,
         machine,
         committee,
     }: WatchArgs,
     output: Output,
+    initial_secretary_prompt: Option<String>,
+    secretary_peek: bool,
 ) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
@@ -529,6 +558,14 @@ pub(super) fn run_watch(
         .filter(|bound| committee.is_empty() || committee.contains(bound))
         .or_else(|| committee.first().cloned());
     if let Some(machine) = machine {
+        anyhow::ensure!(
+            initial_secretary_prompt.is_none(),
+            "{}",
+            locale.pick(
+                "远程查看不支持发送初始秘书消息。",
+                "A remote watch does not support an initial Secretary prompt."
+            )
+        );
         return rt.block_on(remote_cli::watch(
             &paths,
             machine,
@@ -538,11 +575,230 @@ pub(super) fn run_watch(
             output.verbose,
         ));
     }
-    rt.block_on(crate::host::view::watch_all(&paths, all, bound, || {
-        let paths = paths.clone();
-        let committee = committee.clone();
-        Box::pin(async move { hosted_sessions(&paths, &committee, output.verbose, locale).await })
-    }))
+    rt.block_on(crate::host::view::watch_all_with_secretary(
+        &paths,
+        all,
+        bound,
+        || {
+            let paths = paths.clone();
+            let committee = committee.clone();
+            Box::pin(
+                async move { hosted_sessions(&paths, &committee, output.verbose, locale).await },
+            )
+        },
+        LocalSecretary::options(&paths, initial_secretary_prompt, secretary_peek),
+    ))
+}
+
+struct LocalSecretary {
+    paths: Paths,
+    locale: Locale,
+}
+
+impl LocalSecretary {
+    fn options(
+        paths: &Paths,
+        initial_secretary_prompt: Option<String>,
+        secretary_peek: bool,
+    ) -> SecretaryOptions {
+        SecretaryOptions {
+            initial_secretary_prompt,
+            secretary_peek,
+            bridge: Some(Arc::new(Self {
+                paths: paths.clone(),
+                locale: BridgeConfig::locale_at(&paths.config()),
+            })),
+        }
+    }
+
+    async fn ensure(&self) -> anyhow::Result<ipc::DefaultSecretary> {
+        // The daemon owns the person-only and user-presence checks. The
+        // viewer is drawing in raw mode, so surface progress there.
+        Ok(ipc::request(
+            &self.paths.socket(),
+            &Request::EnsureSecretary,
+            Duration::from_secs(1),
+            crate::host::REQUEST_TIMEOUT + crate::app_confirmation::LIFETIME,
+        )
+        .await?)
+    }
+}
+
+impl SecretaryBridge for LocalSecretary {
+    fn ask(
+        &self,
+        prompt: SecretaryPrompt,
+        updates: UnboundedSender<SecretaryUpdate>,
+    ) -> SecretaryCall<'_> {
+        Box::pin(async move {
+            if cfg!(target_os = "macos")
+                && BridgeConfig::user_presence_auth_at(&self.paths.config())
+            {
+                let _ = updates.send(SecretaryUpdate::Progress {
+                    status: self
+                        .locale
+                        .pick("请在宿主 Mac 上验证", "Authenticate on the hosting Mac")
+                        .into(),
+                    steps: Vec::new(),
+                });
+            }
+            let secretary = self.ensure().await?;
+            let recipient = secretary.senator.as_ref().unwrap_or(&secretary.alias);
+            let (committee, root) = prompt.thread.map_or((secretary.committee, None), |thread| {
+                (thread.committee, Some(thread.root))
+            });
+            let body = match prompt.context {
+                Some(context) if context.committee.is_empty() => {
+                    format!("{}\n\n[ctx: {}]", prompt.text, context.alias)
+                }
+                Some(context) => format!(
+                    "{}\n\n[ctx: {} · {}]",
+                    prompt.text, context.committee, context.alias
+                ),
+                None => prompt.text,
+            };
+            // A person's request uses Say. Ask requires a bound agent session.
+            let posted: ipc::Posted = daemon_call(
+                &self.paths,
+                &Request::Say {
+                    session: SessionSelector::default(),
+                    committee: Some(committee),
+                    kind: if root.is_some() {
+                        ipc::SayKind::Note
+                    } else {
+                        ipc::SayKind::Request
+                    },
+                    to: vec![Address::senator(recipient)],
+                    at: None,
+                    body,
+                    thread: root,
+                    id: Some(senate_core::EventId::new()),
+                },
+            )
+            .await?;
+            let root = root.unwrap_or(posted.seq);
+            if updates
+                .send(SecretaryUpdate::Thread(SecretaryThread {
+                    committee: posted.committee.clone(),
+                    root,
+                }))
+                .is_err()
+            {
+                return Ok(());
+            }
+            let request = Request::Thread {
+                session: SessionSelector::default(),
+                committee: Some(posted.committee),
+                thread: root,
+                mark_seen: false,
+            };
+            let poll = async {
+                let mut last = posted.seq;
+                let mut status = self.locale.pick("已发送", "Sent").to_owned();
+                let mut steps = Vec::new();
+                let mut clock = tokio::time::interval(Duration::from_secs(1));
+                clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let _ = updates.send(SecretaryUpdate::Progress {
+                    status: status.clone(),
+                    steps: Vec::new(),
+                });
+                loop {
+                    clock.tick().await;
+                    let reply: ipc::ThreadReply = daemon_call(&self.paths, &request).await?;
+                    let previous = last;
+                    let mut changed = false;
+                    let mut answer = None;
+                    let mut escalation = None;
+                    for event in reply
+                        .events
+                        .into_iter()
+                        .filter(|event| event.seq > previous)
+                    {
+                        last = last.max(event.seq);
+                        if event.kind == Kind::Answer {
+                            if is_provisional(&event) {
+                                status = event.body;
+                                changed = true;
+                            } else {
+                                answer = Some(event.body);
+                            }
+                        } else if let Some(payload) = StatusPayload::of(&event) {
+                            if payload.escalated_to.is_some() && payload.takeover.is_none() {
+                                escalation = Some(payload.reason.unwrap_or_else(|| {
+                                    self.locale
+                                        .pick(
+                                            "秘书需要你的确认。",
+                                            "The Secretary needs your input.",
+                                        )
+                                        .into()
+                                }));
+                            } else if payload.withdraw || payload.takeover.is_some() {
+                                escalation = None;
+                            }
+                            if let Some(label) = payload.phase.or(payload.title) {
+                                status = label;
+                                changed = true;
+                            }
+                            if let Some(items) = payload.steps {
+                                steps = items
+                                    .into_iter()
+                                    .map(|step| {
+                                        if step.done {
+                                            format!("✓ {}", step.label)
+                                        } else {
+                                            step.label
+                                        }
+                                    })
+                                    .collect();
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed
+                        && updates
+                            .send(SecretaryUpdate::Progress {
+                                status: status.clone(),
+                                steps: steps.clone(),
+                            })
+                            .is_err()
+                    {
+                        return Ok(());
+                    }
+                    if let Some(answer) = answer {
+                        let _ = updates.send(SecretaryUpdate::Reply(answer));
+                        return Ok(());
+                    }
+                    if let Some(escalation) = escalation {
+                        anyhow::bail!("{escalation}");
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(900), poll)
+                .await
+                .context(
+                    self.locale
+                        .pick("等待秘书答复超时。", "Timed out waiting for the Secretary."),
+                )?
+        })
+    }
+
+    fn open_session(&self) -> SecretaryCall<'_> {
+        Box::pin(async move {
+            let secretary = self.ensure().await?;
+            let label = format!("{}::{}", secretary.committee, secretary.alias);
+            let senator = secretary.senator.map(AliasName::bare).unwrap_or(AliasName {
+                committee: Some(secretary.committee),
+                alias: secretary.alias,
+            });
+            attach_target(
+                &self.paths,
+                ipc::AttachTarget::Senator { senator },
+                Some(label),
+                false,
+            )
+            .await
+        })
+    }
 }
 
 pub(super) fn run_attach(
@@ -669,5 +925,115 @@ fn an_attach_held_elsewhere_says_where_and_what_to_do() {
     assert!(
         attached_elsewhere("alpha::main", Some("/dev/ttys3"), None, Locale::Zh)
             .contains("alpha::main 已经在另一个终端里打开（ttys3）")
+    );
+}
+
+#[tokio::test]
+async fn secretary_uses_the_operator_ipc_and_polls_the_posted_thread() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = crate::testenv::short_tempdir().unwrap();
+    let paths = Paths::new(home.path());
+    let socket = crate::local::Listener::bind(paths.socket()).unwrap();
+    let committee = CommitteeId::new("office").unwrap();
+    let senator = SenatorName::new(Name::new("secretary-agent").unwrap()).unwrap();
+    let server = async {
+        let mut responses = Vec::new();
+        responses.push(serde_json::json!({
+            "committee": committee, "alias": "secretary", "senator": senator, "state": "running"
+        }));
+        responses.push(serde_json::json!({
+            "committee": committee, "seq": 42, "to": ["senator::secretary-agent"], "duplicate": false
+        }));
+        responses.push(serde_json::json!({
+            "committee": committee, "root": 42, "events": [{
+                "seq": 43, "committee": committee, "id": senate_core::EventId::new(),
+                "ts": chrono::Utc::now(), "kind": "answer", "from": "senator::secretary-agent",
+                "body": "**Ready**", "thread": 42
+            }]
+        }));
+        for (index, payload) in responses.into_iter().enumerate() {
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            match (index, serde_json::from_str::<Request>(&line).unwrap()) {
+                (0, Request::EnsureSecretary) => {}
+                (
+                    1,
+                    Request::Say {
+                        session,
+                        committee: scope,
+                        kind: ipc::SayKind::Request,
+                        to,
+                        body,
+                        thread: None,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(session, SessionSelector::default());
+                    assert_eq!(scope.as_ref(), Some(&committee));
+                    assert_eq!(to, [Address::senator(&senator)]);
+                    assert_eq!(body, "check status\n\n[ctx: alpha · builder]");
+                }
+                (
+                    2,
+                    Request::Thread {
+                        session,
+                        committee: scope,
+                        thread,
+                        mark_seen: false,
+                    },
+                ) => {
+                    assert_eq!(session, SessionSelector::default());
+                    assert_eq!(scope.as_ref(), Some(&committee));
+                    assert_eq!(thread.0, 42);
+                }
+                (_, request) => panic!("unexpected request {request:?}"),
+            }
+            let response = format!(
+                "{}\n",
+                serde_json::to_string(&ipc::Reply::ok(&payload)).unwrap()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let bridge = LocalSecretary {
+        paths,
+        locale: Locale::En,
+    };
+    let (updates, mut messages) = tokio::sync::mpsc::unbounded_channel();
+    let ask = bridge.ask(
+        SecretaryPrompt {
+            text: "check status".into(),
+            context: Some(crate::host::view::SecretaryContext {
+                committee: "alpha".into(),
+                alias: "builder".into(),
+            }),
+            thread: None,
+        },
+        updates,
+    );
+    let ((), result) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(server, ask) })
+            .await
+            .unwrap();
+    result.unwrap();
+    let received: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok()).collect();
+    assert!(
+        received
+            .iter()
+            .any(|update| matches!(update, SecretaryUpdate::Thread(thread) if thread.root.0 == 42))
+    );
+    assert!(received.iter().any(
+        |update| matches!(update, SecretaryUpdate::Progress { status, .. } if status == "Sent")
+    ));
+    assert_eq!(
+        received.last(),
+        Some(&SecretaryUpdate::Reply("**Ready**".into()))
     );
 }
