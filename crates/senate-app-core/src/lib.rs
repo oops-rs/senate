@@ -44,6 +44,10 @@ pub mod app_link;
 pub mod ffi;
 #[cfg(feature = "desktop")]
 pub mod history;
+#[cfg(not(target_os = "ios"))]
+mod inbox;
+#[cfg(target_os = "ios")]
+mod ios_inbox;
 pub mod link;
 pub mod markdown;
 pub mod model;
@@ -79,13 +83,19 @@ pub use remote::{
     EnrollListener, EnrolledDevice, PairingOfferView, RemoteConfig, RemoteScopes, TerminalListener,
     TerminalStream, enroll_remote, parse_offer_code,
 };
+#[cfg(target_os = "ios")]
+pub use state::InboxCategory;
 pub use state::{
     AgentInfo, AppState, ApprovalRequest, ArtifactItem, ChairLine, ChildLine, ChildSeatLine,
     CodexThreadInfo, CommissionThread, CommitteeLine, ConferenceActionItemView,
     ConferenceReportView, ConferenceSeatView, ConferenceSummaryView, Counts, DocketCommittee,
-    DocketEntry, DocketSenate, HostedSession, InboxCategory, InboxCounts, InboxFeed, InboxFilter,
-    InboxItem, InboxItemPayload, InboxThread, LinkedDownstreamView, MenuState, RosterCommittee,
-    RosterMember, SeatLine, SenateInfo,
+    DocketEntry, DocketSenate, HostedSession, InboxCounts, InboxFeed, InboxFilter, InboxItem,
+    InboxItemPayload, InboxThread, LinkedDownstreamView, MenuState, RosterCommittee, RosterMember,
+    SeatLine, SenateInfo,
+};
+#[cfg(not(target_os = "ios"))]
+pub use state::{
+    SessionGate, SessionGateAction, SessionGateKind, UnifiedThread, UnifiedThreadState,
 };
 pub use timeline::{
     EntryBody, SenateLine, TimelineDelta, TimelineEntry, TimelinePage, TodoLine, ToolCall,

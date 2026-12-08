@@ -268,15 +268,7 @@ pub fn project_inbox_feed(
     agent_filter: Option<String>,
     query: Option<String>,
 ) -> crate::state::InboxFeed {
-    crate::state::build_inbox_feed(
-        &state.sessions,
-        &state.approvals,
-        &state.inbox,
-        &state.docket,
-        &state.commissions,
-        agent_filter.as_deref(),
-        query.as_deref(),
-    )
+    state.project_inbox(agent_filter.as_deref(), query.as_deref())
 }
 
 /// Return the items of `feed` matching `filter`.

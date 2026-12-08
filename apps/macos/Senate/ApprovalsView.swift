@@ -5,6 +5,7 @@ import SenateCore
 struct TerminalPromptCard: View {
     let store: CoreStore
     let session: HostedSession
+    var gate: SessionGate? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
@@ -26,115 +27,10 @@ struct TerminalPromptCard: View {
                 if let committee = session.committee { Chip(text: committee) }
                 Chip(text: session.runtime)
             }
-            PromptBlock(store: store, session: session)
+            PromptBlock(store: store, session: session, gate: gate)
         }
         .card()
         .environment(\.mentionCommittee, session.committee)
-    }
-}
-
-/// Something put to you: an escalation, a request or a decision waiting on
-/// you. It opens its thread, where you answer.
-struct DeskCard: View {
-    let store: CoreStore
-    let thread: InboxThread
-    @State private var hovered = false
-
-    var body: some View {
-        let t = thread
-        Button {
-            store.place = .thread(t.key)
-        } label: {
-            VStack(alignment: .leading, spacing: Theme.Space.s) {
-                HStack(spacing: 6) {
-                    Chip(text: t.escalated ? L("inbox.escalated") : t.kindLabel, tone: .attention)
-                    Chip(text: t.committee)
-                    Spacer(minLength: Theme.Space.s)
-                    TimedMention(date: t.since) { ago in L("approvals.desk_meta", t.asker, ago) }
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                        .lineLimit(1)
-                }
-                MentionText(t.title)
-                    .font(Theme.Fonts.heading)
-                    .foregroundStyle(Theme.onSurface)
-                    .multilineTextAlignment(.leading)
-                if let line = t.newsLine ?? t.reason {
-                    MentionText(line)
-                        .font(Theme.Fonts.text)
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
-                }
-            }
-            .padding(Theme.Space.l)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(hovered ? Theme.containerHigh : Theme.container,
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.card))
-            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .environment(\.mentionCommittee, t.committee)
-        .help(L("approvals.open_thread"))
-        .contextMenu { ThreadMenu(store: store, thread: t) }
-    }
-}
-
-/// Something awaiting the Speaker (a question, a note, a request between
-/// committees): the same card as what is put to you, opening the item,
-/// where it is answered, forwarded or refused, or read when it waits on
-/// someone else.
-struct EntryCard: View {
-    let store: CoreStore
-    let item: DocketEntry
-    @State private var hovered = false
-
-    var body: some View {
-        // `addressed` is what the kind's chip already says; the others say
-        // whom or what it waits on.
-        let telling = item.awaiting != "addressed"
-        Button {
-            store.place = .desk(item)
-        } label: {
-            VStack(alignment: .leading, spacing: Theme.Space.s) {
-                HStack(spacing: 6) {
-                    Chip(text: item.kindLabel, tone: .accent)
-                    Chip(text: item.committee)
-                    if telling {
-                        Chip(text: L("docket.\(item.awaiting)"), tone: item.awaiting == "away" ? .attention : .neutral)
-                    }
-                    Spacer(minLength: Theme.Space.s)
-                    TimedMention(date: item.since) { ago in
-                        L("docket.meta", String(item.seq), item.by, ago)
-                    }
-                    .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.onSurfaceVariant)
-                    .lineLimit(1)
-                }
-                MentionText(item.body)
-                    .font(Theme.Fonts.heading)
-                    .foregroundStyle(Theme.onSurface)
-                    .lineLimit(4)
-                    .multilineTextAlignment(.leading)
-                if telling {
-                    MentionText(item.why)
-                        .font(Theme.Fonts.text)
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-            }
-            .padding(Theme.Space.l)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(hovered ? Theme.containerHigh : Theme.container,
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.card))
-            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help(L("desk.open_item_help"))
-        .accessibilityIdentifier("desk-open-\(item.id)")
     }
 }
 
@@ -462,6 +358,7 @@ struct PromptBlock: View {
     let store: CoreStore
     let session: HostedSession
     var tinted = false
+    var gate: SessionGate? = nil
 
     var body: some View {
         let busy = store.isBusy("session:\(session.label)")
@@ -477,7 +374,7 @@ struct PromptBlock: View {
                             .foregroundStyle(Theme.onSurface)
                     }
                 }
-                if let tool = session.promptTool {
+                if let tool = gate.map(\.summary) ?? session.promptTool, !tool.isEmpty {
                     CodeBlock(text: tool, lines: 3)
                 }
             }
@@ -503,21 +400,27 @@ struct PromptBlock: View {
     }
 
     @ViewBuilder private var decisions: some View {
-        if session.promptAnswerable {
+        if gate?.actions.contains(.allow) ?? session.promptAnswerable {
             Button(L("prompt.allow")) { decide(.allow) }
                 .buttonStyle(.pill(.filled))
+        }
+        if gate?.actions.contains(.allowForSession) ?? session.promptAnswerable {
             Button(L("prompt.always")) { decide(.allowForSession) }
                 .buttonStyle(.pill)
                 .help(L("prompt.always_help"))
+        }
+        if gate?.actions.contains(.deny) ?? session.promptAnswerable {
             Button(L("prompt.deny")) { decide(.deny) }
                 .buttonStyle(.pill(.danger))
         }
     }
 
     @ViewBuilder private func attach(busy: Bool) -> some View {
-        Button(L("prompt.attach")) { store.attach(session) }
-            .buttonStyle(.pill)
-            .help(L("prompt.attach_help"))
+        if gate?.actions.contains(.openTerminal) ?? true {
+            Button(L("prompt.attach")) { store.attach(session) }
+                .buttonStyle(.pill)
+                .help(L("prompt.attach_help"))
+        }
         if busy { ProgressView().controlSize(.small) }
     }
 
@@ -530,6 +433,7 @@ struct PromptBlock: View {
 struct ApprovalCard: View {
     let store: CoreStore
     let approval: ApprovalRequest
+    var gate: SessionGate? = nil
 
     var body: some View {
         let a = approval
@@ -537,13 +441,13 @@ struct ApprovalCard: View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(verbatim: a.summary)
+                    Text(verbatim: gate?.summary ?? a.summary)
                         .font(Theme.Fonts.heading)
                         .foregroundStyle(Theme.onSurface)
                         .lineLimit(3)
                     Chip(text: words(a.kind))
                     Spacer(minLength: 0)
-                    if let session = store.session(a.thread) {
+                    if let session = store.session(gate?.session ?? a.thread) {
                         Button {
                             store.place = .session(session.sessionId)
                         } label: {
@@ -579,26 +483,34 @@ struct ApprovalCard: View {
                 }
             }
             HStack(spacing: Theme.Space.s) {
-                Button(L("approvals.allow")) { decide(.allow) }
-                    .buttonStyle(.pill(.filled))
-                Button(L("approvals.allow_session")) { decide(.allowForSession) }
-                    .buttonStyle(.pill)
-                Button(L("approvals.deny")) { decide(.deny) }
-                    .buttonStyle(.pill(.danger))
-                Menu {
-                    Button(L("approvals.deny_stop"), role: .destructive) { decide(.denyAndStop) }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .frame(width: 30, height: 30)
-                        .background(Theme.containerHigh, in: Circle())
-                        .contentShape(Circle())
+                if gate?.actions.contains(.allow) ?? true {
+                    Button(L("approvals.allow")) { decide(.allow) }
+                        .buttonStyle(.pill(.filled))
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(L("approvals.deny_stop_help"))
-                .accessibilityLabel(L("thread.more"))
+                if gate?.actions.contains(.allowForSession) ?? true {
+                    Button(L("approvals.allow_session")) { decide(.allowForSession) }
+                        .buttonStyle(.pill)
+                }
+                if gate?.actions.contains(.deny) ?? true {
+                    Button(L("approvals.deny")) { decide(.deny) }
+                        .buttonStyle(.pill(.danger))
+                }
+                if gate?.actions.contains(.denyAndStop) ?? true {
+                    Menu {
+                        Button(L("approvals.deny_stop"), role: .destructive) { decide(.denyAndStop) }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .frame(width: 30, height: 30)
+                            .background(Theme.containerHigh, in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help(L("approvals.deny_stop_help"))
+                    .accessibilityLabel(L("thread.more"))
+                }
                 if busy { ProgressView().controlSize(.small) }
             }
             // The whole card waits while it is answered: the first answer wins.

@@ -112,13 +112,25 @@ async fn the_desk_action_returns_its_receipt_and_preserves_a_daemon_refusal() {
     common::desk_fixture(&mut world.lock().unwrap());
     let daemon = FakeDaemon::start(&socket, world);
     let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
-    core.start(Arc::new(Listener::default())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
 
     let committee = "refund-v2".to_owned();
     let full = core.desk_item(committee.clone(), 60).await.unwrap();
     assert!(full.item.body.contains("revised refund threshold"));
     assert_eq!(full.thread.root, 60);
     assert!(full.blocked.is_none());
+    let snapshot = until(&listener, "desk items", |s| !s.docket.is_empty()).await;
+    let entry = snapshot
+        .docket
+        .iter()
+        .flat_map(|s| &s.committees)
+        .flat_map(|c| &c.items)
+        .find(|entry| entry.seq == 60)
+        .unwrap();
+    assert_eq!(entry.root_seq, Some(full.thread.root));
+    assert!(entry.can_decide && entry.can_forward);
+
     let id = core.new_desk_action_id();
     let forwarded = core
         .desk_decide(

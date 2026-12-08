@@ -9222,53 +9222,104 @@
         }
       }
     },
-    "inbox.filter.approvals": {
+    "inbox.filter.needsMe": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Approvals"
+            "value": "Needs Me"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "审批"
+            "value": "待我处理"
           }
         }
       }
     },
-    "inbox.filter.commissions": {
+    "inbox.filter.sent": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Commissions"
+            "value": "Sent"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "委派"
+            "value": "已发出"
           }
         }
       }
     },
-    "inbox.filter.threads": {
+    "inbox.filter.gates": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Threads"
+            "value": "Gates"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "线程"
+            "value": "权限请求"
+          }
+        }
+      }
+    },
+    "inbox.empty.all": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your inbox is empty."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件箱为空。"
+          }
+        }
+      }
+    },
+    "inbox.empty.needsMe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing needs your attention."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有需要你处理的事项。"
+          }
+        }
+      }
+    },
+    "inbox.empty.gates": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sessions are waiting for permission."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有会话在等待授权。"
           }
         }
       }

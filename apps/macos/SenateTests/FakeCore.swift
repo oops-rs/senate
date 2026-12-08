@@ -481,7 +481,7 @@ func approval(_ id: String, _ summary: String, command: String? = nil, waited: T
 /// An item put to the Speaker on `committee`.
 func docketEntry(_ seq: UInt64, _ body: String, committee: String = "payments") -> DocketEntry {
     DocketEntry(
-        committee: committee, seq: seq, kindLabel: "question", by: "[senator::auditor]", body: body,
+        committee: committee, seq: seq, rootSeq: seq, canDecide: true, canForward: true, kindLabel: "question", by: "[senator::auditor]", body: body,
         awaiting: "addressed", why: "addressed to the Speaker", agents: [], since: .now)
 }
 

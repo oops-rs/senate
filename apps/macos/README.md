@@ -1,10 +1,7 @@
 # Senate for macOS
 
-The Senate menu-bar app: what waits on you (your inbox across agents,
-and in one Approvals tab the permission prompts in hosted terminals, Codex
-approvals and what is put to you through the Speaker's desk), the threads
-themselves with a reply box, and each committee's coding sessions on this
-machine, each one's conversation read live from its transcript. SwiftUI over the shared Rust core
+The Senate menu-bar app shows your Inbox, its threads, and your coding
+sessions on this machine. SwiftUI over the shared Rust core
 [`senate-app-core`](../../crates/senate-app-core), **macOS 26+**, English
 and Simplified Chinese.
 
@@ -132,23 +129,15 @@ something to you that you have not read: an accent dot at its corner),
 *idle* (the glyph as it is), *paused* (dimmed, a pause badge), *stopped*
 (faint). The core decides it.
 
-- **Inbox**: the threads waiting on you for a reply (questions, answers
-  and notes you have not read), one group per committee (its name, its
-  chair), each row with who asks and what; a row opens the thread. Folded
-  below, what your agents are working on. What waits for a yes or a no is
-  in Approvals, and the inbox says how much.
-- **Approvals**: everything waiting for your yes or no, in three parts.
-  Permission prompts in hosted terminals (*Allow once*, *Always allow*,
-  *Deny*, answered as you would in the terminal; *Attach to decide* for
-  any other choice); Codex approval requests (*Allow*, *Allow for
-  session*, *Deny*, and *Deny and stop* in the card's menu; the first
-  answer wins across the TUI, the app and any chat platform); and **the
-  Speaker's desk**: escalations, requests and decisions put to you (each
-  opens its thread, where you answer) and what awaits a Speaker your agent
-  holds (read-only: routing and covering are the presiding agent's own
-  tools). Each card names its session or committee and opens it.
-
-  ![Approvals](docs/screenshots/approvals.png)
+- **Inbox** shows each thread once, even when it appears on the Speaker's
+  desk and in your sent work. Use **All** for the full list, **Needs Me**
+  for items that need your attention, **Sent** for requests you started
+  or sponsored, and **Gates** for session permission prompts and tool
+  approvals. The Approvals shortcut (⌘2) opens Needs Me.
+- A desk row opens the original item, where you can answer, forward,
+  authorize, refuse, or close it as permitted. For a runtime gate, use
+  the card's approval buttons or attach to the terminal when the prompt
+  requires it.
 - **Secretary** (pinned above Inbox): the machine's default secretary,
   on committee `office`. Once it runs here, its row opens its session's
   page. Before that, the page says where it stands, and your first

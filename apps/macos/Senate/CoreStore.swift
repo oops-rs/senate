@@ -639,12 +639,10 @@ final class CoreStore {
         }
     }
 
-    /// What waits in a section, for its badge: the merged Inbox count (all
-    /// waiting prompts, approvals, docket, waiting threads, plus deduplicated
-    /// actionable commissions), and section-specific counts.
+    /// The number of items that need attention in each section.
     func count(_ section: Section) -> Int {
         switch section {
-        case .inbox: Int(state.inboxFeed.counts.actionableBadge)
+        case .inbox: Int(state.inboxFeed.counts.needsMe)
         case .commissions: state.commissions.filter { $0.bucket != "in_progress" }.count
         case .conferences: state.conferences.count(where: \.isActive)
         case .approvals: approvalsCount
@@ -987,8 +985,12 @@ final class CoreStore {
     }
 
     func take(_ thread: InboxThread) async {
-        await run(thread.key) { core in
-            try await core.take(committee: thread.committee, thread: thread.root)
+        await take(committee: thread.committee, root: thread.root)
+    }
+
+    func take(committee: String, root: UInt64) async {
+        await run("\(committee):\(root)") { core in
+            try await core.take(committee: committee, thread: root)
         }
     }
 
@@ -1339,20 +1341,7 @@ extension AppState {
         ),
         inbox: [],
         commissions: [],
-        inboxFeed: InboxFeed(
-            items: [],
-            commissions: [],
-            working: [],
-            counts: InboxCounts(
-                all: 0,
-                approvals: 0,
-                threads: 0,
-                commissions: 0,
-                deduplicatedCommissions: 0,
-                actionableBadge: 0,
-                working: 0
-            )
-        ),
+        inboxFeed: InboxFeed(items: [], counts: InboxCounts(all: 0, needsMe: 0, sent: 0, gates: 0)),
         approvals: [],
         codex: [],
         docket: [],

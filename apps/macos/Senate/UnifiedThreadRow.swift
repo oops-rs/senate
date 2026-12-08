@@ -1,44 +1,52 @@
 import SwiftUI
 import SenateCore
 
-extension CommissionThread {
-    var commissionKey: String { "\(committee):\(root)" }
-}
-
-struct CommissionRow: View {
+struct UnifiedThreadRow: View {
     let store: CoreStore
-    let item: CommissionThread
+    let item: UnifiedThread
     @State private var hovered = false
 
     private var badgeColor: Color {
-        switch item.bucket {
-        case "blocked", "pending_acceptance":
-            Theme.attention
-        case "completed_unread":
-            Theme.primary
-        default:
-            Theme.onSurfaceVariant
+        switch item.state {
+        case .needsAction: Theme.attention
+        case .done: Theme.primary
+        case .inProgress: Theme.onSurfaceVariant
         }
     }
 
     private var symbol: String {
-        switch item.bucket {
-        case "blocked":
-            "exclamationmark.circle"
-        case "pending_acceptance":
-            "checkmark.circle"
-        case "completed_unread":
-            "checkmark.seal"
-        default:
-            "arrow.triangle.2.circlepath"
+        switch item.state {
+        case .needsAction: item.needsAuthorization ? "hand.raised" : "exclamationmark.circle"
+        case .done: "checkmark.circle"
+        case .inProgress: "arrow.triangle.2.circlepath"
+        }
+    }
+
+    private var spokenDetail: String {
+        let detail = item.summary ?? item.originLabel
+        return [
+            item.statusLabel,
+            detail.map { Mentions.shared.plain($0, committee: item.committee) },
+            item.committee,
+            item.since.formatted(.relative(presentation: .named)),
+            item.unread ? L("a11y.unread") : nil,
+        ].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    private func open() {
+        if let entry = item.docket {
+            store.place = .desk(entry)
+        } else if let root = item.rootSeq {
+            store.openThread(committee: item.committee, root: root)
         }
     }
 
     var body: some View {
-        let busy = store.isBusy(item.commissionKey)
+        let root = item.rootSeq
+        let busy = root.map { store.isBusy("\(item.committee):\($0)") } ?? false
         HStack(alignment: .top, spacing: Theme.Space.m) {
             Button {
-                store.openThread(committee: item.committee, root: item.root)
+                open()
             } label: {
                 HStack(alignment: .top, spacing: Theme.Space.m) {
                     Image(systemName: symbol)
@@ -48,12 +56,14 @@ struct CommissionRow: View {
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(verbatim: item.bucketLabel)
-                                .font(Theme.Fonts.meta.weight(.medium))
-                                .foregroundStyle(badgeColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(badgeColor.opacity(0.12), in: Capsule())
+                            if let label = item.statusLabel {
+                                Text(verbatim: label)
+                                    .font(Theme.Fonts.meta.weight(.medium))
+                                    .foregroundStyle(badgeColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(badgeColor.opacity(0.12), in: Capsule())
+                            }
                             if let phase = item.phase {
                                 Text(verbatim: phase)
                                     .font(Theme.Fonts.meta)
@@ -73,7 +83,7 @@ struct CommissionRow: View {
                                     .accessibilityLabel(L("a11y.unread"))
                             }
                         }
-                        if let summary = item.summaryLine ?? item.originLabel {
+                        if let summary = item.summary ?? item.originLabel {
                             MentionText(summary)
                                 .font(Theme.Fonts.row)
                                 .foregroundStyle(Theme.onSurfaceVariant)
@@ -110,7 +120,7 @@ struct CommissionRow: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        if let origin = item.originLabel, item.summaryLine != nil {
+                        if let origin = item.originLabel, item.summary != nil {
                             Text(verbatim: origin)
                                 .font(Theme.Fonts.meta)
                                 .foregroundStyle(Theme.onSurfaceVariant)
@@ -118,7 +128,10 @@ struct CommissionRow: View {
                     }
                     Spacer(minLength: Theme.Space.m)
                     HStack(spacing: 6) {
-                        Text(verbatim: "\(item.committee) #\(item.root)")
+                        Text(verbatim: item.committee)
+                        if let seq = root ?? item.docket?.seq {
+                            Text(verbatim: "#\(seq)")
+                        }
                         Ago(date: item.since)
                     }
                     .font(Theme.Fonts.meta)
@@ -132,40 +145,11 @@ struct CommissionRow: View {
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(Mentions.shared.plain(item.title, committee: item.committee))
+            .accessibilityValue(spokenDetail)
+            .accessibilityIdentifier(item.docket.map { "desk-open-\($0.id)" } ?? item.id)
 
-            HStack(spacing: Theme.Space.xs) {
-                if item.awaitingAcceptance {
-                    Button(L("commissions.accept_close")) {
-                        Task { await store.accept(committee: item.committee, root: item.root) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(busy || !store.state.online)
-                } else if item.unread || item.bucket == "completed_unread" {
-                    Button {
-                        Task { await store.markRead(committee: item.committee, root: item.root, seen: item.updated) }
-                    } label: {
-                        Label(L("inbox.done"), systemImage: "checkmark.circle")
-                    }
-                    .buttonStyle(.pill)
-                    .controlSize(.small)
-                    .help(L("inbox.done_help"))
-                    .disabled(busy || !store.state.online)
-                }
-                if hovered || busy {
-                    Button {
-                        Task { await store.close(committee: item.committee, root: item.root) }
-                    } label: {
-                        Image(systemName: "archivebox")
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("inbox.archive_help"))
-                    .accessibilityLabel(L("inbox.archive"))
-                    .disabled(busy || !store.state.online)
-                }
+            if let root, let seen = item.updated {
+                quickActions(root: root, seen: seen, busy: busy)
             }
         }
         .padding(.horizontal, Theme.Space.m)
@@ -177,22 +161,68 @@ struct CommissionRow: View {
         )
         .onHover { hovered = $0 }
         .contextMenu {
-            if item.awaitingAcceptance {
-                Button(L("commissions.accept_close")) {
-                    Task { await store.accept(committee: item.committee, root: item.root) }
+            if let root {
+                if item.docket != nil {
+                    Button(L("approvals.open_thread")) { store.openThread(committee: item.committee, root: root) }
                 }
-                .disabled(busy || !store.state.online)
-            }
-            if item.unread || item.bucket == "completed_unread" {
-                Button(L("inbox.done")) {
-                    Task { await store.markRead(committee: item.committee, root: item.root, seen: item.updated) }
+                if let seen = item.updated {
+                    if item.awaitingAcceptance {
+                        Button(L("commissions.accept_close")) { accept(root) }
+                            .disabled(busy || !store.state.online)
+                    }
+                    if item.unread {
+                        Button(L("inbox.done")) { markRead(root, seen: seen) }
+                            .disabled(busy || !store.state.online)
+                    }
+                    if item.canTake {
+                        Button(L("inbox.take")) { Task { await store.take(committee: item.committee, root: root) } }
+                            .disabled(busy || !store.state.online)
+                    }
+                    Button(L("inbox.archive"), role: .destructive) { close(root) }
+                        .disabled(busy || !store.state.online)
                 }
-                .disabled(busy || !store.state.online)
             }
-            Button(L("inbox.archive"), role: .destructive) {
-                Task { await store.close(committee: item.committee, root: item.root) }
-            }
-            .disabled(busy || !store.state.online)
         }
+    }
+
+    private func quickActions(root: UInt64, seen: UInt64, busy: Bool) -> some View {
+        HStack(spacing: Theme.Space.xs) {
+            if item.awaitingAcceptance {
+                Button(L("commissions.accept_close")) { accept(root) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            } else if item.unread {
+                Button { markRead(root, seen: seen) } label: {
+                    Label(L("inbox.done"), systemImage: "checkmark.circle")
+                }
+                .buttonStyle(.pill)
+                .controlSize(.small)
+                .help(L("inbox.done_help"))
+            }
+            if hovered || busy {
+                Button { close(root) } label: {
+                    Image(systemName: "archivebox")
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("inbox.archive_help"))
+                .accessibilityLabel(L("inbox.archive"))
+            }
+        }
+        .disabled(busy || !store.state.online)
+    }
+
+    private func accept(_ root: UInt64) {
+        Task { await store.accept(committee: item.committee, root: root) }
+    }
+
+    private func markRead(_ root: UInt64, seen: UInt64) {
+        Task { await store.markRead(committee: item.committee, root: root, seen: seen) }
+    }
+
+    private func close(_ root: UInt64) {
+        Task { await store.close(committee: item.committee, root: root) }
     }
 }

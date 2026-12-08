@@ -1510,7 +1510,9 @@ extension CoreStoreTests {
         ])
         state.sessions = [prompting("lead", waited: 30)]
         state.approvals = [approval("a1", "run: git status", command: "git status")]
-        state.docket = docket([docketEntry(40, "Who signs?", committee: "payments")])
+        var forwarded = docketEntry(41, "Forward rollout", committee: "payments")
+        forwarded.rootSeq = 10
+        state.docket = docket([docketEntry(40, "Who signs?", committee: "payments"), forwarded])
         state.commissions = [
             CommissionThread(
                 committee: "payments", root: 10, updated: 10, title: "Approve rollout?",
@@ -1530,20 +1532,22 @@ extension CoreStoreTests {
         core.push(state)
         try await until(store) { $0.state.commissions.count == 2 }
 
-        let allModel = InboxModel.build(store: store, filter: .all)
-        #expect(allModel.approvalsCount == 4) // 1 prompt + 1 approval + 1 deskThread + 1 docket
-        #expect(allModel.threads.map(\.root) == [10])
-        // Thread 10 appears in Waiting, so All mode deduplicates it out of Commissions.
-        #expect(allModel.commissions.map(\.root) == [25])
-        #expect(allModel.totalAllCount == 6)
-        #expect(store.count(.inbox) == 6) // 5 waitingCount + 1 deduplicated actionable commission
+        let feed = store.inboxFeed
+        #expect(feed.counts == InboxCounts(all: 7, needsMe: 6, sent: 2, gates: 2))
+        #expect(store.count(.inbox) == 6)
+        #expect(Set(feed.items.map(\.id)).count == feed.items.count)
 
-        // Switching specifically to Commissions shows all commissions without changing the All pill count.
-        let commissionsModel = InboxModel.build(store: store, filter: .commissions)
-        #expect(commissionsModel.commissions.map(\.root) == [10, 25])
-        #expect(commissionsModel.pillCount(for: .all) == allModel.pillCount(for: .all))
-        #expect(InboxModel.build(store: store, filter: .approvals).pillCount(for: .all) == allModel.pillCount(for: .all))
-        #expect(InboxModel.build(store: store, filter: .threads).pillCount(for: .all) == allModel.pillCount(for: .all))
+        let sent = filterInboxItems(feed: feed, filter: .sent)
+        #expect(Set(sent.map(\.id)) == ["thread:payments:10", "thread:refund-v2:25"])
+        let merged = try #require(sent.first { $0.id == "thread:payments:10" })
+        guard case let .thread(thread) = merged.payload else {
+            Issue.record("Expected a unified thread")
+            return
+        }
+        #expect(thread.needsMe && thread.initiatedByMe && thread.awaitingAcceptance)
+        #expect(thread.needsAuthorization && thread.rootSeq == 10 && thread.docket?.seq == 41)
+        #expect(filterInboxItems(feed: feed, filter: .needsMe).contains(merged))
+        #expect(filterInboxItems(feed: feed, filter: .gates).map(\.id) == ["prompt:s-lead", "approval:a1"])
 
         // Quick Done / Archive actions call core markRead and close.
         let doneOk = await store.markRead(committee: "refund-v2", root: 25, seen: 28)
