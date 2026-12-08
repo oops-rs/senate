@@ -3714,10 +3714,10 @@ async fn viewer_diagnostics_link_success_busy_and_early_eof_without_viewer_conte
     })
     .await;
 
-    // Send an unrecognized CSI-u followed by Kitty Enter. Only the
-    // class count and trigger kind belong in the diagnostics.
+    // Switch to Terminal mode, then send an unrecognized CSI-u followed by
+    // Kitty Enter. Only the class count and trigger kind belong in the diagnostics.
     input
-        .write_all(b"\t\x1b[771239;8u\x1b[13;1:1u")
+        .write_all(b"t\t\x1b[771239;8u\x1b[13;1:1u")
         .await
         .unwrap();
     wait_for_screen(&mut output, 24, 100, |screen| {

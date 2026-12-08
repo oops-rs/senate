@@ -1753,6 +1753,7 @@ fn configure_runtime_command<C: HostCommand>(
 /// Under macOS `launchd` (and minimal service managers), `LANG` / `LC_CTYPE`
 /// are unset, leaving hosted TUIs in the `C` locale where macOS `pbcopy`
 /// decodes UTF-8 as MacRoman. Default to UTF-8 when no locale var is set.
+#[allow(unused_mut)]
 fn ensure_utf8_locale<C: HostCommand>(mut command: C) -> C {
     #[cfg(unix)]
     {

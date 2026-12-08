@@ -1369,9 +1369,9 @@ impl Viewer {
             // terminal input path consumes it immediately while prompting.
             return prompt.answer(key);
         }
-        if self.mode == Mode::One
-            && !matches!(key, Key::Quit | Key::Help | Key::Open(_) | Key::Message)
-        {
+        // In a read-only attach every other key is typing, and typing goes
+        // nowhere.
+        if self.mode == Mode::One {
             return None;
         }
         let count = self.count.take();
@@ -1676,7 +1676,16 @@ impl Viewer {
                         }
                     }
                 }
-                hints.to_owned()
+                let view_hint = match self.render_mode {
+                    RenderMode::Chat => self.locale.pick("[t]终端", "[t]erminal"),
+                    RenderMode::Terminal => self.locale.pick("[t]对话", "[t]chat"),
+                };
+                format!(
+                    " {} · {} · {view_hint} · {}",
+                    tile.session.title,
+                    self.locale.pick("只读", "read-only"),
+                    self.locale.pick("Ctrl-] 离开", "Ctrl-] to leave"),
+                )
             }
             Mode::Grid if members.is_empty() => {
                 paint_note(
