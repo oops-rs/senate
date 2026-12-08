@@ -57,6 +57,9 @@ struct MainWindow: View {
                 }
             }
             .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    SecretaryToolbarItem(store: store, panel: store.secretaryOverlay)
+                }
                 if store.state.online, let warning = store.activeCoreError {
                     ToolbarItem(placement: .primaryAction) {
                         CoreWarningToolbarItem(store: store, message: warning)
@@ -64,10 +67,6 @@ struct MainWindow: View {
                 }
             }
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-            .overlay(alignment: .bottomTrailing) {
-                SecretaryOverlay(store: store, panel: store.secretaryOverlay)
-                    .padding(14)
-            }
         }
         // The inspector, at the window's right as Xcode's: what the centre
         // shows in context, and what waits on you (⌥⌘I). On the split view,
@@ -87,6 +86,9 @@ struct MainWindow: View {
             showArrivals(SidebarArrivals(previous: old.groups, visible: store.sidebarGroups))
         }
         .onChange(of: store.searchRequests) { keepSidebarOpen() }
+        .onChange(of: store.quickJumpShown) { _, shown in
+            if shown { store.secretaryOverlay.expanded = false }
+        }
         .onChange(of: store.committeeFocusRequests) { keepSidebarOpen() }
         .onChange(of: livePeek) { if !livePeek { endPeek() } }
         .onChange(of: store.state.online) { if !store.state.online { endPeek() } }

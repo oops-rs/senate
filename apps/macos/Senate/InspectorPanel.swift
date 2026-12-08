@@ -50,18 +50,27 @@ private struct InspectorTabBar: View {
     let waiting: Int
 
     var body: some View {
-        Picker(L("inspector.title"), selection: $tab) {
-            ForEach(InspectorTab.allCases) { item in
-                let count = waiting > 99 ? "99+" : String(waiting)
-                Text(verbatim: item == .needsYou && waiting > 0 ? "\(item.title) \(count)" : item.title)
-                    .tag(item)
+        let count = waiting > 99 ? "99+" : String(waiting)
+        GlassEffectContainer {
+            Picker(L("inspector.title"), selection: $tab) {
+                Label(InspectorTab.context.title, systemImage: "info.circle")
+                    .labelStyle(.iconOnly)
+                    .tag(InspectorTab.context)
+                Label(
+                    waiting > 0 ? count : "",
+                    systemImage: "hand.raised"
+                )
+                .accessibilityLabel(waiting > 0 ? "\(InspectorTab.needsYou.title) \(count)" : InspectorTab.needsYou.title)
+                .tag(InspectorTab.needsYou)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.large)
+            .buttonSizing(.flexible)
+            .accessibilityIdentifier("inspector-tab-picker")
+            .padding(2)
+            .glassEffect(.regular.interactive(), in: .capsule)
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .controlSize(.large)
-        .buttonSizing(.flexible)
-        .accessibilityIdentifier("inspector-tab-picker")
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
@@ -706,9 +715,9 @@ private struct InspectorNeedsYou: View {
                         Group {
                             switch item.kind {
                             case let .prompt(session):
-                                TerminalPromptCard(store: store, session: session, actionSize: .mini)
+                                TerminalPromptCard(store: store, session: session)
                             case let .approval(approval):
-                                ApprovalCard(store: store, approval: approval, actionSize: .mini)
+                                ApprovalCard(store: store, approval: approval)
                             case .thread, .docket:
                                 EmptyView()
                             }

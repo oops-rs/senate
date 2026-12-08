@@ -6,10 +6,10 @@ struct TerminalPromptCard: View {
     let store: CoreStore
     let session: HostedSession
     var gate: SessionGate? = nil
-    var actionSize: ControlSize = .small
 
     var body: some View {
         let busy = store.isBusy("session:\(session.label)")
+        let actionsDisabled = busy || !store.state.online
         let canAllow = gate?.actions.contains(.allow) ?? session.promptAnswerable
         let canAllowForSession = gate?.actions.contains(.allowForSession) ?? session.promptAnswerable
         let canDeny = gate?.actions.contains(.deny) ?? session.promptAnswerable
@@ -20,39 +20,41 @@ struct TerminalPromptCard: View {
             symbol: "hand.raised.fill",
             title: tool.isEmpty ? L("waiting.prompt_detail") : tool,
             isCommand: !tool.isEmpty,
-            metadata: [session.displayName, session.committee].compactMap { $0 }.joined(separator: " · "),
+            committee: session.committee,
+            kind: L("inspector.permissions"),
             since: session.promptSince,
-            context: session.dir.isEmpty ? [] : [L("approvals.in", session.dir)],
-            openSession: { store.place = .session(session.sessionId) },
-            actionsEnabled: !busy && store.state.online
+            context: [session.displayName] + (session.dir.isEmpty ? [] : [L("approvals.in", session.dir)])
         ) {
             if canAllow {
                 Button(L("prompt.allow")) { decide(.allow) }
-                    .buttonStyle(.borderedProminent)
-            }
-            if canAllowForSession {
-                Button(L("approvals.session")) { decide(.allowForSession) }
-                    .buttonStyle(.bordered)
-                    .help(L("prompt.always_help"))
+                    .buttonStyle(GateActionStyle(prominent: true))
+                    .disabled(actionsDisabled)
             }
             if canDeny {
                 Button(L("prompt.deny"), role: .destructive) { decide(.deny) }
-                    .buttonStyle(.bordered)
+                    .disabled(actionsDisabled)
             }
-            if canAttach {
-                if hasDecisions {
-                    GateActionsMenu {
-                        Button(L("prompt.attach")) { store.attach(session) }
-                    }
-                } else {
-                    Button(L("prompt.attach")) { store.attach(session) }
-                        .buttonStyle(.borderedProminent)
-                        .help(L("prompt.attach_help"))
+            if canAttach && !hasDecisions {
+                Button(L("prompt.attach")) { store.attach(session) }
+                    .buttonStyle(GateActionStyle(prominent: true))
+                    .help(L("prompt.attach_help"))
+                    .disabled(actionsDisabled)
+            }
+            GateActionsMenu {
+                if canAllowForSession {
+                    Button(L("prompt.always")) { decide(.allowForSession) }
+                        .help(L("prompt.always_help"))
+                        .disabled(actionsDisabled)
                 }
+                if canAttach && hasDecisions {
+                    Button(L("prompt.attach")) { store.attach(session) }
+                        .help(L("prompt.attach_help"))
+                        .disabled(actionsDisabled)
+                }
+                Button(L("approvals.open_session")) { store.place = .session(session.sessionId) }
             }
             if busy { ProgressView().controlSize(.mini) }
         }
-        .controlSize(actionSize)
     }
 
     private func decide(_ decision: ApprovalDecision) {
@@ -457,51 +459,57 @@ struct ApprovalCard: View {
     let store: CoreStore
     let approval: ApprovalRequest
     var gate: SessionGate? = nil
-    var actionSize: ControlSize = .small
 
     var body: some View {
         let busy = store.isBusy("approval:\(approval.id)")
+        let actionsDisabled = busy || !store.state.online
         let session = store.session(gate?.session ?? approval.thread)
         let codex = store.state.codex.first { $0.thread == approval.thread }
-        let metadata = [session?.displayName ?? codex?.agent ?? "Codex", session?.committee ?? codex?.committee]
-            .compactMap { $0 }.joined(separator: " · ")
+        let canAllowForSession = gate?.actions.contains(.allowForSession) ?? true
+        let canDenyAndStop = gate?.actions.contains(.denyAndStop) ?? true
         let context = [
+            session?.displayName ?? codex?.agent ?? "Codex",
+            approval.reason,
             approval.cwd.map { L("approvals.in", $0) },
             approval.files.isEmpty ? nil : L("approvals.files", approval.files.joined(separator: ", ")),
-            approval.reason,
         ].compactMap { $0 }
         GateRow(
             symbol: "lock.shield",
             title: approval.command ?? gate?.summary ?? approval.summary,
             isCommand: approval.command != nil,
-            metadata: metadata,
+            committee: session?.committee ?? codex?.committee,
+            kind: L("tab.approvals"),
             since: approval.receivedAt,
-            context: context,
-            openSession: session.map { session in { store.place = .session(session.sessionId) } },
-            actionsEnabled: !busy && store.state.online
+            context: context
         ) {
             if gate?.actions.contains(.allow) ?? true {
                 Button(L("approvals.allow")) { decide(.allow) }
-                    .buttonStyle(.borderedProminent)
-            }
-            if gate?.actions.contains(.allowForSession) ?? true {
-                Button(L("approvals.session")) { decide(.allowForSession) }
-                    .buttonStyle(.bordered)
-                    .help(L("approvals.allow_session"))
+                    .buttonStyle(GateActionStyle(prominent: true))
+                    .disabled(actionsDisabled)
             }
             if gate?.actions.contains(.deny) ?? true {
                 Button(L("approvals.deny"), role: .destructive) { decide(.deny) }
-                    .buttonStyle(.bordered)
+                    .disabled(actionsDisabled)
             }
-            if gate?.actions.contains(.denyAndStop) ?? true {
+            if canAllowForSession || canDenyAndStop || session != nil {
                 GateActionsMenu {
-                    Button(L("approvals.deny_stop"), role: .destructive) { decide(.denyAndStop) }
+                    if canAllowForSession {
+                        Button(L("approvals.allow_session")) { decide(.allowForSession) }
+                            .disabled(actionsDisabled)
+                    }
+                    if canDenyAndStop {
+                        Button(L("approvals.deny_stop"), role: .destructive) { decide(.denyAndStop) }
+                            .help(L("approvals.deny_stop_help"))
+                            .disabled(actionsDisabled)
+                    }
+                    if let session {
+                        Button(L("approvals.open_session")) { store.place = .session(session.sessionId) }
+                    }
                 }
-                .help(L("approvals.deny_stop_help"))
+                .disabled(actionsDisabled && session == nil)
             }
             if busy { ProgressView().controlSize(.mini) }
         }
-        .controlSize(actionSize)
     }
 
     private func decide(_ decision: ApprovalDecision) {
@@ -513,11 +521,10 @@ private struct GateRow<Actions: View>: View {
     let symbol: String
     let title: String
     let isCommand: Bool
-    let metadata: String
+    let committee: String?
+    let kind: String
     let since: Date?
     let context: [String]
-    let openSession: (() -> Void)?
-    let actionsEnabled: Bool
     @ViewBuilder let actions: Actions
 
     var body: some View {
@@ -533,43 +540,50 @@ private struct GateRow<Actions: View>: View {
                     .foregroundStyle(Theme.onSurface)
                     .lineLimit(1)
                     .help(title)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 4) {
-                    if let openSession {
-                        Button(action: openSession) {
-                            Text(verbatim: metadata)
-                                .foregroundStyle(Theme.primary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L("approvals.open_session") + " · " + metadata)
-                    } else {
-                        Text(verbatim: metadata)
-                    }
-                    if let since {
-                        Text(verbatim: "·").accessibilityHidden(true)
-                        Ago(date: since)
-                            .fixedSize()
-                    }
+                if let committee, !committee.isEmpty {
+                    Chip(text: committee)
+                        .help(committee)
                 }
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-            HStack(spacing: 6) {
-                if let first = context.first {
-                    Text(verbatim: first)
+                Chip(text: kind)
+                Spacer(minLength: 0)
+                if let since {
+                    Ago(date: since)
                         .font(Theme.Fonts.meta)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .help(context.joined(separator: "\n"))
+                        .fixedSize()
                 }
+            }
+            HStack(spacing: 6) {
+                Text(verbatim: context.joined(separator: " · "))
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(context.joined(separator: "\n"))
                 Spacer(minLength: 0)
                 HStack(spacing: 4) { actions }
+                    .buttonStyle(GateActionStyle())
+                    .controlSize(.small)
                     .fixedSize()
-                    .disabled(!actionsEnabled)
             }
             .padding(.leading, 22)
         }
+    }
+}
+
+private struct GateActionStyle: ButtonStyle {
+    var prominent = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.medium))
+            .lineLimit(1)
+            .padding(.horizontal, 9)
+            .frame(height: 22)
+            .foregroundStyle(prominent ? Theme.onPrimaryContainer : Theme.onSurface)
+            .background(prominent ? Theme.primaryContainer : Theme.containerHigh, in: Capsule())
+            .contentShape(Capsule())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
     }
 }
 
@@ -584,7 +598,7 @@ private struct GateActionsMenu<Content: View>: View {
                 .labelStyle(.iconOnly)
         }
         .menuStyle(.button)
-        .buttonStyle(.bordered)
         .menuIndicator(.hidden)
+        .help(L("thread.more"))
     }
 }

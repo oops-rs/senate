@@ -28,7 +28,7 @@ struct UnifiedThreadRow: View {
         let owner = item.nextOwner.map { "\(L("thread.next_owner")) \($0)" }
         return [
             item.summary ?? item.originLabel,
-            item.phase ?? item.statusLabel,
+            item.phase,
             owner,
         ].compactMap { $0 }.joined(separator: " · ")
     }
@@ -60,14 +60,18 @@ struct UnifiedThreadRow: View {
                     Text(verbatim: title)
                         .font(Theme.Fonts.text.weight(item.unread ? .semibold : .medium))
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Chip(text: item.committee)
+                        .help(item.committee)
+                    if let status = item.statusLabel ?? item.phase, !status.isEmpty {
+                        Chip(text: status)
+                            .help(status)
+                    }
+                    Spacer(minLength: 0)
                     HStack(spacing: 4) {
-                        Text(verbatim: item.committee)
-                            .truncationMode(.middle)
                         if let seq = root ?? item.docket?.seq {
-                            Text(verbatim: "· #\(seq)").fixedSize()
+                            Text(verbatim: "#\(seq)").fixedSize()
+                            Text(verbatim: "·").accessibilityHidden(true)
                         }
-                        Text(verbatim: "·").accessibilityHidden(true)
                         Ago(date: item.since).fixedSize()
                     }
                     .font(Theme.Fonts.meta)
@@ -81,7 +85,8 @@ struct UnifiedThreadRow: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(title)
             .accessibilityValue([
-                summary,
+                item.statusLabel,
+                summary.isEmpty ? nil : summary,
                 item.committee,
                 item.since.formatted(.relative(presentation: .named)),
                 item.unread ? L("a11y.unread") : nil,
@@ -139,6 +144,7 @@ struct UnifiedThreadRow: View {
             if item.awaitingAcceptance && item.needsMe {
                 Button(L("commissions.accept_close")) { accept(root) }
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
                     .controlSize(.small)
             } else if item.unread && hovered {
                 Button { markRead(root, seen: seen) } label: {

@@ -56,6 +56,7 @@ struct InboxView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 InboxList(store: store, items: items, isOnline: store.state.online)
+                    .id(filter)
             }
         }
         .navigationTitle(L("tab.inbox"))
@@ -131,18 +132,42 @@ private struct InboxList: View {
     let store: CoreStore
     let items: [InboxItem]
     let isOnline: Bool
+    @State private var position = ScrollPosition(idType: String.self)
+    @State private var atTop = true
 
     var body: some View {
         let busy = store.busy
-        List(items, id: \.id) { item in
-            // One list row per item regardless of its payload.
-            VStack(spacing: 0) { row(item.payload, busy: busy) }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                .listRowSeparator(.visible)
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(items, id: \.id) { item in
+                    VStack(spacing: 0) {
+                        row(item.payload, busy: busy)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 8)
+                        Divider()
+                    }
+                }
+            }
+            .scrollTargetLayout()
+            .frame(maxWidth: 840)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
+        .scrollPosition($position, anchor: .top)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top <= 1
+        } action: { _, next in
+            atTop = next
+        }
+        .onChange(of: items.first?.id) {
+            // At the head, surface the new first row. While reading, the
+            // scroll position tracks the identity of the visible row.
+            if atTop { position.scrollTo(edge: .top) }
+        }
+        .transaction {
+            $0.animation = nil
+            $0.disablesAnimations = true
+        }
     }
 
     @ViewBuilder private func row(_ payload: InboxItemPayload, busy: Set<String>) -> some View {

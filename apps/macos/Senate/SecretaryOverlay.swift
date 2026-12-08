@@ -199,58 +199,46 @@ extension CoreStore {
     }
 }
 
-struct SecretaryOverlay: View {
+struct SecretaryToolbarItem: View {
+    let store: CoreStore
+    @Bindable var panel: SecretaryOverlayState
+
+    var body: some View {
+        Button(action: store.toggleSecretaryOverlay) {
+            Label(L("sidebar.secretary"), systemImage: "sparkle")
+                .labelStyle(.iconOnly)
+                .foregroundStyle(panel.unread ? Theme.primary : .primary)
+        }
+        .help(L("secretary.overlay.toggle"))
+        .accessibilityValue(activityStatus)
+        .accessibilityIdentifier("secretary-overlay-toggle")
+        .popover(isPresented: $panel.expanded, arrowEdge: .top) {
+            SecretaryOverlay(store: store, panel: panel)
+        }
+    }
+
+    private var activityStatus: String {
+        if panel.unread { return L("secretary.overlay.reply_ready") }
+        if panel.activity?.reason != nil && panel.working { return L("secretary.overlay.check") }
+        if panel.working { return L("status.working") }
+        if panel.error != nil { return L("secretary.overlay.check") }
+        if panel.senatorPosting != nil { return L("secretary.overlay.sending") }
+        return ""
+    }
+}
+
+private struct SecretaryOverlay: View {
     let store: CoreStore
     @Bindable var panel: SecretaryOverlayState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            if panel.expanded && !store.quickJumpShown {
-                card.transition(.opacity.combined(with: .offset(y: 12)))
-            } else {
-                badge
-            }
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: panel.expanded)
-    }
-
-    private var badge: some View {
-        Button { panel.open() } label: {
-            Label(badgeTitle, systemImage: "sparkle")
-                .font(.callout.weight(.medium))
-                .lineLimit(1)
-                .frame(maxWidth: 245)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(.regularMaterial, in: Capsule())
-                .overlay { Capsule().strokeBorder(Theme.outline, lineWidth: 0.5) }
-        }
-        .buttonStyle(.plain)
-        .help(L("secretary.overlay.toggle") + " (⌘J)")
-        .accessibilityIdentifier("secretary-overlay-toggle")
-    }
-
-    private var badgeTitle: String {
-        if panel.activity?.reason != nil && panel.working { return L("secretary.overlay.check") }
-        if panel.working {
-            return panel.activity?.progress?.split(whereSeparator: \.isNewline).first.map(String.init)
-                ?? L("status.working")
-        }
-        if panel.unread { return L("secretary.overlay.reply_ready") }
-        if panel.error != nil { return L("secretary.overlay.check") }
-        if panel.senatorPosting != nil { return L("secretary.overlay.sending") }
-        return L("sidebar.secretary")
-    }
-
-    private var card: some View {
         let target = store.overlayTarget
         let senator: SessionLine? = if case .senator = target { store.overlaySenator } else { nil }
         let context = target == .secretaryWithContext ? store.secretaryOverlayContext?.committee : nil
         let canCycle = store.overlayTargets.count > 1
         let showsActivity = senator == nil && (panel.working || panel.activity != nil || panel.error != nil)
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             OverlayHeader(
                 senator: senator, committee: context, canCycle: canCycle, unread: panel.unread,
                 posting: panel.posting, onCycle: store.cycleOverlayTarget, onNew: panel.newThread,
@@ -268,12 +256,6 @@ struct SecretaryOverlay: View {
             OverlayComposer(store: store, panel: panel, senator: senator, canCycle: canCycle)
         }
         .frame(width: 400)
-        .background { RoundedRectangle(cornerRadius: Theme.Radius.card).fill(.regularMaterial) }
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.card).strokeBorder(Theme.outline, lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.22), radius: 18, y: 5)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsActivity)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: panel.activity)
         .onExitCommand { panel.expanded = false }
