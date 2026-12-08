@@ -1,4 +1,12 @@
+use super::intake::SECRETARY_DELIVERY;
 use super::*;
+
+fn companion_question(event: &Event) -> bool {
+    event.kind == Kind::Question
+        && event.thread.is_none()
+        && !event.is_chair_discussion()
+        && !event.meta.contains_key(SECRETARY_DELIVERY)
+}
 
 impl Shared {
     // ---- delivery --------------------------------------------------------
@@ -554,9 +562,7 @@ impl Shared {
         let event = &item.event;
         let config = &self.companion_config;
         if !config.enabled
-            || event.is_chair_discussion()
-            || event.kind != Kind::Question
-            || event.thread.is_some()
+            || !companion_question(event)
             || !event.is_directed_to(&Address::senator(&item.agent))
             || lock(&self.companion).is_some()
             || lock(&self.companion_tried).contains(&item.key())
@@ -760,5 +766,30 @@ impl Shared {
                 "a companion session only answers its question and reads; `{op}` is not for it"
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod secretary_tests {
+    use super::*;
+
+    #[test]
+    fn an_office_summon_cannot_fork_a_companion() {
+        let question = NewEvent::new(
+            default_secretary::committee(),
+            Kind::Question,
+            Address::Speaker,
+            "Review this",
+        )
+        .to(Address::senator(&default_secretary::alias()));
+        let as_event = |event: NewEvent| event.into_event(Seq(1), chrono::Utc::now());
+        assert!(companion_question(&as_event(question.clone())));
+        assert!(!companion_question(&as_event(
+            question.with_meta(SECRETARY_DELIVERY, false.into())
+        )));
+        assert!(approval_guard::person_only(&Request::EnsureSecretary).is_some());
+        assert!(!default_secretary::starts_on(
+            default_secretary::Trigger::AgentDeskItem
+        ));
     }
 }

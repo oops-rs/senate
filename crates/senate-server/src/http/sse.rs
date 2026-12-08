@@ -21,7 +21,7 @@ use axum::response::sse;
 use chrono::{SecondsFormat, Utc};
 use futures::Stream;
 use senate_core::api::{MAX_PAGE, SSE_EVENT, SSE_OFFICE, SSE_PING};
-use senate_core::{CommitteeId, Event, Hub, Office, Seq};
+use senate_core::{CommitteeId, Event, Hub, Name, Office, Seq};
 use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
@@ -30,6 +30,7 @@ use crate::hub::{LiveStream, ServerHub};
 struct Feed {
     hub: Arc<ServerHub>,
     committee: CommitteeId,
+    person: Option<Name>,
     live: LiveStream,
     /// Highest seq sent, or the client's starting point.
     sent: Seq,
@@ -75,6 +76,20 @@ fn ping_frame() -> sse::Event {
 }
 
 impl Feed {
+    async fn frame(&self, event: &Event) -> Option<sse::Event> {
+        if let Some(person) = &self.person
+            && ServerHub::is_secretary_notice(event)
+        {
+            let mut event = event.clone();
+            if let Err(error) = self.hub.read_secretary_notice(person, &mut event).await {
+                tracing::warn!(%error, seq = %event.seq, "loading secretary notice; closing stream");
+                return None;
+            }
+            return event_frame(&event);
+        }
+        event_frame(event)
+    }
+
     /// The next frame, or `None` to end the response (the client reconnects
     /// with `Last-Event-ID`).
     async fn next(&mut self) -> Option<sse::Event> {
@@ -88,7 +103,7 @@ impl Feed {
                     continue;
                 }
                 self.sent = event.seq;
-                return event_frame(&event);
+                return self.frame(&event).await;
             }
             if self.replaying {
                 match self.hub.read(&self.committee, self.sent, MAX_PAGE).await {
@@ -116,7 +131,7 @@ impl Feed {
                         continue;
                     }
                     self.sent = event.seq;
-                    return event_frame(&event);
+                    return self.frame(&event).await;
                 }
                 // Told at the top of the loop.
                 Ok(()) = self.office.changed() => self.office.mark_changed(),
@@ -134,6 +149,7 @@ pub(crate) fn feed(
     live: LiveStream,
     after: Seq,
     ping_every: Duration,
+    person: Option<Name>,
 ) -> impl Stream<Item = Result<sse::Event, Infallible>> + Send + 'static {
     let mut ping = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -143,6 +159,7 @@ pub(crate) fn feed(
     let feed = Feed {
         hub,
         committee,
+        person,
         live,
         sent: after,
         backlog: VecDeque::new(),

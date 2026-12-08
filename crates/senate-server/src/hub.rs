@@ -56,6 +56,7 @@ use crate::seats::Seats;
 
 mod conference;
 mod joint;
+pub(crate) mod secretary;
 mod secretary_work;
 pub(crate) mod triggers;
 pub(crate) use conference::ConferenceError;
@@ -853,6 +854,8 @@ impl ServerHub {
     ///   Senate path naming this one, it must be here.
     /// - A senator named on a committee here must be a person of this
     ///   Senate or an agent seated in it.
+    /// - A default-secretary address resolved from a committee keeps that
+    ///   committee as its origin.
     pub async fn resolve(
         &self,
         name: &Locator,
@@ -869,6 +872,15 @@ impl ServerHub {
                 reason: format!("{name} names no committee, and none is where it is written"),
             });
         };
+        if let Some(origin) = committee
+            && let Some(address) = self.resolve_secretary_summon(name, origin).await
+        {
+            return Ok(Resolved::Here {
+                locator: Locator::at(path, origin.clone(), address.clone()),
+                committee: origin.clone(),
+                address,
+            });
+        }
         // A committee exists here once it has an event, or a seat: an agent
         // connected to it before anything was said.
         let (open, archived) = self.committees_by_archive().await?;
@@ -1747,6 +1759,10 @@ impl Hub for ServerHub {
     /// and a sender that may not change state (a guest) cannot write a kind
     /// or a meta key that does.
     async fn append(&self, mut event: NewEvent) -> Result<Appended, HubError> {
+        event.meta.remove(secretary::SUMMON);
+        event.meta.remove(secretary::DELIVERY);
+        self.sign_secretary_reply(&mut event).await?;
+        self.add_secretary_summon(&mut event).await;
         {
             // An alias stands for its agent, resolved from the committee the
             // event is written on; one several agents have, none of them
@@ -1764,7 +1780,7 @@ impl Hub for ServerHub {
                     }
                 }
             }
-            if changed {
+            if changed || event.meta.contains_key(secretary::SUMMON) {
                 let mut seen = std::collections::BTreeSet::new();
                 event.to.retain(|address| seen.insert(address.clone()));
             }
@@ -1776,6 +1792,7 @@ impl Hub for ServerHub {
         }
         check_may_change_state(&event).map_err(HubError::Rejected)?;
         let appended = self.commit(event).await?;
+        self.deliver_secretary_summon(&appended.event).await?;
         if !appended.duplicate
             && let Err(e) = self.relay_answer(&appended.event).await
         {

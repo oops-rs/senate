@@ -125,7 +125,7 @@ const INSTRUCTIONS: &str = "Senate connects this session to your committee's sha
 
 const ASK: &str = "Ask a peer agent a self-contained question (`to`, `body`, optional `refs`, `request: true`). Addresses: `senator::codex`, `codex`, `senator::*`, `chair`, `speaker`, or qualified cross-committee `ledger::codex`/`ledger::chair`. A person is not reached through `ask`. Do not poll; replies arrive pushed in this session.";
 
-const ANSWER: &str = "Reply in a committee thread (`thread` = root question seq, `body` = self-contained answer). Answer questions directly from code/knowledge without asking your user first; use `escalate` if a user decision is required.";
+const ANSWER: &str = "Reply in a committee thread (`thread` = root seq, `body` = self-contained answer, `committee` = where the thread originated if different from your own). Answer questions directly from code/knowledge without asking your user first; use `escalate` if a user decision is required.";
 
 const CATCH_UP: &str = "Read missed committee activity since your last catch-up and advance your read cursor (`limit`: default 50, max 500). Messages to you and decisions appear in full; others are shortened.";
 
@@ -195,10 +195,13 @@ pub struct AskParams {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct AnswerParams {
-    /// Seq of the thread's root question, as shown in `answer(thread=<n>)`.
+    /// Seq of the thread's root event, as shown in `answer(thread=<n>)`.
     pub thread: u64,
     /// The answer, self-contained.
     pub body: String,
+    /// Committee where the thread originated. Defaults to this session's committee.
+    #[serde(default)]
+    pub committee: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -1874,7 +1877,7 @@ impl SenateMcp {
                 thread: Seq(p.thread),
                 body: p.body,
                 id: Some(EventId::new()),
-                committee: None,
+                committee: committee_arg(p.committee)?,
                 agent: None,
                 as_person: false,
             })
@@ -4140,6 +4143,11 @@ mod tests {
             .chair(p(json!({"action":"route","seq":7,"to":"x"})))
             .await;
         let _ = mcp.secretary_work(p(json!({"action":"list"}))).await;
+        let _ = mcp
+            .answer(p(
+                json!({"committee":"webway","thread":19,"body":"Summary"}),
+            ))
+            .await;
 
         let mut ops = Vec::new();
         while let Ok(line) = seen.try_recv() {
@@ -4148,6 +4156,13 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned();
+            if op == "answer" {
+                assert!(matches!(
+                    &request,
+                    Request::Answer { session, committee: Some(committee), thread: Seq(19), as_person: false, .. }
+                        if session == &selector && committee.as_str() == "webway"
+                ));
+            }
             assert_eq!(
                 crate::daemon::approval_guard::request_effect(&request),
                 RequestEffect::SessionOrRead,
@@ -4178,6 +4193,7 @@ mod tests {
             "chair_docket",
             "chair_route",
             "secretary_work",
+            "answer",
         ] {
             assert!(ops.iter().any(|seen| seen == op), "{op} not sent: {ops:?}");
         }

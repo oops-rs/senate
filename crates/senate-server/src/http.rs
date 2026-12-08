@@ -835,6 +835,17 @@ pub(crate) enum Sender {
 /// [`meta::PICK`] is the server's own: it is set when a message is put to
 /// the Speaker, never by a writer.
 fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), ApiFailure> {
+    if [
+        crate::hub::secretary::SUMMON,
+        crate::hub::secretary::DELIVERY,
+    ]
+    .iter()
+    .any(|key| event.meta.contains_key(*key))
+    {
+        return Err(ApiFailure::forbidden(
+            "secretary summon provenance is issued by the server",
+        ));
+    }
     if event.meta.contains_key(meta::COMMITTEE_ARCHIVE) {
         return Err(ApiFailure::forbidden(format!(
             "meta.{} is set by the server when the Speaker archives a committee",
@@ -1242,6 +1253,9 @@ async fn events(
     }
     let has_more = events.len() > limit;
     events.truncate(limit);
+    for event in &mut events {
+        state.hub.read_secretary_notice(&person.0, event).await?;
+    }
     Ok(Json(EventsPage { events, has_more }))
 }
 
@@ -1303,7 +1317,14 @@ async fn stream(
     reject_cursor_ahead(&state, &committee, after).await?;
     // Live first, so the backlog read cannot miss a commit.
     let live = state.hub.open_stream(&committee, agent.as_ref()).await?;
-    let feed = sse::feed(state.hub.clone(), committee, live, after, state.ping_every);
+    let feed = sse::feed(
+        state.hub.clone(),
+        committee,
+        live,
+        after,
+        state.ping_every,
+        Some(person.0),
+    );
     let mut response = Sse::new(feed).into_response();
     // Ask reverse proxies not to buffer the stream.
     response
