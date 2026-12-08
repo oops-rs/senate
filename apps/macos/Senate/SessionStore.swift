@@ -204,6 +204,7 @@ extension CoreStore {
     var shownGroups: [SessionGroup] {
         let q = query
         return state.groups.compactMap { group in
+            guard group.committee != nil else { return nil }
             var g = group
             g.sessions = group.sessions.filter { s in
                 (showInactive || s.active)

@@ -13,19 +13,19 @@ struct InspectorPanel: View {
     @AppStorage("inspectorTab") private var tab: InspectorTab = .context
 
     var body: some View {
-        VStack(spacing: 0) {
-            InspectorTabBar(tab: $tab, waiting: store.state.online ? store.waitingCount : 0)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    switch tab {
-                    case .context: InspectorContext(store: store)
-                    case .needsYou: InspectorNeedsYou(store: store)
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                switch tab {
+                case .context: InspectorContext(store: store)
+                case .needsYou: InspectorNeedsYou(store: store)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            InspectorTabBar(tab: $tab, waiting: store.state.online ? store.waitingCount : 0)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("inspector.title"))
@@ -52,79 +52,56 @@ enum InspectorTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// The inspector's tabs as Xcode draws them: a native full-width segmented
-/// control (`NSSegmentedControl` with `.fillEqually`) in macOS 26/27's
-/// full-width Liquid Glass capsule style.
+/// The inspector's tabs as Xcode 26 draws them: a full-width Liquid Glass
+/// capsule floating over the inspector's scroll view via `safeAreaInset`.
 private struct InspectorTabBar: View {
     @Binding var tab: InspectorTab
     let waiting: Int
+    @Namespace private var activeSegment
 
     var body: some View {
-        FullWidthSegmentedControl(
-            selection: $tab,
-            waiting: waiting
-        )
-        .frame(height: 28)
+        GlassEffectContainer {
+            HStack(spacing: 2) {
+                ForEach(InspectorTab.allCases) { item in
+                    let selected = tab == item
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            tab = item
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: item.symbol)
+                                .font(.system(size: 14, weight: .medium))
+                            if item == .needsYou && waiting > 0 {
+                                Text(verbatim: waiting > 99 ? "99+" : String(waiting))
+                                    .font(Theme.Fonts.meta.weight(.semibold))
+                                    .monospacedDigit()
+                            }
+                        }
+                        .foregroundStyle(selected ? Theme.onSurface : Theme.onSurfaceVariant)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background {
+                            if selected {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.11))
+                                    .matchedGeometryEffect(id: "inspector-active-tab", in: activeSegment)
+                            }
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.title)
+                    .accessibilityLabel(item.title)
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                }
+            }
+            .padding(3)
+            .frame(height: 32)
+            .glassEffect(.regular.interactive(), in: .capsule)
+        }
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
-    }
-}
-
-private struct FullWidthSegmentedControl: NSViewRepresentable {
-    @Binding var selection: InspectorTab
-    let waiting: Int
-
-    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl()
-        control.segmentCount = InspectorTab.allCases.count
-        control.segmentStyle = .automatic
-        control.borderShape = .capsule
-        control.segmentDistribution = .fillEqually
-        control.trackingMode = .selectOne
-        control.controlSize = .large
-        control.target = context.coordinator
-        control.action = #selector(Coordinator.changed(_:))
-        configure(control)
-        return control
-    }
-
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.selection = $selection
-        configure(control)
-    }
-
-    private func configure(_ control: NSSegmentedControl) {
-        let cases = InspectorTab.allCases
-        for (i, t) in cases.enumerated() {
-            let image = NSImage(systemSymbolName: t.symbol, accessibilityDescription: t.title)
-            control.setImage(image, forSegment: i)
-            control.setImageScaling(.scaleProportionallyDown, forSegment: i)
-            if t == .needsYou && waiting > 0 {
-                control.setLabel(waiting > 99 ? "99+" : String(waiting), forSegment: i)
-            } else {
-                control.setLabel("", forSegment: i)
-            }
-            control.setToolTip(t.title, forSegment: i)
-        }
-        if let idx = cases.firstIndex(of: selection), control.selectedSegment != idx {
-            control.selectedSegment = idx
-        }
-    }
-
-    final class Coordinator: NSObject {
-        var selection: Binding<InspectorTab>
-        init(selection: Binding<InspectorTab>) { self.selection = selection }
-
-        @MainActor @objc func changed(_ sender: NSSegmentedControl) {
-            let cases = InspectorTab.allCases
-            let idx = sender.selectedSegment
-            if cases.indices.contains(idx) {
-                selection.wrappedValue = cases[idx]
-            }
-        }
     }
 }
 
