@@ -3939,13 +3939,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Close Secretary (Esc)"
+            "value": "Collapse chat overlay (Esc)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "收起秘书（Esc）"
+            "value": "收起对话浮窗（Esc）"
           }
         }
       }
@@ -3956,30 +3956,30 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "ctx: %@"
+            "value": "Secretary · %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "上下文：%@"
+            "value": "秘书 · %@"
           }
         }
       }
     },
-    "secretary.overlay.context_off": {
+    "secretary.overlay.cycle_target": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "ctx off: %@"
+            "value": "Switch recipient (Tab with an empty message)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "不附带上下文：%@"
+            "value": "切换收件人（消息为空时按 Tab）"
           }
         }
       }
@@ -4120,36 +4120,36 @@
         }
       }
     },
+    "secretary.overlay.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat Overlay"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话浮窗"
+          }
+        }
+      }
+    },
     "secretary.overlay.toggle": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Toggle Secretary Overlay"
+            "value": "Toggle Chat Overlay"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "显示或收起秘书浮窗"
-          }
-        }
-      }
-    },
-    "secretary.overlay.toggle_context": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Toggle context for %@."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换是否附带 %@ 的上下文。"
+            "value": "显示或收起对话浮窗"
           }
         }
       }
@@ -4620,13 +4620,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show the conversation, both side by side, or the terminal"
+            "value": "Show Chat, Split, or Terminal"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "显示对话、并排显示两者，或显示终端"
+            "value": "显示对话、分屏或终端"
           }
         }
       }
@@ -4841,7 +4841,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Divider between conversation and terminal"
+            "value": "Divider between Chat and Terminal"
           }
         },
         "zh-Hans": {
@@ -9467,7 +9467,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show Conversation"
+            "value": "Show Chat"
           }
         },
         "zh-Hans": {

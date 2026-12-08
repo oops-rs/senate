@@ -161,8 +161,7 @@ struct SenateCommands: Commands {
             .keyboardShortcut("k")
             Button(L("secretary.overlay.toggle")) {
                 store.showWindow()
-                store.quickJumpShown = false
-                store.secretaryOverlay.toggle()
+                store.toggleSecretaryOverlay()
             }
             .keyboardShortcut("j")
             Button(L("inspector.toggle")) { store.inspectorShown.toggle() }

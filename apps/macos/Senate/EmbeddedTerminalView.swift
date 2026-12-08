@@ -249,7 +249,7 @@ struct EmbeddedTerminalView: View {
             HStack(spacing: Theme.Space.s) {
                 Button(LFallback("session.terminal_reattach", "Reconnect"), action: onReconnect)
                     .buttonStyle(.pill(.filled))
-                Button(LFallback("session.terminal_show_conversation", "Show Conversation"), action: onShowConversation)
+                Button(LFallback("session.terminal_show_conversation", "Show Chat"), action: onShowConversation)
                     .buttonStyle(.pill(.tonal))
             }
         }

@@ -261,6 +261,7 @@ struct MessageComposer: View {
     var maximumEditorHeight: CGFloat = 190
     var onCancel: (() -> Void)?
     var onNew: (() -> Void)?
+    var onEmptyTab: (() -> Void)?
     let busy: Bool
     let online: Bool
     let send: () -> Void
@@ -370,6 +371,7 @@ struct MessageComposer: View {
                 maximumHeight: maximumEditorHeight,
                 onCancel: onCancel,
                 onNew: onNew,
+                onEmptyTab: onEmptyTab,
                 onSend: trySend,
                 onPasteFiles: takeFiles,
                 onPasteImages: takeImages
@@ -445,6 +447,7 @@ private struct ComposerTextView: NSViewRepresentable {
     let maximumHeight: CGFloat
     let onCancel: (() -> Void)?
     let onNew: (() -> Void)?
+    let onEmptyTab: (() -> Void)?
     let onSend: () -> Void
     let onPasteFiles: ([URL]) -> Void
     let onPasteImages: ([NSImage]) -> Void
@@ -535,6 +538,11 @@ private struct ComposerTextView: NSViewRepresentable {
                 || ((textView as? ComposerNSTextView)?.hadMarkedTextAtKeyDown ?? false)
             if commandSelector == #selector(NSResponder.cancelOperation(_:)), let cancel = parent.onCancel, !marked {
                 cancel()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertTab(_:)),
+               let cycle = parent.onEmptyTab, textView.string.isEmpty, !marked {
+                cycle()
                 return true
             }
             guard commandSelector == #selector(NSResponder.insertNewline(_:))

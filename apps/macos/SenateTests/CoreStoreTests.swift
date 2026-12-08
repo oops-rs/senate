@@ -47,6 +47,83 @@ import SenateCore
         #expect(!store.secretaryOverlay.expanded)
     }
 
+    @Test func overlayCyclesFromContextAndReopensOnSecretary() async throws {
+        let store = store()
+        var state = online()
+        state.groups = groups([sessionLine("lead"), sessionLine("scratch", committee: nil)])
+        core.push(state)
+        try await until(store) { $0.state.groups.count == 2 }
+        #expect(store.overlayTargets == [.secretary])
+        store.select(.session("s-lead"))
+        store.toggleSecretaryOverlay()
+        #expect(store.overlayTarget == .secretaryWithContext)
+        #expect(store.secretaryOverlayContext?.committee == "refund-v2")
+        #expect(store.secretaryContext == "refund-v2 · lead")
+        store.cycleOverlayTarget()
+        #expect(store.overlayTarget == .secretary)
+        store.cycleOverlayTarget()
+        #expect(store.overlayTarget == .senator("s-lead"))
+        store.cycleOverlayTarget()
+        #expect(store.overlayTarget == .secretaryWithContext)
+
+        store.cycleOverlayTarget()
+        store.cycleOverlayTarget()
+        store.toggleSecretaryOverlay()
+        store.toggleSecretaryOverlay()
+        #expect(store.overlayTarget == .secretaryWithContext)
+        store.select(.session("s-scratch"))
+        #expect(store.overlayTargets == [.secretary])
+        #expect(store.secretaryContext == nil)
+    }
+
+    @Test func overlaySenatorSendStaysOnTheSelectedSessionAndKeepsInlineDraft() async throws {
+        let store = store()
+        let lead = sessionLine("refund-v2::lead")
+        let ledger = sessionLine("ledger", committee: "payments")
+        var state = online()
+        state.groups = groups([lead, ledger])
+        core.push(state)
+        try await until(store) { $0.state.groups.count == 2 }
+
+        store.select(.session(lead.sessionId))
+        store.secretaryOverlay.open()
+        store.cycleOverlayTarget()
+        store.cycleOverlayTarget()
+        #expect(store.overlaySenator?.shortDisplayName == "lead")
+        store.secretaryOverlay.senatorDrafts[lead.sessionId] = "For lead"
+        store.select(.session(ledger.sessionId))
+        #expect(store.overlayTarget == .secretaryWithContext)
+        await store.sendSenatorOverlay(to: lead)
+        #expect(!core.calls.contains { $0.hasPrefix("say ") })
+
+        store.cycleOverlayTarget()
+        store.cycleOverlayTarget()
+        store.secretaryOverlay.draft = "For Secretary"
+        store.secretaryOverlay.senatorDrafts[ledger.sessionId] = "For ledger"
+        var staleLedger = ledger
+        staleLedger.committee = "refund-v2"
+        await store.sendSenatorOverlay(to: staleLedger)
+        #expect(!core.calls.contains { $0.hasPrefix("say ") })
+        store.sessionDrafts[ledger.sessionId] = "Inline draft"
+        store.sessionAttachments[ledger.sessionId] = [Attachment(name: "inline.txt", data: Data(), thumbnail: nil)]
+        core.nextSent = SentNote(committee: "payments", seq: 42)
+        core.sayError = .Failed(message: "Could not send")
+        await store.sendSenatorOverlay(to: ledger)
+        #expect(store.secretaryOverlay.senatorDrafts[ledger.sessionId] == "For ledger")
+        #expect(store.sentNotes[ledger.sessionId] == nil)
+        core.sayError = nil
+        await store.sendSenatorOverlay(to: ledger)
+
+        #expect(core.calls.filter { $0.hasPrefix("say ") } == Array(repeating: "say s-ledger For ledger", count: 2))
+        #expect(store.sentNotes[ledger.sessionId]?.first?.committee == "payments")
+        #expect(store.sentNotes[ledger.sessionId]?.first?.seq == 42)
+        #expect(store.secretaryOverlay.senatorDrafts[ledger.sessionId] == nil)
+        #expect(store.secretaryOverlay.senatorDrafts[lead.sessionId] == "For lead")
+        #expect(store.secretaryOverlay.draft == "For Secretary")
+        #expect(store.sessionDrafts[ledger.sessionId] == "Inline draft")
+        #expect(store.sessionAttachments[ledger.sessionId]?.map(\.name) == ["inline.txt"])
+    }
+
     @Test func livePeekOnlyRevealsNewVisibleRows() {
         let before = groups([sessionLine("lead")])
         let after = groups([
