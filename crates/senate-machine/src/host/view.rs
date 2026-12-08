@@ -61,11 +61,13 @@ use super::terminal::{RESET_DISPLAY, RawTerminal, Signals, split_input};
 use super::watch::{Mirror, SyncFrames, Watch};
 use crate::paths::Paths;
 
+mod conference;
 mod control;
 mod finder;
 mod secretary;
 mod sidebar;
 mod timeline;
+use conference::Conferences;
 pub use control::remote_request;
 use control::{Action, Prompt};
 use secretary::Secretary;
@@ -73,7 +75,8 @@ pub use secretary::{
     SecretaryBridge, SecretaryCall, SecretaryContext, SecretaryOptions, SecretaryPrompt,
     SecretaryThread, SecretaryUpdate, SenatorTarget,
 };
-use senate_core::Locale;
+use senate_core::conference::ConferenceState;
+use senate_core::{ConferenceDetail, ConferenceId, ConferenceList, Locale};
 use sidebar::{Item, Sidebar};
 use timeline::{TimelineSource, TimelineState, TimelineStatus, paint_timeline};
 mod widths;
@@ -895,6 +898,10 @@ pub(super) enum Key {
     PageUp,
     PageDown,
     Scroll(isize),
+    Click {
+        row: u16,
+        col: u16,
+    },
     Typing,
     Pane,
     Sidebar,
@@ -952,6 +959,8 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
             Mouse::Report { len, scroll } => {
                 if scroll != 0 {
                     out.push(Key::Scroll(scroll));
+                } else if let Some(key) = mouse_click(&rest[..len]) {
+                    out.push(key);
                 }
                 at += len;
                 continue;
@@ -1070,6 +1079,17 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
     out
 }
 
+fn mouse_click(report: &[u8]) -> Option<Key> {
+    let params = std::str::from_utf8(report.strip_prefix(b"\x1b[<")?.strip_suffix(b"M")?).ok()?;
+    let mut parts = params.split(';');
+    if parts.next()?.parse::<u8>().ok()? & !28 != 0 {
+        return None;
+    }
+    let col = parts.next()?.parse::<u16>().ok()?.checked_sub(1)?;
+    let row = parts.next()?.parse::<u16>().ok()?.checked_sub(1)?;
+    Some(Key::Click { row, col })
+}
+
 // ----- the viewer ------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1095,6 +1115,7 @@ struct Viewer {
     mode: Mode,
     render_mode: RenderMode,
     sidebar: Sidebar,
+    conferences: Conferences,
     secretary: Secretary,
     secretary_peek: bool,
     locale: Locale,
@@ -1131,6 +1152,7 @@ impl Viewer {
             mode,
             render_mode: RenderMode::Chat,
             sidebar: Sidebar::default(),
+            conferences: Conferences::default(),
             secretary: Secretary::default(),
             secretary_peek: false,
             locale: Locale::En,
@@ -1163,18 +1185,21 @@ impl Viewer {
     }
 
     fn open_secretary(&mut self) {
-        self.secretary
-            .open(self.tiles.get(self.focus).map(|tile| &tile.session));
+        let session = if self.conferences.room.is_some() {
+            None
+        } else {
+            self.tiles.get(self.focus).map(|tile| &tile.session)
+        };
+        self.secretary.open(session);
     }
 
     fn find_groups(&self) -> BTreeMap<&str, usize> {
         let mut groups = BTreeMap::new();
-        for (i, t) in self
-            .tiles
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !t.session.pinned && !t.session.committee.is_empty())
-        {
+        for (i, t) in self.tiles.iter().enumerate().filter(|(_, t)| {
+            !t.session.pinned
+                && !t.session.committee.is_empty()
+                && !self.conferences.ephemeral(&t.session)
+        }) {
             let first = groups.entry(t.session.committee.as_str()).or_insert(i);
             if self.tiles[*first].session.state == State::Stopped {
                 *first = i;
@@ -1326,7 +1351,9 @@ impl Viewer {
                     dirty |= scrolled;
                     continue;
                 }
-                dirty |= self.scroll(None);
+                if self.conferences.room.is_none() {
+                    dirty |= self.scroll(None);
+                }
                 if let Some(left) = self.key(key, rows, cols, &mut dirty) {
                     return (dirty, Some(left));
                 }
@@ -1342,7 +1369,11 @@ impl Viewer {
         if key == Key::Detach {
             return Some(Left::Quit);
         }
-        if key == Key::ToggleView && self.prompt.is_none() && !self.help {
+        if key == Key::ToggleView
+            && self.prompt.is_none()
+            && !self.help
+            && self.conferences.room.is_none()
+        {
             self.render_mode = match self.render_mode {
                 RenderMode::Chat => RenderMode::Terminal,
                 RenderMode::Terminal => RenderMode::Chat,
@@ -1351,6 +1382,7 @@ impl Viewer {
             return None;
         }
         if key == Key::ToggleTools
+            && self.conferences.room.is_none()
             && self.render_mode == RenderMode::Chat
             && self.prompt.is_none()
             && !self.help
@@ -1387,6 +1419,7 @@ impl Viewer {
         let selected = self
             .tiles
             .get(self.focus)
+            .filter(|_| self.conferences.room.is_none())
             .filter(|t| {
                 self.mode == Mode::One
                     || self.sidebar.all
@@ -1399,6 +1432,17 @@ impl Viewer {
                 self.count = Some((count.unwrap_or(0) * 10 + usize::from(d)).min(MOST_COUNT));
             }
             Key::Quit => return Some(Left::Quit),
+            Key::Click { row, col } => self.click_pane(row, col, rows, cols),
+            Key::Message | Key::Open(Trigger::Enter | Trigger::KittyEnter)
+                if self.conferences.room.is_some() =>
+            {
+                if let Some(summary) = self.conferences.selected()
+                    && summary.state == ConferenceState::InSession
+                {
+                    self.secretary
+                        .open_conference(summary.id.clone(), &summary.topic);
+                }
+            }
             Key::Open(Trigger::Enter | Trigger::KittyEnter)
                 if self.sidebar.header && self.sidebar.focused && self.sidebar.width(cols) > 0 =>
             {
@@ -1510,7 +1554,7 @@ impl Viewer {
         if self.tiles[at].session.state == State::Stopped && !self.tiles[at].session.pinned {
             self.sidebar.all = true;
         }
-        self.select(Item::Session(at));
+        self.select_session(at);
     }
 
     /// One key in the finder.
@@ -1556,7 +1600,7 @@ impl Viewer {
     fn sync(&mut self, sessions: Vec<Session>, cols: u16, now: Instant) {
         if self.mode == Mode::Grid && self.secretary_peek && self.secretary.recently_active(now) {
             self.sidebar
-                .note_arrivals(&self.tiles, &sessions, cols, now);
+                .note_arrivals(&self.tiles, &sessions, cols, now, &self.conferences);
         }
         self.list(sessions);
     }
@@ -1601,11 +1645,30 @@ impl Viewer {
             self.focus = i;
         } else {
             self.focus = 0;
-            self.initial(None);
+            if self.conferences.room.is_none() {
+                self.initial(None);
+            }
         }
+        self.reconcile_conference_focus();
         if self.tiles.get(self.focus).is_some_and(|t| t.session.pinned) {
             self.sidebar.header = false;
             self.sidebar.zoom = true;
+        }
+    }
+
+    fn update_conferences(
+        &mut self,
+        list: Option<ConferenceList>,
+        detail: Option<ConferenceDetail>,
+    ) {
+        if let Some(list) = list {
+            self.conferences.summaries = list.conferences;
+            self.reconcile_conference_focus();
+        }
+        if let Some(detail) = detail
+            && let Some(room) = self.conferences.room.as_mut()
+        {
+            room.update(detail);
         }
     }
 
@@ -1632,6 +1695,35 @@ impl Viewer {
             RenderMode::Terminal => self.locale.pick(" [t]对话 · [?]帮助", " [t]chat · [?]help"),
         };
         let status = match self.mode {
+            Mode::Grid if self.conferences.room.is_some() => {
+                let room = self.conferences.room.as_ref().expect("room selected");
+                let summary = self
+                    .conferences
+                    .selected()
+                    .expect("selected room has a summary");
+                room.paint(
+                    summary,
+                    &mut frame,
+                    Rect {
+                        row: 0,
+                        col: side,
+                        rows: status_row,
+                        cols: width,
+                    },
+                    self.locale,
+                    self.widths,
+                );
+                match summary.state {
+                    ConferenceState::InSession => self
+                        .locale
+                        .pick(" [i]发言 · [j/k]滚动", " [i] interject · [j/k] scroll"),
+                    ConferenceState::Adjourned => self
+                        .locale
+                        .pick(" [j/k]滚动 · [A]归档", " [j/k] scroll · [A] archives"),
+                    ConferenceState::Convening => self.locale.pick(" [j/k]滚动", " [j/k] scroll"),
+                }
+                .to_owned()
+            }
             Mode::One => {
                 let area = Rect {
                     row: 0,
@@ -1837,7 +1929,11 @@ impl Viewer {
             out.push_str("\x1b[0m");
             return;
         }
-        let focused = self.tiles.get(self.focus).map(|tile| &tile.session);
+        let focused = self
+            .tiles
+            .get(self.focus)
+            .filter(|_| self.conferences.room.is_none())
+            .map(|tile| &tile.session);
         let mut badge =
             self.secretary
                 .badge(self.locale, focused, self.render_mode == RenderMode::Chat);
@@ -1874,7 +1970,7 @@ impl Viewer {
     }
 
     fn captures_wheel(&self) -> bool {
-        if self.secretary.expanded {
+        if self.secretary.expanded || self.conferences.visible(self.sidebar.all).next().is_some() {
             return true;
         }
         if self.render_mode == RenderMode::Chat
@@ -1893,7 +1989,22 @@ impl Viewer {
     }
 
     fn timeline_scroll_key(&self, key: Key, rows: u16, cols: u16) -> Option<bool> {
-        if self.render_mode != RenderMode::Chat || self.help || self.prompt.is_some() {
+        if self.help || self.prompt.is_some() {
+            return None;
+        }
+        if let Some(room) = &self.conferences.room {
+            let pane_focused = !self.sidebar.focused || self.sidebar.width(cols) == 0;
+            let page = isize::try_from(rows.saturating_sub(3).max(1)).unwrap_or(1);
+            return match key {
+                Key::Up if pane_focused => Some(room.scroll(3)),
+                Key::Down if pane_focused => Some(room.scroll(-3)),
+                Key::PageUp => Some(room.scroll(page)),
+                Key::PageDown => Some(room.scroll(-page)),
+                Key::Last if pane_focused => Some(room.scroll(isize::MIN)),
+                _ => None,
+            };
+        }
+        if self.render_mode != RenderMode::Chat {
             return None;
         }
         let focused_timeline = self
@@ -1921,6 +2032,9 @@ impl Viewer {
     }
 
     fn scroll(&self, rows: Option<isize>) -> bool {
+        if let Some(room) = &self.conferences.room {
+            return rows.is_some_and(|delta| room.scroll(delta));
+        }
         if self.render_mode == RenderMode::Chat
             && let Some(tile) = self.tiles.get(self.focus)
         {
@@ -1975,6 +2089,7 @@ async fn stay(
     let mut signals = Signals::new()?;
     let mut listing = tokio::time::interval(RELIST);
     let mut in_flight: Option<Listing> = None;
+    let mut conference_refresh: Option<ConferenceRefresh> = None;
     let mut pending = Vec::new();
     let mut initial_keys = Some(typed).filter(|keys| !keys.is_empty());
     let mut input = [0u8; 256];
@@ -2039,8 +2154,24 @@ async fn stay(
             () = viewer.changed.notified(), if !dirty => dirty = true,
             () = tokio::time::sleep(FRAME), if std::mem::take(&mut stuck) => {}
             () = terminal.resized() => dirty = true,
-            _ = listing.tick(), if relist.is_some() && in_flight.is_none() => {
-                in_flight = relist.as_mut().map(|r| (r.fetch)());
+            _ = listing.tick(), if relist.is_some() => {
+                if in_flight.is_none() {
+                    in_flight = relist.as_mut().map(|r| (r.fetch)());
+                }
+                if conference_refresh.is_none() && let Some(bridge) = viewer.secretary.bridge.clone() {
+                    let selected = viewer.conferences.room.as_ref().map(|room| room.id.clone());
+                    conference_refresh = Some(refresh_conferences(bridge, selected));
+                }
+            }
+            (list, detail) = async {
+                match conference_refresh.as_mut() {
+                    Some(refresh) => refresh.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                conference_refresh = None;
+                viewer.update_conferences(list, detail);
+                dirty = true;
             }
             result = async { match in_flight.as_mut() {
                 Some(fetch) => fetch.await,
@@ -2064,7 +2195,12 @@ async fn stay(
                 pending.extend(bytes);
                 let (rows, cols) = terminal.window()?;
                 let previous_csi = viewer.unknown_csi;
+                let room_before = viewer.conferences.room.as_ref().map(|room| room.id.clone());
                 let (changed, leave) = viewer.input(&mut pending, rows, cols);
+                if room_before.as_ref() != viewer.conferences.room.as_ref().map(|room| &room.id) {
+                    conference_refresh = None;
+                    listing.reset_immediately();
+                }
                 if let Some(paths) = relist.as_ref().map(|grid| grid.paths) {
                     let [kitty, other] = viewer.unknown_csi;
                     // One notice per class per Watch invocation. Include total
@@ -2096,6 +2232,23 @@ async fn stay(
     let cleanup = [b"\x18\x1b[?2026l".as_slice(), RESET_DISPLAY].concat();
     let _ = tokio::time::timeout(Duration::from_millis(250), terminal.draw(&cleanup)).await;
     Ok(left)
+}
+
+type ConferenceRefresh = std::pin::Pin<
+    Box<dyn Future<Output = (Option<ConferenceList>, Option<ConferenceDetail>)> + Send>,
+>;
+
+fn refresh_conferences(
+    bridge: Arc<dyn SecretaryBridge>,
+    selected: Option<ConferenceId>,
+) -> ConferenceRefresh {
+    Box::pin(async move {
+        let (list, detail) = tokio::join!(bridge.conferences(), async {
+            let id = selected?;
+            bridge.read_conference(id).await.ok()
+        });
+        (list.ok(), detail)
+    })
 }
 
 type Listing = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Vec<Session>>> + Send>>;

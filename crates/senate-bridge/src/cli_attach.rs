@@ -7,7 +7,10 @@ use crate::host::view::{
     SecretaryBridge, SecretaryCall, SecretaryOptions, SecretaryPrompt, SecretaryThread,
     SecretaryUpdate,
 };
-use senate_core::{Address, Kind, StatusPayload, is_provisional};
+use senate_core::{
+    Address, ConferenceDetail, ConferenceId, ConferenceList, Kind, PostConferenceEventResponse,
+    StatusPayload, is_provisional,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(clap::Args)]
@@ -916,6 +919,49 @@ impl SecretaryBridge for LocalSecretary {
         })
     }
 
+    fn conferences(&self) -> SecretaryCall<'_, ConferenceList> {
+        Box::pin(async move {
+            daemon_call(
+                &self.paths,
+                &Request::Conference(ipc::ConferenceRequest::List {
+                    session: ipc::SessionSelector::default(),
+                }),
+            )
+            .await
+        })
+    }
+
+    fn read_conference(&self, id: ConferenceId) -> SecretaryCall<'_, ConferenceDetail> {
+        Box::pin(async move {
+            daemon_call(
+                &self.paths,
+                &Request::Conference(ipc::ConferenceRequest::Get {
+                    session: ipc::SessionSelector::default(),
+                    id,
+                }),
+            )
+            .await
+        })
+    }
+
+    fn post_conference(&self, id: ConferenceId, body: String) -> SecretaryCall<'_> {
+        Box::pin(async move {
+            let _: PostConferenceEventResponse = ipc::request(
+                &self.paths.socket(),
+                &Request::Conference(ipc::ConferenceRequest::Post {
+                    session: ipc::SessionSelector::default(),
+                    id,
+                    body,
+                    to: Vec::new(),
+                }),
+                Duration::from_secs(1),
+                crate::host::REQUEST_TIMEOUT,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn open_session(&self) -> SecretaryCall<'_> {
         Box::pin(async move {
             let secretary = self.ensure().await?;
@@ -1317,4 +1363,101 @@ async fn native_senator_messages_use_their_committee_and_continue_the_posted_thr
             .collect::<Vec<_>>(),
         ["Ready", "Ready"]
     );
+}
+
+#[tokio::test]
+async fn local_watch_lists_reads_and_posts_with_conference_ipc() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = crate::testenv::short_tempdir().unwrap();
+    let paths = Paths::new(home.path());
+    let socket = crate::local::Listener::bind(paths.socket()).unwrap();
+    let id = ConferenceId::fresh();
+    let now = chrono::Utc::now();
+    let summary = serde_json::json!({
+        "id": id, "topic": "Review", "convener": "speaker", "state": "in_session",
+        "seats": [], "floor": senate_core::FloorState::default(), "created_at": now,
+    });
+    let server = async {
+        for index in 0..3 {
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request = serde_json::from_str::<Request>(&line).unwrap();
+            let payload = match (index, request) {
+                (0, Request::Conference(ipc::ConferenceRequest::List { session })) => {
+                    assert_eq!(session, SessionSelector::default());
+                    serde_json::json!({ "conferences": [&summary] })
+                }
+                (
+                    1,
+                    Request::Conference(ipc::ConferenceRequest::Get {
+                        session,
+                        id: read_id,
+                    }),
+                ) => {
+                    assert_eq!(session, SessionSelector::default());
+                    assert_eq!(read_id, id);
+                    summary.clone()
+                }
+                (
+                    2,
+                    Request::Conference(ipc::ConferenceRequest::Post {
+                        session,
+                        id: post_id,
+                        body,
+                        to,
+                    }),
+                ) => {
+                    assert_eq!(session, SessionSelector::default());
+                    assert_eq!(post_id, id);
+                    assert_eq!(body, "Please clarify");
+                    assert!(to.is_empty());
+                    serde_json::json!({
+                        "event": {
+                            "seq": 1, "committee": id.as_committee_id(), "id": senate_core::EventId::new(),
+                            "ts": now, "kind": "note", "from": "speaker", "body": body
+                        },
+                        "floor": senate_core::FloorState::default(),
+                    })
+                }
+                (_, request) => panic!("unexpected request {request:?}"),
+            };
+            let response = format!(
+                "{}\n",
+                serde_json::to_string(&ipc::Reply::ok(&payload)).unwrap()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let bridge = LocalSecretary {
+        paths,
+        locale: Locale::En,
+    };
+    let calls = async {
+        assert_eq!(bridge.conferences().await.unwrap().conferences[0].id, id);
+        assert_eq!(
+            bridge
+                .read_conference(id.clone())
+                .await
+                .unwrap()
+                .summary
+                .topic,
+            "Review"
+        );
+        bridge
+            .post_conference(id.clone(), "Please clarify".into())
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(server, calls)
+    })
+    .await
+    .unwrap();
 }
