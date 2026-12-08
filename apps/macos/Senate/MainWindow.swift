@@ -332,6 +332,7 @@ private struct Sidebar: View {
     let peekTarget: CoreStore.Place?
     let onInteraction: () -> Void
     @State private var searching = false
+    @State private var conferencesExpanded = true
     /// The committees as the list shows them: the store's, caught up with
     /// at most one committee gaining rows per turn of the run loop. Rows
     /// inserted under more than one item of the outline in one update
@@ -412,17 +413,22 @@ private struct Sidebar: View {
             if store.state.online {
                 let groups = shown
                 let conferences = store.sidebarConferences
+                if !conferences.isEmpty {
+                    Section(isExpanded: $conferencesExpanded) {
+                        ForEach(conferences) { conference in
+                            ConferenceSidebarGroup(store: store, conference: conference)
+                        }
+                    } header: {
+                        Text(verbatim: L("sidebar.conferences"))
+                    }
+                }
                 Section {
                     ForEach(groups) { group in
                         CommitteeGroup(store: store, group: group, open: opened.contains(group.id),
                                        arrivals: arrivals,
                                        searching: !store.query.isEmpty) { spawnTarget = SpawnTarget(committee: $0) }
                     }
-                    ForEach(conferences) { conf in
-                        ConferenceSidebarRow(conference: conf)
-                            .tag(CoreStore.Place.conference(conf.id))
-                    }
-                    if groups.isEmpty && conferences.isEmpty {
+                    if groups.isEmpty {
                         Text(verbatim: store.query.isEmpty ? L("sidebar.no_sessions") : L("sidebar.no_matches"))
                             .font(Theme.Fonts.row)
                             .foregroundStyle(Theme.onSurfaceVariant)
@@ -630,8 +636,47 @@ private struct CommitteeGroup: View {
     }
 }
 
-/// An active (or adjourned, with Show inactive) conference shown alongside
-/// Committees in the sidebar, opening its conference room directly.
+private struct ConferenceSidebarGroup: View {
+    private struct Delegate: Identifiable {
+        let seat: ConferenceSeatView
+        let session: SessionLine
+        var id: String { seat.target }
+    }
+
+    let store: CoreStore
+    let conference: ConferenceSummaryView
+    @State private var expansion: Bool?
+
+    var body: some View {
+        let delegates = conference.seats.filter(\.ephemeral).compactMap { seat in
+            store.conferenceDelegateSession(for: seat).map { Delegate(seat: seat, session: $0) }
+        }
+        DisclosureGroup(isExpanded: expanded) {
+            ForEach(delegates) { delegate in
+                let chat = CoreStore.Place.session(delegate.session.sessionId)
+                if conference.isActive {
+                    ConferenceDelegateRow(seat: delegate.seat, session: delegate.session).tag(chat)
+                } else {
+                    // The archived session may also have a tag in Committees.
+                    Button { store.select(chat) } label: {
+                        ConferenceDelegateRow(seat: delegate.seat, session: delegate.session)
+                    }
+                    .buttonStyle(.plain)
+                    .selectionDisabled()
+                }
+            }
+        } label: {
+            ConferenceSidebarRow(conference: conference)
+        }
+        .tag(CoreStore.Place.conference(conference.id))
+        .onChange(of: conference.isActive) { expansion = nil }
+    }
+
+    private var expanded: Binding<Bool> {
+        Binding(get: { expansion ?? conference.isActive }, set: { expansion = $0 })
+    }
+}
+
 private struct ConferenceSidebarRow: View {
     let conference: ConferenceSummaryView
 
@@ -663,18 +708,44 @@ private struct ConferenceSidebarRow: View {
                 .foregroundStyle(conference.state == "adjourned" ? Theme.onSurfaceVariant : Theme.onSurface)
                 .lineLimit(1)
             Spacer(minLength: Theme.Space.xs)
-            if conference.state != "adjourned" {
-                Circle()
-                    .fill(tint)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-            }
+            Text(verbatim: "\(conference.seatedCount)/\(conference.seats.count)")
+                .font(Theme.Fonts.meta)
+                .monospacedDigit()
+                .foregroundStyle(Theme.onSurfaceVariant)
         }
         .help("\(conference.topic) · \(conference.stateLabel)")
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isStaticText)
         .accessibilityLabel(conference.topic)
-        .accessibilityValue("\(L("tab.conferences")), \(conference.stateLabel)")
+        .accessibilityValue("\(conference.stateLabel), \(L("conference.seats_count", Int64(conference.seatedCount), Int64(conference.seats.count)))")
+    }
+}
+
+private struct ConferenceDelegateRow: View {
+    let seat: ConferenceSeatView
+    let session: SessionLine
+
+    private var tint: Color {
+        switch session.status {
+        case .needsYou, .notResponding: Theme.attention
+        case .working, .unread: Theme.success
+        case .idle, .paused, .stopped: Theme.onSurfaceVariant
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "arrow.triangle.branch")
+                .foregroundStyle(tint)
+                .accessibilityLabel(session.status.label)
+            Text(verbatim: seat.committeeLabel)
+                .lineLimit(1)
+            Spacer(minLength: Theme.Space.xs)
+            ConferenceSignoffBadge(status: seat.signoffStatus)
+        }
+        .font(Theme.Fonts.row)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 

@@ -4,7 +4,7 @@ import SenateCore
 /// Live multi-party conference room: compact toolbar with topic & seat/state
 /// chips, full-height room transcript rendered via `ConversationPage`
 /// (`senate-markdown`), composer, and convener controls (Start Without Absent /
-/// Adjourn). Metadata and seat statuses live in the right-hand inspector.
+/// Adjourn). The seats above the transcript link to local delegate chats.
 struct ConferenceRoomView: View {
     @Bindable var store: CoreStore
     let id: String
@@ -36,6 +36,9 @@ private struct ConferenceRoomContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let summary, !summary.seats.isEmpty {
+                ConferenceSeatsStrip(store: store, seats: summary.seats)
+            }
             if let detail = store.conference, detail.summary.id == id {
                 ConversationPane(store: store, source: .conference(id))
                     .overlay(alignment: .bottom) {
@@ -126,12 +129,11 @@ private struct ConferenceRoomContent: View {
                 if let summary {
                     HStack(spacing: Theme.Space.xs) {
                         Chip(text: summary.stateLabel, tone: stateTone(summary.state))
-                        let seated = summary.seats.filter { $0.status == "seated" || $0.status == "delegate" }.count
                         Chip(
                             text: LFallback(
                                 "conference.seats_count",
                                 "%lld/%lld seated",
-                                Int64(seated),
+                                Int64(summary.seatedCount),
                                 Int64(summary.seats.count)
                             )
                         )
@@ -175,6 +177,76 @@ private struct ConferenceRoomContent: View {
         case "convening": .attention
         default: .neutral
         }
+    }
+}
+
+private struct ConferenceSeatsStrip: View {
+    let store: CoreStore
+    let seats: [ConferenceSeatView]
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: Theme.Space.s) {
+                Text(verbatim: L("conference.seats_signoffs"))
+                    .font(Theme.Fonts.meta.weight(.semibold))
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(seats, id: \.target) { seat in
+                    if let session = store.conferenceDelegateSession(for: seat) {
+                        Button { store.place = .session(session.sessionId) } label: {
+                            ConferenceSeatLabel(seat: seat)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.primary)
+                    } else {
+                        ConferenceSeatLabel(seat: seat)
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Space.s)
+        }
+        .scrollIndicators(.never)
+        .background(Theme.surface)
+        Divider()
+    }
+}
+
+private struct ConferenceSeatLabel: View {
+    let seat: ConferenceSeatView
+
+    var body: some View {
+        HStack(spacing: Theme.Space.xs) {
+            Image(systemName: "arrow.turn.down.right")
+                .accessibilityHidden(true)
+            Text(verbatim: seat.committeeLabel)
+                .lineLimit(1)
+            ConferenceSignoffBadge(status: seat.signoffStatus, pendingSymbol: "circle.dotted")
+        }
+        .font(Theme.Fonts.meta)
+        .padding(.horizontal, Theme.Space.s)
+        .padding(.vertical, Theme.Space.xs)
+        .background(Theme.container, in: Capsule())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct ConferenceSignoffBadge: View {
+    let status: String?
+    var pendingSymbol = "ellipsis"
+
+    var body: some View {
+        let (symbol, tint, label): (String, Color, String) = switch status {
+        case "approve": ("checkmark", Theme.success, L("conference.signoff_approved"))
+        case "concern": ("exclamationmark.triangle", Theme.attention, L("conference.signoff_concern"))
+        case "overdue": ("exclamationmark.triangle", Theme.attention, L("conference.signoff_overdue"))
+        case "abstain": ("minus.circle", Theme.onSurfaceVariant, L("conference.signoff_abstained"))
+        default: (pendingSymbol, Theme.onSurfaceVariant, L("conference.signoff_pending"))
+        }
+        Image(systemName: symbol)
+            .font(Theme.Fonts.meta.weight(.semibold))
+            .foregroundStyle(tint)
+            .accessibilityLabel(label)
     }
 }
 

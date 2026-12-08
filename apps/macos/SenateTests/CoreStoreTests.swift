@@ -1442,6 +1442,65 @@ extension CoreStoreTests {
         #expect(store.sidebarConferences.map(\.id) == ["conf-active"])
     }
 
+    @Test func conferenceDelegatesUseReadableSenatorIdentityAndLeaveCommitteesWhileActive() async throws {
+        let store = store()
+        var delegate = sessionLine("codex-delegate-id", committee: "senate", status: .working)
+        delegate.displayName = "wrong-name-for-matching"
+        var unreadable = sessionLine("agy-delegate-id", committee: "commons", status: .needsYou)
+        unreadable.readable = false
+        let regular = sessionLine("main", committee: "commons")
+        let seats = [
+            ConferenceSeatView(target: "senate::chair", committee: "senate", status: "delegate",
+                               statusLabel: "Ephemeral Delegate", participant: delegate.mention,
+                               delegatedBy: "[senator::chair]", ephemeral: true, signoffStatus: "approve"),
+            ConferenceSeatView(target: "commons::chair", committee: "commons", status: "delegate",
+                               statusLabel: "Ephemeral Delegate", participant: unreadable.mention,
+                               delegatedBy: "[senator::chair]", ephemeral: true, signoffStatus: "concern"),
+            ConferenceSeatView(target: "ops::chair", committee: "ops", status: "pending",
+                               statusLabel: "Pending", participant: nil, delegatedBy: nil, ephemeral: false),
+            ConferenceSeatView(target: "review::chair", committee: "review", status: "delegate",
+                               statusLabel: "Delegate", participant: regular.mention,
+                               delegatedBy: "[senator::chair]", ephemeral: false),
+        ]
+        var state = online()
+        state.groups = groups([delegate, unreadable, regular])
+        state.conferences = [ConferenceSummaryView(
+            id: "conf-active", topic: "Release readiness", convener: "[senator::alice]",
+            state: "convening", stateLabel: "Convening", seats: seats, linkedThreadsCount: 0,
+            round: 0, agentHopsRemaining: 1, createdAt: Date(), adjournedAt: nil, report: nil
+        )]
+        core.push(state)
+        try await until(store) { $0.state.conferences.first?.state == "convening" }
+
+        #expect(store.sidebarConferences.first?.seatedCount == 3)
+        #expect(store.conferenceDelegateSession(for: seats[0])?.sessionId == delegate.sessionId)
+        #expect(store.conferenceDelegateSession(for: seats[1]) == nil)
+        #expect(store.conferenceDelegateSession(for: seats[2]) == nil)
+        #expect(store.conferenceDelegateSession(for: seats[3])?.sessionId == regular.sessionId)
+        #expect(store.sidebarSessions.map(\.sessionId) == [regular.sessionId])
+        #expect(store.sidebarGroups.first { $0.committee == "commons" }?.status == .idle)
+        #expect(store.session(delegate.sessionId) == delegate)
+
+        store.search = "wrong-name"
+        #expect(store.sidebarConferences.isEmpty)
+        #expect(store.sidebarSessions.isEmpty)
+        store.search = ""
+        store.select(.conference("conf-active"))
+        store.place = .session(delegate.sessionId)
+        #expect(store.selectedSession == delegate)
+        #expect(store.back())
+        #expect(store.place == .conference("conf-active"))
+
+        state.conferences[0].state = "adjourned"
+        core.push(state)
+        try await until(store) { $0.state.conferences.first?.state == "adjourned" }
+
+        #expect(store.sidebarConferences.isEmpty)
+        #expect(store.sidebarSessions.map(\.sessionId).contains(delegate.sessionId))
+        store.showInactive = true
+        #expect(store.sidebarConferences.map(\.id) == ["conf-active"])
+    }
+
     @Test func mergedInboxDeduplicatesWaitingAndCommissionsAndSupportsQuickActions() async throws {
         let store = store()
         var state = online([
