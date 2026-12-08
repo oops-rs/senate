@@ -987,7 +987,6 @@ fn default_watch_args() -> anyhow::Result<WatchArgs> {
     Ok(WatchArgs::from_arg_matches(&matches)?)
 }
 
-fn run_watch_with_secretary_prompt(output: Output, _prompt: String) -> anyhow::Result<()> {
-    // TODO(chair-wire): pass the initial secretary prompt through cli_attach.
-    run_watch(default_watch_args()?, output)
+fn run_watch_with_secretary_prompt(output: Output, prompt: String) -> anyhow::Result<()> {
+    cli_attach::run_watch_with_secretary_prompt(default_watch_args()?, output, prompt)
 }

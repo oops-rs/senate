@@ -531,7 +531,21 @@ pub(super) async fn attach_target(
 }
 
 pub(super) fn run_watch(args: WatchArgs, output: Output) -> anyhow::Result<()> {
-    watch(args, output, None, false)
+    let secretary_peek = Paths::from_env()
+        .map(|paths| crate::config::load_ui_config(&paths.config()).secretary_peek)
+        .unwrap_or(false);
+    watch(args, output, None, secretary_peek)
+}
+
+pub(super) fn run_watch_with_secretary_prompt(
+    args: WatchArgs,
+    output: Output,
+    prompt: String,
+) -> anyhow::Result<()> {
+    let secretary_peek = Paths::from_env()
+        .map(|paths| crate::config::load_ui_config(&paths.config()).secretary_peek)
+        .unwrap_or(false);
+    watch(args, output, Some(prompt), secretary_peek)
 }
 
 pub(super) fn watch(
