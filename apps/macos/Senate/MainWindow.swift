@@ -6,11 +6,40 @@ import SenateCore
 /// above the content but what it needs at its top right.
 struct MainWindow: View {
     @Bindable var store: CoreStore
+    @AppStorage(SecretaryOverlayState.livePeekKey) private var livePeek = false
+    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+    @State private var closePeek = false
+    @State private var arrivals: [CoreStore.Place: ContinuousClock.Instant] = [:]
+    @State private var peekGroups: Set<String> = []
+    @State private var peekTarget: CoreStore.Place?
+    @State private var lastArrival: ContinuousClock.Instant?
+
+    private struct SidebarSnapshot: Equatable {
+        let online: Bool
+        let groups: [SessionGroup]
+    }
+
+    private var visibility: Binding<NavigationSplitViewVisibility> {
+        Binding(get: { columnVisibility }, set: { value in
+            if value != columnVisibility && !(closePeek && value == .doubleColumn) { keepSidebarOpen() }
+            columnVisibility = value
+        })
+    }
+
+    private var peekSnapshot: SidebarSnapshot? {
+        livePeek ? SidebarSnapshot(online: store.state.online, groups: store.state.groups) : nil
+    }
 
     var body: some View {
-        NavigationSplitView {
-            Sidebar(store: store)
+        NavigationSplitView(columnVisibility: visibility) {
+            Sidebar(store: store, arrivals: arrivals, peekGroups: peekGroups, peekTarget: peekTarget,
+                    onInteraction: keepSidebarOpen)
                 .navigationSplitViewColumnWidth(min: 220, ideal: Theme.sidebarWidth, max: 340)
+                .background {
+                    if closePeek {
+                        SidebarPeekInteraction(onInteraction: keepSidebarOpen).allowsHitTesting(false)
+                    }
+                }
         } detail: {
             // One stack for every page: a link inside a page pushes, the
             // sidebar starts it again, and the system draws Back.
@@ -33,6 +62,10 @@ struct MainWindow: View {
                 }
             }
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            .overlay(alignment: .bottomTrailing) {
+                SecretaryOverlay(store: store, panel: store.secretaryOverlay)
+                    .padding(14)
+            }
         }
         // The inspector, at the window's right as Xcode's: what the centre
         // shows in context, and what waits on you (⌥⌘I). On the split view,
@@ -47,6 +80,22 @@ struct MainWindow: View {
                 }
         }
         .background { Shortcuts(store: store) }
+        .onChange(of: peekSnapshot) { old, new in
+            guard old?.online == true, new?.online == true, let old, store.secretaryOverlay.recentlyActive else { return }
+            showArrivals(SidebarArrivals(previous: old.groups, visible: store.sidebarGroups))
+        }
+        .onChange(of: store.searchRequests) { keepSidebarOpen() }
+        .onChange(of: store.committeeFocusRequests) { keepSidebarOpen() }
+        .onChange(of: livePeek) { if !livePeek { endPeek() } }
+        .onChange(of: store.state.online) { if !store.state.online { endPeek() } }
+        .task(id: lastArrival) {
+            guard let lastArrival else { return }
+            do {
+                try await ContinuousClock().sleep(until: lastArrival.advanced(by: .milliseconds(2500)))
+            } catch { return }
+            guard self.lastArrival == lastArrival else { return }
+            endPeek()
+        }
         // The Quick Jump palette (⌘K), over the whole window.
         .overlay(alignment: .top) {
             if store.quickJumpShown {
@@ -61,6 +110,39 @@ struct MainWindow: View {
                 }
             }
         }
+    }
+
+    private func showArrivals(_ new: SidebarArrivals) {
+        guard !new.isEmpty else { return }
+        let now = ContinuousClock.now
+        lastArrival = now
+        arrivals = arrivals.filter { $0.value.duration(to: now) < .seconds(1) }
+        for group in new.committees { arrivals[.committee(group)] = now }
+        for (group, sessions) in new.sessions {
+            peekGroups.insert(group)
+            for session in sessions { arrivals[.session(session)] = now }
+        }
+        if columnVisibility == .detailOnly {
+            closePeek = true
+            columnVisibility = .all
+        }
+        if closePeek {
+            peekTarget = new.sessions.values.flatMap { $0 }.sorted().first.map(CoreStore.Place.session)
+                ?? new.committees.sorted().first.map(CoreStore.Place.committee)
+        }
+    }
+
+    private func keepSidebarOpen() {
+        closePeek = false
+        peekTarget = nil
+    }
+
+    private func endPeek() {
+        if closePeek { columnVisibility = .detailOnly }
+        keepSidebarOpen()
+        peekGroups.removeAll()
+        arrivals.removeAll()
+        lastArrival = nil
     }
 
     /// A page with what every page has: the window's ground, and its name
@@ -224,6 +306,11 @@ private struct Shortcuts: View {
             if !store.showInDock {
                 Button(L("quickjump.title")) { store.quickJumpShown.toggle() }
                     .keyboardShortcut("k")
+                Button(L("secretary.overlay.toggle")) {
+                    store.quickJumpShown = false
+                    store.secretaryOverlay.toggle()
+                }
+                .keyboardShortcut("j")
                 Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])
             }
@@ -243,6 +330,10 @@ private struct Shortcuts: View {
 /// and who you are at its foot.
 private struct Sidebar: View {
     @Bindable var store: CoreStore
+    let arrivals: [CoreStore.Place: ContinuousClock.Instant]
+    let peekGroups: Set<String>
+    let peekTarget: CoreStore.Place?
+    let onInteraction: () -> Void
     @State private var searching = false
     /// The committees as the list shows them: the store's, caught up with
     /// at most one committee gaining rows per turn of the run loop. Rows
@@ -264,7 +355,11 @@ private struct Sidebar: View {
                 searchField
                     .padding(.top, Theme.Space.xs)
             }
-            list
+            ScrollViewReader { proxy in
+                list.onChange(of: visiblePeekTarget, initial: true) { _, target in
+                    if let target { proxy.scrollTo(target, anchor: .center) }
+                }
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
@@ -323,6 +418,7 @@ private struct Sidebar: View {
                 Section {
                     ForEach(groups) { group in
                         CommitteeGroup(store: store, group: group, open: opened.contains(group.id),
+                                       arrivals: arrivals,
                                        searching: !store.query.isEmpty) { spawnTarget = SpawnTarget(committee: $0) }
                     }
                     ForEach(conferences) { conf in
@@ -356,8 +452,13 @@ private struct Sidebar: View {
         }
         .listStyle(.sidebar)
         .focused($listFocused)
+        .onKeyPress { _ in
+            if listFocused { onInteraction() }
+            return .ignored
+        }
         .onChange(of: store.sidebarGroups, initial: true) { catchUp() }
         .onChange(of: store.folded) { catchUp() }
+        .onChange(of: peekGroups) { catchUp() }
         .onChange(of: store.query.isEmpty) { catchUp() }
         .environment(\.defaultMinListRowHeight, Theme.rowHeight)
         // The archived committees: read when asked for, and on reconnecting.
@@ -373,6 +474,19 @@ private struct Sidebar: View {
             } else {
                 store.threads.stop()
             }
+        }
+    }
+
+    private var visiblePeekTarget: CoreStore.Place? {
+        switch peekTarget {
+        case let .committee(id) where shown.contains(where: { $0.id == id }):
+            return peekTarget
+        case let .session(id) where shown.contains(where: { group in
+            opened.contains(group.id) && group.sessions.contains { $0.sessionId == id }
+        }):
+            return peekTarget
+        default:
+            return nil
         }
     }
 
@@ -407,7 +521,7 @@ private struct Sidebar: View {
     private func catchUp() {
         let target = store.sidebarGroups
         let searching = !store.query.isEmpty
-        let wantOpen = Set(target.map(\.id).filter { searching || !store.folded.contains($0) })
+        let wantOpen = Set(target.map(\.id).filter { searching || peekGroups.contains($0) || !store.folded.contains($0) })
         let (next, nextOpen) = SidebarStaging.step(shown: shown, opened: opened, target: target, wantOpen: wantOpen)
         shown = next
         opened = nextOpen
@@ -443,6 +557,7 @@ private struct CommitteeGroup: View {
     let group: SessionGroup
     /// Shown open (the sidebar staggers opening; see `Sidebar.catchUp`).
     let open: Bool
+    let arrivals: [CoreStore.Place: ContinuousClock.Instant]
     /// While searching every group is open.
     let searching: Bool
     /// Start a session on this committee (the header's `+`).
@@ -452,7 +567,8 @@ private struct CommitteeGroup: View {
     var body: some View {
         DisclosureGroup(isExpanded: expanded) {
             ForEach(group.sessions) { session in
-                SessionRow(session: session, committee: group.committee)
+                SessionRow(session: session, committee: group.committee, arrival: arrivals[.session(session.sessionId)])
+                    .id(CoreStore.Place.session(session.sessionId))
                     .tag(CoreStore.Place.session(session.sessionId))
                     .contextMenu { SessionMenu(store: store, session: session) }
             }
@@ -462,6 +578,7 @@ private struct CommitteeGroup: View {
                     .font(Theme.Fonts.row.weight(.semibold))
                     .foregroundStyle(group.committee == nil ? Theme.onSurfaceVariant : Theme.onSurface)
                     .lineLimit(1)
+                    .modifier(SidebarArrivalSweep(arrival: arrivals[.committee(group.id)]))
                 Spacer(minLength: Theme.Space.xs)
                 if !expanded.wrappedValue, let status = group.status {
                     StatusMark(status: status)
@@ -500,7 +617,8 @@ private struct CommitteeGroup: View {
                 }
             }
         }
-        .tag(CoreStore.Place.committee(group.committee ?? ""))
+        .id(CoreStore.Place.committee(group.id))
+        .tag(CoreStore.Place.committee(group.id))
     }
 
     private var expanded: Binding<Bool> {
@@ -568,6 +686,7 @@ private struct ConferenceSidebarRow: View {
 private struct SessionRow: View {
     let session: SessionLine
     let committee: String?
+    var arrival: ContinuousClock.Instant?
 
     private var shownName: String {
         session.shortDisplayName(in: committee)
@@ -583,6 +702,7 @@ private struct SessionRow: View {
                 .foregroundStyle(waits ? Theme.attention : session.active ? Theme.onSurface : Theme.onSurfaceVariant)
                 .opacity(resting ? 0.7 : 1)
                 .lineLimit(1)
+                .modifier(SidebarArrivalSweep(arrival: arrival))
             if session.chair {
                 Image(systemName: "crown")
                     .font(.system(size: 10, weight: .medium))

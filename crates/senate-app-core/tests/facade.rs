@@ -887,6 +887,93 @@ async fn the_default_secretary_is_read_then_ensured_and_a_stopped_one_refused() 
     }
 }
 
+#[tokio::test]
+async fn secretary_prompt_tracks_only_activity_after_its_own_post() {
+    use senate_app_core::ffi::{secretary_activity, send_secretary_prompt};
+    use senate_core::{Address, CommitteeId, Event, EventId, Kind, meta};
+    use senate_machine::ipc::{SayKind, SessionSelector};
+
+    let (dir, socket, world) = setup();
+    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    core.start(Arc::new(Listener::default())).unwrap();
+    let receipt = send_secretary_prompt(
+        core.clone(),
+        "What is the status?\n\n[ctx: refund-v2 #140]".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (receipt.committee.as_str(), receipt.root, receipt.seq),
+        ("office", 300, 300)
+    );
+
+    let committee = CommitteeId::new("office").unwrap();
+    let make_answer = |seq, body: &str, provisional| {
+        let mut event = Event {
+            seq: Seq(seq),
+            committee: committee.clone(),
+            id: EventId::new(),
+            ts: chrono::Utc::now(),
+            kind: Kind::Answer,
+            from: Address::senator(&common::SECRETARY.parse().unwrap()),
+            to: Vec::new(),
+            thread: Some(Seq(receipt.root)),
+            on_behalf_of: None,
+            source: None,
+            body: body.into(),
+            refs: None,
+            mirror: None,
+            meta: Default::default(),
+        };
+        if provisional {
+            event.meta.insert(meta::PROVISIONAL.into(), true.into());
+        }
+        event
+    };
+    for (seq, body, provisional, progress, reply) in [
+        (299, "An earlier answer", false, None, None),
+        (301, "Checking", true, Some("Checking"), None),
+        (302, "Ready", false, None, Some("Ready")),
+    ] {
+        world.lock().unwrap().desk_sources.insert(
+            (committee.clone(), Seq(receipt.root)),
+            make_answer(seq, body, provisional),
+        );
+        let activity = secretary_activity(core.clone(), receipt.clone())
+            .await
+            .unwrap();
+        assert_eq!(activity.progress.as_deref(), progress);
+        assert_eq!(activity.reply.as_deref(), reply);
+    }
+
+    let follow_up = send_secretary_prompt(core, "What's next?".into(), Some(receipt.root))
+        .await
+        .unwrap();
+    assert_eq!(follow_up.root, receipt.root);
+    let requests = daemon.requests();
+    assert!(requests.iter().any(|r| matches!(r,
+        Request::Say { session, kind: SayKind::Request, body, thread: None, .. }
+        if *session == SessionSelector::default() && body.ends_with("[ctx: refund-v2 #140]"))));
+    assert!(requests.iter().any(|r| matches!(
+        r,
+        Request::Say {
+            kind: SayKind::Note,
+            thread: Some(Seq(300)),
+            ..
+        }
+    )));
+    assert!(requests.iter().any(|r| matches!(
+        r,
+        Request::Thread {
+            thread: Seq(300),
+            mark_seen: false,
+            ..
+        }
+    )));
+}
+
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn history_pages_filters_searches_forgets_and_restores() {

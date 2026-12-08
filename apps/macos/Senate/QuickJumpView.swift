@@ -140,6 +140,13 @@ struct QuickJumpView: View {
     @State private var monitor: Any?
     @FocusState private var focused: Bool
 
+    private var askText: String? {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    private var canAsk: Bool { store.state.online && !store.secretaryOverlay.working }
+
     var body: some View {
         let items = QuickJump.items(store)
         let results = QuickJump.filter(items, query: query)
@@ -159,7 +166,7 @@ struct QuickJumpView: View {
             .padding(.horizontal, Theme.Space.l)
             .frame(height: 48)
             Divider()
-            if results.isEmpty {
+            if results.isEmpty && askText == nil {
                 Text(verbatim: L("quickjump.empty"))
                     .font(Theme.Fonts.row)
                     .foregroundStyle(Theme.onSurfaceVariant)
@@ -174,6 +181,19 @@ struct QuickJumpView: View {
                                     .contentShape(Rectangle())
                                     .onTapGesture { open(item) }
                                     .onHover { if $0 { selected = i } }
+                            }
+                            if let askText {
+                                Button { ask(askText) } label: {
+                                    QuickJumpRow(
+                                        title: L("quickjump.ask_secretary", askText),
+                                        subtitle: "", symbol: "sparkle", selected: results.count == selected
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!canAsk)
+                                .id(results.count)
+                                .onHover { if $0 && canAsk { selected = results.count } }
+                                .accessibilityIdentifier("quick-jump-ask-secretary")
                             }
                         }
                         .padding(Theme.Space.xs)
@@ -219,7 +239,7 @@ struct QuickJumpView: View {
 
     /// Handled: ↑, ↓ and Escape (Return is the field's submit).
     private func key(_ code: UInt16) -> Bool {
-        let count = QuickJump.filter(QuickJump.items(store), query: query).count
+        let count = QuickJump.filter(QuickJump.items(store), query: query).count + (askText != nil && canAsk ? 1 : 0)
         switch code {
         case 126: // ↑
             if count > 0 { selected = (selected - 1 + count) % count }
@@ -236,8 +256,18 @@ struct QuickJumpView: View {
     }
 
     private func choose(_ results: [QuickJumpItem]) {
+        if selected == results.count, let askText, canAsk {
+            ask(askText)
+            return
+        }
         guard results.indices.contains(selected) else { return }
         open(results[selected])
+    }
+
+    private func ask(_ text: String) {
+        store.quickJumpShown = false
+        store.secretaryOverlay.open()
+        store.sendSecretaryOverlay(text, forceContext: true)
     }
 
     private func open(_ item: QuickJumpItem) {
@@ -248,21 +278,34 @@ struct QuickJumpView: View {
 }
 
 private struct QuickJumpRow: View {
-    let item: QuickJumpItem
+    let title: String
+    let subtitle: String
+    let symbol: String
     let selected: Bool
+
+    init(title: String, subtitle: String, symbol: String, selected: Bool) {
+        self.title = title
+        self.subtitle = subtitle
+        self.symbol = symbol
+        self.selected = selected
+    }
+
+    init(item: QuickJumpItem, selected: Bool) {
+        self.init(title: item.title, subtitle: item.subtitle, symbol: item.symbol, selected: selected)
+    }
 
     var body: some View {
         HStack(spacing: Theme.Space.s) {
-            Image(systemName: item.symbol)
+            Image(systemName: symbol)
                 .font(.system(size: 13))
                 .foregroundStyle(selected ? Theme.onPrimary : Theme.onSurfaceVariant)
                 .frame(width: 20)
                 .accessibilityHidden(true)
-            Text(verbatim: item.title)
+            Text(verbatim: title)
                 .font(Theme.Fonts.row.weight(.medium))
                 .foregroundStyle(selected ? Theme.onPrimary : Theme.onSurface)
                 .lineLimit(1)
-            Text(verbatim: item.subtitle)
+            Text(verbatim: subtitle)
                 .font(Theme.Fonts.meta)
                 .foregroundStyle(selected ? Theme.onPrimary.opacity(0.8) : Theme.onSurfaceVariant)
                 .lineLimit(1)

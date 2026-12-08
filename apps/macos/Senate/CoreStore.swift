@@ -164,6 +164,7 @@ final class CoreStore {
     private static let inspectorKey = "inspectorShown"
     /// The Quick Jump palette (⌘K) is open.
     var quickJumpShown = false
+    let secretaryOverlay = SecretaryOverlayState()
     /// Asks the sidebar to open its search (the View menu's Find).
     var searchRequests = 0
     /// Asks the sidebar to focus the Committees list (⌘3).
@@ -292,6 +293,7 @@ final class CoreStore {
     /// Start over with another Senate home (Settings): the old core and its
     /// connection go, a new one connects.
     func restart() {
+        secretaryOverlay.reset()
         events?.cancel()
         events = nil
         // Scene pages hold the old Senate's grants and storage: closed.
@@ -400,6 +402,7 @@ final class CoreStore {
     /// Open an item that is not a thread where it is answered.
     /// Choose from the sidebar: a new root, nothing above it.
     func select(_ p: Place) {
+        if p == .secretary { secretaryOverlay.expanded = false }
         navigating = true
         defer { navigating = false }
         root = p
