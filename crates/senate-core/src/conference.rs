@@ -290,6 +290,8 @@ impl ConferenceReport {
 /// Invitation metadata written to a committee thread or chair inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConferenceInvitePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub conference_id: ConferenceId,
     pub topic: String,
     pub convener: Address,
@@ -399,6 +401,8 @@ pub struct ConferenceSeatInput {
 /// `POST /v1/conferences` request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateConferenceRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(flatten)]
     pub review: ConferenceReview,
     pub topic: String,
@@ -483,6 +487,8 @@ pub struct DecisionReference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConferenceSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_record: Option<DecisionReference>,
     #[serde(default)]
     pub origin: Option<CommitteeId>,
@@ -490,6 +496,9 @@ pub struct ConferenceSummary {
     pub deadline: Option<DateTime<Utc>>,
     #[serde(default)]
     pub signoffs: Vec<SignoffRow>,
+    /// A live review has a concern or a missed sign-off deadline.
+    #[serde(default)]
+    pub needs_attention: bool,
     pub id: ConferenceId,
     pub topic: String,
     pub convener: Address,

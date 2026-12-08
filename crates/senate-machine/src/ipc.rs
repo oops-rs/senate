@@ -2280,6 +2280,8 @@ pub enum Request {
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum ConferenceRequest {
     Convene {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
         #[serde(flatten)]
         review: senate_core::conference::ConferenceReview,
         #[serde(default)]
@@ -4154,6 +4156,7 @@ mod tests {
             (
                 "convene",
                 Request::Conference(ConferenceRequest::Convene {
+                    profile: Some("sol".into()),
                     review: senate_core::conference::ConferenceReview {
                         origin: Some(committee.clone()),
                         sla_secs: Some(300),

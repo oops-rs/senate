@@ -68,6 +68,7 @@ async fn w4_s1_convene_attend_delegate_quorum_in_session_and_sse() {
     let res = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            profile: None,
             review: Default::default(),
             topic: "Cross-committee release coordination".into(),
             seats: vec![
@@ -240,6 +241,7 @@ async fn w4_s2_cross_committee_isolation_and_office_key_protection() {
     let created: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            profile: None,
             review: Default::default(),
             topic: "Private budget alignment".into(),
             seats: vec![ConferenceSeatInput {
@@ -403,6 +405,7 @@ async fn w4_s3_offline_chair_marked_absent_start_without_absent_and_refresh_on_c
     let created: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            profile: None,
             review: Default::default(),
             topic: "Incident triage without offline seat".into(),
             seats: vec![
@@ -464,6 +467,7 @@ async fn w4_s3_offline_chair_marked_absent_start_without_absent_and_refresh_on_c
     let second: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            profile: None,
             review: Default::default(),
             topic: "Follow-up when audit comes online".into(),
             seats: vec![ConferenceSeatInput {
@@ -514,6 +518,7 @@ async fn w4_s4_anti_loop_floor_state_enforces_human_rounds_and_single_agent_hop(
     let conf: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            profile: None,
             review: Default::default(),
             topic: "Multi-agent anti-loop verification".into(),
             seats: vec![
@@ -676,6 +681,7 @@ async fn w4_s5_adjourn_locks_room_writes_back_committees_and_linked_threads_and_
     let conf: ConferenceSummary = server
         .request(Method::POST, conferences_path(), ALICE)
         .json(&CreateConferenceRequest {
+            profile: None,
             review: Default::default(),
             topic: "Cross-committee API freeze".into(),
             seats: vec![
@@ -1079,5 +1085,133 @@ async fn decision_opt_in_and_agent_authority_are_independent_of_attendance() {
             );
             assert!(log.events.iter().all(|e| e.kind != Kind::Decision));
         }
+    }
+}
+
+#[tokio::test]
+async fn only_timely_unanimous_conference_approval_closes_and_indexes_the_review() {
+    use senate_core::conference::conference_signoff_path;
+
+    let server = TestServer::start().await;
+    let origin = cid("architecture");
+    let peer = cid("runtime");
+    setup_committee_with_chair(&server, &origin, ALICE, "alice", "alice").await;
+    setup_committee_with_chair(&server, &peer, BOB, "bob", "bob").await;
+    for sla in [0, 600] {
+        let created: ConferenceSummary = server
+            .request(Method::POST, conferences_path(), ALICE)
+            .json(&json!({
+                "topic": "Codec RFC", "origin": origin, "profile": "sol", "sla_secs": sla,
+                "seats": [{"target": "senator::alice"}, {"target": "runtime::chair"}],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = &created.id;
+        assert_eq!(created.profile.as_deref(), Some("sol"));
+        let sign = |token, stance, note| {
+            let request = server
+                .request(Method::POST, &conference_signoff_path(id), token)
+                .json(&json!({"stance": stance, "note": note}));
+            async move {
+                request
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<ConferenceSummary>()
+                    .await
+                    .unwrap()
+            }
+        };
+        sign(ALICE, "approve", "Use the v2 codec").await;
+        let pending = sign(BOB, "approve", "Agreed").await;
+        assert_eq!(pending.state, ConferenceState::Convening);
+        // A pre-RSVP sign-off may count once its author takes the seat.
+        sign(BOB, "concern", "Keep legacy reads").await;
+        let seated: ConferenceSummary = server
+            .request(Method::POST, &conference_rsvp_path(id), BOB)
+            .json(&json!({"action": "attend"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(seated.state, ConferenceState::InSession);
+        assert!(seated.needs_attention);
+
+        let abstained = sign(BOB, "abstain", "").await;
+        assert_eq!(abstained.state, ConferenceState::InSession);
+        assert_eq!(abstained.needs_attention, sla == 0);
+        let result = sign(BOB, "approve", "Legacy reads retained").await;
+        assert_eq!(result.profile.as_deref(), Some("sol"));
+        if sla == 0 {
+            assert_eq!(result.state, ConferenceState::InSession);
+            assert!(result.needs_attention);
+            assert!(result.decision_record.is_none());
+            continue;
+        }
+        assert_eq!(result.state, ConferenceState::Adjourned);
+        assert!(!result.needs_attention);
+        let reference = result.decision_record.unwrap();
+        assert_eq!(reference.committee, origin);
+        let report = result.report.unwrap();
+        assert!(report.summary.contains("Codec RFC"));
+        assert_eq!(report.decisions.len(), 2);
+        assert!(
+            report
+                .decisions
+                .iter()
+                .any(|note| note.contains("Legacy reads retained"))
+        );
+
+        let page = |committee: &CommitteeId| {
+            server
+                .request(
+                    Method::GET,
+                    &senate_core::api::events_path(committee),
+                    ALICE,
+                )
+                .send()
+        };
+        let peer_events: EventsPage = page(&peer).await.unwrap().json().await.unwrap();
+        let invite = peer_events
+            .events
+            .iter()
+            .find(|event| {
+                event.meta.get(meta::CONFERENCE_ID) == Some(&json!(id))
+                    && event.meta.contains_key(meta::CONFERENCE_INVITE)
+            })
+            .unwrap();
+        assert_eq!(invite.meta[meta::CONFERENCE_INVITE]["profile"], "sol");
+        let report_event = peer_events
+            .events
+            .iter()
+            .find(|event| {
+                event.meta.get(meta::CONFERENCE_ID) == Some(&json!(id))
+                    && event.meta.contains_key(meta::CONFERENCE_REPORT)
+            })
+            .unwrap();
+        assert_eq!(report_event.to, vec![person_addr("bob")]);
+        assert!(report_event.body.contains("Legacy reads retained"));
+        let origin_events: EventsPage = page(&origin).await.unwrap().json().await.unwrap();
+        assert!(
+            origin_events
+                .events
+                .iter()
+                .any(|event| { event.seq == reference.record_seq && event.kind == Kind::Decision })
+        );
+        assert!(origin_events.events.iter().any(|event| {
+            event.seq == reference.memory_seq && event.meta.contains_key(meta::MEMORY)
+        }));
     }
 }

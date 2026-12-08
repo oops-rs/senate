@@ -1,3 +1,5 @@
+use serde::Deserialize;
+
 use super::*;
 
 // Server-owned provenance keys in senate-server's hub/secretary.rs.
@@ -49,6 +51,54 @@ fn secretary_delivery_banner(event: &Event, agent: &SenatorName, locale: Locale)
     Some(locale.pick(
         format!("Secretary 呼叫来自 {committee}，seq {seq}，thread {thread}，发件人 {from}。{authority}\n用 answer(committee=\"{committee}\", thread={thread}, body=...) 在原线程回复。"),
         format!("Secretary summon from {from} on {committee} (seq {seq}, thread {thread}). {authority}\nReply in place with answer(committee=\"{committee}\", thread={thread}, body=...)."),
+    ))
+}
+
+fn adjourned_delegate(event: &Event, agent: &SenatorName) -> bool {
+    if event.from != Address::Speaker
+        || event.kind != Kind::Note
+        || event
+            .meta
+            .get(meta::CONFERENCE_STATE)
+            .and_then(|v| v.as_str())
+            != Some("adjourned")
+    {
+        return false;
+    }
+    let Some(value) = event.meta.get(meta::CONFERENCE_REPORT) else {
+        return false;
+    };
+    let Ok(report) = senate_core::ConferenceReportPayload::deserialize(value) else {
+        return false;
+    };
+    let recipient = Address::senator(agent);
+    event.committee == report.conference_id.as_committee_id()
+        && event.to.contains(&recipient)
+        && report.convener != recipient
+        && report.ephemeral_delegates.contains(&recipient)
+}
+
+fn conference_invite_banner(
+    event: &Event,
+    fallback: Option<&str>,
+    locale: Locale,
+) -> Option<String> {
+    let value = event.meta.get(meta::CONFERENCE_INVITE)?;
+    let invite = senate_core::ConferenceInvitePayload::deserialize(value).ok()?;
+    if event.from != Address::Speaker || invite.target.as_ref()?.address() != &Address::Chair {
+        return None;
+    }
+    let profile = invite.profile.as_deref().or(fallback).map_or_else(
+        || {
+            locale
+                .pick("本机 [conference].profile", "local [conference].profile")
+                .to_owned()
+        },
+        |profile| format!("`{profile}`"),
+    );
+    Some(locale.pick(
+        format!("如获授权派代表，请在主席项目的同一 cwd 中用 {profile} 启动专用会话，然后通过 rsvp（response=delegate、senator=新会话、ephemeral=true）提供简短委托说明。休会时会自动停止该代表会话。"),
+        format!("If authorized to delegate, spawn a dedicated session in the chair’s project cwd using {profile}. RSVP with response=delegate, senator set to the new session, ephemeral=true, and a concise brief. Adjournment stops the delegate session."),
     ))
 }
 
@@ -505,12 +555,25 @@ impl Shared {
         agent: &SenatorName,
         event: &Event,
         dirty: &Notify,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), Intake> {
         if senate_core::is_conference_stream(&event.committee) {
+            let delegate = adjourned_delegate(event, agent);
+            let stopped = if delegate {
+                self.stop_conference_delegate(agent, event)
+                    .await
+                    .map_err(|err| {
+                        Intake::Failed(anyhow::anyhow!(
+                            "stopping conference delegate {agent}: {err}"
+                        ))
+                    })?
+            } else {
+                false
+            };
             let recipient = Address::senator(agent);
             // Older posts did not store the floor decision. Only historical
             // lifecycle notes have reliable delivery targets.
-            let directed = event.from != recipient
+            let directed = !stopped
+                && event.from != recipient
                 && if event.meta.contains_key(meta::CONFERENCE_STATE) {
                     event.to.contains(&recipient)
                 } else {
@@ -961,6 +1024,14 @@ impl Shared {
             });
             return event;
         }
+        if let Some(banner) = conference_invite_banner(
+            &event,
+            self.config.conference.profile.as_deref(),
+            self.locale,
+        ) {
+            event.body.push_str("\n\n");
+            event.body.push_str(&banner);
+        }
         if let Some(banner) = secretary_delivery_banner(&event, agent, self.locale) {
             event.body = format!("{banner}\n\n{}", event.body);
         }
@@ -1162,6 +1233,67 @@ impl Shared {
 #[cfg(test)]
 mod secretary_tests {
     use super::*;
+
+    #[test]
+    fn only_a_canonical_adjournment_names_a_delegate_for_cleanup() {
+        let delegate: SenatorName = "acp-delegate".parse().unwrap();
+        let chair: SenatorName = "codex-chair".parse().unwrap();
+        let id = senate_core::ConferenceId::fresh();
+        let event = NewEvent::new(
+            id.as_committee_id(),
+            Kind::Note,
+            Address::Speaker,
+            "Adjourned",
+        )
+        .to(Address::senator(&delegate))
+        .to(Address::senator(&chair))
+        .with_meta(meta::CONFERENCE_STATE, serde_json::json!("adjourned"))
+        .with_meta(
+            meta::CONFERENCE_REPORT,
+            serde_json::json!({
+                "conference_id": id,
+                "topic": "Review",
+                "convener": Address::senator(&chair),
+                "report": {"summary": "Done"},
+                "ephemeral_delegates": [Address::senator(&delegate), Address::senator(&chair)],
+            }),
+        )
+        .into_event(Seq(1), chrono::Utc::now());
+        assert!(adjourned_delegate(&event, &delegate));
+        assert!(!adjourned_delegate(&event, &chair));
+
+        let mut copy = event.clone();
+        copy.committee = "project".parse().unwrap();
+        assert!(!adjourned_delegate(&copy, &delegate));
+
+        let mut spoof = event;
+        spoof.from = Address::senator(&chair);
+        assert!(!adjourned_delegate(&spoof, &delegate));
+    }
+
+    #[test]
+    fn conference_invite_uses_the_room_profile_before_local_fallback() {
+        let id = senate_core::ConferenceId::fresh();
+        let mut event = NewEvent::new(
+            "project".parse().unwrap(),
+            Kind::Note,
+            Address::Speaker,
+            "Invitation",
+        )
+        .with_meta(
+            meta::CONFERENCE_INVITE,
+            serde_json::json!({
+                "conference_id": id, "topic": "Review", "convener": "senator::alice",
+                "target": "project::chair", "profile": "sol",
+            }),
+        )
+        .into_event(Seq(1), chrono::Utc::now());
+        let banner = conference_invite_banner(&event, Some("local"), Locale::En).unwrap();
+        assert!(banner.contains("`sol`"));
+        event.meta.get_mut(meta::CONFERENCE_INVITE).unwrap()["profile"] = serde_json::Value::Null;
+        let banner = conference_invite_banner(&event, Some("local"), Locale::En).unwrap();
+        assert!(banner.contains("`local`"));
+    }
 
     #[test]
     fn secretary_notice_names_its_source_and_frames_authority_from_provenance() {

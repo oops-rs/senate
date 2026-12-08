@@ -100,6 +100,7 @@ pub(super) struct RestoreTarget {
 
 pub(super) struct StopTarget {
     pub(super) ended_session: Option<String>,
+    session_id: String,
     pub(super) committee: CommitteeId,
     pub(super) senator: SenatorName,
     pub(super) runtime: Runtime,
@@ -767,12 +768,91 @@ impl Shared {
             IpcError::bad_request(format!("no committee is recorded for {senator}"))
         })?;
         Ok(StopTarget {
-            ended_session: ended.then_some(session.session_id),
+            ended_session: ended.then(|| session.session_id.clone()),
+            session_id: session.session_id,
             committee,
             senator: session.agent,
             runtime: session.runtime,
             host_id,
         })
+    }
+
+    /// The caller has verified a server-owned room adjournment naming this
+    /// seat as ephemeral. Fence the stop to the exact locally hosted session.
+    pub(super) async fn stop_conference_delegate(
+        &self,
+        agent: &SenatorName,
+        event: &Event,
+    ) -> Result<bool, IpcError> {
+        let Some(session) = self
+            .store
+            .current_sessions()
+            .map_err(internal)?
+            .into_iter()
+            .find(|session| {
+                &session.agent == agent && session.agent_source == AgentSource::Session
+            })
+        else {
+            return Ok(false);
+        };
+        let Some(committee) = session.committee().cloned() else {
+            return Ok(false);
+        };
+        let Some(host_id) = self
+            .store
+            .session_host(&session.session_id)
+            .map_err(internal)?
+        else {
+            return Ok(false);
+        };
+        if session.started_at > event.ts
+            || !host::running(&Paths::new(&self.home), &host_id).map_err(IpcError::internal)?
+            || self.known_chairs().iter().any(|(_, chair)| chair == agent)
+            || self.verified_chair(&committee).await?.as_ref() == Some(agent)
+        {
+            return Ok(false);
+        }
+
+        let note = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            self.person(),
+            self.locale.pick(
+                format!("{agent} 的会议代表会话已请求停止（{}），停止结果未获确认。", event.committee),
+                format!("Stop requested for conference delegate {agent} ({}). The stop result is unconfirmed.", event.committee),
+            ),
+        );
+        let target = StopTarget {
+            ended_session: None,
+            session_id: session.session_id,
+            committee,
+            senator: agent.clone(),
+            runtime: session.runtime,
+            host_id,
+        };
+        let _audit = self.track_stop_notice(note.id.clone(), agent);
+        let (_, recorded) = self.stop_host(&target, true, note.clone(), false).await?;
+        if !recorded {
+            return Err(IpcError::internal("delegate stop was not acknowledged"));
+        }
+        let mut confirmed = note;
+        confirmed.body = self.locale.pick(
+            format!(
+                "会议 {} 休会后，Senate 已停止临时代表 {agent} 的托管会话。",
+                event.committee
+            ),
+            format!(
+                "Senate stopped the hosted delegate {agent} after conference {} adjourned.",
+                event.committee
+            ),
+        );
+        self.store
+            .publish_stop_notice(&confirmed.id, Some(&confirmed))
+            .map_err(internal)?;
+        self.store
+            .mark_stopped(agent, chrono::Utc::now())
+            .map_err(internal)?;
+        Ok(true)
     }
 
     pub(super) async fn stop_host(
@@ -797,7 +877,8 @@ impl Shared {
             None => None,
         };
         let Some(session) = session.filter(|session| {
-            session.agent == target.senator
+            session.session_id == target.session_id
+                && session.agent == target.senator
                 && session.committee() == Some(&target.committee)
                 && !self.hosts.unpublished(&session.session_id)
         }) else {

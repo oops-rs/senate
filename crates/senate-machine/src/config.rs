@@ -86,6 +86,8 @@ pub struct BridgeConfig {
     pub managed: crate::managed::Config,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<WorktreesConfig>,
+    #[serde(default, skip_serializing_if = "ConferenceConfig::is_empty")]
+    pub conference: ConferenceConfig,
     #[serde(flatten)]
     pub triggers: senate_core::trigger::Config,
     /// Base URL of the Senate server, e.g. `https://senate.example.com`.
@@ -169,6 +171,33 @@ pub struct WorktreesConfig {
     #[serde(default)]
     pub trusted_repos: Vec<PathBuf>,
     pub root: Option<PathBuf>,
+}
+
+/// Default named launch profile for conference delegates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConferenceConfig {
+    pub profile: Option<String>,
+}
+
+impl ConferenceConfig {
+    fn is_empty(&self) -> bool {
+        self.profile.is_none()
+    }
+}
+
+/// Load conference preferences without requiring connection settings.
+pub fn load_conference_config(path: &Path) -> ConferenceConfig {
+    #[derive(Deserialize)]
+    struct Config {
+        #[serde(default)]
+        conference: ConferenceConfig,
+    }
+
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<Config>(&text).ok())
+        .map(|config| config.conference)
+        .unwrap_or_default()
 }
 
 /// Local interface preferences from `[ui]` in `senate.toml`.
@@ -935,6 +964,7 @@ impl BridgeConfig {
             free_after_days: default_free_after_days(),
             hosted_session_limit: None,
             worktrees: None,
+            conference: ConferenceConfig::default(),
             pause_on_shutdown: false,
             resume_on_start: false,
             branch_prefix: default_branch_prefix(),
@@ -1148,6 +1178,26 @@ impl AgyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conference_profile_loads_with_or_without_connection_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senate.toml");
+        assert_eq!(load_conference_config(&path), ConferenceConfig::default());
+        std::fs::write(&path, "[conference]\nprofile = 'sol'\n").unwrap();
+        assert_eq!(
+            load_conference_config(&path).profile.as_deref(),
+            Some("sol")
+        );
+        std::fs::write(&path, "person = 'alice'\n[conference]\nprofile = 'sol'\n").unwrap();
+        let config = BridgeConfig::load_unchecked(&path).unwrap();
+        assert_eq!(config.conference, load_conference_config(&path));
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(
+            toml::from_str::<BridgeConfig>(&encoded).unwrap().conference,
+            config.conference
+        );
+    }
 
     #[test]
     fn secretary_peek_is_optional_and_off_by_default() {

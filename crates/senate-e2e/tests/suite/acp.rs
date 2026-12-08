@@ -624,3 +624,99 @@ async fn live_a_real_acp_agent_answers_asks_and_is_approved_remotely() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanimous_conference_approval_stops_only_the_hosted_ephemeral_delegate() {
+    use senate_bridge::client::ApiClient;
+    use senate_core::Locator;
+    use senate_core::conference::{
+        ConferenceRsvpAction, ConferenceSeatInput, ConferenceState, CreateConferenceRequest,
+        SignoffRequest, Stance,
+    };
+
+    let bench = bench().await;
+    let delegate = bench.spawn("delegate", fake_launch(&[])).await;
+    let continuing = bench.spawn("continuing", fake_launch(&[])).await;
+    let chair = bench.spawn("standing", fake_launch(&[])).await;
+    bench
+        .world
+        .hub()
+        .set_chair(&committee(), chair.senator.clone())
+        .await
+        .unwrap();
+    let api = ApiClient::new(&bench.world.server_url(), "tok-alice").unwrap();
+
+    let enduring_seat = Locator::on(committee(), Address::senator(&continuing.senator));
+    let chair_seat = Locator::on(committee(), Address::Chair);
+    let room = api
+        .convene_conference(&CreateConferenceRequest {
+            profile: None,
+            review: senate_core::conference::ConferenceReview {
+                origin: Some(committee()),
+                ..Default::default()
+            },
+            topic: "Hosted delegate lifecycle".into(),
+            seats: vec![
+                ConferenceSeatInput {
+                    target: chair_seat.clone(),
+                },
+                ConferenceSeatInput {
+                    target: enduring_seat.clone(),
+                },
+            ],
+            linked_threads: vec![],
+            from: None,
+        })
+        .await
+        .unwrap();
+    let id = &room.id;
+    for (target, participant, ephemeral) in [
+        (chair_seat, &delegate, true),
+        (enduring_seat, &continuing, false),
+    ] {
+        api.rsvp_conference(
+            id,
+            &ConferenceRsvpAction::Delegate {
+                target: Some(target),
+                senator: Address::senator(&participant.senator),
+                delegated_by: None,
+                brief: Some("Review the lifecycle change".into()),
+                ephemeral,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let sign = |seat: &SpawnReply, stance, note: &str| {
+        let request = SignoffRequest {
+            from: Some(Address::senator(&seat.senator)),
+            target: None,
+            stance,
+            note: Some(note.to_owned()),
+        };
+        let api = &api;
+        async move { api.signoff_conference(id, &request).await.unwrap() }
+    };
+    sign(&delegate, Stance::Approve, "Cleanup is scoped").await;
+    let pending = sign(&continuing, Stance::Concern, "Verify surviving sessions").await;
+    assert_eq!(pending.state, ConferenceState::InSession);
+    assert!(pending.needs_attention);
+    assert!(bench.attach_info("delegate").await.tty.is_some());
+    let closed = sign(&continuing, Stance::Approve, "Lifecycle approved").await;
+    assert_eq!(closed.state, ConferenceState::Adjourned);
+    assert!(closed.decision_record.is_some());
+
+    eventually_async("the ephemeral delegate's terminal to stop", || async {
+        let attached = bench.attach_info("delegate").await;
+        (attached.tty.is_none() && attached.session_id == delegate.session_id).then_some(())
+    })
+    .await;
+    assert!(bench.attach_info("continuing").await.tty.is_some());
+    assert!(bench.attach_info("standing").await.tty.is_some());
+    bench
+        .wait_timeline(
+            &chair.session_id,
+            &["Conference adjourned", "Lifecycle approved"],
+        )
+        .await;
+}

@@ -727,6 +727,7 @@ impl Shared {
         seats: Vec<senate_core::ConferenceSeatInput>,
         linked_threads: Vec<senate_core::LinkedThread>,
         mut review: senate_core::conference::ConferenceReview,
+        profile: Option<String>,
     ) -> Result<senate_core::ConferenceSummary, IpcError> {
         let from = self.conference_actor(selector)?;
         if selector != &SessionSelector::default()
@@ -743,6 +744,7 @@ impl Shared {
         let summary = self
             .api
             .convene_conference(&senate_core::CreateConferenceRequest {
+                profile: profile.or_else(|| self.config.conference.profile.clone()),
                 review,
                 topic,
                 seats,

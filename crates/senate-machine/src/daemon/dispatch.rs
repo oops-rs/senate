@@ -351,6 +351,7 @@ impl Shared {
             }
             Request::Conference(conference) => match conference {
                 ipc::ConferenceRequest::Convene {
+                    profile,
                     review,
                     session,
                     topic,
@@ -358,7 +359,7 @@ impl Shared {
                     linked_threads,
                 } => wrap(
                     on_heap(|| {
-                        self.on_conference_convene(&session, topic, seats, linked_threads, review)
+                        self.on_conference_convene(&session, topic, seats, linked_threads, review, profile)
                     })
                     .await,
                 ),
