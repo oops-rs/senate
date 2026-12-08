@@ -1814,6 +1814,18 @@ impl Viewer {
 
     fn paint_footer(&self, frame: &mut Frame, status_row: u16, cols: u16, status: &str) {
         let width = usize::from(cols);
+        if (self.notice.is_some() || self.attach_failure.is_some())
+            && !self.help
+            && self.finder.is_none()
+            && self.prompt.is_none()
+        {
+            let out = frame.region(status_row, 0);
+            out.push_str("\x1b[0;7m");
+            erase(out, cols);
+            out.push_str(&fit_with(status, width, self.widths));
+            out.push_str("\x1b[0m");
+            return;
+        }
         let focused = self.tiles.get(self.focus).map(|tile| &tile.session);
         let mut badge =
             self.secretary

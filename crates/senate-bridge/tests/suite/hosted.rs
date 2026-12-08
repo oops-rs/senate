@@ -3890,19 +3890,19 @@ async fn watch_stop_restore_attach_returns_to_the_same_session() {
         input.write_all(b"jx").await.unwrap();
         wait_terminal_output(&mut output, b"Stop refund-v2::reviewer?").await;
         input.write_all(b"n").await.unwrap();
-        wait_terminal_output(&mut output, b"b sidebar").await;
+        wait_terminal_output(&mut output, b"[?]help").await;
         input.write_all(b"x").await.unwrap();
         wait_terminal_output(&mut output, b"Stop refund-v2::reviewer?").await;
         input.write_all(b"y").await.unwrap();
         wait_terminal_output(&mut output, b"Stopped").await;
-        input.write_all(b"\r").await.unwrap();
+        input.write_all(b"o").await.unwrap();
         wait_terminal_output(&mut output, b"\x1b[c").await;
         input.write_all(b"\x1b[?62;22c").await.unwrap();
         wait_terminal_output(&mut output, b"resized to 30 120").await;
         input.write_all(b"watch-restored\rpaint\r").await.unwrap();
         wait_terminal_output(&mut output, b"fixture TUI").await;
         input.write_all(b"\x1d").await.unwrap();
-        wait_terminal_output(&mut output, b"b sidebar").await;
+        wait_terminal_output(&mut output, b"[?]help").await;
         input.write_all(b"q").await.unwrap();
         assert!(
             tokio::time::timeout(TIMEOUT, child.wait())
@@ -3937,13 +3937,13 @@ async fn watch_all_shows_every_session_and_enter_attaches_to_one() {
             && screen.contains("refund-v2::south · claude")
             && screen.matches("painted before anyone looked").count() == 2
             && screen.matches("resized to 28 43").count() == 2
-            && screen.contains("2 sessions")
+            && screen.contains("[?]help")
     })
     .await;
 
     // Typing in the grid reaches no session; the arrow moves to `south`,
-    // and Enter attaches there.
-    input.write_all(b"zu\t\x1b[C\r").await.unwrap();
+    // and `o` attaches there directly from Chat view.
+    input.write_all(b"zu\t\x1b[Co").await.unwrap();
     tokio::time::timeout(TIMEOUT, async {
         // A normal attach: it asks this terminal for its colours first.
         wait_terminal_output(&mut output, b"\x1b[c").await;
@@ -3954,7 +3954,7 @@ async fn watch_all_shows_every_session_and_enter_attaches_to_one() {
         wait_terminal_output(&mut output, b"fixture TUI").await;
         // Detaching comes back to the grid.
         input.write_all(b"\x1d").await.unwrap();
-        wait_terminal_output(&mut output, b"2 sessions").await;
+        wait_terminal_output(&mut output, b"[?]help").await;
     })
     .await
     .expect("attached from the grid, and back");

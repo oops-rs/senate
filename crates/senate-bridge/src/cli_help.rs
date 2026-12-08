@@ -83,6 +83,14 @@ pub(super) fn parse(terminal: Option<Terminal>) -> Cli {
         super::cli_legacy::point(&old, &new);
         args = renamed;
     }
+    if let Some(unknown) = unknown_subcommand_help(&command, &args) {
+        command
+            .error(
+                ErrorKind::InvalidSubcommand,
+                format!("unrecognized subcommand '{unknown}'"),
+            )
+            .exit();
+    }
     let parsed = command
         .try_get_matches_from_mut(args)
         .and_then(|mut matches| {
@@ -97,6 +105,30 @@ pub(super) fn parse(terminal: Option<Terminal>) -> Cli {
         }
         (Err(error), _) => error.exit(),
     }
+}
+
+fn unknown_subcommand_help(command: &Command, args: &[std::ffi::OsString]) -> Option<String> {
+    let mut iter = args.iter().skip(1).peekable();
+    while let Some(arg) = iter.peek() {
+        let text = arg.to_str()?;
+        if matches!(text, "-v" | "--verbose") {
+            iter.next();
+            continue;
+        }
+        break;
+    }
+    let first = iter.next()?.to_str()?;
+    if first.starts_with('-') || first == "help" {
+        return None;
+    }
+    let has_help = iter.any(|arg| matches!(arg.to_str(), Some("-h" | "--help")));
+    if !has_help {
+        return None;
+    }
+    let known = command
+        .get_subcommands()
+        .any(|sub| sub.get_name() == first || sub.get_all_aliases().any(|alias| alias == first));
+    (!known).then(|| first.to_owned())
 }
 
 fn command(terminal: Option<Terminal>) -> Command {

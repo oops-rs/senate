@@ -2067,7 +2067,7 @@ async fn watch_surfaces_the_daemons_refusal_without_deciding_the_focused_approva
     let mut watch = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
     super::hosted::wait_for_screen(&mut output, 30, 120, |screen| {
-        screen.contains("!") && screen.contains("b sidebar")
+        screen.contains("!") && screen.contains("[?]help")
     })
     .await;
     input.write_all(b"ja").await.unwrap();
