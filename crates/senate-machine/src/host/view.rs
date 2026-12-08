@@ -753,7 +753,23 @@ fn paint_tile(
         let _ = write!(&mut badge, "↑{} ", timeline.scroll_from_bottom);
     }
     let dim = tile.session.state.dim() || (timeline.is_none() && state.note.is_some()) || behind;
-    let out = frame.region(area.row, area.col);
+    let top_rule = area.row > 0 && area.rows >= 3;
+    let header_row = if top_rule {
+        let sep = frame.region(area.row, area.col);
+        sep.push_str("\x1b[0;2m");
+        let rule_w = widths.of("─").max(1);
+        let repeat = usize::from(area.cols) / rule_w;
+        sep.push_str(&"─".repeat(repeat));
+        let remainder = usize::from(area.cols).saturating_sub(repeat * rule_w);
+        if remainder > 0 {
+            erase(sep, u16::try_from(remainder).unwrap_or(0));
+        }
+        sep.push_str("\x1b[0m");
+        area.row + 1
+    } else {
+        area.row
+    };
+    let out = frame.region(header_row, area.col);
     let style = match (focused, dim) {
         (true, _) => "\x1b[0;1;7m",
         (false, true) => "\x1b[0;2;4m",
@@ -803,8 +819,8 @@ fn paint_tile(
     }
     out.push_str("\x1b[0m");
     let body = Rect {
-        row: area.row + 1,
-        rows: area.rows.saturating_sub(1),
+        row: header_row + 1,
+        rows: area.rows.saturating_sub(1 + u16::from(top_rule)),
         // A blank column keeps this tile's text apart from the next one's.
         cols: area.cols.saturating_sub(u16::from(gutter)).max(1),
         ..area
@@ -2500,11 +2516,11 @@ mod tests {
             ..full_grid()
         };
         // 30 x 120: 2x2 grid with 3 tiles -> alpha & beta share row 0 (60 cols each,
-        // body 59), gamma spans the full second row (120 cols, body 119).
+        // body 59), gamma spans the full second row (120 cols, body 119, minus 1-row top rule).
         let painted = viewer.paint(30, 120);
         assert_eq!(asked(&viewer.tiles[0]), Some((13, 59)));
         assert_eq!(asked(&viewer.tiles[1]), Some((13, 59)));
-        assert_eq!(asked(&viewer.tiles[2]), Some((14, 119)));
+        assert_eq!(asked(&viewer.tiles[2]), Some((13, 119)));
 
         // Rendered terminal preserves stable order: alpha left, beta right, gamma full row 1.
         let terminal = shows(30, 120, &painted);
@@ -2512,36 +2528,38 @@ mod tests {
         assert!(lines[0].starts_with("▶ alpha"), "{:?}", lines[0]);
         let right_header: String = lines[0].chars().skip(60).collect();
         assert!(right_header.starts_with("  beta"), "{:?}", right_header);
-        assert!(lines[14].starts_with("  gamma"), "{:?}", lines[14]);
+        assert!(lines[14].starts_with('─'), "{:?}", lines[14]);
+        assert!(lines[15].starts_with("  gamma"), "{:?}", lines[15]);
         // Gamma's header underline spans past column 60 into the second half.
-        assert!(terminal.screen().cell(14, 90).unwrap().underline());
+        assert!(terminal.screen().cell(15, 90).unwrap().underline());
 
         // Resizing narrower to 31 x 70 forces 1 column (MIN_TILE_COLS = 40)
-        // and fits 3 rows (MIN_TILE_ROWS = 10): each tile gets full 70-col width (body 69).
+        // and fits 3 rows (MIN_TILE_ROWS = 10): each tile gets full 70-col width (body 69),
+        // with rows 1 and 2 reserving 1 row for their top separator rule.
         viewer.paint(31, 70);
         assert_eq!(asked(&viewer.tiles[0]), Some((9, 69)));
-        assert_eq!(asked(&viewer.tiles[1]), Some((9, 69)));
-        assert_eq!(asked(&viewer.tiles[2]), Some((9, 69)));
+        assert_eq!(asked(&viewer.tiles[1]), Some((8, 69)));
+        assert_eq!(asked(&viewer.tiles[2]), Some((8, 69)));
 
         // Resizing to 30 x 70 keeps MIN_TILE_ROWS (29 / 10 = 2 down, paged 1x2).
         assert_eq!(grid(3, 30, 70), (1, 2));
         viewer.paint(30, 70);
         assert_eq!(asked(&viewer.tiles[0]), Some((13, 69)));
-        assert_eq!(asked(&viewer.tiles[1]), Some((14, 69)));
+        assert_eq!(asked(&viewer.tiles[1]), Some((13, 69)));
 
         // Resizing back wider to 25 x 100 restores 2-col layout with gamma spanning 100 cols.
         viewer.paint(25, 100);
         assert_eq!(asked(&viewer.tiles[0]), Some((11, 49)));
         assert_eq!(asked(&viewer.tiles[1]), Some((11, 49)));
-        assert_eq!(asked(&viewer.tiles[2]), Some((11, 99)));
+        assert_eq!(asked(&viewer.tiles[2]), Some((10, 99)));
 
         // Adding a fourth session turns row 1 into a full 2-column row cleanly.
         viewer.tiles.push(tile("delta", "screen delta", false));
         viewer.paint(25, 100);
         assert_eq!(asked(&viewer.tiles[0]), Some((11, 49)));
         assert_eq!(asked(&viewer.tiles[1]), Some((11, 49)));
-        assert_eq!(asked(&viewer.tiles[2]), Some((11, 49)));
-        assert_eq!(asked(&viewer.tiles[3]), Some((11, 49)));
+        assert_eq!(asked(&viewer.tiles[2]), Some((10, 49)));
+        assert_eq!(asked(&viewer.tiles[3]), Some((10, 49)));
     }
 
     #[test]
@@ -2694,9 +2712,10 @@ mod tests {
         );
         assert!(lines[1].starts_with("screen of a"), "{:?}", lines[1]);
         assert!(lines[1].contains("screen of b"), "{:?}", lines[1]);
-        assert!(lines[10].starts_with("  c · refund-v2"), "{:?}", lines[10]);
-        assert!(lines[11].starts_with("screen of c"));
-        assert!(lines[11].contains("screen of d"));
+        assert!(lines[10].starts_with('─'), "{:?}", lines[10]);
+        assert!(lines[11].starts_with("  c · refund-v2"), "{:?}", lines[11]);
+        assert!(lines[12].starts_with("screen of c"));
+        assert!(lines[12].contains("screen of d"));
         assert!(
             !lines.iter().any(|l| l.contains("screen of e")),
             "on the next page"
