@@ -1728,7 +1728,7 @@ fn configure_runtime_command<C: HostCommand>(
             .env_remove(HOSTED_CLAUDE_ENV)
             .env_remove(HOSTED_AGY_ENV),
     };
-    Ok(command
+    let command = command
         .current_dir(cwd)
         .env("TERM", "xterm-256color")
         // The daemon's own environment has no terminal in it (launchd gives
@@ -1746,7 +1746,24 @@ fn configure_runtime_command<C: HostCommand>(
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove(crate::agent::AGENT_ENV)
         .env_remove(crate::companion::ENV_COMPANION)
-        .env_remove(crate::companion::ENV_SESSION))
+        .env_remove(crate::companion::ENV_SESSION);
+    Ok(ensure_utf8_locale(command))
+}
+
+/// Under macOS `launchd` (and minimal service managers), `LANG` / `LC_CTYPE`
+/// are unset, leaving hosted TUIs in the `C` locale where macOS `pbcopy`
+/// decodes UTF-8 as MacRoman. Default to UTF-8 when no locale var is set.
+fn ensure_utf8_locale<C: HostCommand>(mut command: C) -> C {
+    #[cfg(unix)]
+    {
+        let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+        if !has_locale {
+            command = command.env("LANG", "en_US.UTF-8").env("LC_CTYPE", "UTF-8");
+        }
+    }
+    command
 }
 
 #[cfg(unix)]

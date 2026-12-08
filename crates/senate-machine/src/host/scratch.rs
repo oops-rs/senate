@@ -372,14 +372,21 @@ pub async fn run(paths: &Paths, id: &EventId, program: &Program<'_>) -> anyhow::
     let scheme = emulation::system_scheme().await;
     // The opener's environment as it is, less the two names that would say
     // this program is a hosted session's own TUI.
-    let mut child = pty_process::Command::new(first)
+    let mut cmd = pty_process::Command::new(first)
         .args(rest)
         .current_dir(program.cwd)
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env_remove(HOSTED_CLAUDE_ENV)
         .env_remove(HOSTED_AGY_ENV)
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    if !has_locale {
+        cmd = cmd.env("LANG", "en_US.UTF-8").env("LC_CTYPE", "UTF-8");
+    }
+    let mut child = cmd
         .spawn(pts)
         .with_context(|| format!("start {}", Path::new(first).display()))?;
     let pid = child

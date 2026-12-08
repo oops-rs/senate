@@ -252,6 +252,10 @@ pub fn launchd_plist(spec: &Spec, senated: &Path) -> String {
     if let Some(home) = spec.home_override() {
         env.push(("SENATE_HOME", text(home)));
     }
+    // launchd runs with the C/POSIX locale unless told otherwise, which makes
+    // macOS `pbcopy` decode UTF-8 clipboard writes from hosted TUIs as MacRoman.
+    env.push(("LANG", "en_US.UTF-8".into()));
+    env.push(("LC_CTYPE", "UTF-8".into()));
     if !env.is_empty() {
         out.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
         for (key, value) in env {
@@ -1965,6 +1969,13 @@ mod tests {
   <string>/Users/alice/.senate/senated.log</string>
   <key>StandardErrorPath</key>
   <string>/Users/alice/.senate/senated.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+    <key>LC_CTYPE</key>
+    <string>UTF-8</string>
+  </dict>
 </dict>
 </plist>
 "#
@@ -2301,7 +2312,11 @@ mod tests {
         assert!(unit.contains("Environment=\"SENATE_HOME=/srv/sen\"\n"));
 
         let none = spec(Platform::Macos, "/Users/alice", "/Users/alice/.senate");
-        assert!(!launchd_plist(&none, Path::new("/x/senated")).contains("EnvironmentVariables"));
+        let none_plist = launchd_plist(&none, Path::new("/x/senated"));
+        assert!(!none_plist.contains("<key>PATH</key>"));
+        assert!(!none_plist.contains("SENATE_HOME"));
+        assert!(none_plist.contains("<key>LANG</key>\n    <string>en_US.UTF-8</string>"));
+        assert!(none_plist.contains("<key>LC_CTYPE</key>\n    <string>UTF-8</string>"));
     }
 
     #[test]

@@ -131,7 +131,8 @@ pub(super) fn may_be_choice(rows: &[String]) -> bool {
     })
 }
 
-/// A modal can also end with a standalone dismissal hint inside a box.
+/// A modal can also end with a standalone dismissal hint inside a box,
+/// or an authentication/login-expiry banner asking the person to `/login`.
 pub(super) fn looks_like_prompt(rows: &[String]) -> bool {
     let footer = rows
         .iter()
@@ -142,6 +143,24 @@ pub(super) fn looks_like_prompt(rows: &[String]) -> bool {
         text.eq_ignore_ascii_case("esc to dismiss")
             || text.eq_ignore_ascii_case("press esc to dismiss")
     }) || looks_like_choice(rows)
+        || looks_like_auth_prompt(rows)
+}
+
+/// Whether the bottom of a quiet hosted screen shows a login/auth-expiry
+/// prompt (e.g. Claude Code's `Login reached its time limit · Please run /login`).
+pub(crate) fn looks_like_auth_prompt(rows: &[String]) -> bool {
+    let end = rows
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .map_or(0, |last| last + 1);
+    let start = end.saturating_sub(BOTTOM_ROWS);
+    rows[start..end].iter().any(|row| {
+        let lower = row.to_ascii_lowercase();
+        lower.contains("please run /login")
+            || lower.contains("login reached its time limit")
+            || lower.contains("oauth token has expired")
+            || lower.contains("run /login to authenticate")
+    })
 }
 
 /// The options of the choice menu at the bottom of the screen, numbered in
@@ -510,5 +529,23 @@ mod tests {
             () = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn login_timeout_banner_is_detected_as_a_prompt() {
+        let rows = vec![
+            "Working on request #1031".to_owned(),
+            "∷ Login reached its time limit · Please run /login".to_owned(),
+            "".to_owned(),
+        ];
+        assert!(looks_like_auth_prompt(&rows));
+        assert!(looks_like_prompt(&rows));
+
+        let expired = vec!["Error: OAuth token has expired".to_owned()];
+        assert!(looks_like_prompt(&expired));
+
+        let normal = vec!["Updated the login handler in auth.rs".to_owned()];
+        assert!(!looks_like_auth_prompt(&normal));
+        assert!(!looks_like_prompt(&normal));
     }
 }
