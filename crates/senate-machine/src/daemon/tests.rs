@@ -91,6 +91,51 @@ fn the_brief_context_fits_its_bound_or_is_left_out() {
 }
 
 #[test]
+fn the_startup_brief_injects_copied_chair_decisions_only_once() {
+    use senate_core::{CheckpointFiles, CheckpointPayload, CheckpointTrigger};
+
+    let committee = CommitteeId::new("senate").unwrap();
+    let release = "- v0.16.x released on main";
+    let events: Vec<_> = [
+        ("reviewer", "- Keep the release gate"),
+        ("agy-first", release),
+        ("agy-second", release),
+        ("agy-third", release),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, (agent, decisions))| {
+        let payload = CheckpointPayload {
+            branch: "main".into(),
+            commit: "a".repeat(40),
+            pushed: true,
+            remote_url: None,
+            files: CheckpointFiles {
+                decisions: Some(format!("# Decisions\n{decisions}")),
+                ..CheckpointFiles::default()
+            },
+            session_transcript: false,
+            trigger: CheckpointTrigger::Handoff,
+        };
+        NewEvent::new(
+            committee.clone(),
+            Kind::Checkpoint,
+            format!("senator::{agent}").parse().unwrap(),
+            "progress",
+        )
+        .with_meta(CheckpointPayload::META_KEY, payload.value())
+        .into_event(Seq((idx + 1) as u64), chrono::Utc::now())
+    })
+    .collect();
+    let brief = Brief::from_events(committee, &events);
+    for locale in Locale::ALL {
+        let text = brief_context(&brief, 6_000, locale).unwrap();
+        assert_eq!(text.matches(release).count(), 1, "{text}");
+        assert!(text.contains("Keep the release gate"), "{text}");
+    }
+}
+
+#[test]
 fn the_orientation_names_the_agent_and_the_senate() {
     // The Senate is named by its path (no presider, no nesting): before
     // `/v1/me` has answered it is "this Senate".

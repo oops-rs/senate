@@ -114,7 +114,7 @@ impl Engine {
             .committees
             .get(committee)
             .and_then(|s| s.brief.as_ref())
-            .map(|b| b.brief().checkpoints)
+            .map(|b| b.latest_checkpoints().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
         let mut agents: Vec<SenatorName> = presence.iter().map(|p| p.agent.clone()).collect();
         if all {

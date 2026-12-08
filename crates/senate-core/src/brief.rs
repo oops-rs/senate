@@ -15,7 +15,7 @@
 //! and ages are in that language; what people and agents wrote is quoted as
 //! they wrote it; addresses are bracketed mentions and `seq` is `seq`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
@@ -58,8 +58,8 @@ pub fn handed_to(event: &Event) -> Option<SenatorName> {
 
 /// Characters of an open question's body kept in the brief.
 pub const QUESTION_CHARS: usize = 200;
-/// Agents whose DECISIONS notes the brief shows while no decision is
-/// recorded: those with the latest checkpoints.
+/// Maximum number of distinct DECISIONS excerpts shown before a decision
+/// is recorded.
 pub const MAX_DECISION_NOTES: usize = 3;
 /// Characters of each agent's DECISIONS notes kept in the brief.
 pub const DECISION_NOTE_CHARS: usize = 800;
@@ -79,9 +79,9 @@ pub struct Brief {
     #[serde(default)]
     pub decisions: Vec<BriefDecision>,
     /// While no decision is recorded: what agents wrote down as decided in
-    /// their latest checkpoints (their `DECISIONS.md`), newest first, at
-    /// most [`MAX_DECISION_NOTES`]. An agent's own record, confirmed by no
-    /// one; empty once the log holds a decision.
+    /// their latest checkpoints (their `DECISIONS.md`), newest first, with
+    /// repeated text omitted. At most [`MAX_DECISION_NOTES`]. An agent's own
+    /// record, confirmed by no one; empty once the log holds a decision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_notes: Vec<BriefDecisionNotes>,
     /// Question roots with no answer yet, oldest first, the latest
@@ -91,8 +91,8 @@ pub struct Brief {
     /// Groups bound to the committee, in the order they were bound.
     #[serde(default)]
     pub groups: Vec<BriefGroup>,
-    /// The latest checkpoint of each agent, oldest first. One person's
-    /// agents each have their own.
+    /// The latest checkpoint of each agent still seated, oldest first.
+    /// One person's agents each have their own.
     #[serde(default)]
     pub checkpoints: Vec<BriefCheckpoint>,
     /// Each agent's presence, by path. Folded from the server's `presence`
@@ -213,8 +213,8 @@ pub struct BriefBuilder {
     archived: BTreeMap<Seq, BriefQuestion>,
     groups: Vec<BriefGroup>,
     checkpoints: HashMap<SenatorName, BriefCheckpoint>,
-    /// The DECISIONS notes of each agent's latest checkpoint, when it has
-    /// any.
+    /// Uncut DECISIONS notes of each agent's latest checkpoint, so a copy
+    /// of an earlier note cannot crowd out new text before deduplication.
     decision_notes: HashMap<SenatorName, BriefDecisionNotes>,
     presence: PresenceBoard,
     duties: DutyFold,
@@ -356,7 +356,7 @@ impl BriefBuilder {
                                 seq: event.seq,
                                 ts: event.ts,
                                 agent: agent.clone(),
-                                notes: cut(notes, DECISION_NOTE_CHARS),
+                                notes: notes.to_owned(),
                             },
                         ),
                         None => self.decision_notes.remove(agent),
@@ -411,10 +411,79 @@ impl BriefBuilder {
         &self.memory
     }
 
+    /// The last checkpoint of each agent, including those since unseated.
+    pub fn latest_checkpoints(&self) -> impl Iterator<Item = &BriefCheckpoint> {
+        self.checkpoints.values()
+    }
+
+    fn decision_excerpts(&self) -> Vec<BriefDecisionNotes> {
+        let mut candidates: Vec<_> = self
+            .decision_notes
+            .values()
+            .filter(|n| !self.is_unseated(&n.agent))
+            .collect();
+        candidates.sort_by_key(|n| std::cmp::Reverse(n.seq));
+
+        let mut excerpts = Vec::new();
+        let mut seen = HashSet::new();
+        for candidate in candidates {
+            let lines: Vec<_> = candidate
+                .notes
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            let mut excerpt = String::new();
+            let mut shown = Vec::new();
+            let mut has_content = false;
+            let mut skipped_content = false;
+            // Compare each line with its indented continuation. Two list
+            // items may share a sub-bullet and still describe different decisions.
+            for block in lines.chunk_by(|_, next| next.starts_with([' ', '\t'])) {
+                let text = block.join("\n");
+                let key = one_line(&text);
+                let heading =
+                    block[0].starts_with('#') && block[0].trim_start_matches('#').starts_with(' ');
+                let content = !heading || block.len() > 1;
+                if seen.contains(&key) {
+                    skipped_content |= content;
+                    continue;
+                }
+                if !excerpt.is_empty() {
+                    excerpt.push('\n');
+                }
+                excerpt.push_str(&text);
+                shown.push(key);
+                has_content |= content;
+                if excerpt.chars().count() >= DECISION_NOTE_CHARS {
+                    break;
+                }
+            }
+            // A differently titled copy should not use a slot for its title
+            // alone. A note originally written as a heading can still count.
+            if !excerpt.is_empty() && (has_content || !skipped_content) {
+                seen.extend(shown);
+                excerpts.push(BriefDecisionNotes {
+                    seq: candidate.seq,
+                    ts: candidate.ts,
+                    agent: candidate.agent.clone(),
+                    notes: cut(&excerpt, DECISION_NOTE_CHARS),
+                });
+                if excerpts.len() == MAX_DECISION_NOTES {
+                    break;
+                }
+            }
+        }
+        excerpts
+    }
+
     pub fn brief(&self) -> Brief {
         let decisions = last_n(self.decisions.values(), MAX_DECISIONS);
         let open_questions = last_n(self.open.values(), MAX_OPEN_QUESTIONS);
-        let mut checkpoints: Vec<BriefCheckpoint> = self.checkpoints.values().cloned().collect();
+        let mut checkpoints: Vec<_> = self
+            .latest_checkpoints()
+            .filter(|c| !self.is_unseated(&c.agent))
+            .cloned()
+            .collect();
         checkpoints.sort_by_key(|c| c.seq);
         let mut participants: Vec<BriefParticipant> = self
             .participants
@@ -428,13 +497,11 @@ impl BriefBuilder {
         participants.sort_by_key(|p| std::cmp::Reverse(p.last_seq));
         // A recorded decision is the committee's; until there is one, what
         // its agents noted as decided is the nearest thing to read.
-        let mut decision_notes: Vec<BriefDecisionNotes> = if decisions.is_empty() {
-            self.decision_notes.values().cloned().collect()
+        let decision_notes = if decisions.is_empty() {
+            self.decision_excerpts()
         } else {
             Vec::new()
         };
-        decision_notes.sort_by_key(|n| std::cmp::Reverse(n.seq));
-        decision_notes.truncate(MAX_DECISION_NOTES);
         Brief {
             committee: self.committee.clone(),
             head: self.head,
@@ -646,7 +713,13 @@ impl Brief {
             "\n## {}\n\n",
             locale.pick("最近检查点", "Latest checkpoints")
         );
-        for c in &self.checkpoints {
+        let summaries: Vec<_> = self.checkpoints.iter().map(|c| one_line(&c.body)).collect();
+        let latest: HashMap<_, _> = summaries
+            .iter()
+            .zip(&self.checkpoints)
+            .map(|(summary, c)| (summary, c.seq))
+            .collect();
+        for (c, summary) in self.checkpoints.iter().zip(&summaries) {
             let at = match (&c.branch, &c.commit) {
                 (Some(branch), Some(commit)) => {
                     let pushed = match c.pushed {
@@ -663,16 +736,18 @@ impl Brief {
                     .map(|r| format!(" · {r}"))
                     .unwrap_or_default(),
             };
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "- {} {}{at} · {} · seq {}{}{}",
+                "- {} {}{at} · {} · seq {}",
                 Address::senator(&c.agent).in_text(),
                 locale.pick("最近检查点", "latest checkpoint"),
                 age(now, c.ts, locale),
-                c.seq,
-                colon(locale),
-                one_line(&c.body)
+                c.seq
             );
+            if !summary.is_empty() && latest.get(summary) == Some(&c.seq) {
+                let _ = write!(out, "{}{summary}", colon(locale));
+            }
+            out.push('\n');
         }
         out
     }
@@ -1306,6 +1381,129 @@ mod tests {
                 ("claude".to_string(), "three")
             ]
         );
+    }
+
+    fn checkpoint_with_decisions(agent: &str, body: &str, decisions: &str) -> NewEvent {
+        let mut payload = checkpoint_payload();
+        payload.files.decisions = Some(decisions.into());
+        ev(Kind::Checkpoint, agent, body).with_meta(meta::CHECKPOINT, payload.value())
+    }
+
+    #[test]
+    fn the_brief_counts_copied_chair_decisions_once_before_applying_the_limit() {
+        let mut log = Log(Vec::new());
+        log.push(checkpoint_with_decisions(
+            "senator::reviewer",
+            "Integration review is in progress",
+            "# Decisions\n- Keep the existing release gate",
+        ));
+        let released = "- v0.16.0 / v0.16.1 / v0.16.2 released on main";
+        for agent in ["agy-first", "agy-second", "agy-third"] {
+            log.push(
+                ev(Kind::Note, "committee", "chair handover").with_meta(
+                    meta::CHAIR,
+                    crate::chair::ChairPayload {
+                        senator: agent.parse().unwrap(),
+                    }
+                    .value(),
+                ),
+            );
+            log.push(checkpoint_with_decisions(
+                &format!("senator::{agent}"),
+                "Release handover",
+                &format!("# Decisions from {agent}\n{released}\n  - Verified release tags"),
+            ));
+        }
+
+        let brief = Brief::from_events(c(), &log.0);
+        assert_eq!(
+            brief
+                .decision_notes
+                .iter()
+                .map(|n| n.seq)
+                .collect::<Vec<_>>(),
+            [Seq(7), Seq(1)]
+        );
+        for locale in Locale::ALL {
+            let md = brief.to_markdown(locale, DEFAULT_MARKDOWN_CHARS);
+            assert_eq!(md.matches(released).count(), 1, "{md}");
+            assert_eq!(md.matches("Release handover").count(), 1, "{md}");
+            assert!(md.contains("Keep the existing release gate"), "{md}");
+            assert!(md.contains("Integration review is in progress"), "{md}");
+        }
+    }
+
+    #[test]
+    fn copied_blocks_leave_distinct_decisions_in_the_older_note() {
+        let mut log = Log(Vec::new());
+        let inherited = format!("- Release history {}", "x".repeat(DECISION_NOTE_CHARS));
+        let unique = "- Keep the audit pending\n  - Verify the signed release";
+        log.push(checkpoint_with_decisions(
+            "senator::heading-only",
+            "progress",
+            "# Review postponed",
+        ));
+        log.push(checkpoint_with_decisions(
+            "senator::earlier",
+            "progress",
+            &format!("# Decisions\n{inherited}\n\n{unique}"),
+        ));
+        log.push(checkpoint_with_decisions(
+            "senator::later",
+            "progress",
+            &format!(
+                "# Decisions\r\n{}  \r\n- Ship the release\r\n  - Verify the signed release",
+                inherited.replace("Release history", "Release  history")
+            ),
+        ));
+
+        let brief = Brief::from_events(c(), &log.0);
+        assert_eq!(brief.decision_notes.len(), 3);
+        assert!(brief.decision_notes[1].notes.ends_with(unique));
+        assert!(!brief.decision_notes[1].notes.contains("Release history"));
+        assert_eq!(brief.decision_notes[2].notes, "# Review postponed");
+    }
+
+    #[test]
+    fn explicitly_unseated_checkpoints_leave_the_brief_and_can_return_on_join() {
+        use crate::committee_seat::{CommitteeSeatAction, CommitteeSeatChange};
+
+        let mut log = Log(Vec::new());
+        let former: SenatorName = "former".parse().unwrap();
+        let change = |action| {
+            CommitteeSeatChange {
+                senator: former.clone(),
+                action,
+                by: "owner".parse().unwrap(),
+            }
+            .event(c(), EventId::new())
+        };
+        log.push(checkpoint_with_decisions(
+            "senator::former",
+            "Previous progress",
+            "- Previous decision",
+        ));
+        log.push(checkpoint_with_decisions(
+            "senator::current",
+            "Current progress",
+            "- Current decision",
+        ));
+        log.push(change(CommitteeSeatAction::Unseat));
+        let mut builder = BriefBuilder::new(c());
+        for event in &log.0 {
+            builder.observe(event);
+        }
+        let brief = builder.brief();
+        assert_eq!(brief.checkpoints.len(), 1);
+        assert_eq!(brief.checkpoints[0].seq, Seq(2));
+        assert_eq!(brief.decision_notes.len(), 1);
+        assert_eq!(brief.decision_notes[0].seq, Seq(2));
+        assert!(builder.latest_checkpoints().any(|c| c.agent == former));
+
+        log.push(change(CommitteeSeatAction::Join));
+        let brief = Brief::from_events(c(), &log.0);
+        assert_eq!(brief.checkpoints.len(), 2);
+        assert_eq!(brief.decision_notes.len(), 2);
     }
 
     #[test]
