@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Utc;
 use senate_core::alias::AliasName;
-use senate_core::{CommitteeId, EventId, Locale, Mention, Seq};
+use senate_core::{Address, CommitteeId, EventId, Locale, Mention, Seq};
 use senate_machine::Paths;
 use senate_machine::approvals::{Approval, Decision};
 use senate_machine::ipc::{
@@ -1677,6 +1677,8 @@ pub struct SecretaryReceipt {
     pub committee: String,
     pub root: u64,
     pub seq: u64,
+    /// When addressed directly to a senator, accept activity from these recipients.
+    pub recipients: Vec<String>,
 }
 
 /// Post through the same person-scoped daemon path as the TUI.
@@ -1692,33 +1694,86 @@ pub async fn send_secretary_prompt(
         });
     }
     core.on_runtime(move |driver| async move {
-        use senate_machine::ipc::{Posted, SayKind};
-
         let secretary: DefaultSecretary = driver.read(&Request::EnsureSecretary).await?;
         let recipient = secretary.senator.as_ref().unwrap_or(&secretary.alias);
-        let posted: Posted = driver
-            .read(&Request::Say {
-                session: SessionSelector::default(),
-                committee: Some(secretary.committee),
-                kind: if thread.is_some() {
-                    SayKind::Note
-                } else {
-                    SayKind::Request
-                },
-                to: vec![senate_core::Address::senator(recipient)],
-                at: None,
-                body,
-                thread: thread.map(Seq),
-                id: Some(EventId::new()),
-            })
-            .await?;
-        Ok(SecretaryReceipt {
-            committee: posted.committee.to_string(),
-            root: posted.thread.or(thread.map(Seq)).unwrap_or(posted.seq).0,
-            seq: posted.seq.0,
-        })
+        post_overlay_prompt(
+            &driver,
+            secretary.committee,
+            Address::senator(recipient),
+            body,
+            thread,
+            false,
+        )
+        .await
     })
     .await
+}
+
+/// Start or continue a quick-composer thread addressed to a specific senator.
+#[uniffi::export]
+pub async fn send_senator_overlay_prompt(
+    core: Arc<AppCore>,
+    committee: String,
+    senator: String,
+    body: String,
+    thread: Option<u64>,
+) -> Result<SecretaryReceipt, CoreError> {
+    let committee = core.committee_id(&committee)?;
+    let recipient = senator
+        .parse()
+        .ok()
+        .filter(|address: &Address| address.as_senator().is_some())
+        .ok_or_else(|| CoreError::Invalid { message: senator })?;
+    if body.trim().is_empty() {
+        return Err(CoreError::Invalid {
+            message: text::empty_reply(core.locale()),
+        });
+    }
+    core.on_runtime(move |driver| async move {
+        post_overlay_prompt(&driver, committee, recipient, body, thread, true).await
+    })
+    .await
+}
+
+async fn post_overlay_prompt(
+    driver: &Driver<ListenerSink>,
+    committee: CommitteeId,
+    recipient: Address,
+    body: String,
+    thread: Option<u64>,
+    direct: bool,
+) -> Result<SecretaryReceipt, Failure> {
+    use senate_machine::ipc::{Posted, SayKind};
+
+    let posted: Posted = driver
+        .read(&Request::Say {
+            session: SessionSelector::default(),
+            committee: Some(committee),
+            kind: if thread.is_some() {
+                SayKind::Note
+            } else {
+                SayKind::Request
+            },
+            to: vec![recipient.clone()],
+            at: None,
+            body,
+            thread: thread.map(Seq),
+            id: Some(EventId::new()),
+        })
+        .await?;
+    let recipients = if !direct {
+        Vec::new()
+    } else if posted.to.is_empty() {
+        vec![recipient.to_string()]
+    } else {
+        posted.to.iter().map(ToString::to_string).collect()
+    };
+    Ok(SecretaryReceipt {
+        committee: posted.committee.to_string(),
+        root: posted.thread.or(thread.map(Seq)).unwrap_or(posted.seq).0,
+        seq: posted.seq.0,
+        recipients,
+    })
 }
 
 /// Activity after one prompt. A provisional answer reports progress while
@@ -1732,9 +1787,18 @@ pub struct SecretaryActivity {
 }
 
 impl SecretaryActivity {
-    fn after(events: &[senate_core::Event], seq: u64) -> Self {
+    fn after(events: &[senate_core::Event], receipt: &SecretaryReceipt) -> Self {
         let mut out = Self::default();
-        for event in events.iter().filter(|event| event.seq.0 > seq) {
+        for event in events.iter().filter(|event| event.seq.0 > receipt.seq) {
+            if !receipt.recipients.is_empty()
+                && !receipt.recipients.contains(&event.from.to_string())
+                && !event
+                    .on_behalf_of
+                    .as_ref()
+                    .is_some_and(|actor| receipt.recipients.contains(&actor.to_string()))
+            {
+                continue;
+            }
             if event.kind == senate_core::Kind::Answer {
                 if senate_core::is_provisional(event) {
                     out.progress = Some(event.body.clone());
@@ -1780,7 +1844,7 @@ pub async fn secretary_activity(
                 mark_seen: false,
             })
             .await?;
-        Ok(SecretaryActivity::after(&thread.events, receipt.seq))
+        Ok(SecretaryActivity::after(&thread.events, &receipt))
     })
     .await
 }

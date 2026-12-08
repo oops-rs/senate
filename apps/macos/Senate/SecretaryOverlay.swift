@@ -1,10 +1,18 @@
 import SenateCore
 import SwiftUI
 
-enum OverlayTarget: Equatable {
-    case secretaryWithContext
-    case secretary
-    case senator(String)
+enum OverlayTarget: Hashable {
+    case secretary(committee: String?)
+    case senator(committee: String, alias: String, senator: String)
+
+    var title: String {
+        switch self {
+        case let .secretary(committee):
+            committee.map { L("secretary.overlay.context", $0) } ?? L("sidebar.secretary")
+        case let .senator(committee, alias, _):
+            "\(alias) · \(committee)"
+        }
+    }
 }
 
 struct SecretaryContext {
@@ -12,118 +20,177 @@ struct SecretaryContext {
     let detail: String
 }
 
-/// Owned by CoreStore so closing the panel or navigating leaves its work running.
+struct OverlayTask: Identifiable {
+    enum Status: Equatable {
+        case idle, sending, waiting, replied, error(String)
+
+        var working: Bool { self == .sending || self == .waiting }
+    }
+
+    let id = UUID()
+    let target: OverlayTarget
+    /// Snapshot used for Secretary prompts even after the person changes page.
+    let context: String?
+    var draft = ""
+    var receipt: SecretaryReceipt?
+    var threadRoot: UInt64? { receipt?.root }
+    var committee: String? { receipt?.committee }
+    var prompt: String?
+    var activity: SecretaryActivity?
+    var status: Status = .idle
+    var unread = false
+}
+
+/// Owned by CoreStore so collapsing the panel or navigating leaves each task running.
 @Observable
 final class SecretaryOverlayState {
     static let livePeekKey = "secretaryLivePeek"
 
-    var expanded = false
-    var draft = ""
-    var senatorDrafts: [String: String] = [:]
-    var senatorPosting: UUID?
-    private(set) var target: OverlayTarget = .secretaryWithContext
-    private(set) var posting = false
-    private(set) var working = false
-    private(set) var unread = false
-    private(set) var activity: SecretaryActivity?
-    private(set) var error: String?
-    private(set) var lastActivity: ContinuousClock.Instant?
-    private var receipt: SecretaryReceipt?
-    @ObservationIgnored private var request: Task<Void, Never>?
+    private(set) var tasks: [OverlayTask] = []
+    private(set) var activeTaskID: UUID?
+    private(set) var expanded = false
+    private var lastSecretaryActivity: ContinuousClock.Instant?
+    @ObservationIgnored private var requests: [UUID: Task<Void, Never>] = [:]
 
-    private var showingSecretary: Bool {
-        if case .senator = target { return false }
-        return true
-    }
+    var activeTask: OverlayTask? { tasks.first { $0.id == activeTaskID } }
+
+    func draft(for id: UUID) -> String { tasks.first { $0.id == id }?.draft ?? "" }
+    var workingCount: Int { tasks.count { $0.status.working } }
+    var unreadCount: Int { tasks.count { $0.unread } }
+    var hasAttention: Bool { workingCount > 0 || unreadCount > 0 }
+    var showsCollapsedPill: Bool { !expanded && hasAttention }
 
     var recentlyActive: Bool {
-        working || lastActivity.map { $0.duration(to: .now) <= .seconds(15) } == true
+        tasks.contains {
+            if case .secretary = $0.target { return $0.status.working }
+            return false
+        } || lastSecretaryActivity.map { $0.duration(to: .now) <= .seconds(15) } == true
     }
 
-    func open() {
+    func expand() {
         expanded = true
-        select(.secretaryWithContext)
+        // A reply advertised by the collapsed pill should be reachable immediately.
+        if let id = tasks.first(where: \.unread)?.id ?? activeTaskID {
+            select(id)
+        }
     }
 
-    func toggle() {
-        if expanded { expanded = false } else { open() }
+    func collapse() { expanded = false }
+
+    @discardableResult
+    func addTask(_ target: OverlayTarget, context: String? = nil) -> UUID {
+        let task = OverlayTask(target: target, context: context)
+        tasks.append(task)
+        expanded = true
+        select(task.id)
+        return task.id
     }
 
-    func select(_ target: OverlayTarget) {
-        self.target = target
-        if expanded && showingSecretary { unread = false }
+    func select(_ id: UUID) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        activeTaskID = id
+        if expanded { tasks[index].unread = false }
     }
 
-    func newThread() {
-        request?.cancel()
-        request = nil
-        receipt = nil
-        draft = ""
-        posting = false
-        working = false
-        unread = false
-        activity = nil
-        error = nil
+    func close(_ id: UUID) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }),
+              !tasks[index].status.working else { return }
+        tasks.remove(at: index)
+        if activeTaskID == id {
+            activeTaskID = nil
+            if !tasks.isEmpty { select(tasks[min(index, tasks.count - 1)].id) }
+        }
+    }
+
+    func setDraft(_ text: String, for id: UUID) {
+        updateTask(id) { $0.draft = text }
     }
 
     func reset() {
-        newThread()
-        expanded = false
-        lastActivity = nil
-        target = .secretaryWithContext
-        senatorDrafts.removeAll()
-        senatorPosting = nil
+        for request in requests.values { request.cancel() }
+        requests.removeAll()
+        tasks.removeAll()
+        activeTaskID = nil
+        collapse()
+        lastSecretaryActivity = nil
     }
 
-    func send(_ body: String, context: String?, core: AppCore) {
-        let prompt = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !working, !prompt.isEmpty else { return }
-        let body = context.map { "\(prompt)\n\n[ctx: \($0)]" } ?? prompt
-        let thread = receipt?.root
-        draft = ""
-        posting = true
-        working = true
-        unread = false
-        activity = nil
-        error = nil
-        lastActivity = .now
-        request = Task { [weak self] in
+    @discardableResult
+    func send(
+        _ id: UUID,
+        post: @escaping (OverlayTask, String) async throws -> SecretaryReceipt,
+        readActivity: @escaping (SecretaryReceipt) async throws -> SecretaryActivity
+    ) -> Task<Void, Never>? {
+        guard let task = tasks.first(where: { $0.id == id }), !task.status.working else { return nil }
+        let prompt = task.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return nil }
+        updateTask(id) {
+            $0.draft = ""
+            $0.prompt = prompt
+            $0.activity = nil
+            $0.status = .sending
+            $0.unread = false
+        }
+        recordActivity(task.target)
+        let request = Task { [weak self] in
+            defer { self?.requests[id] = nil }
             do {
-                let receipt = try await sendSecretaryPrompt(core: core, body: body, thread: thread)
                 try Task.checkCancellation()
-                self?.receipt = receipt
-                self?.posting = false
+                let receipt = try await post(task, prompt)
+                try Task.checkCancellation()
+                self?.updateTask(id) {
+                    $0.receipt = receipt
+                    $0.status = .waiting
+                }
                 let deadline = ContinuousClock.now.advanced(by: .seconds(900))
-                while ContinuousClock.now < deadline {
-                    let next = try await secretaryActivity(core: core, receipt: receipt)
+                while !Task.isCancelled, self != nil, ContinuousClock.now < deadline {
+                    let next = try await readActivity(receipt)
                     try Task.checkCancellation()
-                    if self?.activity != next {
-                        self?.activity = next
-                        self?.lastActivity = .now
-                    }
-                    if next.reply != nil {
-                        if let self { unread = !expanded || !showingSecretary }
-                        break
-                    }
+                    self?.receive(next, id: id)
+                    if next.reply != nil { return }
                     try await Task.sleep(for: .seconds(1))
                 }
-                if self?.activity?.reply == nil { self?.error = L("secretary.overlay.timeout") }
+                try Task.checkCancellation()
+                self?.updateTask(id) { $0.status = .error(L("secretary.overlay.timeout")) }
+                self?.recordActivity(task.target)
             } catch {
                 guard !Task.isCancelled else { return }
-                if self?.posting == true, self?.draft.isEmpty == true { self?.draft = prompt }
-                self?.error = describe(error)
+                self?.updateTask(id) {
+                    if $0.status == .sending, $0.draft.isEmpty { $0.draft = task.draft }
+                    $0.status = .error(describe(error))
+                }
+                self?.recordActivity(task.target)
             }
-            self?.posting = false
-            self?.working = false
-            self?.lastActivity = .now
-            self?.request = nil
         }
+        requests[id] = request
+        return request
+    }
+
+    private func receive(_ activity: SecretaryActivity, id: UUID) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }),
+              tasks[index].activity != activity else { return }
+        var task = tasks[index]
+        task.activity = activity
+        if activity.reply != nil {
+            task.status = .replied
+            let visible = expanded && activeTaskID == id
+            task.unread = !visible
+        }
+        tasks[index] = task
+        recordActivity(task.target)
+    }
+
+    private func updateTask(_ id: UUID, _ update: (inout OverlayTask) -> Void) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        update(&tasks[index])
+    }
+
+    private func recordActivity(_ target: OverlayTarget) {
+        if case .secretary = target { lastSecretaryActivity = .now }
     }
 }
 
 extension CoreStore {
-    var secretaryContext: String? { secretaryOverlayContext?.detail }
-
     var secretaryOverlayContext: SecretaryContext? {
         switch place {
         case let .session(id):
@@ -143,279 +210,312 @@ extension CoreStore {
         }
     }
 
-    var overlaySenator: SessionLine? {
+    var overlaySenatorTarget: OverlayTarget? {
         guard case let .session(id) = place, let session = session(id),
-              let committee = session.committee, !committee.isEmpty else { return nil }
-        return session
+              let committee = session.committee, !committee.isEmpty,
+              session.mention.hasPrefix("[senator::"), session.mention.hasSuffix("]") else { return nil }
+        return .senator(committee: committee, alias: session.shortDisplayName,
+                        senator: String(session.mention.dropFirst().dropLast()))
+    }
+
+    var overlaySecretaryTarget: OverlayTarget {
+        .secretary(committee: secretaryOverlayContext?.committee)
     }
 
     var overlayTargets: [OverlayTarget] {
-        var targets: [OverlayTarget] = []
-        if let senator = overlaySenator { targets.append(.senator(senator.sessionId)) }
-        if secretaryOverlayContext != nil { targets.append(.secretaryWithContext) }
-        targets.append(.secretary)
+        var targets = [overlaySecretaryTarget]
+        if let senator = overlaySenatorTarget { targets.append(senator) }
+        if secretaryOverlayContext != nil { targets.append(.secretary(committee: nil)) }
         return targets
-    }
-
-    var overlayTarget: OverlayTarget {
-        let targets = overlayTargets
-        if targets.contains(secretaryOverlay.target) { return secretaryOverlay.target }
-        return secretaryOverlayContext == nil ? .secretary : .secretaryWithContext
-    }
-
-    func cycleOverlayTarget() {
-        let targets = overlayTargets
-        guard let current = targets.firstIndex(of: overlayTarget) else { return }
-        secretaryOverlay.select(targets[(current + 1) % targets.count])
     }
 
     func toggleSecretaryOverlay() {
         quickJumpShown = false
-        secretaryOverlay.toggle()
+        if secretaryOverlay.expanded {
+            secretaryOverlay.collapse()
+        } else if secretaryOverlay.tasks.isEmpty {
+            addOverlayTask(overlaySecretaryTarget)
+        } else {
+            secretaryOverlay.expand()
+        }
     }
 
-    func sendSecretaryOverlay(_ body: String) {
+    @discardableResult
+    func addOverlayTask(_ target: OverlayTarget) -> UUID {
+        let context: String? = if case let .secretary(committee?) = target {
+            secretaryOverlayContext.flatMap { $0.committee == committee ? $0.detail : nil } ?? committee
+        } else {
+            nil
+        }
+        return secretaryOverlay.addTask(target, context: context)
+    }
+
+    func askSecretaryFromQuickJump(_ text: String) {
+        quickJumpShown = false
+        let id = addOverlayTask(overlaySecretaryTarget)
+        secretaryOverlay.setDraft(text, for: id)
+        sendOverlayTask(id)
+    }
+
+    func sendOverlayTask(_ id: UUID) {
         guard state.online, let core = core as? AppCore else { return }
-        let context = overlayTarget == .secretaryWithContext ? secretaryContext : nil
-        secretaryOverlay.send(body, context: context, core: core)
-    }
-
-    func sendSenatorOverlay(to senator: SessionLine) async {
-        let panel = secretaryOverlay
-        let id = senator.sessionId
-        let body = panel.senatorDrafts[id] ?? ""
-        let target = OverlayTarget.senator(id)
-        guard state.online, panel.senatorPosting == nil, overlayTarget == target,
-              overlaySenator?.committee == senator.committee,
-              !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let posting = UUID()
-        panel.senatorPosting = posting
-        let sent = await sendSessionNote(to: senator, text: body, files: [])
-        guard panel.senatorPosting == posting else { return }
-        panel.senatorPosting = nil
-        if sent, panel.senatorDrafts[id] == body {
-            panel.senatorDrafts[id] = nil
+        secretaryOverlay.send(id) { task, prompt in
+            switch task.target {
+            case .secretary:
+                let body = task.context.map { "\(prompt)\n\n[ctx: \($0)]" } ?? prompt
+                return try await sendSecretaryPrompt(core: core, body: body, thread: task.threadRoot)
+            case let .senator(committee, _, senator):
+                return try await sendSenatorOverlayPrompt(core: core, committee: committee, senator: senator,
+                                                          body: prompt, thread: task.threadRoot)
+            }
+        } readActivity: { receipt in
+            try await secretaryActivity(core: core, receipt: receipt)
         }
     }
 }
 
 struct SecretaryToolbarItem: View {
     let store: CoreStore
-    @Bindable var panel: SecretaryOverlayState
 
     var body: some View {
+        let panel = store.secretaryOverlay
         Button(action: store.toggleSecretaryOverlay) {
             Label(L("sidebar.secretary"), systemImage: "sparkle")
                 .labelStyle(.iconOnly)
-                .foregroundStyle(panel.unread ? Theme.primary : .primary)
+                .foregroundStyle(panel.hasAttention ? Theme.primary : .primary)
+                .overlay(alignment: .topTrailing) {
+                    if panel.hasAttention {
+                        Circle().fill(Theme.primary).frame(width: 5, height: 5)
+                            .offset(x: 3, y: -2)
+                    }
+                }
         }
         .help(L("secretary.overlay.toggle"))
-        .accessibilityValue(activityStatus)
+        .accessibilityValue(panel.unreadCount > 0 ? L("secretary.overlay.reply_ready")
+                            : panel.workingCount > 0 ? L("status.working") : "")
         .accessibilityIdentifier("secretary-overlay-toggle")
-        .popover(isPresented: $panel.expanded, arrowEdge: .top) {
-            SecretaryOverlay(store: store, panel: panel)
-        }
-    }
-
-    private var activityStatus: String {
-        if panel.unread { return L("secretary.overlay.reply_ready") }
-        if panel.activity?.reason != nil && panel.working { return L("secretary.overlay.check") }
-        if panel.working { return L("status.working") }
-        if panel.error != nil { return L("secretary.overlay.check") }
-        if panel.senatorPosting != nil { return L("secretary.overlay.sending") }
-        return ""
     }
 }
 
-private struct SecretaryOverlay: View {
+struct SecretaryOverlay: View {
     let store: CoreStore
-    @Bindable var panel: SecretaryOverlayState
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var panel: SecretaryOverlayState { store.secretaryOverlay }
 
     var body: some View {
-        let target = store.overlayTarget
-        let senator: SessionLine? = if case .senator = target { store.overlaySenator } else { nil }
-        let context = target == .secretaryWithContext ? store.secretaryOverlayContext?.committee : nil
-        let canCycle = store.overlayTargets.count > 1
-        let showsActivity = senator == nil && (panel.working || panel.activity != nil || panel.error != nil)
-        VStack(alignment: .leading, spacing: 0) {
-            OverlayHeader(
-                senator: senator, committee: context, canCycle: canCycle, unread: panel.unread,
-                posting: panel.posting, onCycle: store.cycleOverlayTarget, onNew: panel.newThread,
-                onOpen: { store.select(.secretary) }, onClose: { panel.expanded = false }
-            )
-            if showsActivity {
-                Divider()
-                ScrollView {
-                    activity.padding(12)
-                }
-                .defaultScrollAnchor(.bottom, for: .sizeChanges)
-                .frame(maxHeight: 196)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            OverlayComposer(store: store, panel: panel, senator: senator, canCycle: canCycle)
+        if panel.expanded {
+            expandedPanel.padding(12)
+        } else if panel.showsCollapsedPill {
+            collapsedPill.padding(12)
         }
-        .frame(width: 400)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsActivity)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: panel.activity)
-        .onExitCommand { panel.expanded = false }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(L("secretary.overlay.title"))
     }
 
-    private var activity: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            if let reply = panel.activity?.reply {
-                Text(verbatim: reply).textSelection(.enabled)
-            } else {
-                if panel.working {
-                    Text(verbatim: panel.activity?.progress
-                         ?? L(panel.posting ? "secretary.overlay.sending" : "secretary.overlay.sent"))
-                        .foregroundStyle(.secondary)
+    private var expandedPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            if let task = panel.activeTask {
+                Divider()
+                Text(verbatim: task.target.title)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                if task.prompt != nil {
+                    ScrollView {
+                        activity(for: task).padding(12)
+                    }
+                    .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                    .frame(maxHeight: 196)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .id(task.id)
                 }
-                if let steps = panel.activity?.steps {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
-                        Label(step.label, systemImage: step.done ? "checkmark.circle" : "circle")
-                            .font(.callout)
+                composer(for: task)
+            }
+        }
+        .frame(width: 400)
+        .background(.regularMaterial, in: .rect(cornerRadius: 16))
+        .clipShape(.rect(cornerRadius: 16))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+        .onExitCommand(perform: panel.collapse)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L("secretary.overlay.title"))
+        .accessibilityIdentifier("secretary-overlay")
+    }
+
+    private var collapsedPill: some View {
+        Button(action: store.toggleSecretaryOverlay) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkle").accessibilityHidden(true)
+                if panel.workingCount > 0 {
+                    Label("\(panel.workingCount)", systemImage: "circle.dotted")
+                        .accessibilityLabel("\(L("status.working")) \(panel.workingCount)")
+                }
+                if panel.unreadCount > 0 {
+                    Label("\(panel.unreadCount)", systemImage: "checkmark")
+                        .foregroundStyle(Theme.primary)
+                        .accessibilityLabel("\(L("secretary.overlay.reply_ready")) \(panel.unreadCount)")
+                }
+            }
+            .font(.callout.weight(.medium))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .help(L("secretary.overlay.toggle"))
+        .accessibilityIdentifier("secretary-overlay-collapsed")
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 5) {
+                        ForEach(panel.tasks) { task in taskPill(task).id(task.id) }
                     }
                 }
-                if let reason = panel.activity?.reason {
+                .scrollIndicators(.hidden)
+                .frame(height: 24)
+                .onChange(of: panel.activeTaskID, initial: true) { _, id in
+                    if let id { proxy.scrollTo(id) }
+                }
+            }
+            Menu {
+                ForEach(store.overlayTargets, id: \.self) { target in
+                    Button(target.title) { store.addOverlayTask(target) }
+                }
+            } label: {
+                Image(systemName: "plus")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L("secretary.overlay.new"))
+            .accessibilityLabel(L("secretary.overlay.new"))
+            if let task = panel.activeTask, case .secretary = task.target {
+                Button { store.select(.secretary) } label: {
+                    Image(systemName: "arrow.up.right.square")
+                }
+                .buttonStyle(.plain)
+                .help(L("secretary.overlay.open"))
+                .accessibilityLabel(L("secretary.overlay.open"))
+            }
+            Button(action: panel.collapse) {
+                Image(systemName: "chevron.up").frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .help(L("secretary.overlay.close"))
+            .accessibilityLabel(L("secretary.overlay.close"))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private func taskPill(_ task: OverlayTask) -> some View {
+        HStack(spacing: 4) {
+            Button { panel.select(task.id) } label: {
+                HStack(spacing: 4) {
+                    switch task.target {
+                    case let .secretary(committee):
+                        Label(committee ?? L("sidebar.secretary"), systemImage: "sparkle")
+                            .lineLimit(1)
+                            .frame(maxWidth: 100)
+                    case let .senator(_, alias, _):
+                        Text(verbatim: alias).lineLimit(1).frame(maxWidth: 100)
+                    }
+                    if task.status.working {
+                        Image(systemName: "circle.dotted").accessibilityLabel(L("status.working"))
+                    } else if task.status == .replied {
+                        Image(systemName: "checkmark")
+                            .accessibilityLabel(L("secretary.overlay.reply_ready"))
+                    } else if case .error = task.status {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(Theme.danger)
+                    }
+                    if task.unread {
+                        Circle().fill(Theme.primary).frame(width: 5, height: 5)
+                            .accessibilityLabel(L("status.unread"))
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .help(task.target.title)
+            .accessibilityLabel(task.target.title)
+            .accessibilityAddTraits(panel.activeTaskID == task.id ? .isSelected : [])
+            if !task.status.working {
+                Button { panel.close(task.id) } label: {
+                    Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .help(L("a11y.dismiss"))
+                .accessibilityLabel(L("a11y.dismiss"))
+            }
+        }
+        .buttonStyle(.plain)
+        .font(.caption.weight(.medium))
+        .padding(.horizontal, 7)
+        .frame(height: 24)
+        .background(panel.activeTaskID == task.id ? Theme.containerHigh : .clear, in: Capsule())
+        .overlay { Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.5).allowsHitTesting(false) }
+    }
+
+    private func activity(for task: OverlayTask) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let prompt = task.prompt {
+                Text(verbatim: prompt).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            if let reply = task.activity?.reply {
+                Text(verbatim: reply).textSelection(.enabled)
+            } else {
+                if task.status.working {
+                    Text(verbatim: task.activity?.progress
+                         ?? L(task.status == .sending ? "secretary.overlay.sending" : "secretary.overlay.sent"))
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(Array((task.activity?.steps ?? []).enumerated()), id: \.offset) { _, step in
+                    Label(step.label, systemImage: step.done ? "checkmark.circle" : "circle")
+                        .font(.callout)
+                }
+                if let reason = task.activity?.reason {
                     Text(verbatim: reason.isEmpty ? L("secretary.overlay.needs_input") : reason)
                         .textSelection(.enabled)
                 }
             }
-            if let error = panel.error {
-                Text(verbatim: error).foregroundStyle(Theme.danger).textSelection(.enabled)
+            if case let .error(message) = task.status {
+                Text(verbatim: message).foregroundStyle(Theme.danger).textSelection(.enabled)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-}
 
-private struct OverlayComposer: View {
-    let store: CoreStore
-    @Bindable var panel: SecretaryOverlayState
-    let senator: SessionLine?
-    let canCycle: Bool
-
-    private var text: Binding<String> {
-        guard let id = senator?.sessionId else { return $panel.draft }
-        return Binding(
-            get: { panel.senatorDrafts[id] ?? "" },
-            set: { panel.senatorDrafts[id] = $0.isEmpty ? nil : $0 }
-        )
-    }
-
-    private var busy: Bool {
-        guard let senator else { return panel.working }
-        return panel.senatorPosting != nil || store.isBusy("say:\(senator.sessionId)")
-    }
-
-    private var newThread: (() -> Void)? {
-        guard senator == nil else { return nil }
-        return { if !panel.posting { panel.newThread() } }
-    }
-
-    var body: some View {
-        let placeholder = senator.map { L("session.say_placeholder", $0.shortDisplayName) }
-            ?? L("secretary.placeholder")
-        let cycle: (() -> Void)? = canCycle ? { store.cycleOverlayTarget() } : nil
-        MessageComposer(
-            text: text,
-            label: L(senator == nil ? "secretary.ask" : "session.say"),
+    private func composer(for task: OverlayTask) -> some View {
+        let placeholder: String
+        switch task.target {
+        case .secretary: placeholder = L("secretary.placeholder")
+        case let .senator(_, alias, _): placeholder = L("session.say_placeholder", alias)
+        }
+        return MessageComposer(
+            text: Binding(
+                get: { panel.draft(for: task.id) },
+                set: { panel.setDraft($0, for: task.id) }
+            ),
+            label: L("secretary.ask"),
             placeholder: placeholder,
             autofocus: true,
             maximumEditorHeight: 64,
-            onCancel: { panel.expanded = false },
-            onNew: newThread,
-            onEmptyTab: cycle,
-            busy: busy,
+            onCancel: panel.collapse,
+            onNew: { store.addOverlayTask(store.overlaySecretaryTarget) },
+            busy: task.status.working,
             online: store.state.online,
-            send: send
+            send: { store.sendOverlayTask(task.id) }
         )
-        // Give each recipient's draft its own AppKit editor state.
-        .id(senator?.sessionId)
-    }
-
-    private func send() {
-        if let senator {
-            Task { await store.sendSenatorOverlay(to: senator) }
-        } else {
-            store.sendSecretaryOverlay(panel.draft)
-        }
-    }
-}
-
-private struct OverlayHeader: View {
-    let senator: SessionLine?
-    let committee: String?
-    let canCycle: Bool
-    let unread: Bool
-    let posting: Bool
-    let onCycle: () -> Void
-    let onNew: () -> Void
-    let onOpen: () -> Void
-    let onClose: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            if canCycle {
-                Button(action: onCycle) { targetLabel }
-                    .buttonStyle(.plain)
-                    .help(L("secretary.overlay.cycle_target"))
-                    .accessibilityHint(L("secretary.overlay.cycle_target"))
-            } else {
-                targetLabel
-            }
-            Spacer(minLength: 0)
-            if senator == nil {
-                icon("plus", L("secretary.overlay.new"), action: onNew).disabled(posting)
-                icon("arrow.up.right.square", L("secretary.overlay.open"), action: onOpen)
-            } else if unread {
-                Image(systemName: "sparkle")
-                    .foregroundStyle(Theme.primary)
-                    .accessibilityLabel(L("secretary.overlay.reply_ready"))
-            }
-            icon("xmark", L("secretary.overlay.close"), action: onClose)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    private var targetLabel: some View {
-        HStack(spacing: 6) {
-            if let senator {
-                if senator.chair {
-                    Image(systemName: "crown.fill")
-                        .foregroundStyle(Theme.attention)
-                        .accessibilityLabel(L("committees.chair"))
-                } else {
-                    Circle()
-                        .fill(senator.status.tint)
-                        .frame(width: 7, height: 7)
-                        .accessibilityLabel(senator.status.label)
-                }
-                Text(verbatim: senator.shortDisplayName)
-            } else {
-                Image(systemName: "sparkle").accessibilityHidden(true)
-                Text(verbatim: committee.map { L("secretary.overlay.context", $0) } ?? L("sidebar.secretary"))
-            }
-        }
-        .font(.callout.weight(.medium))
-        .lineLimit(1)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(Theme.containerHigh, in: Capsule())
-        .contentShape(Capsule())
-        .accessibilityElement(children: .combine)
-    }
-
-    private func icon(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).frame(width: 20, height: 20)
-        }
-        .buttonStyle(.plain)
-        .help(title)
-        .accessibilityLabel(title)
+        .id(task.id)
     }
 }

@@ -424,7 +424,7 @@ final class CoreStore {
     /// Open an item that is not a thread where it is answered.
     /// Choose from the sidebar: a new root, nothing above it.
     func select(_ p: Place) {
-        if p == .secretary { secretaryOverlay.expanded = false }
+        if p == .secretary { secretaryOverlay.collapse() }
         navigating = true
         defer { navigating = false }
         root = p
@@ -494,10 +494,7 @@ final class CoreStore {
             if conference?.summary.id != id { conference = nil }
             Task { await loadConference(id) }
         }
-        if old != place {
-            if case .senator = secretaryOverlay.target { secretaryOverlay.select(.secretaryWithContext) }
-            syncTimeline()
-        }
+        if old != place { syncTimeline() }
     }
 
     /// The open thread, while it is in the inbox.
@@ -1140,7 +1137,7 @@ final class CoreStore {
         }
     }
 
-    /// Post through the same session-scoped path for both composers.
+    /// Post the session composer’s note, including any staged attachments.
     func sendSessionNote(to session: SessionLine, text: String, files: [Attachment]) async -> Bool {
         let id = session.sessionId
         let key = "say:\(id)"

@@ -49,6 +49,9 @@ struct MainWindow: View {
             }
             // Wide enough that nothing in it wraps into a tall column.
             .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .topLeading) {
+                SecretaryOverlay(store: store)
+            }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if store.state.online && store.state.unsafeIgnoreExecutionAuth {
                     UnsafeModeBanner {
@@ -57,8 +60,8 @@ struct MainWindow: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    SecretaryToolbarItem(store: store, panel: store.secretaryOverlay)
+                ToolbarItem(placement: .primaryAction) {
+                    SecretaryToolbarItem(store: store)
                 }
                 if store.state.online, let warning = store.activeCoreError {
                     ToolbarItem(placement: .primaryAction) {
@@ -87,7 +90,7 @@ struct MainWindow: View {
         }
         .onChange(of: store.searchRequests) { keepSidebarOpen() }
         .onChange(of: store.quickJumpShown) { _, shown in
-            if shown { store.secretaryOverlay.expanded = false }
+            if shown { store.secretaryOverlay.collapse() }
         }
         .onChange(of: store.committeeFocusRequests) { keepSidebarOpen() }
         .onChange(of: livePeek) { if !livePeek { endPeek() } }

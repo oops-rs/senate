@@ -145,7 +145,7 @@ struct QuickJumpView: View {
         return text.isEmpty ? nil : text
     }
 
-    private var canAsk: Bool { store.state.online && !store.secretaryOverlay.working }
+    private var canAsk: Bool { store.state.online }
 
     var body: some View {
         let items = QuickJump.items(store)
@@ -265,9 +265,7 @@ struct QuickJumpView: View {
     }
 
     private func ask(_ text: String) {
-        store.quickJumpShown = false
-        store.secretaryOverlay.open()
-        store.sendSecretaryOverlay(text)
+        store.askSecretaryFromQuickJump(text)
     }
 
     private func open(_ item: QuickJumpItem) {

@@ -1002,6 +1002,103 @@ async fn secretary_prompt_tracks_only_activity_after_its_own_post() {
     )));
 }
 
+#[tokio::test]
+async fn direct_overlay_follows_its_recipient_in_the_right_committee() {
+    use senate_app_core::ffi::{secretary_activity, send_senator_overlay_prompt};
+    use senate_core::{Address, CommitteeId, Event, EventId, Kind, meta};
+    use senate_machine::ipc::{SayKind, SessionSelector};
+
+    let (dir, socket, world) = setup();
+    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    core.start(Arc::new(Listener::default())).unwrap();
+    let committee = CommitteeId::new("refund-v2").unwrap();
+    let recipient: Address = "senator::ledger".parse().unwrap();
+    let other: Address = "senator::other".parse().unwrap();
+    let receipt = send_senator_overlay_prompt(
+        core.clone(),
+        committee.to_string(),
+        recipient.to_string(),
+        "Check the ledger".into(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(receipt.committee, committee.to_string());
+    assert_eq!(receipt.root, receipt.seq);
+    for (from, on_behalf_of, provisional, progress, reply) in [
+        (other.clone(), None, false, None, None),
+        (recipient.clone(), None, true, Some("Checking"), None),
+        (
+            Address::Speaker,
+            Some(recipient.clone()),
+            false,
+            None,
+            Some("Checking"),
+        ),
+    ] {
+        let event = Event {
+            seq: Seq(receipt.seq + 1),
+            committee: committee.clone(),
+            id: EventId::new(),
+            ts: chrono::Utc::now(),
+            kind: Kind::Answer,
+            from,
+            to: Vec::new(),
+            thread: Some(Seq(receipt.root)),
+            on_behalf_of,
+            source: None,
+            body: "Checking".into(),
+            refs: None,
+            mirror: None,
+            meta: if provisional {
+                [(meta::PROVISIONAL.into(), true.into())]
+                    .into_iter()
+                    .collect()
+            } else {
+                Default::default()
+            },
+        };
+        world
+            .lock()
+            .unwrap()
+            .desk_sources
+            .insert((committee.clone(), Seq(receipt.root)), event);
+        let activity = secretary_activity(core.clone(), receipt.clone())
+            .await
+            .unwrap();
+        assert_eq!(activity.progress.as_deref(), progress);
+        assert_eq!(activity.reply.as_deref(), reply);
+    }
+
+    let follow_up = send_senator_overlay_prompt(
+        core,
+        committee.to_string(),
+        recipient.to_string(),
+        "What's next?".into(),
+        Some(receipt.root),
+    )
+    .await
+    .unwrap();
+    assert_eq!(follow_up.root, receipt.root);
+    let requests = daemon.requests();
+    assert!(requests.iter().any(|r| matches!(r,
+        Request::Say { session, committee: Some(c), to, kind: SayKind::Request, thread: None, .. }
+        if *session == SessionSelector::default() && c == &committee && to == &[recipient.clone()])));
+    assert!(requests.iter().any(|r| matches!(r,
+        Request::Say { committee: Some(c), to, kind: SayKind::Note, thread: Some(root), .. }
+        if c == &committee && to == &[recipient.clone()] && root.0 == receipt.root)));
+    assert!(requests.iter().any(|r| matches!(r,
+        Request::Thread { committee: Some(c), thread, mark_seen: false, .. }
+        if c == &committee && thread.0 == receipt.root)));
+    assert!(
+        !requests
+            .iter()
+            .any(|r| matches!(r, Request::EnsureSecretary))
+    );
+}
+
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn history_pages_filters_searches_forgets_and_restores() {

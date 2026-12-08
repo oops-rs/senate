@@ -4058,13 +4058,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The Secretary needs your input."
+            "value": "The recipient needs your input."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "秘书需要你确认。"
+            "value": "对方需要你确认。"
           }
         }
       }
@@ -4115,7 +4115,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "秘书已回复"
+            "value": "已收到回复"
           }
         }
       }
@@ -4126,13 +4126,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sending to Secretary…"
+            "value": "Sending…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在发送给秘书…"
+            "value": "正在发送…"
           }
         }
       }
@@ -4143,13 +4143,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sent. Waiting for Secretary…"
+            "value": "Sent. Waiting for a reply…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已发送，正在等待秘书回复…"
+            "value": "已发送，正在等待回复…"
           }
         }
       }
@@ -4160,13 +4160,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Timed out waiting for the Secretary."
+            "value": "Timed out waiting for a reply."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "等待秘书回复超时。"
+            "value": "等待回复超时。"
           }
         }
       }

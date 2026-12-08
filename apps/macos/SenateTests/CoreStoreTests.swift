@@ -90,97 +90,200 @@ import SenateCore
         #expect(ok(store))
     }
 
-    @Test func secretaryOverlayKeepsItsPageAndDerivesThreadContext() {
-        let store = store()
-        store.openThread(committee: "refund-v2", root: 140)
-        store.secretaryOverlay.open()
-        #expect(store.secretaryOverlay.expanded)
-        #expect(store.secretaryContext == "refund-v2 #140")
-        store.secretaryOverlay.draft = "Check the rollback"
-        store.secretaryOverlay.toggle()
-        #expect(store.place == .thread("refund-v2:140"))
-        #expect(store.secretaryOverlay.draft == "Check the rollback")
-        store.secretaryOverlay.open()
-        store.select(.secretary)
-        #expect(store.place == .secretary)
-        #expect(!store.secretaryOverlay.expanded)
-    }
-
-    @Test func overlayCyclesFromContextAndReopensOnSecretary() async throws {
+    @Test func secretaryOverlayTargetsFollowThePageWhileExistingTasksKeepTheirContext() throws {
         let store = store()
         var state = online()
-        state.groups = groups([sessionLine("lead"), sessionLine("scratch", committee: nil)])
-        core.push(state)
-        try await until(store) { $0.state.groups.count == 2 }
-        #expect(store.overlayTargets == [.secretary])
-        store.select(.session("s-lead"))
-        store.toggleSecretaryOverlay()
-        #expect(store.overlayTarget == .secretaryWithContext)
-        #expect(store.secretaryOverlayContext?.committee == "refund-v2")
-        #expect(store.secretaryContext == "refund-v2 · lead")
-        store.cycleOverlayTarget()
-        #expect(store.overlayTarget == .secretary)
-        store.cycleOverlayTarget()
-        #expect(store.overlayTarget == .senator("s-lead"))
-        store.cycleOverlayTarget()
-        #expect(store.overlayTarget == .secretaryWithContext)
-
-        store.cycleOverlayTarget()
-        store.cycleOverlayTarget()
-        store.toggleSecretaryOverlay()
-        store.toggleSecretaryOverlay()
-        #expect(store.overlayTarget == .secretaryWithContext)
-        store.select(.session("s-scratch"))
-        #expect(store.overlayTargets == [.secretary])
-        #expect(store.secretaryContext == nil)
-    }
-
-    @Test func overlaySenatorSendStaysOnTheSelectedSessionAndKeepsInlineDraft() async throws {
-        let store = store()
-        let lead = sessionLine("refund-v2::lead")
+        var lead = sessionLine("refund-v2::lead")
+        lead.mention = "[senator::lead-agent]"
         let ledger = sessionLine("ledger", committee: "payments")
-        var state = online()
-        state.groups = groups([lead, ledger])
-        core.push(state)
-        try await until(store) { $0.state.groups.count == 2 }
+        let scratch = sessionLine("scratch", committee: nil)
+        state.groups = groups([lead, ledger, scratch])
+        store.handle(.state(state))
+
+        #expect(store.overlayTargets == [.secretary(committee: nil)])
+        store.select(.committee("refund-v2"))
+        #expect(store.overlayTargets == [.secretary(committee: "refund-v2"), .secretary(committee: nil)])
+        store.openThread(committee: "refund-v2", root: 140)
+        store.toggleSecretaryOverlay()
+        let secretary = try #require(store.secretaryOverlay.activeTask)
+        #expect(secretary.target == .secretary(committee: "refund-v2"))
+        #expect(secretary.context == "refund-v2 #140")
+        #expect(store.place == .thread("refund-v2:140"))
 
         store.select(.session(lead.sessionId))
-        store.secretaryOverlay.open()
-        store.cycleOverlayTarget()
-        store.cycleOverlayTarget()
-        #expect(store.overlaySenator?.shortDisplayName == "lead")
-        store.secretaryOverlay.senatorDrafts[lead.sessionId] = "For lead"
+        let direct = try #require(store.overlaySenatorTarget)
+        #expect(direct == .senator(committee: "refund-v2", alias: "lead", senator: "senator::lead-agent"))
+        #expect(store.secretaryOverlayContext?.detail == "refund-v2 · lead")
+        let directID = store.addOverlayTask(direct)
+
         store.select(.session(ledger.sessionId))
-        #expect(store.overlayTarget == .secretaryWithContext)
-        await store.sendSenatorOverlay(to: lead)
-        #expect(!core.calls.contains { $0.hasPrefix("say ") })
+        #expect(store.overlaySenatorTarget == .senator(committee: "payments", alias: "ledger", senator: "senator::ledger"))
+        #expect(store.secretaryOverlay.activeTaskID == directID)
+        #expect(store.secretaryOverlay.activeTask?.target == direct)
+        #expect(store.secretaryOverlay.tasks.first?.context == "refund-v2 #140")
 
-        store.cycleOverlayTarget()
-        store.cycleOverlayTarget()
-        store.secretaryOverlay.draft = "For Secretary"
-        store.secretaryOverlay.senatorDrafts[ledger.sessionId] = "For ledger"
-        var staleLedger = ledger
-        staleLedger.committee = "refund-v2"
-        await store.sendSenatorOverlay(to: staleLedger)
-        #expect(!core.calls.contains { $0.hasPrefix("say ") })
-        store.sessionDrafts[ledger.sessionId] = "Inline draft"
-        store.sessionAttachments[ledger.sessionId] = [Attachment(name: "inline.txt", data: Data(), thumbnail: nil)]
-        core.nextSent = SentNote(committee: "payments", seq: 42)
-        core.sayError = .Failed(message: "Could not send")
-        await store.sendSenatorOverlay(to: ledger)
-        #expect(store.secretaryOverlay.senatorDrafts[ledger.sessionId] == "For ledger")
-        #expect(store.sentNotes[ledger.sessionId] == nil)
-        core.sayError = nil
-        await store.sendSenatorOverlay(to: ledger)
+        store.select(.session(scratch.sessionId))
+        #expect(store.overlayTargets == [.secretary(committee: nil)])
+        store.select(.secretary)
+        #expect(!store.secretaryOverlay.expanded)
+        #expect(store.secretaryOverlay.tasks.count == 2)
+    }
 
-        #expect(core.calls.filter { $0.hasPrefix("say ") } == Array(repeating: "say s-ledger For ledger", count: 2))
-        #expect(store.sentNotes[ledger.sessionId]?.first?.committee == "payments")
-        #expect(store.sentNotes[ledger.sessionId]?.first?.seq == 42)
-        #expect(store.secretaryOverlay.senatorDrafts[ledger.sessionId] == nil)
-        #expect(store.secretaryOverlay.senatorDrafts[lead.sessionId] == "For lead")
-        #expect(store.secretaryOverlay.draft == "For Secretary")
-        #expect(store.sessionDrafts[ledger.sessionId] == "Inline draft")
-        #expect(store.sessionAttachments[ledger.sessionId]?.map(\.name) == ["inline.txt"])
+    @Test func secretaryOverlayRunsParallelThreadsAndKeepsTheirDraftsAndRepliesSeparate() async throws {
+        let store = store()
+        let panel = store.secretaryOverlay
+        let first = store.addOverlayTask(.secretary(committee: "refund-v2"))
+        let secondTarget = OverlayTarget.senator(committee: "payments", alias: "ledger", senator: "senator::ledger")
+        let firstReply = AsyncStream<SecretaryActivity>.makeStream()
+        let secondReply = AsyncStream<SecretaryActivity>.makeStream()
+        defer {
+            firstReply.continuation.finish()
+            secondReply.continuation.finish()
+        }
+
+        panel.setDraft("First prompt", for: first)
+        let firstSendRequest = panel.send(first) { task, prompt in
+            #expect(task.target == .secretary(committee: "refund-v2"))
+            #expect(prompt == "First prompt")
+            return SecretaryReceipt(committee: "office", root: 40, seq: 40, recipients: [])
+        } readActivity: { receipt in
+            #expect(receipt.root == 40)
+            var iterator = firstReply.stream.makeAsyncIterator()
+            let activity = await iterator.next()
+            return try #require(activity)
+        }
+        let firstSend = try #require(firstSendRequest)
+        #expect(panel.activeTask?.status == .sending)
+        try await until(store) { $0.secretaryOverlay.activeTask?.status == .waiting }
+
+        let second = store.addOverlayTask(secondTarget)
+        panel.setDraft("Second prompt", for: second)
+        let secondSendRequest = panel.send(second) { task, prompt in
+            #expect(task.target == secondTarget)
+            #expect(prompt == "Second prompt")
+            return SecretaryReceipt(committee: "payments", root: 40, seq: 40, recipients: ["senator::ledger"])
+        } readActivity: { receipt in
+            #expect(receipt.committee == "payments")
+            var iterator = secondReply.stream.makeAsyncIterator()
+            let activity = await iterator.next()
+            return try #require(activity)
+        }
+        let secondSend = try #require(secondSendRequest)
+        panel.setDraft("First follow-up", for: first)
+        panel.setDraft("Second follow-up", for: second)
+        try await until(store) { $0.secretaryOverlay.activeTask?.status == .waiting }
+        #expect(panel.workingCount == 2)
+        panel.close(first)
+        #expect(panel.tasks.count == 2)
+
+        firstReply.continuation.yield(SecretaryActivity(progress: nil, steps: [], reason: nil, reply: "First answer"))
+        await firstSend.value
+        #expect(panel.activeTaskID == second)
+        #expect(panel.unreadCount == 1)
+        #expect(panel.workingCount == 1)
+        #expect(panel.activeTask?.activity?.reply == nil)
+        panel.select(first)
+        #expect(panel.unreadCount == 0)
+        #expect(panel.activeTask?.status == .replied)
+        #expect(panel.activeTask?.activity?.reply == "First answer")
+        #expect(panel.activeTask?.draft == "First follow-up")
+        #expect(panel.activeTask?.threadRoot == 40)
+        #expect(panel.activeTask?.committee == "office")
+
+        panel.close(first)
+        #expect(panel.activeTaskID == second)
+        #expect(panel.activeTask?.draft == "Second follow-up")
+        secondReply.continuation.yield(SecretaryActivity(progress: nil, steps: [], reason: nil, reply: "Second answer"))
+        await secondSend.value
+        #expect(panel.workingCount == 0)
+        #expect(panel.unreadCount == 0)
+        #expect(panel.activeTask?.activity?.reply == "Second answer")
+        #expect(panel.activeTask?.committee == "payments")
+    }
+
+    @Test func secretaryOverlayToggleShowsCollapsedPillOnlyForActiveOrUnreadTasks() async throws {
+        let store = store()
+        let panel = store.secretaryOverlay
+        #expect(!panel.expanded)
+        #expect(!panel.showsCollapsedPill)
+        store.quickJumpShown = true
+        // This is the action shared by the toolbar and both ⌘J entry points.
+        store.toggleSecretaryOverlay()
+        #expect(panel.expanded)
+        #expect(!store.quickJumpShown)
+        let id = try #require(panel.activeTaskID)
+        panel.setDraft("A saved draft", for: id)
+        store.toggleSecretaryOverlay()
+        #expect(!panel.expanded)
+        #expect(!panel.showsCollapsedPill)
+
+        store.toggleSecretaryOverlay()
+        #expect(panel.activeTask?.draft == "A saved draft")
+        let reply = AsyncStream<SecretaryActivity>.makeStream()
+        defer { reply.continuation.finish() }
+        let sendRequest = panel.send(id) { _, _ in
+            SecretaryReceipt(committee: "office", root: 50, seq: 50, recipients: [])
+        } readActivity: { _ in
+            var iterator = reply.stream.makeAsyncIterator()
+            let activity = await iterator.next()
+            return try #require(activity)
+        }
+        let send = try #require(sendRequest)
+        #expect(!panel.showsCollapsedPill)
+        store.toggleSecretaryOverlay()
+        #expect(panel.showsCollapsedPill)
+        try await until(store) { $0.secretaryOverlay.activeTask?.status == .waiting }
+        #expect(panel.showsCollapsedPill)
+        reply.continuation.yield(SecretaryActivity(progress: nil, steps: [], reason: nil, reply: "Ready"))
+        await send.value
+        #expect(panel.workingCount == 0)
+        #expect(panel.unreadCount == 1)
+        #expect(panel.showsCollapsedPill)
+        store.toggleSecretaryOverlay()
+        #expect(panel.activeTaskID == id)
+        #expect(panel.unreadCount == 0)
+        store.toggleSecretaryOverlay()
+        #expect(!panel.showsCollapsedPill)
+    }
+
+    @Test func secretaryOverlayKeepsTheAcceptedRootOnReadFailureAndRestoresAnUnsentDraft() async throws {
+        let store = store()
+        let panel = store.secretaryOverlay
+        let id = store.addOverlayTask(.secretary(committee: nil))
+        panel.setDraft("Original draft", for: id)
+        let failedPostRequest = panel.send(id) { _, _ in
+            throw CoreError.Failed(message: "Post failed")
+        } readActivity: { _ in
+            Issue.record("A failed post should never be polled")
+            throw CoreError.NotStarted
+        }
+        let failedPost = try #require(failedPostRequest)
+        await failedPost.value
+        #expect(panel.activeTask?.draft == "Original draft")
+        #expect(panel.activeTask?.threadRoot == nil)
+        #expect(panel.activeTask?.status == .error("Post failed"))
+
+        let failedReadRequest = panel.send(id) { _, _ in
+            SecretaryReceipt(committee: "office", root: 12, seq: 12, recipients: [])
+        } readActivity: { _ in
+            throw CoreError.Failed(message: "Read failed")
+        }
+        let failedRead = try #require(failedReadRequest)
+        await failedRead.value
+        #expect(panel.activeTask?.draft == "")
+        #expect(panel.activeTask?.threadRoot == 12)
+        #expect(panel.activeTask?.status == .error("Read failed"))
+
+        panel.setDraft("Follow-up", for: id)
+        let retryRequest = panel.send(id) { task, _ in
+            #expect(task.threadRoot == 12)
+            return SecretaryReceipt(committee: "office", root: 12, seq: 14, recipients: [])
+        } readActivity: { _ in
+            SecretaryActivity(progress: nil, steps: [], reason: nil, reply: "Done")
+        }
+        let retry = try #require(retryRequest)
+        await retry.value
+        #expect(panel.activeTask?.status == .replied)
     }
 
     @Test func livePeekOnlyRevealsNewVisibleRows() {
