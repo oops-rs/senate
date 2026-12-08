@@ -570,6 +570,8 @@ pub(crate) struct Shared {
     pub(crate) ladder: Ladder,
     pub(crate) timing: Timing,
     streams: Mutex<BTreeMap<Seat, CommitteeWorker>>,
+    conference_subscriptions:
+        Mutex<BTreeMap<Seat, Vec<senate_core::conference::ConferenceSubscription>>>,
     activity: activity::ActivityHub,
     /// Wakes the batcher.
     pub(crate) work: Notify,
@@ -1317,6 +1319,7 @@ impl Shared {
             uplink,
             timing: common.timing,
             streams: Mutex::new(BTreeMap::new()),
+            conference_subscriptions: Mutex::new(BTreeMap::new()),
             activity: activity::ActivityHub::default(),
             work: Notify::new(),
             committees_changed: Notify::new(),
@@ -1864,8 +1867,19 @@ impl Shared {
         Ok(set)
     }
 
+    pub(crate) fn set_conference_subscriptions(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        subscriptions: Vec<senate_core::conference::ConferenceSubscription>,
+    ) {
+        lock(&self.conference_subscriptions)
+            .insert((agent.clone(), committee.clone()), subscriptions);
+        self.committees_changed.notify_one();
+    }
+
     fn reconcile(self: &Arc<Self>) {
-        let desired = match self.desired_seats() {
+        let mut desired = match self.desired_seats() {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("cannot read sessions: {e}");
@@ -1882,6 +1896,21 @@ impl Shared {
                 tokio::spawn(async move { shared.register_companion(&agent).await });
             }
         }
+        let mut subscriptions = lock(&self.conference_subscriptions);
+        subscriptions.retain(|seat, _| desired.contains(seat));
+        for ((agent, _), rooms) in subscriptions.iter() {
+            for room in rooms {
+                let committee = room.id.as_committee_id();
+                if room.end.is_none_or(|end| {
+                    self.store
+                        .delivered_cursor(agent, &committee)
+                        .is_ok_and(|seq| seq < end)
+                }) {
+                    desired.insert((agent.clone(), committee));
+                }
+            }
+        }
+        drop(subscriptions);
         let mut streams = lock(&self.streams);
         streams.retain(|(agent, committee), worker| {
             let keep = desired.contains(&(agent.clone(), committee.clone()));
@@ -1895,7 +1924,9 @@ impl Shared {
             if let std::collections::btree_map::Entry::Vacant(slot) = streams.entry(seat) {
                 let (agent, committee) = slot.key().clone();
                 tracing::info!(%agent, %committee, "joining committee");
-                if let Some(duty) = self.config.agent.duty() {
+                if !senate_core::is_conference_stream(&committee)
+                    && let Some(duty) = self.config.agent.duty()
+                {
                     let shared = self.clone();
                     let (agent, committee) = (agent.clone(), committee.clone());
                     tokio::spawn(async move {

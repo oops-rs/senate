@@ -157,6 +157,7 @@ async fn w4_s1_convene_attend_delegate_quorum_in_session_and_sse() {
             .unwrap()
             .unwrap();
         if let Ok(ev) = serde_json::from_str::<Event>(&next.data)
+            && ev.body.contains("quorum reached")
             && ev.meta.get(meta::CONFERENCE_STATE) == Some(&json!("in_session"))
         {
             saw_in_session = true;
@@ -164,6 +165,53 @@ async fn w4_s1_convene_attend_delegate_quorum_in_session_and_sse() {
         }
     }
     assert!(saw_in_session, "expected SSE InSession transition event");
+
+    // An already-open named stream must honor a subsequent seat change.
+    let detail: ConferenceDetail = server
+        .request(Method::GET, &conference_path(&summary.id), ALICE)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let after = detail.events.last().unwrap().seq.to_string();
+    let stream = server
+        .request(Method::GET, &conference_stream_path(&summary.id), CAROL)
+        .query(&[("senator", "commons-delegate"), ("after", after.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut former = stream.bytes_stream().eventsource();
+    assert_eq!(
+        former.next().await.unwrap().unwrap().event,
+        senate_core::api::SSE_OFFICE
+    );
+
+    let replaced = server
+        .request(Method::POST, &conference_rsvp_path(&summary.id), CAROL)
+        .json(&ConferenceRsvpAction::Attend {
+            target: Some(Locator::on(commons, Address::Chair)),
+            participant: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replaced.status(), StatusCode::OK);
+    assert!(
+        tokio::time::timeout(common::WAIT, former.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replay = server
+        .request(Method::GET, &conference_events_path(&summary.id), CAROL)
+        .query(&[("senator", "commons-delegate")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
 
     // Verify invite events arrived in senate and commons committee logs.
     let senate_events: EventsPage = server
@@ -239,6 +287,26 @@ async fn w4_s2_cross_committee_isolation_and_office_key_protection() {
             .status(),
         StatusCode::FORBIDDEN
     );
+
+    // A named subscriber must control a seated actor, even if their person
+    // already qualifies to read the room as an invitee.
+    for (token, actor) in [(CAROL, "carol"), (BOB, "bob-uninvited-agent")] {
+        for endpoint in [
+            conference_events_path(&created.id),
+            conference_stream_path(&created.id),
+        ] {
+            assert_eq!(
+                server
+                    .request(Method::GET, &endpoint, token)
+                    .query(&[("senator", actor)])
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
 
     // Non-participant Carol's conference list does not show Alice+Bob's conference.
     let carol_list: ConferenceList = server

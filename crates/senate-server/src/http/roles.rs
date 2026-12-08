@@ -23,7 +23,7 @@ use super::{
 /// it there. A senator carrying one could pass a message off as the
 /// desk's, or have the server relay a "Speaker's" answer into another
 /// committee's thread.
-const OFFICE_KEYS: [&str; 14] = [
+const OFFICE_KEYS: [&str; 15] = [
     meta::ACTED_BY,
     meta::INITIATED_BY,
     meta::ORIGIN,
@@ -38,6 +38,7 @@ const OFFICE_KEYS: [&str; 14] = [
     meta::CONFERENCE_DECISION,
     meta::CONFERENCE_REPORT,
     meta::CONFERENCE_STATE,
+    senate_core::conference::PUSH_TARGETS,
 ];
 
 pub(super) fn reject_office_keys(event: &NewEvent, sender: Sender) -> Result<(), ApiFailure> {

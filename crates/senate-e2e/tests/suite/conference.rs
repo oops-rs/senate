@@ -316,3 +316,165 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
     alice.close().await;
     world.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conference_notifications_reach_home_sessions_and_replay_privately() {
+    use senate_bridge::ipc::ConferenceRequest;
+    use senate_core::conference::Stance;
+
+    let world = Setup::new().locale(senate_core::Locale::En).start().await;
+    let alpha = CommitteeId::new("alpha").unwrap();
+    let beta = CommitteeId::new("beta").unwrap();
+    let mut a = world.laptop("alice");
+    let mut b = world.laptop("bob");
+    let mut c = world.laptop("carol");
+    for (laptop, committee) in [(&mut a, &alpha), (&mut b, &beta), (&mut c, &alpha)] {
+        std::fs::write(laptop.work.join(".senate/committee"), committee.as_str()).unwrap();
+        laptop.open().await;
+    }
+    let a_inbox = a.inbox("in");
+    let b_inbox = b.inbox("in");
+    let c_inbox = c.inbox("in");
+    a.session_start_as("a", &a_inbox, "chair-a").await;
+    b.session_start_as("b", &b_inbox, "chair-b").await;
+    c.session_start_as("c", &c_inbox, "senator-c").await;
+    world
+        .hub()
+        .set_chair(&alpha, path("chair-a"))
+        .await
+        .unwrap();
+    world.hub().set_chair(&beta, path("chair-b")).await.unwrap();
+
+    let a_session = SessionSelector {
+        session_id: Some("a".into()),
+        ..Default::default()
+    };
+    let b_session = SessionSelector {
+        session_id: Some("b".into()),
+        ..Default::default()
+    };
+    let a_seat = Locator::on(alpha.clone(), Address::Chair);
+    let b_seat = Locator::on(beta.clone(), Address::Chair);
+    let topic = "Private quorum test";
+    let opened: ConferenceSummary = a
+        .ipc(Request::Conference(ConferenceRequest::Convene {
+            review: Default::default(),
+            session: a_session.clone(),
+            topic: topic.into(),
+            seats: vec![
+                ConferenceSeatInput {
+                    target: a_seat.clone(),
+                },
+                ConferenceSeatInput {
+                    target: b_seat.clone(),
+                },
+            ],
+            linked_threads: vec![],
+        }))
+        .await;
+    assert_eq!(opened.state, ConferenceState::Convening);
+    b_inbox
+        .wait_for("Conference invited: Private quorum test")
+        .await;
+
+    let id = opened.id;
+    for (laptop, session, target) in [(&a, &a_session, a_seat), (&b, &b_session, b_seat)] {
+        let _: ConferenceSummary = laptop
+            .ipc(Request::Conference(ConferenceRequest::Rsvp {
+                session: session.clone(),
+                id: id.clone(),
+                action: ConferenceRsvpAction::Attend {
+                    target: Some(target),
+                    participant: None,
+                },
+            }))
+            .await;
+    }
+    let quorum = "Conference in session (quorum reached)";
+    let push = a_inbox.wait_for(quorum).await;
+    assert!(push.contains(&format!("[senate · {id} · seq ")), "{push}");
+    assert!(
+        push.contains("↳ Reply with mcp__senate__conference(action=\"post\""),
+        "{push}"
+    );
+    b_inbox.wait_for(quorum).await;
+
+    let body = "Only the beta chair should get this post";
+    let post: PostConferenceEventResponse = a
+        .ipc(Request::Conference(ConferenceRequest::Post {
+            session: a_session.clone(),
+            id: id.clone(),
+            body: body.into(),
+            to: vec![senator("chair-b"), senator("chair-a"), senator("senator-c")],
+        }))
+        .await;
+    assert_eq!(post.push_targets, vec![senator("chair-b")]);
+    let pushed = b_inbox.wait_for(body).await;
+    assert!(pushed.contains(&format!("[senate · {id} · seq {} · from ", post.event.seq)));
+
+    let signoff = Request::Conference(ConferenceRequest::Signoff {
+        session: b_session,
+        id: id.clone(),
+        stance: Stance::Approve,
+        note: None,
+        target: None,
+    });
+    let _: ConferenceSummary = b.ipc(signoff.clone()).await;
+    let _: ConferenceSummary = b.ipc(signoff).await;
+    a_inbox.wait_for("signed off for beta::chair").await;
+
+    b.close().await;
+    let _: ConferenceSummary = a
+        .ipc(Request::Conference(ConferenceRequest::Adjourn {
+            decision: Default::default(),
+            session: a_session,
+            id: id.clone(),
+            summary: "Private adjournment".into(),
+            decisions: vec![],
+            action_items: vec![],
+        }))
+        .await;
+    let closed = a_inbox.wait_for("Private adjournment").await;
+    assert!(closed.contains("↳ Conference adjourned. Read"));
+    b.open().await;
+    let replayed = b_inbox.wait_for("Private adjournment").await;
+    assert!(replayed.contains(&format!("[senate · {id} · seq ")));
+
+    // A later message on Carol's normal stream proves it was receiving live
+    // events while the conference ran, including on the convener's committee.
+    let marker = "Public event after private conference";
+    world
+        .hub()
+        .append(NewEvent::new(alpha, Kind::Note, person("alice"), marker).to(senator("senator-c")))
+        .await
+        .unwrap();
+    c_inbox.wait_for(marker).await;
+    assert!(
+        c_inbox
+            .messages()
+            .iter()
+            .all(|message| !message.contains(id.as_str()))
+    );
+    assert!(
+        a_inbox
+            .messages()
+            .iter()
+            .all(|message| !message.contains(body))
+    );
+    for (inbox, needle) in [
+        (&a_inbox, quorum),
+        (&b_inbox, body),
+        (&a_inbox, "signed off for beta::chair"),
+        (&a_inbox, "Private adjournment"),
+        (&b_inbox, "Private adjournment"),
+    ] {
+        assert_eq!(
+            inbox
+                .messages()
+                .iter()
+                .map(|message| message.matches(needle).count())
+                .sum::<usize>(),
+            1
+        );
+    }
+}

@@ -17,6 +17,8 @@ use crate::locator::Locator;
 
 /// Prefix shared by every isolated conference stream id (`conf-<ulid>`).
 pub const CONFERENCE_PREFIX: &str = "conf-";
+/// Server-computed turn recipients, independent of the post's display addressees.
+pub const PUSH_TARGETS: &str = "conference_push_targets";
 /// Maximum topic length for a conference.
 pub const MAX_TOPIC_CHARS: usize = 160;
 /// Maximum decisions in a conference report.
@@ -65,6 +67,13 @@ impl ConferenceId {
     pub fn as_committee_id(&self) -> CommitteeId {
         CommitteeId::new(self.0.clone()).expect("ConferenceId is always a valid CommitteeId")
     }
+}
+
+/// A room this senator can follow. Closed rooms retain a replay boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConferenceSubscription {
+    pub id: ConferenceId,
+    pub end: Option<Seq>,
 }
 
 /// Returns `true` if `committee` is an isolated conference room stream

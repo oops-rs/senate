@@ -52,6 +52,19 @@ fn secretary_delivery_banner(event: &Event, agent: &SenatorName, locale: Locale)
     ))
 }
 
+fn conference_target(event: &Event, agent: &SenatorName) -> bool {
+    let recipient = Address::senator(agent).to_string();
+    event
+        .meta
+        .get(senate_core::conference::PUSH_TARGETS)
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|target| target.as_str() == Some(&recipient))
+        })
+}
+
 impl Shared {
     // ---- log epochs and resyncs -------------------------------------------
 
@@ -215,7 +228,12 @@ impl Shared {
         if self.store.has_cursor(agent, committee)? {
             return Ok(());
         }
-        let (delivered, reported, from) = self.seed_point(agent, committee, false).await?;
+        let (delivered, reported, from) = if senate_core::is_conference_stream(committee) {
+            // The room may have already reached quorum before its first connection.
+            (Seq::ZERO, Seq::ZERO, "the start of the conference")
+        } else {
+            self.seed_point(agent, committee, false).await?
+        };
         let _guard = self.intake_guard(generation).await?;
         if self
             .store
@@ -286,7 +304,14 @@ impl Shared {
         after: Seq,
         limit: usize,
     ) -> Result<Option<RawPage>, Intake> {
-        match self.api.events(committee, after, Some(limit)).await {
+        self.checked_page(self.api.events(committee, after, Some(limit)).await)
+    }
+
+    fn checked_page(
+        &self,
+        page: Result<RawPage, ApiClientError>,
+    ) -> Result<Option<RawPage>, Intake> {
+        match page {
             Ok(page) => {
                 self.check_epoch(page.epoch.as_deref())?;
                 Ok(Some(page))
@@ -385,7 +410,16 @@ impl Shared {
         dirty: &Notify,
     ) -> Result<(), Intake> {
         loop {
-            let Some(page) = self.page(committee, after, api::MAX_PAGE).await? else {
+            let page = if let Ok(id) = committee.as_str().parse::<senate_core::ConferenceId>() {
+                self.checked_page(
+                    self.api
+                        .conference_events(&id, after, api::MAX_PAGE, agent)
+                        .await,
+                )?
+            } else {
+                self.page(committee, after, api::MAX_PAGE).await?
+            };
+            let Some(page) = page else {
                 // Our cursor is beyond the log, yet the stream sent `until`.
                 return Err(Intake::Resync(Resync::CursorAhead));
             };
@@ -472,6 +506,34 @@ impl Shared {
         event: &Event,
         dirty: &Notify,
     ) -> Result<(), StoreError> {
+        if senate_core::is_conference_stream(&event.committee) {
+            let recipient = Address::senator(agent);
+            // Older posts did not store the floor decision. Only historical
+            // lifecycle notes have reliable delivery targets.
+            let directed = event.from != recipient
+                && if event.meta.contains_key(meta::CONFERENCE_STATE) {
+                    event.to.contains(&recipient)
+                } else {
+                    conference_target(event, agent)
+                };
+            if self.store.ingest(agent, event, directed, None)?.is_some() {
+                if directed {
+                    self.work.notify_one();
+                }
+                if event
+                    .meta
+                    .get(meta::CONFERENCE_STATE)
+                    .and_then(|v| v.as_str())
+                    == Some("adjourned")
+                {
+                    self.committees_changed.notify_one();
+                }
+                if event.meta.contains_key(meta::CONFERENCE_STATE) {
+                    self.publish(WatchEvent::ConferencesChanged);
+                }
+            }
+            return Ok(());
+        }
         if let Some(cached) = lock(&self.escalations).get_mut(&event.committee)
             && event.seq > cached.head
         {
@@ -515,7 +577,9 @@ impl Shared {
         // it happens to have a stream on the origin too.
         let directed = directed
             && !(event.committee.as_str() != default_secretary::COMMITTEE
-                && secretary_summon_recipient(event, agent));
+                && secretary_summon_recipient(event, agent))
+            && !(event.meta.contains_key(meta::CONFERENCE_REPORT)
+                && conference_target(event, agent));
         let cap = if directed {
             self.unbound_cap(agent, &event.committee)?
         } else {
@@ -888,6 +952,15 @@ impl Shared {
     /// in `meta.triage`, so its header can say so (`unsure` when none came
     /// in time).
     pub(super) fn annotate(&self, agent: &SenatorName, mut event: Event) -> Event {
+        if senate_core::is_conference_stream(&event.committee) {
+            event.meta.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    meta::CONFERENCE_ID | meta::CONFERENCE_STATE | meta::CONFERENCE_REPORT
+                )
+            });
+            return event;
+        }
         if let Some(banner) = secretary_delivery_banner(&event, agent, self.locale) {
             event.body = format!("{banner}\n\n{}", event.body);
         }

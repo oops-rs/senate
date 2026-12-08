@@ -188,6 +188,9 @@ pub const SSE_EVENT: &str = "event";
 pub const SSE_PING: &str = "ping";
 /// The Speaker's office, on every stream (see the module docs).
 pub const SSE_OFFICE: &str = "office";
+/// Authorized conference subscriptions, separate from the committee cursor.
+pub const SSE_CONFERENCES: &str = "conferences";
+pub const WATCH_CONFERENCES_HEADER: &str = "x-senate-watch-conferences";
 pub const SSE_PING_SECS: u64 = 15;
 /// Upper bound the server applies to `limit`.
 pub const MAX_PAGE: usize = 500;

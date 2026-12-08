@@ -5,12 +5,13 @@ use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response, Sse};
-use senate_core::api::StreamQuery;
+use senate_core::api::{DEFAULT_PAGE, EventsPage, MAX_PAGE, StreamQuery};
 use senate_core::conference::{
     AdjournConferenceRequest, ConferenceDetail, ConferenceId, ConferenceList, ConferenceRsvpAction,
     ConferenceSummary, CreateConferenceRequest, PostConferenceEventRequest,
     PostConferenceEventResponse,
 };
+use senate_core::{Hub, SenatorName, Seq};
 
 use super::{
     ApiFailure, AppState, Person, json_body, last_event_id, query, reject_cursor_ahead, sse,
@@ -129,6 +130,41 @@ pub(super) async fn post_event(
     ))
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct RoomEventsQuery {
+    #[serde(default)]
+    after: Seq,
+    limit: Option<usize>,
+    senator: SenatorName,
+}
+
+pub(super) async fn events(
+    State(state): State<AppState>,
+    person: Person,
+    path: Result<Path<String>, PathRejection>,
+    params: Result<Query<RoomEventsQuery>, QueryRejection>,
+) -> Result<Json<EventsPage>, ApiFailure> {
+    let id = conference_id(path)?;
+    let params = query(params)?;
+    state
+        .hub
+        .authorize_conference_stream(&person.0, &id, Some(&params.senator))
+        .await?;
+    let committee = id.as_committee_id();
+    let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let mut events = state.hub.read(&committee, params.after, limit + 1).await?;
+    state
+        .hub
+        .authorize_conference_stream(&person.0, &id, Some(&params.senator))
+        .await?;
+    if events.is_empty() {
+        reject_cursor_ahead(&state, &committee, params.after).await?;
+    }
+    let has_more = events.len() > limit;
+    events.truncate(limit);
+    Ok(Json(EventsPage { events, has_more }))
+}
+
 pub(super) async fn stream(
     State(state): State<AppState>,
     person: Person,
@@ -138,21 +174,26 @@ pub(super) async fn stream(
 ) -> Result<Response, ApiFailure> {
     let id = conference_id(path)?;
     let params = query(params)?;
-    let agent = state
+    state
         .hub
         .authorize_conference_stream(&person.0, &id, params.senator.as_ref())
         .await?;
     let stream_id = id.as_committee_id();
     let after = last_event_id(&headers)?.unwrap_or(params.after);
     reject_cursor_ahead(&state, &stream_id, after).await?;
-    let live = state.hub.open_stream(&stream_id, agent.as_ref()).await?;
+    // Conference seats are independent of committee presence.
+    let live = state.hub.open_stream(&stream_id, None).await?;
     let feed = sse::feed(
         state.hub.clone(),
         stream_id,
         live,
         after,
         state.ping_every,
-        None,
+        sse::Access::Conference {
+            person: person.0,
+            id,
+            senator: params.senator,
+        },
     );
     let mut response = Sse::new(feed).into_response();
     response
