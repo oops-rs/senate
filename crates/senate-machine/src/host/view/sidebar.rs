@@ -1,6 +1,7 @@
 //! Navigation uses the same session indices as the terminal mirrors. Group
 //! rows point at their first member and never open a separate watch socket.
 use super::*;
+use senate_core::SeatStatus;
 use std::collections::BTreeSet;
 
 const REVEAL: Duration = Duration::from_millis(500);
@@ -12,12 +13,16 @@ const GOLD: &str = "\x1b[0;38;2;245;158;11m";
 pub(super) enum Item {
     Header(usize),
     Session(usize),
+    Conference(usize),
+    Delegate(usize, usize, Option<usize>),
+    Section(&'static str, &'static str),
 }
 
 impl Item {
-    pub(super) fn index(self) -> usize {
+    fn tile(self) -> Option<usize> {
         match self {
-            Self::Header(i) | Self::Session(i) => i,
+            Self::Header(i) | Self::Session(i) | Self::Delegate(_, _, Some(i)) => Some(i),
+            _ => None,
         }
     }
 }
@@ -35,6 +40,8 @@ pub(super) struct Sidebar {
     pub focused: bool,
     pub visible: Option<bool>,
     collapsed: BTreeSet<String>,
+    collapsed_rooms: BTreeSet<ConferenceId>,
+    delegate_room: Option<ConferenceId>,
     peek: Option<Peek>,
     new_committees: BTreeMap<String, Instant>,
     new_senators: BTreeMap<String, Instant>,
@@ -49,6 +56,8 @@ impl Default for Sidebar {
             focused: true,
             visible: None,
             collapsed: BTreeSet::new(),
+            collapsed_rooms: BTreeSet::new(),
+            delegate_room: None,
             peek: None,
             new_committees: BTreeMap::new(),
             new_senators: BTreeMap::new(),
@@ -73,20 +82,29 @@ impl Sidebar {
         self.peek.is_some()
     }
 
-    pub(super) fn note_arrivals(&mut self, old: &[Tile], new: &[Session], cols: u16, now: Instant) {
+    pub(super) fn note_arrivals(
+        &mut self,
+        old: &[Tile],
+        new: &[Session],
+        cols: u16,
+        now: Instant,
+        conferences: &Conferences,
+    ) {
         let committees: BTreeSet<_> = old
             .iter()
-            .filter(|t| !t.session.pinned && self.includes(&t.session))
+            .filter(|t| {
+                !t.session.pinned && self.includes(&t.session) && !conferences.ephemeral(&t.session)
+            })
             .map(|t| t.session.committee.as_str())
             .collect();
         let senators: BTreeSet<_> = old
             .iter()
-            .filter(|t| self.includes(&t.session))
+            .filter(|t| self.includes(&t.session) && !conferences.ephemeral(&t.session))
             .map(|t| senator_key(&t.session))
             .collect();
         let mut arrival = None;
         for session in new {
-            if !self.includes(session) {
+            if !self.includes(session) || conferences.ephemeral(session) {
                 continue;
             }
             if !session.pinned && !committees.contains(session.committee.as_str()) {
@@ -141,10 +159,15 @@ impl Sidebar {
         s.pinned || self.all || s.state != State::Stopped
     }
 
-    fn groups<'a>(&self, tiles: &'a [Tile]) -> BTreeMap<&'a str, Vec<usize>> {
+    fn groups<'a>(
+        &self,
+        tiles: &'a [Tile],
+        conferences: &Conferences,
+    ) -> BTreeMap<&'a str, Vec<usize>> {
         let mut groups = BTreeMap::<&str, Vec<usize>>::new();
         for (i, t) in tiles.iter().enumerate() {
-            if !t.session.pinned && self.includes(&t.session) {
+            if !t.session.pinned && self.includes(&t.session) && !conferences.ephemeral(&t.session)
+            {
                 groups.entry(&t.session.committee).or_default().push(i);
             }
         }
@@ -160,28 +183,69 @@ impl Sidebar {
         }
         groups
     }
+}
 
-    fn rows(&self, tiles: &[Tile]) -> Vec<Item> {
+impl Viewer {
+    fn sidebar_rows(&self) -> Vec<Item> {
         let mut rows = Vec::new();
-        if let Some(i) = tiles.iter().position(|t| t.session.pinned) {
-            rows.push(Item::Session(i));
+        let mut visible = self.conferences.visible(self.sidebar.all).peekable();
+        if visible.peek().is_some() {
+            rows.push(Item::Section("联席会议", "CONFERENCES"));
         }
-        for (name, members) in self.groups(tiles) {
+        for (room, summary) in visible {
+            rows.push(Item::Conference(room));
+            if self.sidebar.collapsed_rooms.contains(&summary.id) {
+                continue;
+            }
+            for (index, seat) in summary.seats.iter().enumerate() {
+                if conference::is_delegate(seat) {
+                    let tile = self
+                        .tiles
+                        .iter()
+                        .position(|t| conference::matches_delegate(seat, &t.session));
+                    rows.push(Item::Delegate(room, index, tile));
+                }
+            }
+        }
+        rows.push(Item::Section("委员会", "COMMITTEES"));
+        for (name, members) in self.sidebar.groups(&self.tiles, &self.conferences) {
             rows.push(Item::Header(members[0]));
-            if !self.collapsed.contains(name) {
+            if !self.sidebar.collapsed.contains(name) {
                 rows.extend(members.into_iter().map(Item::Session));
             }
         }
         rows
     }
-}
 
-impl Viewer {
+    pub(super) fn select_session(&mut self, tile: usize) {
+        let delegate = self
+            .conferences
+            .visible(self.sidebar.all)
+            .find_map(|(room, summary)| {
+                summary
+                    .seats
+                    .iter()
+                    .position(|seat| conference::matches_delegate(seat, &self.tiles[tile].session))
+                    .map(|seat| Item::Delegate(room, seat, Some(tile)))
+            });
+        self.select(delegate.unwrap_or(Item::Session(tile)));
+    }
+
+    fn pinned_item(&self) -> Option<Item> {
+        self.tiles
+            .iter()
+            .position(|t| t.session.pinned)
+            .map(Item::Session)
+    }
+
     pub(super) fn group_members(&self) -> Vec<usize> {
         let Some(tile) = self.tiles.get(self.focus) else {
             return vec![];
         };
-        if tile.session.pinned {
+        if tile.session.pinned
+            || self.sidebar.delegate_room.is_some()
+            || self.conferences.ephemeral(&tile.session)
+        {
             return vec![self.focus];
         }
         self.tiles
@@ -191,12 +255,16 @@ impl Viewer {
                 !t.session.pinned
                     && self.sidebar.includes(&t.session)
                     && t.session.committee == tile.session.committee
+                    && !self.conferences.ephemeral(&t.session)
             })
             .map(|(i, _)| i)
             .collect()
     }
 
     pub(super) fn main_tiles(&self) -> Vec<usize> {
+        if self.conferences.room.is_some() {
+            return Vec::new();
+        }
         if self.sidebar.zoom
             && self
                 .tiles
@@ -210,6 +278,13 @@ impl Viewer {
     }
 
     fn selected_row(&self, item: Item) -> bool {
+        if let Some(room) = &self.conferences.room {
+            return matches!(item, Item::Conference(i) if self.conferences.summaries[i].id == room.id);
+        }
+        if let Some(id) = &self.sidebar.delegate_room {
+            return matches!(item, Item::Delegate(i, _, Some(tile))
+                if tile == self.focus && &self.conferences.summaries[i].id == id);
+        }
         match item {
             Item::Header(i) => {
                 self.sidebar.header
@@ -218,11 +293,34 @@ impl Viewer {
                     })
             }
             Item::Session(i) => !self.sidebar.header && self.focus == i,
+            _ => false,
         }
     }
 
     pub(super) fn select(&mut self, item: Item) {
-        self.focus = item.index();
+        if let Item::Conference(i) = item {
+            let id = &self.conferences.summaries[i].id;
+            if self
+                .conferences
+                .room
+                .as_ref()
+                .is_none_or(|room| &room.id != id)
+            {
+                self.conferences.room = Some(conference::Room::new(id.clone()));
+            }
+            return;
+        }
+        let Some(tile) = item.tile() else { return };
+        self.conferences.room = None;
+        self.sidebar.delegate_room = match item {
+            Item::Delegate(room, _, _) => {
+                let id = self.conferences.summaries[room].id.clone();
+                self.sidebar.collapsed_rooms.remove(&id);
+                Some(id)
+            }
+            _ => None,
+        };
+        self.focus = tile;
         self.sidebar.header = matches!(item, Item::Header(_));
         self.sidebar.zoom = !self.sidebar.header;
         if !self.sidebar.header {
@@ -230,13 +328,58 @@ impl Viewer {
                 .collapsed
                 .remove(&self.tiles[self.focus].session.committee);
         }
+        if matches!(item, Item::Delegate(..)) {
+            self.render_mode = RenderMode::Chat;
+        }
     }
 
     pub(super) fn initial(&mut self, preferred: Option<&str>) {
-        let rows = self.sidebar.rows(&self.tiles);
-        let item = rows.iter().find(|r| matches!(r, Item::Header(i) if Some(self.tiles[*i].session.committee.as_str()) == preferred)).or(rows.first());
-        if let Some(&item) = item {
+        self.conferences.room = None;
+        self.sidebar.delegate_room = None;
+        let rows = self.sidebar_rows();
+        let first = rows.iter().copied().find(|r| matches!(r, Item::Header(i) if Some(self.tiles[*i].session.committee.as_str()) == preferred));
+        if let Some(item) = first.or_else(|| self.pinned_item()).or_else(|| {
+            rows.into_iter()
+                .find(|item| item.tile().is_some() || matches!(item, Item::Conference(_)))
+        }) {
             self.select(item);
+        }
+    }
+
+    pub(super) fn reconcile_conference_focus(&mut self) {
+        if self.conferences.room.is_some() {
+            if self.conferences.selected().is_none_or(|summary| {
+                !self.sidebar.all && summary.state == ConferenceState::Adjourned
+            }) {
+                self.initial(None);
+            }
+        } else {
+            let Some(tile) = self.tiles.get(self.focus) else {
+                self.initial(None);
+                return;
+            };
+            let visible_delegate =
+                self.conferences
+                    .visible(self.sidebar.all)
+                    .any(|(_, summary)| {
+                        self.sidebar
+                            .delegate_room
+                            .as_ref()
+                            .is_none_or(|id| id == &summary.id)
+                            && summary
+                                .seats
+                                .iter()
+                                .any(|seat| conference::matches_delegate(seat, &tile.session))
+                    });
+            if (self.sidebar.delegate_room.is_some() || self.conferences.ephemeral(&tile.session))
+                && !visible_delegate
+            {
+                self.initial(None);
+            } else if self.sidebar.delegate_room.is_none()
+                && self.conferences.ephemeral(&tile.session)
+            {
+                self.select_session(self.focus);
+            }
         }
     }
 
@@ -293,15 +436,21 @@ impl Viewer {
             }
             Key::All => {
                 self.sidebar.all = !self.sidebar.all;
-                if self
-                    .tiles
-                    .get(self.focus)
-                    .is_none_or(|t| !self.sidebar.includes(&t.session))
+                self.reconcile_conference_focus();
+                if self.conferences.room.is_none()
+                    && self
+                        .tiles
+                        .get(self.focus)
+                        .is_none_or(|t| !self.sidebar.includes(&t.session))
                 {
                     self.initial(None);
                 }
             }
-            Key::G if self.last_g.is_none() => {
+            Key::G
+                if self.last_g.is_none()
+                    && self.conferences.room.is_none()
+                    && self.sidebar.delegate_room.is_none() =>
+            {
                 if let Some(tile) = self.tiles.get(self.focus) {
                     self.sidebar.zoom = tile.session.pinned || !self.sidebar.zoom;
                     self.sidebar.header = !self.sidebar.zoom;
@@ -312,7 +461,24 @@ impl Viewer {
                 self.last_g = Some(std::time::Instant::now());
             }
             Key::Right | Key::Left if sidebar_focus => {
-                if let Some(t) = self.tiles.get(self.focus)
+                if let Some(summary) = self.conferences.selected() {
+                    if key == Key::Left {
+                        self.sidebar.collapsed_rooms.insert(summary.id.clone());
+                    } else {
+                        self.sidebar.collapsed_rooms.remove(&summary.id);
+                    }
+                } else if let Some(id) = self.sidebar.delegate_room.as_ref()
+                    && let Some(i) = self
+                        .conferences
+                        .summaries
+                        .iter()
+                        .position(|summary| &summary.id == id)
+                {
+                    if key == Key::Left {
+                        self.sidebar.collapsed_rooms.insert(id.clone());
+                        self.select(Item::Conference(i));
+                    }
+                } else if let Some(t) = self.tiles.get(self.focus)
                     && !t.session.pinned
                 {
                     let group = t.session.committee.clone();
@@ -327,7 +493,13 @@ impl Viewer {
             }
             _ => {
                 let items = if sidebar_focus {
-                    self.sidebar.rows(&self.tiles)
+                    self.pinned_item()
+                        .into_iter()
+                        .chain(self.sidebar_rows())
+                        .filter(|item| item.tile().is_some() || matches!(item, Item::Conference(_)))
+                        .collect::<Vec<_>>()
+                } else if self.conferences.room.is_some() {
+                    Vec::new()
                 } else {
                     self.group_members()
                         .into_iter()
@@ -343,7 +515,7 @@ impl Viewer {
                         if sidebar_focus {
                             self.selected_row(i)
                         } else {
-                            i.index() == self.focus
+                            i.tile() == Some(self.focus)
                         }
                     })
                     .unwrap_or(0);
@@ -364,12 +536,14 @@ impl Viewer {
                 if sidebar_focus {
                     self.select(items[i]);
                 } else {
+                    let tile = items[i]
+                        .tile()
+                        .expect("main pane navigation contains only tiles");
                     if key == Key::G {
-                        self.sidebar.zoom =
-                            self.tiles[items[i].index()].session.pinned || !self.sidebar.zoom;
+                        self.sidebar.zoom = self.tiles[tile].session.pinned || !self.sidebar.zoom;
                         self.sidebar.header = !self.sidebar.zoom;
                     }
-                    self.focus = items[i].index();
+                    self.focus = tile;
                 }
                 self.last_g = None;
             }
@@ -383,40 +557,17 @@ impl Viewer {
         let content_width = width - 1;
         let now = Instant::now();
         let cw = usize::from(content_width);
-        let rows = self.sidebar.rows(&self.tiles);
-        let pinned = rows
-            .first()
-            .copied()
-            .filter(|r| self.tiles[r.index()].session.pinned);
-        let groups_map = self.sidebar.groups(&self.tiles);
-        let groups = &rows[usize::from(pinned.is_some())..];
+        let pinned = self.pinned_item();
+        let groups_map = self.sidebar.groups(&self.tiles, &self.conferences);
+        let rows = self.sidebar_rows();
+        let groups = self.visible_sidebar_rows(&rows, height);
         let visible_sessions = self
             .tiles
             .iter()
-            .filter(|t| self.sidebar.includes(&t.session))
-            .count();
-
-        let body_top: u16 = 5;
-        let room = usize::from(height.saturating_sub(body_top));
-        let selected = groups
-            .iter()
-            .position(|&r| self.selected_row(r))
-            .unwrap_or(0);
-        let anchor = self
-            .sidebar
-            .peek
-            .as_ref()
-            .and_then(|peek| {
-                groups.iter().rposition(|&item| {
-                    let session = &self.tiles[item.index()].session;
-                    match item {
-                        Item::Header(_) => session.committee == peek.committee,
-                        Item::Session(_) => senator_key(session) == peek.senator,
-                    }
-                })
+            .filter(|t| {
+                self.sidebar.includes(&t.session) && !self.conferences.ephemeral(&t.session)
             })
-            .unwrap_or(selected);
-        let start = (anchor + 1).saturating_sub(room);
+            .count();
 
         for row in 0..height {
             let out = frame.region(row, 0);
@@ -465,37 +616,140 @@ impl Viewer {
                     out.push_str("\x1b[0m");
                     erase(out, content_width);
                 }
-                4 => {
-                    out.push_str("\x1b[0;2m");
-                    erase(out, content_width);
-                    out.push_str(&fit_with(
-                        self.locale.pick(" 委员会", " COMMITTEES"),
-                        cw,
-                        self.widths,
-                    ));
-                    out.push_str("\x1b[0m");
-                }
-                _ => {
-                    if let Some(item) = groups.get(start + usize::from(row - body_top)).copied() {
-                        match item {
-                            Item::Header(_) => {
-                                let committee = &self.tiles[item.index()].session.committee;
-                                let count = groups_map.get(committee.as_str()).map_or(0, Vec::len);
-                                self.paint_header_row(out, item, count, content_width, now);
-                            }
-                            Item::Session(_) => {
-                                self.paint_session_row(out, item, 3, content_width, now);
-                            }
-                        }
-                    } else {
+                _ => match groups.get(usize::from(row - 4)).copied() {
+                    Some(item @ Item::Header(i)) => {
+                        let committee = &self.tiles[i].session.committee;
+                        let count = groups_map.get(committee.as_str()).map_or(0, Vec::len);
+                        self.paint_header_row(out, item, count, content_width, now);
+                    }
+                    Some(item @ Item::Session(_)) => {
+                        self.paint_session_row(out, item, 3, content_width, now);
+                    }
+                    Some(Item::Section(zh, en)) => {
+                        out.push_str("\x1b[0;2m");
+                        erase(out, content_width);
+                        out.push_str(&fit_with(
+                            &format!(" {}", self.locale.pick(zh, en)),
+                            cw,
+                            self.widths,
+                        ));
+                        out.push_str("\x1b[0m");
+                    }
+                    Some(item) => self.paint_conference_row(out, item, content_width),
+                    None => {
                         out.push_str("\x1b[0m");
                         erase(out, content_width);
                     }
-                }
+                },
             }
             let border = frame.region(row, content_width);
             border.push_str("\x1b[0;2m│\x1b[0m");
         }
+    }
+
+    fn visible_sidebar_rows<'a>(&self, rows: &'a [Item], height: u16) -> &'a [Item] {
+        let room = usize::from(height.saturating_sub(4));
+        let selected = rows.iter().position(|&r| self.selected_row(r)).unwrap_or(0);
+        let anchor = self
+            .sidebar
+            .peek
+            .as_ref()
+            .and_then(|peek| {
+                rows.iter().rposition(|&item| {
+                    let Some(i) = item.tile() else { return false };
+                    let session = &self.tiles[i].session;
+                    match item {
+                        Item::Header(_) => session.committee == peek.committee,
+                        Item::Session(_) => senator_key(session) == peek.senator,
+                        _ => false,
+                    }
+                })
+            })
+            .unwrap_or(selected);
+        &rows[(anchor + 1).saturating_sub(room).min(rows.len())..]
+    }
+
+    pub(super) fn click_pane(&mut self, row: u16, col: u16, rows: u16, cols: u16) {
+        if self.conferences.visible(self.sidebar.all).next().is_none()
+            || row >= rows.saturating_sub(1)
+        {
+            return;
+        }
+        let side = self.sidebar.width(cols);
+        if col >= side {
+            self.sidebar.focused = false;
+            return;
+        }
+        self.sidebar.focused = true;
+        let items = self.sidebar_rows();
+        let item = match row {
+            2 => self.pinned_item(),
+            4.. => self
+                .visible_sidebar_rows(&items, rows - 1)
+                .get(usize::from(row - 4))
+                .copied(),
+            _ => None,
+        };
+        if let Some(item) = item {
+            self.select(item);
+        }
+    }
+
+    fn paint_conference_row(&self, out: &mut String, item: Item, width: u16) {
+        let selected = self.selected_row(item);
+        let style = if selected { "\x1b[0;7m" } else { "\x1b[0m" };
+        out.push_str(style);
+        erase(out, width);
+        let cw = usize::from(width);
+        match item {
+            Item::Conference(i) => {
+                let summary = &self.conferences.summaries[i];
+                let arrow = if self.sidebar.collapsed_rooms.contains(&summary.id) {
+                    "▸"
+                } else {
+                    "▾"
+                };
+                let seated = summary
+                    .seats
+                    .iter()
+                    .filter(|s| matches!(s.status, SeatStatus::Seated { .. }))
+                    .count();
+                if !selected {
+                    out.push_str("\x1b[1m");
+                }
+                paint_lr(
+                    out,
+                    &format!(" {arrow} {}", summary.topic),
+                    &format!("{seated}/{}", summary.seats.len()),
+                    cw,
+                    self.widths,
+                );
+            }
+            Item::Delegate(room, seat, tile) => {
+                let summary = &self.conferences.summaries[room];
+                let seat = &summary.seats[seat];
+                let width = self.widths.of("   ↳");
+                if width < cw {
+                    out.push_str("   ");
+                    if !selected {
+                        out.push_str(
+                            tile.map_or("\x1b[0;2m", |i| session_glyph(&self.tiles[i].session).1),
+                        );
+                    }
+                    out.push('↳');
+                    out.push_str(style);
+                    paint_lr(
+                        out,
+                        &format!(" {}", conference::seat_name(seat)),
+                        conference::stance(summary, seat),
+                        cw - width,
+                        self.widths,
+                    );
+                }
+            }
+            _ => unreachable!("conference painter receives room and delegate rows"),
+        }
+        out.push_str("\x1b[0m");
     }
 
     fn paint_header_row(
@@ -507,7 +761,7 @@ impl Viewer {
         now: Instant,
     ) {
         let cw = usize::from(content_width);
-        let s = &self.tiles[item.index()].session;
+        let s = &self.tiles[item.tile().expect("session row has a tile")].session;
         let collapsed = self.sidebar.collapsed.contains(&s.committee);
         let chevron = if collapsed { "▸" } else { "▾" };
         let label = if s.committee.is_empty() {
@@ -587,7 +841,7 @@ impl Viewer {
         now: Instant,
     ) {
         let cw = usize::from(content_width);
-        let idx = item.index();
+        let idx = item.tile().expect("session row has a tile");
         let s = &self.tiles[idx].session;
         let selected = self.selected_row(item);
         let active = self.focus == idx;
@@ -899,7 +1153,10 @@ mod tests {
                 })
                 .collect(),
         );
-        assert_eq!(v.sidebar.groups(&v.tiles)["c"], [5, 1, 4, 3, 0, 2]);
+        assert_eq!(
+            v.sidebar.groups(&v.tiles, &v.conferences)["c"],
+            [5, 1, 4, 3, 0, 2]
+        );
         assert!(v.paint(30, 120).contains("●"));
     }
 
@@ -931,15 +1188,13 @@ mod tests {
         key(&mut v, b"h");
         assert!(v.sidebar.header);
         assert!(
-            !v.sidebar
-                .rows(&v.tiles)
+            !v.sidebar_rows()
                 .iter()
                 .any(|r| matches!(r, Item::Session(1)))
         );
         key(&mut v, b"l");
         assert!(
-            v.sidebar
-                .rows(&v.tiles)
+            v.sidebar_rows()
                 .iter()
                 .any(|r| matches!(r, Item::Session(1)))
         );
@@ -1080,8 +1335,13 @@ mod tests {
         assert!(v.sidebar.new_committees.contains_key("beta"));
         assert!(v.sidebar.new_senators.contains_key(senator_key(&newcomer)));
         let another = row("another", "beta", State::Running);
-        v.sidebar
-            .note_arrivals(&v.tiles, &[another], 100, now + Duration::from_secs(1));
+        v.sidebar.note_arrivals(
+            &v.tiles,
+            &[another],
+            100,
+            now + Duration::from_secs(1),
+            &v.conferences,
+        );
         v.sidebar.expire(now + PEEK);
         assert!(v.sidebar.peeking(), "the most recent arrival extended it");
         v.sidebar.expire(now + PEEK + Duration::from_secs(1));
@@ -1091,7 +1351,7 @@ mod tests {
             None
         );
         v.sidebar
-            .note_arrivals(&v.tiles[..1], &[newcomer], 100, now);
+            .note_arrivals(&v.tiles[..1], &[newcomer], 100, now, &v.conferences);
         v.sidebar_key(Key::Pane, 100, None, 1, 1);
         assert!(v.sidebar.focused);
         v.sidebar.expire(now + PEEK);

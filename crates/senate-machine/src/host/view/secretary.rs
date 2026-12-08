@@ -7,14 +7,16 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use senate_core::{CommitteeId, Locale, SenatorName, Seq};
+use senate_core::{
+    CommitteeId, ConferenceDetail, ConferenceId, ConferenceList, Locale, SenatorName, Seq,
+};
 use senate_markdown::{Color, Terminal};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::{Frame, Left, Rect, Session, Trigger, Widths, fit_with, scroll};
 
-pub type SecretaryCall<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+pub type SecretaryCall<'a, T = ()> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
 /// The operator's selected session when the composer was opened.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,6 +54,7 @@ enum Target {
     Secretary,
     Context(SecretaryContext),
     Senator(SenatorTarget),
+    Conference(ConferenceId),
 }
 
 fn alias(session: &Session) -> &str {
@@ -85,6 +88,22 @@ pub trait SecretaryBridge: Send + Sync {
     ) -> SecretaryCall<'_>;
 
     fn open_session(&self) -> SecretaryCall<'_>;
+
+    fn conferences(&self) -> SecretaryCall<'_, ConferenceList> {
+        Box::pin(async {
+            Ok(ConferenceList {
+                conferences: Vec::new(),
+            })
+        })
+    }
+
+    fn read_conference(&self, _id: ConferenceId) -> SecretaryCall<'_, ConferenceDetail> {
+        Box::pin(async { anyhow::bail!("Conference reading is unavailable") })
+    }
+
+    fn post_conference(&self, _id: ConferenceId, _body: String) -> SecretaryCall<'_> {
+        Box::pin(async { anyhow::bail!("Conference posting is unavailable") })
+    }
 }
 
 #[derive(Default)]
@@ -137,6 +156,7 @@ struct Conversation {
 struct ActiveRequest {
     updates: mpsc::UnboundedReceiver<SecretaryUpdate>,
     job: JoinHandle<anyhow::Result<()>>,
+    conference_draft: Option<String>,
 }
 
 impl Drop for ActiveRequest {
@@ -152,7 +172,7 @@ impl Secretary {
 
     pub(super) fn recently_active(&self, now: Instant) -> bool {
         self.conversations.iter().any(|(target, conversation)| {
-            !matches!(target, Target::Senator(_))
+            !matches!(target, Target::Senator(_) | Target::Conference(_))
                 && (conversation.working()
                     || conversation.last_activity.is_some_and(|last| {
                         now.saturating_duration_since(last) <= Duration::from_secs(15)
@@ -198,6 +218,13 @@ impl Secretary {
         true
     }
 
+    pub(super) fn open_conference(&mut self, id: ConferenceId, topic: &str) {
+        self.expanded = true;
+        self.selected = None;
+        self.select(Target::Conference(id));
+        self.current_mut().label = format!("↳ {topic}");
+    }
+
     pub(super) fn seed(&mut self, text: String, selected: Option<&Session>, locale: Locale) {
         self.open(selected);
         self.current_mut().draft = text;
@@ -212,6 +239,7 @@ impl Secretary {
         let target = match &self.target {
             Target::Senator(_) => self.context_target(),
             Target::Context(_) => Target::Secretary,
+            Target::Conference(_) => return,
             Target::Secretary => self
                 .selected
                 .as_ref()
@@ -223,10 +251,11 @@ impl Secretary {
 
     fn send(&mut self, locale: Locale) {
         let bridge = self.bridge.clone();
-        let (senator, context) = match &self.target {
+        let target = self.target.clone();
+        let (senator, context) = match &target {
             Target::Senator(senator) => (Some(senator.clone()), None),
             Target::Context(context) => (None, Some(context.clone())),
-            Target::Secretary => (None, None),
+            Target::Secretary | Target::Conference(_) => (None, None),
         };
         let conversation = self.current_mut();
         if conversation.working() || conversation.draft.trim().is_empty() {
@@ -243,14 +272,24 @@ impl Secretary {
             thread: conversation.thread.clone(),
         };
         let (send, updates) = mpsc::unbounded_channel();
-        let job = tokio::spawn(async move { bridge.ask(prompt, send).await });
+        let conference_draft = matches!(target, Target::Conference(_)).then(|| prompt.text.clone());
+        let job = tokio::spawn(async move {
+            match target {
+                Target::Conference(id) => bridge.post_conference(id, prompt.text).await,
+                _ => bridge.ask(prompt, send).await,
+            }
+        });
         let now = Instant::now();
         *conversation = Conversation {
             label: std::mem::take(&mut conversation.label),
             started: Some(now),
             last_activity: Some(now),
             thread: conversation.thread.take(),
-            request: Some(ActiveRequest { updates, job }),
+            request: Some(ActiveRequest {
+                updates,
+                job,
+                conference_draft,
+            }),
             ..Conversation::default()
         };
     }
@@ -258,10 +297,11 @@ impl Secretary {
     pub(super) async fn receive(&mut self, locale: Locale) {
         poll_fn(|cx| {
             for (target, conversation) in &mut self.conversations {
-                if conversation
-                    .poll_receive(cx, self.expanded && *target == self.target, locale)
-                    .is_ready()
-                {
+                let visible = self.expanded && *target == self.target;
+                if let Poll::Ready(posted) = conversation.poll_receive(cx, visible, locale) {
+                    if visible && posted && conversation.draft.is_empty() {
+                        self.expanded = false;
+                    }
                     return Poll::Ready(());
                 }
             }
@@ -335,7 +375,8 @@ impl Secretary {
             consumed += len;
             let Some(input) = input else { continue };
             dirty = true;
-            let targeting_senator = matches!(self.target, Target::Senator(_));
+            let conference = matches!(self.target, Target::Conference(_));
+            let targeted = conference || matches!(self.target, Target::Senator(_));
             let conversation = self.current_mut();
             match input {
                 Input::Insert(ch) => conversation.draft.push(ch),
@@ -347,10 +388,11 @@ impl Secretary {
                 Input::Switch => {}
                 Input::Send => self.send(locale),
                 Input::Close => self.expanded = false,
-                Input::Secretary if targeting_senator => {
+                Input::Secretary if targeted => {
                     self.select(self.context_target());
                 }
                 Input::Secretary => self.expanded = false,
+                Input::New if conference && conversation.working() => {}
                 Input::New => {
                     *conversation = Conversation {
                         label: std::mem::take(&mut conversation.label),
@@ -369,6 +411,7 @@ impl Secretary {
                             self.expanded = false;
                             Some(Left::Attach(session.clone(), Trigger::Overlay))
                         }
+                        (Target::Conference(_), _) => None,
                         _ if self.bridge.is_some() => Some(Left::OpenSecretary),
                         _ => {
                             self.set_error(unavailable(locale).into());
@@ -515,7 +558,7 @@ impl Secretary {
         const GOLD: &str = "\x1b[0;1;33m";
         const TITLE: &str = "\x1b[0;1m";
         let header = match &self.target {
-            Target::Senator(_) => conversation.label.clone(),
+            Target::Senator(_) | Target::Conference(_) => conversation.label.clone(),
             Target::Context(ctx) => format!("{} · {}", secretary_label(locale), ctx.committee),
             Target::Secretary => secretary_label(locale).to_owned(),
         };
@@ -626,7 +669,7 @@ impl Conversation {
         }
     }
 
-    fn poll_receive(&mut self, cx: &mut Context<'_>, visible: bool, locale: Locale) -> Poll<()> {
+    fn poll_receive(&mut self, cx: &mut Context<'_>, visible: bool, locale: Locale) -> Poll<bool> {
         let Some(request) = &mut self.request else {
             return Poll::Pending;
         };
@@ -644,8 +687,16 @@ impl Conversation {
             }
             None => {
                 let result = ready!(Pin::new(&mut request.job).poll(cx));
+                let conference_draft = request.conference_draft.take();
                 self.request = None;
                 self.started = None;
+                if let Some(text) = conference_draft {
+                    if matches!(result, Ok(Ok(()))) {
+                        self.last_activity = Some(Instant::now());
+                        return Poll::Ready(true);
+                    }
+                    self.draft.insert_str(0, &text);
+                }
                 if self.reply.is_none() {
                     let error = match result {
                         Ok(Err(error)) => format!("{error:#}"),
@@ -659,7 +710,7 @@ impl Conversation {
             }
         }
         self.last_activity = Some(Instant::now());
-        Poll::Ready(())
+        Poll::Ready(false)
     }
 
     fn lines(&self, widths: Widths, width: usize) -> Vec<String> {
