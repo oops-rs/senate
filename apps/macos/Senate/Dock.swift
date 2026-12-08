@@ -187,11 +187,6 @@ struct SenateCommands: Commands {
                         .disabled(busy || !online)
                 }
                 Divider()
-                Button(LFallback("session.open_in_terminal", "Open in Terminal.app")) {
-                    store.attach(h)
-                }
-                .disabled(!online)
-                Divider()
             }
             if let s = active {
                 if let label = s.hosted?.label {

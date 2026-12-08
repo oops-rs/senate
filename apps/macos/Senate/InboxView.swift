@@ -54,50 +54,32 @@ struct InboxView: View {
             committees.count > 1 && committees.contains(selection) ? selection : nil
         }
         let items = feed.items(matching: filter.core, committee: selectedCommittee, codex: codex)
-        ReadingColumn(spacing: Theme.Space.xs) {
-            Text(verbatim: L("tab.inbox"))
-                .font(Theme.Fonts.display)
-                .foregroundStyle(Theme.onSurface)
-                .accessibilityAddTraits(.isHeader)
-                .padding(.top, Theme.Space.xxxl)
-                .padding(.leading, Theme.Space.xs)
+        VStack(spacing: 0) {
             filterBar(counts: feed.counts, committees: committees)
                 .padding(.vertical, Theme.Space.s)
-                .padding(.leading, Theme.Space.xs)
+                .frame(maxWidth: Theme.readingWidth)
+                .padding(.horizontal, Theme.Space.xl)
+                .frame(maxWidth: .infinity)
+            Divider()
 
             if items.isEmpty {
                 Text(verbatim: store.query.isEmpty && selectedCommittee == nil ? filter.empty : L("inbox.empty.no_matches"))
                     .font(Theme.Fonts.heading)
                     .foregroundStyle(Theme.onSurface)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, Theme.Space.xxl)
+                    .padding(Theme.Space.xl)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                LazyVStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    ForEach(items, id: \.id) { item in
-                        switch item.payload {
-                        case let .gate(gate):
-                            switch gate.kind {
-                            case let .prompt(hosted):
-                                TerminalPromptCard(store: store, session: hosted, gate: gate)
-                            case let .toolApproval(approval):
-                                ApprovalCard(store: store, approval: approval, gate: gate)
-                            }
-                        case let .thread(thread):
-                            UnifiedThreadRow(store: store, item: thread)
-                        }
-                    }
-                }
+                InboxList(store: store, items: items, isOnline: store.state.online)
             }
         }
+        .navigationTitle(L("tab.inbox"))
         .onChange(of: initialFilter) { _, next in filter = next }
         .onChange(of: selectedCommittee) { _, next in committee = next }
         .toolbar {
-            ToolbarSpacer(.flexible)
             if store.inboxAgents.count > 1 {
                 ToolbarItem(placement: .primaryAction) { AgentFilter(store: store) }
             }
-            ToolbarItem(placement: .primaryAction) { RefreshButton(store: store) }
         }
     }
 
@@ -142,6 +124,41 @@ struct InboxView: View {
                 .controlSize(.small)
                 .accessibilityIdentifier("inbox-committee-filter")
             }
+        }
+    }
+}
+
+private struct InboxList: View {
+    let store: CoreStore
+    let items: [InboxItem]
+    let isOnline: Bool
+
+    var body: some View {
+        let busy = store.busy
+        List(items, id: \.id) { item in
+            // One list row per item regardless of its payload.
+            VStack(spacing: 0) { row(item.payload, busy: busy) }
+                .frame(maxWidth: Theme.readingWidth)
+                .frame(maxWidth: .infinity)
+                .listRowInsets(EdgeInsets(top: 2, leading: Theme.Space.xl, bottom: 2, trailing: Theme.Space.xl))
+                .listRowSeparator(.hidden)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+    }
+
+    @ViewBuilder private func row(_ payload: InboxItemPayload, busy: Set<String>) -> some View {
+        switch payload {
+        case let .gate(gate):
+            switch gate.kind {
+            case let .prompt(hosted):
+                TerminalPromptCard(store: store, session: hosted, gate: gate)
+            case let .toolApproval(approval):
+                ApprovalCard(store: store, approval: approval, gate: gate)
+            }
+        case let .thread(thread):
+            let isBusy = thread.rootSeq.map { busy.contains("\(thread.committee):\($0)") } ?? false
+            UnifiedThreadRow(store: store, item: thread, isBusy: isBusy, isOnline: isOnline)
         }
     }
 }
@@ -353,19 +370,5 @@ struct WaitingRow: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
         .onHover { hovered = $0 }
-    }
-}
-
-/// Read everything again (⌘R in the View menu).
-struct RefreshButton: View {
-    let store: CoreStore
-
-    var body: some View {
-        Button {
-            if store.state.online { store.refresh() } else { store.reconnect() }
-        } label: {
-            Label(L("toolbar.refresh"), systemImage: "arrow.clockwise")
-        }
-        .help(L("toolbar.refresh"))
     }
 }

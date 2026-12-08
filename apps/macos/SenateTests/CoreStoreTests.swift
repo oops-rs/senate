@@ -23,6 +23,65 @@ import SenateCore
         return CoreStore(makeCore: { core }, defaults: defaults, notifications: false)
     }
 
+    @Test func aDismissedCoreWarningStaysHiddenUntilTheMessageChanges() {
+        let store = store()
+        var state = online()
+        state.lastError = "Inbox connection interrupted"
+        store.handle(.state(state))
+        #expect(store.activeCoreError == state.lastError)
+
+        store.dismissCoreError()
+        #expect(store.activeCoreError == nil)
+        #expect(store.state.lastError == state.lastError)
+        store.handle(.state(state))
+        #expect(store.activeCoreError == nil)
+
+        state.lastError = "Activity stream unavailable"
+        store.handle(.state(state))
+        #expect(store.activeCoreError == state.lastError)
+        store.dismissCoreError()
+        state.lastError = nil
+        store.handle(.state(state))
+        #expect(store.dismissedCoreError == nil)
+
+        state.lastError = "Activity stream unavailable"
+        store.handle(.state(state))
+        #expect(store.activeCoreError == state.lastError)
+    }
+
+    @Test func actionErrorsAndExplicitToastsShareOneLifecycle() throws {
+        let store = store()
+        #expect(store.toast == nil)
+
+        store.showToast("Inbox loaded", kind: .info)
+        #expect(store.toast?.kind == .info)
+        #expect(store.toast?.message == "Inbox loaded")
+        #expect(store.actionError == nil)
+        store.actionError = nil
+        #expect(store.toast?.kind == .info)
+
+        store.actionError = "Could not send"
+        let error = try #require(store.toast)
+        #expect(error.kind == .error)
+        #expect(error.message == store.actionError)
+        store.actionError = "Could not send"
+        #expect(store.toast?.id != error.id)
+
+        var state = online()
+        state.lastError = "Activity stream unavailable"
+        store.handle(.state(state))
+        #expect(store.actionError == "Could not send")
+        store.dismissToast()
+        #expect(store.toast == nil)
+        #expect(store.actionError == nil)
+        #expect(store.activeCoreError == state.lastError)
+
+        store.showToast("Could not retry")
+        #expect(store.actionError == "Could not retry")
+        store.actionError = nil
+        #expect(store.toast == nil)
+    }
+
     /// Wait (briefly) for the store to have heard what the core pushed.
     func until(_ store: CoreStore, _ ok: @escaping (CoreStore) -> Bool) async throws {
         for _ in 0..<200 where !ok(store) {
@@ -1262,6 +1321,8 @@ extension CoreStoreTests {
         #expect(store.threads.threads("payments").map(\.root) == [77], "each committee lists its side of a crossing")
         #expect(store.threads.threads("refund-v2").allSatisfy { !store.threads.unread($0) }, "what was there is not news")
         #expect(core.calls.contains("watch-activity"))
+        let refundRevision = try #require(store.threads.revisions["refund-v2"])
+        let paymentsRevision = try #require(store.threads.revisions["payments"])
 
         // Something is said in thread 10: read again, and it is news.
         core.committeeThreadRows[0] = committeeThread("refund-v2", 10, last: 40)
@@ -1269,6 +1330,8 @@ extension CoreStoreTests {
             committee: "refund-v2", seq: 40, at: Date(), kind: "answer", from: "senator::lead",
             to: ["senator::codex"], onBehalfOf: nil, thread: 10, line: "done", state: nil)], cursors: [:], reset: false))
         try await until(store) { $0.threads.threads("refund-v2").first?.root == 10 }
+        #expect(store.threads.revisions["refund-v2"] == refundRevision + 1)
+        #expect(store.threads.revisions["payments"] == paymentsRevision)
         let ten = try #require(store.threads.threads("refund-v2").first)
         #expect(store.threads.unread(ten))
 

@@ -63,13 +63,40 @@ final class CoreStore {
         case confirmSenate(LinkRouter.SenateSwitch, String)
     }
 
-    private(set) var state: AppState = .placeholder
+    private(set) var state: AppState = .placeholder {
+        didSet {
+            if state.lastError != oldValue.lastError { dismissedCoreError = nil }
+        }
+    }
     /// The core could not start (a bad Senate home); `connect()` retries.
     private(set) var setupError: String?
-    /// The last local failure (an empty reply, Terminal); the core's own
-    /// `lastError` covers what reached the daemon.
-    var actionError: String?
-    /// What the window shows.
+    private(set) var toast: AppToast?
+    private(set) var dismissedCoreError: String?
+
+    /// The error toast, also used by existing action handlers.
+    var actionError: String? {
+        get { toast?.kind == .error ? toast?.message : nil }
+        set {
+            if let newValue {
+                showToast(newValue)
+            } else if toast?.kind == .error {
+                dismissToast()
+            }
+        }
+    }
+
+    var activeCoreError: String? {
+        state.lastError == dismissedCoreError ? nil : state.lastError
+    }
+
+    func dismissCoreError() { dismissedCoreError = state.lastError }
+
+    func showToast(_ message: String, kind: AppToast.Kind = .error) {
+        toast = AppToast(kind: kind, message: message)
+    }
+
+    func dismissToast() { toast = nil }
+
     /// The page shown. Set from within a page (a link, a card, a button)
     /// it is pushed on the window's navigation stack; the sidebar sets the
     /// stack's root instead (`select`), and Back pops (`back`).
@@ -343,11 +370,6 @@ final class CoreStore {
 
     deinit {
         events?.cancel()
-    }
-
-    /// The error line under the header.
-    var shownError: String? {
-        setupError ?? actionError ?? state.lastError
     }
 
     /// The agents whose inbox the app can read: the active ones, and any
@@ -667,9 +689,6 @@ final class CoreStore {
         let still = Set(next.approvals.map(\.id))
         for gone in state.approvals.map(\.id) where !still.contains(gone) {
             notifier.withdrawApproval(gone)
-        }
-        if next.lastError != state.lastError {
-            actionError = nil
         }
         state = next
         if next.online { Perf.online() }

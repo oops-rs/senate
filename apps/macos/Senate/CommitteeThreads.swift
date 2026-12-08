@@ -11,6 +11,8 @@ import SenateCore
 final class ThreadsModel {
     /// Each committee's threads as read, newest activity first.
     private(set) var rows: [String: [CommitteeThread]] = [:]
+    /// Each successful reload can also change threads outside the sidebar page.
+    private(set) var revisions: [String: UInt64] = [:]
     /// Committees with more threads than read.
     private(set) var more: Set<String> = []
     /// The last seq the person saw of each thread (`committee:root`).
@@ -97,6 +99,7 @@ final class ThreadsModel {
             committee: committee, includeArchived: archived, limit: Self.page, cursor: nil
         ) else { return }
         rows[committee] = page.rows
+        revisions[committee, default: 0] += 1
         if page.nextCursor != nil { more.insert(committee) } else { more.remove(committee) }
         // First seen: a baseline, so only what is said from now is news.
         var changed = false
@@ -139,7 +142,7 @@ final class ThreadsModel {
             ) else { break }
             out += page.rows
             cursor = page.nextCursor
-        } while cursor != nil && out.count < 1000
+        } while cursor != nil && out.count < 1000 && !Task.isCancelled
         return out
     }
 

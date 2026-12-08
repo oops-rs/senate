@@ -118,9 +118,8 @@ sessions and the inbox. At the foot, **you**: one row with your initial
 (and the online dot), your name and the Senate's address, selected while
 your profile is open. Choosing it opens the account popover: who you are
 and where, then *Profile* (⌘3), *Watch all* (every hosted terminal side
-by side, `senate watch`), *Settings…* (⌘,), *Refresh* (⌘R) and
-*About Senate*; arrow keys and Return work in it. Nothing is drawn
-above the content but what it needs at its top right.
+by side, `senate watch`), *Settings…* (⌘,) and *About Senate*. Arrow keys
+and Return work in the popover. *Refresh* (⌘R) is in the View menu.
 
 A session's **status**, most urgent first, on its mark: *needs you* (a
 permission prompt waits: the glyph in the attention colour with a dot at
@@ -147,10 +146,9 @@ something to you that you have not read: an accent dot at its corner),
   offers *Restore*; a seat that is someone else's, or on another Mac, has
   no composer.
 - **A session**: its name, title, committee, runtime · model · effort,
-  directory and branch, status, and *Attach* (opens it in Terminal,
-  `senate attach`), *Pause* / *Resume*, *Stop* (never forced) or
-  *Restore* as they apply. Below, its conversation as its transcript has
-  it, in the reading column: what was typed in a bubble, the agent's
+  directory and branch, status, and *Pause* / *Resume*, *Stop* (never
+  forced) or *Restore* as they apply. Below, the reading column shows the
+  conversation from its transcript: what was typed in a bubble, the agent's
   replies as Markdown (below), each tool call one row (an icon by kind,
   the command or path, how it went) that opens to its output or diff in a
   bounded block, todo lists as a checklist, a Senate message delivered to

@@ -613,20 +613,11 @@ struct SessionToolbar: ToolbarContent {
                     .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
             }
             Menu {
-                if let h = s.hosted {
-                    if h.running {
-                        Button(role: .destructive) { Task { await store.stop(h) } } label: {
-                            Label(L("sessions.stop"), systemImage: "stop")
-                        }
-                        .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
+                if let h = s.hosted, h.running {
+                    Button(role: .destructive) { Task { await store.stop(h) } } label: {
+                        Label(L("sessions.stop"), systemImage: "stop")
                     }
-                    Button { store.attach(h) } label: {
-                        Label(
-                            LFallback("session.open_in_terminal", "Open in Terminal.app"),
-                            systemImage: "apple.terminal"
-                        )
-                    }
-                    .disabled(!store.state.online)
+                    .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
                     Divider()
                 }
                 CopySenator(label: s.hosted?.label, mention: s.mention)

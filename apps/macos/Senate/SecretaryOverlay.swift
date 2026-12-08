@@ -228,7 +228,7 @@ struct SecretaryOverlay: View {
                 .overlay { Capsule().strokeBorder(Theme.outline, lineWidth: 0.5) }
         }
         .buttonStyle(.plain)
-        .help(L("secretary.overlay.shortcut"))
+        .help(L("secretary.overlay.toggle") + " (⌘J)")
         .accessibilityIdentifier("secretary-overlay-toggle")
     }
 
@@ -241,7 +241,7 @@ struct SecretaryOverlay: View {
         if panel.unread { return L("secretary.overlay.reply_ready") }
         if panel.error != nil { return L("secretary.overlay.check") }
         if panel.senatorPosting != nil { return L("secretary.overlay.sending") }
-        return L("secretary.overlay.shortcut")
+        return L("sidebar.secretary")
     }
 
     private var card: some View {

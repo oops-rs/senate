@@ -1,3 +1,4 @@
+import Observation
 import SenateCore
 import SwiftUI
 
@@ -17,9 +18,7 @@ struct CommitteeThreadsPage: View {
                 } else {
                     ReadingColumn(spacing: Theme.Space.xs) {
                         ForEach(threads, id: \.root) { t in
-                            CommitteeThreadRow(store: store, thread: t) {
-                                self.threads = await store.threads.all(committee)
-                            }
+                            CommitteeThreadRow(store: store, thread: t)
                         }
                     }
                 }
@@ -27,7 +26,16 @@ struct CommitteeThreadsPage: View {
                 ProgressView().controlSize(.small)
             }
         }
-        .task(id: committee) { threads = await store.threads.all(committee) }
+        .task(id: committee) {
+            let revisions = Observations { [store, committee] in store.threads.revisions[committee, default: 0] }
+            var loadedRevision: UInt64?
+            for await revision in revisions where revision != loadedRevision {
+                let latest = await store.threads.all(committee)
+                if Task.isCancelled { return }
+                threads = latest
+                loadedRevision = revision
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -39,15 +47,6 @@ struct CommitteeThreadsPage: View {
                 .accessibilityAddTraits(.isHeader)
             }
             .sharedBackgroundVisibility(.hidden)
-            ToolbarSpacer(.flexible)
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    Task { threads = await store.threads.all(committee) }
-                } label: {
-                    Label(L("toolbar.refresh"), systemImage: "arrow.clockwise")
-                }
-                .help(L("toolbar.refresh"))
-            }
         }
     }
 }
@@ -57,7 +56,6 @@ struct CommitteeThreadsPage: View {
 struct CommitteeThreadRow: View {
     let store: CoreStore
     let thread: CommitteeThread
-    var onArchived: (() async -> Void)? = nil
     @State private var hovered = false
 
     var body: some View {
@@ -90,11 +88,7 @@ struct CommitteeThreadRow: View {
 
             if t.state != "archived" && (hovered || busy) {
                 Button {
-                    Task {
-                        if await store.close(committee: t.committee, root: t.root) {
-                            await onArchived?()
-                        }
-                    }
+                    Task { await store.close(committee: t.committee, root: t.root) }
                 } label: {
                     Image(systemName: "archivebox")
                         .foregroundStyle(Theme.onSurfaceVariant)
@@ -115,11 +109,7 @@ struct CommitteeThreadRow: View {
         .contextMenu {
             if t.state != "archived" {
                 Button(L("inbox.archive"), role: .destructive) {
-                    Task {
-                        if await store.close(committee: t.committee, root: t.root) {
-                            await onArchived?()
-                        }
-                    }
+                    Task { await store.close(committee: t.committee, root: t.root) }
                 }
                 .disabled(busy || !store.state.online)
             }

@@ -87,7 +87,6 @@ private struct ThreadPageContent: View {
                 }
                     .disabled(busy || !store.state.online)
                 Divider()
-                Button { store.refresh() } label: { Label(L("toolbar.refresh"), systemImage: "arrow.clockwise") }
                 Button(L("mention.copy", "#\(row.root)")) { Mentions.copyText("#\(row.root)") }
             } label: {
                 Label(L("thread.more"), systemImage: "ellipsis")

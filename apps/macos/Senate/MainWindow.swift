@@ -50,14 +50,16 @@ struct MainWindow: View {
             // Wide enough that nothing in it wraps into a tall column.
             .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    if store.state.online && store.state.unsafeIgnoreExecutionAuth {
-                        UnsafeModeBanner {
-                            Task { _ = await store.setUnsafeIgnoreExecutionAuth(false) }
-                        }
+                if store.state.online && store.state.unsafeIgnoreExecutionAuth {
+                    UnsafeModeBanner {
+                        Task { _ = await store.setUnsafeIgnoreExecutionAuth(false) }
                     }
-                    if store.state.online, let error = store.shownError {
-                        ErrorBanner(message: error) { store.actionError = nil }
+                }
+            }
+            .toolbar {
+                if store.state.online, let warning = store.activeCoreError {
+                    ToolbarItem(placement: .primaryAction) {
+                        CoreWarningToolbarItem(store: store, message: warning)
                     }
                 }
             }
@@ -95,6 +97,17 @@ struct MainWindow: View {
             } catch { return }
             guard self.lastArrival == lastArrival else { return }
             endPeek()
+        }
+        .overlay(alignment: .top) {
+            if let toast = store.toast {
+                AppToastView(toast: toast) {
+                    if store.toast?.id == toast.id { store.dismissToast() }
+                }
+                .id(toast.id)
+                .frame(maxWidth: 520)
+                .padding(.horizontal, Theme.Space.m)
+                .padding(.top, Theme.Space.s)
+            }
         }
         // The Quick Jump palette (⌘K), over the whole window.
         .overlay(alignment: .top) {
@@ -145,14 +158,17 @@ struct MainWindow: View {
         lastArrival = nil
     }
 
-    /// A page with what every page has: the window's ground, and its name
-    /// for Mission Control and VoiceOver (not drawn).
-    private func framed(_ place: CoreStore.Place) -> some View {
-        page(place)
+    @ViewBuilder private func framed(_ place: CoreStore.Place) -> some View {
+        let content = page(place)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.surface.ignoresSafeArea())
-            .navigationTitle(title(place))
-            .toolbar(removing: .title)
+        // Inbox supplies its own visible title. Other pages provide a window name.
+        switch (place, store.state.online && store.setupError == nil) {
+        case (.item, true), (.section(.inbox), true), (.section(.commissions), true), (.section(.approvals), true):
+            content
+        default:
+            content.navigationTitle(title(place)).toolbar(removing: .title)
+        }
     }
 
     /// The window's name, for Mission Control and VoiceOver; it is not drawn.
@@ -225,7 +241,7 @@ struct MainWindow: View {
                     EmptyState(text: L("scenes.gone"))
                 }
             case .scenes: ScenesView(store: store)
-            case let .threads(committee): CommitteeThreadsPage(store: store, committee: committee)
+            case let .threads(committee): CommitteeThreadsPage(store: store, committee: committee).id(committee)
             case .section(.history): HistoryView(store: store)
             case let .past(id): PastSessionPage(store: store, sessionId: id)
             case .item, .section(.inbox): InboxView(store: store)
@@ -824,7 +840,6 @@ private struct SessionMenu: View {
                     }
                 }
                 Divider()
-                Button(L("session.open_in_terminal")) { store.attach(h) }
             }
             SessionActions(store: store, hosted: h, style: .menu)
             Divider()
@@ -905,9 +920,9 @@ struct AgentFilter: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Label(L("inbox.agent"), systemImage: store.agentFilter == nil
-                ? "line.3.horizontal.decrease.circle"
-                : "line.3.horizontal.decrease.circle.fill")
+            Label(L("inbox.agent"), systemImage: "line.3.horizontal.decrease")
+                .imageScale(.large)
+                .foregroundStyle(store.agentFilter == nil ? Color.primary : Theme.primary)
         }
         .menuIndicator(.hidden)
         .help(L("inbox.agent"))
@@ -917,7 +932,7 @@ struct AgentFilter: View {
 /// Who you are, at the sidebar's foot: one row (your initial with the
 /// online dot, your name, the Senate's address), shown selected while your
 /// profile is open. Choosing it opens the account popover: who you are,
-/// then Profile, Watch all, Settings…, Refresh and About Senate.
+/// then Profile, Watch all, Settings… and About Senate.
 private struct AccountRow: View {
     let store: CoreStore
     @State private var hovered = false
@@ -998,9 +1013,6 @@ private struct AccountPopover: View {
             },
             Action(title: L("menu.settings"), symbol: "gearshape", shortcut: "⌘,", enabled: true) {
                 store.openSettings?()
-            },
-            Action(title: L("toolbar.refresh"), symbol: "arrow.clockwise", shortcut: "⌘R", enabled: state.online) {
-                store.refresh()
             },
             Action(title: L("menu.about"), symbol: "info.circle", shortcut: nil, enabled: true) {
                 About.show()
@@ -1155,41 +1167,6 @@ private struct UnsafeModeBanner: View {
             Spacer(minLength: Theme.Space.s)
             Button(L("banner.unsafe_turn_off"), action: turnOff)
                 .buttonStyle(.pill)
-        }
-        .padding(.horizontal, Theme.Space.l)
-        .padding(.vertical, Theme.Space.s)
-        .background(Theme.attentionContainer, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
-        .frame(maxWidth: Theme.composerWidth)
-        .padding(.horizontal, Theme.Space.xl)
-        .padding(.bottom, Theme.Space.s)
-        .frame(maxWidth: .infinity)
-    }
-}
-
-/// What went wrong with the last action, until dismissed.
-private struct ErrorBanner: View {
-    let message: String
-    let dismiss: () -> Void
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Theme.attention)
-                .accessibilityHidden(true)
-            MentionText(message)
-                .font(Theme.Fonts.text)
-                .foregroundStyle(Theme.onSurface)
-                .lineLimit(4)
-                .textSelection(.enabled)
-            Spacer(minLength: Theme.Space.s)
-            Button(action: dismiss) {
-                Image(systemName: "xmark")
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Theme.onSurfaceVariant)
-            .accessibilityLabel(L("a11y.dismiss"))
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.vertical, Theme.Space.s)

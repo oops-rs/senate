@@ -4,6 +4,8 @@ import SenateCore
 struct UnifiedThreadRow: View {
     let store: CoreStore
     let item: UnifiedThread
+    let isBusy: Bool
+    let isOnline: Bool
     @State private var hovered = false
 
     private var badgeColor: Color {
@@ -43,7 +45,6 @@ struct UnifiedThreadRow: View {
 
     var body: some View {
         let root = item.rootSeq
-        let busy = root.map { store.isBusy("\(item.committee):\($0)") } ?? false
         HStack(alignment: .top, spacing: Theme.Space.m) {
             Button {
                 open()
@@ -149,7 +150,7 @@ struct UnifiedThreadRow: View {
             .accessibilityIdentifier(item.docket.map { "desk-open-\($0.id)" } ?? item.id)
 
             if let root, let seen = item.updated {
-                quickActions(root: root, seen: seen, busy: busy)
+                quickActions(root: root, seen: seen)
             }
         }
         .padding(.horizontal, Theme.Space.m)
@@ -168,24 +169,24 @@ struct UnifiedThreadRow: View {
                 if let seen = item.updated {
                     if item.awaitingAcceptance {
                         Button(L("commissions.accept_close")) { accept(root) }
-                            .disabled(busy || !store.state.online)
+                            .disabled(isBusy || !isOnline)
                     }
                     if item.unread {
                         Button(L("inbox.done")) { markRead(root, seen: seen) }
-                            .disabled(busy || !store.state.online)
+                            .disabled(isBusy || !isOnline)
                     }
                     if item.canTake {
                         Button(L("inbox.take")) { Task { await store.take(committee: item.committee, root: root) } }
-                            .disabled(busy || !store.state.online)
+                            .disabled(isBusy || !isOnline)
                     }
                     Button(L("inbox.archive"), role: .destructive) { close(root) }
-                        .disabled(busy || !store.state.online)
+                        .disabled(isBusy || !isOnline)
                 }
             }
         }
     }
 
-    private func quickActions(root: UInt64, seen: UInt64, busy: Bool) -> some View {
+    private func quickActions(root: UInt64, seen: UInt64) -> some View {
         HStack(spacing: Theme.Space.xs) {
             if item.awaitingAcceptance && item.needsMe {
                 Button(L("commissions.accept_close")) { accept(root) }
@@ -199,7 +200,7 @@ struct UnifiedThreadRow: View {
                 .controlSize(.small)
                 .help(L("inbox.done_help"))
             }
-            if hovered || busy {
+            if hovered || isBusy {
                 Button { close(root) } label: {
                     Image(systemName: "archivebox")
                         .foregroundStyle(Theme.onSurfaceVariant)
@@ -211,7 +212,7 @@ struct UnifiedThreadRow: View {
                 .accessibilityLabel(L("inbox.archive"))
             }
         }
-        .disabled(busy || !store.state.online)
+        .disabled(isBusy || !isOnline)
     }
 
     private func accept(_ root: UInt64) {

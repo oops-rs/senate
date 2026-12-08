@@ -20,14 +20,6 @@ struct ConferencesView: View {
     }
 
     var body: some View {
-        content
-            .toolbar {
-                ToolbarSpacer(.flexible)
-                ToolbarItem(placement: .primaryAction) { RefreshButton(store: store) }
-            }
-    }
-
-    @ViewBuilder private var content: some View {
         let items = filtered
         if items.isEmpty {
             EmptyState(

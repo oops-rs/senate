@@ -1260,6 +1260,57 @@
         }
       }
     },
+    "feedback.copy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制"
+          }
+        }
+      }
+    },
+    "feedback.core_warning": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Senate Warning"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Senate 警告"
+          }
+        }
+      }
+    },
+    "feedback.retry": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试"
+          }
+        }
+      }
+    },
     "find.count": {
       "extractionState": "manual",
       "localizations": {
@@ -3922,13 +3973,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Check Secretary ⌘J"
+            "value": "Check Secretary"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "查看秘书 ⌘J"
+            "value": "查看秘书"
           }
         }
       }
@@ -4041,13 +4092,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reply ready ⌘J"
+            "value": "Reply ready"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "秘书已回复 ⌘J"
+            "value": "秘书已回复"
           }
         }
       }
@@ -4082,23 +4133,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已发送，正在等待秘书回复…"
-          }
-        }
-      }
-    },
-    "secretary.overlay.shortcut": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Secretary ⌘J"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "秘书 ⌘J"
           }
         }
       }
@@ -9559,23 +9593,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "发送（回车发送，Shift+回车换行）"
-          }
-        }
-      }
-    },
-    "session.open_in_terminal": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open in Terminal.app"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在 Terminal.app 中打开"
           }
         }
       }
