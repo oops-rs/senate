@@ -1501,6 +1501,36 @@ extension CoreStoreTests {
         #expect(store.sidebarConferences.map(\.id) == ["conf-active"])
     }
 
+    @Test func inboxCommitteeFilterCombinesWithTabsAndSearchIncludingGates() async throws {
+        let store = store()
+        var state = online([thread(10, "Git rollout", committee: "payments")])
+        state.sessions = [prompting("lead", tool: "git commit")]
+        state.approvals = [approval("a1", "git status"), approval("unscoped", "git diff")]
+        state.approvals[1].thread = "unregistered"
+        state.codex = [CodexThreadInfo(
+            thread: state.approvals[0].thread, agent: "codex", committee: "payments",
+            state: "live", stateLabel: "Live", cwd: "/work", branch: nil, lastSeen: .now, approvals: 1
+        )]
+        core.push(state)
+        try await until(store) { $0.state.inboxFeed.counts.all == 4 }
+
+        func ids(_ filter: InboxFilter, _ committee: String?) -> [String] {
+            store.inboxFeed.items(matching: filter, committee: committee, codex: store.state.codex).map(\.id)
+        }
+
+        #expect(store.state.inboxFeed.committees(codex: store.state.codex) == ["payments", "refund-v2"])
+        #expect(ids(.all, "payments") == ["approval:a1", "thread:payments:10"])
+        #expect(ids(.needsMe, "refund-v2") == ["prompt:s-lead"])
+        #expect(ids(.gates, "payments") == ["approval:a1"])
+        #expect(ids(.gates, nil).contains("approval:unscoped"))
+        #expect(ids(.sent, "payments").isEmpty)
+
+        store.search = "  git status  "
+        #expect(ids(.all, "payments") == ["approval:a1"])
+        #expect(ids(.gates, "refund-v2").isEmpty)
+        #expect(store.state.inboxFeed.committees(codex: store.state.codex) == ["payments", "refund-v2"])
+    }
+
     @Test func mergedInboxDeduplicatesWaitingAndCommissionsAndSupportsQuickActions() async throws {
         let store = store()
         var state = online([

@@ -38,6 +38,7 @@ struct InboxView: View {
     let store: CoreStore
     var initialFilter: Filter = .all
     @State private var filter: Filter
+    @State private var committee: String?
 
     init(store: CoreStore, initialFilter: Filter = .all) {
         self.store = store
@@ -47,7 +48,12 @@ struct InboxView: View {
 
     var body: some View {
         let feed = store.inboxFeed
-        let items = filterInboxItems(feed: feed, filter: filter.core)
+        let codex = store.state.codex
+        let committees = store.state.inboxFeed.committees(codex: codex)
+        let selectedCommittee = committee.flatMap { selection in
+            committees.count > 1 && committees.contains(selection) ? selection : nil
+        }
+        let items = feed.items(matching: filter.core, committee: selectedCommittee, codex: codex)
         ReadingColumn(spacing: Theme.Space.xs) {
             Text(verbatim: L("tab.inbox"))
                 .font(Theme.Fonts.display)
@@ -55,12 +61,12 @@ struct InboxView: View {
                 .accessibilityAddTraits(.isHeader)
                 .padding(.top, Theme.Space.xxxl)
                 .padding(.leading, Theme.Space.xs)
-            filterBar(counts: feed.counts)
+            filterBar(counts: feed.counts, committees: committees)
                 .padding(.vertical, Theme.Space.s)
                 .padding(.leading, Theme.Space.xs)
 
             if items.isEmpty {
-                Text(verbatim: store.query.isEmpty ? filter.empty : L("sidebar.no_matches"))
+                Text(verbatim: store.query.isEmpty && selectedCommittee == nil ? filter.empty : L("inbox.empty.no_matches"))
                     .font(Theme.Fonts.heading)
                     .foregroundStyle(Theme.onSurface)
                     .multilineTextAlignment(.center)
@@ -85,6 +91,7 @@ struct InboxView: View {
             }
         }
         .onChange(of: initialFilter) { _, next in filter = next }
+        .onChange(of: selectedCommittee) { _, next in committee = next }
         .toolbar {
             ToolbarSpacer(.flexible)
             if store.inboxAgents.count > 1 {
@@ -94,7 +101,7 @@ struct InboxView: View {
         }
     }
 
-    private func filterBar(counts: InboxCounts) -> some View {
+    private func filterBar(counts: InboxCounts, committees: [String]) -> some View {
         HStack(spacing: Theme.Space.s) {
             ForEach(Filter.allCases, id: \.self) { item in
                 let selected = filter == item
@@ -123,9 +130,45 @@ struct InboxView: View {
                 .accessibilityIdentifier("inbox-filter-\(item.rawValue)")
             }
             Spacer(minLength: 0)
+            if committees.count > 1 {
+                Picker(L("sidebar.committees"), selection: $committee) {
+                    Text(verbatim: L("inbox.filter.all_committees")).tag(nil as String?)
+                    ForEach(committees, id: \.self) { name in
+                        Text(verbatim: name).tag(Optional(name))
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+                .accessibilityIdentifier("inbox-committee-filter")
+            }
         }
     }
+}
 
+extension InboxFeed {
+    func committees(codex: [CodexThreadInfo]) -> [String] {
+        Set(items.compactMap { $0.committee(codex: codex) }).sorted()
+    }
+
+    func items(matching filter: InboxFilter, committee: String?, codex: [CodexThreadInfo]) -> [InboxItem] {
+        let items = filterInboxItems(feed: self, filter: filter)
+        guard let committee else { return items }
+        return items.filter { $0.committee(codex: codex) == committee }
+    }
+}
+
+private extension InboxItem {
+    func committee(codex: [CodexThreadInfo]) -> String? {
+        switch payload {
+        case let .thread(thread): thread.committee
+        case let .gate(gate):
+            switch gate.kind {
+            case let .prompt(hosted): hosted.committee
+            case let .toolApproval(approval): codex.first { $0.thread == approval.thread }?.committee
+            }
+        }
+    }
 }
 
 /// Context menu for a thread in Inbox: Take, Accept & Close / Mark Done, Archive/Close.

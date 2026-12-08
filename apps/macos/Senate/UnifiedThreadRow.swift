@@ -187,7 +187,7 @@ struct UnifiedThreadRow: View {
 
     private func quickActions(root: UInt64, seen: UInt64, busy: Bool) -> some View {
         HStack(spacing: Theme.Space.xs) {
-            if item.awaitingAcceptance {
+            if item.awaitingAcceptance && item.needsMe {
                 Button(L("commissions.accept_close")) { accept(root) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)

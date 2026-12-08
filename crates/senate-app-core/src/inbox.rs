@@ -250,23 +250,38 @@ impl ThreadSources<'_> {
         let updated = waiting.map(|t| t.updated).max(sent.map(|t| t.updated));
         let current_waiting = waiting.filter(|t| Some(t.updated) == updated);
         let current_sent = sent.filter(|t| Some(t.updated) == updated);
-        let unread = waiting.is_some_and(|t| t.unread) || sent.is_some_and(|t| t.unread);
+        let next_owner = current_sent
+            .and_then(|t| t.next_owner.as_ref())
+            .or_else(|| current_waiting.and_then(|t| t.next_owner.as_ref()));
+        let names_person = |address: &str| {
+            let address = address
+                .strip_prefix('[')
+                .and_then(|address| address.strip_suffix(']'))
+                .unwrap_or(address);
+            Some(address.strip_prefix("senator::").unwrap_or(address)) == person
+        };
+        let initiated_by_me = sent.is_some()
+            || waiting.is_some_and(|t| names_person(&t.from))
+            || docket.is_some_and(|entry| names_person(&entry.by));
         let awaiting_acceptance = current_waiting.is_some_and(|t| t.awaiting_acceptance)
             || current_sent.is_some_and(|t| t.awaiting_acceptance);
+        let awaiting_my_acceptance = awaiting_acceptance
+            && match next_owner {
+                Some(owner) => names_person(owner),
+                None => initiated_by_me || waiting.is_some_and(|t| t.for_person),
+            };
+        let unread_for_me = sent.is_some_and(|t| t.unread)
+            || waiting.is_some_and(|t| t.unread && (t.for_person || initiated_by_me));
         let needs_authorization =
             waiting.is_some_and(|t| t.to_decide) || docket.is_some_and(|entry| entry.can_forward);
         let needs_action = needs_authorization
-            || awaiting_acceptance
+            || awaiting_my_acceptance
             || waiting.is_some_and(|t| t.for_person && !t.unread)
             || docket.is_some_and(|entry| entry.can_decide);
-        let needs_me = needs_action || unread;
-        let initiated_by_me = sent.is_some()
-            || person.is_some_and(|me| {
-                waiting.is_some_and(|t| t.from == me) || docket.is_some_and(|entry| entry.by == me)
-            });
+        let needs_me = needs_action || unread_for_me;
         let done = current_sent.is_some_and(|t| t.bucket == "completed_unread")
             || current_waiting.is_some_and(|t| t.answered && t.state != "processing");
-        let state = match (needs_action, done, unread) {
+        let state = match (needs_action, done, unread_for_me) {
             (true, _, _) | (false, false, true) => UnifiedThreadState::NeedsAction,
             (_, true, _) => UnifiedThreadState::Done,
             _ => UnifiedThreadState::InProgress,
@@ -281,7 +296,7 @@ impl ThreadSources<'_> {
             needs_authorization,
             initiated_by_me,
             state,
-            unread,
+            unread: waiting.is_some_and(|t| t.unread) || sent.is_some_and(|t| t.unread),
             awaiting_acceptance,
             can_take: waiting.is_some_and(|t| t.takeover.is_none()),
             title: current_waiting
@@ -314,9 +329,7 @@ impl ThreadSources<'_> {
                 .or_else(|| current_waiting.map(|t| &t.artifacts))
                 .cloned()
                 .unwrap_or_default(),
-            next_owner: current_sent
-                .and_then(|t| t.next_owner.clone())
-                .or_else(|| current_waiting.and_then(|t| t.next_owner.clone())),
+            next_owner: next_owner.cloned(),
             linked_downstream: current_sent
                 .and_then(|t| t.linked_downstream.clone())
                 .or_else(|| current_waiting.and_then(|t| t.linked_downstream.clone())),
@@ -332,10 +345,7 @@ impl AppState {
         }
         let agent = agent.map(str::trim).filter(|agent| !agent.is_empty());
         let query = query.unwrap_or_default().trim().to_lowercase();
-        let person = self
-            .person
-            .as_ref()
-            .map(|name| format!("[senator::{name}]"));
+        let person = self.person.as_deref();
         let contains = |s: &str| query.is_empty() || s.to_lowercase().contains(&query);
 
         let mut gates: Vec<_> = self
@@ -399,7 +409,7 @@ impl AppState {
         let mut threads: Vec<_> = by_key
             .into_iter()
             .filter(|(_, sources)| sources.matches_agent(agent) && sources.matches_query(&query))
-            .map(|(key, sources)| sources.project(key, person.as_deref()))
+            .map(|(key, sources)| sources.project(key, person))
             .collect();
         threads.sort_by(|a, b| thread_order(a).cmp(&thread_order(b)));
 
@@ -595,6 +605,67 @@ mod tests {
             assert_eq!(filtered.counts.all, 1);
             assert_eq!(thread(&filtered, &full.id), full);
         }
+    }
+
+    #[test]
+    fn agent_review_and_unread_stay_in_all() {
+        let mut state = fixture();
+        state.inbox = vec![thread_item("webway", 10, 100, false, false, &["claude1"])];
+        state.commissions.clear();
+        state.docket.clear();
+        state.inbox[0].next_owner = Some("[senator::claude1]".into());
+
+        for (awaiting_acceptance, unread) in [(true, false), (false, true), (true, true)] {
+            state.inbox[0].awaiting_acceptance = awaiting_acceptance;
+            state.inbox[0].unread = unread;
+            let feed = state.project_inbox(None, None);
+            let review = thread(&feed, "thread:webway:10");
+            assert_eq!(review.awaiting_acceptance, awaiting_acceptance);
+            assert_eq!(review.unread, unread);
+            assert!(
+                !review.needs_me,
+                "acceptance={awaiting_acceptance}, unread={unread}"
+            );
+            assert_eq!(review.state, UnifiedThreadState::InProgress);
+            assert_eq!(feed.counts.needs_me, feed.counts.gates);
+        }
+    }
+
+    #[test]
+    fn pending_acceptance_uses_the_current_owner_or_falls_back_to_personal_threads() {
+        let mut state = fixture();
+        let mut review = thread_item("webway", 10, 100, false, false, &["claude1"]);
+        review.awaiting_acceptance = true;
+        review.unread = false;
+        state.inbox = vec![review];
+        state.commissions.clear();
+        state.docket.clear();
+
+        for owner in ["alice", "senator::alice", "[senator::alice]"] {
+            state.inbox[0].next_owner = Some(owner.into());
+            let feed = state.project_inbox(None, None);
+            let review = thread(&feed, "thread:webway:10");
+            assert!(review.needs_me, "{owner}");
+            assert_eq!(review.next_owner.as_deref(), Some(owner));
+        }
+
+        state.inbox[0].next_owner = None;
+        assert!(!thread(&state.project_inbox(None, None), "thread:webway:10").needs_me);
+        state.inbox[0].from = "[senator::alice]".into();
+        assert!(thread(&state.project_inbox(None, None), "thread:webway:10").needs_me);
+
+        // The newer sent snapshot assigns review elsewhere, even on my own thread.
+        state.inbox[0].next_owner = Some("[senator::alice]".into());
+        let mut sent = commission("webway", 10, 100, "pending_acceptance");
+        sent.updated = 11;
+        sent.next_owner = Some("[senator::claude1]".into());
+        state.commissions = vec![sent];
+        let review = thread(&state.project_inbox(None, None), "thread:webway:10");
+        assert_eq!(review.next_owner.as_deref(), Some("[senator::claude1]"));
+        assert!(review.awaiting_acceptance && review.initiated_by_me && !review.needs_me);
+
+        state.inbox[0].unread = true;
+        assert!(thread(&state.project_inbox(None, None), "thread:webway:10").needs_me);
     }
 
     #[test]

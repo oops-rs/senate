@@ -9222,6 +9222,23 @@
         }
       }
     },
+    "inbox.filter.all_committees": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Committees"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有委员会"
+          }
+        }
+      }
+    },
     "inbox.filter.needsMe": {
       "extractionState": "manual",
       "localizations": {
@@ -9320,6 +9337,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有会话在等待授权。"
+          }
+        }
+      }
+    },
+    "inbox.empty.no_matches": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Inbox items match."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件箱中没有匹配项。"
           }
         }
       }
