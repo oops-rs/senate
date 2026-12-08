@@ -346,6 +346,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Cover { .. }
         | Request::Hold { .. }
         | Request::Refer { .. }
+        | Request::ThreadMutate { .. }
         | Request::Forward { .. }
         | Request::Authorize { .. }
         | Request::Refuse { .. }

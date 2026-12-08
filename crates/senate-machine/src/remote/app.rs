@@ -114,6 +114,10 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
             ..
         } => Read,
 
+        Request::ThreadMutate { operation, .. } if operation.requires_execution_authority() => {
+            Speaker
+        }
+
         Request::Thread {
             mark_seen: true, ..
         }
@@ -121,6 +125,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Answer { .. }
         | Request::Take { .. }
         | Request::Task { .. }
+        | Request::ThreadMutate { .. }
         | Request::Say { .. }
         | Request::Ask { .. }
         | Request::Post { .. }

@@ -146,6 +146,17 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
     use RequestEffect::{Operator, PersonWrite, Presence, SessionOrRead};
 
     match request {
+        Request::ThreadMutate {
+            session, operation, ..
+        } => {
+            if session != &SessionSelector::default() {
+                SessionOrRead
+            } else if operation.requires_execution_authority() {
+                Presence
+            } else {
+                PersonWrite
+            }
+        }
         Request::Take { .. } | Request::MemoryEdit { .. } | Request::Say { .. } => PersonWrite,
 
         Request::VerifyHostOperator
@@ -662,6 +673,7 @@ pub(super) fn requires_role_proof(request: &Request) -> bool {
             | Request::Cover { .. }
             | Request::Hold { .. }
             | Request::Refer { .. }
+            | Request::ThreadMutate { .. }
             | Request::Forward { .. }
             | Request::Authorize { .. }
             | Request::Refuse { .. }
@@ -713,6 +725,9 @@ pub(crate) fn person_confirmed_for_agent(request: &Request) -> bool {
 // Only the macOS app's confirmation path asks this (and its tests).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn always_requires_touch(request: &Request) -> bool {
+    if let Request::ThreadMutate { operation, .. } = request {
+        return operation.requires_execution_authority();
+    }
     matches!(
         request,
         Request::DeskDecide {
@@ -2479,6 +2494,39 @@ mod tests {
         assert!(person_only(&revoke_proxy).is_some());
         assert!(person_only(&enable_unsafe).is_some());
         assert!(person_only(&disable_unsafe).is_some());
+    }
+
+    #[test]
+    fn mailbox_execution_requires_person_presence_or_a_verified_session() {
+        use senate_core::api::ThreadOperation;
+
+        let forward = |session, authorize| Request::ThreadMutate {
+            session,
+            committee: CommitteeId::new("office").unwrap(),
+            thread: Seq(1),
+            id: EventId::new(),
+            operation: ThreadOperation::Forward {
+                to: "senator::codex".parse().unwrap(),
+                authorize,
+                note: None,
+            },
+        };
+
+        let discussion = forward(SessionSelector::default(), false);
+        assert_eq!(request_effect(&discussion), RequestEffect::PersonWrite);
+        assert!(!always_requires_touch(&discussion));
+        let direct = forward(SessionSelector::default(), true);
+        assert_eq!(request_effect(&direct), RequestEffect::Presence);
+        assert!(always_requires_touch(&direct));
+        let peer = forward(
+            SessionSelector {
+                session_id: Some("runtime-session".into()),
+                claude_pid: None,
+            },
+            true,
+        );
+        assert!(requires_role_proof(&peer));
+        assert!(!person_confirmed_for_agent(&peer));
     }
 
     #[test]

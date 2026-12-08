@@ -1895,6 +1895,15 @@ pub enum Request {
     },
     /// The developer takes a thread over (`/senate take`), as
     /// `senator::<person>`.
+    /// Change a thread in the committee log with server-verified authority.
+    ThreadMutate {
+        #[serde(default)]
+        session: SessionSelector,
+        committee: CommitteeId,
+        thread: Seq,
+        id: EventId,
+        operation: senate_core::api::ThreadOperation,
+    },
     Take {
         session: SessionSelector,
         thread: Seq,

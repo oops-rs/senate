@@ -2473,3 +2473,249 @@ async fn a_grant_needs_an_unauthorized_root_and_a_proxy_grant_an_active_proxy() 
     .await;
     server.running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn mailbox_forward_links_a_non_desk_thread_and_retries_its_receipt_once() {
+    use senate_core::{EventId, ExecutionAuthPayload, api::ThreadOperation};
+
+    let server = start(None, office_of_alice).await;
+    let root = stored(
+        &server,
+        BOB,
+        &NewEvent::new(
+            committee(),
+            Kind::Question,
+            person_addr("bob"),
+            "How is the rollout?",
+        )
+        .to(agent_addr("aider")),
+    )
+    .await;
+    stored(
+        &server,
+        ALICE,
+        &NewEvent::new(ledger(), Kind::Note, person_addr("alice"), "Ledger context"),
+    )
+    .await;
+    let reply = stored(
+        &server,
+        ALICE,
+        &NewEvent::new(committee(), Kind::Answer, agent_addr("aider"), "On track")
+            .in_thread(root.seq),
+    )
+    .await;
+    let command = ThreadOperation::Forward {
+        to: "ledger::senator::codex".parse().unwrap(),
+        authorize: false,
+        note: Some("Please review the timeline".into()),
+    }
+    .append_command(committee(), agent_addr("aider"), reply.seq, EventId::new());
+    let destination = stored(&server, ALICE, &command).await;
+    assert_eq!(destination.committee, ledger());
+    assert_eq!(destination.from, agent_addr("aider"));
+    assert_eq!(destination.kind, Kind::Question);
+    assert_eq!(destination.to, [agent_addr("codex")]);
+    assert_eq!(destination.thread, None);
+    assert!(destination.body.contains("How is the rollout?"));
+    assert!(destination.body.contains("Please review the timeline"));
+    let origin = Origin::of(&destination).unwrap();
+    assert_eq!(origin.locator.committee(), Some(&committee()));
+    assert_eq!(origin.thread, root.seq);
+    assert!(ExecutionAuthPayload::of(&destination).is_none());
+
+    let retry: AppendResponse = server
+        .post_event(ALICE, &command)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.event, destination);
+    let thread = server
+        .running
+        .hub
+        .thread(&committee(), root.seq)
+        .await
+        .unwrap();
+    let receipts: Vec<_> = thread
+        .iter()
+        .filter(|e| e.meta.contains_key(meta::FORWARDED_TO))
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].kind, Kind::Note);
+    assert_eq!(receipts[0].thread, Some(root.seq));
+    assert!(receipts[0].body.contains(&format!("#{}", destination.seq)));
+
+    let approve = ThreadOperation::Authorize { refuse: false };
+    let as_agent = approve.append_command(
+        ledger(),
+        agent_addr("codex"),
+        destination.seq,
+        EventId::new(),
+    );
+    api_error(
+        server.post_event(BOB, &as_agent).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    let as_person = approve.append_command(
+        ledger(),
+        person_addr("bob"),
+        destination.seq,
+        EventId::new(),
+    );
+    let approval = stored(&server, BOB, &as_person).await;
+    assert_eq!(
+        ExecutionAuthPayload::grant_of(&approval)
+            .unwrap()
+            .target_event_id,
+        Some(destination.id)
+    );
+}
+
+#[tokio::test]
+async fn mailbox_forward_checks_the_actual_actor_and_rechecks_proxy_expiry() {
+    use senate_core::{EventId, ExecutionAuthMode, ExecutionAuthPayload, api::ThreadOperation};
+
+    let server = start(None, office_of_alice).await;
+    let root = stored(
+        &server,
+        ALICE,
+        &NewEvent::new(
+            committee(),
+            Kind::Request,
+            person_addr("alice"),
+            "Run the review",
+        )
+        .to(agent_addr("aider")),
+    )
+    .await;
+    let forward = |actor: &str| {
+        ThreadOperation::Forward {
+            to: "senator::codex".parse().unwrap(),
+            authorize: true,
+            note: Some("Review only".into()),
+        }
+        .append_command(committee(), person_addr(actor), root.seq, EventId::new())
+    };
+    for (token, actor) in [(ALICE, "aider"), (ALICE, "claude"), (BOB, "alice")] {
+        api_error(
+            server.post_event(token, &forward(actor)).await,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        )
+        .await;
+    }
+    let forged = forward("aider").with_meta(meta::EXECUTION_AUTH, json!({"authorized_by":"alice"}));
+    assert_eq!(
+        server.post_event(ALICE, &forged).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        server.running.hub.head(&committee()).await.unwrap(),
+        root.seq
+    );
+
+    let direct = stored(&server, ALICE, &forward("alice")).await;
+    let auth = ExecutionAuthPayload::of(&direct).unwrap();
+    assert_eq!(direct.kind, Kind::Request);
+    assert_eq!(auth.mode, ExecutionAuthMode::Direct);
+    assert_eq!(auth.authorized_by, name("alice"));
+
+    let route = senate_core::api::secretaries_of_path(&path("alice"));
+    let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let grant = |expires_at: &str| {
+        json!({
+            "secretaries": ["claude"],
+            "execution_proxies": [{ "secretary": "claude", "expires_at": expires_at }]
+        })
+    };
+    assert_eq!(
+        put(&server, ALICE, &route, &grant(&expires)).await.status(),
+        StatusCode::OK
+    );
+    let command = forward("claude");
+    let proxy = stored(&server, ALICE, &command).await;
+    let auth = ExecutionAuthPayload::of(&proxy).unwrap();
+    assert_eq!(auth.authorized_by, name("alice"));
+    assert_eq!(
+        auth.mode,
+        ExecutionAuthMode::SecretaryProxy {
+            secretary: path("claude")
+        }
+    );
+
+    assert_eq!(
+        put(&server, ALICE, &route, &grant("2020-01-01T00:00:00Z"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for command in [command, forward("claude")] {
+        api_error(
+            server.post_event(ALICE, &command).await,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn mailbox_execution_refusal_is_terminal_and_cannot_be_forged() {
+    use senate_core::{EventId, ExecutionAuthPayload, api::ThreadOperation};
+
+    let server = start(None, office_of_alice).await;
+    let root = stored(
+        &server,
+        ALICE,
+        &NewEvent::new(
+            committee(),
+            Kind::Request,
+            person_addr("alice"),
+            "Run checks",
+        )
+        .to(agent_addr("aider")),
+    )
+    .await;
+    let forged = NewEvent::new(
+        committee(),
+        Kind::Note,
+        agent_addr("aider"),
+        "Forged refusal",
+    )
+    .in_thread(root.seq)
+    .with_meta(meta::EXECUTION_REFUSED, json!(root.id));
+    api_error(
+        server.post_event(ALICE, &forged).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    let command = |from, refuse| {
+        ThreadOperation::Authorize { refuse }.append_command(
+            committee(),
+            from,
+            root.seq,
+            EventId::new(),
+        )
+    };
+    let refused = stored(&server, ALICE, &command(person_addr("alice"), true)).await;
+    assert_eq!(refused.meta[meta::EXECUTION_REFUSED], json!(root.id));
+    assert!(ExecutionAuthPayload::grant_of(&refused).is_none());
+    let retry = stored(&server, ALICE, &command(person_addr("alice"), true)).await;
+    assert_eq!(retry, refused);
+    api_error(
+        server
+            .post_event(ALICE, &command(person_addr("alice"), false))
+            .await,
+        StatusCode::CONFLICT,
+        "conflict",
+    )
+    .await;
+    assert_eq!(
+        server.running.hub.head(&committee()).await.unwrap(),
+        refused.seq
+    );
+}

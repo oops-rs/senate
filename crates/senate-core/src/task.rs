@@ -425,6 +425,7 @@ pub fn needs_triage(event: &Event, people: &People) -> bool {
     matches!(event.kind, Kind::Question | Kind::Request)
         && event.thread.is_none()
         && event.from != Address::Speaker
+        && crate::ExecutionAuthPayload::of(event).is_none()
         && !event.is_chair_discussion()
         && event.to.iter().any(|a| people.is_agent_address(a))
         && !event.meta.contains_key(meta::TRIAGE)
@@ -651,7 +652,7 @@ pub enum WaitsOn {
 }
 
 impl ThreadSummary {
-    /// The agents the task was addressed to, in the root's order.
+    /// The assigned agent, or the root’s addressees before an assignment.
     pub fn agents(&self) -> impl Iterator<Item = &SenatorName> {
         self.agents.iter()
     }
@@ -763,7 +764,12 @@ impl ThreadSummary {
     /// Authorization is separate from reported progress. Completion uses the
     /// usual settled-thread check, including pending acceptance and reopen.
     pub fn forwarded_request_state(&self) -> Option<ForwardedRequestState> {
-        if self.from != Address::Speaker || self.kind != Kind::Request || self.origin.is_none() {
+        let authorized_forward =
+            self.execution_auth.is_some() && matches!(self.kind, Kind::Request | Kind::Question);
+        if self.origin.is_none()
+            || !((self.from == Address::Speaker && self.kind == Kind::Request)
+                || authorized_forward)
+        {
             return None;
         }
         if self.is_settled() && self.answered {
@@ -1186,6 +1192,17 @@ impl TaskBoard {
             return;
         };
         thread.updated = event.seq;
+        if let Some(assignee) = mailbox_assignee(event) {
+            thread.agents = self
+                .people
+                .as_agent(&assignee)
+                .cloned()
+                .into_iter()
+                .collect();
+            thread.next_owner = Some(assignee);
+            thread.owner = None;
+            return;
+        }
         // An already-forwarded request authorized after the fact: the
         // server checked the grant against this root when it was written.
         if thread.execution_auth.is_none()
@@ -1455,7 +1472,16 @@ pub fn seen_by_author(event: &Event) -> Option<Seq> {
 }
 
 /// Record `event` as the latest one addressed to `person`.
-fn summarize_line(text: &str) -> String {
+/// An explicit mailbox assignment. The server owns the metadata key.
+pub fn mailbox_assignee(event: &Event) -> Option<Address> {
+    if event.kind != Kind::Status || event.thread.is_none() {
+        return None;
+    }
+    serde_json::from_value(event.meta.get(meta::THREAD_ASSIGNEE)?.clone()).ok()
+}
+
+/// A bounded, single-line summary of a message body.
+pub fn summarize_line(text: &str) -> String {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty());
     let mut line: String = first
         .unwrap_or_default()

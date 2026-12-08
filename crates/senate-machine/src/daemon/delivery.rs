@@ -752,6 +752,7 @@ impl Shared {
             Request::Post { session, .. } => ("post", session),
             Request::Duty { session, .. } => ("duty", session),
             Request::Task { session, .. } => ("status", session),
+            Request::ThreadMutate { session, .. } => ("thread operation", session),
             Request::Escalate { session, .. } => ("escalate", session),
             Request::Take { session, .. } => ("take", session),
             Request::Inbox { session, .. } => ("inbox", session),

@@ -1047,3 +1047,64 @@ mod tests {
         );
     }
 }
+
+/// A server-verified thread operation, sent on the existing event append
+/// transport as a status command without a status payload. Older servers
+/// reject that shape. The command is consumed and never stored on an event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ThreadOperation {
+    Forward {
+        to: Locator,
+        #[serde(default)]
+        authorize: bool,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Authorize {
+        #[serde(default)]
+        refuse: bool,
+    },
+    Assign {
+        to: Locator,
+    },
+    ReplyTo {
+        to: Locator,
+        body: String,
+    },
+    Close {
+        #[serde(default)]
+        hold: bool,
+        #[serde(default)]
+        decision: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
+impl ThreadOperation {
+    pub const META_KEY: &'static str = "thread_operation";
+
+    pub fn requires_execution_authority(&self) -> bool {
+        matches!(
+            self,
+            Self::Forward {
+                authorize: true,
+                ..
+            } | Self::Authorize { .. }
+        )
+    }
+
+    pub fn append_command(
+        &self,
+        committee: CommitteeId,
+        from: Address,
+        root: Seq,
+        id: crate::EventId,
+    ) -> NewEvent {
+        NewEvent::new(committee, crate::Kind::Status, from, "")
+            .in_thread(root)
+            .with_id(id)
+            .with_meta(Self::META_KEY, serde_json::json!(self))
+    }
+}

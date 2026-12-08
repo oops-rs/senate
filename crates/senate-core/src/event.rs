@@ -485,15 +485,24 @@ impl ExecutionAuthPayload {
         serde_json::from_value(event.meta.get(meta::EXECUTION_AUTH)?.clone()).ok()
     }
 
-    /// A follow-up grant: the Speaker's note in the thread of a request it
-    /// already forwarded, authorizing that root after the fact. Only the
-    /// Speaker's office writes the key and the server checks the root it
-    /// names ([`Self::target_event_id`]), so a stored one is verified.
+    /// A follow-up grant authorizes the root named by [`Self::target_event_id`].
+    /// The server checks the issuer and the target before storing it.
     pub fn grant_of(event: &Event) -> Option<Self> {
-        if event.from != Address::Speaker || event.thread.is_none() || event.kind != Kind::Note {
+        if event.thread.is_none() || event.kind != Kind::Note {
             return None;
         }
-        Self::of(event).filter(|auth| auth.target_event_id.is_some())
+        Self::of(event).filter(|auth| {
+            auth.target_event_id.is_some()
+                && (event.from == Address::Speaker
+                    || event
+                        .from
+                        .as_senator()
+                        .is_some_and(|from| match &auth.mode {
+                            ExecutionAuthMode::Direct => from.name() == &auth.authorized_by,
+                            ExecutionAuthMode::SecretaryProxy { secretary } => from == secretary,
+                            ExecutionAuthMode::Joint { .. } => false,
+                        }))
+        })
     }
 
     /// The one id a follow-up grant for `root` is written with: a retry, or
@@ -845,6 +854,12 @@ pub mod meta {
     /// On the desk's note in an asker's thread: where the message was
     /// forwarded, as a qualified name.
     pub const FORWARDED_TO: &str = "forwarded_to";
+    /// A mailbox forward issued by the server after reading its origin thread.
+    pub const THREAD_FORWARD: &str = "thread_forward";
+    /// Explicit mailbox assignment, issued and resolved by the server.
+    pub const THREAD_ASSIGNEE: &str = "thread_assignee";
+    /// Server-verified refusal of execution for this request root.
+    pub const EXECUTION_REFUSED: &str = "execution_refused";
     /// `note` from the Speaker: a digest of the discussion, a
     /// [`DigestPayload`](crate::memory::DigestPayload). Speaker only; the
     /// server refuses the key from senators. See [`crate::memory`].

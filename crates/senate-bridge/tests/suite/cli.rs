@@ -1249,6 +1249,11 @@ fn canonical_paths_and_compatibility_names_share_the_command_parser() {
     for path in [
         "committee list",
         "thread show",
+        "thread send",
+        "thread forward",
+        "thread assign",
+        "thread authorize",
+        "thread close",
         "inbox close",
         "debug codex-smoke",
     ] {

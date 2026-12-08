@@ -45,7 +45,8 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
 ];
 
 const FOOTER: &str = "\
-Run `senate help <command>` for a command's details and examples.
+Run `senate help <command>` for details.
+Run `senate help thread` for mailbox operations.
 
 Start here:
   senate                          Watch hosted terminals (status in a pipe)
@@ -58,7 +59,7 @@ First time on this machine:
 ";
 
 const FOOTER_ZH: &str = "\
-运行 `senate help <command>` 查看用法和示例。
+运行 `senate help <command>` 查看用法，或用 `senate help thread` 查看讨论串操作。
 
 从这里开始：
   senate                          查看托管终端（管道中显示状态）

@@ -58,6 +58,8 @@ mod cli_senator;
 mod cli_session;
 #[path = "cli_setup.rs"]
 mod cli_setup;
+#[path = "cli_thread.rs"]
+mod cli_thread;
 
 use cli_attach::*;
 use cli_committee::*;
@@ -66,6 +68,7 @@ use cli_ops::*;
 use cli_senator::*;
 use cli_session::*;
 use cli_setup::*;
+use cli_thread::*;
 
 use std::io::{Read, Write};
 #[path = "cli_completion.rs"]
@@ -551,7 +554,7 @@ stdin.")]
         #[command(subcommand)]
         command: DebugCmd,
     },
-    #[command(about = cli_help::locale().pick("查看讨论串或执行相关操作。", "Read or manage a thread. Use thread <seq> to show it."))]
+    #[command(about = cli_help::locale().pick("查看讨论串或执行相关操作。", "Read, send, forward, assign, authorize or close a thread."))]
     #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
     Thread {
         #[command(subcommand)]
