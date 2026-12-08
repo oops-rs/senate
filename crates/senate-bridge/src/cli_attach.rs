@@ -120,6 +120,66 @@ pub(super) fn watch_tiles(
         .collect()
 }
 
+pub(super) fn local_watch_tiles(
+    inventory: ipc::SessionsReply,
+    desk: &[SenatorName],
+    approvals: Option<ipc::ApprovalsReply>,
+    committees: &[CommitteeId],
+    verbose: bool,
+    locale: Locale,
+) -> Vec<crate::host::view::Session> {
+    use crate::host::view::{Session, State};
+
+    let mut tiles = watch_tiles(inventory.rows, desk, approvals, committees, verbose, locale);
+    tiles.extend(inventory.local_rows.into_iter().filter_map(|row| {
+        let committee = row.committee.as_ref();
+        if !committees.is_empty() && !committee.is_some_and(|c| committees.contains(c)) {
+            return None;
+        }
+        let alias = match (committee, &row.alias) {
+            (Some(committee), Some(alias)) => format!("{committee}::{alias}"),
+            _ => row.primary.to_string(),
+        };
+        let name = if verbose {
+            row.primary.to_string()
+        } else {
+            row.shown_name.unwrap_or_else(|| alias.clone())
+        };
+        let state = if row.working || row.delivery.activity == Some(ipc::SessionActivity::Active) {
+            State::Working
+        } else if row.delivery.activity == Some(ipc::SessionActivity::Idle) {
+            State::Idle
+        } else {
+            State::Running
+        };
+        let chair = if row.chair { "♛ " } else { "" };
+        Some(Session {
+            attention_tier: row.attention_tier,
+            attention_since: row.attention_since,
+            key: row.session_id,
+            alias,
+            title: format!(
+                "{chair}{name} · {} · {}",
+                row.runtime.as_str(),
+                state.label(locale)
+            ),
+            state,
+            committee: committee.map(ToString::to_string).unwrap_or_default(),
+            primary: row.primary.to_string(),
+            runtime: row.runtime.as_str().into(),
+            chair: row.chair,
+            secretary: desk.contains(&row.primary),
+            ..Session::default()
+        })
+    }));
+    tiles.sort_by(|a, b| {
+        a.committee
+            .cmp(&b.committee)
+            .then_with(|| b.chair.cmp(&a.chair))
+    });
+    tiles
+}
+
 #[test]
 fn watch_tiles_group_each_committee_with_its_chair_first() {
     let row = |committee: &str, alias: &str, chair: bool| {
@@ -191,6 +251,29 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
     .map(|tile| tile.alias)
     .collect();
     assert_eq!(only, ["west::lead", "west::builder"]);
+}
+
+#[test]
+fn local_watch_lists_native_sessions_under_their_own_committee() {
+    let inventory: ipc::SessionsReply = serde_json::from_value(serde_json::json!({
+        "rows": [],
+        "local_rows": [{
+            "session_id": "native-1", "primary": "agy-native", "alias": "lead",
+            "committee": "west", "chair": true, "shown_name": "lead",
+            "runtime": "agy", "dir": "/fixture", "working": true, "last_activity": chrono::Utc::now()
+        }],
+        "orphans": []
+    })).unwrap();
+    let west = CommitteeId::new("west").unwrap();
+    let east = CommitteeId::new("east").unwrap();
+    let tiles = local_watch_tiles(inventory.clone(), &[], None, &[west], false, Locale::En);
+    let session = &tiles[0];
+    assert_eq!(session.alias, "west::lead");
+    assert_eq!(session.primary, "agy-native");
+    assert_eq!(session.committee, "west");
+    assert!(session.chair && session.tty.as_os_str().is_empty());
+    assert_eq!(session.state, crate::host::view::State::Working);
+    assert!(local_watch_tiles(inventory, &[], None, &[east], false, Locale::En).is_empty());
 }
 
 #[test]
@@ -645,44 +728,63 @@ impl SecretaryBridge for LocalSecretary {
         updates: UnboundedSender<SecretaryUpdate>,
     ) -> SecretaryCall<'_> {
         Box::pin(async move {
-            if cfg!(target_os = "macos")
-                && BridgeConfig::user_presence_auth_at(&self.paths.config())
-            {
-                let _ = updates.send(SecretaryUpdate::Progress {
-                    status: self
-                        .locale
-                        .pick("请在宿主 Mac 上验证", "Authenticate on the hosting Mac")
-                        .into(),
-                    steps: Vec::new(),
-                });
-            }
-            let secretary = self.ensure().await?;
-            let recipient = secretary.senator.as_ref().unwrap_or(&secretary.alias);
-            let (committee, root) = prompt.thread.map_or((secretary.committee, None), |thread| {
-                (thread.committee, Some(thread.root))
-            });
-            let body = match prompt.context {
-                Some(context) if context.committee.is_empty() => {
-                    format!("{}\n\n[ctx: {}]", prompt.text, context.alias)
+            let to_senator = prompt.senator.is_some();
+            let (committee, recipient, body) = if let Some(senator) = prompt.senator {
+                (
+                    senator.committee,
+                    Address::senator(&senator.primary),
+                    prompt.text,
+                )
+            } else {
+                if cfg!(target_os = "macos")
+                    && BridgeConfig::user_presence_auth_at(&self.paths.config())
+                {
+                    let _ = updates.send(SecretaryUpdate::Progress {
+                        status: self
+                            .locale
+                            .pick("请在宿主 Mac 上验证", "Authenticate on the hosting Mac")
+                            .into(),
+                        steps: Vec::new(),
+                    });
                 }
-                Some(context) => format!(
-                    "{}\n\n[ctx: {} · {}]",
-                    prompt.text, context.committee, context.alias
+                let secretary = self.ensure().await?;
+                let recipient =
+                    Address::senator(secretary.senator.as_ref().unwrap_or(&secretary.alias));
+                let body = match prompt.context {
+                    Some(context) if context.committee.is_empty() => {
+                        format!("{}\n\n[ctx: {}]", prompt.text, context.alias)
+                    }
+                    Some(context) => format!(
+                        "{}\n\n[ctx: {} · {}]",
+                        prompt.text, context.committee, context.alias
+                    ),
+                    None => prompt.text,
+                };
+                (secretary.committee, recipient, body)
+            };
+            let root = match prompt.thread {
+                Some(thread) if thread.committee == committee => Some(thread.root),
+                Some(_) => anyhow::bail!(
+                    "{}",
+                    self.locale.pick(
+                        "会话所属委员会已变更。按 Ctrl+N 开始新话题。",
+                        "The target's committee changed. Press Ctrl+N to start a new thread.",
+                    )
                 ),
-                None => prompt.text,
+                None => None,
             };
             // A person's request uses Say. Ask requires a bound agent session.
             let posted: ipc::Posted = daemon_call(
                 &self.paths,
                 &Request::Say {
                     session: SessionSelector::default(),
-                    committee: Some(committee),
+                    committee: Some(committee.clone()),
                     kind: if root.is_some() {
                         ipc::SayKind::Note
                     } else {
                         ipc::SayKind::Request
                     },
-                    to: vec![Address::senator(recipient)],
+                    to: vec![recipient.clone()],
                     at: None,
                     body,
                     thread: root,
@@ -690,7 +792,16 @@ impl SecretaryBridge for LocalSecretary {
                 },
             )
             .await?;
+            anyhow::ensure!(
+                posted.committee == committee,
+                "message posted to an unexpected committee"
+            );
             let root = root.unwrap_or(posted.seq);
+            let recipients = if posted.to.is_empty() {
+                vec![recipient]
+            } else {
+                posted.to
+            };
             if updates
                 .send(SecretaryUpdate::Thread(SecretaryThread {
                     committee: posted.committee.clone(),
@@ -729,6 +840,15 @@ impl SecretaryBridge for LocalSecretary {
                         .filter(|event| event.seq > previous)
                     {
                         last = last.max(event.seq);
+                        if to_senator
+                            && !recipients.contains(&event.from)
+                            && !event
+                                .on_behalf_of
+                                .as_ref()
+                                .is_some_and(|actor| recipients.contains(actor))
+                        {
+                            continue;
+                        }
                         if event.kind == Kind::Answer {
                             if is_provisional(&event) {
                                 status = event.body;
@@ -741,8 +861,8 @@ impl SecretaryBridge for LocalSecretary {
                                 escalation = Some(payload.reason.unwrap_or_else(|| {
                                     self.locale
                                         .pick(
-                                            "秘书需要你的确认。",
-                                            "The Secretary needs your input.",
+                                            "对方需要你的确认。",
+                                            "The recipient needs your input.",
                                         )
                                         .into()
                                 }));
@@ -791,7 +911,7 @@ impl SecretaryBridge for LocalSecretary {
                 .await
                 .context(
                     self.locale
-                        .pick("等待秘书答复超时。", "Timed out waiting for the Secretary."),
+                        .pick("等待答复超时。", "Timed out waiting for a reply."),
                 )?
         })
     }
@@ -1024,6 +1144,7 @@ async fn secretary_uses_the_operator_ipc_and_polls_the_posted_thread() {
     let ask = bridge.ask(
         SecretaryPrompt {
             text: "check status".into(),
+            senator: None,
             context: Some(crate::host::view::SecretaryContext {
                 committee: "alpha".into(),
                 alias: "builder".into(),
@@ -1049,5 +1170,151 @@ async fn secretary_uses_the_operator_ipc_and_polls_the_posted_thread() {
     assert_eq!(
         received.last(),
         Some(&SecretaryUpdate::Reply("**Ready**".into()))
+    );
+}
+
+#[tokio::test]
+async fn native_senator_messages_use_their_committee_and_continue_the_posted_thread() {
+    use crate::host::view::{SecretaryContext, SenatorTarget};
+    use senate_core::{Seq, StatusState};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = crate::testenv::short_tempdir().unwrap();
+    let paths = Paths::new(home.path());
+    let socket = crate::local::Listener::bind(paths.socket()).unwrap();
+    let east = CommitteeId::new("east").unwrap();
+    let west = CommitteeId::new("west").unwrap();
+    let senator: SenatorName = "agy-native".parse().unwrap();
+    let recipient = Address::senator(&senator);
+    let bridge = LocalSecretary {
+        paths,
+        locale: Locale::En,
+    };
+    let (updates, mut messages) = tokio::sync::mpsc::unbounded_channel();
+
+    let prompt = |thread| SecretaryPrompt {
+        text: "hello".into(),
+        senator: Some(SenatorTarget {
+            committee: west.clone(),
+            primary: senator.clone(),
+        }),
+        context: Some(SecretaryContext {
+            committee: "east".into(),
+            alias: "unrelated".into(),
+        }),
+        thread,
+    };
+    let wrong = bridge.ask(
+        prompt(Some(SecretaryThread {
+            committee: east,
+            root: Seq(3),
+        })),
+        updates.clone(),
+    );
+    let error = wrong.await.unwrap_err();
+    assert!(error.to_string().contains("committee changed"));
+
+    let server = async {
+        let mut progress = StatusPayload::new(StatusState::Processing);
+        progress.phase = Some("Checking".into());
+        for seq in [42_u64, 52] {
+            for is_send in [true, false] {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request = serde_json::from_str::<Request>(&line).unwrap();
+                let payload = match (is_send, request) {
+                    (
+                        true,
+                        Request::Say {
+                            session,
+                            committee,
+                            kind,
+                            to,
+                            at,
+                            body,
+                            thread,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(session, SessionSelector::default());
+                        assert_eq!(committee.as_ref(), Some(&west));
+                        assert_eq!(to.as_slice(), std::slice::from_ref(&recipient));
+                        assert!(at.is_none());
+                        assert_eq!(body, "hello");
+                        if seq == 42 {
+                            assert!(matches!(kind, ipc::SayKind::Request));
+                            assert!(thread.is_none());
+                        } else {
+                            assert!(matches!(kind, ipc::SayKind::Note));
+                            assert_eq!(thread, Some(Seq(42)));
+                        }
+                        serde_json::json!({"committee": west, "seq": seq, "to": [recipient], "duplicate": false})
+                    }
+                    (
+                        false,
+                        Request::Thread {
+                            committee,
+                            thread,
+                            mark_seen: false,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(committee.as_ref(), Some(&west));
+                        assert_eq!(thread, Seq(42));
+                        let event = |event_seq, from, kind, body, meta| {
+                            serde_json::json!({
+                                "seq": event_seq, "committee": west, "id": senate_core::EventId::new(),
+                                "ts": chrono::Utc::now(), "kind": kind, "from": from,
+                                "body": body, "thread": 42, "meta": meta
+                            })
+                        };
+                        serde_json::json!({"committee": west, "root": 42, "events": [
+                            event(seq + 1, recipient.to_string(), "status", "", serde_json::json!({
+                                (StatusPayload::META_KEY): progress.value()
+                            })),
+                            event(seq + 2, recipient.to_string(), "answer", "Ready", serde_json::json!({})),
+                            event(seq + 3, "senator::other".into(), "answer", "Wrong reply", serde_json::json!({}))
+                        ]})
+                    }
+                    (_, request) => panic!("unexpected request {request:?}"),
+                };
+                let response = format!(
+                    "{}\n",
+                    serde_json::to_string(&ipc::Reply::ok(&payload)).unwrap()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let ask = async {
+        bridge.ask(prompt(None), updates.clone()).await.unwrap();
+        let Some(SecretaryUpdate::Thread(thread)) = messages.recv().await else {
+            panic!("missing thread update");
+        };
+        assert_eq!(thread.committee, west);
+        bridge.ask(prompt(Some(thread)), updates).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(server, ask) })
+        .await
+        .unwrap();
+    let received: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok()).collect();
+    assert!(received.iter().any(|update| matches!(
+        update, SecretaryUpdate::Progress { status, .. } if status == "Checking"
+    )));
+    assert_eq!(
+        received
+            .iter()
+            .filter_map(|update| match update {
+                SecretaryUpdate::Reply(reply) => Some(reply.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["Ready", "Ready"]
     );
 }

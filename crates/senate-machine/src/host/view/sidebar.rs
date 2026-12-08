@@ -954,7 +954,7 @@ mod tests {
         key(&mut v, b"s");
         assert_eq!(v.main_tiles(), [0]);
         assert!(
-            matches!(key(&mut v,b"\r"),Some(Left::Attach(s,_)) if s.pinned && s.state==State::Stopped)
+            matches!(key(&mut v,b"t\r"),Some(Left::Attach(s,_)) if s.pinned && s.state==State::Stopped)
         );
         assert!(matches!(key(&mut v,b"r"),Some(Left::Control(s,Action::Restore)) if s.pinned));
     }

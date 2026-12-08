@@ -140,7 +140,7 @@ impl TimelineState {
         let stale = self.cache.as_ref().is_none_or(|c| c.key != key);
         if stale {
             let lines = if self.status == TimelineStatus::Loading {
-                let label = locale.pick("  ⋯ 加载对话中…", "  ⋯ loading timeline…");
+                let label = locale.pick("  ⋯ 加载对话中…", "  ⋯ loading chat…");
                 vec![clip_ansi(
                     &format!("\x1b[0;2m{label}\x1b[0m"),
                     usize::from(cols).max(4),

@@ -518,7 +518,7 @@ pub(super) async fn committee_for(
     }
 }
 
-/// The hosted sessions of this machine, as
+/// The sessions of this machine, as
 /// `senate watch` shows them: `senate session list`' rows, each named as
 /// a command takes it.
 pub(super) async fn hosted_sessions(
@@ -532,8 +532,8 @@ pub(super) async fn hosted_sessions(
         daemon_call::<ipc::DeskReply>(paths, &Request::Desk { set: None }),
         daemon_call::<ipc::ApprovalsReply>(paths, &Request::Approvals),
     );
-    Ok(watch_tiles(
-        sessions?.rows,
+    Ok(cli_attach::local_watch_tiles(
+        sessions?,
         &roles.map(|r| r.secretaries).unwrap_or_default(),
         approvals.ok(),
         committees,

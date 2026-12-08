@@ -623,59 +623,40 @@ pub(super) fn paint(
 
 /// What `?` shows.
 const HELP: &[(&str, &str, &str)] = &[
+    ("", "消息", "Messaging"),
     (
-        "/, Ctrl-P",
-        "查找会话或委员会",
-        "find a session or committee",
+        "i / Enter",
+        "在对话中向当前参议员发消息",
+        "Message the focused senator in Chat",
     ),
-    ("j k, ↑ ↓", "上下移动（可加次数）", "move (a count repeats)"),
+    ("Ctrl+K", "打开秘书", "Open the Secretary"),
     (
-        "h l, ← →",
-        "折叠或展开组、移动焦点",
-        "collapse/expand group or move tile",
+        "Tab",
+        "切换消息目标（输入为空时）",
+        "Cycle targets when the composer is empty",
     ),
+    ("Ctrl+N", "开始新话题", "Start a new thread"),
     (
-        "gg, G",
-        "首项、末项；5G 第五项",
-        "first, last (5G for fifth)",
+        "Ctrl+O",
+        "打开目标的完整会话",
+        "Open the target's full session",
     ),
-    ("H L, PgUp/Dn", "上一页、下一页", "previous, next page"),
+    ("", "视图", "View"),
+    ("t", "切换对话与终端", "Toggle Chat / Terminal"),
+    ("e", "折叠或展开工具调用", "Expand or collapse tool calls"),
+    ("b", "切换侧栏", "Toggle the sidebar"),
+    ("/", "查找会话或委员会", "Find a session or committee"),
     (
-        "Tab / b / t",
-        "切换焦点 / 侧栏 / 对话或终端视图",
-        "switch pane / toggle sidebar / timeline or PTY",
+        "o / Enter",
+        "连接终端（终端视图中可按 Enter）",
+        "Attach to the terminal (Enter in Terminal)",
     ),
-    (
-        "g / s",
-        "缩放 / 跳到秘书",
-        "zoom or grid / jump to Secretary",
-    ),
-    (
-        "A",
-        "显示或隐藏已停止的会话",
-        "show or hide stopped sessions",
-    ),
-    (
-        "Enter, o",
-        "恢复并连接；断开后返回",
-        "attach, restoring first if needed",
-    ),
-    (
-        "a / r / x",
-        "审批 / 恢复 / 确认停止",
-        "approval / restore / confirm stop",
-    ),
-    ("n, N", "下个、上个搜索结果", "next, previous match"),
-    ("q, Ctrl-]", "退出", "quit"),
-    ("", "查找器", "Finder"),
-    ("Ctrl-N/P, ↑ ↓", "移动", "move"),
-    (
-        "Enter / Tab",
-        "连接或显示选中项",
-        "attach or show selection",
-    ),
-    ("Ctrl-U, Ctrl-W", "清空、删除一个词", "clear, delete a word"),
-    ("Esc, Ctrl-C", "关闭", "close"),
+    ("", "导航与控制", "Navigation & Control"),
+    ("j/k · ↑/↓", "移动或滚动", "Move or scroll"),
+    ("Tab", "切换窗格焦点", "Switch pane focus"),
+    ("a/y/d", "查看审批、批准或拒绝", "Review, approve or deny"),
+    ("r/x", "恢复或停止会话", "Restore or stop a session"),
+    ("q", "退出", "Quit"),
 ];
 
 /// Paint the help over `area`, framed with a rounded box border and aligned
@@ -687,68 +668,43 @@ pub(super) fn paint_help(
     widths: Widths,
 ) {
     let total = usize::from(area.cols);
-    if total < 4 || area.rows < 3 {
+    let inner = total.saturating_sub(2 * widths.of("│"));
+    if inner < 8 || area.rows < 3 {
         return;
     }
-    let inner = total - 2; // space between left `│` and right `│`
     let key_col = HELP
         .iter()
-        .filter(|(key, _, _)| !key.is_empty())
         .map(|(key, _, _)| widths.of(key))
         .max()
         .unwrap_or(0)
         .min(inner / 2);
+    let rule = |cols: usize| {
+        let glyph = widths.of("─").max(1);
+        format!("{}{}", "─".repeat(cols / glyph), " ".repeat(cols % glyph))
+    };
+    let title = locale.pick(" 帮助 ", " Help ");
+    let title = fit_with(title, inner, widths);
+    let title = title.trim_end();
+    let top_rule = rule(inner.saturating_sub(widths.of(title)));
+    let border = "\x1b[0;2m";
+    let mut lines = vec![format!("{border}╭\x1b[0;1m{title}{border}{top_rule}╮")];
 
-    let title = locale.pick(" 按键 · 任意键关闭 ", " Keys · any key closes ");
-    let rule_w = widths.of("─").max(1);
-    let title_fit = fit_with(title, inner.saturating_sub(rule_w + 1), widths);
-    let title_trimmed = title_fit.trim_end_matches(' ');
-    let title_w = widths.of(title_trimmed);
-    let right_rule_cols = inner.saturating_sub(rule_w + title_w);
-    let top_rule = format!(
-        "{}{}",
-        "─".repeat(right_rule_cols / rule_w),
-        " ".repeat(right_rule_cols % rule_w)
-    );
-    let bottom_rule = format!(
-        "{}{}",
-        "─".repeat(inner / rule_w),
-        " ".repeat(inner % rule_w)
-    );
-
-    let mut lines: Vec<String> = Vec::with_capacity(usize::from(help_height()));
-    // Top border: ╭─ Keys · any key closes ──────╮
-    lines.push(format!(
-        "\x1b[0;2m╭─\x1b[0;1m{title_trimmed}\x1b[0;2m{top_rule}╮\x1b[0m",
-    ));
-    let blank_row = format!("\x1b[0;2m│\x1b[0m{}\x1b[0;2m│\x1b[0m", " ".repeat(inner));
-    lines.push(blank_row.clone());
-
-    for (key, zh, en) in HELP {
-        let does = locale.pick(zh, en);
-        if key.is_empty() {
-            // Section subheader (e.g. Finder / 查找器)
-            lines.push(blank_row.clone());
-            let label = fit_with(&format!("  {does}"), inner, widths);
-            lines.push(format!("\x1b[0;2m│\x1b[0;2;1m{label}\x1b[0;2m│\x1b[0m"));
-            continue;
-        }
-        // Layout inside `│ ... │`: "  " + key(key_col) + "   " + desc
-        let pad_left = 2;
-        let gap = 3;
-        let key_str = fit_with(key, key_col, widths);
-        let desc_budget = inner.saturating_sub(pad_left + key_col + gap);
-        let desc_str = fit_with(does, desc_budget, widths);
-        lines.push(format!(
-            "\x1b[0;2m│\x1b[0m  \x1b[0;1m{key_str}\x1b[0m   {desc_str}\x1b[0;2m│\x1b[0m"
-        ));
+    for (key, zh, en) in HELP.iter().take(usize::from(area.rows - 2)) {
+        let description = locale.pick(zh, en);
+        let body = if key.is_empty() {
+            let title = fit_with(&format!("  {description}"), inner, widths);
+            format!("\x1b[0;1;38;2;245;158;11m{title}")
+        } else {
+            let key = fit_with(key, key_col, widths);
+            let description = fit_with(description, inner - key_col - 4, widths);
+            format!("\x1b[0m  \x1b[1m{key}\x1b[0m  {description}")
+        };
+        lines.push(format!("{border}│{body}{border}│"));
     }
+    lines.push(format!("{border}╰{}╯", rule(inner)));
 
-    lines.push(blank_row);
-    lines.push(format!("\x1b[0;2m╰{bottom_rule}╯\x1b[0m"));
-
-    for (line, text) in lines.into_iter().take(usize::from(area.rows)).enumerate() {
-        let out = frame.region(area.row + u16::try_from(line).unwrap_or(0), area.col);
+    for (row, text) in (area.row..).zip(lines) {
+        let out = frame.region(row, area.col);
         out.push_str(PLAIN);
         erase(out, area.cols);
         out.push_str(&text);
@@ -756,11 +712,8 @@ pub(super) fn paint_help(
     }
 }
 
-/// The rows the help takes (top/bottom border + top/bottom padding + blank
-/// separator above each section subheader).
 pub(super) fn help_height() -> u16 {
-    let sections = HELP.iter().filter(|(k, _, _)| k.is_empty()).count();
-    u16::try_from(HELP.len() + sections + 4).unwrap_or(u16::MAX)
+    (HELP.len() + 2) as u16
 }
 
 #[cfg(test)]
