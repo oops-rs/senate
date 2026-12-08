@@ -47,51 +47,72 @@ impl Shared {
             return Ok(());
         }
 
-        let (read, epoch) = self
-            .api
-            .cursor_with_epoch(committee, api::CURSOR_READ, Some(agent), true)
-            .await?;
-        self.note_epoch(epoch.as_deref()).await;
-        let guard = self.generation.read().await;
-        ensure!(*guard == generation, "log changed during recovery");
-        self.store.read_through(agent, committee, read, None)?;
-        outstanding.retain(|item| item.event.seq > read);
-        let roots: BTreeSet<_> = outstanding
-            .iter()
-            .map(|item| root_of(&item.event))
-            .collect();
-        let Some(first) = roots.first() else {
-            self.store.resume_deliveries(agent, committee)?;
-            return Ok(());
-        };
-        drop(guard);
         let mut board = senate_core::TaskBoard::new(self.people());
-        let mut after = Seq(first.0.saturating_sub(1));
-        loop {
-            let page = self
+        if let Ok(id) = committee.as_str().parse::<senate_core::ConferenceId>() {
+            // Room notes have no committee read cursor or task projection.
+            // Confirm that the actor can still read the room before replaying
+            // its interrupted deliveries locally.
+            let page = self.api.conference_events(&id, Seq::ZERO, 1, agent).await;
+            match page {
+                Ok(page) => self.note_epoch(page.epoch.as_deref()).await,
+                Err(error)
+                    if error.definitive_rejection()
+                        && matches!(error.status(), Some(403 | 404)) =>
+                {
+                    let guard = self.generation.read().await;
+                    ensure!(*guard == generation, "log changed during recovery");
+                    let keys = outstanding.iter().map(QueueItem::key).collect::<Vec<_>>();
+                    self.store.withdraw_settled(&keys)?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            let (read, epoch) = self
                 .api
-                .events(committee, after, Some(api::MAX_PAGE))
+                .cursor_with_epoch(committee, api::CURSOR_READ, Some(agent), true)
                 .await?;
-            self.note_epoch(page.epoch.as_deref()).await;
+            self.note_epoch(epoch.as_deref()).await;
             let guard = self.generation.read().await;
             ensure!(*guard == generation, "log changed during recovery");
-            let last = page.events.iter().filter_map(client::seq_of).max();
-            for value in page.events {
-                if let Decoded::Event(event) = client::decode_event(value)
-                    && &event.committee == committee
-                {
-                    if roots.contains(&root_of(&event)) {
-                        board.observe(&event);
+            self.store.read_through(agent, committee, read, None)?;
+            outstanding.retain(|item| item.event.seq > read);
+            let roots: BTreeSet<_> = outstanding
+                .iter()
+                .map(|item| root_of(&item.event))
+                .collect();
+            let Some(first) = roots.first() else {
+                self.store.resume_deliveries(agent, committee)?;
+                return Ok(());
+            };
+            drop(guard);
+            let mut after = Seq(first.0.saturating_sub(1));
+            loop {
+                let page = self
+                    .api
+                    .events(committee, after, Some(api::MAX_PAGE))
+                    .await?;
+                self.note_epoch(page.epoch.as_deref()).await;
+                let guard = self.generation.read().await;
+                ensure!(*guard == generation, "log changed during recovery");
+                let last = page.events.iter().filter_map(client::seq_of).max();
+                for value in page.events {
+                    if let Decoded::Event(event) = client::decode_event(value)
+                        && &event.committee == committee
+                    {
+                        if roots.contains(&root_of(&event)) {
+                            board.observe(&event);
+                        }
+                        self.store.record_progress(agent, &event)?;
                     }
-                    self.store.record_progress(agent, &event)?;
                 }
+                if !page.has_more {
+                    break;
+                }
+                after = last
+                    .filter(|seq| *seq > after)
+                    .context("recovery page did not advance")?;
             }
-            if !page.has_more {
-                break;
-            }
-            after = last
-                .filter(|seq| *seq > after)
-                .context("recovery page did not advance")?;
         }
 
         // A runtime may have taken a push before SQLite recorded success.

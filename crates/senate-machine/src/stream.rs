@@ -105,25 +105,25 @@ pub(crate) fn spawn(
     let leaving = Arc::new(AtomicBool::new(false));
     let retry = Arc::new(Notify::new());
     let resyncs = shared.resyncs();
-    let tasks = vec![
-        tokio::spawn(run_stream(
-            shared.clone(),
-            (agent.clone(), committee.clone()),
-            state.clone(),
-            dirty.clone(),
-            rx.clone(),
-            resyncs,
-            retry.clone(),
-        )),
-        tokio::spawn(run_reporter(
+    let mut tasks = vec![tokio::spawn(run_stream(
+        shared.clone(),
+        (agent.clone(), committee.clone()),
+        state.clone(),
+        dirty.clone(),
+        rx.clone(),
+        resyncs,
+        retry.clone(),
+    ))];
+    if !senate_core::is_conference_stream(&committee) {
+        tasks.push(tokio::spawn(run_reporter(
             shared,
             agent,
             committee,
             dirty,
             rx,
             leaving.clone(),
-        )),
-    ];
+        )));
+    }
     CommitteeWorker {
         state,
         stop,
@@ -299,7 +299,7 @@ async fn consume(
         Err(e) => return Ended::Lost(e.into()),
     };
     let opened = tokio::select! {
-        r = shared.api.open_stream(committee, cursor, agent) => r,
+        r = shared.api.open_delivery_stream(committee, cursor, agent) => r,
         _ = stop.changed() => return Ended::Stop,
     };
     let response = match opened {
@@ -311,8 +311,11 @@ async fn consume(
     }
     *attempt = 0;
     // Whose work is mine, as of now; the stream's presence events keep it.
-    shared.seed_covering(agent, committee).await;
-    shared.seed_chair(committee).await;
+    let conference = senate_core::is_conference_stream(committee);
+    if !conference {
+        shared.seed_covering(agent, committee).await;
+        shared.seed_chair(committee).await;
+    }
     set(state, StreamState::Connected { since: Utc::now() });
     tracing::info!(%agent, %committee, after = %cursor, "stream open");
     let mut messages = response.bytes_stream().eventsource();
@@ -333,6 +336,13 @@ async fn consume(
         };
         if message.event == api::SSE_OFFICE {
             shared.on_office(&message.data).await;
+            continue;
+        }
+        if message.event == api::SSE_CONFERENCES && !conference {
+            match serde_json::from_str(&message.data) {
+                Ok(rooms) => shared.set_conference_subscriptions(agent, committee, rooms),
+                Err(error) => tracing::warn!(%error, "invalid conference subscriptions"),
+            }
             continue;
         }
         if message.event != api::SSE_EVENT {

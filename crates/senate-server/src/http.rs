@@ -156,7 +156,10 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/v1/conferences/{id}/rsvp", post(conference::rsvp))
         .route("/v1/conferences/{id}/start", post(conference::start))
-        .route("/v1/conferences/{id}/events", post(conference::post_event))
+        .route(
+            "/v1/conferences/{id}/events",
+            get(conference::events).post(conference::post_event),
+        )
         .route("/v1/conferences/{id}/stream", get(conference::stream))
         .route("/v1/conferences/{id}/adjourn", post(conference::adjourn))
         .route(
@@ -1317,13 +1320,19 @@ async fn stream(
     reject_cursor_ahead(&state, &committee, after).await?;
     // Live first, so the backlog read cannot miss a commit.
     let live = state.hub.open_stream(&committee, agent.as_ref()).await?;
+    let watch_conferences = headers
+        .get(senate_core::api::WATCH_CONFERENCES_HEADER)
+        .is_some_and(|value| value == "1");
     let feed = sse::feed(
         state.hub.clone(),
         committee,
         live,
         after,
         state.ping_every,
-        Some(person.0),
+        sse::Access::Committee {
+            person: person.0,
+            senator: agent.filter(|_| watch_conferences),
+        },
     );
     let mut response = Sse::new(feed).into_response();
     // Ask reverse proxies not to buffer the stream.

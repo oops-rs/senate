@@ -215,19 +215,46 @@ impl ServerHub {
                     .into(),
             ));
         }
-        let history = &mut record.seats[idx].signoffs;
+        let seat = &mut record.seats[idx];
+        let history = &mut seat.signoffs;
         if !history
             .last()
             .is_some_and(|s| s.stance == request.stance && s.note == note && s.by == actor)
         {
             history.push(Signoff {
                 stance: request.stance,
-                by: actor,
+                by: actor.clone(),
                 note,
                 updated_at: Utc::now(),
             });
             self.save_conference(&record).await?;
         }
+        // The persisted position supplies the same event ID on a repeated sign-off.
+        let seat = &record.seats[idx];
+        let signoff = seat.signoffs.last().expect("sign-off was recorded");
+        let id = senate_core::EventId::derived(
+            signoff.updated_at.timestamp_millis() as u64,
+            &format!("{}:signoff:{idx}:{}", record.id, seat.signoffs.len()),
+        );
+        let locale = self.locale();
+        let target = &seat.target;
+        let stance = signoff.stance.label(locale);
+        let mut body = locale.pick(
+            format!("{actor} 已为 {target} 签署（{stance}）"),
+            format!("{actor} signed off for {target} ({stance})"),
+        );
+        if let Some(note) = &signoff.note {
+            body.push_str(": ");
+            body.push_str(note);
+        }
+        self.commit(
+            NewEvent::new(record.id.as_committee_id(), Kind::Note, actor, body)
+                .with_id(id)
+                .with_to(record.push_participants())
+                .with_meta(meta::CONFERENCE_ID, json!(record.id))
+                .with_meta(meta::CONFERENCE_STATE, json!(record.state)),
+        )
+        .await?;
         Ok(record.summary())
     }
 
@@ -336,6 +363,7 @@ impl ServerHub {
         }
         record.publications.clear();
         self.save_conference(record).await?;
+        self.conference_changes.send_replace(());
         Ok(record.summary())
     }
 }

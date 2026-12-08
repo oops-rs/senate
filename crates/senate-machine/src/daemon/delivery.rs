@@ -76,9 +76,23 @@ impl Shared {
         let mut waiting: BTreeSet<String> = BTreeSet::new();
         let mut for_companion: Option<QueueItem> = None;
         for item in pending {
-            let cands = routing::candidates(&sessions, &item.agent, &item.event.committee);
-            let route = self.route(&item, &cands)?;
-            if !matches!(route, Route::Wait { .. })
+            let conference = senate_core::is_conference_stream(&item.event.committee);
+            let cands = if conference {
+                sessions
+                    .iter()
+                    .filter(|s| s.agent == item.agent && s.committee().is_some())
+                    .collect()
+            } else {
+                routing::candidates(&sessions, &item.agent, &item.event.committee)
+            };
+            let route = if conference {
+                self.recipient(&item.agent, &item.event, &cands)?
+                    .map_or(Route::Nowhere, Route::To)
+            } else {
+                self.route(&item, &cands)?
+            };
+            if !conference
+                && !matches!(route, Route::Wait { .. })
                 && for_companion.is_none()
                 && self.companion_wanted(&item, &cands)
             {

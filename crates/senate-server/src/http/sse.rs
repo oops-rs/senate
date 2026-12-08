@@ -20,17 +20,32 @@ use std::time::Duration;
 use axum::response::sse;
 use chrono::{SecondsFormat, Utc};
 use futures::Stream;
-use senate_core::api::{MAX_PAGE, SSE_EVENT, SSE_OFFICE, SSE_PING};
-use senate_core::{CommitteeId, Event, Hub, Name, Office, Seq};
+use senate_core::api::{MAX_PAGE, SSE_CONFERENCES, SSE_EVENT, SSE_OFFICE, SSE_PING};
+use senate_core::conference::{ConferenceId, ConferenceSubscription};
+use senate_core::{CommitteeId, Event, Hub, Name, Office, SenatorName, Seq};
 use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::hub::{LiveStream, ServerHub};
 
+pub(crate) enum Access {
+    Committee {
+        person: Name,
+        senator: Option<SenatorName>,
+    },
+    Conference {
+        person: Name,
+        id: ConferenceId,
+        senator: Option<SenatorName>,
+    },
+}
+
 struct Feed {
     hub: Arc<ServerHub>,
     committee: CommitteeId,
-    person: Option<Name>,
+    access: Access,
+    conferences: Option<watch::Receiver<()>>,
+    subscriptions: Option<Vec<ConferenceSubscription>>,
     live: LiveStream,
     /// Highest seq sent, or the client's starting point.
     sent: Seq,
@@ -77,17 +92,30 @@ fn ping_frame() -> sse::Event {
 
 impl Feed {
     async fn frame(&self, event: &Event) -> Option<sse::Event> {
-        if let Some(person) = &self.person
-            && ServerHub::is_secretary_notice(event)
-        {
-            let mut event = event.clone();
-            if let Err(error) = self.hub.read_secretary_notice(person, &mut event).await {
-                tracing::warn!(%error, seq = %event.seq, "loading secretary notice; closing stream");
-                return None;
+        match &self.access {
+            Access::Committee { person, .. } if ServerHub::is_secretary_notice(event) => {
+                let mut event = event.clone();
+                if let Err(error) = self.hub.read_secretary_notice(person, &mut event).await {
+                    tracing::warn!(%error, seq = %event.seq, "loading secretary notice; closing stream");
+                    return None;
+                }
+                event_frame(&event)
             }
-            return event_frame(&event);
+            Access::Conference {
+                person,
+                id,
+                senator,
+            } => {
+                // An existing connection may outlive its seat. Recheck for replay
+                // and live events before exposing anything from the room.
+                self.hub
+                    .authorize_conference_stream(person, id, senator.as_ref())
+                    .await
+                    .ok()?;
+                event_frame(event)
+            }
+            Access::Committee { .. } => event_frame(event),
         }
-        event_frame(event)
     }
 
     /// The next frame, or `None` to end the response (the client reconnects
@@ -97,6 +125,26 @@ impl Feed {
             if self.office.has_changed().unwrap_or(false) {
                 let office = self.office.borrow_and_update().clone();
                 return office_frame(office.as_ref());
+            }
+            if let Some(changes) = &mut self.conferences
+                && changes.has_changed().unwrap_or(false)
+                && let Access::Committee {
+                    person,
+                    senator: Some(senator),
+                } = &self.access
+            {
+                changes.borrow_and_update();
+                let subscriptions = self
+                    .hub
+                    .conference_subscriptions(person, senator)
+                    .await
+                    .ok()?;
+                if self.subscriptions.as_ref() != Some(&subscriptions) {
+                    let data = serde_json::to_string(&subscriptions).ok()?;
+                    self.subscriptions = Some(subscriptions);
+                    // No SSE id: the committee cursor belongs solely to its log.
+                    return Some(sse::Event::default().event(SSE_CONFERENCES).data(data));
+                }
             }
             if let Some(event) = self.backlog.pop_front() {
                 if event.seq <= self.sent {
@@ -135,6 +183,12 @@ impl Feed {
                 }
                 // Told at the top of the loop.
                 Ok(()) = self.office.changed() => self.office.mark_changed(),
+                Some(()) = async {
+                    let changes = self.conferences.as_mut()?;
+                    changes.changed().await.ok()?;
+                    changes.mark_changed();
+                    Some(())
+                } => {}
                 _ = self.ping.tick() => return Some(ping_frame()),
             }
         }
@@ -149,17 +203,31 @@ pub(crate) fn feed(
     live: LiveStream,
     after: Seq,
     ping_every: Duration,
-    person: Option<Name>,
+    access: Access,
 ) -> impl Stream<Item = Result<sse::Event, Infallible>> + Send + 'static {
     let mut ping = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // The office as it is now is the first thing said.
     let mut office = hub.office_changes();
     office.mark_changed();
+    let conferences = matches!(
+        access,
+        Access::Committee {
+            senator: Some(_),
+            ..
+        }
+    )
+    .then(|| {
+        let mut changes = hub.conference_changes();
+        changes.mark_changed();
+        changes
+    });
     let feed = Feed {
         hub,
         committee,
-        person,
+        access,
+        conferences,
+        subscriptions: None,
         live,
         sent: after,
         backlog: VecDeque::new(),

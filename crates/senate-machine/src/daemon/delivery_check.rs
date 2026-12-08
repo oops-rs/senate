@@ -604,8 +604,10 @@ impl Shared {
             .iter()
             .filter_map(|row| {
                 let event = &row.item.event;
-                (event.thread.is_some() || matches!(event.kind, Kind::Question | Kind::Request))
-                    .then_some(&event.committee)
+                (!senate_core::is_conference_stream(&event.committee)
+                    && (event.thread.is_some()
+                        || matches!(event.kind, Kind::Question | Kind::Request)))
+                .then_some(&event.committee)
             })
             .collect();
         for committee in committees {
@@ -750,7 +752,8 @@ impl Shared {
             .unwrap_or_default();
         for row in rows {
             let event = &row.item.event;
-            if row.stuck()
+            if senate_core::is_conference_stream(&event.committee)
+                || row.stuck()
                 || event.meta.contains_key(meta::DELIVERY_CHECK)
                 || (why == Why::Busy && busy_told.contains(&row.item.key()))
             {

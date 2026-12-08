@@ -478,6 +478,33 @@ impl ApiClient {
         after: Seq,
         limit: Option<usize>,
     ) -> Result<RawPage, ApiClientError> {
+        self.event_page(&api::events_path(committee), after, limit, None)
+            .await
+    }
+
+    pub async fn conference_events(
+        &self,
+        id: &senate_core::ConferenceId,
+        after: Seq,
+        limit: usize,
+        agent: &SenatorName,
+    ) -> Result<RawPage, ApiClientError> {
+        self.event_page(
+            &senate_core::conference_events_path(id),
+            after,
+            Some(limit),
+            Some(agent),
+        )
+        .await
+    }
+
+    async fn event_page(
+        &self,
+        path: &str,
+        after: Seq,
+        limit: Option<usize>,
+        agent: Option<&SenatorName>,
+    ) -> Result<RawPage, ApiClientError> {
         let _permit = self.short_request().await;
         #[derive(Deserialize)]
         struct Wire {
@@ -485,11 +512,16 @@ impl ApiClient {
             #[serde(default)]
             has_more: bool,
         }
-        let mut url = format!("{}?after={}", self.url(&api::events_path(committee)), after);
-        if let Some(limit) = limit {
-            url.push_str(&format!("&limit={limit}"));
-        }
-        let resp = checked(self.authed(self.http.get(url)).send().await?).await?;
+        let req = self.http.get(self.url(path)).query(&[("after", after)]);
+        let req = match limit {
+            Some(limit) => req.query(&[("limit", limit)]),
+            None => req,
+        };
+        let req = match agent {
+            Some(agent) => req.query(&[("senator", agent)]),
+            None => req,
+        };
+        let resp = checked(self.authed(req).send().await?).await?;
         let epoch = epoch_of(resp.headers());
         let wire: Wire = resp.json().await?;
         Ok(RawPage {
@@ -1055,21 +1087,48 @@ impl ApiClient {
         after: Seq,
         agent: Option<&SenatorName>,
     ) -> Result<Response, ApiClientError> {
-        let url = self.url(&api::stream_path(committee));
+        self.event_stream(committee, after, agent, false).await
+    }
+
+    /// Follow events for the daemon inbox, including authorized room discovery.
+    pub async fn open_delivery_stream(
+        &self,
+        committee: &CommitteeId,
+        after: Seq,
+        agent: &SenatorName,
+    ) -> Result<Response, ApiClientError> {
+        self.event_stream(committee, after, Some(agent), true).await
+    }
+
+    async fn event_stream(
+        &self,
+        committee: &CommitteeId,
+        after: Seq,
+        agent: Option<&SenatorName>,
+        watch_conferences: bool,
+    ) -> Result<Response, ApiClientError> {
+        let path = if let Ok(id) = committee.as_str().parse::<senate_core::ConferenceId>() {
+            senate_core::conference::conference_stream_path(&id)
+        } else {
+            api::stream_path(committee)
+        };
+        let url = self.url(&path);
         let query = api::StreamQuery {
             after,
             senator: agent.cloned(),
         };
-        let resp = self
-            .prepare(
-                self.streaming
-                    .get(url)
-                    .query(&query)
-                    .header("Accept", "text/event-stream")
-                    .header("Last-Event-ID", after.to_string()),
-            )
-            .send()
-            .await?;
+        let req = self
+            .streaming
+            .get(url)
+            .query(&query)
+            .header("Accept", "text/event-stream")
+            .header("Last-Event-ID", after.to_string());
+        let req = if watch_conferences && !senate_core::is_conference_stream(committee) {
+            req.header(api::WATCH_CONFERENCES_HEADER, "1")
+        } else {
+            req
+        };
+        let resp = self.prepare(req).send().await?;
         checked(resp).await
     }
 

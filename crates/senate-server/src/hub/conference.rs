@@ -9,9 +9,9 @@ use chrono::{DateTime, Utc};
 use senate_core::conference::{
     AdjournConferenceRequest, ConferenceDetail, ConferenceId, ConferenceInvitePayload,
     ConferenceList, ConferenceReport, ConferenceReportPayload, ConferenceRsvpAction,
-    ConferenceState, ConferenceSummary, CreateConferenceRequest, FloorState, InvitedSeat,
-    LinkedThread, MAX_TOPIC_CHARS, PostConferenceEventRequest, PostConferenceEventResponse,
-    SeatStatus,
+    ConferenceState, ConferenceSubscription, ConferenceSummary, CreateConferenceRequest,
+    FloorState, InvitedSeat, LinkedThread, MAX_TOPIC_CHARS, PUSH_TARGETS,
+    PostConferenceEventRequest, PostConferenceEventResponse, SeatStatus,
 };
 use senate_core::mention::Mention;
 use senate_core::{
@@ -73,6 +73,25 @@ struct ConferenceRecord {
 }
 
 impl ConferenceRecord {
+    fn push_participants(&self) -> Vec<Address> {
+        let mut participants = vec![self.convener.clone()];
+        for seat in &self.seats {
+            if let SeatStatus::Seated { participant, .. } = &seat.status
+                && !participants.contains(participant)
+            {
+                participants.push(participant.clone());
+            }
+        }
+        participants
+    }
+
+    fn participates(&self, senator: &SenatorName) -> bool {
+        let address = Address::senator(senator);
+        self.convener == address || self.seats.iter().any(|seat| {
+            matches!(&seat.status, SeatStatus::Seated { participant, .. } if participant == &address)
+        })
+    }
+
     fn summary(&self) -> ConferenceSummary {
         ConferenceSummary {
             decision_record: self.decision_record.clone(),
@@ -617,8 +636,14 @@ impl ServerHub {
         } else {
             format!("Conference convened: {topic}")
         };
-        self.commit_conference_state_note(&record, state_msg, vec![], None)
+        let targets = if initial_state == ConferenceState::InSession {
+            record.push_participants()
+        } else {
+            vec![]
+        };
+        self.commit_conference_state_note(&record, state_msg, targets, None)
             .await?;
+        self.conference_changes.send_replace(());
 
         for (_, committee, recipient, target) in pending_invites {
             self.send_committee_invite(&committee, &recipient, &record, &target)
@@ -685,40 +710,65 @@ impl ServerHub {
         })
     }
 
+    pub(crate) fn conference_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.conference_changes.subscribe()
+    }
+
+    pub(crate) async fn conference_subscriptions(
+        &self,
+        person: &Name,
+        senator: &SenatorName,
+    ) -> Result<Vec<ConferenceSubscription>, ConferenceError> {
+        let roster = self.roster_now();
+        if !person_controls_senator(&roster, person, senator) {
+            return Ok(vec![]);
+        }
+        let mut subscriptions = Vec::new();
+        for (_, value) in self
+            .store
+            .registry(CONFERENCE_KEY_PREFIX)
+            .await
+            .map_err(log_error)?
+        {
+            let record = deserialize_record(value)?;
+            if record.participates(senator) {
+                let end = if record.state == ConferenceState::Adjourned
+                    && record.publications.is_empty()
+                {
+                    Some(self.head(&record.id.as_committee_id()).await?)
+                } else {
+                    None
+                };
+                subscriptions.push(ConferenceSubscription { id: record.id, end });
+            }
+        }
+        Ok(subscriptions)
+    }
+
     pub(crate) async fn authorize_conference_stream(
         &self,
         person: &Name,
         id: &ConferenceId,
         senator: Option<&SenatorName>,
-    ) -> Result<Option<SenatorName>, ConferenceError> {
-        let roster = self.roster_now();
+    ) -> Result<(), ConferenceError> {
+        let _guard = self.conference_gate.lock().await;
         let record = self.load_conference(id).await?;
-        if !self
-            .can_person_access_conference(&record, person, &roster)
-            .await?
-        {
-            return Err(ConferenceError::Forbidden(format!(
-                "{person} is not a participant in conference {id}"
-            )));
-        }
-        let Some(senator) = senator else {
-            return Ok(None);
+        let roster = self.roster_now();
+        let allowed = match senator {
+            Some(senator) => {
+                person_controls_senator(&roster, person, senator) && record.participates(senator)
+            }
+            None => {
+                self.can_person_access_conference(&record, person, &roster)
+                    .await?
+            }
         };
-        self.act_as(person, senator)
-            .await
-            .map_err(|e| ConferenceError::Forbidden(e.to_string()))?;
-        let addr = Address::Senator(senator.clone());
-        let is_participant = record.convener == addr
-            || record.seats.iter().any(|s| match &s.status {
-                SeatStatus::Seated { participant, .. } => participant == &addr,
-                _ => false,
-            });
-        if !is_participant {
+        if !allowed {
             return Err(ConferenceError::Forbidden(format!(
-                "{addr} does not hold an active seat in conference {id}"
+                "{person} has no access to the requested seat in conference {id}"
             )));
         }
-        Ok((!roster.is_person(senator)).then(|| senator.clone()))
+        Ok(())
     }
 
     pub(crate) async fn rsvp_conference(
@@ -761,6 +811,7 @@ impl ServerHub {
             )));
         };
 
+        let previous = record.seats[idx].status.clone();
         let seat_target = record.seats[idx].target.clone();
         let seat_committee = record.seats[idx].committee.clone();
         let holder = self
@@ -875,22 +926,28 @@ impl ServerHub {
             false
         };
 
+        let changed = previous != record.seats[idx].status;
+        let mut seat_update = Vec::new();
+        if changed
+            && !transitioned
+            && let SeatStatus::Seated { participant, .. } = &record.seats[idx].status
+        {
+            seat_update.extend(
+                record
+                    .push_participants()
+                    .into_iter()
+                    .filter(|a| a != participant),
+            );
+        }
         self.save_conference(&record).await?;
-        self.commit_conference_state_note(&record, note_body, vec![], None)
+        if changed {
+            self.conference_changes.send_replace(());
+        }
+        self.commit_conference_state_note(&record, note_body, seat_update, None)
             .await?;
 
         if transitioned {
-            let mut seated_targets: Vec<Address> = record
-                .seats
-                .iter()
-                .filter_map(|s| match &s.status {
-                    SeatStatus::Seated { participant, .. } => Some(participant.clone()),
-                    _ => None,
-                })
-                .collect();
-            if !seated_targets.contains(&record.convener) {
-                seated_targets.push(record.convener.clone());
-            }
+            let seated_targets = record.push_participants();
             let session_msg = format!(
                 "Conference in session (quorum reached): {} — senate://conference/{}",
                 record.topic, record.id
@@ -927,14 +984,7 @@ impl ServerHub {
         record.state = ConferenceState::InSession;
         self.save_conference(&record).await?;
 
-        let seated_targets: Vec<Address> = record
-            .seats
-            .iter()
-            .filter_map(|s| match &s.status {
-                SeatStatus::Seated { participant, .. } => Some(participant.clone()),
-                _ => None,
-            })
-            .collect();
+        let seated_targets = record.push_participants();
         self.commit_conference_state_note(
             &record,
             format!(
@@ -980,12 +1030,7 @@ impl ServerHub {
             .await
             .map_err(|e| ConferenceError::Forbidden(e.to_string()))?;
 
-        let is_participant = record.convener == request.from
-            || record.seats.iter().any(|s| match &s.status {
-                SeatStatus::Seated { participant, .. } => participant == &request.from,
-                _ => false,
-            });
-        if !is_participant {
+        if !record.participates(sender_name) {
             return Err(ConferenceError::Forbidden(format!(
                 "{} does not hold an active seat in conference {id}",
                 request.from
@@ -1001,21 +1046,11 @@ impl ServerHub {
         let roster = self.roster_now();
         let from_is_human = roster.is_person(sender_name);
 
-        let mut seated_agents = Vec::new();
-        if let Some(conv_name) = actor_senator(&record.convener)
-            && !roster.is_person(conv_name)
-        {
-            seated_agents.push(record.convener.clone());
-        }
-        for seat in &record.seats {
-            if let SeatStatus::Seated { participant, .. } = &seat.status
-                && let Some(agent_name) = actor_senator(participant)
-                && !roster.is_person(agent_name)
-                && !seated_agents.contains(participant)
-            {
-                seated_agents.push(participant.clone());
-            }
-        }
+        let seated_agents: Vec<_> = record
+            .push_participants()
+            .into_iter()
+            .filter(|participant| actor_senator(participant).is_some_and(|s| !roster.is_person(s)))
+            .collect();
 
         let mentioned = extract_mentions(&request.body, &request.to, &seated_agents);
         let push_targets =
@@ -1040,6 +1075,7 @@ impl ServerHub {
                         | meta::CONFERENCE_DECISION
                         | meta::CONFERENCE_REPORT
                         | meta::CONFERENCE_STATE
+                        | PUSH_TARGETS
                 )
             {
                 return Err(ConferenceError::Forbidden(format!(
@@ -1051,6 +1087,9 @@ impl ServerHub {
         new_event
             .meta
             .insert(meta::CONFERENCE_ID.to_owned(), json!(record.id));
+        new_event
+            .meta
+            .insert(PUSH_TARGETS.into(), json!(push_targets));
         check_may_change_state(&new_event).map_err(ConferenceError::BadRequest)?;
 
         let appended = self.commit(new_event).await?;
@@ -1108,23 +1147,19 @@ impl ServerHub {
         };
         report.check().map_err(ConferenceError::BadRequest)?;
 
-        let mut participants = vec![record.convener.clone()];
+        let participants = record.push_participants();
         let mut ephemeral_delegates = Vec::new();
         let mut committee_targets: Vec<(CommitteeId, Option<Address>)> = Vec::new();
 
         for seat in &record.seats {
             if let SeatStatus::Seated {
                 participant,
-                ephemeral,
+                ephemeral: true,
                 ..
             } = &seat.status
+                && !ephemeral_delegates.contains(participant)
             {
-                if !participants.contains(participant) {
-                    participants.push(participant.clone());
-                }
-                if *ephemeral && !ephemeral_delegates.contains(participant) {
-                    ephemeral_delegates.push(participant.clone());
-                }
+                ephemeral_delegates.push(participant.clone());
             }
             if let Some(ref committee) = seat.committee {
                 let recipient = self.resolve_seat_holder(seat, &roster).await?;
@@ -1138,7 +1173,7 @@ impl ServerHub {
             conference_id: record.id.clone(),
             topic: record.topic.clone(),
             convener: record.convener.clone(),
-            participants,
+            participants: participants.clone(),
             report: report.clone(),
             ephemeral_delegates: ephemeral_delegates.clone(),
         };
@@ -1160,7 +1195,7 @@ impl ServerHub {
                 Address::Speaker,
                 report_body.clone(),
             )
-            .with_to(ephemeral_delegates)
+            .with_to(payload.participants.clone())
             .with_meta(meta::CONFERENCE_STATE, json!(record.state))
             .with_meta(meta::CONFERENCE_ID, json!(id))
             .with_meta(meta::CONFERENCE_REPORT, payload_json.clone()),
@@ -1181,6 +1216,12 @@ impl ServerHub {
                     .with_meta(meta::CONFERENCE_ID, json!(record.id))
                     .with_meta(meta::CONFERENCE_REPORT, payload_json.clone());
             if let Some(r) = recipient {
+                // Keep the addressed write-back for older clients. Current
+                // daemon sessions get the canonical copy from the room.
+                if participants.contains(&r) && r.as_senator().is_some_and(|s| !roster.is_person(s))
+                {
+                    note = note.with_meta(PUSH_TARGETS, json!([r]));
+                }
                 note = note.with_to(vec![r]);
             }
             record.publications.push(note);

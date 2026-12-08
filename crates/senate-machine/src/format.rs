@@ -898,6 +898,9 @@ pub fn forwarded_request_status(
 /// How to respond, when a response is expected: every question, every
 /// relay spoken on someone's behalf, every chat.
 pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
+    if senate_core::is_conference_stream(&event.committee) {
+        return conference_footer(event, locale);
+    }
     if event.meta.contains_key(SPEAKER_META) {
         // Put to the Speaker: dealt with by the presiding tools, not by an
         // answer in this session's own Senate.
@@ -1177,6 +1180,22 @@ fn conference_footer(event: &Event, locale: Locale) -> Option<String> {
                 "↳ Conference sign-off requested ({conf_id}): record your seat's position with mcp__senate__conference(action=\"signoff\", id=\"{conf_id}\", stance=\"approve\" | \"concern\" | \"abstain\"), or inspect with mcp__senate__conference(action=\"read\", id=\"{conf_id}\")."
             ),
         });
+    }
+    if senate_core::is_conference_stream(&event.committee) {
+        let read = format!("mcp__senate__conference(action=\"read\", id=\"{conf_id}\")");
+        if event.meta.contains_key(meta::CONFERENCE_REPORT) {
+            return Some(locale.pick(
+                format!("↳ 会议已休会，详情见 {read}。"),
+                format!("↳ Conference adjourned. Read the record with {read}."),
+            ));
+        }
+        let post = format!("mcp__senate__conference(action=\"post\", id=\"{conf_id}\", body=...)");
+        let signoff =
+            format!("mcp__senate__conference(action=\"signoff\", id=\"{conf_id}\", stance=...)");
+        return Some(locale.pick(
+            format!("↳ 回复用 {post}，签署用 {signoff}，查看详情用 {read}。"),
+            format!("↳ Reply with {post}, sign off with {signoff}, or inspect with {read}."),
+        ));
     }
     None
 }
