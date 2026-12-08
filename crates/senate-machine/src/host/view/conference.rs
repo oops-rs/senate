@@ -567,7 +567,13 @@ mod tests {
         }
         input(&mut viewer, b"\x0b", 18, 120);
         assert!(viewer.secretary.expanded);
-        assert!(!viewer.paint(18, 120).contains("↳ Orca audit"));
+        let frame = viewer.compose(18, 120);
+        assert!(
+            !frame.regions[frame.overlay.unwrap()]
+                .1
+                .contains("↳ Orca audit")
+        );
+        assert!(frame.regions.last().unwrap().1.contains("[1] ↳ Orca audit"));
 
         input(&mut viewer, b"\x1b", 18, 120);
         drop(posts);

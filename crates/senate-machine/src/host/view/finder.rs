@@ -632,8 +632,19 @@ const HELP: &[(&str, &str, &str)] = &[
     ("Ctrl+K", "打开秘书", "Open the Secretary"),
     (
         "Tab",
-        "切换消息目标（输入为空时）",
-        "Cycle targets when the composer is empty",
+        "切换任务（输入为空时）",
+        "Cycle tasks when the composer is empty",
+    ),
+    (
+        "Ctrl+P / Ctrl+←/→",
+        "在浮窗中切换任务",
+        "Cycle tasks in the overlay",
+    ),
+    ("Alt+1–9", "打开编号任务", "Open a numbered task"),
+    (
+        "Ctrl+W",
+        "关闭当前浮窗任务",
+        "Close the current overlay task",
     ),
     ("Ctrl+N", "开始新话题", "Start a new thread"),
     (
