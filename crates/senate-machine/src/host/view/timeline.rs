@@ -404,16 +404,7 @@ fn render_timeline(
             }
             let group = &items[index..end];
             if group.len() >= 2 && !tools_expanded {
-                render_collapsed_tool_group(
-                    group,
-                    terminal,
-                    width,
-                    content_width,
-                    dim,
-                    locale,
-                    widths,
-                    &mut out,
-                );
+                render_collapsed_tool_group(group, width, dim, locale, widths, &mut out);
                 index = end;
                 continue;
             }
@@ -459,24 +450,21 @@ fn render_timeline(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_collapsed_tool_group(
     group: &[TimelineItem],
-    terminal: Terminal,
     width: usize,
-    content_width: usize,
     dim: bool,
     locale: Locale,
     widths: Widths,
     out: &mut Vec<String>,
 ) {
-    let mut running = 0usize;
+    let mut running_name: Option<&str> = None;
     let mut failed = 0usize;
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for item in group {
         if let TimelineKind::ToolCall { name, status, .. } = &item.kind {
             match status {
-                TimelineToolStatus::Running => running += 1,
+                TimelineToolStatus::Running => running_name = Some(name.as_str()),
                 TimelineToolStatus::Failed => failed += 1,
                 TimelineToolStatus::Completed => {}
             }
@@ -502,7 +490,7 @@ fn render_collapsed_tool_group(
         .join(", ");
     let extra = if counts.len() > 3 { ", …" } else { "" };
 
-    let (icon, color_code) = if running > 0 {
+    let (icon, color_code) = if running_name.is_some() {
         ("⋯", if dim { "2" } else { "33" })
     } else if failed > 0 {
         ("✗", if dim { "2" } else { "31" })
@@ -513,41 +501,22 @@ fn render_collapsed_tool_group(
         format!("{} 次工具调用", group.len()),
         format!("{} tool calls", group.len()),
     );
+    let active_note = match running_name {
+        Some(name) => locale.pick(format!("运行中 {name} · "), format!("running {name} · ")),
+        None => String::new(),
+    };
     let fail_note = if failed > 0 {
         locale.pick(format!("{failed} 失败 · "), format!("{failed} failed · "))
     } else {
         String::new()
     };
     let hint = locale.pick("[e]展开", "[e]xpand");
+    // Keep collapsed tool groups strictly 1 line so fast commands starting and
+    // finishing never shift the surrounding Chat viewport up and down.
     let line = format!(
-        "\x1b[0;2m  ▸ \x1b[0;{color_code}m{icon} \x1b[0;1m{count_label}\x1b[0;2m ({fail_note}{breakdown}{extra}) · {hint}\x1b[0m"
+        "\x1b[0;2m  ▸ \x1b[0;{color_code}m{icon} \x1b[0;1m{count_label}\x1b[0;2m ({active_note}{fail_note}{breakdown}{extra}) · {hint}\x1b[0m"
     );
     out.push(clip_ansi(&line, width, widths));
-
-    // Keep any currently running tool call visible right underneath so live
-    // progress stays readable without expanding all completed calls.
-    if running > 0 {
-        for item in group {
-            if matches!(
-                item.kind,
-                TimelineKind::ToolCall {
-                    status: TimelineToolStatus::Running,
-                    ..
-                }
-            ) {
-                render_item(
-                    item,
-                    terminal,
-                    width,
-                    content_width,
-                    dim,
-                    locale,
-                    widths,
-                    out,
-                );
-            }
-        }
-    }
 }
 
 fn is_turn_start(kind: &TimelineKind) -> bool {
@@ -1011,13 +980,13 @@ mod tests {
         let collapsed = state.lines(100, false, Locale::En, Widths::WIDEST).to_vec();
         assert_eq!(
             collapsed.len(),
-            2,
-            "collapsed summary + active running call only: {collapsed:?}"
+            1,
+            "collapsed group must stay strictly 1 line to avoid vertical bounce: {collapsed:?}"
         );
         assert!(collapsed[0].contains("3 tool calls"));
+        assert!(collapsed[0].contains("running apply_patch"));
         assert!(collapsed[0].contains("exec_command ×2"));
         assert!(collapsed[0].contains("[e]xpand"));
-        assert!(collapsed[1].contains("apply_patch") && collapsed[1].contains("step-3"));
 
         state.toggle_tools();
         let expanded = state.lines(100, false, Locale::En, Widths::WIDEST).to_vec();
