@@ -146,7 +146,14 @@ pub(super) async fn stream(
     let after = last_event_id(&headers)?.unwrap_or(params.after);
     reject_cursor_ahead(&state, &stream_id, after).await?;
     let live = state.hub.open_stream(&stream_id, agent.as_ref()).await?;
-    let feed = sse::feed(state.hub.clone(), stream_id, live, after, state.ping_every);
+    let feed = sse::feed(
+        state.hub.clone(),
+        stream_id,
+        live,
+        after,
+        state.ping_every,
+        None,
+    );
     let mut response = Sse::new(feed).into_response();
     response
         .headers_mut()
