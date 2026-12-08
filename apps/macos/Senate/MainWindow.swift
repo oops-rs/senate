@@ -904,35 +904,10 @@ private struct SidebarFilter: View {
     }
 }
 
-/// Narrow the inbox to one agent's threads (what was put to you stays).
-struct AgentFilter: View {
-    @Bindable var store: CoreStore
-
-    var body: some View {
-        Menu {
-            Picker(L("inbox.agent"), selection: $store.agentFilter) {
-                Text(verbatim: L("inbox.all_agents")).tag(String?.none)
-                ForEach(store.inboxAgents) { agent in
-                    Text(verbatim: agent.pending > 0 ? "\(agent.displayName) (\(agent.pending))" : agent.displayName)
-                        .help(agent.path)
-                        .tag(Optional(agent.path))
-                }
-            }
-            .pickerStyle(.inline)
-        } label: {
-            Label(L("inbox.agent"), systemImage: "line.3.horizontal.decrease")
-                .imageScale(.large)
-                .foregroundStyle(store.agentFilter == nil ? Color.primary : Theme.primary)
-        }
-        .menuIndicator(.hidden)
-        .help(L("inbox.agent"))
-    }
-}
-
 /// Who you are, at the sidebar's foot: one row (your initial with the
 /// online dot, your name, the Senate's address), shown selected while your
 /// profile is open. Choosing it opens the account popover: who you are,
-/// then Profile, Watch all, Settings… and About Senate.
+/// then Profile, History, Settings… and About Senate.
 private struct AccountRow: View {
     let store: CoreStore
     @State private var hovered = false
@@ -1006,10 +981,6 @@ private struct AccountPopover: View {
             },
             Action(title: L("tab.history"), symbol: "clock.arrow.circlepath", shortcut: nil, enabled: state.online) {
                 store.select(.section(.history))
-            },
-            Action(title: L("sessions.watch"), symbol: "rectangle.split.3x1", shortcut: nil,
-                   enabled: state.online && state.sessions.contains { $0.running }) {
-                store.openWatch()
             },
             Action(title: L("menu.settings"), symbol: "gearshape", shortcut: "⌘,", enabled: true) {
                 store.openSettings?()

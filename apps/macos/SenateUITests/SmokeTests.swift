@@ -86,12 +86,11 @@ final class SmokeTests: XCTestCase {
         // ⌘3: your profile (the Senates you sit in), also the account row.
         window.typeKey("3", modifierFlags: .command)
         XCTAssertTrue(window.staticTexts["Address"].firstMatch.waitForExistence(timeout: 5), "the profile shows")
-        // The account row opens its popover: Profile, Watch all, Settings…,
-        // Refresh, About.
+        // The account row opens Profile, History, Settings… and About Senate.
         let account = window.buttons["Account"].firstMatch
         XCTAssertTrue(account.waitForExistence(timeout: 5), "the account row is there")
         account.click()
-        XCTAssertTrue(app.buttons["Watch all"].firstMatch.waitForExistence(timeout: 5), "Watch all is in its popover")
+        XCTAssertTrue(app.buttons["History"].firstMatch.waitForExistence(timeout: 5), "History is in its popover")
         XCTAssertTrue(app.buttons["Settings…"].firstMatch.exists, "and Settings")
         XCTAssertTrue(app.buttons["Profile"].firstMatch.exists, "and Profile")
         window.typeKey(.escape, modifierFlags: [])

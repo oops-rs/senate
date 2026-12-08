@@ -16,15 +16,6 @@ struct InboxView: View {
             }
         }
 
-        func count(in counts: InboxCounts) -> Int {
-            switch self {
-            case .all: Int(counts.all)
-            case .needsMe: Int(counts.needsMe)
-            case .sent: Int(counts.sent)
-            case .gates: Int(counts.gates)
-            }
-        }
-
         var empty: String {
             switch self {
             case .all: L("inbox.empty.all")
@@ -35,7 +26,7 @@ struct InboxView: View {
         }
     }
 
-    let store: CoreStore
+    @Bindable var store: CoreStore
     var initialFilter: Filter = .all
     @State private var filter: Filter
     @State private var committee: String?
@@ -54,16 +45,10 @@ struct InboxView: View {
             committees.count > 1 && committees.contains(selection) ? selection : nil
         }
         let items = feed.items(matching: filter.core, committee: selectedCommittee, codex: codex)
-        VStack(spacing: 0) {
-            filterBar(counts: feed.counts, committees: committees)
-                .padding(.vertical, Theme.Space.s)
-                .frame(maxWidth: Theme.readingWidth)
-                .padding(.horizontal, Theme.Space.xl)
-                .frame(maxWidth: .infinity)
-            Divider()
-
+        Group {
             if items.isEmpty {
-                Text(verbatim: store.query.isEmpty && selectedCommittee == nil ? filter.empty : L("inbox.empty.no_matches"))
+                let isFiltered = !store.query.isEmpty || selectedCommittee != nil || store.agentFilter != nil
+                Text(verbatim: isFiltered ? L("inbox.empty.no_matches") : filter.empty)
                     .font(Theme.Fonts.heading)
                     .foregroundStyle(Theme.onSurface)
                     .multilineTextAlignment(.center)
@@ -77,54 +62,68 @@ struct InboxView: View {
         .onChange(of: initialFilter) { _, next in filter = next }
         .onChange(of: selectedCommittee) { _, next in committee = next }
         .toolbar {
-            if store.inboxAgents.count > 1 {
-                ToolbarItem(placement: .primaryAction) { AgentFilter(store: store) }
+            ToolbarItem(placement: .principal) {
+                Picker(L("inbox.filters"), selection: $filter) {
+                    ForEach(Filter.allCases, id: \.self) { item in
+                        Text(verbatim: item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityIdentifier("inbox-view-filter")
+            }
+            let agents = store.inboxAgents
+            if committees.count > 1 || agents.count > 1 || store.agentFilter != nil {
+                ToolbarSpacer(.flexible)
+                ToolbarItem(placement: .primaryAction) {
+                    filterMenu(committees: committees, agents: agents, selectedCommittee: selectedCommittee)
+                }
             }
         }
     }
 
-    private func filterBar(counts: InboxCounts, committees: [String]) -> some View {
-        HStack(spacing: Theme.Space.s) {
-            ForEach(Filter.allCases, id: \.self) { item in
-                let selected = filter == item
-                let count = item.count(in: counts)
-                Button {
-                    filter = item
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(verbatim: item.title)
-                        if count > 0 {
-                            Text(verbatim: "\(count)")
-                                .font(Theme.Fonts.meta.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(selected ? Theme.onPrimaryContainer : Theme.onSurfaceVariant)
+    private func filterMenu(committees: [String], agents: [AgentInfo], selectedCommittee: String?) -> some View {
+        let active = selectedCommittee != nil || store.agentFilter != nil
+        return Menu {
+            if committees.count > 1 {
+                Section(L("inbox.filter.committee")) {
+                    Picker(L("inbox.filter.committee"), selection: $committee) {
+                        Text(verbatim: L("inbox.filter.all_committees")).tag(String?.none)
+                        ForEach(committees, id: \.self) { name in
+                            Text(verbatim: name).tag(Optional(name))
                         }
                     }
-                    .font(Theme.Fonts.label)
-                    .padding(.horizontal, Theme.Space.m)
-                    .frame(height: 28)
-                    .foregroundStyle(selected ? Theme.onPrimaryContainer : Theme.onSurfaceVariant)
-                    .background(selected ? Theme.primaryContainer : Theme.container, in: Capsule())
-                    .contentShape(Capsule())
+                    .pickerStyle(.inline)
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("inbox-filter-\(item.rawValue)")
             }
-            Spacer(minLength: 0)
-            if committees.count > 1 {
-                Picker(L("sidebar.committees"), selection: $committee) {
-                    Text(verbatim: L("inbox.filter.all_committees")).tag(nil as String?)
-                    ForEach(committees, id: \.self) { name in
-                        Text(verbatim: name).tag(Optional(name))
+            if agents.count > 1 {
+                Section(L("inbox.agent")) {
+                    Picker(L("inbox.agent"), selection: $store.agentFilter) {
+                        Text(verbatim: L("inbox.all_agents")).tag(String?.none)
+                        ForEach(agents) { agent in
+                            Text(verbatim: agent.pending > 0 ? "\(agent.displayName) (\(agent.pending))" : agent.displayName)
+                                .help(agent.path)
+                                .tag(Optional(agent.path))
+                        }
                     }
+                    .pickerStyle(.inline)
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .controlSize(.small)
-                .accessibilityIdentifier("inbox-committee-filter")
             }
+            if active {
+                Divider()
+                Button(L("inbox.filter.clear")) {
+                    committee = nil
+                    store.agentFilter = nil
+                }
+            }
+        } label: {
+            Label(L("inbox.filters"), systemImage: "line.3.horizontal.decrease")
+                .foregroundStyle(active ? Theme.primary : .primary)
         }
+        .menuIndicator(.hidden)
+        .help(L("inbox.filters"))
+        .accessibilityIdentifier("inbox-scope-filter")
     }
 }
 
@@ -138,10 +137,9 @@ private struct InboxList: View {
         List(items, id: \.id) { item in
             // One list row per item regardless of its payload.
             VStack(spacing: 0) { row(item.payload, busy: busy) }
-                .frame(maxWidth: Theme.readingWidth)
-                .frame(maxWidth: .infinity)
-                .listRowInsets(EdgeInsets(top: 2, leading: Theme.Space.xl, bottom: 2, trailing: Theme.Space.xl))
-                .listRowSeparator(.hidden)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                .listRowSeparator(.visible)
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)

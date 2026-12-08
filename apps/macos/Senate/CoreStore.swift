@@ -1101,11 +1101,6 @@ final class CoreStore {
         runInTerminal { $0.attachTerminalForSession(sessionId: session.sessionId) }
     }
 
-    /// Every hosted terminal side by side, in Terminal.
-    func openWatch() {
-        runInTerminal { $0.watchTerminal() }
-    }
-
     func stop(_ session: HostedSession) async {
         await run("session:\(session.label)") { core in
             try await core.stopSession(label: session.label)

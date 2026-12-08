@@ -43,62 +43,25 @@ enum InspectorTab: String, CaseIterable, Identifiable {
         case .needsYou: L("inspector.tab_needs")
         }
     }
-
-    var symbol: String {
-        switch self {
-        case .context: "info.circle"
-        case .needsYou: "hand.raised"
-        }
-    }
 }
 
-/// The inspector's tabs as Xcode 26 draws them: a full-width Liquid Glass
-/// capsule floating over the inspector's scroll view via `safeAreaInset`.
 private struct InspectorTabBar: View {
     @Binding var tab: InspectorTab
     let waiting: Int
-    @Namespace private var activeSegment
 
     var body: some View {
-        GlassEffectContainer {
-            HStack(spacing: 2) {
-                ForEach(InspectorTab.allCases) { item in
-                    let selected = tab == item
-                    Button {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            tab = item
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: item.symbol)
-                                .font(.system(size: 14, weight: .medium))
-                            if item == .needsYou && waiting > 0 {
-                                Text(verbatim: waiting > 99 ? "99+" : String(waiting))
-                                    .font(Theme.Fonts.meta.weight(.semibold))
-                                    .monospacedDigit()
-                            }
-                        }
-                        .foregroundStyle(selected ? Theme.onSurface : Theme.onSurfaceVariant)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background {
-                            if selected {
-                                Capsule()
-                                    .fill(Color.primary.opacity(0.11))
-                                    .matchedGeometryEffect(id: "inspector-active-tab", in: activeSegment)
-                            }
-                        }
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help(item.title)
-                    .accessibilityLabel(item.title)
-                    .accessibilityAddTraits(selected ? [.isSelected] : [])
-                }
+        Picker(L("inspector.title"), selection: $tab) {
+            ForEach(InspectorTab.allCases) { item in
+                let count = waiting > 99 ? "99+" : String(waiting)
+                Text(verbatim: item == .needsYou && waiting > 0 ? "\(item.title) \(count)" : item.title)
+                    .tag(item)
             }
-            .padding(3)
-            .frame(height: 32)
-            .glassEffect(.regular.interactive(), in: .capsule)
         }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(.large)
+        .buttonSizing(.flexible)
+        .accessibilityIdentifier("inspector-tab-picker")
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
@@ -738,20 +701,26 @@ private struct InspectorNeedsYou: View {
         } else {
             if !permissions.isEmpty {
                 InspectorGroup(title: L("inspector.permissions"), count: permissions.count, showsDivider: false) {
-                    VStack(spacing: Theme.Space.s) {
-                        ForEach(permissions) { item in
+                    ForEach(permissions) { item in
+                        if item.id != permissions.first?.id { Divider() }
+                        Group {
                             switch item.kind {
-                            case let .prompt(session): InspectorPromptCard(store: store, session: session)
-                            case let .approval(approval): InspectorApprovalCard(store: store, approval: approval, item: item)
-                            case .thread, .docket: EmptyView()
+                            case let .prompt(session):
+                                TerminalPromptCard(store: store, session: session, actionSize: .mini)
+                            case let .approval(approval):
+                                ApprovalCard(store: store, approval: approval, actionSize: .mini)
+                            case .thread, .docket:
+                                EmptyView()
                             }
                         }
+                        .padding(.vertical, 3)
                     }
                 }
             }
             if !others.isEmpty {
                 InspectorGroup(title: L("inspector.escalations"), count: others.count, showsDivider: !permissions.isEmpty) {
                     ForEach(others) { item in
+                        if item.id != others.first?.id { Divider() }
                         InspectorRowButton {
                             store.open(item)
                         } label: {
@@ -784,7 +753,7 @@ struct WaitingLine: View {
                 Text(verbatim: Mentions.shared.plain(item.title, committee: item.committee))
                     .font(Theme.Fonts.row.weight(item.unread ? .semibold : .regular))
                     .foregroundStyle(Theme.onSurface)
-                    .lineLimit(2)
+                    .lineLimit(1)
                 Text(verbatim: [item.kindLabel, item.committee].compactMap { $0 }.joined(separator: " · "))
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.onSurfaceVariant)
@@ -796,131 +765,5 @@ struct WaitingLine: View {
                 .foregroundStyle(Theme.onSurfaceVariant)
         }
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// A permission prompt in a hosted terminal, decided from the inspector.
-private struct InspectorPromptCard: View {
-    let store: CoreStore
-    let session: HostedSession
-
-    var body: some View {
-        let busy = store.isBusy("session:\(session.label)")
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
-            Button {
-                store.place = .session(session.sessionId)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "hand.raised.fill")
-                        .foregroundStyle(Theme.attention)
-                        .accessibilityHidden(true)
-                    Text(verbatim: Mentions.shared.plain(session.mention, committee: session.committee))
-                        .font(Theme.Fonts.label)
-                        .foregroundStyle(Theme.agent)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                    Spacer(minLength: 0)
-                    if let since = session.promptSince {
-                        Ago(date: since)
-                            .font(Theme.Fonts.meta)
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .help(L("approvals.open_session"))
-            if let tool = session.promptTool {
-                CodeBlock(text: tool, lines: 3)
-            }
-            HStack(spacing: 6) {
-                if session.promptAnswerable {
-                    Button(L("prompt.allow")) { decide(.allow) }
-                        .buttonStyle(.borderedProminent)
-                    Button(L("prompt.always")) { decide(.allowForSession) }
-                        .buttonStyle(.bordered)
-                        .help(L("prompt.always_help"))
-                    Button(L("prompt.deny"), role: .destructive) { decide(.deny) }
-                        .buttonStyle(.bordered)
-                } else {
-                    Button(L("prompt.attach")) { store.attach(session) }
-                        .buttonStyle(.borderedProminent)
-                        .help(L("prompt.attach_help"))
-                }
-                if busy { ProgressView().controlSize(.mini) }
-            }
-            .controlSize(.small)
-            .disabled(busy || !store.state.online)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.primary.opacity(0.05))
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
-    }
-
-    private func decide(_ decision: ApprovalDecision) {
-        Task { await store.decide(session, decision) }
-    }
-}
-
-/// A Codex approval request, decided from the inspector.
-private struct InspectorApprovalCard: View {
-    let store: CoreStore
-    let approval: ApprovalRequest
-    let item: Waiting
-
-    var body: some View {
-        let a = approval
-        let busy = store.isBusy("approval:\(a.id)")
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Image(systemName: "checkmark.shield")
-                    .foregroundStyle(Theme.attention)
-                    .accessibilityHidden(true)
-                Text(verbatim: a.summary)
-                    .font(Theme.Fonts.label)
-                    .foregroundStyle(Theme.onSurface)
-                    .lineLimit(2)
-                Spacer(minLength: 0)
-                Ago(date: a.receivedAt)
-                    .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.onSurfaceVariant)
-            }
-            if let asker = item.asker {
-                Text(verbatim: Mentions.shared.plain(asker, committee: item.committee))
-                    .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.agent)
-            }
-            if let command = a.command {
-                CodeBlock(text: command, lines: 3)
-            }
-            HStack(spacing: 6) {
-                Button(L("approvals.allow")) { decide(.allow) }
-                    .buttonStyle(.borderedProminent)
-                Button(L("prompt.always")) { decide(.allowForSession) }
-                    .buttonStyle(.bordered)
-                    .help(L("approvals.allow_session"))
-                Button(L("approvals.deny"), role: .destructive) { decide(.deny) }
-                    .buttonStyle(.bordered)
-                if busy { ProgressView().controlSize(.mini) }
-            }
-            .controlSize(.small)
-            .disabled(busy || !store.state.online)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.primary.opacity(0.05))
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
-    }
-
-    private func decide(_ decision: ApprovalDecision) {
-        Task { await store.decide(approval, decision) }
     }
 }

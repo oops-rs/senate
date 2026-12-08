@@ -154,6 +154,23 @@
         }
       }
     },
+    "approvals.session": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次会话"
+          }
+        }
+      }
+    },
     "approvals.codex": {
       "extractionState": "manual",
       "localizations": {
@@ -5056,23 +5073,6 @@
         }
       }
     },
-    "sessions.watch": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Watch all"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部查看"
-          }
-        }
-      }
-    },
     "settings.choose": {
       "extractionState": "manual",
       "localizations": {
@@ -5555,13 +5555,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Opens your account: your profile, History, Watch all, Settings, Refresh, About"
+            "value": "Opens your account with Profile, History, Settings, and About Senate"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开账户：个人资料、历史、全部查看、设置、刷新、关于"
+            "value": "打开账户菜单，查看个人资料、历史、设置和关于 Senate"
           }
         }
       }
@@ -9252,6 +9252,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "所有委员会"
+          }
+        }
+      }
+    },
+    "inbox.filters": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inbox filters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件箱筛选"
+          }
+        }
+      }
+    },
+    "inbox.filter.committee": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Committee"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "委员会"
+          }
+        }
+      }
+    },
+    "inbox.filter.clear": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear filters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除筛选"
           }
         }
       }

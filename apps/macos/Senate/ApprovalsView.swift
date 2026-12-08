@@ -1,36 +1,62 @@
 import SwiftUI
 import SenateCore
 
-/// A hosted terminal waiting at a permission prompt, shown as a card.
+/// A hosted terminal waiting at a permission prompt.
 struct TerminalPromptCard: View {
     let store: CoreStore
     let session: HostedSession
     var gate: SessionGate? = nil
+    var actionSize: ControlSize = .small
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            HStack(spacing: 6) {
-                Button {
-                    store.place = .session(session.sessionId)
-                } label: {
-                    HStack(spacing: 4) {
-                        MentionText(session.mention)
-                            .font(Theme.Fonts.heading)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .buttonStyle(.plain)
-                .help(L("approvals.open_session"))
-                if let committee = session.committee { Chip(text: committee) }
-                Chip(text: session.runtime)
+        let busy = store.isBusy("session:\(session.label)")
+        let canAllow = gate?.actions.contains(.allow) ?? session.promptAnswerable
+        let canAllowForSession = gate?.actions.contains(.allowForSession) ?? session.promptAnswerable
+        let canDeny = gate?.actions.contains(.deny) ?? session.promptAnswerable
+        let canAttach = gate?.actions.contains(.openTerminal) ?? true
+        let hasDecisions = canAllow || canAllowForSession || canDeny
+        let tool = gate?.summary ?? session.promptTool ?? ""
+        GateRow(
+            symbol: "hand.raised.fill",
+            title: tool.isEmpty ? L("waiting.prompt_detail") : tool,
+            isCommand: !tool.isEmpty,
+            metadata: [session.displayName, session.committee].compactMap { $0 }.joined(separator: " · "),
+            since: session.promptSince,
+            context: session.dir.isEmpty ? [] : [L("approvals.in", session.dir)],
+            openSession: { store.place = .session(session.sessionId) },
+            actionsEnabled: !busy && store.state.online
+        ) {
+            if canAllow {
+                Button(L("prompt.allow")) { decide(.allow) }
+                    .buttonStyle(.borderedProminent)
             }
-            PromptBlock(store: store, session: session, gate: gate)
+            if canAllowForSession {
+                Button(L("approvals.session")) { decide(.allowForSession) }
+                    .buttonStyle(.bordered)
+                    .help(L("prompt.always_help"))
+            }
+            if canDeny {
+                Button(L("prompt.deny"), role: .destructive) { decide(.deny) }
+                    .buttonStyle(.bordered)
+            }
+            if canAttach {
+                if hasDecisions {
+                    GateActionsMenu {
+                        Button(L("prompt.attach")) { store.attach(session) }
+                    }
+                } else {
+                    Button(L("prompt.attach")) { store.attach(session) }
+                        .buttonStyle(.borderedProminent)
+                        .help(L("prompt.attach_help"))
+                }
+            }
+            if busy { ProgressView().controlSize(.mini) }
         }
-        .card()
-        .environment(\.mentionCommittee, session.committee)
+        .controlSize(actionSize)
+    }
+
+    private func decide(_ decision: ApprovalDecision) {
+        Task { await store.decide(session, decision) }
     }
 }
 
@@ -358,7 +384,6 @@ struct PromptBlock: View {
     let store: CoreStore
     let session: HostedSession
     var tinted = false
-    var gate: SessionGate? = nil
 
     var body: some View {
         let busy = store.isBusy("session:\(session.label)")
@@ -374,7 +399,7 @@ struct PromptBlock: View {
                             .foregroundStyle(Theme.onSurface)
                     }
                 }
-                if let tool = gate.map(\.summary) ?? session.promptTool, !tool.isEmpty {
+                if let tool = session.promptTool, !tool.isEmpty {
                     CodeBlock(text: tool, lines: 3)
                 }
             }
@@ -400,27 +425,25 @@ struct PromptBlock: View {
     }
 
     @ViewBuilder private var decisions: some View {
-        if gate?.actions.contains(.allow) ?? session.promptAnswerable {
+        if session.promptAnswerable {
             Button(L("prompt.allow")) { decide(.allow) }
                 .buttonStyle(.pill(.filled))
         }
-        if gate?.actions.contains(.allowForSession) ?? session.promptAnswerable {
+        if session.promptAnswerable {
             Button(L("prompt.always")) { decide(.allowForSession) }
                 .buttonStyle(.pill)
                 .help(L("prompt.always_help"))
         }
-        if gate?.actions.contains(.deny) ?? session.promptAnswerable {
+        if session.promptAnswerable {
             Button(L("prompt.deny")) { decide(.deny) }
                 .buttonStyle(.pill(.danger))
         }
     }
 
     @ViewBuilder private func attach(busy: Bool) -> some View {
-        if gate?.actions.contains(.openTerminal) ?? true {
-            Button(L("prompt.attach")) { store.attach(session) }
-                .buttonStyle(.pill)
-                .help(L("prompt.attach_help"))
-        }
+        Button(L("prompt.attach")) { store.attach(session) }
+            .buttonStyle(.pill)
+            .help(L("prompt.attach_help"))
         if busy { ProgressView().controlSize(.small) }
     }
 
@@ -434,92 +457,134 @@ struct ApprovalCard: View {
     let store: CoreStore
     let approval: ApprovalRequest
     var gate: SessionGate? = nil
+    var actionSize: ControlSize = .small
 
     var body: some View {
-        let a = approval
-        let busy = store.isBusy("approval:\(a.id)")
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            VStack(alignment: .leading, spacing: Theme.Space.s) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(verbatim: gate?.summary ?? a.summary)
-                        .font(Theme.Fonts.heading)
-                        .foregroundStyle(Theme.onSurface)
-                        .lineLimit(3)
-                    Chip(text: words(a.kind))
-                    Spacer(minLength: 0)
-                    if let session = store.session(gate?.session ?? a.thread) {
-                        Button {
-                            store.place = .session(session.sessionId)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(verbatim: session.displayName)
-                                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-                            }
-                            .font(Theme.Fonts.label)
-                            .foregroundStyle(Theme.agent)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L("approvals.open_session"))
-                    }
-                }
-                if let command = a.command {
-                    CodeBlock(text: command)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    TimedMention(date: a.receivedAt) { ago in L("approvals.meta", a.thread, ago) }
-                    if let cwd = a.cwd {
-                        Text(verbatim: L("approvals.in", cwd))
-                    }
-                    if !a.files.isEmpty {
-                        Text(verbatim: L("approvals.files", a.files.joined(separator: ", ")))
-                    }
-                }
-                .font(Theme.Fonts.row)
-                .foregroundStyle(Theme.onSurfaceVariant)
-                if let reason = a.reason {
-                    Text(verbatim: reason)
-                        .font(Theme.Fonts.text)
-                        .foregroundStyle(Theme.onSurface)
-                }
+        let busy = store.isBusy("approval:\(approval.id)")
+        let session = store.session(gate?.session ?? approval.thread)
+        let codex = store.state.codex.first { $0.thread == approval.thread }
+        let metadata = [session?.displayName ?? codex?.agent ?? "Codex", session?.committee ?? codex?.committee]
+            .compactMap { $0 }.joined(separator: " · ")
+        let context = [
+            approval.cwd.map { L("approvals.in", $0) },
+            approval.files.isEmpty ? nil : L("approvals.files", approval.files.joined(separator: ", ")),
+            approval.reason,
+        ].compactMap { $0 }
+        GateRow(
+            symbol: "lock.shield",
+            title: approval.command ?? gate?.summary ?? approval.summary,
+            isCommand: approval.command != nil,
+            metadata: metadata,
+            since: approval.receivedAt,
+            context: context,
+            openSession: session.map { session in { store.place = .session(session.sessionId) } },
+            actionsEnabled: !busy && store.state.online
+        ) {
+            if gate?.actions.contains(.allow) ?? true {
+                Button(L("approvals.allow")) { decide(.allow) }
+                    .buttonStyle(.borderedProminent)
             }
-            HStack(spacing: Theme.Space.s) {
-                if gate?.actions.contains(.allow) ?? true {
-                    Button(L("approvals.allow")) { decide(.allow) }
-                        .buttonStyle(.pill(.filled))
-                }
-                if gate?.actions.contains(.allowForSession) ?? true {
-                    Button(L("approvals.allow_session")) { decide(.allowForSession) }
-                        .buttonStyle(.pill)
-                }
-                if gate?.actions.contains(.deny) ?? true {
-                    Button(L("approvals.deny")) { decide(.deny) }
-                        .buttonStyle(.pill(.danger))
-                }
-                if gate?.actions.contains(.denyAndStop) ?? true {
-                    Menu {
-                        Button(L("approvals.deny_stop"), role: .destructive) { decide(.denyAndStop) }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .frame(width: 30, height: 30)
-                            .background(Theme.containerHigh, in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help(L("approvals.deny_stop_help"))
-                    .accessibilityLabel(L("thread.more"))
-                }
-                if busy { ProgressView().controlSize(.small) }
+            if gate?.actions.contains(.allowForSession) ?? true {
+                Button(L("approvals.session")) { decide(.allowForSession) }
+                    .buttonStyle(.bordered)
+                    .help(L("approvals.allow_session"))
             }
-            // The whole card waits while it is answered: the first answer wins.
-            .disabled(busy || !store.state.online)
+            if gate?.actions.contains(.deny) ?? true {
+                Button(L("approvals.deny"), role: .destructive) { decide(.deny) }
+                    .buttonStyle(.bordered)
+            }
+            if gate?.actions.contains(.denyAndStop) ?? true {
+                GateActionsMenu {
+                    Button(L("approvals.deny_stop"), role: .destructive) { decide(.denyAndStop) }
+                }
+                .help(L("approvals.deny_stop_help"))
+            }
+            if busy { ProgressView().controlSize(.mini) }
         }
-        .card()
+        .controlSize(actionSize)
     }
 
     private func decide(_ decision: ApprovalDecision) {
         Task { await store.decide(approval, decision) }
+    }
+}
+
+private struct GateRow<Actions: View>: View {
+    let symbol: String
+    let title: String
+    let isCommand: Bool
+    let metadata: String
+    let since: Date?
+    let context: [String]
+    let openSession: (() -> Void)?
+    let actionsEnabled: Bool
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.attention)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                Text(verbatim: title)
+                    .font((isCommand ? Theme.Fonts.code : Theme.Fonts.row).weight(.semibold))
+                    .foregroundStyle(Theme.onSurface)
+                    .lineLimit(1)
+                    .help(title)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 4) {
+                    if let openSession {
+                        Button(action: openSession) {
+                            Text(verbatim: metadata)
+                                .foregroundStyle(Theme.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("approvals.open_session") + " · " + metadata)
+                    } else {
+                        Text(verbatim: metadata)
+                    }
+                    if let since {
+                        Text(verbatim: "·").accessibilityHidden(true)
+                        Ago(date: since)
+                            .fixedSize()
+                    }
+                }
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            HStack(spacing: 6) {
+                if let first = context.first {
+                    Text(verbatim: first)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(context.joined(separator: "\n"))
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 4) { actions }
+                    .fixedSize()
+                    .disabled(!actionsEnabled)
+            }
+            .padding(.leading, 22)
+        }
+    }
+}
+
+private struct GateActionsMenu<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Label(L("thread.more"), systemImage: "ellipsis")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.bordered)
+        .menuIndicator(.hidden)
     }
 }

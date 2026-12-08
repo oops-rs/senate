@@ -117,9 +117,8 @@ the *Committees* header holds *Show inactive*. Search (⌘F) narrows the
 sessions and the inbox. At the foot, **you**: one row with your initial
 (and the online dot), your name and the Senate's address, selected while
 your profile is open. Choosing it opens the account popover: who you are
-and where, then *Profile* (⌘3), *Watch all* (every hosted terminal side
-by side, `senate watch`), *Settings…* (⌘,) and *About Senate*. Arrow keys
-and Return work in the popover. *Refresh* (⌘R) is in the View menu.
+and where, then *Profile* (⌘3), *History*, *Settings…* (⌘,) and *About Senate*.
+Arrow keys and Return work in the popover. *Refresh* (⌘R) is in the View menu.
 
 A session's **status**, most urgent first, on its mark: *needs you* (a
 permission prompt waits: the glyph in the attention colour with a dot at

@@ -8,7 +8,7 @@ struct UnifiedThreadRow: View {
     let isOnline: Bool
     @State private var hovered = false
 
-    private var badgeColor: Color {
+    private var statusColor: Color {
         switch item.state {
         case .needsAction: Theme.attention
         case .done: Theme.primary
@@ -24,15 +24,13 @@ struct UnifiedThreadRow: View {
         }
     }
 
-    private var spokenDetail: String {
-        let detail = item.summary ?? item.originLabel
+    private var detail: String {
+        let owner = item.nextOwner.map { "\(L("thread.next_owner")) \($0)" }
         return [
-            item.statusLabel,
-            detail.map { Mentions.shared.plain($0, committee: item.committee) },
-            item.committee,
-            item.since.formatted(.relative(presentation: .named)),
-            item.unread ? L("a11y.unread") : nil,
-        ].compactMap { $0 }.joined(separator: ", ")
+            item.summary ?? item.originLabel,
+            item.phase ?? item.statusLabel,
+            owner,
+        ].compactMap { $0 }.joined(separator: " · ")
     }
 
     private func open() {
@@ -45,123 +43,73 @@ struct UnifiedThreadRow: View {
 
     var body: some View {
         let root = item.rootSeq
-        HStack(alignment: .top, spacing: Theme.Space.m) {
-            Button {
-                open()
-            } label: {
-                HStack(alignment: .top, spacing: Theme.Space.m) {
+        let title = Mentions.shared.plain(item.title, committee: item.committee)
+        let summary = Mentions.shared.plain(detail, committee: item.committee)
+        VStack(alignment: .leading, spacing: 2) {
+            Button(action: open) {
+                HStack(spacing: 6) {
                     Image(systemName: symbol)
                         .font(.system(size: 14))
-                        .foregroundStyle(badgeColor)
-                        .frame(width: 20, height: 20)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            if let label = item.statusLabel {
-                                Text(verbatim: label)
-                                    .font(Theme.Fonts.meta.weight(.medium))
-                                    .foregroundStyle(badgeColor)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(badgeColor.opacity(0.12), in: Capsule())
-                            }
-                            if let phase = item.phase {
-                                Text(verbatim: phase)
-                                    .font(Theme.Fonts.meta)
-                                    .foregroundStyle(Theme.onSurfaceVariant)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Theme.containerHigh, in: Capsule())
-                            }
-                            MentionText(item.title)
-                                .font(Theme.Fonts.text.weight(item.unread ? .semibold : .medium))
-                                .foregroundStyle(Theme.onSurface)
-                                .lineLimit(1)
-                            if item.unread {
-                                Circle()
-                                    .fill(Theme.primary)
-                                    .frame(width: 7, height: 7)
-                                    .accessibilityLabel(L("a11y.unread"))
-                            }
-                        }
-                        if let summary = item.summary ?? item.originLabel {
-                            MentionText(summary)
-                                .font(Theme.Fonts.row)
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
-                        if !item.artifacts.isEmpty || item.nextOwner != nil {
-                            HStack(spacing: 6) {
-                                if let nextOwner = item.nextOwner {
-                                    Text(verbatim: L("thread.next_owner") + ": " + Mentions.shared.plain(nextOwner, committee: item.committee))
-                                        .font(Theme.Fonts.meta)
-                                        .foregroundStyle(Theme.onSurfaceVariant)
-                                }
-                                ForEach(item.artifacts, id: \.self) { artifact in
-                                    Text(verbatim: "\(artifact.label): \(artifact.value)")
-                                        .font(Theme.Fonts.code)
-                                        .foregroundStyle(Theme.onSurfaceVariant)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 4))
-                                }
-                            }
-                            .lineLimit(1)
-                        }
-                        if let downstream = item.linkedDownstream {
-                            let phase = downstream.phase.map { " · \($0)" } ?? ""
-                            let steps = downstream.stepsTotal > 0 ? " · \(downstream.stepsDone)/\(downstream.stepsTotal)" : ""
-                            Button {
-                                store.openThread(committee: downstream.committee, root: downstream.root)
-                            } label: {
-                                Text(verbatim: L("thread.downstream") + ": \(downstream.committee) #\(downstream.root) · \(downstream.stateLabel)\(phase)\(steps)")
-                                    .font(Theme.Fonts.meta)
-                                    .foregroundStyle(Theme.primary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        if let origin = item.originLabel, item.summary != nil {
-                            Text(verbatim: origin)
-                                .font(Theme.Fonts.meta)
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                        }
+                        .foregroundStyle(statusColor)
+                        .frame(width: 16)
+                    if item.unread {
+                        Circle()
+                            .fill(Theme.primary)
+                            .frame(width: 6, height: 6)
                     }
-                    Spacer(minLength: Theme.Space.m)
-                    HStack(spacing: 6) {
+                    Text(verbatim: title)
+                        .font(Theme.Fonts.text.weight(item.unread ? .semibold : .medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 4) {
                         Text(verbatim: item.committee)
+                            .truncationMode(.middle)
                         if let seq = root ?? item.docket?.seq {
-                            Text(verbatim: "#\(seq)")
+                            Text(verbatim: "· #\(seq)").fixedSize()
                         }
-                        Ago(date: item.since)
+                        Text(verbatim: "·").accessibilityHidden(true)
+                        Ago(date: item.since).fixedSize()
                     }
                     .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .environment(\.mentionCommittee, item.committee)
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(Mentions.shared.plain(item.title, committee: item.committee))
-            .accessibilityValue(spokenDetail)
+            .accessibilityLabel(title)
+            .accessibilityValue([
+                summary,
+                item.committee,
+                item.since.formatted(.relative(presentation: .named)),
+                item.unread ? L("a11y.unread") : nil,
+            ].compactMap { $0 }.joined(separator: ", "))
             .accessibilityIdentifier(item.docket.map { "desk-open-\($0.id)" } ?? item.id)
 
-            if let root, let seen = item.updated {
-                quickActions(root: root, seen: seen)
+            HStack(spacing: 6) {
+                Text(verbatim: summary)
+                    .font(Theme.Fonts.row)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: open)
+                    .accessibilityHidden(true)
+                if let root, let seen = item.updated {
+                    quickActions(root: root, seen: seen)
+                }
             }
+            .padding(.leading, 22)
         }
-        .padding(.horizontal, Theme.Space.m)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            hovered ? Theme.container : .clear,
-            in: RoundedRectangle(cornerRadius: Theme.Radius.card)
-        )
         .onHover { hovered = $0 }
         .contextMenu {
+            if let downstream = item.linkedDownstream {
+                Button("\(L("thread.downstream")) · \(downstream.committee) #\(downstream.root)") {
+                    store.openThread(committee: downstream.committee, root: downstream.root)
+                }
+            }
             if let root {
                 if item.docket != nil {
                     Button(L("approvals.open_thread")) { store.openThread(committee: item.committee, root: root) }
@@ -192,19 +140,22 @@ struct UnifiedThreadRow: View {
                 Button(L("commissions.accept_close")) { accept(root) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-            } else if item.unread {
+            } else if item.unread && hovered {
                 Button { markRead(root, seen: seen) } label: {
-                    Label(L("inbox.done"), systemImage: "checkmark.circle")
+                    Image(systemName: "checkmark.circle")
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.pill)
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(L("inbox.done"))
                 .help(L("inbox.done_help"))
             }
             if hovered || isBusy {
                 Button { close(root) } label: {
                     Image(systemName: "archivebox")
                         .foregroundStyle(Theme.onSurfaceVariant)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
