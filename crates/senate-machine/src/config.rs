@@ -200,12 +200,23 @@ pub fn load_conference_config(path: &Path) -> ConferenceConfig {
         .unwrap_or_default()
 }
 
+/// Where the watch messaging overlay docks along the bottom edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayPosition {
+    #[default]
+    Left,
+    Right,
+}
+
 /// Local interface preferences from `[ui]` in `senate.toml`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     /// Show the secretary peek in the watch interface.
     pub secretary_peek: bool,
+    /// Where the messaging overlay and task pills dock (`left` or `right`).
+    pub overlay_position: OverlayPosition,
 }
 
 /// Read UI preferences independently of the daemon's connection settings.

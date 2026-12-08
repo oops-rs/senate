@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::*;
 use crate::host::view::{
-    SecretaryBridge, SecretaryCall, SecretaryOptions, SecretaryPrompt, SecretaryThread,
-    SecretaryUpdate,
+    OverlayAnchor, SecretaryBridge, SecretaryCall, SecretaryOptions, SecretaryPrompt,
+    SecretaryThread, SecretaryUpdate, WatchOptions,
 };
 use senate_core::{
     Address, ConferenceDetail, ConferenceId, ConferenceList, Kind, PostConferenceEventResponse,
@@ -700,7 +700,11 @@ impl LocalSecretary {
         paths: &Paths,
         initial_secretary_prompt: Option<String>,
         secretary_peek: bool,
-    ) -> SecretaryOptions {
+    ) -> WatchOptions {
+        let anchor = match crate::config::load_ui_config(&paths.config()).overlay_position {
+            crate::config::OverlayPosition::Left => OverlayAnchor::Left,
+            crate::config::OverlayPosition::Right => OverlayAnchor::Right,
+        };
         SecretaryOptions {
             initial_secretary_prompt,
             secretary_peek,
@@ -709,6 +713,7 @@ impl LocalSecretary {
                 locale: BridgeConfig::locale_at(&paths.config()),
             })),
         }
+        .with_overlay_anchor(anchor)
     }
 
     async fn ensure(&self) -> anyhow::Result<ipc::DefaultSecretary> {
