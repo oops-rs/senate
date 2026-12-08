@@ -766,13 +766,10 @@ fn render_item(
                 "\x1b[0;35m  ▎ \x1b[0m"
             };
             let wrap_width = width.saturating_sub(5).max(2);
-            for raw in text.lines() {
-                if raw.trim().is_empty() {
-                    continue;
-                }
-                for wrapped in textwrap::wrap(raw, wrap_width) {
-                    out.push(clip_ansi(&format!("{bar}{wrapped}\x1b[0m"), width, widths));
-                }
+            let md_term = Terminal::new(wrap_width, if dim { Color::None } else { Color::Ansi256 });
+            let rendered = crate::format::markdown_for(md_term, text);
+            for line in rendered.lines() {
+                out.push(clip_ansi(&format!("{bar}{line}\x1b[0m"), width, widths));
             }
         }
         TimelineKind::Todo { items } => {
