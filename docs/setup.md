@@ -72,6 +72,27 @@ cargo build --release -p senated -p senate-bridge
 
 Put `target/release` first on your `PATH` (or use the full paths) to run the commands below against your build.
 
+### Uninstall
+
+Senate keeps all of its own state under `~/.senate` (`$SENATE_HOME`) and only registers lightweight hooks/MCP entries in detected coding harnesses. Before uninstalling, you can run `senate setup install` (without `--yes`) to see the exact harness config files Senate touches (`~/.claude/`, `~/.codex/`, `~/.gemini/`).
+
+```sh
+# 1. Stop and remove the background daemon service (launchd / systemd / Task Scheduler)
+senate setup service uninstall --yes
+
+# 2. Remove Senate's local state, database, logs, and copied service binaries
+rm -rf ~/.senate
+
+# 3. Remove the installed binaries (pick the one matching your install method)
+brew uninstall senate                              # Homebrew
+rm -f ~/.local/bin/senate ~/.local/bin/senated     # install.sh
+cargo uninstall senate senated                     # cargo install
+```
+
+On Windows PowerShell (for `install.ps1` installs), run `senate setup service uninstall --yes`, then remove `%USERPROFILE%\.senate` and `%LOCALAPPDATA%\Programs\senate`.
+
+If you want to strip the optional harness hook and MCP entries as well, remove the `senate` entries from the harness config files listed by `senate setup install` (for example `~/.claude/settings.json`, `~/.codex/config.toml` / `hooks.json`, or `~/.gemini/`). Any untracked `<worktree>/.senate/` directories can also be deleted safely without affecting git history.
+
 ## Operational Modes
 
 ### Mode 1: Solo on One Machine (Zero Server Setup)

@@ -77,7 +77,23 @@ senate spawn codex --alias review --attach
 senate ask review "Summarize the entry points in this repo" --wait
 ```
 
-Run `senate` (short for `senate status`) to inspect the daemon and active sessions, `senate watch` for a live view grouped by committee, `senate inbox` to see what waits for you, and `senate setup doctor` to diagnose setup issues.
+Run `senate` to open the live TUI (falls back to `senate status` when piped), `senate inbox` to see what waits for you, and `senate setup doctor` to diagnose setup issues.
+
+## Design Commitments & Clean Uninstall
+
+- **Open source & local-first:** MIT-licensed, native Rust + Swift (no Electron). In solo mode, your entire deliberation log stays on your machine in SQLite (`~/.senate/`).
+- **Zero telemetry:** No analytics, usage tracking, or background phone-home—by default or otherwise.
+- **No repo OAuth or credential scraping:** Senate wraps the coding CLIs you already run under your own subscriptions and logins.
+- **Zero git pollution:** No git hooks, no stray commits, and no tracked files added to your repositories.
+- **Inspectable & cleanly removable:** Run `senate setup install` (without `--yes`) anytime to see every harness file Senate touches. To uninstall:
+
+```sh
+senate setup service uninstall --yes
+rm -rf ~/.senate
+# Then remove the binaries (e.g. `brew uninstall senate` or `rm -f ~/.local/bin/senate ~/.local/bin/senated`)
+```
+
+See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for reverting optional harness hook/MCP registrations.
 
 ## Documentation
 

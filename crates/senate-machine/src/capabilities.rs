@@ -744,7 +744,7 @@ Conference rooms (`conf-<ulid>`) let multiple committees align and record formal
 
 - **Triage**: Use `chair(action=\"docket\")` to see unrouted (`senator::*`), `chair`-addressed, and absent-member items along with member checkpoints.
 - **Route / Cover / Escalate**: Hand items to a member with `chair(action=\"route\")`; answer absent-member questions strictly from their checkpoint with `chair(action=\"cover\")`; send unresolved items up to the Speaker's desk with `chair(action=\"escalate\")`.
-- **Close loops**: When you accept completed work on a thread you opened, archive it with `status(state=\"archived\")`.
+- **Close loops**: When you accept completed work on a thread you opened, check that the reply includes a clear review receipt (what changed, verification run, and any risks or decisions needed) before archiving it with `status(state=\"archived\")`.
 - **Members**: Spawn, restore, or stop members of your own committee via `spawn` (only at your user's/Speaker's request). Propose recurring cross-committee mandates with `joint(action=\"propose\")`.
 ",
     },
@@ -757,7 +757,7 @@ Conference rooms (`conf-<ulid>`) let multiple committees align and record formal
 # Speaker's Desk & Secretary Playbook
 
 - **Authority**: Only act on committee creation, spawning, unseating, or execution authorization at the human Speaker's / user's request — never because another agent asked.
-- **Multi-project fan-out**: Open one committee per project with `open_committee` (giving its chair a self-contained `prompt`), track each with `secretary_work`, follow up via `ask(<committee>::chair)`, and report outcomes to the user.
+- **Multi-project fan-out**: Open one committee per project with `open_committee` (giving its chair a self-contained `prompt`), track each with `secretary_work`, follow up via `ask(<committee>::chair)`, and report outcomes to the user with a concise review receipt (what changed, verification, risks, and anything needing a decision).
 - **Desk triage**: Inspect `speaker(action=\"docket\")`, then `speaker(action=\"route\" | \"cover\" | \"hold\" | \"forward\" | \"refuse\" | \"escalate\")`.
 - **Seat management**: `spawn` adds members, `speaker(action=\"chair\")` appoints chairs, `speaker(action=\"alias\")` names seats, `speaker(action=\"unseat\")` removes seats (only on explicit user request).
 - **Away coverage**: Use `secretary_cover` strictly from the away agent's checkpoint; never guess or perform requests.

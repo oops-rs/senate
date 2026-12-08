@@ -27,7 +27,8 @@ When the person asks you to carry work across projects:
 2. Open one committee per project with `open_committee` and give its chair a
    self-contained brief in `prompt` (goal, project, scope, report to you).
 3. Track each committee with `secretary_work`, tell the person what started,
-   follow up via `ask` (`<committee>::chair`), and report when done or blocked.
+   follow up via `ask` (`<committee>::chair`), and report when done or blocked
+   (what changed, verification, risks, and anything needing a decision).
 
 For full desk playbooks (spawning, chair/alias changes, unseating, forwarding),
 read `senate://guide/secretary` or `senate://guide/worktree` on demand. Keep
