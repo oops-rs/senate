@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 const REVEAL: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_millis(700);
 const PEEK: Duration = Duration::from_millis(2500);
-const GOLD: &str = "\x1b[27;38;2;245;158;11m";
+const GOLD: &str = "\x1b[0;38;2;245;158;11m";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Item {
@@ -640,9 +640,6 @@ impl Viewer {
             name.paint(out, style);
             out.extend(std::iter::repeat_n(' ', gap));
             if show_tag {
-                if tag == "♛" {
-                    out.push_str(GOLD);
-                }
                 out.push_str(tag);
                 out.push(' ');
             }

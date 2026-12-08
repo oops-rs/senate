@@ -800,7 +800,9 @@ fn paint_tile(
         && widths.of(mark) + widths.of(crown) <= title_cols
     {
         out.push_str(mark);
-        out.push_str("\x1b[27;38;2;245;158;11m");
+        if !focused {
+            out.push_str("\x1b[38;2;245;158;11m");
+        }
         out.push_str(crown);
         out.push_str(style);
         out.push_str(&fit_with(
@@ -1854,7 +1856,7 @@ impl Viewer {
         if badge_width + 1 < width {
             out.push_str(&fit_with(status, width - badge_width - 1, self.widths));
             out.push(' ');
-            out.push_str("\x1b[0;1;38;2;245;158;11;48;2;30;35;52m");
+            out.push_str("\x1b[0;1;7m");
             out.push_str(&badge);
         } else {
             out.push_str(&fit_with(&badge, width, self.widths));

@@ -511,9 +511,9 @@ impl Secretary {
         };
         frame.overlay.get_or_insert(frame.regions.len());
 
-        const BORDER: &str = "\x1b[0;38;2;148;163;184;48;2;19;23;37m";
-        const GOLD: &str = "\x1b[1;38;2;245;158;11m";
-        const TITLE: &str = "\x1b[1;38;2;226;232;240m";
+        const BORDER: &str = "\x1b[0;2m";
+        const GOLD: &str = "\x1b[0;1;33m";
+        const TITLE: &str = "\x1b[0;1m";
         let header = match &self.target {
             Target::Senator(_) => conversation.label.clone(),
             Target::Context(ctx) => format!("{} · {}", secretary_label(locale), ctx.committee),
@@ -566,7 +566,7 @@ impl Secretary {
             .saturating_sub(conversation.scroll.min(lines.len().saturating_sub(room)));
         for (i, text) in lines[end.saturating_sub(room)..end].iter().enumerate() {
             let out = row(frame, area, i as u16 + 1, BORDER);
-            out.push_str("│\x1b[38;2;226;232;240m");
+            out.push_str("│\x1b[0m");
             out.push_str(&fit_with(text, inner, widths));
             out.push_str(BORDER);
             out.push_str("│\x1b[0m");
@@ -587,7 +587,7 @@ impl Secretary {
             used += cols;
         }
         let out = row(frame, area, composer_row, BORDER);
-        out.push_str("│\x1b[38;2;226;232;240m");
+        out.push_str("│\x1b[0m");
         out.push_str(&fit_with(
             &format!("{prefix}{}", &conversation.draft[start..]),
             inner,
