@@ -64,6 +64,7 @@ use crate::paths::Paths;
 mod conference;
 mod control;
 mod finder;
+mod footer;
 mod secretary;
 mod sidebar;
 mod timeline;
@@ -1129,7 +1130,7 @@ enum RenderMode {
     Terminal,
 }
 
-/// Edge used for the messaging panel and its task pills.
+/// Edge used for the messaging panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverlayAnchor {
     #[default]
@@ -1369,7 +1370,7 @@ impl Viewer {
     /// viewer's own; none is sent anywhere.
     fn input(&mut self, pending: &mut Vec<u8>, rows: u16, cols: u16) -> (bool, Option<Left>) {
         let mut dirty = false;
-        if self.prompt.is_some() && pending == b"\x1b" {
+        if !self.secretary.expanded && self.prompt.is_some() && pending == b"\x1b" {
             self.prompt = None;
             pending.clear();
             return (true, None);
@@ -1520,16 +1521,8 @@ impl Viewer {
             self.last_g = None;
         }
         let selected = self
-            .tiles
-            .get(self.focus)
-            .filter(|_| self.conferences.room.is_none())
-            .filter(|t| {
-                self.mode == Mode::One
-                    || self.sidebar.all
-                    || t.session.pinned
-                    || t.session.state != State::Stopped
-            })
-            .map(|t| &t.session);
+            .selected_session_index()
+            .map(|index| &self.tiles[index].session);
         match key {
             Key::Digit(d) if d != 0 || count.is_some() => {
                 self.count = Some((count.unwrap_or(0) * 10 + usize::from(d)).min(MOST_COUNT));
@@ -1643,6 +1636,19 @@ impl Viewer {
             }
         }
         None
+    }
+
+    fn selected_session_index(&self) -> Option<usize> {
+        self.tiles
+            .get(self.focus)
+            .filter(|_| self.conferences.room.is_none())
+            .filter(|t| {
+                self.mode == Mode::One
+                    || self.sidebar.all
+                    || t.session.pinned
+                    || t.session.state != State::Stopped
+            })
+            .map(|_| self.focus)
     }
 
     fn attach(&mut self, session: Session, trigger: Trigger) -> Option<Left> {
@@ -1785,13 +1791,6 @@ impl Viewer {
         let members = self.main_tiles();
         let width = cols - side;
         self.paint_sidebar(&mut frame, status_row, side);
-        let hints = match self.render_mode {
-            RenderMode::Chat => self.locale.pick(
-                " [i]消息 · [t]终端 · [?]帮助",
-                " [i]say · [t]erminal · [?]help",
-            ),
-            RenderMode::Terminal => self.locale.pick(" [t]对话 · [?]帮助", " [t]chat · [?]help"),
-        };
         let status = match self.mode {
             Mode::Grid if self.conferences.room.is_some() => {
                 let room = self.conferences.room.as_ref().expect("room selected");
@@ -1811,16 +1810,7 @@ impl Viewer {
                     self.locale,
                     self.widths,
                 );
-                match summary.state {
-                    ConferenceState::InSession => self
-                        .locale
-                        .pick(" [i]发言 · [j/k]滚动", " [i] interject · [j/k] scroll"),
-                    ConferenceState::Adjourned => self
-                        .locale
-                        .pick(" [j/k]滚动 · [A]归档", " [j/k] scroll · [A] archives"),
-                    ConferenceState::Convening => self.locale.pick(" [j/k]滚动", " [j/k] scroll"),
-                }
-                .to_owned()
+                String::new()
             }
             Mode::One => {
                 let area = Rect {
@@ -1868,16 +1858,7 @@ impl Viewer {
                         }
                     }
                 }
-                let view_hint = match self.render_mode {
-                    RenderMode::Chat => self.locale.pick("[t]终端", "[t]erminal"),
-                    RenderMode::Terminal => self.locale.pick("[t]对话", "[t]chat"),
-                };
-                format!(
-                    " {} · {} · {view_hint} · {}",
-                    tile.session.title,
-                    self.locale.pick("只读", "read-only"),
-                    self.locale.pick("Ctrl-] 离开", "Ctrl-] to leave"),
-                )
+                format!("{} · {}", self.read_only_label(), tile.session.title)
             }
             Mode::Grid if members.is_empty() => {
                 paint_note(
@@ -1893,7 +1874,7 @@ impl Viewer {
                         "No visible sessions · A includes stopped sessions",
                     ),
                 );
-                hints.to_owned()
+                String::new()
             }
             Mode::Grid => {
                 let (across, down) = grid(members.len(), rows, width);
@@ -1942,7 +1923,7 @@ impl Viewer {
                     );
                 }
                 let paging = if pages > 1 {
-                    format!(" · {} {}/{pages}", self.locale.pick("页", "page"), page + 1)
+                    format!("{} {}/{pages}", self.locale.pick("页", "page"), page + 1)
                 } else {
                     String::new()
                 };
@@ -1951,14 +1932,18 @@ impl Viewer {
                     (None, true) => " · g".to_owned(),
                     (None, false) => String::new(),
                 };
-                format!("{hints}{paging}{typed}")
+                if paging.is_empty() {
+                    typed.trim_start_matches(" · ").to_owned()
+                } else {
+                    format!("{paging}{typed}")
+                }
             }
         };
         if self.mode == Mode::Grid && side == 0 && self.sidebar.peeking() {
             frame.overlay = Some(frame.regions.len());
             self.paint_sidebar(&mut frame, status_row, Sidebar::panel_width(cols));
         }
-        let status = if self.help {
+        if self.help {
             frame.overlay.get_or_insert(frame.regions.len());
             finder::paint_help(
                 &mut frame,
@@ -1966,9 +1951,6 @@ impl Viewer {
                 self.locale,
                 self.widths,
             );
-            self.locale
-                .pick(" ? 帮助 · 任意键关闭", " ? help · any key closes")
-                .into()
         } else if self.mode == Mode::Grid
             && let Some(open) = &self.finder
         {
@@ -1986,25 +1968,9 @@ impl Viewer {
                 self.locale,
                 self.widths,
             );
-            self.locale
-                .pick(
-                    " 查找 · Enter 连接 · Tab 显示 · Esc 关闭",
-                    " find · Enter attach · Tab show · Esc close",
-                )
-                .into()
         } else if let Some(prompt) = &self.prompt {
             prompt.paint(&mut frame, rows, cols, self.locale);
-            prompt.text(self.locale)
-        } else if let Some(note) = &self.notice {
-            note.clone()
-        } else if let Some((id, category)) = self.attach_failure {
-            self.locale.pick(
-                format!("连接失败 ({category}) · {id}"),
-                format!(" Attach failed ({category}) · {id}"),
-            )
-        } else {
-            status
-        };
+        }
         if self.secretary.expanded {
             cursor = self.secretary.paint(
                 &mut frame,
@@ -2013,74 +1979,9 @@ impl Viewer {
                 self.widths,
             );
         }
-        self.paint_footer(&mut frame, status_row, cols, &status);
+        self.paint_footer(&mut frame, side, &status);
         frame.cursor = cursor;
         frame
-    }
-
-    fn paint_footer(&self, frame: &mut Frame, status_row: u16, cols: u16, status: &str) {
-        let width = usize::from(cols);
-        let out = frame.region(status_row, 0);
-        out.push_str("\x1b[0m");
-        erase(out, cols);
-        if (self.notice.is_some() || self.attach_failure.is_some())
-            && !self.help
-            && self.finder.is_none()
-            && self.prompt.is_none()
-        {
-            out.push_str(&fit_with(status, width, self.widths));
-            return;
-        }
-
-        let max_pill = width.min(32);
-        let pills: Vec<_> = self
-            .secretary
-            .pills(self.locale, max_pill, self.widths)
-            .map(|(label, style)| {
-                let cols = self.widths.of(label.trim_end());
-                (label, style, cols)
-            })
-            .collect();
-        let focused = self.secretary.focused_task().unwrap_or(0);
-        let reserved = pills[focused].2.min(width);
-        let hints = fit_with(
-            status.trim_start(),
-            width.saturating_sub(reserved + 2),
-            self.widths,
-        );
-        let hints = hints.trim_end();
-        let hint_cols = self.widths.of(hints);
-        let pill_cols = width.saturating_sub(if hint_cols == 0 { 0 } else { hint_cols + 2 });
-        let mut first = 0;
-        let mut needed = pills[..=focused].iter().map(|p| p.2).sum::<usize>() + 2 * focused;
-        while needed > pill_cols && first < focused {
-            needed -= pills[first].2 + 2;
-            first += 1;
-        }
-        let mut used = 0;
-        for (label, style, len) in &pills[first..] {
-            if *len == 0 || used + len > pill_cols {
-                break;
-            }
-            let col = match self.overlay_anchor {
-                OverlayAnchor::Left => used,
-                OverlayAnchor::Right => width - used - len,
-            };
-            at(out, status_row, col as u16);
-            out.push_str(style);
-            out.push_str(label.trim_end());
-            used += len + 2;
-        }
-        if !hints.is_empty() {
-            let col = match self.overlay_anchor {
-                OverlayAnchor::Left => width - hint_cols,
-                OverlayAnchor::Right => 0,
-            };
-            at(out, status_row, col as u16);
-            out.push_str("\x1b[0;2m");
-            out.push_str(hints);
-        }
-        out.push_str("\x1b[0m");
     }
 
     #[cfg(test)]
@@ -2116,7 +2017,7 @@ impl Viewer {
             return None;
         }
         if let Some(room) = &self.conferences.room {
-            let pane_focused = !self.sidebar.focused || self.sidebar.width(cols) == 0;
+            let pane_focused = !self.sidebar_focused(cols);
             let page = isize::try_from(rows.saturating_sub(3).max(1)).unwrap_or(1);
             return match key {
                 Key::Up if pane_focused => Some(room.scroll(3)),
@@ -2127,20 +2028,7 @@ impl Viewer {
                 _ => None,
             };
         }
-        if self.render_mode != RenderMode::Chat {
-            return None;
-        }
-        let focused_timeline = self
-            .tiles
-            .get(self.focus)
-            .is_some_and(|t| timeline_state(&t.timeline).status == TimelineStatus::Available);
-        if !focused_timeline {
-            return None;
-        }
-        let in_timeline_pane = self.mode == Mode::One
-            || ((!self.sidebar.focused || self.sidebar.width(cols) == 0)
-                && self.main_tiles().len() == 1);
-        if !in_timeline_pane {
+        if !self.timeline_has_arrow_scroll(cols) {
             return None;
         }
         let half_page = isize::try_from((rows / 2).max(1)).unwrap_or(1);
@@ -2152,6 +2040,19 @@ impl Viewer {
             Key::Last => Some(self.scroll(None)),
             _ => None,
         }
+    }
+
+    fn sidebar_focused(&self, cols: u16) -> bool {
+        self.sidebar.focused && self.sidebar_width(cols) > 0
+    }
+
+    fn timeline_has_arrow_scroll(&self, cols: u16) -> bool {
+        self.render_mode == RenderMode::Chat
+            && self.tiles.get(self.focus).is_some_and(|tile| {
+                timeline_state(&tile.timeline).status == TimelineStatus::Available
+            })
+            && (self.mode == Mode::One
+                || (!self.sidebar_focused(cols) && self.main_tiles().len() == 1))
     }
 
     fn scroll(&self, rows: Option<isize>) -> bool {
@@ -2614,7 +2515,7 @@ mod tests {
     }
 
     /// What a terminal `rows` × `cols` shows after `painted`.
-    fn shows(rows: u16, cols: u16, painted: &str) -> vt100::Parser {
+    pub(super) fn shows(rows: u16, cols: u16, painted: &str) -> vt100::Parser {
         screen(rows, cols, painted.as_bytes())
     }
 
@@ -2927,7 +2828,7 @@ mod tests {
     }
 
     /// A tile showing `text`, with no host behind it.
-    fn tile(alias: &str, text: &str, dim: bool) -> Tile {
+    pub(super) fn tile(alias: &str, text: &str, dim: bool) -> Tile {
         let mut mirror = Mirror::default();
         mirror.apply(&crate::host::watch::Frame::Output(text.as_bytes().to_vec()));
         Tile {
@@ -3021,8 +2922,8 @@ mod tests {
             "on the next page"
         );
         assert!(
-            lines[20].starts_with("[1] ✦ sec")
-                && lines[20].ends_with("[i]say · [t]erminal · [?]help · page 1/2"),
+            lines[20].starts_with("[1] ✦ sec  page 1/2")
+                && lines[20].contains("/ find · t terminal"),
             "{:?}",
             lines[20]
         );
@@ -3406,7 +3307,7 @@ mod tests {
             shows(21, 80, &v.paint(21, 80))
                 .screen()
                 .contents()
-                .contains("[?]help · page 2/3 · 1")
+                .contains("page 2/3 · 1")
         );
         type_in(&mut v, b"z");
         assert_eq!(v.count, None);
@@ -3421,7 +3322,10 @@ mod tests {
             .rows(0, 100)
             .nth(20)
             .unwrap();
-        assert!(footer.contains("[t]chat · [?]help"), "{footer:?}");
+        assert!(
+            footer.contains("o attach · Tab focus · t chat"),
+            "{footer:?}"
+        );
     }
 
     #[tokio::test]
@@ -3693,7 +3597,7 @@ mod tests {
             !shows(24, 100, &v.paint(24, 100))
                 .screen()
                 .contents()
-                .contains("Ctrl+K")
+                .contains("关闭帮助")
         );
     }
 
@@ -3791,7 +3695,7 @@ mod tests {
             .rows(0, cols)
             .collect();
         assert!(lines[23].starts_with("[1] ✦ sec"));
-        assert!(lines[23].ends_with("[t]chat · [?]help"));
+        assert!(lines[23].contains("⏎ send · Esc close"));
 
         type_in(&mut v, b"\x1b");
         let closed_again = v.compose(rows, cols);
@@ -3813,12 +3717,9 @@ mod tests {
             .screen()
             .rows(0, cols)
             .collect();
-        assert!(lines[23].starts_with("[t]chat · [?]help"));
-        assert!(
-            lines[23].ends_with("[2] ↳ Planning  [1] ✦ sec"),
-            "{:?}",
-            lines[23]
-        );
+        assert!(lines[23].starts_with("[1] ✦ sec  [2] ↳ Planning"));
+        assert!(lines[23].contains("⏎ send · Esc close"));
+        type_in(&mut v, b"\x1b");
 
         v.notice = Some("Full width notice".into());
         let lines: Vec<_> = shows(rows, cols, &v.paint(rows, cols))
@@ -3829,7 +3730,7 @@ mod tests {
         v.notice = None;
         v.locale = Locale::Zh;
         let zh = v.compose(rows, cols);
-        assert!(zh.regions.last().unwrap().1.contains("[t]对话 · [?]帮助"));
+        assert!(zh.regions.last().unwrap().1.contains("t 对话"));
         assert!(zh.regions.last().unwrap().1.contains("[1] ✦ 秘书"));
 
         let mut one = Viewer::new(Mode::One, None);

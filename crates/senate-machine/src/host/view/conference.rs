@@ -439,6 +439,38 @@ mod tests {
     }
 
     #[test]
+    fn footer_shows_room_shortcuts_only_with_room_focus_and_post_only_when_live() {
+        use crate::host::view::tests::shows;
+
+        let mut viewer = Viewer::new(Mode::Grid, None);
+        viewer.widths = Widths::measured([1, 1, 1]);
+        let live = summary("Planning", ConferenceState::InSession);
+        viewer.conferences.room = Some(Room::new(live.id.clone()));
+        viewer.conferences.summaries = vec![live];
+        let footer = |viewer: &Viewer| {
+            shows(24, 120, &viewer.paint(24, 120))
+                .screen()
+                .rows(0, 120)
+                .last()
+                .unwrap()
+        };
+        for locale in [Locale::En, Locale::Zh] {
+            viewer.locale = locale;
+            viewer.conferences.summaries[0].state = ConferenceState::InSession;
+            viewer.sidebar.focused = true;
+            let scroll = locale.pick("↑↓ 滚动", "↑↓ scroll");
+            let post = locale.pick("i 发言", "i post");
+            assert!(!footer(&viewer).contains(scroll));
+            input(&mut viewer, b"\t", 24, 120);
+            let row = footer(&viewer);
+            assert!(row.contains(scroll) && row.contains(post), "{row:?}");
+            viewer.conferences.summaries[0].state = ConferenceState::Adjourned;
+            let row = footer(&viewer);
+            assert!(row.contains(scroll) && !row.contains(post), "{row:?}");
+        }
+    }
+
+    #[test]
     fn room_scrolls_through_participants_and_finishes_on_the_adjourned_report() {
         let mut summary = summary("Orca audit", ConferenceState::Adjourned);
         summary.report = Some(ConferenceReport {

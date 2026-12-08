@@ -215,7 +215,7 @@ pub enum OverlayPosition {
 pub struct UiConfig {
     /// Show the secretary peek in the watch interface.
     pub secretary_peek: bool,
-    /// Where the messaging overlay and task pills dock (`left` or `right`).
+    /// Where the messaging overlay docks (`left` or `right`).
     pub overlay_position: OverlayPosition,
 }
 

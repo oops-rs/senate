@@ -42,7 +42,7 @@ pub struct SenatorTarget {
 }
 
 impl SenatorTarget {
-    fn of(session: &Session) -> Option<Self> {
+    pub(super) fn of(session: &Session) -> Option<Self> {
         Some(Self {
             committee: session.committee.parse().ok()?,
             primary: session.primary.parse().ok()?,
@@ -802,8 +802,6 @@ impl Conversation {
 
 pub(super) fn panel((rows, cols): (u16, u16), side: u16, anchor: OverlayAnchor) -> Rect {
     let available = cols - side;
-    let side = if available >= 48 { side } else { 0 };
-    let available = cols - side;
     let percent = if side == 0 { 72 } else { 80 };
     let width = ((u32::from(available) * percent / 100).clamp(48, 96) as u16).min(available);
     let height = ((u32::from(rows) * 60 / 100) as u16)
@@ -1044,8 +1042,8 @@ mod tests {
         assert_eq!((left(5, 20, 0).cols, left(5, 20, 0).rows), (20, 3));
         assert_eq!(
             left(15, 60, 30).col,
-            0,
-            "use the full width budget when the sidebar crowds the panel"
+            30,
+            "a narrow main pane still bounds the panel"
         );
         assert_eq!(left(20, 100, 0).cols, 72);
         assert_eq!(left(20, 100, 32).cols, 54);
