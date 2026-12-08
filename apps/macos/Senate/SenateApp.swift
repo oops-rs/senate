@@ -29,6 +29,7 @@ struct SenateApp: App {
         // The window waits to be opened from the menu.
         Window("Senate", id: CoreStore.windowID) {
             MainWindow(store: store)
+                .scrollIndicators(.never)
                 .frame(minWidth: 760, minHeight: 460)
         }
         .defaultSize(width: 1120, height: 740)
@@ -39,6 +40,7 @@ struct SenateApp: App {
 
         Settings {
             SettingsView(store: store)
+                .scrollIndicators(.never)
                 .onAppear { delegate.store = store }
         }
     }

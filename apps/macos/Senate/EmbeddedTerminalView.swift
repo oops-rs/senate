@@ -112,6 +112,8 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
     func makeOrReuseTerminalView() -> LocalProcessTerminalView {
         if let terminalView { return terminalView }
         let view = LocalProcessTerminalView(frame: .zero)
+        // SwiftTerm supplies its own AppKit scroller, outside SwiftUI's environment.
+        view.subviews.compactMap { $0 as? NSScroller }.first?.isHidden = true
         view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         view.nativeBackgroundColor = NSColor(srgbRed: 0.09, green: 0.09, blue: 0.10, alpha: 1)
         view.nativeForegroundColor = NSColor(srgbRed: 0.93, green: 0.93, blue: 0.94, alpha: 1)

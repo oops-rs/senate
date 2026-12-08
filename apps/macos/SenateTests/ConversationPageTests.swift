@@ -60,6 +60,67 @@ struct ConversationPageTests {
         #expect(height as? Int == 0)
     }
 
+    @Test func turnMarkersFollowTheLoadedTimelineAndJumpToItsRows() async throws {
+        let store = CoreStore(makeCore: { FakeCore() }, notifications: false)
+        let timeline = SessionTimeline(sessionId: "turn-scrubber-test")
+        store.timeline = timeline
+        let first = 9_007_199_254_740_993 as UInt64
+        let text = String(repeating: "A line of the prompt.\n", count: 80)
+        timeline.replace(with: TimelinePage(sessionId: timeline.sessionId, available: true, unavailable: nil,
+                                           items: [entry(first, text, user: true)], hasOlder: false,
+                                           firstSeq: first, lastSeq: first, working: false))
+        let page = ConversationPage(store: store)
+        // WebKit suspends animation frames for a detached document.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = page.web
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        let source = ConversationSource.session(timeline.sessionId)
+        page.show(source)
+        for _ in 0..<500 where !page.isReady { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(page.isReady)
+        #expect(page.turns.markers.map(\.id) == [first])
+        let initialRail = await page.evaluate("return document.documentElement.classList.contains('has-turn-scrubber')")
+        #expect(initialRail as? Bool == false)
+
+        timeline.merge(TimelineDelta(items: [entry(first + 1, text, user: true)], working: false, reset: false))
+        for _ in 0..<100 where page.turns.markers.count != 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(page.turns.markers.map(\.id) == [first, first + 1])
+        let scrollbar = await page.evaluate("return getComputedStyle(document.documentElement).scrollbarWidth")
+        #expect(scrollbar as? String == "none")
+        let hasRail = await page.evaluate("return document.documentElement.classList.contains('has-turn-scrubber')")
+        #expect(hasRail as? Bool == true)
+        for _ in 0..<100 where page.turns.activeID != first + 1 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(page.turns.activeID == first + 1)
+        let before = try #require(await page.evaluate("return document.scrollingElement.scrollTop") as? Double)
+        page.jumpToTurn(first, source: source, animated: false)
+        let after = try #require(await page.evaluate("return document.scrollingElement.scrollTop") as? Double)
+        #expect(after < before)
+        let box = await page.evaluate(
+            "return document.querySelector('[data-id=\"' + id + '\"]').getBoundingClientRect().top",
+            ["id": String(first)]
+        )
+        #expect(abs((box as? Double ?? .infinity) - 8) < 1)
+        for _ in 0..<100 where page.turns.activeID != first {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(page.turns.activeID == first)
+        _ = await page.evaluate("document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight")
+        for _ in 0..<100 where page.turns.activeID != first + 1 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(page.turns.activeID == first + 1)
+
+        page.show(.fixture(["Switched conversations"]))
+        #expect(page.turns.markers.isEmpty)
+        #expect(page.turns.activeID == nil)
+    }
+
     @Test func hostileMarkdownRendersOnlyTheFixedSet() async throws {
         let page = try await page(Self.hostile)
         let report = await page.evaluate("""

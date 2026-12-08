@@ -80,6 +80,10 @@ final class SceneWebPage: NSObject {
         config.mediaTypesRequiringUserActionForPlayback = .all
         config.allowsAirPlayForMediaPlayback = false
         config.suppressesIncrementalRendering = false
+        config.userContentController.addUserScript(WKUserScript(
+            source: "document.documentElement.style.scrollbarWidth = 'none';",
+            injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient
+        ))
         web = SceneWKWebView(frame: .zero, configuration: config)
         var send: (([String: Any]) -> Void)?
         var open: ((String, Bool) -> Bool)?

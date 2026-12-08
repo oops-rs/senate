@@ -8,6 +8,8 @@ html, body { margin: 0; background: var(--surface); color: var(--fg); }
 /* A vertical scroll view: the page neither scrolls nor bounces sideways
    (wide tables and code scroll inside their own box). */
 html { overflow-x: hidden; overscroll-behavior-x: none; }
+.macos, .macos * { scrollbar-width: none; }
+.macos::-webkit-scrollbar, .macos *::-webkit-scrollbar { display: none; }
 body { font: 14px/1.5 -apple-system, "SF Pro Text", "PingFang SC", sans-serif; -webkit-font-smoothing: antialiased; }
 main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; }
 .row { margin: 18px 0; overflow-wrap: anywhere; }
@@ -105,6 +107,7 @@ body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: 
   main { padding: 4px max(14px, env(safe-area-inset-right)) 16px max(14px, env(safe-area-inset-left)); }
   .k-user > .typed { margin-left: 40px; }
 }
+.macos.has-turn-scrubber main { padding-inline: 36px; }
 @media (pointer: coarse) {
   html { -webkit-text-size-adjust: 100%; }
   .tool-head, .thinking-toggle { min-height: 36px; }

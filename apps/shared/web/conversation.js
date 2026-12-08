@@ -490,6 +490,29 @@
   const atBottom = () => stuck;
   const toBottom = () => { scroller().scrollTop = scroller().scrollHeight; };
 
+  // The native rail registers its turn IDs. Rebuild this ordered element
+  // list on transcript updates, then read only O(log turns) boxes per frame.
+  let turnIDs = null, turnVersion, turnRows = [], reportedTurn, turnFrame;
+  function reportTurn() {
+    if (!turnRows.length || turnFrame) return;
+    turnFrame = requestAnimationFrame(() => {
+      turnFrame = 0;
+      if (!turnRows.length) return;
+      let low = 0, high = turnRows.length;
+      if (measureBottom()) low = high;
+      const guide = Math.min(64, window.innerHeight * 0.15);
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (turnRows[mid].getBoundingClientRect().top <= guide) low = mid + 1;
+        else high = mid;
+      }
+      const id = turnRows[Math.max(0, low - 1)].dataset.id;
+      if (id === reportedTurn) return;
+      reportedTurn = id;
+      post({ action: "activeTurn", version: turnVersion, id });
+    });
+  }
+
   // What the reader is looking at: the block (or row) at the top of the
   // viewport, held where it is while what is above it changes height.
   function firstVisible() {
@@ -598,7 +621,17 @@
     }
     // The first screen's blocks, rendered with the reset.
     for (const f of op.first || []) { outstanding++; blocks(f.key, f.r); }
+    if (op.turns) {
+      turnIDs = op.turns.ids.length ? new Set(op.turns.ids) : null;
+      turnVersion = op.turns.version;
+      reportedTurn = undefined;
+      document.documentElement.classList.toggle("has-turn-scrubber", !!turnIDs);
+    }
     if (op.type === "reset" || bottom) { toBottom(); stuck = true; } else keep(anchor);
+    if (op.turns || turnRows.some((row) => !row.isConnected)) {
+      turnRows = turnIDs ? Array.from(main().children).filter((row) => turnIDs.has(row.dataset.id)) : [];
+    }
+    reportTurn();
     if (op.type === "prepend") nearTop();
   }
 
@@ -643,8 +676,9 @@
   const nearTop = () => {
     if (hasOlder && !askedOlder && scroller().scrollTop < window.innerHeight * 1.5) { askedOlder = true; post({ action: "older" }); }
   };
-  new ResizeObserver(() => { if (stuck) toBottom(); }).observe(document.getElementById("rows"));
-  document.addEventListener("scroll", () => { stuck = measureBottom(); nearTop(); }, { passive: true });
+  new ResizeObserver(() => { if (stuck) toBottom(); reportTurn(); }).observe(document.getElementById("rows"));
+  window.addEventListener("resize", reportTurn, { passive: true });
+  document.addEventListener("scroll", () => { stuck = measureBottom(); nearTop(); reportTurn(); }, { passive: true });
 
   // MARK: Copy: plain text only, as it reads
 
@@ -889,7 +923,7 @@
     theme(vars) { for (const k in vars) document.documentElement.style.setProperty("--" + k, vars[k]); },
     labels(l) { labels = Object.assign(labels, l); },
     debug(on) { document.querySelector(".debug").hidden = !on; debug.note("debug overlay on (⌥D)"); },
-    scrollToRow(id, at) {
+    scrollToRow(id, at, animated) {
       let r = main().querySelector('[data-id="' + id + '"]') || main().querySelector('[data-id="m' + id + '"]');
       const group = r && r.closest(".group-members");
       if (group && group.hidden) { toggle(group.parentElement.dataset.id); r = main().querySelector('[data-id="m' + id + '"]'); }
@@ -897,8 +931,14 @@
       const box = r.getBoundingClientRect();
       const y = at === "top" ? box.top - 8 : at === "bottom" ? box.bottom - window.innerHeight + 16 :
         at === "middle" ? box.top + box.height / 2 - window.innerHeight / 2 : box.top - window.innerHeight / 2;
+      if (animated) {
+        stuck = false;
+        scroller().scrollBy({ top: y, behavior: "smooth" });
+        return;
+      }
       scroller().scrollTop += y;
       stuck = measureBottom();
+      reportTurn();
     },
     // Where the reader is: the row at the top of the window and how far
     // down it sits, or the foot.

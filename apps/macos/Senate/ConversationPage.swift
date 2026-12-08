@@ -101,6 +101,8 @@ final class ConversationPage: NSObject {
 
     /// The find bar's state, which its view reads.
     let find = PageFind()
+    let turns = PageTurns()
+    private var turnSourceVersion = 0
 
     init(store: CoreStore?) {
         self.store = store
@@ -116,7 +118,8 @@ final class ConversationPage: NSObject {
         if let url = Bundle.main.url(forResource: "conversation", withExtension: "js"),
            let source = try? String(contentsOf: url, encoding: .utf8) {
             config.userContentController.addUserScript(
-                WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: bridge)
+                WKUserScript(source: source + "\ndocument.documentElement.classList.add('macos');",
+                             injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: bridge)
             )
         }
         web.page = self
@@ -159,6 +162,10 @@ final class ConversationPage: NSObject {
         }
         restoring = anchors[source] != nil ? source : nil
         self.source = source
+        turnSourceVersion += 1
+        turns.source = source
+        turns.markers = []
+        turns.activeID = nil
         sent = [:]
         order = []
         keys = []
@@ -289,6 +296,7 @@ final class ConversationPage: NSObject {
         let ids = rows.map(\.id)
         let changed = { (r: Row) in self.sent[r.id].map { !Self.same($0, r.value) } ?? false }
         var op: [String: Any]
+        var rowsChanged = true
         if order.isEmpty || ids.isEmpty {
             op = ["type": "reset", "rows": rows.map { $0.encode() }]
             op["first"] = firstScreen()
@@ -303,12 +311,20 @@ final class ConversationPage: NSObject {
                   "changed": (rows[at...].filter(changed) + added).map { $0.encode() }]
         } else if ids.count >= order.count, Array(ids.prefix(order.count)) == order {
             let all = rows.filter(changed) + rows.suffix(ids.count - order.count)
-            if all.isEmpty && state == sentState { return }
+            rowsChanged = !all.isEmpty
             op = ["type": "upsert", "rows": all.map { $0.encode() }]
         } else {
             op = ["type": "reset", "rows": rows.map { $0.encode() }]
             op["first"] = firstScreen()
         }
+        let markers = turnMarkers()
+        if !rowsChanged && state == sentState && markers == turns.markers { return }
+        if op["type"] as? String == "reset" || !markers.map(\.id).elementsEqual(turns.markers.map(\.id)) {
+            op["turns"] = ["version": turnSourceVersion,
+                           "ids": markers.count >= 2 ? markers.map { String($0.id) } : []]
+            if markers.count < 2 || !markers.contains(where: { $0.id == turns.activeID }) { turns.activeID = nil }
+        }
+        if turns.markers != markers { turns.markers = markers }
         op["state"] = state
         if op["type"] as? String == "reset" { Perf.mark("reset encoded (\(rows.count) rows)") }
         sent = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.value) })
@@ -316,6 +332,24 @@ final class ConversationPage: NSObject {
         sentState = state
         call("window.senate.apply(op)", ["op": op])
         restore()
+    }
+
+    private func turnMarkers() -> [TurnMarker] {
+        switch source {
+        case let .session(id):
+            guard let timeline = store?.timeline, timeline.sessionId == id, !timeline.loading else { return [] }
+            return TurnMarker.timeline(timeline.items) { Mentions.shared.plain($0, committee: timeline.committee) }
+        case let .thread(committee, root):
+            guard let view = store?.thread, view.committee == committee, view.root == root else { return [] }
+            return TurnMarker.thread(view.events.suffix(shownEvents)) { Mentions.shared.plain($0, committee: committee) }
+        default:
+            return []
+        }
+    }
+
+    func jumpToTurn(_ id: UInt64, source: ConversationSource, animated: Bool) {
+        guard ready, self.source == source, turns.markers.contains(where: { $0.id == id }) else { return }
+        call("window.senate.scrollToRow(id, 'top', animated)", ["id": String(id), "animated": animated])
     }
 
     /// Back to a conversation left: put it where the reader was, once its
@@ -388,7 +422,10 @@ final class ConversationPage: NSObject {
         let names = { (text: String) in Mentions.shared.plain(text, committee: committee) }
         var out: [String: Any] = ["id": row.id, "thinking": row.thinking]
         switch row.kind {
-        case let .user(text): out["kind"] = "user"; out["text"] = text
+        case let .user(text):
+            out["id"] = String(row.id)
+            out["kind"] = "user"
+            out["text"] = text
         case let .assistant(text):
             out["kind"] = "assistant"
             out["md"] = markdown("s/\(session)/\(row.id)", names(text))
@@ -463,7 +500,7 @@ final class ConversationPage: NSObject {
             return row
         }
         var row: [String: Any] = [
-            "id": event.seq, "kind": "event", "mine": event.mine,
+            "id": String(event.seq), "kind": "event", "mine": event.mine,
             "by": Mentions.shared.plain(event.by, committee: committee),
             "kindLabel": event.kindLabel,
             "when": event.at.formatted(.relative(presentation: .named)),
@@ -651,6 +688,7 @@ final class ConversationPage: NSObject {
     /// At most so many of each action in a second.
     private static let rates: [String: Int] = [
         "ready": 4, "older": 4, "render": 400, "expand": 30, "link": 4, "copy": 10, "thread": 4, "found": 60,
+        "activeTurn": 240,
     ]
     private var counted: [String: (start: ContinuousClock.Instant, count: Int)] = [:]
 
@@ -719,6 +757,11 @@ final class ConversationPage: NSObject {
                   (0...1_000_000).contains(count), (0...count).contains(index) else { return }
             find.count = count
             find.index = index
+        case "activeTurn":
+            guard body["version"] as? Int == turnSourceVersion, turns.markers.count >= 2,
+                  let key = body["id"] as? String, let id = UInt64(key),
+                  turns.markers.contains(where: { $0.id == id }) else { return }
+            if turns.activeID != id { turns.activeID = id }
         default:
             return
         }
@@ -1024,14 +1067,30 @@ final class PageFind {
     var focus = 0
 }
 
+@Observable
+final class PageTurns {
+    var source: ConversationSource?
+    var markers: [TurnMarker] = []
+    var activeID: UInt64?
+}
+
 /// The conversation where a page shows it, with its find bar (⌘F).
 struct ConversationPane: View {
     let store: CoreStore
     let source: ConversationSource
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let page = store.page
         ConversationView(page: page, source: source)
+            .overlay {
+                if page.turns.source == source, page.turns.markers.count >= 2 {
+                    TurnScrubber(markers: page.turns.markers, activeID: page.turns.activeID) { id in
+                        page.jumpToTurn(id, source: source, animated: !reduceMotion)
+                    }
+                    .id(source)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if page.find.visible { FindBar(page: page).padding(Theme.Space.s) }
             }
