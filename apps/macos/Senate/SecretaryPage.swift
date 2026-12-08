@@ -56,23 +56,9 @@ private struct SecretaryIntro: View {
                 .padding(.top, Theme.Space.xl)
                 .frame(maxWidth: .infinity)
             }
-            // Only the person starts it, by asking it something; a stopped
-            // one is restored first, and a seat that is someone else's is
-            // not theirs to start.
-            if state != .stopped && state != .elsewhere {
-                MessageComposer(
-                    text: $store.secretaryDraft,
-                    label: L("secretary.ask"),
-                    placeholder: L("secretary.placeholder"),
-                    // Shown only while the first message would start it.
-                    footnote: store.secretarySession == nil ? L("secretary.footnote", store.state.person ?? "?") : nil,
-                    hint: L("secretary.footnote", store.state.person ?? "?"),
-                    busy: store.secretaryStarting,
-                    online: store.state.online
-                ) {
-                    Task { await store.askSecretary() }
-                }
-            }
+            // Only the person starts it, by asking it something in the
+            // window's bottom editor; a stopped one is restored first, and a
+            // seat that is someone else's is not theirs to start.
         }
         .toolbar { toolbarTitle }
     }

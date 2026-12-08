@@ -14,7 +14,7 @@ struct SettingsView: View {
     @AppStorage(Notifier.Kind.approval.defaultsKey) private var notifyApprovals = true
     @AppStorage(Notifier.Kind.prompt.defaultsKey) private var notifyPrompts = true
     @AppStorage(CoreStore.homeKey) private var home = ""
-    @AppStorage(SecretaryOverlayState.livePeekKey) private var secretaryLivePeek = false
+    @AppStorage(InputBar.livePeekKey) private var secretaryLivePeek = false
     @State private var draft = ""
     @State private var requireApprovalTouch = false
     @State private var updatingSecurity = false

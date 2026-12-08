@@ -265,7 +265,8 @@ struct QuickJumpView: View {
     }
 
     private func ask(_ text: String) {
-        store.askSecretaryFromQuickJump(text)
+        // Into the bottom editor, to send when ready.
+        store.summonSecretary(text: text)
     }
 
     private func open(_ item: QuickJumpItem) {

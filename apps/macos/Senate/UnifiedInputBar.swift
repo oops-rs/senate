@@ -1,0 +1,504 @@
+import AppKit
+import SenateCore
+import SwiftUI
+
+/// The shown page's bottom inset, bottom-up: the input bar 12 above
+/// the edge, the task capsules 8 above it, and the one expanded preview
+/// above them (Milestone 3's action receipts and confirmations take that
+/// same slot). Collapsed with no tasks it takes no height; collapsed with
+/// tasks, only the capsules stand at the edge.
+struct UnifiedBottomBar: View {
+    @Bindable var store: CoreStore
+    @State private var width: CGFloat = 0
+    @State private var capsuleX: [UUID: CGFloat] = [:]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    nonisolated static let space = "unified-bottom-bar"
+    static let maxWidth = Theme.composerWidth
+    /// Narrower Content: 12 at the sides, two capsules.
+    static let narrowWidth: CGFloat = 520
+    static let previewWidth: CGFloat = 360
+
+    var body: some View {
+        let input = store.input
+        let narrow = width > 0 && width < Self.narrowWidth
+        let margin: CGFloat = narrow ? 12 : 20
+        let target = store.inputTarget
+        let strip = input.stripTasks
+        let hidden = input.tasks.filter(\.hidden)
+        let showsStrip = !strip.isEmpty || (target != nil && !hidden.isEmpty)
+        let inner = min(max(width - 2 * margin, 0), Self.maxWidth)
+        VStack(alignment: .leading, spacing: 8) {
+            if case let .reply(id) = input.preview, let task = input.task(id) {
+                ReplyPreview(store: store, task: task)
+                    .padding(.leading, min(capsuleX[id] ?? 0, max(inner - Self.previewWidth, 0)))
+                    .transition(.opacity)
+            }
+            if showsStrip {
+                TaskStrip(store: store, tasks: strip, hidden: hidden, limit: narrow ? 2 : 3, capsuleX: $capsuleX)
+            }
+            if let target {
+                InputBarView(store: store, target: target, narrow: narrow)
+                    .transition(.opacity)
+            }
+        }
+        .coordinateSpace(.named(Self.space))
+        .frame(maxWidth: Self.maxWidth, alignment: .leading)
+        .padding(.horizontal, margin)
+        .padding(.bottom, target != nil || showsStrip ? 12 : 0)
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: target)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: input.preview)
+    }
+}
+
+// MARK: - The input bar
+
+/// The target menu, the editor, the paperclip (for targets that take
+/// files) and Send, in one glass contour.
+private struct InputBarView: View {
+    @Bindable var store: CoreStore
+    let target: InputTarget
+    let narrow: Bool
+    @State private var editorHeight: CGFloat = Self.minEditor
+    @State private var isComposing = false
+
+    static let fontSize: CGFloat = 14
+    static let verticalInset: CGFloat = 7
+    static let minEditor: CGFloat = 32
+    static let maxEditor = ComposerTextView.height(lines: 5, fontSize: fontSize, verticalInset: verticalInset)
+
+    private var key: DraftKey { store.draftKey(target) }
+
+    private var attachments: Binding<[Attachment]> {
+        Binding(get: { store.draft(for: target).attachments }, set: { files in
+            var draft = store.draft(for: target)
+            draft.attachments = files
+            store.setDraft(draft, for: target)
+        })
+    }
+
+    private var intake: AttachmentIntake {
+        AttachmentIntake(attachments: attachments, refused: { store.actionError = $0 })
+    }
+
+    var body: some View {
+        let draft = store.draft(for: target)
+        let busy = store.inputBusy(target)
+        let blocked = store.inputBlockReason(target)
+        let takesFiles = store.inputTakesAttachments(target)
+        let ready = blocked == nil && MessageComposer.canSend(
+            draft.text, busy: busy, online: store.state.online, composing: isComposing,
+            attachments: takesFiles ? draft.attachments.count : 0)
+        let mention = !store.inputShowsSparkle(target) && !target.isSecretaryRequest
+            && CoreStore.secretaryMention(in: draft.text) != nil
+        VStack(alignment: .leading, spacing: 6) {
+            if mention {
+                caption(LFallback("input.sec_completion", "Tab: ask Secretary instead"), symbol: "sparkle")
+            } else if let caption = store.inputCaption(target) {
+                self.caption(caption, symbol: nil)
+            }
+            if takesFiles, !draft.attachments.isEmpty {
+                AttachmentChips(attachments: attachments)
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                TargetMenu(store: store, target: target, narrow: narrow)
+                    .frame(height: 32)
+                editor(draft)
+                if takesFiles {
+                    Button(action: chooseFiles) {
+                        Image(systemName: "paperclip")
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help(LFallback("input.attach", "Attach files"))
+                    .accessibilityLabel(LFallback("input.attach", "Attach files"))
+                }
+                sendButton(ready: ready, busy: busy, blocked: blocked)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(minHeight: 48)
+        .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
+        .onDrop(of: takesFiles ? [.fileURL, .image] : [], isTargeted: nil) { intake.take($0) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("unified-input-bar")
+    }
+
+    private func caption(_ text: String, symbol: String?) -> some View {
+        HStack(spacing: 4) {
+            if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
+            Text(verbatim: text).lineLimit(1).truncationMode(.middle)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.leading, 4)
+        .padding(.top, 2)
+    }
+
+    private func editor(_ draft: ComposerDraft) -> some View {
+        ComposerTextView(
+            text: Binding(get: { store.draft(for: target).text }, set: { store.setDraftText($0, for: target) }),
+            height: $editorHeight,
+            isComposing: $isComposing,
+            label: store.inputLabel(target),
+            accessibilityHelp: store.inputDetail(target),
+            acceptsAttachments: store.inputTakesAttachments(target),
+            // Summoned, it takes the keyboard as it appears; on a
+            // conversation page reading keeps it.
+            autofocus: store.inputPresence == .summoned,
+            maximumHeight: Self.maxEditor,
+            onEscape: { store.input.escape() == .temporary },
+            onNew: nil,
+            onEmptyTab: nil,
+            onSend: { store.sendInput() },
+            onPasteFiles: { intake.takeFiles($0) },
+            onPasteImages: { intake.takeImages($0) },
+            fontSize: Self.fontSize,
+            minimumHeight: Self.minEditor,
+            verticalInset: Self.verticalInset,
+            identity: AnyHashable(key),
+            selection: Binding(get: { store.draft(for: target).selection }, set: { range in
+                var draft = store.draft(for: target)
+                draft.selection = range
+                store.setDraft(draft, for: target)
+            }),
+            focusToken: store.input.focusRequests,
+            onTab: { store.acceptSecretaryMention() }
+        )
+        .frame(height: editorHeight)
+        .overlay(alignment: .topLeading) {
+            if draft.text.isEmpty && !isComposing {
+                Text(verbatim: store.inputPlaceholder(target))
+                    .font(.system(size: Self.fontSize))
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .lineLimit(1)
+                    .padding(.leading, 5)
+                    .padding(.top, Self.verticalInset)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func sendButton(ready: Bool, busy: Bool, blocked: String?) -> some View {
+        Button { store.sendInput() } label: {
+            Group {
+                if busy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ready ? Theme.onPrimary : Theme.onSurfaceVariant)
+                }
+            }
+            .frame(width: 28, height: 28)
+            .background(ready ? Theme.primary : Theme.containerHigh, in: Circle())
+            .frame(width: 32, height: 32)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+        .help(blocked ?? LFallback("inbox.send_return_help", "Send (Return; Shift+Return for newline)"))
+        .accessibilityLabel(LFallback("input.send_to", "Send to %@", store.inputDetail(target)))
+    }
+
+    private func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK { intake.takeFiles(panel.urls) }
+    }
+}
+
+/// `lead ⌄` / `✦ Secretary ⌄`: the current target checked, with its
+/// committee and thread; tasks to continue; New task….
+private struct TargetMenu: View {
+    let store: CoreStore
+    let target: InputTarget
+    let narrow: Bool
+
+    var body: some View {
+        Menu {
+            if let own = store.pageTarget, store.inputPresence == .persistent {
+                item(own, title: store.inputDetail(own))
+            }
+            if target != store.pageTarget || store.inputPresence != .persistent {
+                item(target, title: store.inputDetail(target))
+            }
+            let recent = store.input.tasks.suffix(5).reversed().filter { target != .task($0.id) }
+            if !recent.isEmpty {
+                Section(LFallback("input.continue_section", "Continue")) {
+                    ForEach(Array(recent)) { task in
+                        Button(store.inputDetail(.task(task.id))) { store.continueTask(task.id) }
+                    }
+                }
+            }
+            Divider()
+            Menu(LFallback("input.new_task", "New Task…")) {
+                ForEach(store.taskRecipients, id: \.self) { recipient in
+                    Button(recipient.title) { store.chooseInputTarget(.newTask(recipient)) }
+                }
+            }
+        } label: {
+            // One text, so the menu keeps its order: `✦ Secretary ⌄`.
+            Text("\(store.inputShowsSparkle(target) ? Text(Image(systemName: "sparkle")) + Text(verbatim: " ") : Text(verbatim: ""))\(Text(verbatim: Self.clip(store.inputTitle(target), narrow: narrow))) \(Text(Image(systemName: "chevron.down")).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary))")
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .frame(minWidth: 56, minHeight: 28, maxHeight: 28, alignment: .leading)
+        .padding(.leading, 4)
+        .help(store.inputDetail(target))
+        .accessibilityLabel(LFallback("input.recipient", "Recipient"))
+        .accessibilityValue(store.inputDetail(target))
+    }
+
+    /// Usually 56–144 wide, 112 at most when narrow.
+    static func clip(_ title: String, narrow: Bool) -> String {
+        let limit = narrow ? 12 : 18
+        return title.count > limit ? title.prefix(limit - 1) + "…" : title
+    }
+
+    @ViewBuilder private func item(_ choice: InputTarget, title: String) -> some View {
+        Button {
+            store.chooseInputTarget(choice == store.pageTarget ? nil : choice)
+        } label: {
+            if choice == target {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(verbatim: title)
+            }
+        }
+    }
+}
+
+// MARK: - Task capsules
+
+/// The tasks under way, in the order they were made, aligned with the
+/// bar's leading edge: as many as fit (3 wide, 2 narrow), the rest and the
+/// hidden ones in `+N`.
+private struct TaskStrip: View {
+    let store: CoreStore
+    let tasks: [InputTask]
+    let hidden: [InputTask]
+    let limit: Int
+    @Binding var capsuleX: [UUID: CGFloat]
+
+    var body: some View {
+        let shown = Array(tasks.prefix(limit))
+        let overflow = Array(tasks.dropFirst(limit))
+        GlassEffectContainer(spacing: 4) {
+            HStack(spacing: 6) {
+                ForEach(shown) { task in
+                    TaskCapsule(store: store, task: task, title: Self.title(task, among: tasks))
+                        .onGeometryChange(for: CGFloat.self) {
+                            $0.frame(in: .named(UnifiedBottomBar.space)).minX
+                        } action: { capsuleX[task.id] = $0 }
+                }
+                if !overflow.isEmpty || !hidden.isEmpty {
+                    Menu {
+                        ForEach(overflow) { task in
+                            Button(Self.title(task, among: tasks)) { store.input.togglePreview(task.id) }
+                        }
+                        if !hidden.isEmpty {
+                            Section(LFallback("input.hidden_tasks", "Hidden")) {
+                                ForEach(hidden) { task in
+                                    Button(Self.title(task, among: tasks)) { store.input.togglePreview(task.id) }
+                                }
+                            }
+                        }
+                    } label: {
+                        if overflow.isEmpty {
+                            Image(systemName: "ellipsis")
+                        } else {
+                            Text(verbatim: "+\(overflow.count)")
+                        }
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .frame(height: 32)
+                    .accessibilityLabel(LFallback("input.more_tasks", "More tasks"))
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(LFallback("input.tasks", "Tasks"))
+    }
+
+    /// Its recipient; with the committee when two share a name, with the
+    /// thread when one recipient has two.
+    static func title(_ task: InputTask, among tasks: [InputTask]) -> String {
+        let full = fullTitle(task, among: tasks)
+        return full.count > 24 ? full.prefix(23) + "…" : full
+    }
+
+    private static func fullTitle(_ task: InputTask, among tasks: [InputTask]) -> String {
+        let same = tasks.filter { $0.id != task.id && $0.recipient.name == task.recipient.name }
+        guard !same.isEmpty else { return task.recipient.name }
+        if same.allSatisfy({ $0.recipient == task.recipient }) {
+            return task.root.map { "\(task.recipient.name) · #\($0)" } ?? task.recipient.name
+        }
+        let committee = task.committee ?? task.recipient.committee
+        return committee.map { "\(task.recipient.name) · \($0)" } ?? task.recipient.name
+    }
+}
+
+private struct TaskCapsule: View {
+    let store: CoreStore
+    let task: InputTask
+    let title: String
+    @State private var hovering = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let selected = store.input.preview == .reply(task.id)
+        HStack(spacing: 5) {
+            // The status in a fixed place; hovered or focused, Hide there.
+            ZStack {
+                if hovering || focused {
+                    Button { store.input.hide(task.id) } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .frame(width: 14, height: 14)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(LFallback("input.hide", "Hide (keeps following it)"))
+                    .accessibilityLabel(LFallback("input.hide", "Hide (keeps following it)"))
+                } else {
+                    TaskStatusGlyph(task: task)
+                }
+            }
+            .frame(width: 14, height: 14)
+            Button { store.input.togglePreview(task.id) } label: {
+                HStack(spacing: 4) {
+                    if task.recipient.isSecretary {
+                        Image(systemName: "sparkle").accessibilityHidden(true)
+                    }
+                    Text(verbatim: title).lineLimit(1)
+                }
+                .frame(height: 26)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focused($focused)
+            .help(TaskStatusGlyph.describe(task))
+            .accessibilityLabel(title)
+            .accessibilityValue(TaskStatusGlyph.describe(task))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityAction(named: LFallback("input.hide", "Hide (keeps following it)")) {
+                store.input.hide(task.id)
+            }
+        }
+        .font(.caption.weight(.medium))
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .glassEffect(selected ? .regular.tint(Theme.primary.opacity(0.2)).interactive() : .regular.interactive(),
+                     in: .capsule)
+        // Visible 26, hit 32.
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .onTapGesture { store.input.togglePreview(task.id) }
+        .onHover { hovering = $0 }
+    }
+}
+
+/// Working: a slow ring (still, with Reduce Motion). Unread: a dot. Error:
+/// `exclamationmark.circle`. Waiting on the person: a hand.
+private struct TaskStatusGlyph: View {
+    let task: InputTask
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if task.status.failed {
+                Image(systemName: "exclamationmark.circle").foregroundStyle(Theme.danger)
+            } else if task.needsDecision {
+                Image(systemName: "hand.raised").foregroundStyle(Theme.attention)
+            } else if task.status.working {
+                Image(systemName: "circle.dotted")
+                    .symbolEffect(.rotate, options: .repeat(.continuous).speed(0.3), isActive: !reduceMotion)
+            } else if task.unread {
+                Circle().fill(Theme.primary).frame(width: 7, height: 7)
+            } else {
+                Image(systemName: "checkmark").foregroundStyle(.secondary)
+            }
+        }
+        .font(.system(size: 11, weight: .medium))
+        .accessibilityHidden(true)
+    }
+
+    static func describe(_ task: InputTask) -> String {
+        if case let .error(message) = task.status { return message }
+        if task.needsDecision { return L("secretary.overlay.needs_input") }
+        if task.status.working { return L("status.working") }
+        if task.unread { return L("secretary.overlay.reply_ready") }
+        return L("status.idle")
+    }
+}
+
+// MARK: - Reply preview
+
+/// One task's reply, read-only, 8 above its capsule: who, where, which
+/// thread; up to three lines; Open thread and Continue thread.
+private struct ReplyPreview: View {
+    let store: CoreStore
+    let task: InputTask
+
+    var body: some View {
+        let header = [task.recipient.name, task.committee ?? task.recipient.committee, task.root.map { "#\($0)" }]
+            .compactMap { $0 }.joined(separator: " · ")
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: header)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(verbatim: text)
+                .font(.callout)
+                .foregroundStyle(task.status.failed ? Theme.danger : Theme.onSurface)
+                .lineLimit(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                Button(LFallback("input.open_thread", "Open Thread")) { store.openTaskThread(task.id) }
+                    .disabled(task.root == nil)
+                Button(LFallback("input.continue_thread", "Continue Thread")) { store.continueTask(task.id) }
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(maxWidth: UnifiedBottomBar.previewWidth, alignment: .leading)
+        .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
+        .onExitCommand { store.input.closePreview() }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(header)
+        .accessibilityIdentifier("task-reply-preview")
+    }
+
+    private var text: String {
+        if let reply = task.activity?.reply { return reply }
+        if case let .error(message) = task.status { return message }
+        if let reason = task.activity?.reason {
+            return reason.isEmpty ? L("secretary.overlay.needs_input") : reason
+        }
+        if let progress = task.activity?.progress { return progress }
+        switch task.status {
+        case .sending: return L("secretary.overlay.sending")
+        case .waiting: return L("secretary.overlay.sent")
+        default: return task.prompt ?? ""
+        }
+    }
+}

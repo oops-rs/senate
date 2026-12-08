@@ -90,6 +90,10 @@ enum Snapshot {
             store.place = .section(.inbox)
             store.folded = []
             await shot("inbox")
+            // ⌘J on a browse page: the Secretary, summoned in place.
+            store.summonSecretary(text: "Summarize what waits on me")
+            await shot("inbox-secretary")
+            store.input.escape()
             // The pinned Secretary row's page (the fake's FAKE_SECRETARY).
             store.place = .secretary
             await shot("secretary")
@@ -168,12 +172,38 @@ enum Snapshot {
                 store.place = .session(prompt.sessionId)
                 try? await Task.sleep(for: .seconds(1.5))
                 await shot("session")
+                // The bottom editor's task capsules: one at work, one
+                // replied; then the reply's preview above its capsule.
+                let working = store.input.addTask(.secretary(committee: "refund-v2"), context: "refund-v2 · lead",
+                                                  origin: store.place)
+                let replied = store.input.addTask(.senator(committee: "payments", alias: "ledger", senator: "senator::ledger"),
+                                                  context: nil, origin: store.place)
+                store.input.send(working, prompt: "What blocks the release?", from: store.draftKey(.task(working)),
+                                 submitted: "") { _, _ in
+                    SecretaryReceipt(committee: "office", root: 191, seq: 191, recipients: [])
+                } readActivity: { _ in
+                    SecretaryActivity(progress: "Reading refund-v2…", steps: [], reason: nil, reply: nil)
+                }
+                store.input.send(replied, prompt: "Which refunds wait?", from: store.draftKey(.task(replied)),
+                                 submitted: "") { _, _ in
+                    SecretaryReceipt(committee: "payments", root: 184, seq: 184, recipients: [])
+                } readActivity: { _ in
+                    SecretaryActivity(progress: nil, steps: [], reason: nil,
+                                      reply: "Two refunds wait on you: #184 (approval) and #191 (missing receipt).")
+                }
+                await shot("session-tasks")
+                store.input.togglePreview(replied)
+                await shot("session-preview")
+                store.input.reset()
                 // A note sent from the composer, shown at once at the foot
                 // until the session's own card for it arrives.
                 if ProcessInfo.processInfo.environment["SENATE_APP_SNAPSHOT_SAY"] == "1" {
-                    store.sessionDrafts[prompt.sessionId] = "Publish once the `cargo publish` prompt is answered."
+                    let target = InputTarget.session(prompt.sessionId)
+                    store.setDraftText("Publish once the `cargo publish` prompt is answered.", for: target)
                     if let icon = NSApp.applicationIconImage, let picture = Attachment.picture(icon) {
-                        store.sessionAttachments[prompt.sessionId] = [picture]
+                        var draft = store.draft(for: target)
+                        draft.attachments = [picture]
+                        store.setDraft(draft, for: target)
                         try? await Task.sleep(for: .milliseconds(400))
                         await shot("session-attach")
                     }

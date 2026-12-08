@@ -24,8 +24,7 @@ private struct ThreadPageContent: View {
     @State private var confirmClose = false
 
     var body: some View {
-        // The reply box sits under the conversation rather than over it (two
-        // things at one point confuse hit-testing for assistive tools); the
+        // The window's one editor (its bottom bar) replies here; the
         // conversation fades out above it, so it reads as floating.
         VStack(spacing: 0) {
             Conversation(store: store, row: row)
@@ -39,7 +38,6 @@ private struct ThreadPageContent: View {
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                 }
-            Composer(store: store, row: row)
         }
         .environment(\.mentionCommittee, row.committee)
         // Read again when something new is said in it.
@@ -211,28 +209,6 @@ private struct ThreadTitle: View {
     }
 }
 
-/// The reply box: answers in the thread as you, `[senator::<you>]`.
-private struct Composer: View {
-    @Bindable var store: CoreStore
-    let row: InboxThread
-
-    var body: some View {
-        MessageComposer(
-            text: Binding(
-                get: { store.drafts[row.key] ?? "" },
-                set: { store.drafts[row.key] = $0.isEmpty ? nil : $0 }
-            ),
-            label: L("inbox.reply"),
-            placeholder: L("inbox.reply_placeholder"),
-            hint: L("inbox.replying_as", store.state.person ?? "?", String(row.root)),
-            busy: store.isBusy(row.key),
-            online: store.state.online
-        ) {
-            Task { await store.sendReply(row) }
-        }
-    }
-}
-
 /// A box to write in at the foot of a conversation, a little wider than
 /// the text above it, with Return to send (respecting IME composition) and
 /// Shift+Return for a newline.
@@ -300,50 +276,8 @@ struct MessageComposer: View {
         (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
     }
 
-    /// Files and pictures dropped or pasted: each as an attachment.
-    private func take(_ providers: [NSItemProvider]) -> Bool {
-        guard let attachments else { return false }
-        var took = false
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                took = true
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    Task { @MainActor in
-                        do { attachments.wrappedValue.append(try Attachment.file(url)) } catch { refused?(describe(error)) }
-                    }
-                }
-            } else if provider.canLoadObject(ofClass: NSImage.self) {
-                took = true
-                _ = provider.loadObject(ofClass: NSImage.self) { image, _ in
-                    guard let image = image as? NSImage else { return }
-                    Task { @MainActor in
-                        if let a = Attachment.picture(image) { attachments.wrappedValue.append(a) }
-                    }
-                }
-            }
-        }
-        return took
-    }
-
-    private func takeFiles(_ urls: [URL]) {
-        guard let attachments else { return }
-        for url in urls {
-            do {
-                attachments.wrappedValue.append(try Attachment.file(url))
-            } catch {
-                refused?(describe(error))
-            }
-        }
-    }
-
-    private func takeImages(_ images: [NSImage]) {
-        guard let attachments else { return }
-        for image in images {
-            if let a = Attachment.picture(image) {
-                attachments.wrappedValue.append(a)
-            }
-        }
+    private var intake: AttachmentIntake? {
+        attachments.map { AttachmentIntake(attachments: $0, refused: refused) }
     }
 
     private func trySend() {
@@ -368,12 +302,12 @@ struct MessageComposer: View {
                 acceptsAttachments: attachments != nil,
                 autofocus: autofocus,
                 maximumHeight: maximumEditorHeight,
-                onCancel: onCancel,
+                onEscape: onCancel.map { cancel in { cancel(); return false } },
                 onNew: onNew,
                 onEmptyTab: onEmptyTab,
                 onSend: trySend,
-                onPasteFiles: takeFiles,
-                onPasteImages: takeImages
+                onPasteFiles: { intake?.takeFiles($0) },
+                onPasteImages: { intake?.takeImages($0) }
             )
             .frame(height: editorHeight)
             .overlay(alignment: .topLeading) {
@@ -423,7 +357,7 @@ struct MessageComposer: View {
         }
         .shadow(color: .black.opacity(0.07), radius: 14, y: 3)
         .onDrop(of: attachments == nil ? [] : [.fileURL, .image], isTargeted: nil) { providers in
-            take(providers)
+            intake?.take(providers) ?? false
         }
         .frame(maxWidth: Theme.composerWidth)
         .padding(.horizontal, Theme.Space.s)
@@ -435,7 +369,7 @@ struct MessageComposer: View {
 
 /// AppKit `NSTextView` backing `MessageComposer` so Return sends, Shift+Return
 /// inserts a newline, and IME marked text (`hasMarkedText()`) commits cleanly.
-private struct ComposerTextView: NSViewRepresentable {
+struct ComposerTextView: NSViewRepresentable {
     @Binding var text: String
     @Binding var height: CGFloat
     @Binding var isComposing: Bool
@@ -444,14 +378,32 @@ private struct ComposerTextView: NSViewRepresentable {
     let acceptsAttachments: Bool
     let autofocus: Bool
     let maximumHeight: CGFloat
-    let onCancel: (() -> Void)?
+    /// Esc (no input method composing); true gives the keyboard back to
+    /// where it was before the editor took it.
+    let onEscape: (() -> Bool)?
     let onNew: (() -> Void)?
     let onEmptyTab: (() -> Void)?
     let onSend: () -> Void
     let onPasteFiles: ([URL]) -> Void
     let onPasteImages: ([NSImage]) -> Void
+    var fontSize: CGFloat = 16
+    var minimumHeight: CGFloat = 24
+    /// Above and below the text, inside `minimumHeight`.
+    var verticalInset: CGFloat = 2
+    /// Which draft is shown: when it changes, the text is replaced and the
+    /// draft's own selection put back.
+    var identity: AnyHashable?
+    var selection: Binding<NSRange?>?
+    /// Bumped to take the keyboard.
+    var focusToken = 0
+    /// Tab with text; true when handled (an `@sec` completion).
+    var onTab: (() -> Bool)?
 
-    static let minHeight: CGFloat = 24
+    /// The height of `lines` lines of text at `fontSize`, with the insets.
+    static func height(lines: Int, fontSize: CGFloat, verticalInset: CGFloat) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: fontSize)
+        return ceil(NSLayoutManager().defaultLineHeight(for: font) * CGFloat(lines) + 2 * verticalInset)
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -469,16 +421,16 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
-        textView.font = NSFont.systemFont(ofSize: 16)
+        textView.font = NSFont.systemFont(ofSize: fontSize)
         textView.textColor = NSColor(Theme.onSurface)
         textView.insertionPointColor = NSColor(Theme.primary)
-        textView.textContainerInset = NSSize(width: 0, height: 2)
+        textView.textContainerInset = NSSize(width: 0, height: verticalInset)
         textView.textContainer?.lineFragmentPadding = 5
         textView.textContainer?.widthTracksTextView = true
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
-        textView.minSize = NSSize(width: 0, height: Self.minHeight)
+        textView.minSize = NSSize(width: 0, height: minimumHeight)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.setAccessibilityLabel(label)
         textView.setAccessibilityHelp(accessibilityHelp)
@@ -489,6 +441,9 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.onPasteImages = acceptsAttachments ? onPasteImages : nil
 
         scrollView.documentView = textView
+        context.coordinator.identity = identity
+        context.coordinator.focusToken = focusToken
+        if let range = selection?.wrappedValue { context.coordinator.restore(range, in: textView) }
         context.coordinator.recomputeHeight(for: textView)
         return scrollView
     }
@@ -503,18 +458,51 @@ private struct ComposerTextView: NSViewRepresentable {
         scrollView.hasVerticalScroller = height >= maximumHeight
         textView.onNew = onNew
 
-        // Never overwrite while an IME is composing marked text.
-        if !textView.hasMarkedText(), textView.string != text {
-            context.coordinator.isUpdatingFromSwiftUI = true
+        let coordinator = context.coordinator
+        if coordinator.identity != identity {
+            // Another draft: its text and its own cursor. Marked text belongs
+            // to the draft being left, and goes with it.
+            coordinator.identity = identity
+            coordinator.isUpdatingFromSwiftUI = true
+            if textView.hasMarkedText() { textView.unmarkText() }
             textView.string = text
-            context.coordinator.isUpdatingFromSwiftUI = false
-            context.coordinator.recomputeHeight(for: textView)
+            coordinator.restore(selection?.wrappedValue, in: textView)
+            coordinator.isUpdatingFromSwiftUI = false
+            coordinator.recomputeHeight(for: textView)
+        } else if !textView.hasMarkedText(), textView.string != text {
+            // Never overwrite while an IME is composing marked text.
+            coordinator.isUpdatingFromSwiftUI = true
+            textView.string = text
+            coordinator.isUpdatingFromSwiftUI = false
+            coordinator.recomputeHeight(for: textView)
+        }
+        if coordinator.focusToken != focusToken {
+            coordinator.focusToken = focusToken
+            DispatchQueue.main.async { textView.takeFocus() }
         }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextView
         var isUpdatingFromSwiftUI = false
+        var identity: AnyHashable?
+        var focusToken = 0
+
+        func restore(_ range: NSRange?, in textView: NSTextView) {
+            let length = (textView.string as NSString).length
+            let range = range.map { NSRange(location: min($0.location, length),
+                                            length: min($0.length, length - min($0.location, length))) }
+            textView.setSelectedRange(range ?? NSRange(location: length, length: 0))
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard !isUpdatingFromSwiftUI, let selection = parent.selection,
+                  let textView = notification.object as? NSTextView, !textView.hasMarkedText() else { return }
+            let range = textView.selectedRange()
+            if selection.wrappedValue != range {
+                DispatchQueue.main.async { selection.wrappedValue = range }
+            }
+        }
 
         init(parent: ComposerTextView) {
             self.parent = parent
@@ -535,13 +523,23 @@ private struct ComposerTextView: NSViewRepresentable {
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             let marked = textView.hasMarkedText()
                 || ((textView as? ComposerNSTextView)?.hadMarkedTextAtKeyDown ?? false)
-            if commandSelector == #selector(NSResponder.cancelOperation(_:)), let cancel = parent.onCancel, !marked {
-                cancel()
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)), let escape = parent.onEscape, !marked {
+                if escape() { (textView as? ComposerNSTextView)?.returnFocus() }
                 return true
             }
             if commandSelector == #selector(NSResponder.insertTab(_:)),
                let cycle = parent.onEmptyTab, textView.string.isEmpty, !marked {
                 cycle()
+                return true
+            }
+            // The bottom bar's: Tab accepts an `@sec` completion, else moves
+            // on in the window's key-view order, as ⇧Tab moves back.
+            if commandSelector == #selector(NSResponder.insertTab(_:)), let tab = parent.onTab, !marked {
+                if !tab() { textView.window?.selectNextKeyView(textView) }
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertBacktab(_:)), parent.onTab != nil, !marked {
+                textView.window?.selectPreviousKeyView(textView)
                 return true
             }
             guard commandSelector == #selector(NSResponder.insertNewline(_:))
@@ -569,7 +567,7 @@ private struct ComposerTextView: NSViewRepresentable {
             layoutManager.ensureLayout(for: textContainer)
             let used = layoutManager.usedRect(for: textContainer).height
             let inset = textView.textContainerInset.height * 2
-            let target = min(parent.maximumHeight, max(ComposerTextView.minHeight, ceil(used + inset)))
+            let target = min(parent.maximumHeight, max(parent.minimumHeight, ceil(used + inset)))
             if abs(parent.height - target) > 0.5 {
                 DispatchQueue.main.async {
                     self.parent.height = target
@@ -579,19 +577,43 @@ private struct ComposerTextView: NSViewRepresentable {
     }
 }
 
-private final class ComposerNSTextView: NSTextView {
+final class ComposerNSTextView: NSTextView {
     var hadMarkedTextAtKeyDown = false
     var autofocus = false
     var onNew: (() -> Void)?
     var onPasteFiles: (([URL]) -> Void)?
+    /// What had the keyboard before the editor was summoned: Esc gives it
+    /// back (a list's selection, the terminal).
+    private weak var previousResponder: NSResponder?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard autofocus, window != nil else { return }
         autofocus = false
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let window else { return }
-            window.makeFirstResponder(self)
+        DispatchQueue.main.async { [weak self] in self?.takeFocus() }
+    }
+
+    /// Take the keyboard, remembering where it was.
+    func takeFocus() {
+        guard let window else { return }
+        var responder = window.firstResponder
+        // A search field's editor: give it back to the field.
+        if let editor = responder as? NSTextView, editor.isFieldEditor {
+            responder = editor.delegate as? NSResponder
+        }
+        if responder !== self { previousResponder = responder }
+        window.makeFirstResponder(self)
+    }
+
+    /// Give the keyboard back to where it was (else to nothing).
+    func returnFocus() {
+        guard let window, window.firstResponder === self else { return }
+        let previous = previousResponder
+        previousResponder = nil
+        if let view = previous as? NSView, view.window === window, view.acceptsFirstResponder {
+            window.makeFirstResponder(view)
+        } else {
+            window.makeFirstResponder(nil)
         }
     }
 
@@ -631,9 +653,51 @@ private final class ComposerNSTextView: NSTextView {
     }
 }
 
+/// Files and pictures dropped, pasted or chosen: each as an attachment.
+struct AttachmentIntake {
+    let attachments: Binding<[Attachment]>
+    let refused: ((String) -> Void)?
+
+    func take(_ providers: [NSItemProvider]) -> Bool {
+        var took = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                took = true
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url else { return }
+                    Task { @MainActor in takeFiles([url]) }
+                }
+            } else if provider.canLoadObject(ofClass: NSImage.self) {
+                took = true
+                _ = provider.loadObject(ofClass: NSImage.self) { image, _ in
+                    guard let image = image as? NSImage else { return }
+                    Task { @MainActor in takeImages([image]) }
+                }
+            }
+        }
+        return took
+    }
+
+    func takeFiles(_ urls: [URL]) {
+        for url in urls {
+            do {
+                attachments.wrappedValue.append(try Attachment.file(url))
+            } catch {
+                refused?(describe(error))
+            }
+        }
+    }
+
+    func takeImages(_ images: [NSImage]) {
+        for image in images {
+            if let a = Attachment.picture(image) { attachments.wrappedValue.append(a) }
+        }
+    }
+}
+
 /// The composer's attachments: a small picture (or the file's icon) and
 /// its name, each removable.
-private struct AttachmentChips: View {
+struct AttachmentChips: View {
     @Binding var attachments: [Attachment]
 
     var body: some View {

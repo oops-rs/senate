@@ -157,6 +157,15 @@ private struct SessionPageContent: View {
         }
         .onAppear { follow(mode) }
         .onChange(of: mode) { _, next in follow(next) }
+        // The terminal alone is a browse page for the bottom editor: ⌘J
+        // summons it, Esc gives the keyboard back to the terminal.
+        .onChange(of: mode, initial: true) { _, next in
+            if next == .terminal {
+                store.input.terminalSession = session.sessionId
+            } else if store.input.terminalSession == session.sessionId {
+                store.input.terminalSession = nil
+            }
+        }
         .onChange(of: terminalAvailable) { _, available in
             if !available {
                 terminalActivated = false
@@ -165,10 +174,12 @@ private struct SessionPageContent: View {
         }
         .onDisappear {
             terminalController.terminate()
+            if store.input.terminalSession == session.sessionId { store.input.terminalSession = nil }
         }
     }
 
-    /// The conversation, what waits in it, and the composer.
+    /// The conversation and what waits in it; the window's bottom editor
+    /// says things to the session.
     private var conversation: some View {
         VStack(spacing: 0) {
             SessionConversation(
@@ -192,26 +203,6 @@ private struct SessionPageContent: View {
                     .padding(.horizontal, Theme.Space.l)
                     .padding(.bottom, Theme.Space.xs)
                     .frame(maxWidth: .infinity)
-            }
-            if session.committee != nil {
-                MessageComposer(
-                    text: Binding(
-                        get: { store.sessionDrafts[session.sessionId] ?? "" },
-                        set: { store.sessionDrafts[session.sessionId] = $0.isEmpty ? nil : $0 }
-                    ),
-                    label: L("session.say"),
-                    placeholder: L("session.say_placeholder", SessionPage.shortName(for: session)),
-                    hint: L("session.saying_as", store.state.person ?? "?", session.committee ?? ""),
-                    attachments: Binding(
-                        get: { store.sessionAttachments[session.sessionId] ?? [] },
-                        set: { store.sessionAttachments[session.sessionId] = $0.isEmpty ? nil : $0 }
-                    ),
-                    refused: { store.actionError = $0 },
-                    busy: store.isBusy("say:\(session.sessionId)"),
-                    online: store.state.online
-                ) {
-                    Task { await store.say(to: session) }
-                }
             }
         }
     }

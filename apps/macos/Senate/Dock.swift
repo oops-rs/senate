@@ -159,9 +159,9 @@ struct SenateCommands: Commands {
                 store.quickJumpShown.toggle()
             }
             .keyboardShortcut("k")
-            Button(L("secretary.overlay.toggle")) {
+            Button(LFallback("input.summon", "Ask Secretary (⌘J)")) {
                 store.showWindow()
-                store.toggleSecretaryOverlay()
+                store.summonSecretary()
             }
             .keyboardShortcut("j")
             Button(L("inspector.toggle")) { store.inspectorShown.toggle() }

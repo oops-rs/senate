@@ -30,10 +30,6 @@ private struct ConferenceRoomContent: View {
         return store.state.conferences.first { $0.id == id }
     }
 
-    private var isAdjourned: Bool {
-        summary?.state == "adjourned"
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             if let summary, !summary.seats.isEmpty {
@@ -74,27 +70,8 @@ private struct ConferenceRoomContent: View {
                     .padding(.top, Theme.Space.xl)
                 Spacer()
             }
-
-            if isAdjourned {
-                Text(verbatim: L("conference.adjourned_readonly"))
-                    .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.onSurfaceVariant)
-                    .padding(.vertical, Theme.Space.s)
-            } else if summary?.state == "in_session" {
-                MessageComposer(
-                    text: Binding(
-                        get: { store.conferenceDrafts[id] ?? "" },
-                        set: { store.conferenceDrafts[id] = $0.isEmpty ? nil : $0 }
-                    ),
-                    label: L("inbox.reply"),
-                    placeholder: L("conference.reply_placeholder"),
-                    hint: nil,
-                    busy: store.isBusy("conf:\(id)"),
-                    online: store.state.online
-                ) {
-                    Task { await store.sendConferenceMessage(id) }
-                }
-            }
+            // The window's bottom editor speaks here; adjourned, it says so
+            // and can still be switched to the Secretary.
         }
         .task(id: id) { await store.loadConference(id) }
         .toolbar { toolbar }

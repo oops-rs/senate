@@ -6,7 +6,7 @@ import SenateCore
 /// above the content but what it needs at its top right.
 struct MainWindow: View {
     @Bindable var store: CoreStore
-    @AppStorage(SecretaryOverlayState.livePeekKey) private var livePeek = false
+    @AppStorage(InputBar.livePeekKey) private var livePeek = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var closePeek = false
     @State private var arrivals: [CoreStore.Place: ContinuousClock.Instant] = [:]
@@ -49,9 +49,6 @@ struct MainWindow: View {
             }
             // Wide enough that nothing in it wraps into a tall column.
             .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .topLeading) {
-                SecretaryOverlay(store: store)
-            }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if store.state.online && store.state.unsafeIgnoreExecutionAuth {
                     UnsafeModeBanner {
@@ -85,13 +82,10 @@ struct MainWindow: View {
         }
         .background { Shortcuts(store: store) }
         .onChange(of: peekSnapshot) { old, new in
-            guard old?.online == true, new?.online == true, let old, store.secretaryOverlay.recentlyActive else { return }
+            guard old?.online == true, new?.online == true, let old, store.input.recentlyActive else { return }
             showArrivals(SidebarArrivals(previous: old.groups, visible: store.sidebarGroups))
         }
         .onChange(of: store.searchRequests) { keepSidebarOpen() }
-        .onChange(of: store.quickJumpShown) { _, shown in
-            if shown { store.secretaryOverlay.collapse() }
-        }
         .onChange(of: store.committeeFocusRequests) { keepSidebarOpen() }
         .onChange(of: livePeek) { if !livePeek { endPeek() } }
         .onChange(of: store.state.online) { if !store.state.online { endPeek() } }
@@ -166,6 +160,15 @@ struct MainWindow: View {
     @ViewBuilder private func framed(_ place: CoreStore.Place) -> some View {
         let content = page(place)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // The window's one editor, at the foot of the page shown: the
+            // expanded preview, the task capsules, the input bar, bottom-up;
+            // collapsed with no tasks, no height. Mounted by the top page
+            // only (one bar, one model): a page pushed on the stack is hosted
+            // over the whole column, so a bar outside the stack is hidden
+            // under every page but the root.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if store.place == place { UnifiedBottomBar(store: store) }
+            }
             .background(Theme.surface.ignoresSafeArea())
         // Inbox supplies its own visible title. Other pages provide a window name.
         switch (place, store.state.online && store.setupError == nil) {
@@ -327,8 +330,8 @@ private struct Shortcuts: View {
             if !store.showInDock {
                 Button(L("quickjump.title")) { store.quickJumpShown.toggle() }
                     .keyboardShortcut("k")
-                Button(L("secretary.overlay.toggle"), action: store.toggleSecretaryOverlay)
-                .keyboardShortcut("j")
+                Button(LFallback("input.summon", "Ask Secretary (⌘J)")) { store.summonSecretary() }
+                    .keyboardShortcut("j")
                 Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])
             }
@@ -336,6 +339,11 @@ private struct Shortcuts: View {
                 .keyboardShortcut(.upArrow, modifiers: [.command, .option])
             Button(L("sidebar.next_session")) { store.moveSidebarSession(1) }
                 .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+            // ⌥⌘1…9: the n-th task's preview, in the capsules' order.
+            ForEach(1..<10) { n in
+                Button(LFallback("input.preview_task", "Preview Task %lld", Int64(n))) { store.previewTask(at: n - 1) }
+                    .keyboardShortcut(KeyEquivalent(Character(String(n))), modifiers: [.command, .option])
+            }
         }
         .opacity(0)
         .frame(width: 0, height: 0)

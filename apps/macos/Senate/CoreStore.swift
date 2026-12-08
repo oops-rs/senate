@@ -133,8 +133,6 @@ final class CoreStore {
     /// The open conference room as last read, and a failure to read it.
     private(set) var conference: ConferenceDetailView?
     private(set) var conferenceError: String?
-    /// Unsent drafts for conference rooms, keyed by conference id.
-    var conferenceDrafts: [String: String] = [:]
     /// The open session's conversation, as read and followed.
     var timeline: SessionTimeline?
     /// Notes sent to a session from its composer, by session id, not yet
@@ -145,10 +143,6 @@ final class CoreStore {
     /// Sessions' conversations left for a page pushed above them, by
     /// session id: Back shows them as they were.
     @ObservationIgnored var parked: [String: SessionTimeline] = [:]
-    /// What the person is writing to each session, by session id.
-    var sessionDrafts: [String: String] = [:]
-    /// Files and pictures to send with it, by session id.
-    var sessionAttachments: [String: [Attachment]] = [:]
     /// Committees folded in the sidebar.
     var folded: Set<String> = [] {
         didSet { defaults.set(Array(folded), forKey: Self.foldedKey) }
@@ -191,15 +185,13 @@ final class CoreStore {
     private static let inspectorKey = "inspectorShown"
     /// The Quick Jump palette (⌘K) is open.
     var quickJumpShown = false
-    let secretaryOverlay = SecretaryOverlayState()
+    /// The window's one bottom editor: its target, every target's draft,
+    /// and the tasks it started.
+    let input: InputBar
     /// Asks the sidebar to open its search (the View menu's Find).
     var searchRequests = 0
     /// Asks the sidebar to focus the Committees list (⌘3).
     var committeeFocusRequests = 0
-    /// Reply drafts by thread key. They outlive the app.
-    var drafts: [String: String] = [:] {
-        didSet { defaults.set(drafts, forKey: Self.draftsKey) }
-    }
     /// Keys of rows with an action in flight.
     private(set) var busy: Set<String> = []
 
@@ -226,7 +218,6 @@ final class CoreStore {
     /// The conversation page: one web view, kept, for sessions and threads.
     @ObservationIgnored lazy var page = ConversationPage(store: self)
     @ObservationIgnored private let defaults: UserDefaults
-    private static let draftsKey = "drafts"
 
     init(
         makeCore: @escaping MakeCore = CoreStore.realCore,
@@ -238,7 +229,7 @@ final class CoreStore {
         self.scenes = scenes ?? CoreStore.defaultScenes()
         threads = ThreadsModel(defaults: defaults)
         self.defaults = defaults
-        drafts = defaults.dictionary(forKey: Self.draftsKey) as? [String: String] ?? [:]
+        input = InputBar(defaults: defaults)
         showInactive = defaults.bool(forKey: Self.showInactiveKey)
         showArchived = defaults.bool(forKey: Self.showArchivedKey)
         showInDock = Dock.showsInDock(defaults)
@@ -320,7 +311,7 @@ final class CoreStore {
     /// Start over with another Senate home (Settings): the old core and its
     /// connection go, a new one connects.
     func restart() {
-        secretaryOverlay.reset()
+        input.reset()
         events?.cancel()
         events = nil
         // Scene pages hold the old Senate's grants and storage: closed.
@@ -424,7 +415,6 @@ final class CoreStore {
     /// Open an item that is not a thread where it is answered.
     /// Choose from the sidebar: a new root, nothing above it.
     func select(_ p: Place) {
-        if p == .secretary { secretaryOverlay.collapse() }
         navigating = true
         defer { navigating = false }
         root = p
@@ -494,7 +484,10 @@ final class CoreStore {
             if conference?.summary.id != id { conference = nil }
             Task { await loadConference(id) }
         }
-        if old != place { syncTimeline() }
+        if old != place {
+            input.pageChanged()
+            syncTimeline()
+        }
     }
 
     /// The open thread, while it is in the inbox.
@@ -716,8 +709,6 @@ final class CoreStore {
     private(set) var secretaryStarting = false
     /// Why it could not be started, in the daemon's words.
     private(set) var secretaryError: String?
-    /// What the person writes to it before it runs.
-    var secretaryDraft = ""
     @ObservationIgnored private var secretarySeat = ""
 
     /// Its session on this machine, when it has one.
@@ -750,7 +741,8 @@ final class CoreStore {
     /// not run (the daemon's ensure, as the person), wait for its session to
     /// be seated here, then say it as the composer does.
     func askSecretary() async {
-        let body = secretaryDraft
+        let key = draftKey(.secretaryIntro)
+        let body = input.draft(key).text
         guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             actionError = L("error.empty_reply")
             return
@@ -782,7 +774,7 @@ final class CoreStore {
         if await run("say:\(line.sessionId)", { core in
             try await core.say(sessionId: line.sessionId, body: body)
         }) {
-            secretaryDraft = ""
+            input.clearSent(key, text: body)
         }
     }
 
@@ -981,10 +973,20 @@ final class CoreStore {
     }
 
     func sendReply(_ thread: InboxThread) async {
-        let body = drafts[thread.key] ?? ""
-        if await reply(committee: thread.committee, root: thread.root, body: body, key: thread.key) {
-            drafts[thread.key] = nil
-            await loadThread(thread)
+        await sendReply(committee: thread.committee, root: thread.root)
+    }
+
+    /// Reply in a thread with what is written to it.
+    func sendReply(committee: String, root: UInt64) async {
+        let key = draftKey(.thread(committee: committee, root: root))
+        let body = input.draft(key).text
+        if await reply(committee: committee, root: root, body: body, key: "\(committee):\(root)") {
+            input.clearSent(key, text: body)
+            if let row = row("\(committee):\(root)") {
+                await loadThread(row)
+            } else {
+                await loadThread(committee: committee, root: root)
+            }
         }
     }
 
@@ -1063,7 +1065,8 @@ final class CoreStore {
     }
 
     func sendConferenceMessage(_ id: String) async {
-        let body = conferenceDrafts[id] ?? ""
+        let key = draftKey(.conference(id))
+        let body = input.draft(key).text
         guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             actionError = L("error.empty_reply")
             return
@@ -1073,7 +1076,7 @@ final class CoreStore {
             updated = try await core.postConferenceMessage(id: id, body: body)
         }
         if ok {
-            conferenceDrafts[id] = nil
+            input.clearSent(key, text: body)
             if let updated { conference = updated }
         }
     }
@@ -1122,18 +1125,16 @@ final class CoreStore {
     /// Say what the person wrote to a session's senator, as them: a note in
     /// its committee's log, delivered to the session.
     func say(to session: SessionLine) async {
-        let id = session.sessionId
-        let text = sessionDrafts[id] ?? ""
-        let files = sessionAttachments[id] ?? []
+        let key = draftKey(.session(session.sessionId))
+        let draft = input.draft(key)
+        let text = draft.text
+        let files = draft.attachments
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty else {
             actionError = L("error.empty_reply")
             return
         }
         if await sendSessionNote(to: session, text: text, files: files) {
-            if sessionDrafts[id] == text { sessionDrafts[id] = nil }
-            let sentIds = Set(files.map(\.id))
-            sessionAttachments[id]?.removeAll { sentIds.contains($0.id) }
-            if sessionAttachments[id]?.isEmpty == true { sessionAttachments[id] = nil }
+            input.clearSent(key, text: text, attachments: files)
         }
     }
 
