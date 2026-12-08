@@ -435,13 +435,14 @@ impl Model {
             .map(|s| {
                 s.committees
                     .iter()
+                    .filter(|c| !senate_core::is_conference_stream(&c.committee))
                     .map(|c| (c.agent.clone(), c.committee.clone()))
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    /// Committees of the primary Senate the daemon holds a stream for.
+    /// Regular committees of the primary Senate the daemon holds a stream for.
     pub fn committees(&self) -> Vec<CommitteeId> {
         let set: BTreeSet<_> = self.targets().into_iter().map(|(_, c)| c).collect();
         set.into_iter().collect()
@@ -1113,6 +1114,22 @@ mod tests {
         assert_eq!(m.committees(), vec![committee("a"), committee("b")]);
         m.apply(WatchEvent::Status(Box::new(status(&[("claude", "a")]))));
         assert_eq!(m.pending_threads(), 2, "the other streams are gone");
+    }
+
+    #[test]
+    fn conference_streams_are_excluded_from_committee_inboxes_and_navigation() {
+        let mut m = Model::default();
+        m.connected();
+        m.apply(WatchEvent::Status(Box::new(status(&[
+            ("claude", "project"),
+            ("claude", "conf-closed"),
+            ("codex", "conf-open"),
+        ]))));
+        assert_eq!(m.targets(), vec![(path("claude"), committee("project"))]);
+        assert_eq!(m.committees(), vec![committee("project")]);
+        let state = crate::state::AppState::from_model(&m, chrono::Utc::now());
+        assert_eq!(state.senates[0].committees.len(), 1);
+        assert_eq!(state.senates[0].committees[0].committee, "project");
     }
 
     #[test]

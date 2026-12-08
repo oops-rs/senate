@@ -3016,6 +3016,24 @@ impl Store {
 
     // ---- queue -----------------------------------------------------------
 
+    /// Retire undelivered room history, including items held for a hook.
+    /// Keep the closing report at `end` eligible for delivery.
+    pub(crate) fn cancel_conference_history(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+        end: Seq,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "UPDATE queue SET status = 'cancelled', recovering = 0, redelivered = 0,
+                via = 'conference_adjourned'
+             WHERE agent = ?1 AND committee = ?2 AND seq < ?3
+                AND (status IN ('pending', 'queued') OR (status = 'inflight' AND recovering = 1))",
+            params![agent_text(agent), committee.as_str(), seq_sql(end)],
+        )?;
+        Ok(())
+    }
+
     fn items(
         &self,
         filter: &str,

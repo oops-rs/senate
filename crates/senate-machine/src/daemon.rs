@@ -130,6 +130,7 @@ use crate::local;
 use anyhow::{Context, bail, ensure};
 use senate_core::alias::{AliasMatch, AliasName};
 use senate_core::api::{self, Heartbeat};
+use senate_core::conference::ConferenceSubscription;
 use senate_core::continuity::{DECISIONS_FILE, OPEN_FILE, PROGRESS_FILE};
 use senate_core::{
     Address, BranchNaming, Brief, CheckpointFiles, CheckpointPayload, CheckpointTrigger,
@@ -570,8 +571,7 @@ pub(crate) struct Shared {
     pub(crate) ladder: Ladder,
     pub(crate) timing: Timing,
     streams: Mutex<BTreeMap<Seat, CommitteeWorker>>,
-    conference_subscriptions:
-        Mutex<BTreeMap<Seat, Vec<senate_core::conference::ConferenceSubscription>>>,
+    conference_subscriptions: Mutex<BTreeMap<Seat, Vec<ConferenceSubscription>>>,
     activity: activity::ActivityHub,
     /// Wakes the batcher.
     pub(crate) work: Notify,
@@ -1867,15 +1867,52 @@ impl Shared {
         Ok(set)
     }
 
-    pub(crate) fn set_conference_subscriptions(
+    pub(crate) async fn set_conference_subscriptions(
         &self,
         agent: &SenatorName,
         committee: &CommitteeId,
-        subscriptions: Vec<senate_core::conference::ConferenceSubscription>,
-    ) {
-        lock(&self.conference_subscriptions)
-            .insert((agent.clone(), committee.clone()), subscriptions);
+        subscriptions: Vec<ConferenceSubscription>,
+        generation: u64,
+    ) -> Result<(), Intake> {
+        let _generation = self.intake_guard(generation).await?;
+        let mut rooms = lock(&self.conference_subscriptions);
+        for room in &subscriptions {
+            if let Some(end) = room.end {
+                self.store
+                    .cancel_conference_history(agent, &room.id.as_committee_id(), end)?;
+            }
+        }
+        rooms.insert((agent.clone(), committee.clone()), subscriptions);
+        self.work.notify_one();
         self.committees_changed.notify_one();
+        Ok(())
+    }
+
+    /// A room can be announced on more than one of an agent's committee
+    /// streams. A closed boundary wins over an announcement still in transit.
+    /// `None` means no subscription has arrived, `Some(None)` an open room.
+    fn conference_replay_end(
+        rooms: &BTreeMap<Seat, Vec<ConferenceSubscription>>,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+    ) -> Option<Option<Seq>> {
+        rooms
+            .iter()
+            .filter(|((subscriber, _), _)| subscriber == agent)
+            .flat_map(|(_, subscriptions)| subscriptions)
+            .filter(|room| room.id.as_str() == committee.as_str())
+            .map(|room| room.end)
+            .max()
+    }
+
+    fn can_deliver_conference_item(&self, item: &QueueItem) -> bool {
+        !senate_core::is_conference_stream(&item.event.committee)
+            || Self::conference_replay_end(
+                &lock(&self.conference_subscriptions),
+                &item.agent,
+                &item.event.committee,
+            )
+            .is_some_and(|end| end.is_none_or(|end| item.event.seq == end))
     }
 
     fn reconcile(self: &Arc<Self>) {

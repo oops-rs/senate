@@ -463,7 +463,9 @@ impl Shared {
     async fn check_deliveries_once(&self, sessions: &[Session]) -> anyhow::Result<Option<Instant>> {
         let mut by_session: BTreeMap<String, Vec<Tracked>> = BTreeMap::new();
         for row in self.store.unseen(FOLLOWED)? {
-            if let Some(session) = row.item.session_id.clone() {
+            if let Some(session) = row.item.session_id.clone()
+                && self.can_deliver_conference_item(&row.item)
+            {
                 by_session.entry(session).or_default().push(row);
             }
         }

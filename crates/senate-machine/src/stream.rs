@@ -340,7 +340,14 @@ async fn consume(
         }
         if message.event == api::SSE_CONFERENCES && !conference {
             match serde_json::from_str(&message.data) {
-                Ok(rooms) => shared.set_conference_subscriptions(agent, committee, rooms),
+                Ok(rooms) => {
+                    if let Err(e) = shared
+                        .set_conference_subscriptions(agent, committee, rooms, generation)
+                        .await
+                    {
+                        return ended(e);
+                    }
+                }
                 Err(error) => tracing::warn!(%error, "invalid conference subscriptions"),
             }
             continue;

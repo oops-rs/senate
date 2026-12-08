@@ -848,6 +848,7 @@ impl Shared {
                 items.push(item);
             }
         }
+        items.retain(|item| self.can_deliver_conference_item(item));
         items.sort_by_key(QueueItem::key);
         items.dedup_by_key(|i| i.key());
         Ok(items)

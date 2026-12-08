@@ -880,6 +880,7 @@ fn senate_info(s: &StatusReply, primary: bool, locale: Locale, now: DateTime<Utc
         committees: s
             .committees
             .iter()
+            .filter(|c| !senate_core::is_conference_stream(&c.committee))
             .map(|c| CommitteeLine {
                 agent: c.agent.to_string(),
                 committee: c.committee.to_string(),

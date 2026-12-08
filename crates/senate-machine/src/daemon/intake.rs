@@ -223,6 +223,7 @@ impl Shared {
         match self.store.reset_for_epoch(server, new) {
             Ok(summary) => {
                 lock(&self.escalations).clear();
+                lock(&self.conference_subscriptions).clear();
                 *generation += 1;
                 self.resyncs.send_replace(*generation);
                 for p in lock(&self.pushes).values_mut() {
@@ -557,6 +558,12 @@ impl Shared {
         dirty: &Notify,
     ) -> Result<(), Intake> {
         if senate_core::is_conference_stream(&event.committee) {
+            let state = event.meta.get(meta::CONFERENCE_STATE);
+            let adjourned = state.and_then(|v| v.as_str()) == Some("adjourned");
+            if adjourned {
+                self.store
+                    .cancel_conference_history(agent, &event.committee, event.seq)?;
+            }
             let delegate = adjourned_delegate(event, agent);
             let stopped = if delegate {
                 self.stop_conference_delegate(agent, event)
@@ -572,26 +579,30 @@ impl Shared {
             let recipient = Address::senator(agent);
             // Older posts did not store the floor decision. Only historical
             // lifecycle notes have reliable delivery targets.
-            let directed = !stopped
-                && event.from != recipient
-                && if event.meta.contains_key(meta::CONFERENCE_STATE) {
-                    event.to.contains(&recipient)
-                } else {
-                    conference_target(event, agent)
-                };
-            if self.store.ingest(agent, event, directed, None)?.is_some() {
+            let (directed, ingested) = {
+                // Serialize the decision and queue write with subscription updates.
+                let rooms = lock(&self.conference_subscriptions);
+                let current = Self::conference_replay_end(&rooms, agent, &event.committee)
+                    .flatten()
+                    .is_none_or(|end| event.seq == end);
+                let directed = current
+                    && !stopped
+                    && event.from != recipient
+                    && if state.is_some() {
+                        event.to.contains(&recipient)
+                    } else {
+                        conference_target(event, agent)
+                    };
+                (directed, self.store.ingest(agent, event, directed, None)?)
+            };
+            if ingested.is_some() {
                 if directed {
                     self.work.notify_one();
                 }
-                if event
-                    .meta
-                    .get(meta::CONFERENCE_STATE)
-                    .and_then(|v| v.as_str())
-                    == Some("adjourned")
-                {
+                if adjourned {
                     self.committees_changed.notify_one();
                 }
-                if event.meta.contains_key(meta::CONFERENCE_STATE) {
+                if state.is_some() {
                     self.publish(WatchEvent::ConferencesChanged);
                 }
             }
@@ -1231,8 +1242,312 @@ impl Shared {
 }
 
 #[cfg(test)]
-mod secretary_tests {
+mod tests {
     use super::*;
+    use crate::session::CommitteeSource;
+    use futures::FutureExt as _;
+
+    fn conference_fixture(home: &Path) -> Arc<Shared> {
+        let codex = CodexAppServerAdapter {
+            transport: CodexConfig::default().transport().unwrap(),
+            routes: Default::default(),
+            lookup: None,
+            timeout: CODEX_PUSH_TIMEOUT,
+        };
+        let timing = Timing::default();
+        let (watch, _) = broadcast::channel(WATCH_CAPACITY);
+        let relay = Arc::new(Relay::new(
+            codex.transport.clone(),
+            (timing.backoff_base, timing.backoff_max),
+            watch.clone(),
+        ));
+        let local: client::LocalTransport = Arc::new(|request| {
+            async move {
+                let body = match request.url().path() {
+                    "/v1/committees/project/chair" => r#"{"committee":"project"}"#,
+                    "/v1/committee-aliases" => "{}",
+                    path => panic!("unexpected request: {path}"),
+                };
+                Ok(axum::http::Response::new(body).into())
+            }
+            .boxed()
+        });
+        Shared::open(
+            BridgeConfig::new("http://fixture.invalid", "", "alice".parse().unwrap()),
+            &home.join("state.db"),
+            0,
+            &Common {
+                scope_fixture: false,
+                local: Some(local),
+                owned_codex_backends: false,
+                #[cfg(target_os = "macos")]
+                protected_hosting: false,
+                observe: None,
+                host_binary: PathBuf::new(),
+                timing,
+                codex,
+                relay,
+                watch,
+                notifications: None,
+                companion_config: CompanionConfig::default(),
+                home: home.to_path_buf(),
+                codex_sessions: Default::default(),
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    fn conference_session(
+        home: &Path,
+        agent: &SenatorName,
+        project: &CommitteeId,
+    ) -> SessionUpsert {
+        SessionUpsert {
+            session_id: "conference-session".into(),
+            cwd: home.to_path_buf(),
+            git_root: None,
+            branch: None,
+            inferred_committee: Some((project.clone(), CommitteeSource::Join)),
+            socket: None,
+            token: None,
+            claude_pid: None,
+            transcript_path: None,
+            ancestor_pids: vec![],
+            runtime: Runtime::Claude,
+            agent: agent.clone(),
+            agent_source: AgentSource::Session,
+        }
+    }
+
+    struct ConferencePushes(Mutex<Vec<Vec<Event>>>);
+
+    #[async_trait::async_trait]
+    impl crate::delivery::DeliveryAdapter for ConferencePushes {
+        fn name(&self) -> &'static str {
+            "conference-push-fixture"
+        }
+
+        fn can_push(&self, _: &Session) -> bool {
+            true
+        }
+
+        async fn deliver(&self, _: &Session, batch: &Batch) -> DeliveryOutcome {
+            lock(&self.0).push(batch.events.clone());
+            DeliveryOutcome::Injected
+        }
+    }
+
+    #[tokio::test]
+    async fn conference_delivery_waits_for_subscriptions_and_skips_closed_history()
+    -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut shared = conference_fixture(home.path());
+        let pushes = Arc::new(ConferencePushes(Mutex::new(Vec::new())));
+        Arc::get_mut(&mut shared).unwrap().ladder = Ladder::new(vec![pushes.clone()]);
+        let agent = "reviewer".parse().unwrap();
+        let project = "project".parse().unwrap();
+        let closed: senate_core::ConferenceId = "conf-closed".parse().unwrap();
+        let open: senate_core::ConferenceId = "conf-open".parse().unwrap();
+        let session =
+            shared
+                .store
+                .upsert_session(&conference_session(home.path(), &agent, &project))?;
+        let lifecycle = |room: &senate_core::ConferenceId, seq, state: &str| {
+            NewEvent::new(room.as_committee_id(), Kind::Note, Address::Speaker, state)
+                .to(Address::senator(&agent))
+                .with_meta(meta::CONFERENCE_STATE, serde_json::json!(state))
+                .into_event(Seq(seq), chrono::Utc::now())
+        };
+        let committee = closed.as_committee_id();
+        shared
+            .store
+            .seed_cursor(&agent, &committee, Seq::ZERO, Seq::ZERO)?;
+        for seq in [1, 2, 3] {
+            shared
+                .store
+                .ingest(&agent, &lifecycle(&closed, seq, "in_session"), true, None)?;
+        }
+        let held = (agent.clone(), committee.clone(), Seq(2));
+        shared
+            .store
+            .hold_pending_for_hooks(&[held], &session.session_id, session.incarnation)?;
+        let interrupted = (agent.clone(), committee.clone(), Seq(3));
+        shared
+            .store
+            .claim_inflight(&[interrupted], &session.session_id, session.incarnation)?;
+        shared.delivery_pass().await?;
+        assert!(lock(&pushes.0).is_empty());
+        shared.store.begin_delivery_recovery()?;
+
+        shared
+            .set_conference_subscriptions(
+                &agent,
+                &project,
+                vec![
+                    ConferenceSubscription {
+                        id: closed.clone(),
+                        end: Some(Seq(5)),
+                    },
+                    ConferenceSubscription {
+                        id: open.clone(),
+                        end: None,
+                    },
+                ],
+                0,
+            )
+            .await
+            .map_err(intake_error)?;
+        assert!(shared.store.undelivered()?.is_empty());
+        let dirty = Notify::new();
+        let historic = lifecycle(&closed, 4, "in_session");
+        shared
+            .ingest_one(&agent, &historic, &dirty)
+            .await
+            .map_err(intake_error)?;
+        assert_eq!(shared.store.delivered_cursor(&agent, &committee)?, Seq(4));
+        assert!(shared.store.item(&agent, &committee, Seq(4))?.is_none());
+
+        let active = lifecycle(&open, 1, "in_session");
+        shared
+            .store
+            .seed_cursor(&agent, &active.committee, Seq::ZERO, Seq::ZERO)?;
+        shared
+            .ingest_one(&agent, &active, &dirty)
+            .await
+            .map_err(intake_error)?;
+        let mut watch = shared.watch.subscribe();
+        assert!(
+            shared
+                .committees_changed
+                .notified()
+                .now_or_never()
+                .is_some()
+        );
+        let report = lifecycle(&closed, 5, "adjourned");
+        shared
+            .ingest_one(&agent, &report, &dirty)
+            .await
+            .map_err(intake_error)?;
+        assert!(
+            shared
+                .committees_changed
+                .notified()
+                .now_or_never()
+                .is_some()
+        );
+        assert!(matches!(watch.try_recv()?, WatchEvent::ConferencesChanged));
+        shared.delivery_pass().await?;
+        assert_eq!(*lock(&pushes.0), vec![vec![report, active]]);
+
+        // A live closing note can arrive before the subscription update.
+        let waiting = lifecycle(&open, 2, "in_session");
+        for event in [&waiting, &lifecycle(&open, 3, "adjourned")] {
+            shared
+                .ingest_one(&agent, event, &dirty)
+                .await
+                .map_err(intake_error)?;
+        }
+        assert_eq!(
+            shared
+                .store
+                .item(&agent, &waiting.committee, waiting.seq)?
+                .unwrap()
+                .status,
+            ItemStatus::Cancelled,
+        );
+        Ok(())
+    }
+
+    fn intake_error(error: Intake) -> anyhow::Error {
+        match error {
+            Intake::Resync(reason) => anyhow::anyhow!("unexpected resync: {reason}"),
+            Intake::Failed(error) => error,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_conference_replay_still_stops_its_hosted_delegate() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        // Leave room for the host ID within the Unix socket path limit.
+        let home = tempfile::Builder::new().prefix("sc").tempdir_in("/tmp")?;
+        let shared = conference_fixture(home.path());
+        let agent = "delegate".parse().unwrap();
+        let project = "project".parse().unwrap();
+        let id = senate_core::ConferenceId::fresh();
+        let committee = id.as_committee_id();
+        let host_id = EventId::new();
+        let host_dir = crate::host::directory(&Paths::new(home.path()), &host_id);
+        std::fs::create_dir_all(&host_dir)?;
+        let owner = std::fs::File::create(host_dir.join("owner"))?;
+        owner.lock()?;
+        let listener = crate::local::Listener::bind(host_dir.join("ctl"))?;
+        shared.store.register_hosted_session(
+            &conference_session(home.path(), &agent, &project),
+            &host_id,
+            &project,
+            None,
+            &crate::ipc::HostedModel::default(),
+            false,
+            Default::default(),
+        )?;
+        shared
+            .store
+            .seed_cursor(&agent, &committee, Seq::ZERO, Seq::ZERO)?;
+        shared
+            .set_conference_subscriptions(
+                &agent,
+                &project,
+                vec![ConferenceSubscription {
+                    id: id.clone(),
+                    end: Some(Seq(1)),
+                }],
+                0,
+            )
+            .await
+            .map_err(intake_error)?;
+        let report = NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, "Adjourned")
+            .to(Address::senator(&agent))
+            .with_meta(meta::CONFERENCE_STATE, serde_json::json!("adjourned"))
+            .with_meta(
+                meta::CONFERENCE_REPORT,
+                serde_json::json!({
+                    "conference_id": id,
+                    "topic": "Review",
+                    "convener": "senator::chair",
+                    "report": {"summary": "Done"},
+                    "ephemeral_delegates": [Address::senator(&agent)],
+                }),
+            )
+            .into_event(Seq(1), chrono::Utc::now());
+        let host = async {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await?;
+            let request: serde_json::Value = serde_json::from_str(&line)?;
+            assert_eq!(request["force"], true);
+            // The host control protocol uses 1 for both acceptance and completion.
+            stream.get_mut().write_all(&[1, 1]).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let dirty = Notify::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(host, async {
+                shared
+                    .ingest_one(&agent, &report, &dirty)
+                    .await
+                    .map_err(intake_error)
+            })
+        })
+        .await??;
+        assert!(shared.store.stopped_on_purpose(&agent)?);
+        assert_eq!(shared.store.delivered_cursor(&agent, &committee)?, Seq(1));
+        assert!(shared.store.undelivered()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn only_a_canonical_adjournment_names_a_delegate_for_cleanup() {

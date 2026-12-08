@@ -239,7 +239,7 @@ impl Shared {
         }
         let keys: Vec<ItemKey> = items
             .iter()
-            .filter(|i| &i.agent == agent)
+            .filter(|i| &i.agent == agent && self.can_deliver_conference_item(i))
             .map(QueueItem::key)
             .collect();
         if !self.can_push(session)? {
