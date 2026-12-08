@@ -1,8 +1,8 @@
 //! Seat positions, deadline reminders, and replayable adjournment publication.
 use chrono::{DateTime, Utc};
 use senate_core::conference::{
-    ConferenceId, ConferenceState, ConferenceSummary, DecisionOptions, SeatStatus, Signoff,
-    SignoffRequest, SignoffRow, Stance,
+    AdjournConferenceRequest, ConferenceId, ConferenceState, ConferenceSummary, DecisionOptions,
+    InvitedSeat, MAX_REPORT_DECISIONS, SeatStatus, Signoff, SignoffRequest, SignoffRow, Stance,
 };
 use senate_core::{Address, Hub, Kind, Locale, Name, NewEvent, Roster, SenatorName, meta};
 use serde_json::json;
@@ -11,16 +11,21 @@ use super::{ConferenceError, ConferenceRecord, ServerHub};
 
 impl ConferenceRecord {
     pub(super) fn ledger_at(&self, now: DateTime<Utc>) -> Vec<SignoffRow> {
-        let overdue =
-            self.state != ConferenceState::Adjourned && self.deadline.is_some_and(|due| due <= now);
         self.seats
             .iter()
             .map(|seat| SignoffRow {
                 target: seat.target.clone(),
                 current: seat.signoffs.last().cloned(),
-                overdue: overdue && seat.signoffs.is_empty(),
+                overdue: seat.signoffs.is_empty() && self.seat_missed_deadline(seat, now),
             })
             .collect()
+    }
+
+    pub(super) fn seat_missed_deadline(&self, seat: &InvitedSeat, now: DateTime<Utc>) -> bool {
+        self.state != ConferenceState::Adjourned
+            && self.deadline.is_some_and(|due| {
+                due <= now && seat.signoffs.first().is_none_or(|s| s.updated_at >= due)
+            })
     }
 
     pub(super) fn decision_record(
@@ -198,6 +203,9 @@ impl ServerHub {
             )
         })?;
         if record.state == ConferenceState::Adjourned {
+            if !record.publications.is_empty() {
+                return self.publish_adjournment(&mut record).await;
+            }
             return Err(ConferenceError::Conflict(
                 self.locale()
                     .pick("会议已休会", "conference is adjourned")
@@ -255,7 +263,53 @@ impl ServerHub {
                 .with_meta(meta::CONFERENCE_STATE, json!(record.state)),
         )
         .await?;
-        Ok(record.summary())
+        self.maybe_auto_adjourn(&mut record, &roster).await
+    }
+
+    pub(super) async fn maybe_auto_adjourn(
+        &self,
+        record: &mut ConferenceRecord,
+        roster: &Roster,
+    ) -> Result<ConferenceSummary, ConferenceError> {
+        let now = Utc::now();
+        if record.state != ConferenceState::InSession
+            || record.seats.is_empty()
+            || !record.seats.iter().all(|seat| {
+                !record.seat_missed_deadline(seat, now)
+                    && matches!(&seat.status, SeatStatus::Seated { participant, .. }
+                        if seat.signoffs.last().is_some_and(|s| s.stance == Stance::Approve && &s.by == participant))
+            })
+        {
+            return Ok(record.summary());
+        }
+
+        let topic = &record.topic;
+        let summary = self.locale().pick(
+            format!("所有获邀席位一致批准：{topic}"),
+            format!("Unanimously approved by all invited seats: {topic}"),
+        );
+        let decisions = record
+            .seats
+            .iter()
+            .filter_map(|seat| {
+                let note = seat.signoffs.last()?.note.as_ref()?;
+                Some(format!("{}: {note}", seat.target))
+            })
+            .take(MAX_REPORT_DECISIONS)
+            .collect();
+        let request = AdjournConferenceRequest {
+            decision: DecisionOptions {
+                record_decision: record.origin.is_some(),
+                decision_summary: None,
+            },
+            summary,
+            decisions,
+            action_items: vec![],
+            from: None,
+        };
+        let convener = record.convener.clone();
+        self.close_conference(record, &convener, request, roster)
+            .await
     }
 
     pub(crate) async fn escalate_conference(

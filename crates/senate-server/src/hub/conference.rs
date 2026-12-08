@@ -11,7 +11,7 @@ use senate_core::conference::{
     ConferenceList, ConferenceReport, ConferenceReportPayload, ConferenceRsvpAction,
     ConferenceState, ConferenceSubscription, ConferenceSummary, CreateConferenceRequest,
     FloorState, InvitedSeat, LinkedThread, MAX_TOPIC_CHARS, PUSH_TARGETS,
-    PostConferenceEventRequest, PostConferenceEventResponse, SeatStatus,
+    PostConferenceEventRequest, PostConferenceEventResponse, SeatStatus, Stance,
 };
 use senate_core::mention::Mention;
 use senate_core::{
@@ -48,6 +48,8 @@ impl From<HubError> for ConferenceError {
 struct ConferenceRecord {
     id: ConferenceId,
     topic: String,
+    #[serde(default)]
+    profile: Option<String>,
     convener: Address,
     state: ConferenceState,
     seats: Vec<InvitedSeat>,
@@ -93,11 +95,22 @@ impl ConferenceRecord {
     }
 
     fn summary(&self) -> ConferenceSummary {
+        let now = Utc::now();
+        let needs_attention = self.state != ConferenceState::Adjourned
+            && self.seats.iter().any(|seat| {
+                self.seat_missed_deadline(seat, now)
+                    || seat
+                        .signoffs
+                        .last()
+                        .is_some_and(|s| s.stance == Stance::Concern)
+            });
         ConferenceSummary {
+            profile: self.profile.clone(),
+            needs_attention,
             decision_record: self.decision_record.clone(),
             origin: self.origin.clone(),
             deadline: self.deadline,
-            signoffs: self.ledger_at(Utc::now()),
+            signoffs: self.ledger_at(now),
             id: self.id.clone(),
             topic: self.topic.clone(),
             convener: self.convener.clone(),
@@ -408,6 +421,7 @@ impl ServerHub {
         target: &Locator,
     ) -> Result<(), ConferenceError> {
         let payload = ConferenceInvitePayload {
+            profile: record.profile.clone(),
             conference_id: record.id.clone(),
             topic: record.topic.clone(),
             convener: record.convener.clone(),
@@ -613,6 +627,7 @@ impl ServerHub {
             )));
         }
         let mut record = ConferenceRecord {
+            profile: request.profile.filter(|profile| !profile.trim().is_empty()),
             deadline,
             origin: request.review.origin,
             publications: vec![],
@@ -779,11 +794,6 @@ impl ServerHub {
     ) -> Result<ConferenceSummary, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
         let mut record = self.load_conference(id).await?;
-        if record.state == ConferenceState::Adjourned {
-            return Err(ConferenceError::Conflict(format!(
-                "conference {id} is already adjourned"
-            )));
-        }
         let _ = self.refresh_absent_seats(&mut record).await?;
         let roster = self.roster_now();
 
@@ -810,6 +820,15 @@ impl ServerHub {
                 "{person} does not hold an invited seat matching this RSVP on conference {id}"
             )));
         };
+
+        if record.state == ConferenceState::Adjourned {
+            if !record.publications.is_empty() {
+                return self.publish_adjournment(&mut record).await;
+            }
+            return Err(ConferenceError::Conflict(format!(
+                "conference {id} is already adjourned"
+            )));
+        }
 
         let previous = record.seats[idx].status.clone();
         let seat_target = record.seats[idx].target.clone();
@@ -956,7 +975,7 @@ impl ServerHub {
                 .await?;
         }
 
-        Ok(record.summary())
+        self.maybe_auto_adjourn(&mut record, &roster).await
     }
 
     pub(crate) async fn start_conference(
@@ -974,12 +993,15 @@ impl ServerHub {
             )));
         }
         if record.state == ConferenceState::Adjourned {
+            if !record.publications.is_empty() {
+                return self.publish_adjournment(&mut record).await;
+            }
             return Err(ConferenceError::Conflict(format!(
                 "conference {id} is already adjourned"
             )));
         }
         if record.state == ConferenceState::InSession {
-            return Ok(record.summary());
+            return self.maybe_auto_adjourn(&mut record, &roster).await;
         }
         record.state = ConferenceState::InSession;
         self.save_conference(&record).await?;
@@ -995,7 +1017,7 @@ impl ServerHub {
             None,
         )
         .await?;
-        Ok(record.summary())
+        self.maybe_auto_adjourn(&mut record, &roster).await
     }
 
     pub(crate) async fn post_conference_event(
@@ -1107,7 +1129,7 @@ impl ServerHub {
         &self,
         person: &Name,
         id: &ConferenceId,
-        request: AdjournConferenceRequest,
+        mut request: AdjournConferenceRequest,
     ) -> Result<ConferenceSummary, ConferenceError> {
         let _guard = self.conference_gate.lock().await;
         let mut record = self.load_conference(id).await?;
@@ -1129,13 +1151,24 @@ impl ServerHub {
             )));
         }
 
-        let actor = self.review_actor(person, request.from).await?;
+        let actor = self.review_actor(person, request.from.take()).await?;
 
+        self.close_conference(&mut record, &actor, request, &roster)
+            .await
+    }
+
+    async fn close_conference(
+        &self,
+        record: &mut ConferenceRecord,
+        actor: &Address,
+        request: AdjournConferenceRequest,
+        roster: &Roster,
+    ) -> Result<ConferenceSummary, ConferenceError> {
         if let Some(event) = record.decision_record(
-            &actor,
+            actor,
             &request.decision,
             &request.summary,
-            &roster,
+            roster,
             self.locale(),
         )? {
             record.publications.push(event);
@@ -1148,24 +1181,32 @@ impl ServerHub {
         report.check().map_err(ConferenceError::BadRequest)?;
 
         let participants = record.push_participants();
-        let mut ephemeral_delegates = Vec::new();
-        let mut committee_targets: Vec<(CommitteeId, Option<Address>)> = Vec::new();
+        let committees = self.committees().await?;
+        let mut committee_targets = Vec::new();
+        let mut permanent = BTreeSet::from([record.convener.clone()]);
+        let mut ephemeral_delegates = BTreeSet::new();
 
         for seat in &record.seats {
             if let SeatStatus::Seated {
                 participant,
-                ephemeral: true,
-                ..
+                delegated_by,
+                ephemeral,
             } = &seat.status
-                && !ephemeral_delegates.contains(participant)
             {
-                ephemeral_delegates.push(participant.clone());
-            }
-            if let Some(ref committee) = seat.committee {
-                let recipient = self.resolve_seat_holder(seat, &roster).await?;
-                if !committee_targets.iter().any(|(c, _)| c == committee) {
-                    committee_targets.push((committee.clone(), recipient));
+                permanent.extend(delegated_by.iter().cloned());
+                if *ephemeral {
+                    ephemeral_delegates.insert(participant.clone());
+                } else {
+                    permanent.insert(participant.clone());
                 }
+            }
+            if let Some(committee) = &seat.committee
+                && committees.contains(committee)
+                && !committee_targets.iter().any(|(c, _)| c == committee)
+            {
+                let chair = self.chair(committee).await?.chair.map(Address::Senator);
+                permanent.extend(chair.iter().cloned());
+                committee_targets.push((committee.clone(), chair));
             }
         }
 
@@ -1175,7 +1216,10 @@ impl ServerHub {
             convener: record.convener.clone(),
             participants: participants.clone(),
             report: report.clone(),
-            ephemeral_delegates: ephemeral_delegates.clone(),
+            ephemeral_delegates: ephemeral_delegates
+                .difference(&permanent)
+                .cloned()
+                .collect(),
         };
         let payload_json =
             serde_json::to_value(&payload).map_err(|e| HubError::Other(Box::new(e)))?;
@@ -1184,33 +1228,28 @@ impl ServerHub {
         record.adjourned_at = Some(Utc::now());
         record.report = Some(report.clone());
 
-        let report_body = format!(
+        let mut report_body = format!(
             "Conference adjourned ({}) by {}: {}",
             record.topic, actor, report.summary
         );
+        for decision in &report.decisions {
+            report_body.push_str("\n- ");
+            report_body.push_str(decision);
+        }
         record.publications.push(
             NewEvent::new(
-                id.as_committee_id(),
+                record.id.as_committee_id(),
                 Kind::Note,
                 Address::Speaker,
                 report_body.clone(),
             )
             .with_to(payload.participants.clone())
             .with_meta(meta::CONFERENCE_STATE, json!(record.state))
-            .with_meta(meta::CONFERENCE_ID, json!(id))
+            .with_meta(meta::CONFERENCE_ID, json!(record.id))
             .with_meta(meta::CONFERENCE_REPORT, payload_json.clone()),
         );
 
         for (committee, recipient) in committee_targets {
-            if !self
-                .store
-                .committees()
-                .await
-                .map_err(log_error)?
-                .contains(&committee)
-            {
-                continue;
-            }
             let mut note =
                 NewEvent::new(committee, Kind::Note, Address::Speaker, report_body.clone())
                     .with_meta(meta::CONFERENCE_ID, json!(record.id))
@@ -1240,7 +1279,7 @@ impl ServerHub {
             record.publications.push(note);
         }
 
-        self.save_conference(&record).await?;
-        self.publish_adjournment(&mut record).await
+        self.save_conference(record).await?;
+        self.publish_adjournment(record).await
     }
 }

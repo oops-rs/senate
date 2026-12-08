@@ -28,6 +28,9 @@ enum Action {
     Convene {
         /// Short conference topic.
         topic: String,
+        /// Named launch profile for conference delegates.
+        #[arg(long)]
+        profile: Option<String>,
         /// Invited seats, e.g. `senate::chair`, `commons::chair`, `senator::bob`.
         #[arg(long = "seat", required = true, add = ArgValueCandidates::new(completion::recipients))]
         seats: Vec<String>,
@@ -178,6 +181,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
         match args.action {
             Action::Convene {
                 topic,
+                profile,
                 seats,
                 threads,
                 sla,
@@ -212,6 +216,7 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                 let summary: ConferenceSummary = daemon_call(
                     &paths,
                     &Request::Conference(crate::ipc::ConferenceRequest::Convene {
+                        profile,
                         review: ConferenceReview {
                             origin,
                             sla_secs: sla,
@@ -327,6 +332,12 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
                     conference_state_label(s.state, locale),
                     s.topic
                 );
+                if let Some(profile) = &s.profile {
+                    println!(
+                        "{}  {profile}",
+                        locale.pick("代表启动配置", "Delegate profile")
+                    );
+                }
                 for seat in &s.seats {
                     let st = match &seat.status {
                         SeatStatus::Pending => locale.pick("待确认", "Pending").to_owned(),
@@ -506,6 +517,9 @@ pub(super) fn run(args: Conference) -> anyhow::Result<()> {
 }
 
 fn print_ledger(summary: &ConferenceSummary, locale: Locale) {
+    if summary.needs_attention {
+        println!("{}", locale.pick("需要人工审核", "Needs human review"));
+    }
     if let Some(deadline) = summary.deadline {
         println!("{}  {deadline}", locale.pick("截止时间", "Deadline"));
     }

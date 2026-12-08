@@ -53,6 +53,7 @@ async fn cross_committee_conference_convenes_rsvps_posts_and_adjourns_over_bridg
     let summary: ConferenceSummary = alice
         .ipc(Request::Conference(
             senate_bridge::ipc::ConferenceRequest::Convene {
+                profile: None,
                 review: Default::default(),
                 session: SessionSelector::default(),
                 topic: "Cross-committee release coordination".into(),
@@ -212,6 +213,8 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
                 "Version negotiation",
                 "--origin",
                 COMMITTEE,
+                "--profile",
+                "sol",
                 "--seat",
                 "senator::alice",
                 "--seat",
@@ -224,6 +227,7 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
         .await,
     )
     .unwrap();
+    assert_eq!(created.profile.as_deref(), Some("sol"));
     let id = created.id.as_str();
     let signed = run_conference(&alice, &["signoff", id, "--stance", "approve", "--json"]).await;
     assert_eq!(
@@ -280,6 +284,28 @@ async fn review_from_cli_and_stdio_mcp_reaches_committee_memory() {
         review["signoffs"][1]["current"]["note"],
         "Keep legacy decoding"
     );
+    let call = json!({
+        "jsonrpc":"2.0", "id":3, "method":"tools/call",
+        "params":{"name":"conference", "arguments":{
+            "action":"convene", "topic":"Delegate profile roundtrip", "profile":"reviewer",
+            "seats":[format!("senator::{BOB_CLAUDE}")],
+        }},
+    });
+    input
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(
+        &tokio::time::timeout(WAIT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let review: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{reply}"));
+    assert_eq!(review["profile"], "reviewer");
     drop(input);
     child.wait().await.unwrap();
 
@@ -327,6 +353,8 @@ async fn conference_notifications_reach_home_sessions_and_replay_privately() {
     let beta = CommitteeId::new("beta").unwrap();
     let mut a = world.laptop("alice");
     let mut b = world.laptop("bob");
+    a.config.conference.profile = Some("sol".into());
+    b.config.conference.profile = Some("local-profile".into());
     let mut c = world.laptop("carol");
     for (laptop, committee) in [(&mut a, &alpha), (&mut b, &beta), (&mut c, &alpha)] {
         std::fs::write(laptop.work.join(".senate/committee"), committee.as_str()).unwrap();
@@ -358,6 +386,7 @@ async fn conference_notifications_reach_home_sessions_and_replay_privately() {
     let topic = "Private quorum test";
     let opened: ConferenceSummary = a
         .ipc(Request::Conference(ConferenceRequest::Convene {
+            profile: None,
             review: Default::default(),
             session: a_session.clone(),
             topic: topic.into(),
@@ -373,9 +402,17 @@ async fn conference_notifications_reach_home_sessions_and_replay_privately() {
         }))
         .await;
     assert_eq!(opened.state, ConferenceState::Convening);
-    b_inbox
+    let invitation = b_inbox
         .wait_for("Conference invited: Private quorum test")
         .await;
+    for part in [
+        "`sol`",
+        "project cwd",
+        "response=delegate",
+        "ephemeral=true",
+    ] {
+        assert!(invitation.contains(part), "{invitation}");
+    }
 
     let id = opened.id;
     for (laptop, session, target) in [(&a, &a_session, a_seat), (&b, &b_session, b_seat)] {
