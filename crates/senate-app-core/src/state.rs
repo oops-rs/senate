@@ -1539,7 +1539,10 @@ fn linked_downstream_view(
         committee: d.committee.to_string(),
         root: d.root.0,
         state: wire(&d.state),
-        state_label: text::state(locale, d.state).to_string(),
+        state_label: match d.forwarded_request_state {
+            Some(state) => format!("{} · {}", text::state(locale, d.state), state.label(locale)),
+            None => text::state(locale, d.state).to_string(),
+        },
         phase: d.phase.clone(),
         steps_done: d.steps_done,
         steps_total: d.steps_total,

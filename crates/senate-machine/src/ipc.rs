@@ -2577,6 +2577,9 @@ pub struct Forwarded {
     /// recipients), which it would otherwise collide with.
     #[serde(rename = "forwarded_to")]
     pub to: senate_core::Locator,
+    /// Execution authorization at forward time, for local requests only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_authorized: Option<bool>,
 }
 
 /// A forwarded request authorized in its existing thread ([`Request::Authorize`]).

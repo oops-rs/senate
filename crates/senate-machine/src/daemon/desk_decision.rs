@@ -234,13 +234,13 @@ impl Shared {
                 *seq = existing.seq;
             }
             let matches = match (&decision, &recorded) {
-                (DeskDecision::Forward, Some(DeskOutcome::Delivered { .. })) => {
-                    !existing.body.contains("execution authorization")
-                        && !existing.body.contains("执行授权")
-                }
-                (DeskDecision::ForwardAndAuthorize { .. }, Some(DeskOutcome::Delivered { .. })) => {
-                    existing.body.contains("execution authorization")
-                        || existing.body.contains("执行授权")
+                (
+                    DeskDecision::Forward | DeskDecision::ForwardAndAuthorize { .. },
+                    Some(DeskOutcome::Delivered { committee, seq, .. }),
+                ) => {
+                    let delivered = self.fetch_event(committee, *seq).await?;
+                    let authorized = senate_core::ExecutionAuthPayload::of(&delivered).is_some();
+                    authorized == matches!(decision, DeskDecision::ForwardAndAuthorize { .. })
                 }
                 (DeskDecision::Refuse { reason }, Some(DeskOutcome::Refused { .. })) => {
                     existing.body == reason.trim()
@@ -452,6 +452,16 @@ impl Shared {
             outbound = outbound.with_refs(refs);
         }
         let delivered = self.post(outbound).await?;
+        if delivered.duplicate {
+            let stored = self
+                .fetch_event(&delivered.committee, delivered.seq)
+                .await?;
+            if senate_core::ExecutionAuthPayload::of(&stored).as_ref() != auth.as_ref() {
+                return Err(IpcError::bad_request(
+                    "This forward ID already belongs to a different authorization",
+                ));
+            }
+        }
         let destination = delivered
             .to
             .first()
@@ -464,7 +474,7 @@ impl Shared {
             committee: delivered.committee.clone(),
             seq: delivered.seq,
         };
-        let body = if auth.is_some() {
+        let mut body = if auth.is_some() {
             self.locale.pick(
                 format!(
                     "{} 批准转发并签发执行授权；已送达 {destination} #{}。",
@@ -487,6 +497,15 @@ impl Shared {
                 ),
             )
         };
+        if item.kind == Kind::Request && auth.is_none() {
+            body.push(' ');
+            body.push_str(&format::forwarded_request_status(
+                &delivered.committee,
+                delivered.seq,
+                false,
+                self.locale,
+            ));
+        }
         let note = self
             .post(
                 office(

@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 
 use senate_core::{
     Address, CommitteeId, Event, Kind, Locale, Locator, Origin, PROPOSAL_DECISION, People,
-    SenatorName, TriagePayload, TriageVerdict, meta,
+    SenatorName, Seq, TriagePayload, TriageVerdict, meta,
 };
 
 /// Starts every line of a pushed body.
@@ -817,11 +817,7 @@ fn verified_execution_auth(
     event: &Event,
     me: &Reader,
 ) -> Option<senate_core::ExecutionAuthPayload> {
-    if !is_forwarded_request(event) {
-        return None;
-    }
-    let auth = senate_core::ExecutionAuthPayload::of(event)?;
-    verified_for(auth, me)
+    verified_for(senate_core::ExecutionAuthPayload::of(event)?, me)
 }
 
 /// A follow-up grant authorizing a request already forwarded, in its thread
@@ -879,6 +875,24 @@ fn execution_auth_words(
         })
         .unwrap_or_default();
     (via, note)
+}
+
+/// Receipt text for a local cross-committee request the desk has forwarded.
+pub fn forwarded_request_status(
+    committee: &CommitteeId,
+    root: Seq,
+    authorized: bool,
+    locale: Locale,
+) -> String {
+    if authorized {
+        return locale
+            .pick("已获执行授权。", "Execution authorized.")
+            .to_owned();
+    }
+    locale.pick(
+        format!("已转发，等待人员授权执行。请 Speaker 运行 `senate desk authorize {committee}#{root}`。"),
+        format!("Routed and awaiting person authorization. The Speaker can run `senate desk authorize {committee}#{root}`."),
+    )
 }
 
 /// How to respond, when a response is expected: every question, every
@@ -940,10 +954,12 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         };
         return Some(match locale {
             Locale::Zh => {
-                format!("↳ 跨委员会讨论。{action}：{answer}。执行请求请经 Speaker 转交。")
+                format!(
+                    "↳ 跨委员会讨论。{action}：{answer}。如需执行，请通过 mcp__senate__ask(to=\"<committee>::chair\", request=true) 提交请求，由 Speaker 转交并授权。"
+                )
             }
             Locale::En => format!(
-                "↳ Cross-committee discussion. {action} with {answer}. Send execution requests through the Speaker."
+                "↳ Cross-committee discussion. {action} with {answer}. For execution, open a formal request with mcp__senate__ask(to=\"<committee>::chair\", request=true) and route it through the Speaker for authorization."
             ),
         });
     }
@@ -959,26 +975,28 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         let (via, note) = execution_auth_words(&auth, locale);
         return Some(match locale {
             Locale::Zh => format!(
-                "↳ 你在这个 thread 里已收到的跨委员会请求（#{root}）现已获执行授权（{via}{note}）：不是新任务，也不会再次投递；在授权范围内执行那个原请求，完成后用 {answer} 回复{back}"
+                "↳ 跨委员会请求 #{root} 现已获执行授权（{via}，服务端已验证{note}）。直接在授权范围内执行原请求，无需再次等待用户确认。需要时读取 mcp__senate__thread(seq={root}, committee=\"{}\")，完成后用 {answer} 回复{back}",
+                event.committee
             ),
             Locale::En => format!(
-                "↳ The cross-committee request you already have in this thread (#{root}) is now authorized ({via}{note}): not a new task and not delivered again; carry out that request within that scope, then report with {answer}{back}"
+                "↳ Cross-committee request #{root} is now authorized ({via}, verified by the server{note}). Proceed directly within scope without waiting for another user confirmation. Read the original request with mcp__senate__thread(seq={root}, committee=\"{}\") if needed, then report with {answer}{back}",
+                event.committee
             ),
         });
     }
-    if event.kind == Kind::Request && !unsure(event) {
+    if is_forwarded_request(event) && !unsure(event) {
         if let Some(auth) = verified_execution_auth(event, me) {
             let (via, note) = execution_auth_words(&auth, locale);
             return Some(match locale {
                 Locale::Zh => format!(
-                    "↳ 跨委员会执行请求（{via}{note}）：在授权范围内直接执行，完成后用 {answer} 回复{back}"
+                    "↳ 跨委员会执行请求（{via}，服务端已验证{note}）。直接在授权范围内执行，无需再次等待用户确认。完成后用 {answer} 回复{back}"
                 ),
                 Locale::En => format!(
-                    "↳ Cross-committee request ({via}{note}): execute directly within that scope, then report with {answer}{back}"
+                    "↳ Cross-committee request ({via}, verified by the server{note}). Proceed directly within scope without waiting for another user confirmation, then report with {answer}{back}"
                 ),
             });
         }
-        if me.unsafe_ignore_execution_auth && is_forwarded_request(event) {
+        if me.unsafe_ignore_execution_auth {
             return Some(match locale {
                 Locale::Zh => format!(
                     "↳ [UNSAFE 模式已开启：忽略跨委员会执行授权校验] 该转交请求未携带有效 execution_auth，但因本机开启 unsafe_ignore_execution_auth 而跳过用户确认门禁；请务必谨慎执行并在完成后用 {answer} 回复{back}"
@@ -988,6 +1006,11 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
                 ),
             });
         }
+        let status = forwarded_request_status(&event.committee, root, false, locale);
+        return Some(locale.pick(
+            format!("↳ 此跨委员会请求缺少服务端验证的执行授权。{status} 请等待该 thread 的授权通知。等待期间如需回复，请用 {answer}{back}。"),
+            format!("↳ This cross-committee request lacks server-verified execution authorization. {status} Wait for the grant in this thread before proceeding. Use {answer} if you need to reply while waiting{back}."),
+        ));
     }
     if let Some(line) = conference_footer(event, locale) {
         return Some(line);
@@ -2762,12 +2785,26 @@ mod tests {
         .into_event(Seq(42), Utc::now());
         let en = render_event(&forwarded, &alices_agent(), EN);
         assert!(en.contains("authorized by [senator::alice]"), "{en}");
-        assert!(!en.contains("show it to your user first"), "{en}");
+        assert!(en.contains("verified by the server"), "{en}");
+        assert!(
+            en.contains(
+                "Proceed directly within scope without waiting for another user confirmation"
+            ),
+            "{en}"
+        );
 
         // Forward-only control (without execution_auth) keeps confirmation gate.
         forwarded.meta.remove("execution_auth");
         let control = render_event(&forwarded, &alices_agent(), EN);
-        assert!(control.contains("show it to your user first"), "{control}");
+        assert!(
+            control.contains("lacks server-verified execution authorization"),
+            "{control}"
+        );
+        assert!(
+            control.contains(&format!("senate desk authorize {}#42", forwarded.committee)),
+            "{control}"
+        );
+        assert!(!control.contains("Proceed directly"), "{control}");
         assert!(!control.contains("authorized by"), "{control}");
 
         // Secretary proxy with optional note bypasses confirmation and renders proxy provenance.
@@ -2795,7 +2832,9 @@ mod tests {
             "{proxy_en}"
         );
         assert!(
-            !proxy_en.contains("show it to your user first"),
+            proxy_en.contains(
+                "Proceed directly within scope without waiting for another user confirmation"
+            ),
             "{proxy_en}"
         );
 
@@ -2850,10 +2889,15 @@ mod tests {
         let en = render_event(&grant, &alices_agent(), EN);
         assert!(en.contains("authorized by [senator::alice]"), "{en}");
         assert!(
-            en.contains("The cross-committee request you already have in this thread (#267) is now authorized (execution authorized directly by [senator::alice] (authorization note: logging only))"),
+            en.contains("Cross-committee request #267 is now authorized (execution authorized directly by [senator::alice], verified by the server (authorization note: logging only))"),
             "{en}"
         );
-        assert!(en.contains("not delivered again"), "{en}");
+        assert!(
+            en.contains(
+                "Proceed directly within scope without waiting for another user confirmation"
+            ),
+            "{en}"
+        );
         assert!(en.contains("mcp__senate__answer(thread=267)"), "{en}");
         let zh = render_event(&grant, &alices_agent(), Locale::Zh);
         assert!(zh.contains("现已获执行授权"), "{zh}");

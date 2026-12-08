@@ -142,6 +142,27 @@ pub struct ArtifactRef {
     pub value: String,
 }
 
+/// Authorization and completion as observed in a forwarded request's thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardedRequestState {
+    AwaitingAuthorization,
+    Authorized,
+    Completed,
+}
+
+impl ForwardedRequestState {
+    pub fn label(self, locale: crate::Locale) -> &'static str {
+        match self {
+            Self::AwaitingAuthorization => {
+                locale.pick("等待人员授权", "awaiting person authorization")
+            }
+            Self::Authorized => locale.pick("已获执行授权", "execution authorized"),
+            Self::Completed => locale.pick("已完成", "completed"),
+        }
+    }
+}
+
 /// Read-only mirror of a cross-committee downstream task card, projected
 /// onto the origin thread when the reader also has access to `committee`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +183,8 @@ pub struct LinkedTaskSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_acceptance: bool,
     pub updated: Seq,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_request_state: Option<ForwardedRequestState>,
 }
 
 impl LinkedTaskSummary {
@@ -181,6 +204,7 @@ impl LinkedTaskSummary {
             next_owner: thread.next_owner.clone(),
             awaiting_acceptance: thread.awaiting_acceptance,
             updated: thread.updated,
+            forwarded_request_state: thread.forwarded_request_state(),
         }
     }
 }
@@ -734,6 +758,25 @@ impl ThreadSummary {
     /// answer.
     pub fn is_settled(&self) -> bool {
         self.state != StatusState::Archived && self.waits().is_none()
+    }
+
+    /// Authorization is separate from reported progress. Completion uses the
+    /// usual settled-thread check, including pending acceptance and reopen.
+    pub fn forwarded_request_state(&self) -> Option<ForwardedRequestState> {
+        if self.from != Address::Speaker || self.kind != Kind::Request || self.origin.is_none() {
+            return None;
+        }
+        if self.is_settled() && self.answered {
+            return Some(ForwardedRequestState::Completed);
+        }
+        if self.state == StatusState::Archived {
+            return None;
+        }
+        Some(if self.execution_auth.is_some() {
+            ForwardedRequestState::Authorized
+        } else {
+            ForwardedRequestState::AwaitingAuthorization
+        })
     }
 
     /// Whether `person` sponsored this task: initiated directly as themselves,

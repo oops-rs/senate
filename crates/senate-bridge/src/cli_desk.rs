@@ -87,7 +87,7 @@ enum Action {
     },
     /// Authorize execution of a request already forwarded to another
     /// committee without authorization, in its existing thread there
-    /// (Touch ID). It is not delivered again; its assignee is told.
+    /// (Touch ID). Sends the assignee a grant notice in the original thread.
     #[command(after_help = "Examples:
   senate desk authorize senate#267       The forwarded request
   senate desk authorize office#228       The asker's item it came from
@@ -194,8 +194,8 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             println!(
                 "{}",
                 locale.pick(
-                    format!("已授权执行 {c} #{root}（授权记录 #{at}）{again}；执行者已在原 thread 收到通知。"),
-                    format!("Authorized execution of {c} #{root} (grant #{at}){again}; its assignee is told in that thread."),
+                    format!("已授权执行 {c} #{root}（授权记录 #{at}）{again}。授权通知已发往原 thread 的执行者。"),
+                    format!("Authorized execution of {c} #{root} (grant #{at}){again}. The grant was posted to the assignees in the original thread."),
                 )
             );
             return Ok(());
@@ -251,6 +251,8 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
                     .to_owned())
             );
         }
+        let local_request =
+            detail.item.kind == senate_core::Kind::Request && detail.destination.is_some();
         let id = EventId::new();
         let outcome = if session != SessionSelector::default() {
             match decision {
@@ -332,7 +334,17 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             )
             .await?
         };
-        println!("{}", render_outcome(&committee, seq, &outcome, locale));
+        let mut receipt = render_outcome(&committee, seq, &outcome, locale);
+        if local_request && let DeskOutcome::Delivered { committee, seq, .. } = &outcome {
+            receipt.push(' ');
+            receipt.push_str(&senate_machine::format::forwarded_request_status(
+                committee,
+                *seq,
+                wanted == DeskAction::ForwardAndAuthorize,
+                locale,
+            ));
+        }
+        println!("{receipt}");
         Ok(())
     })
 }
@@ -516,7 +528,7 @@ fn render_list(docket: &DocketReply, locale: Locale) -> String {
 fn action_word(action: DeskAction) -> &'static str {
     match action {
         DeskAction::Forward => "forward",
-        DeskAction::ForwardAndAuthorize => "forward & authorize",
+        DeskAction::ForwardAndAuthorize => "forward",
         DeskAction::Refuse => "refuse",
         DeskAction::Answer => "answer",
         DeskAction::Close => "close",
@@ -564,7 +576,12 @@ fn render_item(committee: &CommitteeId, detail: &DeskItemDetail, locale: Locale)
         let actions: Vec<String> = detail
             .actions
             .iter()
-            .map(|a| format!("senate desk {} {committee}#{}", action_word(*a), item.seq.0))
+            .map(|a| match a {
+                DeskAction::ForwardAndAuthorize => {
+                    format!("senate desk forward {committee}#{} --authorize", item.seq.0)
+                }
+                _ => format!("senate desk {} {committee}#{}", action_word(*a), item.seq.0),
+            })
             .collect();
         let _ = writeln!(out, "{}", actions.join("\n"));
     }

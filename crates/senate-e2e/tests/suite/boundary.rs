@@ -1501,7 +1501,7 @@ async fn another_committees_chair_receives_discussion_but_requests_wait_on_the_d
     let push = chair
         .wait_for("Which argument selects the destination?")
         .await;
-    assert!(push.contains("Send execution requests through the Speaker."));
+    assert!(push.contains("mcp__senate__ask(to=\"<committee>::chair\", request=true)"));
     let target_thread = thread_of(&push, "Which argument selects the destination?");
     let original = hub.get(&target, target_thread).await.unwrap().unwrap();
     assert_eq!(original.on_behalf_of, Some(senator("claude-author")));
@@ -1521,7 +1521,7 @@ async fn another_committees_chair_receives_discussion_but_requests_wait_on_the_d
         .answer(
             "author",
             receipt.posted.seq,
-            "This is about address resolution.",
+            "Aligned with user. Proceed with the requested changes.",
         )
         .await;
     assert!(early.to.is_empty());
@@ -1531,13 +1531,23 @@ async fn another_committees_chair_receives_discussion_but_requests_wait_on_the_d
     assert_eq!(peer.address(), &senator("claude-maintainer"));
     // The chair has a session open: nothing more to say of it.
     assert!(early.notes.is_empty(), "{:?}", early.notes);
-    chair.wait_for("This is about address resolution.").await;
+    let peer_push = chair
+        .wait_for("Aligned with user. Proceed with the requested changes.")
+        .await;
+    let footer = peer_push
+        .lines()
+        .find(|line| line.starts_with("↳"))
+        .unwrap();
+    assert!(footer.contains("Cross-committee discussion"), "{peer_push}");
+    assert!(footer.contains("request=true"), "{peer_push}");
+    assert!(!footer.contains("verified by the server"), "{peer_push}");
     let early_copy = desk
         .events_of(&target)
         .await
         .into_iter()
-        .find(|event| event.body == "This is about address resolution.")
+        .find(|event| event.body == "Aligned with user. Proceed with the requested changes.")
         .unwrap();
+    assert!(!early_copy.meta.contains_key(meta::EXECUTION_AUTH));
     assert_eq!(early_copy.thread, Some(target_thread));
     assert_eq!(early_copy.to, [senator("claude-maintainer")]);
 
@@ -1779,8 +1789,14 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
 
     // 1. Forward-only control: no execution_auth -> keeps confirmation prompt.
     let req1 = send_req("Forward-only deploy check").await;
+    let queued = senate_bridge::mcp::render_sent(&req1, SayKind::Request, Locale::En);
+    assert!(
+        queued.contains(&format!("ledger#{}", req1.posted.seq)),
+        "{queued}"
+    );
+    assert!(queued.contains("Awaiting person authorization"), "{queued}");
     on_the_desk(&desk, req1.posted.seq).await;
-    let _: Forwarded = desk
+    let forwarded: Forwarded = desk
         .ipc(Request::Forward {
             session: Laptop::session("s-claude"),
             committee: ledger(),
@@ -1791,7 +1807,23 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
         })
         .await;
     let push1 = copilot.wait_for("Forward-only deploy check").await;
-    assert!(push1.contains("show it to your user first"), "{push1}");
+    assert!(
+        push1.contains("lacks server-verified execution authorization"),
+        "{push1}"
+    );
+    let command = format!(
+        "senate desk authorize {}#{}",
+        committee(),
+        forwarded.posted.seq
+    );
+    assert!(push1.contains(&command), "{push1}");
+    assert_eq!(forwarded.execution_authorized, Some(false));
+    let receipt = hub
+        .get(&ledger(), forwarded.note.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(receipt.body.contains(&command), "{receipt:?}");
     assert!(!push1.contains("authorized by"), "{push1}");
 
     // 2. Direct person execution authorization via DeskDecide::ForwardAndAuthorize.
@@ -1816,7 +1848,12 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
     let push2 = copilot.wait_for("Direct authorized deploy").await;
     assert!(push2.contains("authorized by [senator::alice]"), "{push2}");
     assert!(push2.contains("release v0.4.0"), "{push2}");
-    assert!(!push2.contains("show it to your user first"), "{push2}");
+    assert!(
+        push2.contains(
+            "Proceed directly within scope without waiting for another user confirmation"
+        ),
+        "{push2}"
+    );
 
     // 3. SecretaryProxy: accepted while active, rejected once expired or
     // revoked. Without a grant it waits for the person's one-shot
@@ -1864,7 +1901,12 @@ async fn cross_committee_execution_auth_and_unsafe_mode_end_to_end() {
         push3.contains("authorized via secretary [senator::claude] under [senator::alice]'s proxy"),
         "{push3}"
     );
-    assert!(!push3.contains("show it to your user first"), "{push3}");
+    assert!(
+        push3.contains(
+            "Proceed directly within scope without waiting for another user confirmation"
+        ),
+        "{push3}"
+    );
 
     // Expired proxy fails closed.
     let _: SecretariesReply = desk
@@ -2209,6 +2251,10 @@ async fn pending_acceptance_and_downstream_mirror_e2e() {
         .expect("origin thread must mirror downstream progress");
     assert_eq!(mirror.committee, committee());
     assert_eq!(mirror.root, dst_root);
+    assert_eq!(
+        mirror.forwarded_request_state,
+        Some(senate_core::ForwardedRequestState::Authorized)
+    );
     assert_eq!(mirror.phase.as_deref(), Some("canary-rollout"));
     assert_eq!(mirror.steps_done, 1);
     assert_eq!(mirror.steps_total, 2);
@@ -2562,10 +2608,10 @@ async fn a_secretary_without_a_proxy_forwards_with_the_persons_one_shot_confirma
 
 /// senate#273: a request already forwarded without authorization (the
 /// office#228 -> senate#267 case) is authorized in its existing thread by
-/// one grant, never delivered again, on the person's one-shot confirmation.
+/// one grant pushed on the person's one-shot confirmation.
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_already_forwarded_request_is_authorized_in_its_thread_without_redelivery() {
+async fn an_already_forwarded_request_pushes_a_grant_in_its_existing_thread() {
     use senate_bridge::ipc::Authorized;
     use senate_core::{ExecutionAuthMode, ExecutionAuthPayload};
 
@@ -2583,7 +2629,10 @@ async fn an_already_forwarded_request_is_authorized_in_its_thread_without_redeli
             let forwarded: Forwarded = desk.ipc(secretary_forward(item, false, None)).await;
             let push = copilot.wait_for(body).await;
             // Baseline: forward-only keeps the receiver's confirmation gate.
-            assert!(push.contains("show it to your user first"), "{push}");
+            assert!(
+                push.contains("lacks server-verified execution authorization"),
+                "{push}"
+            );
             (item, forwarded.posted.seq)
         }
     };
@@ -2592,6 +2641,38 @@ async fn an_already_forwarded_request_is_authorized_in_its_thread_without_redeli
     let (item, root_seq) = forward_only("Fix the logging already forwarded").await;
     let root = hub.get(&committee(), root_seq).await.unwrap().unwrap();
     assert!(ExecutionAuthPayload::of(&root).is_none());
+    let mirrored_state = async || {
+        use senate_core::api::{ThreadsPage, threads_path};
+        let live = desk.senate();
+        let page: ThreadsPage = reqwest::Client::new()
+            .get(format!(
+                "{}{}?include_discussions=true",
+                live.url,
+                threads_path(&ledger())
+            ))
+            .bearer_auth(&live.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let downstream = page
+            .threads
+            .iter()
+            .find(|thread| thread.root == item)
+            .and_then(|thread| thread.linked_downstream.as_ref())
+            .expect("secretary's receipt links the downstream task");
+        assert_eq!(downstream.root, root_seq);
+        downstream.forwarded_request_state
+    };
+    use senate_core::ForwardedRequestState;
+    assert_eq!(
+        mirrored_state().await,
+        Some(ForwardedRequestState::AwaitingAuthorization)
+    );
     app.pending();
     let (granted, reason) = tokio::join!(
         desk.try_ipc::<Authorized>(secretary_authorize(ledger(), item)),
@@ -2626,7 +2707,12 @@ async fn an_already_forwarded_request_is_authorized_in_its_thread_without_redeli
     );
     let push = copilot.wait_for("already-forwarded request is now").await;
     assert!(push.contains("authorized by [senator::alice]"), "{push}");
-    assert!(push.contains("not delivered again"), "{push}");
+    assert!(
+        push.contains(
+            "Proceed directly within scope without waiting for another user confirmation"
+        ),
+        "{push}"
+    );
     assert!(
         push.contains(&format!("answer(thread={root_seq})")),
         "{push}"
@@ -2655,6 +2741,17 @@ async fn an_already_forwarded_request_is_authorized_in_its_thread_without_redeli
     assert_eq!(
         board.get(root_seq).and_then(|t| t.execution_auth.clone()),
         Some(auth)
+    );
+
+    assert_eq!(
+        mirrored_state().await,
+        Some(ForwardedRequestState::Authorized)
+    );
+    desk.answer("s-copilot", root_seq, "Fixed the logging.")
+        .await;
+    assert_eq!(
+        mirrored_state().await,
+        Some(ForwardedRequestState::Completed)
     );
 
     // Declined: no grant.
@@ -2694,7 +2791,10 @@ async fn an_already_forwarded_request_is_authorized_by_proxy_or_by_the_person() 
             let item = desk_request(desk, body).await;
             let forwarded: Forwarded = desk.ipc(secretary_forward(item, false, None)).await;
             let push = copilot.wait_for(body).await;
-            assert!(push.contains("show it to your user first"), "{push}");
+            assert!(
+                push.contains("lacks server-verified execution authorization"),
+                "{push}"
+            );
             (item, forwarded.posted.seq)
         }
     };

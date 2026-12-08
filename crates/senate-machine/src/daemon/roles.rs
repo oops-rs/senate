@@ -1300,7 +1300,9 @@ impl Shared {
             }
             None => self.post(forwarded).await?,
         };
-        let note = NewEvent::new(
+        let execution_authorized =
+            (above.is_none() && root.kind == Kind::Request).then_some(authorize);
+        let mut note = NewEvent::new(
             committee,
             Kind::Note,
             Address::Speaker,
@@ -1310,11 +1312,40 @@ impl Shared {
         .in_thread(root.seq)
         .with_meta(meta::FORWARDED_TO, serde_json::json!(intended.to_string()))
         .with_meta(meta::ACTED_BY, acted);
+        if let Some(authorized) = execution_authorized {
+            if posted.duplicate {
+                let stored = self.fetch_event(&posted.committee, posted.seq).await?;
+                if stored.from != Address::Speaker
+                    || stored.kind != Kind::Request
+                    || stored.thread.is_some()
+                    || Origin::of(&stored).as_ref() != Some(&origin)
+                    || senate_core::ExecutionAuthPayload::of(&stored).is_some() != authorized
+                {
+                    return Err(IpcError::bad_request(
+                        "This forward ID already belongs to a different request or authorization",
+                    ));
+                }
+            }
+            note.body.push(' ');
+            note.body.push_str(&format::forwarded_request_status(
+                &posted.committee,
+                posted.seq,
+                authorized,
+                self.locale,
+            ));
+            let outcome = crate::ipc::DeskOutcome::Delivered {
+                destination: intended.to_string(),
+                committee: posted.committee.clone(),
+                seq: posted.seq,
+            };
+            note = note.with_meta(meta::DESK_OUTCOME, serde_json::json!(outcome));
+        }
         let note = self.post(note).await?;
         Ok(Forwarded {
             posted,
             note,
             to: intended,
+            execution_authorized,
         })
     }
 

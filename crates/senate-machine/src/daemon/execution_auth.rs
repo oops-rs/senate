@@ -10,7 +10,7 @@
 //!   asked ([`meta::INITIATED_BY`]);
 //! - a request already forwarded without authorization is authorized in its
 //!   existing thread by one follow-up grant
-//!   ([`ExecutionAuthPayload::grant_of`]), never delivered again.
+//!   ([`ExecutionAuthPayload::grant_of`]) pushed to the original assignees.
 //!
 //! What the person confirms is a [`PersonAuthPlan`]: it is shown to them and
 //! checked again, unchanged, before anything is posted. Nothing here grants a
@@ -459,6 +459,7 @@ impl Shared {
             posted,
             note,
             to: intended,
+            execution_authorized: Some(true),
         })
     }
 
@@ -509,8 +510,8 @@ impl Shared {
                 target_committee = Some(to.committee().cloned().unwrap_or(committee.clone()));
             }
         }
-        // A secretary's forward leaves only where it went: find the root
-        // there that names this thread as its origin.
+        // Older secretary forwards recorded only the destination. Find the
+        // root there that names this thread as its origin.
         let there = target_committee.ok_or_else(not_forwarded)?;
         let page = self.api.threads(&there, None).await.map_err(server_error)?;
         let found = page
@@ -573,10 +574,8 @@ impl Shared {
     ) -> Result<Authorized, IpcError> {
         let badge = auth.badge(self.locale);
         let body = self.locale.pick(
-            format!("这个已转交的请求现已{badge}：在这个 thread 里按原请求执行，不会再次投递。"),
-            format!(
-                "This already-forwarded request is now {badge}: carry it out in this thread as asked; it is not delivered again."
-            ),
+            format!("此 thread 的原请求现已{badge}。"),
+            format!("This already-forwarded request is now {badge}."),
         );
         let mut event = NewEvent::new(root.committee.clone(), Kind::Note, Address::Speaker, body)
             .with_to(root.to.clone())
@@ -591,6 +590,18 @@ impl Shared {
             event = event.with_meta(meta::INITIATED_BY, serde_json::json!(secretary));
         }
         let posted = self.post(event).await?;
+        if posted.duplicate {
+            let stored = self.fetch_event(&posted.committee, posted.seq).await?;
+            if stored.thread != Some(root.seq)
+                || !ExecutionAuthPayload::grant_of(&stored)
+                    .is_some_and(|grant| grant.target_event_id.as_ref() == Some(&root.id))
+            {
+                return Err(IpcError::bad_request(
+                    "This grant ID does not name an execution grant for this request",
+                ));
+            }
+            return Ok(Self::authorized(&stored, true));
+        }
         Ok(Authorized {
             root: root.seq,
             mode: auth.mode_wire().to_owned(),

@@ -642,6 +642,10 @@ fn commission_line(
         });
     }
     if let Some(downstream) = &t.linked_downstream {
+        let authorization = downstream
+            .forwarded_request_state
+            .map(|state| format!(" · {}", state.label(locale)))
+            .unwrap_or_default();
         let ds_phase = downstream
             .phase
             .as_deref()
@@ -654,11 +658,11 @@ fn commission_line(
         };
         out.push_str(&match locale {
             Locale::Zh => format!(
-                "\n    下游状态：{} #{} · {}{ds_phase}{ds_steps}",
+                "\n    下游状态：{} #{} · {}{authorization}{ds_phase}{ds_steps}",
                 downstream.committee, downstream.root, downstream.state
             ),
             Locale::En => format!(
-                "\n    downstream: {} #{} · {}{ds_phase}{ds_steps}",
+                "\n    downstream: {} #{} · {}{authorization}{ds_phase}{ds_steps}",
                 downstream.committee, downstream.root, downstream.state
             ),
         });
@@ -1162,6 +1166,7 @@ fn sponsored_commissions_render_sorted_and_mark_unread_completions() {
         next_owner: None,
         awaiting_acceptance: false,
         updated: Seq(105),
+        forwarded_request_state: None,
     });
     let pa_reply = InboxReply {
         threads: vec![pa],
