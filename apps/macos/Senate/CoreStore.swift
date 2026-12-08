@@ -183,6 +183,15 @@ final class CoreStore {
         didSet { defaults.set(inspectorShown, forKey: Self.inspectorKey) }
     }
     private static let inspectorKey = "inspectorShown"
+    /// The inspector's tab; remembered (the key `@AppStorage` used).
+    var inspectorTab: InspectorTab = .context {
+        didSet { defaults.set(inspectorTab.rawValue, forKey: Self.inspectorTabKey) }
+    }
+    private static let inspectorTabKey = "inspectorTab"
+    /// The Inbox's filter and committee: one value for its toolbar and for
+    /// the Secretary's app control. Kept across pages.
+    var inboxFilter: InboxView.Filter = .all
+    var inboxCommittee: String?
     /// The Quick Jump palette (⌘K) is open.
     var quickJumpShown = false
     /// The window's one bottom editor: its target, every target's draft,
@@ -238,6 +247,7 @@ final class CoreStore {
         inspectorShown = defaults.object(forKey: Self.inspectorKey) != nil
             ? defaults.bool(forKey: Self.inspectorKey)
             : (NSScreen.main?.visibleFrame.width ?? 0) >= 1440
+        inspectorTab = defaults.string(forKey: Self.inspectorTabKey).flatMap(InspectorTab.init(rawValue:)) ?? .context
         history.store = self
         threads.store = self
         links.store = self
@@ -1090,7 +1100,8 @@ final class CoreStore {
         }
     }
 
-    func decide(_ approval: ApprovalRequest, _ decision: ApprovalDecision) async {
+    @discardableResult
+    func decide(_ approval: ApprovalRequest, _ decision: ApprovalDecision) async -> Bool {
         await run("approval:\(approval.id)") { core in
             try await core.approve(id: approval.id, decision: decision, userVerified: false)
         }
@@ -1101,7 +1112,8 @@ final class CoreStore {
         runInTerminal { $0.attachTerminalForSession(sessionId: session.sessionId) }
     }
 
-    func stop(_ session: HostedSession) async {
+    @discardableResult
+    func stop(_ session: HostedSession) async -> Bool {
         await run("session:\(session.label)") { core in
             try await core.stopSession(label: session.label)
         }
@@ -1110,13 +1122,15 @@ final class CoreStore {
     /// Answer the permission prompt waiting in a hosted terminal, as the
     /// person: the daemon answers it as they would there, and notes it in
     /// the committee log.
-    func decide(_ session: HostedSession, _ decision: ApprovalDecision) async {
+    @discardableResult
+    func decide(_ session: HostedSession, _ decision: ApprovalDecision) async -> Bool {
         await run("session:\(session.label)") { core in
             try await core.approveSession(label: session.label, decision: decision, userVerified: false)
         }
     }
 
-    func pause(_ session: HostedSession) async {
+    @discardableResult
+    func pause(_ session: HostedSession) async -> Bool {
         await run("session:\(session.label)") { core in
             try await core.pauseSession(label: session.label)
         }
@@ -1185,13 +1199,15 @@ final class CoreStore {
         return left
     }
 
-    func restore(_ session: HostedSession) async {
+    @discardableResult
+    func restore(_ session: HostedSession) async -> Bool {
         await run("session:\(session.label)") { core in
             try await core.restoreSession(label: session.label)
         }
     }
 
-    func resume(_ session: HostedSession) async {
+    @discardableResult
+    func resume(_ session: HostedSession) async -> Bool {
         await run("session:\(session.label)") { core in
             try await core.resumeSession(label: session.label)
         }
@@ -1271,6 +1287,7 @@ final class CoreStore {
         return ok
     }
 
+    @discardableResult
     func run(_ key: String, _ op: (any AppCoreProtocol) async throws -> Void) async -> Bool {
         guard let core else { return false }
         busy.insert(key)

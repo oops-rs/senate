@@ -10,12 +10,11 @@ import SenateCore
 /// answered.
 struct InspectorPanel: View {
     @Bindable var store: CoreStore
-    @AppStorage("inspectorTab") private var tab: InspectorTab = .context
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                switch tab {
+                switch store.inspectorTab {
                 case .context: InspectorContext(store: store)
                 case .needsYou: InspectorNeedsYou(store: store)
                 }
@@ -25,7 +24,7 @@ struct InspectorPanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            InspectorTabBar(tab: $tab, waiting: store.state.online ? store.waitingCount : 0)
+            InspectorTabBar(tab: $store.inspectorTab, waiting: store.state.online ? store.waitingCount : 0)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("inspector.title"))

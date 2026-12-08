@@ -3,9 +3,9 @@ import SenateCore
 import SwiftUI
 
 /// The shown page's bottom inset, bottom-up: the input bar 12 above
-/// the edge, the task capsules 8 above it, and the one expanded preview
-/// above them (Milestone 3's action receipts and confirmations take that
-/// same slot). Collapsed with no tasks it takes no height; collapsed with
+/// the edge, the task capsules 8 above it, and the one slot above them: an
+/// opened reply, a change waiting for confirmation, or a short receipt.
+/// Collapsed with nothing to show it takes no height; collapsed with
 /// tasks, only the capsules stand at the edge.
 struct UnifiedBottomBar: View {
     @Bindable var store: CoreStore
@@ -28,11 +28,23 @@ struct UnifiedBottomBar: View {
         let hidden = input.tasks.filter(\.hidden)
         let showsStrip = !strip.isEmpty || (target != nil && !hidden.isEmpty)
         let inner = min(max(width - 2 * margin, 0), Self.maxWidth)
+        let slot = input.slot
         VStack(alignment: .leading, spacing: 8) {
-            if case let .reply(id) = input.preview, let task = input.task(id) {
-                ReplyPreview(store: store, task: task)
-                    .padding(.leading, min(capsuleX[id] ?? 0, max(inner - Self.previewWidth, 0)))
+            switch slot {
+            case let .reply(id)?:
+                if let task = input.task(id) {
+                    ReplyPreview(store: store, task: task)
+                        .padding(.leading, min(capsuleX[id] ?? 0, max(inner - Self.previewWidth, 0)))
+                        .transition(.opacity)
+                }
+            case let .proposal(proposal)?:
+                ProposalPreview(store: store, proposal: proposal)
                     .transition(.opacity)
+            case let .receipt(receipt)?:
+                ReceiptBar(store: store, receipt: receipt)
+                    .transition(.opacity)
+            case nil:
+                EmptyView()
             }
             if showsStrip {
                 TaskStrip(store: store, tasks: strip, hidden: hidden, limit: narrow ? 2 : 3, capsuleX: $capsuleX)
@@ -45,11 +57,11 @@ struct UnifiedBottomBar: View {
         .coordinateSpace(.named(Self.space))
         .frame(maxWidth: Self.maxWidth, alignment: .leading)
         .padding(.horizontal, margin)
-        .padding(.bottom, target != nil || showsStrip ? 12 : 0)
+        .padding(.bottom, target != nil || showsStrip || slot != nil ? 12 : 0)
         .frame(maxWidth: .infinity)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: target)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: input.preview)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: slot)
     }
 }
 
@@ -499,6 +511,180 @@ private struct ReplyPreview: View {
         case .sending: return L("secretary.overlay.sending")
         case .waiting: return L("secretary.overlay.sent")
         default: return task.prompt ?? ""
+        }
+    }
+}
+
+// MARK: - App control: receipts and confirmations
+
+/// One line, 28–32 high: what app control did, with Undo / Back while the
+/// view is still as it left it. It fades after about 4 seconds, held while
+/// hovered or focused; a question (which one?) stays until answered.
+private struct ReceiptBar: View {
+    let store: CoreStore
+    let receipt: ActionReceipt
+    @State private var hovering = false
+    @FocusState private var focused: Bool
+
+    static let lifetime = Duration.seconds(4)
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            Text(verbatim: receipt.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if let undo = receipt.undo, store.canUndo(receipt) {
+                Button(undo.label) { store.undo(receipt) }
+                    .focused($focused)
+            }
+            ForEach(Array(receipt.choices.enumerated()), id: \.offset) { _, choice in
+                Button(choice.title) { store.choose(choice, from: receipt) }
+                    .focused($focused)
+            }
+            if !receipt.fades {
+                Button {
+                    store.input.dismissReceipt(receipt.id)
+                } label: {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                }
+                .accessibilityLabel(LFallback("link.cancel", "Cancel"))
+            }
+        }
+        .buttonStyle(.borderless)
+        .font(.callout)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 28, maxHeight: 32)
+        .glassEffect(.regular, in: .capsule)
+        .onHover { hovering = $0 }
+        .onExitCommand { store.input.dismissReceipt(receipt.id) }
+        .task(id: receipt.id) {
+            AccessibilityNotification.Announcement(receipt.text).post()
+            guard receipt.fades else { return }
+            var left = Self.lifetime
+            let tick = Duration.milliseconds(250)
+            while left > .zero {
+                try? await Task.sleep(for: tick)
+                if Task.isCancelled { return }
+                if !hovering && !focused { left -= tick }
+            }
+            store.input.dismissReceipt(receipt.id)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("action-receipt")
+    }
+
+    private var symbol: String {
+        switch receipt.tone {
+        case .success: "checkmark"
+        case .info: "questionmark.circle"
+        case .failure: "exclamationmark.circle"
+        }
+    }
+
+    private var tint: Color {
+        switch receipt.tone {
+        case .success: Theme.primary
+        case .info: .secondary
+        case .failure: Theme.danger
+        }
+    }
+}
+
+/// A change waiting for the person: the verb, its real objects and count,
+/// where it was asked from, what follows, and Cancel / the exact action.
+/// Only a click (or a focused press) on the action runs it; Return in the
+/// editor never does. Confirmed, it is spent at once.
+private struct ProposalPreview: View {
+    let store: CoreStore
+    let proposal: SecretaryProposal
+
+    static let shownTargets = 3
+
+    var body: some View {
+        let source = proposal.source.detail ?? proposal.source.place.receiptTitle
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: "hand.raised").foregroundStyle(Theme.attention).accessibilityHidden(true)
+                Text(verbatim: LFallback("app.proposal.from", "From %@", source))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            if let note = proposal.note {
+                Text(verbatim: note).font(.caption).foregroundStyle(Theme.attention)
+            }
+            Text(verbatim: "\(proposal.verb)?")
+                .font(.callout.weight(.semibold))
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(proposal.targets.prefix(Self.shownTargets).enumerated()), id: \.offset) { _, line in
+                    Text(verbatim: line).lineLimit(1).truncationMode(.middle)
+                }
+                if proposal.targets.count > Self.shownTargets {
+                    Text(verbatim: LFallback("app.proposal.more", "+%lld more", proposal.targets.count - Self.shownTargets))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.callout)
+            .textSelection(.enabled)
+            Text(verbatim: proposal.impact)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button(LFallback("link.cancel", "Cancel")) { store.cancelProposal(proposal.id) }
+                    .disabled(proposal.confirmed)
+                Button {
+                    Task { await store.confirmProposal(proposal.id) }
+                } label: {
+                    if proposal.confirmed {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(verbatim: proposal.verb)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(destructive ? Theme.danger : Theme.primary)
+                .disabled(proposal.confirmed)
+                .accessibilityLabel("\(proposal.verb): \(proposal.target)")
+                .accessibilityIdentifier("proposal-confirm")
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(maxWidth: 480, alignment: .leading)
+        .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
+        .onExitCommand { store.cancelProposal(proposal.id) }
+        .task(id: proposal.id) {
+            AccessibilityNotification.Announcement("\(proposal.verb)? \(proposal.target)").post()
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(LFallback("app.proposal.title", "Confirm"))
+        .accessibilityIdentifier("action-proposal")
+    }
+
+    private var destructive: Bool {
+        switch proposal.change {
+        case let .approval(_, decision), let .prompt(_, decision): decision == .deny
+        case let .session(_, verb): verb == .stop || verb == .pause
+        case .archive: true
+        }
+    }
+}
+
+extension CoreStore.Place {
+    /// A page's name where no context line was frozen (Inbox, History).
+    var receiptTitle: String {
+        switch self {
+        case .section(.inbox): L("tab.inbox")
+        case .section(.history): L("tab.history")
+        case .secretary: L("sidebar.secretary")
+        case let .committee(name), let .threads(name): name
+        default: L("sidebar.secretary")
         }
     }
 }

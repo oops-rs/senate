@@ -27,23 +27,25 @@ struct InboxView: View {
     }
 
     @Bindable var store: CoreStore
-    var initialFilter: Filter = .all
-    @State private var filter: Filter
-    @State private var committee: String?
+    /// The filter a page opens with (Commissions, Approvals); nil keeps the
+    /// one in use. The filter and committee are the store's: the toolbar
+    /// and the Secretary's app control set the same values.
+    var initialFilter: Filter?
 
-    init(store: CoreStore, initialFilter: Filter = .all) {
+    init(store: CoreStore, initialFilter: Filter? = nil) {
         self.store = store
         self.initialFilter = initialFilter
-        _filter = State(initialValue: initialFilter)
     }
 
     var body: some View {
         let feed = store.inboxFeed
         let codex = store.state.codex
-        let committees = store.state.inboxFeed.committees(codex: codex)
-        let selectedCommittee = committee.flatMap { selection in
-            committees.count > 1 && committees.contains(selection) ? selection : nil
-        }
+        let filter = store.inboxFilter
+        // A committee chosen with nothing in it still narrows (to none, as
+        // said): the Secretary's filter reports zero honestly.
+        let selectedCommittee = store.inboxCommittee
+        let committees = Array(Set(store.state.inboxFeed.committees(codex: codex) + [selectedCommittee].compactMap { $0 }))
+            .sorted()
         let items = feed.items(matching: filter.core, committee: selectedCommittee, codex: codex)
         Group {
             if items.isEmpty {
@@ -60,11 +62,12 @@ struct InboxView: View {
             }
         }
         .navigationTitle(L("tab.inbox"))
-        .onChange(of: initialFilter) { _, next in filter = next }
-        .onChange(of: selectedCommittee) { _, next in committee = next }
+        .task(id: initialFilter) {
+            if let initialFilter { store.inboxFilter = initialFilter }
+        }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Picker(L("inbox.filters"), selection: $filter) {
+                Picker(L("inbox.filters"), selection: $store.inboxFilter) {
                     ForEach(Filter.allCases, id: \.self) { item in
                         Text(verbatim: item.title).tag(item)
                     }
@@ -75,7 +78,7 @@ struct InboxView: View {
                 .accessibilityIdentifier("inbox-view-filter")
             }
             let agents = store.inboxAgents
-            if committees.count > 1 || agents.count > 1 || store.agentFilter != nil {
+            if committees.count > 1 || selectedCommittee != nil || agents.count > 1 || store.agentFilter != nil {
                 ToolbarSpacer(.flexible)
                 ToolbarItem(placement: .primaryAction) {
                     filterMenu(committees: committees, agents: agents, selectedCommittee: selectedCommittee)
@@ -87,9 +90,9 @@ struct InboxView: View {
     private func filterMenu(committees: [String], agents: [AgentInfo], selectedCommittee: String?) -> some View {
         let active = selectedCommittee != nil || store.agentFilter != nil
         return Menu {
-            if committees.count > 1 {
+            if committees.count > 1 || selectedCommittee != nil {
                 Section(L("inbox.filter.committee")) {
-                    Picker(L("inbox.filter.committee"), selection: $committee) {
+                    Picker(L("inbox.filter.committee"), selection: $store.inboxCommittee) {
                         Text(verbatim: L("inbox.filter.all_committees")).tag(String?.none)
                         ForEach(committees, id: \.self) { name in
                             Text(verbatim: name).tag(Optional(name))
@@ -114,7 +117,7 @@ struct InboxView: View {
             if active {
                 Divider()
                 Button(L("inbox.filter.clear")) {
-                    committee = nil
+                    store.inboxCommittee = nil
                     store.agentFilter = nil
                 }
             }

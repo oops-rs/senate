@@ -12,6 +12,9 @@ import SwiftUI
 // - The tasks (`InputBar.tasks`): each tracked request's thread, progress,
 //   unread reply and error, whether or not the bar shows.
 // - At most one expanded preview (`InputBar.preview`) above the tasks.
+// - The Secretary's app control (`SecretaryActions.swift`): one pending
+//   confirmation (`InputBar.proposal`) and one short receipt
+//   (`InputBar.receipt`), in the same slot as the preview.
 
 /// Whom a tracked task (a request whose thread is followed) is addressed to.
 enum TaskRecipient: Hashable {
@@ -120,13 +123,21 @@ enum InputPresence: Equatable {
 enum InputPreview: Equatable {
     /// A task's reply, read-only, above its capsule.
     case reply(UUID)
-    // Milestone 3: action receipts and confirmation previews take this
-    // same slot (and the same Esc step), one at a time.
+}
+
+/// What the slot above the task capsules shows: a reply the person opened,
+/// else a change waiting for their confirmation, else a short receipt.
+enum InputSlot: Equatable {
+    case reply(UUID)
+    case proposal(SecretaryProposal)
+    case receipt(ActionReceipt)
 }
 
 /// What one Esc undid, innermost first.
 enum InputEscape: Equatable {
     case preview
+    /// A pending confirmation, cancelled: nothing was done.
+    case proposal
     /// The temporary target: the previous one is back, and so should the
     /// keyboard be where it was.
     case temporary
@@ -150,6 +161,9 @@ struct InputTask: Identifiable {
     let context: String?
     /// The page it was started from.
     let origin: CoreStore.Place
+    /// The source frozen when it was submitted (Secretary requests): what
+    /// it is about, whatever page is shown when it runs.
+    var request: SecretaryRequestContext?
     var receipt: SecretaryReceipt?
     var root: UInt64? { receipt?.root }
     var committee: String? { receipt?.committee }
@@ -163,6 +177,13 @@ struct InputTask: Identifiable {
 
     /// Waiting on the person (an escalation, no reply yet).
     var needsDecision: Bool { activity?.reason != nil && activity?.reply == nil }
+}
+
+/// How a task's message is posted and its thread read back: the core's
+/// Secretary / senator request paths; the tests' own.
+struct TaskTransport {
+    var post: (InputTask, String) async throws -> SecretaryReceipt
+    var read: (SecretaryReceipt) async throws -> SecretaryActivity
 }
 
 /// The window's editor and the tasks it started. Owned by CoreStore, so
@@ -184,6 +205,15 @@ final class InputBar {
     private(set) var override: InputTarget?
     private(set) var temporary: Temporary?
     private(set) var preview: InputPreview?
+    /// A change the Secretary proposed, waiting for the person: one at a
+    /// time, until confirmed or cancelled. A routine receipt never takes
+    /// its place.
+    private(set) var proposal: SecretaryProposal?
+    /// The last app-control result, one line; it fades.
+    private(set) var receipt: ActionReceipt?
+    /// Proposals confirmed or cancelled: a second confirmation of one does
+    /// nothing.
+    @ObservationIgnored private var spent: Set<UUID> = []
     /// Bumped to move the keyboard into the editor.
     private(set) var focusRequests = 0
     /// The session whose page shows its terminal alone: a browse page for
@@ -195,6 +225,8 @@ final class InputBar {
     private var lastSecretaryActivity: ContinuousClock.Instant?
     @ObservationIgnored private var requests: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private let defaults: UserDefaults?
+    /// Set by tests: posts instead of the core.
+    @ObservationIgnored var transport: TaskTransport?
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
@@ -259,19 +291,35 @@ final class InputBar {
 
     func requestFocus() { focusRequests += 1 }
 
-    /// Another page: its own target and presence; drafts and tasks stay.
+    /// Another page: its own target and presence; drafts and tasks stay,
+    /// and so does a pending confirmation (it carries its own source).
     func pageChanged() {
         override = nil
         temporary = nil
         preview = nil
+        receipt = nil
     }
 
-    /// Esc, innermost first: the preview, then the temporary target.
+    /// The slot above the capsules: an opened reply, else the pending
+    /// confirmation, else the receipt.
+    var slot: InputSlot? {
+        if case let .reply(id) = preview { return .reply(id) }
+        if let proposal { return .proposal(proposal) }
+        return receipt.map(InputSlot.receipt)
+    }
+
+    /// Esc, innermost first: the preview, a pending confirmation (cancelled),
+    /// then the temporary target. A receipt fades on its own; what it did
+    /// is undone with its Undo / Back, not Esc.
     @discardableResult
     func escape() -> InputEscape {
         if preview != nil {
             preview = nil
             return .preview
+        }
+        if let proposal, !proposal.confirmed {
+            cancel(proposal.id)
+            return .proposal
         }
         if let temporary {
             override = temporary.restore
@@ -311,8 +359,9 @@ final class InputBar {
     }
 
     @discardableResult
-    func addTask(_ recipient: TaskRecipient, context: String?, origin: CoreStore.Place) -> UUID {
-        let task = InputTask(recipient: recipient, context: context, origin: origin)
+    func addTask(_ recipient: TaskRecipient, context: String?, origin: CoreStore.Place,
+                 request: SecretaryRequestContext? = nil) -> UUID {
+        let task = InputTask(recipient: recipient, context: context, origin: origin, request: request)
         tasks.append(task)
         return task.id
     }
@@ -347,7 +396,55 @@ final class InputBar {
         override = nil
         temporary = nil
         preview = nil
+        proposal = nil
+        receipt = nil
         lastSecretaryActivity = nil
+    }
+
+    // MARK: Receipts and confirmations
+
+    /// Show a receipt. It never displaces a pending confirmation: it waits
+    /// behind it, and shows once that is handled.
+    func show(_ receipt: ActionReceipt) {
+        self.receipt = receipt
+    }
+
+    /// Fade the receipt, if it is still this one.
+    func dismissReceipt(_ id: UUID) {
+        if receipt?.id == id { receipt = nil }
+    }
+
+    /// Put a change to the person. A newer proposal replaces an older one
+    /// that was not confirmed: the older is spent, never run.
+    func propose(_ proposal: SecretaryProposal) {
+        if let old = self.proposal, !old.confirmed { spent.insert(old.id) }
+        self.proposal = proposal
+        preview = nil
+    }
+
+    /// Confirm: the proposal is spent at once (its button disabled) and
+    /// returned for running, once. Nil when it is not the pending one or
+    /// was already confirmed or cancelled.
+    func consume(_ id: UUID) -> SecretaryProposal? {
+        guard var proposal, proposal.id == id, !proposal.confirmed, !spent.contains(id) else { return nil }
+        spent.insert(id)
+        proposal.confirmed = true
+        self.proposal = proposal
+        return proposal
+    }
+
+    /// Cancel (or Esc): the proposal goes; nothing was done.
+    func cancel(_ id: UUID) {
+        guard let proposal, proposal.id == id, !proposal.confirmed else { return }
+        spent.insert(id)
+        self.proposal = nil
+    }
+
+    /// A confirmed proposal has run (or was found stale): its result
+    /// replaces it.
+    func finish(_ id: UUID, with receipt: ActionReceipt?) {
+        if proposal?.id == id { proposal = nil }
+        if let receipt { self.receipt = receipt }
     }
 
     /// Post `prompt` in a task's thread (its first message starts one),
@@ -801,9 +898,14 @@ extension CoreStore {
         return true
     }
 
-    /// Return in the editor, or its send button.
+    /// Return in the editor, or its send button. Addressed to the
+    /// Secretary, what is plainly app control (open, filter, the
+    /// inspector, a change to confirm) is done here first: the Secretary is
+    /// not asked, nor started. Return never confirms a proposal.
     func sendInput() {
-        guard let target = inputTarget, inputBlockReason(target) == nil, !inputBusy(target) else { return }
+        guard let target = inputTarget, !inputBusy(target) else { return }
+        if runAppControl(target) { return }
+        guard inputBlockReason(target) == nil else { return }
         switch target {
         case let .session(id):
             guard let line = session(id) else { return }
@@ -819,9 +921,11 @@ extension CoreStore {
         }
     }
 
-    /// A new request (a task made for it) or a task's follow-up.
+    /// A new request (a task made for it) or a task's follow-up. A new
+    /// Secretary request freezes the page it is asked from; a follow-up
+    /// keeps its task's.
     func sendTask(_ target: InputTarget) {
-        guard state.online, let core = core as? AppCore else { return }
+        guard state.online, let transport = input.transport ?? coreTransport else { return }
         let key = draftKey(target)
         let submitted = input.draft(key).text
         let prompt = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -838,24 +942,40 @@ extension CoreStore {
             case .secretary: nil
             case .senator: secretaryContext?.detail
             }
-            id = input.addTask(recipient, context: context, origin: place)
+            id = input.addTask(recipient, context: context, origin: place,
+                               request: recipient.isSecretary ? freezeRequestContext() : nil)
         case let .task(task):
             id = task
         default:
             return
         }
-        input.send(id, prompt: prompt, from: key, submitted: submitted) { task, prompt in
+        input.send(id, prompt: prompt, from: key, submitted: submitted, post: transport.post,
+                   readActivity: transport.read)
+    }
+
+    /// The prompt as a task's recipient gets it: a Secretary request with
+    /// the source frozen when it was made.
+    static func taskBody(_ task: InputTask, prompt: String) -> String {
+        guard task.recipient.isSecretary else { return prompt }
+        if let request = task.request { return request.body(prompt) }
+        return task.context.map { "\(prompt)\n\n[ctx: \($0)]" } ?? prompt
+    }
+
+    /// The core's request paths.
+    private var coreTransport: TaskTransport? {
+        guard let core = core as? AppCore else { return nil }
+        return TaskTransport(post: { task, prompt in
+            let body = CoreStore.taskBody(task, prompt: prompt)
             switch task.recipient {
             case .secretary:
-                let body = task.context.map { "\(prompt)\n\n[ctx: \($0)]" } ?? prompt
                 return try await sendSecretaryPrompt(core: core, body: body, thread: task.root)
             case let .senator(committee, _, senator):
                 return try await sendSenatorOverlayPrompt(core: core, committee: committee, senator: senator,
-                                                          body: prompt, thread: task.root)
+                                                          body: body, thread: task.root)
             }
-        } readActivity: { receipt in
+        }, read: { receipt in
             try await secretaryActivity(core: core, receipt: receipt)
-        }
+        })
     }
 }
 

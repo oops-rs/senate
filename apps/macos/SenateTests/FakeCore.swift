@@ -247,7 +247,10 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         try record("start")
         self.listener = listener
     }
-    func stopSession(label: String) async throws { try record("stop \(label)") }
+    func stopSession(label: String) async throws {
+        try record("stop \(label)")
+        await hold()
+    }
     func take(committee: String, thread: UInt64) async throws {
         try record("take \(committee) \(thread)")
     }
