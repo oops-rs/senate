@@ -1,4 +1,4 @@
-//! `senate inbox`, `senate ask`, `senate reply`, and `senate thread` subcommands.
+//! Inbox and legacy messaging commands.
 
 use super::*;
 
@@ -18,44 +18,6 @@ pub(super) enum InboxCmd {
         #[arg(long)]
         reason: Option<String>,
     },
-}
-
-#[derive(clap::Args)]
-pub(super) struct ShowThread {
-    /// A seq in the thread.
-    #[arg(add = ArgValueCandidates::new(completion::threads))]
-    seq: u64,
-    /// The committee (default: the one `senate committee where` shows for this directory).
-    #[arg(long, add = ArgValueCandidates::new(completion::committees))]
-    committee: Option<CommitteeId>,
-    /// Print the daemon's result as JSON.
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Subcommand)]
-pub(super) enum ThreadCmd {
-    /// Print a thread: each event with who wrote it, when, and what.
-    #[command(after_help = "Examples:
-  senate thread 12
-  senate thread 12 --committee refund-v2 --json")]
-    Show(ShowThread),
-    /// Take a thread over: nothing more of it goes to agents.
-    Take {
-        /// The thread's root seq.
-        #[arg(add = ArgValueCandidates::new(completion::threads))]
-        thread: u64,
-        /// The committee (default: the one `senate committee where` shows for this directory).
-        #[arg(long, add = ArgValueCandidates::new(completion::committees))]
-        committee: Option<CommitteeId>,
-    },
-    /// Convene and run cross-committee multi-party conferences.
-    Conference(cli_conference::Conference),
-    /// Simulate chat in a bound group and read the replies
-    #[command(after_help = "Examples:
-  senate thread chat send --committee refund-v2 \"ask bob about refunds\"
-  senate thread chat thread sim:01j… --wait")]
-    Chat(cli_chat::Chat),
 }
 
 pub(super) async fn inbox(
@@ -218,7 +180,11 @@ async fn inbox_close(
         },
     )
     .await?;
-    Ok(match locale {
+    Ok(render_close(&posted, thread, locale))
+}
+
+pub(super) fn render_close(posted: &Posted, thread: u64, locale: Locale) -> String {
+    match locale {
         Locale::Zh => format!(
             "已关闭 {} 上的 thread {}（seq {}）。",
             posted.committee, thread, posted.seq
@@ -227,7 +193,7 @@ async fn inbox_close(
             "Closed thread {} on {} (seq {}).",
             thread, posted.committee, posted.seq
         ),
-    })
+    }
 }
 
 /// Hide inactive seats while retaining the docket's open tasks.
@@ -396,81 +362,6 @@ pub(super) fn close_thread(
     let text = runtime(false)?.block_on(inbox_close(&paths, thread, committee, reason, locale))?;
     output.print(&text);
     Ok(())
-}
-
-pub(super) fn run_thread(command: ThreadCmd, output: Output) -> anyhow::Result<()> {
-    let verbose = output.verbose;
-    match command {
-        ThreadCmd::Show(ShowThread {
-            seq,
-            committee,
-            json,
-        }) => {
-            let paths = Paths::from_env()?;
-            runtime(false)?.block_on(async {
-                let caller = ipc::caller_session(&paths.socket()).await?;
-                let committee =
-                    committee_here(committee.or_else(|| caller.as_ref()?.committee.clone()))
-                        .await?;
-                let (reply, locale) =
-                    speak::thread_as(&paths.socket(), caller.as_ref(), committee, Seq(seq)).await?;
-                if json {
-                    print_json(&reply)
-                } else {
-                    let mut text = match crate::format::terminal_markdown() {
-                        Some(markdown) => speak::render_thread_with(
-                            &reply,
-                            locale,
-                            &markdown,
-                            crate::format::Clock::for_stdout(),
-                        ),
-                        None => speak::render_thread(&reply, locale),
-                    };
-                    if !verbose {
-                        let aliases: Option<KnownAliases> =
-                            daemon_call(&paths, &Request::Aliases).await.ok();
-                        text = crate::format::display_bylines(
-                            &text,
-                            aliases.as_ref(),
-                            Some(&reply.committee),
-                        );
-                    }
-                    output.print(&text);
-                    Ok(())
-                }
-            })
-        }
-        ThreadCmd::Take { thread, committee } => {
-            let paths = Paths::from_env()?;
-            let locale = BridgeConfig::locale_at(&paths.config());
-            let posted: Posted = runtime(false)?.block_on(async {
-                let committee = committee_here(committee).await?;
-                daemon_call(
-                    &paths,
-                    &Request::Take {
-                        session: SessionSelector::default(),
-                        thread: Seq(thread),
-                        id: Some(EventId::new()),
-                        committee: Some(committee),
-                    },
-                )
-                .await
-            })?;
-            output.print(&match locale {
-                Locale::Zh => format!(
-                    "你接管了 {} 上的 thread {thread}（seq {}）。",
-                    posted.committee, posted.seq
-                ),
-                Locale::En => format!(
-                    "You took thread {thread} on {} over (seq {}).",
-                    posted.committee, posted.seq
-                ),
-            });
-            Ok(())
-        }
-        ThreadCmd::Conference(args) => cli_conference::run(args),
-        ThreadCmd::Chat(args) => cli_chat::run(args),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

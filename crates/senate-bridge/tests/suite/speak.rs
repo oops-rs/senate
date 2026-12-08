@@ -1749,3 +1749,132 @@ mod forwarded_reply {
         assert_eq!(stored.to, [claude("alice")]);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn canonical_thread_commands_execute_through_the_daemon_and_server() {
+    use senate_core::{
+        ExecutionAuthPayload, Hub, Principal, RosterConfig, SeatedAgent, StatusPayload, StatusState,
+    };
+    use senate_log::MemoryStore;
+    use senate_server::{Server, ServerConfig, TokenConfig};
+    use std::sync::Arc;
+
+    let mut h = Harness::new().await;
+    let server = Server::start(
+        ServerConfig::new(
+            RosterConfig {
+                principals: vec![Principal::new(name("alice")), Principal::new(name("bob"))],
+                agents: vec![SeatedAgent::new(path("codex"), name("bob"))],
+                ..Default::default()
+            },
+            vec![TokenConfig::with_token(name("alice"), "tok-alice")],
+        ),
+        Arc::new(MemoryStore::new()),
+    )
+    .await
+    .unwrap();
+    h.config.server_url = server.base_url();
+    h.start().await;
+    let project = h.workdir("p", Some("refund-v2"));
+    let args = [
+        "thread",
+        "send",
+        "--to",
+        "codex",
+        "--request",
+        "Review the header",
+    ];
+    let result = senate(&h, &args, None, Some(&project)).await;
+    assert!(result.status.success(), "{args:?}: {}", err(&result));
+    let source = committee();
+    let root = server
+        .hub
+        .read(&source, Seq(0), 10)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(root.kind, Kind::Request);
+    let seq = root.seq.to_string();
+    for args in [
+        vec!["thread", "send", "--thread", &seq, "More context"],
+        vec!["thread", "send", "--thread", &seq, "--to", "bob", "For Bob"],
+        vec!["thread", "assign", &seq, "--to", "codex"],
+        vec!["thread", "assign", &seq],
+        vec!["thread", "authorize", &seq],
+        vec!["thread", "close", &seq, "--hold"],
+        vec!["thread", "close", &seq, "--decision", "Keep the header"],
+    ] {
+        let result = senate(&h, &args, None, Some(&project)).await;
+        assert!(result.status.success(), "{args:?}: {}", err(&result));
+    }
+    let other: senate_core::CommitteeId = "other".parse().unwrap();
+    server
+        .hub
+        .append(NewEvent::new(
+            other.clone(),
+            Kind::Note,
+            person("alice"),
+            "Seed",
+        ))
+        .await
+        .unwrap();
+    let result = senate(
+        &h,
+        &["thread", "forward", &seq, "--to", "other::codex"],
+        None,
+        Some(&project),
+    )
+    .await;
+    assert!(result.status.success(), "{}", err(&result));
+    let dest = server
+        .hub
+        .read(&other, Seq(1), 10)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(dest.kind, Kind::Question);
+    assert_eq!(senate_core::Origin::of(&dest).unwrap().thread, root.seq);
+
+    let thread = server.hub.thread(&source, root.seq).await.unwrap();
+    assert!(
+        thread
+            .iter()
+            .any(|e| e.body == "More context" && e.to == root.to)
+    );
+    assert!(
+        thread
+            .iter()
+            .any(|e| e.body == "For Bob" && e.to == [person("bob")])
+    );
+    let statuses: Vec<_> = thread.iter().filter_map(StatusPayload::of).collect();
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.next_owner.as_ref() == root.to.first())
+    );
+    assert!(statuses.iter().any(|s| s.takeover == Some(name("alice"))));
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.state == StatusState::Suspended && s.takeover.is_none())
+    );
+    assert!(statuses.iter().any(|s| s.state == StatusState::Archived));
+    assert!(
+        thread
+            .iter()
+            .any(|e| ExecutionAuthPayload::grant_of(e).is_some())
+    );
+    assert!(
+        server
+            .hub
+            .brief(&source)
+            .await
+            .unwrap()
+            .decisions
+            .iter()
+            .any(|d| d.body == "Keep the header")
+    );
+    h.stop().await;
+}

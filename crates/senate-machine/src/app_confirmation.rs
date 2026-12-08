@@ -557,6 +557,25 @@ pub(crate) fn request_reason(
             format!("拒绝桌面事项 {committee} #{seq}"),
             format!("Refuse desk item {committee} #{seq}"),
         ),
+        Request::ThreadMutate {
+            committee,
+            thread,
+            operation,
+            ..
+        } => match operation {
+            senate_core::api::ThreadOperation::Forward { to, .. } => locale.pick(
+                format!("转发并授权 {committee} #{thread} 给 {to}"),
+                format!("Forward and authorize {committee} #{thread} for {to}"),
+            ),
+            senate_core::api::ThreadOperation::Authorize { refuse: true } => locale.pick(
+                format!("拒绝授权 {committee} #{thread}"),
+                format!("Refuse execution authorization for {committee} #{thread}"),
+            ),
+            _ => locale.pick(
+                format!("授权执行 {committee} #{thread}"),
+                format!("Authorize execution of {committee} #{thread}"),
+            ),
+        },
         Request::Authorize { committee, seq, .. } => locale.pick(
             format!("授权执行已转发请求 {committee} #{seq}"),
             format!("Authorize execution of forwarded request {committee} #{seq}"),

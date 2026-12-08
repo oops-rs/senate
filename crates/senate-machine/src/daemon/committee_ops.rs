@@ -721,6 +721,40 @@ impl Shared {
             .await
     }
 
+    pub(super) async fn on_thread_mutate(
+        &self,
+        selector: &SessionSelector,
+        committee: CommitteeId,
+        thread: Seq,
+        id: EventId,
+        operation: api::ThreadOperation,
+    ) -> Result<Posted, IpcError> {
+        let from = if selector == &SessionSelector::default() {
+            self.person()
+        } else {
+            let session = self.resolve(selector)?;
+            let secretary = if operation.requires_execution_authority() {
+                self.holds_execution_proxy(&session.agent).await
+            } else {
+                false
+            };
+            if operation.requires_execution_authority() && !secretary {
+                return Err(IpcError::new(
+                    codes::NOT_A_PERSON,
+                    "execution authority requires a person or an active Desk Secretary proxy",
+                ));
+            }
+            if !secretary && self.bound(&session)? != committee {
+                return Err(IpcError::bad_request(
+                    "operate on a thread in your bound committee",
+                ));
+            }
+            Address::senator(&session.agent)
+        };
+        self.post(operation.append_command(committee, from, thread, id))
+            .await
+    }
+
     pub(super) async fn on_take(
         &self,
         selector: &SessionSelector,

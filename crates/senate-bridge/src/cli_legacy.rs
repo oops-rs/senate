@@ -21,7 +21,8 @@ const MOVED: &[Rename] = &[
     r(&["session", "watch"], &["watch"]),
     r(&["session", "start"], &["spawn"]),
     r(&["setup", "update"], &["update"]),
-    r(&["thread", "close"], &["inbox", "close"]),
+    r(&["inbox", "close"], &["thread", "close"]),
+    r(&["inbox", "archive"], &["thread", "close"]),
     r(&["tell"], &["ask", "--note"]),
     r(&["committees"], &["committee"]),
     r(&["desk-worker"], &["desk", "worker"]),
@@ -70,7 +71,8 @@ pub(super) fn point(old: &str, new: &str) {
             | "session watch"
             | "session start"
             | "setup update"
-            | "thread close"
+            | "inbox close"
+            | "inbox archive"
             | "committee memory search"
             | "memory search"
     ) {
@@ -149,12 +151,6 @@ mod tests {
             "update --check",
             "setup update",
             "update",
-        ),
-        (
-            "thread close 12",
-            "inbox close 12",
-            "thread close",
-            "inbox close",
         ),
         (
             "committee memory search storage --all-committees",

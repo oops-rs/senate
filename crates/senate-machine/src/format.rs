@@ -808,9 +808,9 @@ fn posted_back(event: &Event, locale: Locale) -> String {
 
 fn is_forwarded_request(event: &Event) -> bool {
     event.kind == Kind::Request
-        && event.from == Address::Speaker
         && event.thread.is_none()
         && event.meta.contains_key(meta::ORIGIN)
+        && (event.from == Address::Speaker || event.meta.contains_key(meta::EXECUTION_AUTH))
 }
 
 fn verified_execution_auth(

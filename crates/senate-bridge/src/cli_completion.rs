@@ -533,6 +533,16 @@ fn named_committee() -> Option<CommitteeId> {
     })
 }
 
+pub(super) fn forward_targets() -> Vec<CompletionCandidate> {
+    let mut targets = recipients();
+    targets.extend(committees().into_iter().map(|committee| {
+        let mut name = committee.get_value().to_os_string();
+        name.push("::chair");
+        CompletionCandidate::new(name)
+    }));
+    targets
+}
+
 pub(super) fn threads() -> Vec<CompletionCandidate> {
     named_committee().map_or_else(Vec::new, threads_on)
 }

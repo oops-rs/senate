@@ -10,6 +10,7 @@ mod joint;
 mod roles;
 mod secretary_work;
 mod sse;
+mod thread_ops;
 mod triggers;
 pub(crate) mod worker;
 
@@ -634,6 +635,12 @@ async fn append(
             event.committee
         )));
     }
+    if event
+        .meta
+        .contains_key(senate_core::api::ThreadOperation::META_KEY)
+    {
+        return thread_ops::execute(&state, &person, event).await.map(Json);
+    }
     // Decoding keeps unknown address forms (`Address::Other`) so stored
     // events always read back; as input they are invalid.
     let unknown = std::iter::once(&event.from)
@@ -650,6 +657,18 @@ async fn append(
     // Speaker's office, naming who acts; or for a child Senate's office,
     // as its registered Speaker. Not as the committee, a guest, or
     // somebody else.
+    if [
+        meta::EXECUTION_REFUSED,
+        meta::THREAD_FORWARD,
+        meta::THREAD_ASSIGNEE,
+    ]
+    .iter()
+    .any(|key| event.meta.contains_key(*key))
+    {
+        return Err(ApiFailure::forbidden(
+            "mailbox provenance is issued by the server",
+        ));
+    }
     let mut event = event;
     let sender = match &event.from {
         Address::Senator(from) => {
@@ -767,9 +786,12 @@ async fn check_execution_auth_grant(state: &AppState, event: &NewEvent) -> Resul
         .thread(&event.committee, root_seq)
         .await?
         .iter()
-        .any(|e| senate_core::ExecutionAuthPayload::grant_of(e).is_some() && event.id != e.id);
+        .any(|e| {
+            e.meta.contains_key(meta::EXECUTION_REFUSED)
+                || (senate_core::ExecutionAuthPayload::grant_of(e).is_some() && event.id != e.id)
+        });
     if other_grant {
-        return refused("the forwarded request has already been authorized");
+        return refused("the forwarded request already has an execution decision");
     }
     Ok(())
 }
@@ -1195,7 +1217,19 @@ async fn check_status(
         )));
     };
     if roster.is_agent_address(&event.from) {
-        if !root.to.contains(&event.from) {
+        let assigned = if root.to.contains(&event.from) {
+            true
+        } else {
+            state
+                .hub
+                .thread(&event.committee, thread)
+                .await?
+                .iter()
+                .rev()
+                .find_map(senate_core::task::mailbox_assignee)
+                .is_some_and(|assignee| assignee == event.from)
+        };
+        if !assigned {
             // The asker closes its own thread once the answer settles it:
             // `archived` and nothing else, exactly as the addressee could.
             if asked_it(root, &event.from) {

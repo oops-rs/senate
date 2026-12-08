@@ -1148,6 +1148,7 @@ macro_rules! request_selector {
             | Request::Task { session, .. }
             | Request::Escalate { session, .. }
             | Request::Take { session, .. }
+            | Request::ThreadMutate { session, .. }
             | Request::Inbox { session, .. }
             | Request::Checkpoint { session, .. }
             | Request::Send { session, .. }
