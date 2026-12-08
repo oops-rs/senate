@@ -56,9 +56,7 @@ struct ScenesView: View {
                 SectionHeader(L("scenes.built_in"))
                 ForEach(library.offered) { offer in
                     HStack(alignment: .firstTextBaseline) {
-                        Text(verbatim: offer.name).font(.headline)
-                        Text(verbatim: offer.version).foregroundStyle(.secondary)
-                        Text(verbatim: L("scenes.built_in_offer")).font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: InstalledScene.displayName(for: offer.key)).font(.headline)
                         Spacer()
                         Button(L("scenes.built_in_add")) {
                             inspect(offer.archive, builtIn: offer.key, then: { adding = $0 })

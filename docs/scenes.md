@@ -7,7 +7,7 @@ person installs the scenes they want, and a release may carry a few built in
 
 ## Installing
 
-Open **Scenes** in the sidebar, choose **Add Scene…**, and pick a bundle
+Choose **Scenes → Manage Scenes** in the app menu, click **Add Scene…**, and pick a bundle
 folder or a `.senatescene` file (that folder's files in an uncompressed zip,
 as `senate scene pack` writes it). Before anything is
 copied, the app checks the bundle completely and shows the person the scene's
@@ -21,8 +21,8 @@ Senate home belongs to the daemon, so scenes are not stored there. `<id>` is
 a random 128-bit identity created at installation. The scene's origin,
 storage and Observe grant are named by this identity, never by the manifest's
 `name`. If the same bundle is installed twice, the app creates two scenes
-that share nothing. Each installed scene appears as a sidebar row. With no
-scenes installed, a single **Scenes** row opens the place that explains them.
+that share nothing. Each installed scene appears in the **Scenes** menu.
+The app menu is available when **Show in Dock** is on.
 
 **Update…** on an installed scene checks a new bundle, shows what changes in
 its requests (capabilities, cards and links), and replaces the bundle under
@@ -41,17 +41,16 @@ folder path, so storage and the grant survive app restarts.
 
 A release may carry scenes in `Senate.app/Contents/Resources/Scenes/*.senatescene`
 (`scripts/release.sh` checks and copies them from `apps/macos/BundledScenes/`
-or `SENATE_BUNDLED_SCENES`). At launch, each one not yet installed is
-installed exactly as **Add Scene…** would: the same checks, a new random
-identity, its own storage, and no access until the person presses **Allow**
-on its page. It is marked **Built in**, keyed by its file name. Once removed,
-it stays removed and is offered under **Built in** in the Scenes place with
-an **Add** button. A newer bundled version replaces an installed one at
-launch only when it asks for nothing more (no new capability or card and the
-same links request); otherwise the Scenes place shows the usual Update sheet.
-An archive that fails the checks is logged and skipped. Nothing is
-downloaded, and a build with no built-in scenes behaves as if the feature
-were absent.
+or `SENATE_BUNDLED_SCENES`). Uninstalled archives are listed by filename under
+**Built in** in **Manage Scenes**, including those previously removed. Choose
+**Add** to validate the archive and review its manifest before confirming
+installation. Once installed, the scene has its own identity and storage.
+Access requires **Allow** on the scene's page.
+
+A newer bundled version replaces an installed one at launch only when it
+asks for nothing more (no new capability or card and the same links request).
+Otherwise, **Manage Scenes** shows the usual Update sheet. The app uses local
+archives for both offers and updates.
 
 ## Bundle rules
 

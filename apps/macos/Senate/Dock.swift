@@ -204,6 +204,19 @@ struct SenateCommands: Commands {
                     .disabled(true)
             }
         }
+        CommandMenu(L("scenes.title")) {
+            ForEach(store.scenes.scenes) { scene in
+                Button(scene.displayName) {
+                    store.select(.scene(scene.id))
+                    store.showWindow()
+                }
+            }
+            if !store.scenes.scenes.isEmpty { Divider() }
+            Button(L("scenes.manage")) {
+                store.select(.scenes)
+                store.showWindow()
+            }
+        }
     }
 
     private var activeSession: SessionLine? {

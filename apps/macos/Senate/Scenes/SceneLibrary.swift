@@ -73,14 +73,11 @@ struct SceneAsksChange: Equatable {
     var grows: Bool { !addedCapabilities.isEmpty || !addedReads.isEmpty || !addedWrites.isEmpty || topologyChanged }
 }
 
-/// A scene the app carries that is not installed: one the person removed,
-/// offered again.
+/// An uninstalled archive the app carries. Its contents are checked when chosen.
 struct BuiltInScene: Identifiable, Hashable {
     /// The archive's name without `.senatescene`.
     let key: String
     let archive: URL
-    let name: String
-    let version: String
     var id: String { key }
 }
 
@@ -111,11 +108,11 @@ enum SceneVersion {
 @MainActor
 @Observable
 final class SceneLibrary {
-    /// The scenes, oldest first (the sidebar's order).
+    /// The scenes, oldest first.
     private(set) var scenes: [InstalledScene] = []
     /// A scene that could not be read back (shown in the Scenes place).
     private(set) var damaged: [String] = []
-    /// Built-in scenes the person removed, offered again.
+    /// Built-in scenes available to add.
     private(set) var offered: [BuiltInScene] = []
     /// Installed built-in scenes whose newer bundled version asks for more:
     /// scene id to the archive, waiting for the person's Update.
@@ -150,7 +147,7 @@ final class SceneLibrary {
         return nil
     }
 
-    /// The app's built-in scenes (`installBuiltIn`), if it carries any.
+    /// The app's built-in scenes (`loadBuiltIn`), if it carries any.
     @ObservationIgnored private let builtIn: URL?
 
     init(root: URL = SceneLibrary.defaultRoot(), development: URL? = SceneLibrary.developmentFolder(), builtIn: URL? = nil) {
@@ -225,36 +222,22 @@ final class SceneLibrary {
         Bundle.main.resourceURL?.appendingPathComponent("Scenes", isDirectory: true)
     }
 
-    /// The built-in keys the person removed (`built-in.json` beside the scenes).
-    private var removedFile: URL { root.appendingPathComponent("built-in.json") }
-    private struct Removed: Codable { var removed: [String] }
-
-    private func removedBuiltIn() -> Set<String> {
-        guard let data = try? Data(contentsOf: removedFile), let file = try? JSONDecoder().decode(Removed.self, from: data) else { return [] }
-        return Set(file.removed)
-    }
-
-    private func setRemoved(_ key: String, _ removed: Bool) {
-        var keys = removedBuiltIn()
-        guard keys.contains(key) != removed else { return }
-        if removed { keys.insert(key) } else { keys.remove(key) }
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? JSONEncoder().encode(Removed(removed: keys.sorted())).write(to: removedFile, options: .atomic)
-    }
-
-    /// At launch: install each built-in scene that is not installed and was
-    /// not removed, through the same checks as Add Scene; update an
-    /// installed one to a newer bundled version when it asks for nothing
-    /// more (otherwise it waits for the person's Update); offer the removed
-    /// ones again. An archive that fails the checks is logged and skipped.
-    func installBuiltIn() {
+    /// List uninstalled archives without unpacking them. Check installed
+    /// scenes for newer bundled versions and ask before expanding access.
+    func loadBuiltIn() {
         guard let folder = builtIn,
               let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
-        let removed = removedBuiltIn()
         var offers: [BuiltInScene] = []
         for name in names.sorted() where name.hasSuffix(".senatescene") {
             let key = String(name.dropLast(".senatescene".count))
             let archive = folder.appendingPathComponent(name, isDirectory: false)
+            guard let scene = scenes.first(where: { $0.builtIn == key }) else {
+                // A damaged installation is already listed in Manage Scenes.
+                if !installedBuiltIn.contains(key) {
+                    offers.append(BuiltInScene(key: key, archive: archive))
+                }
+                continue
+            }
             let candidate: Candidate
             do {
                 candidate = try inspect(archive, builtIn: key)
@@ -262,26 +245,15 @@ final class SceneLibrary {
                 Log.app.error("scenes: built-in \(name, privacy: .public) refused: \(String(describing: error), privacy: .public)")
                 continue
             }
-            if let scene = scenes.first(where: { $0.builtIn == key }) {
-                let newer = SceneVersion.newer(candidate.manifest.version, than: scene.manifest.version)
-                if !newer || candidate.bundle.digest == scene.digest {
-                    discard(candidate)
-                } else if SceneAsksChange(from: scene.manifest, to: candidate.manifest).grows {
-                    discard(candidate)
-                    waitingUpdates[scene.id] = archive
-                } else {
-                    do { try update(scene.id, with: candidate) } catch {
-                        Log.app.error("scenes: built-in \(name, privacy: .public) update failed: \(String(describing: error), privacy: .public)")
-                    }
-                }
-            } else if installedBuiltIn.contains(key) {
-                discard(candidate) // installed but unreadable: shown as damaged, not installed twice
-            } else if removed.contains(key) {
-                offers.append(BuiltInScene(key: key, archive: archive, name: candidate.manifest.name, version: candidate.manifest.version))
+            let newer = SceneVersion.newer(candidate.manifest.version, than: scene.manifest.version)
+            if !newer || candidate.bundle.digest == scene.digest {
                 discard(candidate)
+            } else if SceneAsksChange(from: scene.manifest, to: candidate.manifest).grows {
+                discard(candidate)
+                waitingUpdates[scene.id] = archive
             } else {
-                do { try install(candidate) } catch {
-                    Log.app.error("scenes: built-in \(name, privacy: .public) install failed: \(String(describing: error), privacy: .public)")
+                do { try update(scene.id, with: candidate) } catch {
+                    Log.app.error("scenes: built-in \(name, privacy: .public) update failed: \(String(describing: error), privacy: .public)")
                 }
             }
         }
@@ -356,7 +328,6 @@ final class SceneLibrary {
             throw error
         }
         if let key = candidate.builtIn {
-            setRemoved(key, false)
             offered.removeAll { $0.key == key }
         }
         reload()
@@ -392,10 +363,9 @@ final class SceneLibrary {
         guard InstalledScene.validID(id), scene(id)?.development != true else { return }
         let dir = folder(id)
         let key = scene(id)?.builtIn ?? readRecord(in: dir)?.built_in
-        if let key { setRemoved(key, true) }
         if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at: dir) }
         reload()
-        if key != nil { installBuiltIn() }
+        if key != nil { loadBuiltIn() }
     }
 
     private func writeRecord(_ record: Record, in dir: URL) throws {

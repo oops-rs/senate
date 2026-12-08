@@ -245,7 +245,7 @@ final class CoreStore {
             return SceneLibrary(root: dir, development: nil)
         }
         let library = SceneLibrary(builtIn: SceneLibrary.builtInFolder())
-        library.installBuiltIn()
+        library.loadBuiltIn()
         return library
     }
 

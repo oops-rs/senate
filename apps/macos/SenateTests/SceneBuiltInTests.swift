@@ -2,13 +2,11 @@ import Foundation
 import Testing
 @testable import Senate
 
-/// Scenes the app carries (`Resources/Scenes/*.senatescene`): installed at
-/// launch through the same checks as Add Scene, once; removed ones stay
-/// removed and are offered; newer versions update only when they ask for
-/// nothing more; a bad archive is skipped.
+/// Bundled scenes are offered without unpacking. Installed ones update
+/// automatically only when the new version asks for nothing more.
 @MainActor
 @Suite struct SceneBuiltInTests {
-    let scenes = SceneFixture.scratch("library")
+    let scenes = SceneFixture.scratch("library").appendingPathComponent("Scenes", isDirectory: true)
     let bundled = SceneFixture.scratch("bundled")
 
     /// Put `<key>.senatescene` among the app's built-in scenes.
@@ -22,19 +20,33 @@ import Testing
     /// The app launching: a library over the same folders, then the built-in pass.
     func launch() -> SceneLibrary {
         let library = SceneLibrary(root: scenes, development: nil, builtIn: bundled)
-        library.installBuiltIn()
+        library.loadBuiltIn()
         return library
     }
 
-    @Test func firstLaunchInstallsOnceWithNoAccess() throws {
+    @discardableResult
+    func addFirstOffer(from library: SceneLibrary) throws -> InstalledScene {
+        let offer = try #require(library.offered.first)
+        return try library.install(library.inspect(offer.archive, builtIn: offer.key))
+    }
+
+    @Test func firstLaunchOffersWithoutUnpacking() throws {
         try ship()
-        let first = launch()
-        let scene = try #require(first.scenes.first)
-        #expect(first.scenes.count == 1)
+        let library = launch()
+        #expect(library.scenes.isEmpty)
+        #expect(library.offered.map(\.key) == ["fixture"])
+        #expect(!FileManager.default.fileExists(atPath: scenes.path))
+    }
+
+    @Test func optingInInstallsOnceWithNoAccess() throws {
+        try ship()
+        let library = launch()
+        let scene = try addFirstOffer(from: library)
+        #expect(library.scenes.count == 1)
         #expect(scene.builtIn == "fixture" && !scene.development && InstalledScene.validID(scene.id))
         #expect(scene.manifest.name == "Fixture")
         #expect(SceneAccess.load("local", scene: scene.id) == nil)
-        #expect(first.offered.isEmpty)
+        #expect(library.offered.isEmpty)
 
         let again = launch()
         #expect(again.scenes.map(\.id) == [scene.id])
@@ -44,18 +56,16 @@ import Testing
     @Test func aRemovedBuiltInStaysRemovedAndIsOffered() throws {
         try ship()
         let library = launch()
-        let scene = try #require(library.scenes.first)
+        let scene = try addFirstOffer(from: library)
         try library.remove(scene.id)
         #expect(library.scenes.isEmpty)
         #expect(library.offered.map(\.key) == ["fixture"])
-        #expect(library.offered.first?.name == "Fixture")
 
         let relaunched = launch()
         #expect(relaunched.scenes.isEmpty)
-        let offer = try #require(relaunched.offered.first)
 
         // Add: the same path as any scene, under a new identity, and no longer offered.
-        let added = try relaunched.install(try relaunched.inspect(offer.archive, builtIn: offer.key))
+        let added = try addFirstOffer(from: relaunched)
         #expect(added.id != scene.id && added.builtIn == "fixture")
         #expect(relaunched.offered.isEmpty)
         #expect(launch().scenes.map(\.id) == [added.id])
@@ -63,7 +73,7 @@ import Testing
 
     @Test func aNewerVersionAskingNoMoreUpdatesInPlace() throws {
         try ship()
-        let old = try #require(launch().scenes.first)
+        let old = try addFirstOffer(from: launch())
         try ship(manifest: SceneFixture.manifest(["version": "1.1.0"]))
         let library = launch()
         let updated = try #require(library.scenes.first)
@@ -75,7 +85,7 @@ import Testing
 
     @Test func aNewerVersionAskingMoreWaitsForTheSheet() throws {
         try ship()
-        let old = try #require(launch().scenes.first)
+        let old = try addFirstOffer(from: launch())
         let more: [String: Any?] = [
             "version": "2.0.0",
             "observe": ["major": 1, "required": ["state_patch"], "optional": ["app_links", "topology"]],
@@ -96,30 +106,42 @@ import Testing
 
     @Test func anOlderOrSameVersionChangesNothing() throws {
         try ship(manifest: SceneFixture.manifest(["version": "1.2.0"]))
-        let installed = try #require(launch().scenes.first)
+        let installed = try addFirstOffer(from: launch())
         try ship(manifest: SceneFixture.manifest(["version": "1.1.9", "name": "Older"]))
         let library = launch()
         #expect(library.scenes.first?.digest == installed.digest)
         #expect(library.waitingUpdates.isEmpty)
     }
 
-    @Test func anInvalidArchiveIsSkipped() throws {
+    @Test func invalidOffersAreRefusedWhenInspected() throws {
         try Data("not a zip".utf8).write(to: bundled.appendingPathComponent("broken.senatescene"))
         try ship("bad-manifest", manifest: SceneFixture.manifest(["entry": nil]))
-        try ship()
         let library = launch()
-        #expect(library.scenes.map(\.builtIn) == ["fixture"])
-        #expect(library.offered.isEmpty && library.damaged.isEmpty)
-        let leftovers = try FileManager.default.contentsOfDirectory(atPath: scenes.path).filter { $0.hasPrefix(".") }
-        #expect(leftovers.isEmpty)
+        #expect(library.offered.map(\.key) == ["bad-manifest", "broken"])
+        for offer in library.offered {
+            #expect(throws: (any Error).self) {
+                try library.inspect(offer.archive, builtIn: offer.key)
+            }
+        }
+        #expect(library.scenes.isEmpty && library.damaged.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scenes.path).isEmpty)
+    }
+
+    @Test func aDamagedInstallationIsListedOnlyAsDamaged() throws {
+        try ship()
+        let scene = try addFirstOffer(from: launch())
+        try FileManager.default.removeItem(at: scene.root)
+        let library = launch()
+        #expect(library.scenes.isEmpty && library.offered.isEmpty)
+        #expect(library.damaged == [scene.id])
     }
 
     @Test func noBuiltInScenesChangesNothing() {
         let library = SceneLibrary(root: scenes, development: nil, builtIn: nil)
-        library.installBuiltIn()
+        library.loadBuiltIn()
         #expect(library.scenes.isEmpty && library.offered.isEmpty)
         let missing = SceneLibrary(root: scenes, development: nil, builtIn: bundled.appendingPathComponent("none"))
-        missing.installBuiltIn()
+        missing.loadBuiltIn()
         #expect(missing.scenes.isEmpty)
     }
 
@@ -133,8 +155,7 @@ import Testing
 
     @Test func lowercaseSceneNamesCapitalizeForDisplayWithoutMutatingManifest() throws {
         try ship("town", manifest: SceneFixture.manifest(["name": "town"]))
-        let library = launch()
-        let scene = try #require(library.scenes.first)
+        let scene = try addFirstOffer(from: launch())
         #expect(scene.manifest.name == "town")
         #expect(scene.displayName == "Town")
         #expect(InstalledScene.displayName(for: "town") == "Town")

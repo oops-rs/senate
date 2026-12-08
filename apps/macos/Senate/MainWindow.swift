@@ -396,18 +396,6 @@ private struct Sidebar: View {
                 // 2. Secretary (⌘2): the machine's default secretary.
                 SecretaryRow(store: store)
                     .tag(CoreStore.Place.secretary)
-                // 3. Installed scenes (Town, etc.); with none, one quiet row to Scenes.
-                ForEach(store.scenes.scenes) { scene in
-                    FixedRow(title: scene.displayName) { FixedSymbol(name: "square.stack.3d.up") }
-                        .tag(CoreStore.Place.scene(scene.id))
-                        .contextMenu {
-                            Button(L("scenes.manage")) { store.select(.scenes) }
-                        }
-                }
-                if store.scenes.scenes.isEmpty {
-                    FixedRow(title: L("scenes.title")) { FixedSymbol(name: "square.stack.3d.up") }
-                        .tag(CoreStore.Place.scenes)
-                }
             }
             // Offline, nothing is known: say nothing rather than "no sessions".
             if store.state.online {
