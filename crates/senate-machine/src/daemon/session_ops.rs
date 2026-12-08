@@ -177,6 +177,7 @@ impl Shared {
                     HostState::Stopped
                 },
                 started_at: facts.started_at,
+                spawned_at: Some(session.started_at),
                 attached: facts.attached,
                 typed_secs_ago: facts.typed_secs_ago,
                 viewer_tty: facts.viewer_tty,
@@ -237,6 +238,7 @@ impl Shared {
                 dir: session.cwd,
                 branch: session.branch,
                 working,
+                started_at: Some(session.started_at),
                 last_activity,
                 title,
             });

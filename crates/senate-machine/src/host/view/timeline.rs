@@ -139,24 +139,8 @@ impl TimelineState {
         let key = (self.generation, cols, dim, self.tools_expanded, locale);
         let stale = self.cache.as_ref().is_none_or(|c| c.key != key);
         if stale {
-            let lines = if self.status == TimelineStatus::Loading {
-                let label = locale.pick("  ⋯ 加载对话中…", "  ⋯ loading chat…");
-                vec![clip_ansi(
-                    &format!("\x1b[0;2m{label}\x1b[0m"),
-                    usize::from(cols).max(4),
-                    widths,
-                )]
-            } else {
-                render_timeline(
-                    &self.items,
-                    self.working,
-                    self.tools_expanded,
-                    cols,
-                    dim,
-                    locale,
-                    widths,
-                )
-            };
+            let lines =
+                render_timeline(&self.items, self.tools_expanded, cols, dim, locale, widths);
             self.cache = Some(CachedLines { key, lines });
         }
         &self.cache.as_ref().expect("cache populated").lines
@@ -354,7 +338,6 @@ pub(super) fn paint_timeline(
 
 fn render_timeline(
     items: &[TimelineItem],
-    working: bool,
     tools_expanded: bool,
     cols: u16,
     dim: bool,
@@ -366,20 +349,6 @@ fn render_timeline(
     let color = if dim { Color::None } else { Color::Ansi256 };
     let terminal = Terminal::new(content_width, color);
     let mut out = Vec::new();
-
-    if items.is_empty() {
-        let empty = if working {
-            locale.pick("  ⋯ 工作中…", "  ⋯ working…")
-        } else {
-            locale.pick("  （尚无对话内容）", "  (no conversation yet)")
-        };
-        out.push(clip_ansi(
-            &format!("\x1b[0;2m{empty}\x1b[0m"),
-            width,
-            widths,
-        ));
-        return out;
-    }
 
     let rule_w = widths.of("─").max(1);
     let rule_cols = width.saturating_sub(4);
@@ -939,8 +908,6 @@ mod tests {
         let lines = state.lines(100, false, Locale::En, Widths::WIDEST);
         assert!(lines.iter().any(|l| l.contains("✓") && l.contains("Bash")));
         assert!(!lines.iter().any(|l| l.contains("working")));
-        let empty = render_timeline(&[], true, false, 100, false, Locale::En, Widths::WIDEST);
-        assert!(empty.iter().any(|line| line.contains("working")));
     }
 
     #[test]

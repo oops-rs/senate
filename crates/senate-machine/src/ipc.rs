@@ -720,6 +720,9 @@ pub struct SessionRow {
     /// When its host started; `None` when it is not running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
+    /// When the session was first recorded, independent of its host's uptime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_at: Option<DateTime<Utc>>,
     /// Someone is attached to its terminal now.
     #[serde(default, skip_serializing_if = "is_false")]
     pub attached: bool,
@@ -854,6 +857,8 @@ pub struct LocalSessionRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub working: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
     pub last_activity: DateTime<Utc>,
     pub title: Option<String>,
     /// What it is doing and what waits for it unseen.
@@ -862,6 +867,11 @@ pub struct LocalSessionRow {
 }
 
 impl SessionRow {
+    /// Older daemons only report the host's start time.
+    pub fn sidebar_started_at(&self) -> Option<DateTime<Utc>> {
+        self.spawned_at.or(self.started_at)
+    }
+
     /// What a command takes to name it: `committee::alias`, else its
     /// senator name.
     pub fn label(&self) -> String {

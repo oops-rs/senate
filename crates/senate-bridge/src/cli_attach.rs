@@ -7,6 +7,7 @@ use crate::host::view::{
     OverlayAnchor, SecretaryBridge, SecretaryCall, SecretaryOptions, SecretaryPrompt,
     SecretaryThread, SecretaryUpdate, WatchOptions,
 };
+use crate::sessions::sidebar_order_key;
 use senate_core::{
     Address, ConferenceDetail, ConferenceId, ConferenceList, Kind, PostConferenceEventResponse,
     StatusPayload, is_provisional,
@@ -60,12 +61,8 @@ pub(super) fn watch_tiles(
                 .as_ref()
                 .is_some_and(|c| committees.contains(c))
     });
-    rows.sort_by(|a, b| {
-        a.committee
-            .cmp(&b.committee)
-            .then_with(|| b.chair.cmp(&a.chair))
-    });
-    rows.into_iter()
+    let mut tiles: Vec<_> = rows
+        .into_iter()
         .map(|row| {
             let state = if row.paused {
                 State::Paused
@@ -99,6 +96,7 @@ pub(super) fn watch_tiles(
             };
             let chair = if row.chair { "♛ " } else { "" };
             Session {
+                started_at: row.sidebar_started_at(),
                 title: format!(
                     "{chair}{name} · {} · {} · {}",
                     row.runtime.as_str(),
@@ -121,7 +119,9 @@ pub(super) fn watch_tiles(
                 tty: row.tty,
             }
         })
-        .collect()
+        .collect();
+    sort_watch_tiles(&mut tiles);
+    tiles
 }
 
 pub(super) fn local_watch_tiles(
@@ -160,6 +160,7 @@ pub(super) fn local_watch_tiles(
         };
         let chair = if row.chair { "♛ " } else { "" };
         Some(Session {
+            started_at: row.started_at,
             attention_tier: row.attention_tier,
             attention_since: row.attention_since,
             key: row.session_id,
@@ -178,16 +179,20 @@ pub(super) fn local_watch_tiles(
             ..Session::default()
         })
     }));
-    tiles.sort_by(|a, b| {
-        a.committee
-            .cmp(&b.committee)
-            .then_with(|| b.chair.cmp(&a.chair))
-    });
+    sort_watch_tiles(&mut tiles);
     tiles
 }
 
+fn sort_watch_tiles(tiles: &mut [crate::host::view::Session]) {
+    tiles.sort_by(|a, b| {
+        a.committee.cmp(&b.committee).then_with(|| {
+            sidebar_order_key(a.started_at, &a.key).cmp(&sidebar_order_key(b.started_at, &b.key))
+        })
+    });
+}
+
 #[test]
-fn watch_tiles_group_each_committee_with_its_chair_first() {
+fn watch_tiles_group_each_committee_in_spawn_order() {
     let row = |committee: &str, alias: &str, chair: bool| {
         serde_json::from_value::<crate::ipc::SessionRow>(serde_json::json!({
             "host_id": senate_core::EventId::new(),
@@ -196,6 +201,7 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
             "alias": alias,
             "committee": committee,
             "chair": chair,
+            "spawned_at": if alias == "builder" { "2026-01-01T00:00:00Z" } else { "2026-01-02T00:00:00Z" },
             "runtime": "claude",
             "state": "running",
             "dir": "/fixture",
@@ -219,11 +225,11 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
     let labels: Vec<_> = tiles.iter().map(|tile| tile.alias.as_str()).collect();
     assert_eq!(
         labels,
-        ["east::lead", "east::builder", "west::lead", "west::builder"]
+        ["east::builder", "east::lead", "west::builder", "west::lead"]
     );
-    assert!(tiles[0].title.starts_with("♛ "));
-    assert!(tiles[2].title.starts_with("♛ "));
-    assert!(!tiles[1].title.starts_with("♛ "));
+    assert!(!tiles[0].title.starts_with("♛ "));
+    assert!(tiles[1].title.starts_with("♛ "));
+    assert!(tiles[3].title.starts_with("♛ "));
 
     let mut secretary = row("office", "secretary", false);
     secretary.state = ipc::HostState::Stopped;
@@ -256,7 +262,7 @@ fn watch_tiles_group_each_committee_with_its_chair_first() {
     .into_iter()
     .map(|tile| tile.alias)
     .collect();
-    assert_eq!(only, ["west::lead", "west::builder"]);
+    assert_eq!(only, ["west::builder", "west::lead"]);
 }
 
 #[test]
@@ -332,8 +338,8 @@ fn watch_inventory_preserves_paused_and_stopped_for_live_filtering() {
     assert_eq!(
         tiles.iter().map(|s| s.state).collect::<Vec<_>>(),
         [
-            crate::host::view::State::Running,
             crate::host::view::State::Paused,
+            crate::host::view::State::Running,
             crate::host::view::State::Stopped
         ]
     );

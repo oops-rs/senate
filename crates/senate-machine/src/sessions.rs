@@ -20,6 +20,15 @@ use senate_core::Locale;
 
 use crate::ipc::{SessionRow, SessionsReply};
 
+/// Sidebar sessions with a known start time come first, oldest first.
+/// Session IDs settle ties and order rows from inventories without timestamps.
+pub fn sidebar_order_key(
+    started_at: Option<DateTime<Utc>>,
+    session_id: &str,
+) -> (bool, Option<DateTime<Utc>>, &str) {
+    (started_at.is_none(), started_at, session_id)
+}
+
 /// A session typed into this recently is in use: `session stop` skips it
 /// unless forced.
 pub const TYPED_WINDOW_SECS: u64 = 5 * 60;
@@ -500,6 +509,7 @@ pub(crate) mod tests {
             dir: "/work/refund".into(),
             state,
             started_at: None,
+            spawned_at: None,
             attached: false,
             typed_secs_ago: None,
             viewer_tty: None,

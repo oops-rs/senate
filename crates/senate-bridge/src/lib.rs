@@ -58,6 +58,7 @@ pub(crate) mod test_support {
             dir: "/work/refund".into(),
             state,
             started_at: None,
+            spawned_at: None,
             attached: false,
             typed_secs_ago: None,
             viewer_tty: None,

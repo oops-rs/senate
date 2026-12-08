@@ -6,7 +6,9 @@ use senate_core::conference::{ConferenceState, InvitedSeat, Stance};
 use senate_core::{Address, ConferenceDetail, ConferenceId, ConferenceSummary, SeatStatus};
 use senate_markdown::{Color, Terminal};
 
-use super::{Frame, Locale, Rect, Session, Widths, erase, fit_with, timeline::clip_ansi};
+use super::{
+    Frame, Locale, Rect, Session, Widths, erase, fit_with, paint_note, timeline::clip_ansi,
+};
 
 #[derive(Default)]
 pub(super) struct Conferences {
@@ -171,6 +173,23 @@ impl Room {
         let start = end.saturating_sub(body_rows);
         let lines = &transcript.cache.as_ref().expect("rendered above").1[start..end];
         for row in 0..area.rows {
+            if lines.is_empty() && row == 2 {
+                let note = if self.detail.is_some() {
+                    locale.pick("等待消息…", "Waiting for messages…")
+                } else {
+                    locale.pick("正在读取会议…", "Reading conference…")
+                };
+                paint_note(
+                    frame,
+                    Rect {
+                        row: area.row + row,
+                        rows: area.rows - row,
+                        ..area
+                    },
+                    note,
+                );
+                break;
+            }
             let out = frame.region(area.row + row, area.col);
             out.push_str("\x1b[0m");
             erase(out, area.cols);
@@ -195,11 +214,7 @@ impl Room {
 
     fn lines(&self, width: usize, widths: Widths, locale: Locale) -> Vec<String> {
         let Some(detail) = &self.detail else {
-            return vec![fit_with(
-                locale.pick("正在读取会议…", "Reading conference…"),
-                width,
-                widths,
-            )];
+            return Vec::new();
         };
         let mut lines = Vec::new();
         for event in &detail.events {

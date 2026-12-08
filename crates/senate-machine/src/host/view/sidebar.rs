@@ -1,6 +1,7 @@
 //! Navigation uses the same session indices as the terminal mirrors. Group
 //! rows point at their first member and never open a separate watch socket.
 use super::*;
+use crate::sessions::sidebar_order_key;
 use senate_core::SeatStatus;
 use std::collections::BTreeSet;
 
@@ -12,6 +13,7 @@ const GOLD: &str = "\x1b[0;38;2;245;158;11m";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Item {
     Header(usize),
+    ClosedCommittee,
     Session(usize),
     Conference(usize),
     Delegate(usize, usize, Option<usize>),
@@ -39,6 +41,7 @@ pub(super) struct Sidebar {
     pub zoom: bool,
     pub focused: bool,
     pub visible: Option<bool>,
+    pub closed_committee: Option<String>,
     collapsed: BTreeSet<String>,
     collapsed_rooms: BTreeSet<ConferenceId>,
     delegate_room: Option<ConferenceId>,
@@ -55,6 +58,7 @@ impl Default for Sidebar {
             zoom: false,
             focused: true,
             visible: None,
+            closed_committee: None,
             collapsed: BTreeSet::new(),
             collapsed_rooms: BTreeSet::new(),
             delegate_room: None,
@@ -155,7 +159,7 @@ impl Sidebar {
         }
     }
 
-    fn includes(&self, s: &Session) -> bool {
+    pub(super) fn includes(&self, s: &Session) -> bool {
         s.pinned || self.all || s.state != State::Stopped
     }
 
@@ -174,11 +178,7 @@ impl Sidebar {
         for members in groups.values_mut() {
             members.sort_by_key(|&i| {
                 let s = &tiles[i].session;
-                (
-                    s.attention_tier.sort_key(s.attention_since),
-                    !s.chair,
-                    &s.key,
-                )
+                sidebar_order_key(s.started_at, &s.key)
             });
         }
         groups
@@ -208,8 +208,16 @@ impl Viewer {
             }
         }
         rows.push(Item::Section("委员会", "COMMITTEES"));
-        for (name, members) in self.sidebar.groups(&self.tiles, &self.conferences) {
-            rows.push(Item::Header(members[0]));
+        let mut groups = self.sidebar.groups(&self.tiles, &self.conferences);
+        if let Some(committee) = &self.sidebar.closed_committee {
+            groups.entry(committee).or_default();
+        }
+        for (name, members) in groups {
+            rows.push(
+                members
+                    .first()
+                    .map_or(Item::ClosedCommittee, |&i| Item::Header(i)),
+            );
             if !self.sidebar.collapsed.contains(name) {
                 rows.extend(members.into_iter().map(Item::Session));
             }
@@ -286,6 +294,7 @@ impl Viewer {
                 if tile == self.focus && &self.conferences.summaries[i].id == id);
         }
         match item {
+            Item::ClosedCommittee => self.sidebar.closed_committee.is_some(),
             Item::Header(i) => {
                 self.sidebar.header
                     && self.tiles.get(self.focus).is_some_and(|t| {
@@ -299,6 +308,7 @@ impl Viewer {
 
     pub(super) fn select(&mut self, item: Item) {
         if let Item::Conference(i) = item {
+            self.sidebar.closed_committee = None;
             let id = &self.conferences.summaries[i].id;
             if self
                 .conferences
@@ -311,6 +321,7 @@ impl Viewer {
             return;
         }
         let Some(tile) = item.tile() else { return };
+        self.sidebar.closed_committee = None;
         self.conferences.room = None;
         self.sidebar.delegate_room = match item {
             Item::Delegate(room, _, _) => {
@@ -334,6 +345,7 @@ impl Viewer {
     }
 
     pub(super) fn initial(&mut self, preferred: Option<&str>) {
+        self.sidebar.closed_committee = None;
         self.conferences.room = None;
         self.sidebar.delegate_room = None;
         let rows = self.sidebar_rows();
@@ -347,6 +359,9 @@ impl Viewer {
     }
 
     pub(super) fn reconcile_conference_focus(&mut self) {
+        if self.sidebar.closed_committee.is_some() {
+            return;
+        }
         if self.conferences.room.is_some() {
             if self.conferences.selected().is_none_or(|summary| {
                 !self.sidebar.all && summary.state == ConferenceState::Adjourned
@@ -380,6 +395,30 @@ impl Viewer {
             {
                 self.select_session(self.focus);
             }
+        }
+    }
+
+    /// After a session disappears, select its next sibling, or its previous
+    /// sibling if it was last. With no visible siblings the header stays selected.
+    pub(super) fn keep_committee_focus(&mut self, committee: String, previous: Option<&Session>) {
+        let groups = self.sidebar.groups(&self.tiles, &self.conferences);
+        if let Some(members) = groups.get(committee.as_str()) {
+            let item = if let Some(previous) = previous.filter(|_| !self.sidebar.header) {
+                let key = sidebar_order_key(previous.started_at, &previous.key);
+                let next = members.partition_point(|&i| {
+                    let session = &self.tiles[i].session;
+                    sidebar_order_key(session.started_at, &session.key) <= key
+                });
+                Item::Session(members[next.min(members.len() - 1)])
+            } else {
+                Item::Header(members[0])
+            };
+            self.select(item);
+        } else {
+            self.focus = self.tiles.len();
+            self.sidebar.header = true;
+            self.sidebar.zoom = false;
+            self.sidebar.closed_committee = Some(committee);
         }
     }
 
@@ -437,13 +476,19 @@ impl Viewer {
             Key::All => {
                 self.sidebar.all = !self.sidebar.all;
                 self.reconcile_conference_focus();
-                if self.conferences.room.is_none()
+                if let Some(committee) = self.sidebar.closed_committee.clone() {
+                    self.keep_committee_focus(committee, None);
+                } else if self.conferences.room.is_none()
                     && self
                         .tiles
                         .get(self.focus)
                         .is_none_or(|t| !self.sidebar.includes(&t.session))
                 {
-                    self.initial(None);
+                    if let Some(session) = self.committee_focus().cloned() {
+                        self.keep_committee_focus(session.committee.clone(), Some(&session));
+                    } else {
+                        self.initial(None);
+                    }
                 }
             }
             Key::G
@@ -496,7 +541,10 @@ impl Viewer {
                     self.pinned_item()
                         .into_iter()
                         .chain(self.sidebar_rows())
-                        .filter(|item| item.tile().is_some() || matches!(item, Item::Conference(_)))
+                        .filter(|item| {
+                            item.tile().is_some()
+                                || matches!(item, Item::Conference(_) | Item::ClosedCommittee)
+                        })
                         .collect::<Vec<_>>()
                 } else if self.conferences.room.is_some() {
                     Vec::new()
@@ -620,7 +668,22 @@ impl Viewer {
                     Some(item @ Item::Header(i)) => {
                         let committee = &self.tiles[i].session.committee;
                         let count = groups_map.get(committee.as_str()).map_or(0, Vec::len);
-                        self.paint_header_row(out, item, count, content_width, now);
+                        self.paint_header_row(
+                            out,
+                            committee,
+                            count,
+                            content_width,
+                            now,
+                            self.selected_row(item),
+                        );
+                    }
+                    Some(Item::ClosedCommittee) => {
+                        let committee = self
+                            .sidebar
+                            .closed_committee
+                            .as_deref()
+                            .expect("closed header has a name");
+                        self.paint_header_row(out, committee, 0, content_width, now, true);
                     }
                     Some(item @ Item::Session(_)) => {
                         self.paint_session_row(out, item, 3, content_width, now);
@@ -755,22 +818,21 @@ impl Viewer {
     fn paint_header_row(
         &self,
         out: &mut String,
-        item: Item,
+        committee: &str,
         count: usize,
         content_width: u16,
         now: Instant,
+        selected: bool,
     ) {
         let cw = usize::from(content_width);
-        let s = &self.tiles[item.tile().expect("session row has a tile")].session;
-        let collapsed = self.sidebar.collapsed.contains(&s.committee);
+        let collapsed = count == 0 || self.sidebar.collapsed.contains(committee);
         let chevron = if collapsed { "▸" } else { "▾" };
-        let label = if s.committee.is_empty() {
+        let label = if committee.is_empty() {
             self.locale.pick("未绑定", "Unbound")
         } else {
-            &s.committee
+            committee
         };
         let count_str = count.to_string();
-        let selected = self.selected_row(item);
 
         let right_w = self.widths.of(&count_str);
         // Layout: " " + chevron(1) + " " + label + gap(>=1) + count + " "
@@ -786,7 +848,7 @@ impl Viewer {
             0
         };
         let name_budget = cw.saturating_sub(prefix_w + suffix_total);
-        let arrival = self.sidebar.new_committees.get(&s.committee);
+        let arrival = self.sidebar.new_committees.get(committee);
         let name = reveal_name(
             label,
             name_budget,
@@ -1119,9 +1181,18 @@ mod tests {
                 secretary: true,
                 ..row("desk", "office", State::Stopped)
             },
-            row("first", "build", State::Idle),
-            row("second", "build", State::Paused),
-            row("archived", "build", State::Stopped),
+            Session {
+                started_at: chrono::DateTime::from_timestamp(10, 0),
+                ..row("first", "build", State::Idle)
+            },
+            Session {
+                started_at: chrono::DateTime::from_timestamp(20, 0),
+                ..row("second", "build", State::Paused)
+            },
+            Session {
+                started_at: chrono::DateTime::from_timestamp(30, 0),
+                ..row("archived", "build", State::Stopped)
+            },
             Session {
                 attached: true,
                 ..row("peer", "review", State::Working)
@@ -1131,33 +1202,66 @@ mod tests {
         v
     }
     #[tokio::test]
-    async fn sidebar_orders_by_attention_then_oldest_in_tier() {
-        use crate::ipc::AttentionTier::*;
+    async fn sidebar_orders_by_spawn_time_across_status_changes() {
         let mut v = Viewer::new(Mode::Grid, None);
-        let inputs = [
-            (Idle, None),
-            (NeedsYou, Some(70)),
-            (Inactive, None),
-            (Working, Some(10)),
-            (DoneUnread, Some(20)),
-            (NeedsYou, Some(30)),
+        let timed = |id, seconds| Session {
+            started_at: chrono::DateTime::from_timestamp(seconds, 0),
+            ..row(id, "build", State::Idle)
+        };
+        let mut sessions = vec![
+            row("missing", "build", State::Idle),
+            timed("a-newer", 20),
+            timed("z-oldest", 10),
+            timed("b-newer", 20),
         ];
-        v.list(
-            inputs
+        sessions[1].chair = true;
+        v.list(sessions.clone());
+        let order = |v: &Viewer| {
+            v.sidebar.groups(&v.tiles, &v.conferences)["build"]
                 .iter()
-                .enumerate()
-                .map(|(i, &(tier, since))| Session {
-                    attention_tier: tier,
-                    attention_since: since,
-                    ..row(&i.to_string(), "c", State::Running)
-                })
-                .collect(),
-        );
+                .map(|&i| v.tiles[i].session.key.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&v), ["z-oldest", "a-newer", "b-newer", "missing"]);
+
+        sessions[3].state = State::Working;
+        sessions[3].attention_tier = crate::ipc::AttentionTier::NeedsYou;
+        sessions[3].attention_since = Some(30);
+        sessions[2].state = State::Paused;
+        sessions.push(timed("just-spawned", 30));
+        sessions.reverse();
+        v.list(sessions);
         assert_eq!(
-            v.sidebar.groups(&v.tiles, &v.conferences)["c"],
-            [5, 1, 4, 3, 0, 2]
+            order(&v),
+            ["z-oldest", "a-newer", "b-newer", "just-spawned", "missing"]
         );
-        assert!(v.paint(30, 120).contains("●"));
+    }
+
+    #[tokio::test]
+    async fn closing_sessions_keeps_focus_inside_their_committee() {
+        let mut v = viewer();
+        v.select(Item::Session(1));
+        let mut sessions: Vec<_> = v.tiles.iter().map(|t| t.session.clone()).collect();
+        sessions[1].state = State::Stopped;
+        v.list(sessions.clone());
+        assert_eq!(v.tiles[v.focus].session.key, "second");
+
+        sessions.retain(|s| s.key != "second");
+        v.list(sessions.clone());
+        assert!(v.selected_row(Item::ClosedCommittee));
+        assert!(v.selected_session_index().is_none());
+        assert!(v.main_tiles().is_empty());
+        assert!(v.paint(30, 120).contains("All sessions in build closed"));
+        v.locale = Locale::Zh;
+        assert!(v.paint(30, 120).contains("build 的会话已全部关闭"));
+
+        v.list(sessions.clone());
+        assert!(v.selected_row(Item::ClosedCommittee));
+        sessions.push(row("fresh", "build", State::Running));
+        v.list(sessions);
+        assert_eq!(v.tiles[v.focus].session.key, "fresh");
+        assert!(v.sidebar.header);
+        assert!(v.sidebar.closed_committee.is_none());
     }
 
     fn key(v: &mut Viewer, bytes: &[u8]) -> Option<Left> {
@@ -1167,6 +1271,7 @@ mod tests {
     #[tokio::test]
     async fn pin_group_zoom_filter_and_sidebar_change_independently() {
         let mut v = viewer();
+        v.render_mode = RenderMode::Terminal;
         assert_eq!(v.main_tiles(), [1, 2]);
         let grid = v.paint(30, 120);
         assert!(grid.contains("SECRETARY") && grid.contains("desk") && grid.contains("stopped"));
@@ -1206,7 +1311,7 @@ mod tests {
         key(&mut v, b"s");
         assert_eq!(v.main_tiles(), [0]);
         assert!(
-            matches!(key(&mut v,b"t\r"),Some(Left::Attach(s,_)) if s.pinned && s.state==State::Stopped)
+            matches!(key(&mut v,b"\r"),Some(Left::Attach(s,_)) if s.pinned && s.state==State::Stopped)
         );
         assert!(matches!(key(&mut v,b"r"),Some(Left::Control(s,Action::Restore)) if s.pinned));
     }

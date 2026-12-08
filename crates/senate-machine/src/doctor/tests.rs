@@ -614,6 +614,7 @@ fn session(label: &str, running: bool, prompt: bool) -> SessionRow {
             HostState::Stopped
         },
         started_at: None,
+        spawned_at: None,
         attached: false,
         typed_secs_ago: None,
         viewer_tty: None,

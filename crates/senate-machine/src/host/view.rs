@@ -141,6 +141,7 @@ pub struct Session {
     pub attention_since: Option<i64>,
     /// What tells this session from every other.
     pub key: String,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The name a command takes for it: its alias, else its senator name.
     pub alias: String,
     /// What the header says of it: name, runtime, model, state.
@@ -719,8 +720,7 @@ fn paint_note(frame: &mut Frame, area: Rect, note: &str) {
     }
 }
 
-/// Paint one tile: its header, then its reflowed timeline (in Chat mode,
-/// when available) or its session's raw PTY screen.
+/// Paint one tile: its header, then its Chat or Terminal body.
 /// `behind`: under the finder or the help, so dimmed.
 #[allow(clippy::too_many_arguments)]
 fn paint_tile(
@@ -735,14 +735,11 @@ fn paint_tile(
     locale: Locale,
     timeline_source: Option<&TimelineSource>,
     changed: &Arc<Notify>,
-) -> Option<(u16, u16)> {
+) {
     let state = shown(&tile.shown);
     let mut timeline = if render_mode == RenderMode::Chat {
         tile.ensure_timeline(timeline_source, changed);
-        let timeline = timeline_state(&tile.timeline);
-        (timeline.status == TimelineStatus::Available
-            || (timeline.status == TimelineStatus::Loading && timeline_source.is_some()))
-        .then_some(timeline)
+        Some(timeline_state(&tile.timeline))
     } else {
         None
     };
@@ -837,13 +834,44 @@ fn paint_tile(
         }
     }
     if let Some(timeline) = timeline.as_mut() {
-        if state.received && !dim && body.rows > 0 {
-            frame.viewed.push(tile.viewed.clone());
+        match timeline.status {
+            TimelineStatus::Available if !timeline.items.is_empty() => {
+                if state.received && !dim && body.rows > 0 {
+                    frame.viewed.push(tile.viewed.clone());
+                }
+                paint_timeline(frame, timeline, body, dim, locale, widths);
+            }
+            TimelineStatus::Loading if timeline_source.is_some() => paint_note(
+                frame,
+                body,
+                locale.pick("加载对话中…", "Loading conversation…"),
+            ),
+            _ => {
+                let note = if tile.session.tty.as_os_str().is_empty() {
+                    locale.pick("等待消息…", "Waiting for messages…")
+                } else {
+                    locale.pick(
+                        "等待消息…（按 [t] 切换终端）",
+                        "Waiting for messages… (press [t] for raw terminal)",
+                    )
+                };
+                paint_note(frame, body, note);
+            }
         }
-        paint_timeline(frame, timeline, body, dim, locale, widths);
-        return None;
+        return;
     }
     tile.fit_to(body.rows, body.cols);
+    paint_terminal(frame, tile, &state, body, dim, widths);
+}
+
+fn paint_terminal(
+    frame: &mut Frame,
+    tile: &Tile,
+    state: &Shown,
+    body: Rect,
+    dim: bool,
+    widths: Widths,
+) -> Option<(u16, u16)> {
     match (&state.mirror, &state.note) {
         (Some(mirror), None) => {
             let screen = mirror.screen();
@@ -1642,13 +1670,18 @@ impl Viewer {
         self.tiles
             .get(self.focus)
             .filter(|_| self.conferences.room.is_none())
-            .filter(|t| {
-                self.mode == Mode::One
-                    || self.sidebar.all
-                    || t.session.pinned
-                    || t.session.state != State::Stopped
-            })
+            .filter(|t| self.mode == Mode::One || self.sidebar.includes(&t.session))
             .map(|_| self.focus)
+    }
+
+    fn committee_focus(&self) -> Option<&Session> {
+        self.tiles.get(self.focus).map(|t| &t.session).filter(|s| {
+            self.mode == Mode::Grid
+                && self.conferences.room.is_none()
+                && !s.pinned
+                && !s.committee.is_empty()
+                && !self.conferences.ephemeral(s)
+        })
     }
 
     fn attach(&mut self, session: Session, trigger: Trigger) -> Option<Left> {
@@ -1715,6 +1748,7 @@ impl Viewer {
 
     fn list(&mut self, sessions: Vec<Session>) {
         let focused = self.tiles.get(self.focus).map(|t| t.session.key.clone());
+        let committee_focus = self.committee_focus().cloned();
         let mut known: BTreeMap<String, Tile> = std::mem::take(&mut self.tiles)
             .into_iter()
             .map(|tile| (tile.session.key.clone(), tile))
@@ -1744,13 +1778,13 @@ impl Viewer {
         }
         let retained = focused
             .and_then(|key| self.tiles.iter().position(|t| t.session.key == key))
-            .filter(|&i| {
-                self.sidebar.all
-                    || self.tiles[i].session.pinned
-                    || self.tiles[i].session.state != State::Stopped
-            });
+            .filter(|&i| self.sidebar.includes(&self.tiles[i].session));
         if let Some(i) = retained {
             self.focus = i;
+        } else if let Some(committee) = self.sidebar.closed_committee.clone() {
+            self.keep_committee_focus(committee, None);
+        } else if let Some(session) = committee_focus {
+            self.keep_committee_focus(session.committee.clone(), Some(&session));
         } else {
             self.focus = 0;
             if self.conferences.room.is_none() {
@@ -1822,45 +1856,46 @@ impl Viewer {
                 let Some(tile) = self.tiles.first() else {
                     return frame;
                 };
-                let state = shown(&tile.shown);
-                let use_timeline = if self.render_mode == RenderMode::Chat {
-                    tile.ensure_timeline(self.timeline_source.as_ref(), &self.changed);
-                    let status = timeline_state(&tile.timeline).status;
-                    status == TimelineStatus::Available
-                        || (status == TimelineStatus::Loading && self.timeline_source.is_some())
+                if self.render_mode == RenderMode::Chat {
+                    paint_tile(
+                        &mut frame,
+                        tile,
+                        area,
+                        true,
+                        false,
+                        self.widths,
+                        false,
+                        self.render_mode,
+                        self.locale,
+                        self.timeline_source.as_ref(),
+                        &self.changed,
+                    );
                 } else {
-                    false
-                };
-                if use_timeline {
-                    if state.received {
-                        frame.viewed.push(tile.viewed.clone());
-                    }
-                    let mut tl = timeline_state(&tile.timeline);
-                    paint_timeline(&mut frame, &mut tl, area, false, self.locale, self.widths);
-                } else {
-                    match (&state.mirror, &state.note) {
-                        (Some(mirror), None) => {
-                            let screen = mirror.screen();
-                            if state.received {
-                                frame.viewed.push(tile.viewed.clone());
-                            }
-                            cursor = paint_screen(
-                                &mut frame,
-                                screen,
-                                area,
-                                top_row(screen, area.rows),
-                                false,
-                                self.widths,
-                            );
-                        }
-                        (_, note) => {
-                            paint_note(&mut frame, area, note.as_deref().unwrap_or("connecting…"));
-                        }
-                    }
+                    cursor = paint_terminal(
+                        &mut frame,
+                        tile,
+                        &shown(&tile.shown),
+                        area,
+                        false,
+                        self.widths,
+                    );
                 }
                 format!("{} · {}", self.read_only_label(), tile.session.title)
             }
             Mode::Grid if members.is_empty() => {
+                let note = if let Some(committee) = &self.sidebar.closed_committee {
+                    self.locale.pick(
+                        format!("{committee} 的会话已全部关闭"),
+                        format!("All sessions in {committee} closed"),
+                    )
+                } else {
+                    self.locale
+                        .pick(
+                            "没有可见的会话 · A 显示已停止会话",
+                            "No visible sessions · A includes stopped sessions",
+                        )
+                        .to_owned()
+                };
                 paint_note(
                     &mut frame,
                     Rect {
@@ -1869,10 +1904,7 @@ impl Viewer {
                         rows: status_row,
                         cols: width,
                     },
-                    self.locale.pick(
-                        "没有可见的会话 · A 显示已停止会话",
-                        "No visible sessions · A includes stopped sessions",
-                    ),
+                    &note,
                 );
                 String::new()
             }
@@ -1997,11 +2029,10 @@ impl Viewer {
         if self.secretary.expanded || self.conferences.visible(self.sidebar.all).next().is_some() {
             return true;
         }
-        if self.render_mode == RenderMode::Chat
-            && let Some(tile) = self.tiles.get(self.focus)
-            && timeline_state(&tile.timeline).status == TimelineStatus::Available
-        {
-            return true;
+        if self.render_mode == RenderMode::Chat {
+            return self.tiles.get(self.focus).is_some_and(|tile| {
+                timeline_state(&tile.timeline).status == TimelineStatus::Available
+            });
         }
         self.focused_shown().is_some_and(|state| {
             state.note.is_none()
@@ -2059,16 +2090,14 @@ impl Viewer {
         if let Some(room) = &self.conferences.room {
             return rows.is_some_and(|delta| room.scroll(delta));
         }
-        if self.render_mode == RenderMode::Chat
-            && let Some(tile) = self.tiles.get(self.focus)
-        {
-            let mut tl = timeline_state(&tile.timeline);
-            if tl.status == TimelineStatus::Available {
-                return match rows {
+        if self.render_mode == RenderMode::Chat {
+            return self.tiles.get(self.focus).is_some_and(|tile| {
+                let mut tl = timeline_state(&tile.timeline);
+                match rows {
                     Some(rows) => tl.scroll(rows),
                     None => tl.live(),
-                };
-            }
+                }
+            });
         }
         self.focused_shown().is_some_and(|mut state| {
             state.mirror.as_mut().is_some_and(|mirror| match rows {
@@ -2714,6 +2743,7 @@ mod tests {
             ],
             focus: 0,
             widths: Widths::measured([1, 1, 1]),
+            render_mode: RenderMode::Terminal,
             ..full_grid()
         };
         // 30 x 120: 2x2 grid with 3 tiles -> alpha & beta share row 0 (60 cols each,
@@ -2863,6 +2893,7 @@ mod tests {
         let viewer = Viewer {
             tiles: vec![tile("north", "n", false), tile("south", "s", false)],
             focus: 0,
+            render_mode: RenderMode::Terminal,
             ..full_grid()
         };
         viewer.paint(30, 120);
@@ -2894,6 +2925,7 @@ mod tests {
                 .map(|alias| tile(alias, &format!("screen of {alias}"), alias == "c"))
                 .collect(),
             focus: 1,
+            render_mode: RenderMode::Terminal,
             ..full_grid()
         };
         // 21 x 80: two tiles across, two down, so two pages of the five.
@@ -2922,8 +2954,7 @@ mod tests {
             "on the next page"
         );
         assert!(
-            lines[20].starts_with("[1] ✦ sec  page 1/2")
-                && lines[20].contains("/ find · t terminal"),
+            lines[20].starts_with("[1] ✦ sec  page 1/2") && lines[20].contains("t chat"),
             "{:?}",
             lines[20]
         );
@@ -3139,6 +3170,7 @@ mod tests {
         let viewer = Viewer {
             tiles: vec![left, right],
             focus: 0,
+            render_mode: RenderMode::Terminal,
             ..full_grid()
         };
         let (rows, cols) = (24, 100);
@@ -3626,6 +3658,7 @@ mod tests {
         let mut session = viewer_session("north");
         session.tty = dir.path().join("tty");
         let mut v = full_grid();
+        v.render_mode = RenderMode::Terminal;
         v.list(vec![session, viewer_session("south")]);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !shown(&v.tiles[0].shown)
@@ -3794,6 +3827,37 @@ mod tests {
             attached(type_in(&mut view, b"\x0f")).as_deref(),
             Some("west::builder")
         );
+    }
+
+    #[tokio::test]
+    async fn unavailable_or_empty_chat_stays_in_theme_until_terminal_toggle() {
+        for mode in [Mode::One, Mode::Grid] {
+            let mut v = Viewer::new(mode, None);
+            v.sidebar.visible = Some(false);
+            v.tiles.push(tile("hosted", "raw-pty-marker", false));
+            let dir = tempfile::tempdir().unwrap();
+            v.timeline_source = Some(TimelineSource::Local(Paths::new(dir.path())));
+            let loading = v.paint(24, 100);
+            assert!(loading.contains("Loading conversation…"));
+            assert!(!loading.contains("raw-pty-marker"));
+            for status in [TimelineStatus::Unavailable, TimelineStatus::Available] {
+                timeline_state(&v.tiles[0].timeline).status = status;
+                let frame = v.compose(24, 100);
+                let painted = frame.changes(None, false);
+                assert!(painted.contains("Waiting for messages… (press [t] for raw terminal)"));
+                let visible = shows(24, 100, &painted).screen().contents();
+                assert!(visible.contains("▶ hosted"));
+                assert!(!painted.contains("raw-pty-marker"));
+                assert!(frame.viewed.is_empty());
+            }
+            v.locale = Locale::Zh;
+            assert!(v.paint(24, 100).contains("等待消息…（按 [t] 切换终端）"));
+            type_in(&mut v, b"t");
+            assert_eq!(v.render_mode, RenderMode::Terminal);
+            assert!(v.paint(24, 100).contains("raw-pty-marker"));
+            type_in(&mut v, b"t");
+            assert!(!v.paint(24, 100).contains("raw-pty-marker"));
+        }
     }
 
     #[tokio::test]

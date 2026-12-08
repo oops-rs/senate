@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use senate_core::{Address, Locale, SenatorName};
 use senate_machine::ipc::{LocalSessionRow, SessionActivity, SessionDelivery, SessionRow};
 use senate_machine::session::Runtime;
+use senate_machine::sessions::sidebar_order_key;
 
 use crate::model::{Model, Waiting};
 use crate::state::HostedSession;
@@ -225,17 +226,25 @@ impl SessionLine {
 /// committee a session or a waiting item names, by name.
 pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
     let locale = model.locale;
-    let mut lines: Vec<SessionLine> = Vec::new();
+    let mut lines = Vec::new();
     if let Some(reply) = &model.sessions {
-        lines.extend(reply.rows.iter().map(|r| hosted_line(r, waiting, locale)));
+        lines.extend(
+            reply
+                .rows
+                .iter()
+                .map(|r| (r.sidebar_started_at(), hosted_line(r, waiting, locale))),
+        );
         lines.extend(
             reply
                 .local_rows
                 .iter()
                 .filter(|r| !reply.rows.iter().any(|h| h.session_id == r.session_id))
-                .map(|r| local_line(r, waiting, locale)),
+                .map(|r| (r.started_at, local_line(r, waiting, locale))),
         );
     }
+    lines.sort_by(|(a_start, a), (b_start, b)| {
+        sidebar_order_key(*a_start, &a.session_id).cmp(&sidebar_order_key(*b_start, &b.session_id))
+    });
 
     #[derive(Default)]
     struct Group {
@@ -271,7 +280,7 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
             by.entry(committee.to_string()).or_default().waiting += 1;
         }
     }
-    for line in lines {
+    for (_, line) in lines {
         let Some(committee) = &line.committee else {
             continue;
         };
@@ -288,27 +297,13 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
     }
 
     by.into_iter()
-        .map(|(committee, mut g)| {
-            g.sessions.sort_by(|a, b| {
-                a.attention_tier
-                    .unwrap_or_default()
-                    .sort_key(a.attention_since)
-                    .cmp(
-                        &b.attention_tier
-                            .unwrap_or_default()
-                            .sort_key(b.attention_since),
-                    )
-                    .then_with(|| b.chair.cmp(&a.chair))
-                    .then_with(|| a.session_id.cmp(&b.session_id))
-            });
-            SessionGroup {
-                title: committee.clone(),
-                committee: Some(committee),
-                waiting: u32::try_from(g.waiting).unwrap_or(u32::MAX),
-                status: g.sessions.iter().map(|s| s.status).min(),
-                active: g.active || g.waiting > 0,
-                sessions: g.sessions,
-            }
+        .map(|(committee, g)| SessionGroup {
+            title: committee.clone(),
+            committee: Some(committee),
+            waiting: u32::try_from(g.waiting).unwrap_or(u32::MAX),
+            status: g.sessions.iter().map(|s| s.status).min(),
+            active: g.active || g.waiting > 0,
+            sessions: g.sessions,
         })
         .collect()
 }
@@ -514,6 +509,56 @@ mod tests {
             hosted: None,
             readable: true,
         }
+    }
+
+    #[test]
+    fn groups_keep_hosted_and_native_sessions_in_spawn_order() {
+        let mut model = Model::new(Locale::En);
+        model.sessions = Some(
+            serde_json::from_value(serde_json::json!({
+                "rows": [{
+                    "host_id": senate_core::EventId::new(),
+                    "session_id": "z-hosted", "primary": "hosted", "committee": "build",
+                    "runtime": "claude", "state": "running", "dir": "/repo", "tty": "/repo/tty",
+                    "started_at": "2026-01-05T00:00:00Z", "spawned_at": "2026-01-01T00:00:00Z"
+                }, {
+                    "host_id": senate_core::EventId::new(),
+                    "session_id": "b-hosted", "primary": "legacy", "committee": "build",
+                    "runtime": "claude", "state": "running", "dir": "/repo", "tty": "/repo/tty",
+                    "chair": true, "started_at": "2026-01-02T00:00:00Z"
+                }],
+                "local_rows": [{
+                    "session_id": "missing", "primary": "missing", "committee": "build",
+                    "runtime": "codex", "dir": "/repo", "chair": false, "working": false,
+                    "last_activity": "2026-01-01T00:00:00Z"
+                }, {
+                    "session_id": "a-native", "primary": "native", "committee": "build",
+                    "runtime": "codex", "dir": "/repo", "chair": false, "working": false,
+                    "started_at": "2026-01-02T00:00:00Z", "last_activity": "2026-01-04T00:00:00Z"
+                }],
+                "orphans": []
+            }))
+            .unwrap(),
+        );
+        let order = |model: &Model| {
+            groups(model, &[])
+                .remove(0)
+                .sessions
+                .into_iter()
+                .map(|s| s.session_id)
+                .collect::<Vec<_>>()
+        };
+        let expected = ["z-hosted", "a-native", "b-hosted", "missing"];
+        assert_eq!(order(&model), expected);
+
+        let inventory = model.sessions.as_mut().unwrap();
+        inventory.rows[0].state = senate_machine::ipc::HostState::Stopped;
+        inventory.rows[0].started_at = None;
+        inventory.local_rows[0].working = true;
+        inventory.local_rows[0].attention_tier = senate_machine::ipc::AttentionTier::NeedsYou;
+        inventory.rows.reverse();
+        inventory.local_rows.reverse();
+        assert_eq!(order(&model), expected);
     }
 
     #[test]

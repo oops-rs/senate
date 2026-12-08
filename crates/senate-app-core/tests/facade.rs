@@ -702,7 +702,7 @@ async fn sessions_by_committee_their_timelines_and_the_composer() {
             .any(|item| { item.id == "approval:unbound-approval" })
     );
     let group = |name: &str| s.groups.iter().find(|g| g.title == name).unwrap();
-    // refund-v2: its chair first, waiting at a prompt; the committee shows it.
+    // refund-v2: its oldest known session is the chair, waiting at a prompt.
     let refund = group("refund-v2");
     assert_eq!(refund.sessions[0].display_name, "lead");
     assert!(refund.sessions[0].chair);
