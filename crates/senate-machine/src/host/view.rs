@@ -895,6 +895,8 @@ pub(super) enum Key {
     Digit(u8),
     /// `t`: toggle between reflowed timeline and raw PTY terminal view.
     ToggleView,
+    /// `e`: expand or collapse grouped tool calls in timeline view.
+    ToggleTools,
     /// `q`: leaves the grid; a key like any other in a read-only attach.
     Quit,
     /// Ctrl-]: leaves either.
@@ -945,6 +947,7 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
             [b'\t', ..] => (Some(Key::Pane), 1),
             [b'b', ..] => (Some(Key::Sidebar), 1),
             [b't', ..] => (Some(Key::ToggleView), 1),
+            [b'e', ..] => (Some(Key::ToggleTools), 1),
             [0x0b, ..] => (Some(Key::SecretaryOverlay), 1),
             [0x1b, b'[', b'1', b'0', b'7', b';', b'5', b'u', ..] => {
                 (Some(Key::SecretaryOverlay), 8)
@@ -1297,6 +1300,16 @@ impl Viewer {
                 RenderMode::Timeline => RenderMode::Terminal,
                 RenderMode::Terminal => RenderMode::Timeline,
             };
+            *dirty = true;
+            return None;
+        }
+        if key == Key::ToggleTools
+            && self.render_mode == RenderMode::Timeline
+            && self.prompt.is_none()
+            && !self.help
+            && let Some(tile) = self.tiles.get(self.focus)
+        {
+            timeline_state(&tile.timeline).toggle_tools();
             *dirty = true;
             return None;
         }

@@ -45,7 +45,7 @@ pub(super) enum TimelineStatus {
 
 #[derive(Default)]
 struct CachedLines {
-    key: (u64, u16, bool, Locale),
+    key: (u64, u16, bool, bool, Locale),
     lines: Vec<String>,
 }
 
@@ -54,6 +54,7 @@ pub(super) struct TimelineState {
     pub(super) status: TimelineStatus,
     pub(super) items: Vec<TimelineItem>,
     pub(super) working: bool,
+    pub(super) tools_expanded: bool,
     generation: u64,
     pub(super) scroll_from_bottom: usize,
     last_viewport_rows: usize,
@@ -126,10 +127,16 @@ impl TimelineState {
         changed
     }
 
-    /// Ensure rendered lines are cached for `(cols, dim, locale)` and return
+    pub(super) fn toggle_tools(&mut self) -> bool {
+        self.tools_expanded = !self.tools_expanded;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Ensure rendered lines are cached for `(cols, dim, tools_expanded, locale)` and return
     /// them.
     fn lines(&mut self, cols: u16, dim: bool, locale: Locale, widths: Widths) -> &[String] {
-        let key = (self.generation, cols, dim, locale);
+        let key = (self.generation, cols, dim, self.tools_expanded, locale);
         let stale = self.cache.as_ref().is_none_or(|c| c.key != key);
         if stale {
             let lines = if self.status == TimelineStatus::Loading {
@@ -140,7 +147,15 @@ impl TimelineState {
                     widths,
                 )]
             } else {
-                render_timeline(&self.items, self.working, cols, dim, locale, widths)
+                render_timeline(
+                    &self.items,
+                    self.working,
+                    self.tools_expanded,
+                    cols,
+                    dim,
+                    locale,
+                    widths,
+                )
             };
             self.cache = Some(CachedLines { key, lines });
         }
@@ -340,6 +355,7 @@ pub(super) fn paint_timeline(
 fn render_timeline(
     items: &[TimelineItem],
     working: bool,
+    tools_expanded: bool,
     cols: u16,
     dim: bool,
     locale: Locale,
@@ -369,7 +385,9 @@ fn render_timeline(
     let rule_cols = width.saturating_sub(4);
     let turn_rule = format!("\x1b[0;2m  {}\x1b[0m", "─".repeat(rule_cols / rule_w));
 
-    for (index, item) in items.iter().enumerate() {
+    let mut index = 0;
+    while index < items.len() {
+        let item = &items[index];
         if index > 0 {
             if is_turn_start(&item.kind) {
                 out.push(String::new());
@@ -378,6 +396,52 @@ fn render_timeline(
             } else if needs_gap(&items[index - 1].kind, &item.kind) {
                 out.push(String::new());
             }
+        }
+        if matches!(item.kind, TimelineKind::ToolCall { .. }) {
+            let mut end = index + 1;
+            while end < items.len() && matches!(items[end].kind, TimelineKind::ToolCall { .. }) {
+                end += 1;
+            }
+            let group = &items[index..end];
+            if group.len() >= 2 && !tools_expanded {
+                render_collapsed_tool_group(
+                    group,
+                    terminal,
+                    width,
+                    content_width,
+                    dim,
+                    locale,
+                    widths,
+                    &mut out,
+                );
+                index = end;
+                continue;
+            }
+            if group.len() >= 2 && tools_expanded {
+                let header = locale.pick(
+                    format!("  ▾ {} 次工具调用 · [e]收起", group.len()),
+                    format!("  ▾ {} tool calls · [e] collapse", group.len()),
+                );
+                out.push(clip_ansi(
+                    &format!("\x1b[0;2m{header}\x1b[0m"),
+                    width,
+                    widths,
+                ));
+            }
+            for tool in group {
+                render_item(
+                    tool,
+                    terminal,
+                    width,
+                    content_width,
+                    dim,
+                    locale,
+                    widths,
+                    &mut out,
+                );
+            }
+            index = end;
+            continue;
         }
         render_item(
             item,
@@ -389,9 +453,101 @@ fn render_timeline(
             widths,
             &mut out,
         );
+        index += 1;
     }
 
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_collapsed_tool_group(
+    group: &[TimelineItem],
+    terminal: Terminal,
+    width: usize,
+    content_width: usize,
+    dim: bool,
+    locale: Locale,
+    widths: Widths,
+    out: &mut Vec<String>,
+) {
+    let mut running = 0usize;
+    let mut failed = 0usize;
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for item in group {
+        if let TimelineKind::ToolCall { name, status, .. } = &item.kind {
+            match status {
+                TimelineToolStatus::Running => running += 1,
+                TimelineToolStatus::Failed => failed += 1,
+                TimelineToolStatus::Completed => {}
+            }
+            if let Some((_, count)) = counts.iter_mut().find(|(n, _)| *n == name.as_str()) {
+                *count += 1;
+            } else {
+                counts.push((name.as_str(), 1));
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let breakdown = counts
+        .iter()
+        .take(3)
+        .map(|(name, count)| {
+            if *count > 1 {
+                format!("{name} ×{count}")
+            } else {
+                (*name).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = if counts.len() > 3 { ", …" } else { "" };
+
+    let (icon, color_code) = if running > 0 {
+        ("⋯", if dim { "2" } else { "33" })
+    } else if failed > 0 {
+        ("✗", if dim { "2" } else { "31" })
+    } else {
+        ("✓", if dim { "2" } else { "32" })
+    };
+    let count_label = locale.pick(
+        format!("{} 次工具调用", group.len()),
+        format!("{} tool calls", group.len()),
+    );
+    let fail_note = if failed > 0 {
+        locale.pick(format!("{failed} 失败 · "), format!("{failed} failed · "))
+    } else {
+        String::new()
+    };
+    let hint = locale.pick("[e]展开", "[e]xpand");
+    let line = format!(
+        "\x1b[0;2m  ▸ \x1b[0;{color_code}m{icon} \x1b[0;1m{count_label}\x1b[0;2m ({fail_note}{breakdown}{extra}) · {hint}\x1b[0m"
+    );
+    out.push(clip_ansi(&line, width, widths));
+
+    // Keep any currently running tool call visible right underneath so live
+    // progress stays readable without expanding all completed calls.
+    if running > 0 {
+        for item in group {
+            if matches!(
+                item.kind,
+                TimelineKind::ToolCall {
+                    status: TimelineToolStatus::Running,
+                    ..
+                }
+            ) {
+                render_item(
+                    item,
+                    terminal,
+                    width,
+                    content_width,
+                    dim,
+                    locale,
+                    widths,
+                    out,
+                );
+            }
+        }
+    }
 }
 
 fn is_turn_start(kind: &TimelineKind) -> bool {
@@ -817,8 +973,61 @@ mod tests {
         let lines = state.lines(100, false, Locale::En, Widths::WIDEST);
         assert!(lines.iter().any(|l| l.contains("✓") && l.contains("Bash")));
         assert!(!lines.iter().any(|l| l.contains("working")));
-        let empty = render_timeline(&[], true, 100, false, Locale::En, Widths::WIDEST);
+        let empty = render_timeline(&[], true, false, 100, false, Locale::En, Widths::WIDEST);
         assert!(empty.iter().any(|line| line.contains("working")));
+    }
+
+    #[test]
+    fn consecutive_tool_calls_collapse_by_default_and_expand_on_toggle() {
+        let make_tool = |seq: u64, name: &str, status: TimelineToolStatus| TimelineItem {
+            seq,
+            ts: None,
+            truncated: false,
+            kind: TimelineKind::ToolCall {
+                call_id: format!("c{seq}"),
+                name: name.into(),
+                status,
+                output: None,
+                detail: TimelineToolDetail::Other {
+                    summary: format!("step-{seq}"),
+                },
+            },
+        };
+        let mut state = TimelineState::default();
+        state.apply_page(TimelineReply {
+            session_id: "s-tools".into(),
+            runtime: crate::session::Runtime::Codex,
+            available: true,
+            unavailable_reason: None,
+            items: vec![
+                make_tool(1, "exec_command", TimelineToolStatus::Completed),
+                make_tool(2, "exec_command", TimelineToolStatus::Completed),
+                make_tool(3, "apply_patch", TimelineToolStatus::Running),
+            ],
+            first_seq: Some(1),
+            last_seq: Some(3),
+            has_older: false,
+            has_newer: false,
+            working: true,
+        });
+
+        let collapsed = state.lines(100, false, Locale::En, Widths::WIDEST).to_vec();
+        assert_eq!(
+            collapsed.len(),
+            2,
+            "collapsed summary + active running call only: {collapsed:?}"
+        );
+        assert!(collapsed[0].contains("3 tool calls"));
+        assert!(collapsed[0].contains("exec_command ×2"));
+        assert!(collapsed[0].contains("[e]xpand"));
+        assert!(collapsed[1].contains("apply_patch") && collapsed[1].contains("step-3"));
+
+        state.toggle_tools();
+        let expanded = state.lines(100, false, Locale::En, Widths::WIDEST).to_vec();
+        assert_eq!(expanded.len(), 4, "header + 3 tool calls: {expanded:?}");
+        assert!(expanded[0].contains("▾ 3 tool calls"));
+        assert!(expanded.iter().any(|l| l.contains("step-1")));
+        assert!(expanded.iter().any(|l| l.contains("step-2")));
     }
 
     #[test]
