@@ -135,13 +135,15 @@ pub(super) fn local_watch_tiles(
 
     let mut tiles = watch_tiles(inventory.rows, desk, approvals, committees, verbose, locale);
     tiles.extend(inventory.local_rows.into_iter().filter_map(|row| {
-        let committee = row.committee.as_ref();
-        if !committees.is_empty() && !committee.is_some_and(|c| committees.contains(c)) {
+        // Only show native sessions that belong to a Senate committee; omit
+        // un-senated local sessions.
+        let committee = row.committee.as_ref()?;
+        if !committees.is_empty() && !committees.contains(committee) {
             return None;
         }
-        let alias = match (committee, &row.alias) {
-            (Some(committee), Some(alias)) => format!("{committee}::{alias}"),
-            _ => row.primary.to_string(),
+        let alias = match &row.alias {
+            Some(alias) => format!("{committee}::{alias}"),
+            None => row.primary.to_string(),
         };
         let name = if verbose {
             row.primary.to_string()
@@ -167,7 +169,7 @@ pub(super) fn local_watch_tiles(
                 state.label(locale)
             ),
             state,
-            committee: committee.map(ToString::to_string).unwrap_or_default(),
+            committee: committee.to_string(),
             primary: row.primary.to_string(),
             runtime: row.runtime.as_str().into(),
             chair: row.chair,
@@ -264,6 +266,10 @@ fn local_watch_lists_native_sessions_under_their_own_committee() {
             "session_id": "native-1", "primary": "agy-native", "alias": "lead",
             "committee": "west", "chair": true, "shown_name": "lead",
             "runtime": "agy", "dir": "/fixture", "working": true, "last_activity": chrono::Utc::now()
+        }, {
+            "session_id": "native-unbound", "primary": "agy-unbound", "alias": null,
+            "committee": null, "chair": false, "shown_name": null,
+            "runtime": "agy", "dir": "/elsewhere", "working": false, "last_activity": chrono::Utc::now()
         }],
         "orphans": []
     })).unwrap();
@@ -276,6 +282,9 @@ fn local_watch_lists_native_sessions_under_their_own_committee() {
     assert_eq!(session.committee, "west");
     assert!(session.chair && session.tty.as_os_str().is_empty());
     assert_eq!(session.state, crate::host::view::State::Working);
+    let all = local_watch_tiles(inventory.clone(), &[], None, &[], false, Locale::En);
+    assert_eq!(all.len(), 1, "un-senated native sessions must be omitted");
+    assert_eq!(all[0].primary, "agy-native");
     assert!(local_watch_tiles(inventory, &[], None, &[east], false, Locale::En).is_empty());
 }
 
