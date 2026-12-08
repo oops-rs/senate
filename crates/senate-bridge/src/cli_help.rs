@@ -17,7 +17,15 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         "日常操作",
         "Daily workflow",
         &[
-            "status", "inbox", "watch", "ask", "reply", "spawn", "attach", "join",
+            "status",
+            "inbox",
+            "watch",
+            "secretary",
+            "ask",
+            "reply",
+            "spawn",
+            "attach",
+            "join",
         ],
     ),
     (
@@ -40,7 +48,7 @@ const FOOTER: &str = "\
 Run `senate help <command>` for a command's details and examples.
 
 Start here:
-  senate                          Is the daemon up, and who is connected?
+  senate                          Watch hosted terminals (status in a pipe)
   senate inbox                    What waits for you?
   senate ask claude \"...\" --wait  Ask an agent and stay for the answer
 
@@ -53,7 +61,7 @@ const FOOTER_ZH: &str = "\
 运行 `senate help <command>` 查看用法和示例。
 
 从这里开始：
-  senate                          查看守护进程和已连接的会话
+  senate                          查看托管终端（管道中显示状态）
   senate inbox                    查看待处理事项
   senate ask claude \"...\" --wait  提问并等待答复
 
@@ -211,6 +219,30 @@ mod tests {
     }
 
     #[test]
+    fn the_root_prompt_preserves_commands_and_global_options() {
+        use super::super::Cmd;
+        use clap::Parser as _;
+
+        let prompt = Cli::try_parse_from(["senate", "--verbose", "Watch this thread"]).unwrap();
+        assert_eq!(prompt.prompt.as_deref(), Some("Watch this thread"));
+        assert!(prompt.command.is_none());
+        assert!(prompt.verbose);
+        let watch = Cli::try_parse_from(["senate", "--verbose", "watch"]).unwrap();
+        assert!(matches!(watch.command, Some(Cmd::Watch(_))));
+        assert!(watch.verbose);
+        for (flag, kind) in [
+            ("--help", ErrorKind::DisplayHelp),
+            ("--version", ErrorKind::DisplayVersion),
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(["senate", flag]).err().unwrap().kind(),
+                kind
+            );
+        }
+        assert!(super::super::default_watch_args().is_ok());
+    }
+
+    #[test]
     fn plumbing_takes_one_runtime_flag_and_the_old_ones_for_now() {
         use super::super::{Cmd, RuntimeFlag};
         use crate::session::Runtime;
@@ -332,7 +364,8 @@ mod tests {
         let piped = command(None).render_help().to_string();
         for needle in [
             "Daily workflow:\n  status",
-            "watch      Watch hosted terminals by committee.",
+            "Watch hosted terminals by committee.",
+            "Ask the default secretary and wait for an answer.",
             "Resources:\n  committee",
             "Options:\n  -v, --verbose",
             "senate help <command>",

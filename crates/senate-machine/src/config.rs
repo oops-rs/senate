@@ -171,6 +171,29 @@ pub struct WorktreesConfig {
     pub root: Option<PathBuf>,
 }
 
+/// Local interface preferences from `[ui]` in `senate.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Show the secretary peek in the watch interface.
+    pub secretary_peek: bool,
+}
+
+/// Read UI preferences independently of the daemon's connection settings.
+pub fn load_ui_config(path: &Path) -> UiConfig {
+    #[derive(Deserialize, Default)]
+    struct Config {
+        #[serde(default)]
+        ui: UiConfig,
+    }
+
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<Config>(&text).ok())
+        .unwrap_or_default()
+        .ui
+}
+
 /// `[desk]` in `senate.toml`: receiver-side execution authorization preferences.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeskConfig {
@@ -1125,6 +1148,23 @@ impl AgyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secretary_peek_is_optional_and_off_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senate.toml");
+        assert!(!load_ui_config(&path).secretary_peek);
+        for (text, enabled) in [
+            ("[local]\nspeaker = \"senator::alice\"\n", false),
+            ("[ui]\n", false),
+            ("[ui]\nsecretary_peek = false\n", false),
+            ("[ui]\nsecretary_peek = true\n", true),
+            ("[ui]\nsecretary_peek = \"yes\"\n", false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(load_ui_config(&path).secretary_peek, enabled, "{text}");
+        }
+    }
 
     #[test]
     fn acp_profiles_carry_their_agent_and_permission_mode() {

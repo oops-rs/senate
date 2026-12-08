@@ -65,6 +65,11 @@ async fn machine_presided_by(speaker: &str, parent: Option<&FakeServer>) -> Harn
             token: "tok-alice".into(),
         });
     }
+    start_machine_daemon(&mut h).await;
+    h
+}
+
+async fn start_machine_daemon(h: &mut Harness) {
     h.daemon = Some(
         start_with_host_binary(
             DaemonOptions {
@@ -78,7 +83,6 @@ async fn machine_presided_by(speaker: &str, parent: Option<&FakeServer>) -> Harn
         .await
         .unwrap(),
     );
-    h
 }
 
 async fn call<T: serde::de::DeserializeOwned>(h: &Harness, request: &Request) -> T {
@@ -96,6 +100,237 @@ async fn refused(h: &Harness, request: &Request) -> String {
 
 fn office() -> CommitteeId {
     CommitteeId::new("office").unwrap()
+}
+
+async fn wait_for_state(h: &Harness, expected: DefaultSecretaryState) -> DefaultSecretary {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let secretary: DefaultSecretary = call(h, &Request::DefaultSecretary).await;
+            if secretary.state == expected {
+                return secretary;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("secretary did not reach {expected:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_boot_restores_a_resident_secretary() {
+    use DefaultSecretaryState::*;
+    let mut h = machine().await;
+    assert_eq!(wait_for_state(&h, NotRecorded).await.senator, None);
+    let secretary: DefaultSecretary = call(&h, &Request::EnsureSecretary).await;
+    let senator = secretary.senator.unwrap();
+    let _: serde_json::Value = call(
+        &h,
+        &Request::Pause {
+            senator: senator.clone().into(),
+            force: true,
+            timeout_secs: Some(1),
+        },
+    )
+    .await;
+    wait_for_state(&h, Paused).await;
+    h.stop().await;
+    start_machine_daemon(&mut h).await;
+    assert_eq!(
+        wait_for_state(&h, Running).await.senator,
+        Some(senator.clone())
+    );
+
+    senate_bridge::host::kill_all(&h.paths);
+    wait_for_state(&h, Ended).await;
+    h.stop().await;
+    start_machine_daemon(&mut h).await;
+    assert_eq!(
+        wait_for_state(&h, Running).await.senator,
+        Some(senator.clone())
+    );
+
+    let _: serde_json::Value = call(
+        &h,
+        &Request::Stop {
+            session: Default::default(),
+            senator: senator.into(),
+            cleanup_worktree: false,
+            force: true,
+        },
+    )
+    .await;
+    h.stop().await;
+    start_machine_daemon(&mut h).await;
+    wait_for_state(&h, Stopped).await;
+    assert!(
+        refused(&h, &Request::EnsureSecretary)
+            .await
+            .contains("stopped on purpose")
+    );
+    h.stop().await;
+}
+
+// Exercise the real CLI against a disposable IPC listener. The in-process
+// daemon treats the CLI child as a descendant and refuses its person writes.
+#[tokio::test]
+async fn headless_secretary_streams_progress_and_continues_its_thread() {
+    use senate_core::{Address, Kind, NewEvent, Seq, StatusPayload, StatusState, meta};
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    async fn exchange(listener: &UnixListener, reply: impl FnOnce(Request) -> ipc::Reply) {
+        tokio::time::timeout(TIMEOUT, async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let response = reply(serde_json::from_str(&line).unwrap());
+            let mut wire = serde_json::to_vec(&response).unwrap();
+            wire.push(b'\n');
+            socket.write_all(&wire).await.unwrap();
+        })
+        .await
+        .expect("the CLI made its next IPC call");
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = senate_bridge::Paths::new(dir.path());
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let name = path("fixture-secretary");
+    let secretary = Address::senator(&name);
+    let root = Seq(10);
+    let mut events = Vec::new();
+    for (seq, thread, prompt, answer) in [
+        (root, None, "First prompt", "First answer"),
+        (Seq(13), Some(root), "Next prompt", "Next answer"),
+    ] {
+        let mut cmd = tokio::process::Command::new(BIN);
+        senate_bridge::testenv::isolate_async(&mut cmd, dir.path());
+        cmd.current_dir(dir.path())
+            .env("SENATE_HOME", paths.home())
+            .arg("secretary")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(thread) = thread {
+            cmd.args(["--thread", &thread.to_string()]);
+        }
+        let mut child = cmd.arg("-").spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(prompt.as_bytes())
+            .await
+            .unwrap();
+        exchange(&listener, |request| {
+            assert!(matches!(request, Request::EnsureSecretary));
+            ipc::Reply::ok(&DefaultSecretary {
+                committee: office(),
+                alias: path("secretary"),
+                senator: Some(name.clone()),
+                state: DefaultSecretaryState::Running,
+                action: Some(EnsureAction::AlreadyRunning),
+            })
+        })
+        .await;
+        exchange(&listener, |request| {
+            let Request::Say {
+                committee,
+                thread: posted_to,
+                to,
+                body,
+                kind: ipc::SayKind::Request,
+                ..
+            } = request
+            else {
+                panic!("expected the prompt: {request:?}");
+            };
+            assert_eq!(committee, Some(office()));
+            assert_eq!(posted_to, thread);
+            assert_eq!(to.as_slice(), std::slice::from_ref(&secretary));
+            assert!(body.starts_with("Context: cwd=\""));
+            assert!(body.contains(&dir.path().canonicalize().unwrap().display().to_string()));
+            assert!(body.ends_with(prompt));
+            ipc::Reply::ok(&ipc::Posted {
+                committee: office(),
+                seq,
+                thread,
+                to,
+                duplicate: false,
+                intended: None,
+                notes: Vec::new(),
+                unseen_escalation: None,
+            })
+        })
+        .await;
+
+        let mut progress = StatusPayload::new(StatusState::Processing);
+        progress.phase = Some("Reading workspace".into());
+        events.push(
+            NewEvent::new(office(), Kind::Status, secretary.clone(), "")
+                .in_thread(root)
+                .with_meta(meta::STATUS, progress.value())
+                .into_event(Seq(seq.0 + 1), chrono::Utc::now()),
+        );
+        let thread_reply = |request| {
+            let Request::Thread {
+                committee, thread, ..
+            } = request
+            else {
+                panic!("expected a thread poll: {request:?}");
+            };
+            assert_eq!(committee, Some(office()));
+            assert_eq!(thread, seq);
+            ipc::Reply::ok(&ipc::ThreadReply {
+                committee: office(),
+                root,
+                events: events.clone(),
+            })
+        };
+        exchange(&listener, thread_reply).await;
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let line = stderr
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("progress on stderr");
+                if line.contains("Reading workspace") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        events.push(
+            NewEvent::new(office(), Kind::Answer, secretary.clone(), answer)
+                .in_thread(root)
+                .into_event(Seq(seq.0 + 2), chrono::Utc::now()),
+        );
+        exchange(&listener, |request| {
+            assert!(matches!(request, Request::Thread { thread, .. } if thread == seq));
+            ipc::Reply::ok(&ipc::ThreadReply {
+                committee: office(),
+                root,
+                events: events.clone(),
+            })
+        })
+        .await;
+        let output = tokio::time::timeout(TIMEOUT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{answer}\n")
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

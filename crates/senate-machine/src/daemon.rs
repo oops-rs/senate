@@ -1193,11 +1193,15 @@ async fn start_bridge(
         tasks.push(tokio::spawn(host_notices(shared.clone(), rx.clone())));
         tasks.push(tokio::spawn(checkpointer(shared.clone(), rx.clone())));
         shared.work.notify_one();
-        if shared.config.resume_on_start {
-            // Not one of the daemon's tasks: shutdown does not wait for it.
-            let shared = shared.clone();
-            tokio::spawn(async move { shared.resume_paused_on_start().await });
-        }
+        // Not one of the daemon's tasks: shutdown does not wait for it.
+        let startup = shared.clone();
+        tokio::spawn(async move {
+            // Keep the two startup paths from racing for a paused secretary.
+            startup.restore_default_secretary_on_start().await;
+            if startup.config.resume_on_start {
+                startup.resume_paused_on_start().await;
+            }
+        });
         tracing::info!(
             person = %shared.config.person,
             senate = %shared.senate_label(),

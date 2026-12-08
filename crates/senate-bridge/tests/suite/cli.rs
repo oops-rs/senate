@@ -1645,7 +1645,10 @@ fn the_desk_is_told_apart_from_the_secretary_team() {
         assert!(out.status.success(), "{args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let group = help(&["secretary"]);
+    let prompt = help(&["secretary"]);
+    assert!(prompt.contains("[PROMPT]"), "{prompt}");
+    assert!(prompt.contains("senate desk secretary"), "{prompt}");
+    let group = help(&["desk", "secretary"]);
     assert!(group.contains("desk "), "{group}");
     assert!(group.contains("secretary team"), "{group}");
     let desk = help(&["secretary", "desk"]);

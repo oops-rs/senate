@@ -27,7 +27,6 @@ const MOVED: &[Rename] = &[
     r(&["desk-worker"], &["desk", "worker"]),
     r(&["profiles"], &["session", "profiles"]),
     r(&["cleanup"], &["session", "cleanup"]),
-    r(&["secretary"], &["desk", "secretary"]),
     r(&["memory"], &["committee", "memory"]),
     r(&["stats"], &["committee", "stats"]),
     r(&["take"], &["thread", "take"]),
@@ -43,6 +42,23 @@ const MOVED: &[Rename] = &[
     r(&["leave"], &["committee", "leave"]),
     r(&["open"], &["app", "open"]),
 ];
+
+const MANAGE_SECRETARY: Rename = r(&["secretary"], &["desk", "secretary"]);
+
+fn legacy_secretary(words: &[&str]) -> bool {
+    let ["secretary", rest @ ..] = words else {
+        return false;
+    };
+    rest.iter()
+        .copied()
+        .find(|word| !matches!(*word, "-v" | "--verbose"))
+        .is_some_and(|word| {
+            matches!(
+                word,
+                "ask" | "list" | "appoint" | "dismiss" | "desk" | "work" | "--for"
+            ) || word.starts_with("--for=")
+        })
+}
 
 /// Says on stderr that `old` is now `new`.
 pub(super) fn point(old: &str, new: &str) {
@@ -86,7 +102,8 @@ pub(super) fn rewrite(args: &[OsString]) -> Option<(Vec<OsString>, String, Strin
         .collect();
     let rename = MOVED
         .iter()
-        .find(|r| words.len() >= r.old.len() && words[..r.old.len()] == *r.old)?;
+        .find(|r| words.len() >= r.old.len() && words[..r.old.len()] == *r.old)
+        .or_else(|| legacy_secretary(&words).then_some(&MANAGE_SECRETARY))?;
     let mut out: Vec<OsString> = args[..at].to_vec();
     out.extend(rename.new.iter().map(|w| OsString::from(*w)));
     out.extend(args[at + rename.old.len()..].iter().cloned());
@@ -174,6 +191,18 @@ mod tests {
             "session cleanup --dry-run",
             "cleanup",
             "session cleanup",
+        ),
+        (
+            "secretary ask hello",
+            "desk secretary ask hello",
+            "secretary",
+            "desk secretary",
+        ),
+        (
+            "secretary --verbose --for alice desk",
+            "desk secretary --verbose --for alice desk",
+            "secretary",
+            "desk secretary",
         ),
         (
             "memory release",
@@ -264,6 +293,10 @@ mod tests {
             "committee leave --alias",
             "setup install",
             "desk secretary work list",
+            "secretary",
+            "secretary --thread 12 -",
+            "secretary -- ask",
+            "secretary Hello",
             "hook session-start",
             "mcp",
         ] {

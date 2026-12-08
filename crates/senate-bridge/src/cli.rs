@@ -87,7 +87,7 @@ use crate::session::Runtime;
 use crate::terminal::Terminal;
 use crate::{BridgeConfig, Paths, init, install, mcp, person, service, speak, status};
 use anyhow::Context;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, FromArgMatches, Parser, Subcommand};
 use senate_core::alias::{AliasMatch, AliasName, KnownAliases, QualifiedAlias};
 #[path = "cli_onboarding.rs"]
 mod onboarding;
@@ -114,7 +114,8 @@ struct Cli {
         value_parser = clap::builder::FalseyValueParser::new()
     )]
     verbose: bool,
-    /// Without one, `senate` runs `senate status`.
+    /// Open watch with an initial prompt for the secretary.
+    prompt: Option<String>,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -159,6 +160,8 @@ enum Cmd {
     Schedule(cli_schedule::ScheduleArgs),
     #[command(about = cli_help::locale().pick("按委员会查看托管终端。", "Watch hosted terminals by committee."))]
     Watch(WatchArgs),
+    #[command(about = cli_help::locale().pick("向默认秘书提问并等待答复。", "Ask the default secretary and wait for an answer."))]
+    Secretary(cli_secretary::PromptArgs),
 
     /// Check for a newer Senate release and install it.
     ///
@@ -785,6 +788,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         ),
         Cmd::Hook { .. } => Ok(()),
         Cmd::Watch(args) => run_watch(args, output),
+        Cmd::Secretary(args) => cli_secretary::run_prompt(args, output),
         Cmd::Session { command } => run_session(command, output),
         Cmd::Senator { command } => run_senator(command, output),
         Cmd::Terminal(args) => cli_terminal::run(args),
@@ -935,20 +939,12 @@ pub fn main() -> ExitCode {
     crate::update::remove_aside_beside_self();
     let terminal = Terminal::stdout();
     let cli = cli_help::parse(terminal);
-    let command = cli.command.unwrap_or(Cmd::Status {
-        scope: DisplayScope {
-            global: false,
-            committee: None,
-        },
-        full_ids: false,
-        all: false,
-    });
-    if let Cmd::Hook {
+    if let Some(Cmd::Hook {
         event,
         runtime,
         codex,
         agy,
-    } = command
+    }) = cli.command
     {
         run_hook(event, RuntimeFlag::chosen(runtime, codex, agy));
         return ExitCode::SUCCESS;
@@ -957,11 +953,41 @@ pub fn main() -> ExitCode {
         terminal,
         verbose: cli.verbose,
     };
-    match run(command, output) {
+    match run_cli(cli, output) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("senate: {}", describe_error(&e));
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_cli(cli: Cli, output: Output) -> anyhow::Result<()> {
+    match (cli.command, cli.prompt) {
+        (Some(command), _) => run(command, output),
+        (None, Some(prompt)) => run_watch_with_secretary_prompt(output, prompt),
+        (None, None) if on_a_terminal() => run_watch(default_watch_args()?, output),
+        (None, None) => run(
+            Cmd::Status {
+                scope: DisplayScope {
+                    global: false,
+                    committee: None,
+                },
+                full_ids: false,
+                all: false,
+            },
+            output,
+        ),
+    }
+}
+
+fn default_watch_args() -> anyhow::Result<WatchArgs> {
+    let matches =
+        WatchArgs::augment_args(clap::Command::new("watch")).try_get_matches_from(["watch"])?;
+    Ok(WatchArgs::from_arg_matches(&matches)?)
+}
+
+fn run_watch_with_secretary_prompt(output: Output, _prompt: String) -> anyhow::Result<()> {
+    // TODO(chair-wire): pass the initial secretary prompt through cli_attach.
+    run_watch(default_watch_args()?, output)
 }

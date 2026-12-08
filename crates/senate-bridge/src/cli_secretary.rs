@@ -1,7 +1,10 @@
 use super::completion;
 use crate::{
     Paths,
-    ipc::{DeskReply, Request, SecretariesReply, SecretaryOp, SessionSelector},
+    ipc::{
+        DefaultSecretary, DeskReply, EnsureAction, Posted, Request, SayKind, SecretariesReply,
+        SecretaryOp, SessionSelector, ThreadReply,
+    },
 };
 use clap::{Args, Subcommand};
 use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
@@ -9,9 +12,54 @@ use senate_core::api::Secretaries;
 use senate_core::secretary_work::{
     SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkUpdate, WorkThread,
 };
-use senate_core::{CommitteeId, EventId, SenatorName, Seq};
+use senate_core::{
+    Address, CommitteeId, Event, EventId, Kind, Locale, SenatorName, Seq, StatusPayload,
+    is_provisional,
+};
 
-use super::{daemon_call, parse_seat_name, print_json, runtime};
+use super::{Output, daemon_call, parse_seat_name, print_json, runtime};
+
+#[derive(Args)]
+#[command(after_help = "Manage the secretary team with `senate desk secretary`.")]
+pub(super) struct PromptArgs {
+    /// Continue an existing discussion in the office committee.
+    #[arg(long)]
+    thread: Option<Seq>,
+    /// Prompt for the default secretary. A lone `-` reads stdin.
+    #[arg(value_name = "PROMPT")]
+    text: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SecretaryContext {
+    pub cwd: Option<String>,
+    pub committee: Option<String>,
+    pub session: Option<String>,
+    pub thread: Option<Seq>,
+}
+
+impl SecretaryContext {
+    pub(super) fn format_prompt(&self, prompt: &str) -> String {
+        let mut fields = Vec::new();
+        for (name, value) in [
+            ("cwd", &self.cwd),
+            ("committee", &self.committee),
+            ("session", &self.session),
+        ] {
+            if let Some(value) = value.as_deref().filter(|value| !value.trim().is_empty()) {
+                fields.push(format!("{name}={value:?}"));
+            }
+        }
+        if let Some(thread) = self.thread {
+            fields.push(format!("thread={thread}"));
+        }
+        if fields.is_empty() {
+            prompt.to_owned()
+        } else {
+            format!("Context: {}\n\n{prompt}", fields.join(" "))
+        }
+    }
+}
 
 #[derive(Args)]
 pub(super) struct Secretary {
@@ -329,53 +377,12 @@ pub(super) fn run(args: Secretary) -> anyhow::Result<()> {
     print_json(&reply)
 }
 
-/// `senate secretary ask`: make the default secretary run, saying on
+/// `senate desk secretary ask`: make the default secretary run, saying on
 /// stderr what that took, then send it the request from the person.
 fn ask(paths: &Paths, text: String) -> anyhow::Result<()> {
-    use crate::ipc::{DefaultSecretary, EnsureAction};
     let locale = crate::config::BridgeConfig::locale_at(&paths.config());
     runtime(false)?.block_on(async {
-        let request = Request::EnsureSecretary;
-        let timeout = if super::announce_authentication(&request) {
-            crate::host::REQUEST_TIMEOUT + crate::app_confirmation::LIFETIME
-        } else {
-            crate::host::REQUEST_TIMEOUT
-        };
-        let secretary: DefaultSecretary = crate::ipc::request(
-            &paths.socket(),
-            &request,
-            std::time::Duration::from_secs(1),
-            timeout,
-        )
-        .await?;
-        let who = secretary
-            .senator
-            .as_ref()
-            .map_or_else(|| "secretary".to_owned(), ToString::to_string);
-        let said = match (secretary.action, locale) {
-            (Some(EnsureAction::Started), senate_core::Locale::Zh) => {
-                Some(format!("已启动默认 secretary（{who}）。"))
-            }
-            (Some(EnsureAction::Started), senate_core::Locale::En) => {
-                Some(format!("Started the default secretary ({who})."))
-            }
-            (Some(EnsureAction::Resumed), senate_core::Locale::Zh) => {
-                Some(format!("已恢复暂停的默认 secretary（{who}）。"))
-            }
-            (Some(EnsureAction::Resumed), senate_core::Locale::En) => {
-                Some(format!("Resumed the default secretary ({who})."))
-            }
-            (Some(EnsureAction::Restored), senate_core::Locale::Zh) => {
-                Some(format!("已重新打开默认 secretary（{who}）。"))
-            }
-            (Some(EnsureAction::Restored), senate_core::Locale::En) => {
-                Some(format!("Restored the default secretary ({who})."))
-            }
-            _ => None,
-        };
-        if let Some(said) = said {
-            eprintln!("{said}");
-        }
+        let secretary = ensure_secretary(paths, locale).await?;
         // By the senator the ensure names: no alias to resolve.
         let to = secretary
             .senator
@@ -396,6 +403,155 @@ fn ask(paths: &Paths, text: String) -> anyhow::Result<()> {
         println!("{}", sent.render(false));
         Ok(())
     })
+}
+
+async fn ensure_secretary(paths: &Paths, locale: Locale) -> anyhow::Result<DefaultSecretary> {
+    let request = Request::EnsureSecretary;
+    let timeout = if super::announce_authentication(&request) {
+        crate::host::REQUEST_TIMEOUT + crate::app_confirmation::LIFETIME
+    } else {
+        crate::host::REQUEST_TIMEOUT
+    };
+    let secretary: DefaultSecretary = crate::ipc::request(
+        &paths.socket(),
+        &request,
+        std::time::Duration::from_secs(1),
+        timeout,
+    )
+    .await?;
+    let who = secretary.senator.as_ref().unwrap_or(&secretary.alias);
+    let said = match (secretary.action, locale) {
+        (Some(EnsureAction::Started), Locale::Zh) => {
+            Some(format!("已启动默认 secretary（{who}）。"))
+        }
+        (Some(EnsureAction::Started), Locale::En) => {
+            Some(format!("Started the default secretary ({who})."))
+        }
+        (Some(EnsureAction::Resumed), Locale::Zh) => {
+            Some(format!("已恢复暂停的默认 secretary（{who}）。"))
+        }
+        (Some(EnsureAction::Resumed), Locale::En) => {
+            Some(format!("Resumed the default secretary ({who})."))
+        }
+        (Some(EnsureAction::Restored), Locale::Zh) => {
+            Some(format!("已重新打开默认 secretary（{who}）。"))
+        }
+        (Some(EnsureAction::Restored), Locale::En) => {
+            Some(format!("Restored the default secretary ({who})."))
+        }
+        _ => None,
+    };
+    if let Some(said) = said {
+        eprintln!("{said}");
+    }
+    Ok(secretary)
+}
+
+pub(super) fn run_prompt(args: PromptArgs, output: Output) -> anyhow::Result<()> {
+    let locale = super::cli_locale();
+    if args.text.is_empty() {
+        println!(
+            "{}",
+            locale.pick(
+                "用法：senate secretary [--thread <编号>] \"<提示词>\"\n管理秘书团队：senate desk secretary",
+                "Usage: senate secretary [--thread <seq>] \"<PROMPT>\"\nManage the team with `senate desk secretary`."
+            )
+        );
+        return Ok(());
+    }
+    let text = super::message_text(args.text)?;
+    let paths = Paths::from_env()?;
+    let context = SecretaryContext {
+        cwd: std::env::current_dir()
+            .ok()
+            .map(|cwd| cwd.display().to_string()),
+        thread: args.thread,
+        ..SecretaryContext::default()
+    };
+    runtime(false)?.block_on(async {
+        let secretary = ensure_secretary(&paths, locale).await?;
+        let to = Address::senator(secretary.senator.as_ref().unwrap_or(&secretary.alias));
+        let posted: Posted = daemon_call(
+            &paths,
+            &Request::Say {
+                session: SessionSelector::default(),
+                committee: Some(secretary.committee),
+                kind: SayKind::Request,
+                to: vec![to.clone()],
+                at: None,
+                body: context.format_prompt(&text),
+                thread: context.thread,
+                id: Some(EventId::new()),
+            },
+        )
+        .await?;
+        let root = posted.thread.unwrap_or(posted.seq);
+        eprintln!("{}#{root}", posted.committee);
+        let answer = wait_for_answer(&paths, &posted, &to, output, locale).await?;
+        println!("{}", answer.body);
+        Ok(())
+    })
+}
+
+async fn wait_for_answer(
+    paths: &Paths,
+    posted: &Posted,
+    secretary: &Address,
+    output: Output,
+    locale: Locale,
+) -> anyhow::Result<Event> {
+    let request = Request::Thread {
+        session: SessionSelector::default(),
+        committee: Some(posted.committee.clone()),
+        thread: posted.seq,
+        mark_seen: false,
+    };
+    let mut after = posted.seq;
+    loop {
+        let reply: ThreadReply = daemon_call(paths, &request).await?;
+        for event in reply.events {
+            if event.seq <= after {
+                continue;
+            }
+            after = event.seq;
+            if &event.from != secretary && event.on_behalf_of.as_ref() != Some(secretary) {
+                continue;
+            }
+            if event.kind == Kind::Answer && !is_provisional(&event) {
+                return Ok(event);
+            }
+            if event.kind == Kind::Answer {
+                eprintln!("{}", output.text(&event.body));
+            }
+            if let Some(status) = StatusPayload::of(&event) {
+                let mut line = status.state.to_string();
+                for detail in [status.title, status.phase, status.reason]
+                    .into_iter()
+                    .flatten()
+                {
+                    line.push_str(" · ");
+                    line.push_str(&crate::format::one_line(&detail));
+                }
+                eprintln!("{}", output.text(&line));
+                if status.escalated_to.is_some() {
+                    anyhow::bail!(
+                        "{}",
+                        locale.pick(
+                            format!(
+                                "秘书请求你在讨论串 {}#{} 中回复。",
+                                reply.committee, reply.root
+                            ),
+                            format!(
+                                "The secretary asked for a reply in {}#{}.",
+                                reply.committee, reply.root
+                            )
+                        )
+                    );
+                }
+            }
+        }
+        tokio::time::sleep(crate::speak::POLL).await;
+    }
 }
 
 fn change_member(paths: &Paths, request: Request) -> anyhow::Result<()> {
@@ -438,4 +594,36 @@ fn parse_proxy_expiry(
         _ => anyhow::bail!("unknown --ttl unit {unit:?}; use s, m, h, or d"),
     };
     Ok(Some(chrono::Utc::now() + delta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[test]
+    fn prompt_continues_a_thread_and_accepts_stdin() {
+        let cli = super::super::Cli::try_parse_from(["senate", "secretary", "--thread", "7", "-"])
+            .unwrap();
+        let Some(super::super::Cmd::Secretary(args)) = cli.command else {
+            panic!("expected the headless secretary command");
+        };
+        assert_eq!(args.thread, Some(Seq(7)));
+        assert_eq!(args.text, ["-"]);
+    }
+
+    #[test]
+    fn context_is_one_line_and_omits_empty_fields() {
+        assert_eq!(SecretaryContext::default().format_prompt("Ask"), "Ask");
+        let context = SecretaryContext {
+            cwd: Some("/my work\nfolder".into()),
+            committee: Some("  ".into()),
+            session: Some("abc".into()),
+            thread: Some(Seq(7)),
+        };
+        assert_eq!(
+            context.format_prompt("Ask\nagain"),
+            "Context: cwd=\"/my work\\nfolder\" session=\"abc\" thread=7\n\nAsk\nagain"
+        );
+    }
 }

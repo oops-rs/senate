@@ -2,10 +2,10 @@
 //! Speaker's desk, aliased `secretary` on the committee `office`, working
 //! in a directory Senate owns (`$SENATE_HOME/secretary`).
 //!
-//! It is started only when the person asks for it ([`Request::EnsureSecretary`],
-//! from `senate secretary ask` or the app), never at daemon start and never
-//! because an agent's item reached the desk ([`starts_on`]). Once running it
-//! works the desk like any desk worker. Ensuring is idempotent:
+//! The first start requires the person's own ask ([`Request::EnsureSecretary`]).
+//! On subsequent daemon starts, a recorded secretary that paused or ended
+//! is brought back. An agent's desk item never starts it ([`starts_on`]).
+//! Once running it works the desk like any desk worker. Ensuring is idempotent:
 //!
 //! | recorded as | ensure |
 //! | --- | --- |
@@ -40,6 +40,13 @@ pub enum Trigger {
 
 pub fn starts_on(trigger: Trigger) -> bool {
     trigger == Trigger::PersonAsked
+}
+
+fn resumes_on_boot(state: DefaultSecretaryState) -> bool {
+    matches!(
+        state,
+        DefaultSecretaryState::Ended | DefaultSecretaryState::Paused
+    )
 }
 
 pub(super) fn committee() -> CommitteeId {
@@ -95,12 +102,40 @@ impl Shared {
     /// module's table). Only the person's own CLI or app asks this; the
     /// front refuses it from inside a coding session's process tree.
     pub(super) async fn on_ensure_secretary(&self) -> Result<DefaultSecretary, IpcError> {
+        self.ensure_default_secretary(false).await
+    }
+
+    pub(super) async fn restore_default_secretary_on_start(&self) {
+        match on_heap(|| self.ensure_default_secretary(true)).await {
+            Ok(reply) if reply.action.is_some() => {
+                self.publish(WatchEvent::Sessions);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "checking or restoring the default secretary at startup")
+            }
+        }
+    }
+
+    async fn ensure_default_secretary(&self, on_boot: bool) -> Result<DefaultSecretary, IpcError> {
         let _one = self.secretary_ensure.lock().await;
         let found = self.find_default_secretary().await?;
         let Found::Seat { senator, session } = found else {
+            if on_boot {
+                return Ok(self.describe(found, None));
+            }
             return self.start_default_secretary().await;
         };
         let state = self.state_of(&senator, session.as_deref())?;
+        if on_boot && !resumes_on_boot(state) {
+            return Ok(DefaultSecretary {
+                committee: committee(),
+                alias: alias(),
+                senator: Some(senator),
+                state,
+                action: None,
+            });
+        }
         let action = match state {
             DefaultSecretaryState::Running => EnsureAction::AlreadyRunning,
             DefaultSecretaryState::Paused => {
@@ -309,6 +344,17 @@ mod tests {
     fn only_the_persons_ask_starts_it() {
         assert!(starts_on(Trigger::PersonAsked));
         assert!(!starts_on(Trigger::AgentDeskItem));
+    }
+
+    #[test]
+    fn boot_only_recovers_a_paused_or_ended_secretary() {
+        use DefaultSecretaryState::*;
+        for state in [Ended, Paused] {
+            assert!(resumes_on_boot(state), "{state:?}");
+        }
+        for state in [NotRecorded, Stopped, Running, Elsewhere] {
+            assert!(!resumes_on_boot(state), "{state:?}");
+        }
     }
 
     #[test]
