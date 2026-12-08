@@ -510,10 +510,10 @@ import SenateCore
         ])
         core.push(state)
         try await until(store) { !$0.state.groups.isEmpty }
-        #expect(store.shownGroups.map(\.title) == ["payments", "refund-v2", "No committee"])
-        #expect(store.shownSessions.map(\.displayName) == ["ledger", "lead", "codex", "scratch"])
+        #expect(store.shownGroups.map(\.title) == ["payments", "refund-v2"])
+        #expect(store.shownSessions.map(\.displayName) == ["ledger", "lead", "codex"])
         store.showInactive = true
-        #expect(store.shownSessions.count == 5)
+        #expect(store.shownSessions.count == 4)
         store.showInactive = false
         // The search narrows sessions too.
         store.search = "led"
@@ -1398,14 +1398,12 @@ extension CoreStoreTests {
         try await until(store) { $0.state.groups.count == 3 }
 
         #expect(store.secretaryCommittee == "office")
-        #expect(store.sidebarGroups.map(\.committee) == ["commons", nil])
-        #expect(store.sidebarSessions.map { $0.shortDisplayName(in: $0.committee) } == ["main", "scratch"])
+        #expect(store.sidebarGroups.map(\.committee) == ["commons"])
+        #expect(store.sidebarSessions.map { $0.shortDisplayName(in: $0.committee) } == ["main"])
 
         // ⌘⌥↓ moves only across visible sidebar sessions, skipping the hidden secretary committee.
         store.moveSidebarSession(1)
         #expect(store.place == .session("s-commons::main"))
-        store.moveSidebarSession(1)
-        #expect(store.place == .session("s-scratch"))
 
         // ⌘3 focuses and unfolds the active/first visible committee.
         store.folded = ["commons"]

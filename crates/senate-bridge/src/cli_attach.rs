@@ -35,6 +35,7 @@ pub(super) fn watch_tiles(
 ) -> Vec<crate::host::view::Session> {
     use crate::daemon::default_secretary::{ALIAS, COMMITTEE};
     use crate::host::view::{Approval, Session, State};
+    rows.retain(|row| row.committee.is_some());
     // Pin the designated office seat, or the first locally hosted desk worker.
     let pinned = rows
         .iter()
@@ -286,6 +287,21 @@ fn local_watch_lists_native_sessions_under_their_own_committee() {
     assert_eq!(all.len(), 1, "un-senated native sessions must be omitted");
     assert_eq!(all[0].primary, "agy-native");
     assert!(local_watch_tiles(inventory, &[], None, &[east], false, Locale::En).is_empty());
+}
+
+#[test]
+fn watch_omits_unbound_hosted_sessions_even_if_listed_on_the_desk() {
+    use crate::test_support::row;
+
+    let mut unbound = row("codex-unbound", None, ipc::HostState::Running);
+    unbound.committee = None;
+    let bound = row("codex-bound", None, ipc::HostState::Running);
+    let bound_key = bound.session_id.clone();
+    let desk = [unbound.primary.clone(), bound.primary.clone()];
+    let tiles = watch_tiles(vec![unbound, bound], &desk, None, &[], false, Locale::En);
+    assert_eq!(tiles.len(), 1);
+    assert_eq!(tiles[0].key, bound_key);
+    assert!(tiles[0].pinned);
 }
 
 #[test]

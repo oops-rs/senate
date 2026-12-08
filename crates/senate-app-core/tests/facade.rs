@@ -661,13 +661,24 @@ impl senate_app_core::TimelineListener for Timeline {
 
 #[tokio::test]
 async fn sessions_by_committee_their_timelines_and_the_composer() {
-    use senate_app_core::{EntryBody, SessionStatus};
+    use senate_app_core::{EntryBody, InboxFilter, SessionStatus};
 
     let (dir, socket, world) = setup();
     {
         let mut w = world.lock().unwrap();
         common::busy_senate(&mut w);
         common::session_tree(&mut w);
+        let mut unbound = w.sessions.rows[0].clone();
+        unbound.host_id = senate_core::EventId::new();
+        unbound.session_id = "unbound-host".into();
+        unbound.primary = common::path("codex-unbound");
+        unbound.runtime = senate_machine::session::Runtime::Codex;
+        unbound.committee = None;
+        unbound.prompt = None;
+        let mut approval = common::approval("unbound-approval");
+        approval.session_id = unbound.session_id.clone();
+        w.sessions.rows.push(unbound);
+        w.approvals.push(approval);
         w.grow_every = Some(Duration::from_millis(50));
     }
     let _daemon = FakeDaemon::start(&socket, Arc::clone(&world));
@@ -675,15 +686,20 @@ async fn sessions_by_committee_their_timelines_and_the_composer() {
     let listener = Arc::new(Listener::default());
     core.start(listener.clone()).unwrap();
     let s = until(&listener, "the session tree", |s| {
-        s.groups.iter().map(|g| g.sessions.len()).sum::<usize>() == 9
+        s.sessions.iter().any(|x| x.session_id == "unbound-host")
+            && s.approvals.iter().any(|a| a.id == "unbound-approval")
     })
     .await;
 
-    // Every committee, by name; the sessions of no committee last.
+    // Every committee, by name. The same tree feeds the sidebar and Quick Jump.
     let names: Vec<_> = s.groups.iter().map(|g| g.title.as_str()).collect();
-    assert_eq!(
-        names,
-        ["docs", "infra", "payments", "refund-v2", "No committee"]
+    assert_eq!(names, ["docs", "infra", "payments", "refund-v2"]);
+    assert_eq!(s.groups.iter().map(|g| g.sessions.len()).sum::<usize>(), 8);
+    assert!(
+        s.inbox_feed
+            .filtered(InboxFilter::Gates)
+            .iter()
+            .any(|item| { item.id == "approval:unbound-approval" })
     );
     let group = |name: &str| s.groups.iter().find(|g| g.title == name).unwrap();
     // refund-v2: its chair first, waiting at a prompt; the committee shows it.

@@ -17,7 +17,6 @@ use senate_machine::session::Runtime;
 
 use crate::model::{Model, Waiting};
 use crate::state::HostedSession;
-use crate::text;
 
 /// The committee that hosts the machine's default secretary (`office`),
 /// hidden from the Committees sidebar/tab because Secretary has its own row.
@@ -64,9 +63,8 @@ pub fn filter_non_secretary_committees(
         .collect()
 }
 
-/// Filter committee groups for the sidebar/Committees list: hides the
-/// Secretary's underlying committee, filters inactive/search-non-matching
-/// sessions, and hides empty inactive or empty committee-less groups.
+/// Filter committee groups for the sidebar/Committees list, excluding the
+/// Secretary's underlying committee and applying visibility and search filters.
 pub fn visible_committee_groups(
     groups: &[SessionGroup],
     secretary_committee: Option<&str>,
@@ -77,7 +75,11 @@ pub fn visible_committee_groups(
     let q_lower = (!q.is_empty()).then(|| q.to_lowercase());
     groups
         .iter()
-        .filter(|group| !is_secretary_committee(group.committee.as_deref(), secretary_committee))
+        .filter(|group| {
+            group.committee.as_deref().is_some_and(|committee| {
+                !is_secretary_committee(Some(committee), secretary_committee)
+            })
+        })
         .filter_map(|group| {
             let sessions: Vec<SessionLine> = group
                 .sessions
@@ -105,13 +107,8 @@ pub fn visible_committee_groups(
                 if sessions.is_empty() && !title_matches {
                     return None;
                 }
-            } else {
-                if !show_inactive && !group.active && sessions.is_empty() {
-                    return None;
-                }
-                if sessions.is_empty() && group.committee.is_none() {
-                    return None;
-                }
+            } else if !show_inactive && !group.active && sessions.is_empty() {
+                return None;
             }
 
             Some(SessionGroup {
@@ -159,9 +156,9 @@ impl SessionStatus {
 /// One committee in the sidebar, with this machine's sessions on it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionGroup {
-    /// The committee; `None` for the sessions of no committee.
+    /// The committee's identifier.
     pub committee: Option<String>,
-    /// The committee's name, or `No committee`.
+    /// The committee's name.
     pub title: String,
     /// What waits on the person there: threads for them, items for the
     /// Speaker, prompts and Codex approvals of its sessions.
@@ -225,8 +222,7 @@ impl SessionLine {
 }
 
 /// The tree: every committee of the primary Senate's roster and every
-/// committee a session or a waiting item names, by name; the sessions of
-/// no committee last.
+/// committee a session or a waiting item names, by name.
 pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
     let locale = model.locale;
     let mut lines: Vec<SessionLine> = Vec::new();
@@ -247,13 +243,13 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
         active: bool,
         sessions: Vec<SessionLine>,
     }
-    let mut by: BTreeMap<Option<String>, Group> = BTreeMap::new();
+    let mut by: BTreeMap<String, Group> = BTreeMap::new();
     for c in &model.roster {
-        let g = by.entry(Some(c.committee.to_string())).or_default();
+        let g = by.entry(c.committee.to_string()).or_default();
         g.active |= c.active_members() > 0 || c.chair_live;
     }
     for w in waiting.iter().filter(|w| w.for_person) {
-        by.entry(Some(w.committee.to_string())).or_default().waiting += 1;
+        by.entry(w.committee.to_string()).or_default().waiting += 1;
     }
     for page in model
         .docket
@@ -262,9 +258,7 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
         .flat_map(|s| &s.pages)
     {
         if !page.items.is_empty() {
-            by.entry(Some(page.committee.to_string()))
-                .or_default()
-                .waiting += page.items.len();
+            by.entry(page.committee.to_string()).or_default().waiting += page.items.len();
         }
     }
     for a in model.approvals.values() {
@@ -272,11 +266,16 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
             .codex_sessions()
             .into_iter()
             .find(|s| s.session_id == a.session_id)
-            .and_then(|s| s.committee().map(ToString::to_string));
-        by.entry(committee).or_default().waiting += 1;
+            .and_then(|s| s.committee());
+        if let Some(committee) = committee {
+            by.entry(committee.to_string()).or_default().waiting += 1;
+        }
     }
     for line in lines {
-        let g = by.entry(line.committee.clone()).or_default();
+        let Some(committee) = &line.committee else {
+            continue;
+        };
+        let g = by.entry(committee.clone()).or_default();
         if line
             .hosted
             .as_ref()
@@ -288,8 +287,7 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
         g.sessions.push(line);
     }
 
-    let mut out: Vec<SessionGroup> = by
-        .into_iter()
+    by.into_iter()
         .map(|(committee, mut g)| {
             g.sessions.sort_by(|a, b| {
                 a.attention_tier
@@ -304,23 +302,15 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
                     .then_with(|| a.session_id.cmp(&b.session_id))
             });
             SessionGroup {
-                title: committee
-                    .clone()
-                    .unwrap_or_else(|| text::no_committee(locale).to_string()),
-                committee,
+                title: committee.clone(),
+                committee: Some(committee),
                 waiting: u32::try_from(g.waiting).unwrap_or(u32::MAX),
                 status: g.sessions.iter().map(|s| s.status).min(),
                 active: g.active || g.waiting > 0,
                 sessions: g.sessions,
             }
         })
-        .collect();
-    // `None` sorts first in the map; the sessions of no committee go last.
-    if out.first().is_some_and(|g| g.committee.is_none()) {
-        let none = out.remove(0);
-        out.push(none);
-    }
-    out
+        .collect()
 }
 
 /// Threads waiting on the person where `senator` said what they have not
@@ -626,7 +616,7 @@ mod tests {
                 .iter()
                 .map(|g| g.committee.as_deref())
                 .collect::<Vec<_>>(),
-            vec![Some("commons"), Some("dormant"), None]
+            vec![Some("commons"), Some("dormant")]
         );
         assert_eq!(
             with_inactive[0]
@@ -645,5 +635,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some("dormant")]
         );
+        assert!(visible_committee_groups(&groups, None, true, Some("No committee")).is_empty());
     }
 }

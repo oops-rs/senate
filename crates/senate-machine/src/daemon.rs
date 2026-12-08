@@ -2108,6 +2108,7 @@ impl Shared {
 impl Front {
     pub(crate) async fn remote_sessions(
         &self,
+        watch: bool,
         attention: bool,
     ) -> anyhow::Result<Vec<crate::remote::Row>> {
         let sessions = self
@@ -2118,19 +2119,7 @@ impl Front {
         Ok(sessions
             .rows
             .into_iter()
-            .map(|row| crate::remote::Row {
-                attention_tier: attention.then_some(row.attention_tier),
-                attention_since: row.attention_since.filter(|_| attention),
-                chair: attention && row.chair,
-                label: row.label(),
-                running: row.is_running(),
-                session: row.session_id,
-                alias: row.alias.map(|name| name.to_string()),
-                primary: row.primary.to_string(),
-                runtime: row.runtime.as_str().to_owned(),
-                paused: row.paused,
-                attached: row.attached,
-            })
+            .filter_map(|row| crate::remote::Row::for_listing(row, watch, attention))
             .collect())
     }
 

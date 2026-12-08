@@ -189,6 +189,31 @@ pub struct Row {
     pub attached: bool,
 }
 
+impl Row {
+    pub(crate) fn for_listing(
+        row: crate::ipc::SessionRow,
+        watch: bool,
+        attention: bool,
+    ) -> Option<Self> {
+        if watch && row.committee.is_none() {
+            return None;
+        }
+        Some(Self {
+            attention_tier: attention.then_some(row.attention_tier),
+            attention_since: row.attention_since.filter(|_| attention),
+            chair: attention && row.chair,
+            label: row.label(),
+            running: row.is_running(),
+            session: row.session_id,
+            alias: row.alias.map(|name| name.to_string()),
+            primary: row.primary.to_string(),
+            runtime: row.runtime.as_str().to_owned(),
+            paused: row.paused,
+            attached: row.attached,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
@@ -1503,10 +1528,10 @@ impl Service {
         }
 
         let stream = match request {
-            Call::List { attention } => {
+            Call::List { attention: watch } => {
                 self.audit.record(device, "list", Some(peer), None);
                 let rows = front
-                    .remote_sessions(attention && device.scopes.watch)
+                    .remote_sessions(watch, watch && device.scopes.watch)
                     .await?;
                 return reply(&mut wire, Reply::Rows { rows }).await;
             }
@@ -1819,6 +1844,29 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<Envelope>(r#"{"version":4,"call":{"op":"list"}}"#).is_ok());
+    }
+
+    #[test]
+    fn remote_watch_lists_bound_sessions_even_without_an_alias() -> anyhow::Result<()> {
+        let mut row: crate::ipc::SessionRow = serde_json::from_value(serde_json::json!({
+            "host_id": senate_core::EventId::new(),
+            "session_id": "session-1",
+            "primary": "codex-seat",
+            "runtime": "codex",
+            "state": "running",
+            "dir": "/fixture",
+            "tty": "/fixture/tty"
+        }))?;
+        assert!(Row::for_listing(row.clone(), true, true).is_none());
+        assert!(Row::for_listing(row.clone(), true, false).is_none());
+        assert!(Row::for_listing(row.clone(), false, false).is_some());
+
+        row.committee = Some(senate_core::CommitteeId::new("west")?);
+        let listed = Row::for_listing(row, true, false).expect("bound seat");
+        assert_eq!(listed.label, "codex-seat");
+        assert!(listed.alias.is_none());
+        assert!(listed.attention_tier.is_none());
+        Ok(())
     }
 
     #[test]
