@@ -378,6 +378,14 @@ extension SessionStatus {
         case .stopped: L("status.stopped")
         }
     }
+
+    var tint: Color {
+        switch self {
+        case .needsYou, .notResponding: Theme.attention
+        case .working, .unread: Theme.primary
+        case .idle, .paused, .stopped: Theme.onSurfaceVariant
+        }
+    }
 }
 
 /// A quiet ring that turns while a session works.
@@ -411,7 +419,7 @@ struct SessionMark: View {
             if status == .working {
                 WorkingRuntimeMark(runtime: runtime)
             } else {
-                RuntimeMark(runtime: runtime, tint: tint)
+                RuntimeMark(runtime: runtime, tint: status.tint)
             }
         }
             .opacity(status == .stopped ? 0.4 : status == .paused ? 0.6 : 1)
@@ -419,14 +427,6 @@ struct SessionMark: View {
             .overlay(alignment: .topTrailing) { badge.offset(x: 2, y: -1) }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(runtime), \(status.label)")
-    }
-
-    private var tint: Color {
-        switch status {
-        case .needsYou, .notResponding: Theme.attention
-        case .working, .unread: Theme.primary
-        case .idle, .paused, .stopped: Theme.onSurfaceVariant
-        }
     }
 
     @ViewBuilder private var badge: some View {

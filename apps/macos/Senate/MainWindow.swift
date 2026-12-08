@@ -306,10 +306,7 @@ private struct Shortcuts: View {
             if !store.showInDock {
                 Button(L("quickjump.title")) { store.quickJumpShown.toggle() }
                     .keyboardShortcut("k")
-                Button(L("secretary.overlay.toggle")) {
-                    store.quickJumpShown = false
-                    store.secretaryOverlay.toggle()
-                }
+                Button(L("secretary.overlay.toggle"), action: store.toggleSecretaryOverlay)
                 .keyboardShortcut("j")
                 Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])

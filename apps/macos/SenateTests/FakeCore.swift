@@ -338,8 +338,10 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     }
     /// What `say` answers: the log's committee and seq for the note.
     var nextSent = SentNote(committee: "refund-v2", seq: 300)
+    var sayError: CoreError?
     func say(sessionId: String, body: String) async throws -> SentNote {
         try record("say \(sessionId) \(body)")
+        if let sayError { throw sayError }
         return nextSent
     }
     func pauseSession(label: String) async throws { try record("pause \(label)") }

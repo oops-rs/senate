@@ -472,7 +472,10 @@ final class CoreStore {
             if conference?.summary.id != id { conference = nil }
             Task { await loadConference(id) }
         }
-        if old != place { syncTimeline() }
+        if old != place {
+            if case .senator = secretaryOverlay.target { secretaryOverlay.select(.secretaryWithContext) }
+            syncTimeline()
+        }
     }
 
     /// The open thread, while it is in the inbox.
@@ -1093,9 +1096,22 @@ final class CoreStore {
             actionError = L("error.empty_reply")
             return
         }
+        if await sendSessionNote(to: session, text: text, files: files) {
+            if sessionDrafts[id] == text { sessionDrafts[id] = nil }
+            let sentIds = Set(files.map(\.id))
+            sessionAttachments[id]?.removeAll { sentIds.contains($0.id) }
+            if sessionAttachments[id]?.isEmpty == true { sessionAttachments[id] = nil }
+        }
+    }
+
+    /// Post through the same session-scoped path for both composers.
+    func sendSessionNote(to session: SessionLine, text: String, files: [Attachment]) async -> Bool {
+        let id = session.sessionId
+        let key = "say:\(id)"
+        guard !isBusy(key) else { return false }
         var sent: SentNote?
         var body = text
-        if await run("say:\(id)", { core in
+        guard await run(key, { core in
             // Each file staged in the session's drops, one after another;
             // the note names where the agent reads them.
             var paths: [String] = []
@@ -1106,18 +1122,16 @@ final class CoreStore {
             }
             body = Attachment.noteBody(text, paths: paths)
             sent = try await core.say(sessionId: id, body: body)
-        }), let sent {
-            sessionDrafts[id] = nil
-            sessionAttachments[id] = nil
-            sentNotes[id, default: []].append(
-                SentLocal(committee: sent.committee, seq: sent.seq, text: body, at: Date())
-            )
-            // Not delivered by then: shown as queued.
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(21))
-                if let notes = self?.sentNotes[id] { self?.sentNotes[id] = notes }
-            }
+        }), let sent else { return false }
+        sentNotes[id, default: []].append(
+            SentLocal(committee: sent.committee, seq: sent.seq, text: body, at: Date())
+        )
+        // Not delivered by then: shown as queued.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(21))
+            if let notes = self?.sentNotes[id] { self?.sentNotes[id] = notes }
         }
+        return true
     }
 
     /// The notes sent to a session still to show: those its conversation

@@ -267,7 +267,7 @@ struct QuickJumpView: View {
     private func ask(_ text: String) {
         store.quickJumpShown = false
         store.secretaryOverlay.open()
-        store.sendSecretaryOverlay(text, forceContext: true)
+        store.sendSecretaryOverlay(text)
     }
 
     private func open(_ item: QuickJumpItem) {
