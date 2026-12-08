@@ -3,8 +3,8 @@
 //! Both are the same viewer. Each terminal shown is one watch of its host
 //! ([`super::watch`]): the viewer holds that session's screen at the
 //! session's own size and paints as much of it as the tile has room for.
-//! Nothing here can reach a session: a watch carries nothing to its host,
-//! and the keys read here only move the viewer.
+//! A watch carries no input to its host. The Secretary composer uses a
+//! separate operator request path.
 //!
 //! # What a tile shows
 //!
@@ -34,6 +34,7 @@
 //! | `H` `L`, `[` `]`, PgUp / PgDn | the page before, the page after |
 //! | `n`, `N` | the next, the previous tile the last find matches |
 //! | Enter, `o` | attach to the tile's session, as `senate attach`; detaching comes back here |
+//! | Ctrl-K | open or collapse the Secretary composer |
 //! | `?` | the keys |
 //! | `q`, Ctrl-] | leave |
 //!
@@ -49,7 +50,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -61,10 +62,16 @@ use crate::paths::Paths;
 
 mod control;
 mod finder;
+mod secretary;
 mod sidebar;
 mod timeline;
 pub use control::remote_request;
 use control::{Action, Prompt};
+use secretary::Secretary;
+pub use secretary::{
+    SecretaryBridge, SecretaryCall, SecretaryContext, SecretaryOptions, SecretaryPrompt,
+    SecretaryThread, SecretaryUpdate,
+};
 use senate_core::Locale;
 use sidebar::{Item, Sidebar};
 use timeline::{TimelineSource, TimelineState, TimelineStatus, paint_timeline};
@@ -718,25 +725,26 @@ fn paint_tile(
     changed: &Arc<Notify>,
 ) -> Option<(u16, u16)> {
     let state = shown(&tile.shown);
-    let use_timeline = if render_mode == RenderMode::Timeline {
+    let mut timeline = if render_mode == RenderMode::Timeline {
         tile.ensure_timeline(timeline_source, changed);
-        let status = timeline_state(&tile.timeline).status;
-        status == TimelineStatus::Available
-            || (status == TimelineStatus::Loading && timeline_source.is_some())
+        let timeline = timeline_state(&tile.timeline);
+        (timeline.status == TimelineStatus::Available
+            || (timeline.status == TimelineStatus::Loading && timeline_source.is_some()))
+        .then_some(timeline)
     } else {
-        false
+        None
     };
-    let scroll_badge = if use_timeline {
-        let scrolled = timeline_state(&tile.timeline).scroll_from_bottom;
-        if scrolled > 0 {
-            format!("↑{scrolled} ")
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-    let dim = tile.session.state.dim() || (!use_timeline && state.note.is_some()) || behind;
+    let working = timeline.as_ref().is_some_and(|t| t.working);
+    let mut badge = String::new();
+    if working {
+        badge.push_str(locale.pick("● 工作中 ⋯ ", "● working … "));
+    }
+    if let Some(timeline) = &timeline
+        && timeline.scroll_from_bottom > 0
+    {
+        let _ = write!(&mut badge, "↑{} ", timeline.scroll_from_bottom);
+    }
+    let dim = tile.session.state.dim() || (timeline.is_none() && state.note.is_some()) || behind;
     let out = frame.region(area.row, area.col);
     let style = match (focused, dim) {
         (true, _) => "\x1b[0;1;7m",
@@ -744,16 +752,46 @@ fn paint_tile(
         (false, false) => "\x1b[0;4m",
     };
     let mark = if focused { "▶ " } else { "  " };
-    let title_left = format!("{mark}{}", tile.session.title);
+    let title = tile.session.title.as_str();
+    let title = if working {
+        title
+            .strip_suffix(&format!(" · {}", tile.session.state.label(locale)))
+            .unwrap_or(title)
+    } else {
+        title
+    };
     let total_cols = usize::from(area.cols);
+    let badge_width = widths.of(&badge);
+    let with_badge = !badge.is_empty() && total_cols > badge_width + 4;
+    let title_cols = if with_badge {
+        total_cols - badge_width
+    } else {
+        total_cols
+    };
     out.push_str(style);
     erase(out, area.cols);
-    if !scroll_badge.is_empty() && total_cols > widths.of(&scroll_badge) + 4 {
-        let rw = widths.of(&scroll_badge);
-        out.push_str(&fit_with(&title_left, total_cols - rw, widths));
-        out.push_str(&scroll_badge);
+    let crown = "♛ ";
+    if let Some(name) = title.strip_prefix(crown)
+        && tile.session.chair
+        && widths.of(mark) + widths.of(crown) <= title_cols
+    {
+        out.push_str(mark);
+        out.push_str("\x1b[27;38;2;245;158;11m");
+        out.push_str(crown);
+        out.push_str(style);
+        out.push_str(&fit_with(
+            name,
+            title_cols - widths.of(mark) - widths.of(crown),
+            widths,
+        ));
     } else {
-        out.push_str(&fit_with(&title_left, total_cols, widths));
+        out.push_str(&fit_with(&format!("{mark}{title}"), title_cols, widths));
+    }
+    if with_badge {
+        if working {
+            out.push_str("\x1b[38;2;245;158;11m");
+        }
+        out.push_str(&badge);
     }
     out.push_str("\x1b[0m");
     let body = Rect {
@@ -770,12 +808,11 @@ fn paint_tile(
             erase(gutter, 1);
         }
     }
-    if use_timeline {
+    if let Some(timeline) = timeline.as_mut() {
         if state.received && !dim && body.rows > 0 {
             frame.viewed.push(tile.viewed.clone());
         }
-        let mut tl = timeline_state(&tile.timeline);
-        paint_timeline(frame, &mut tl, body, dim, locale, widths);
+        paint_timeline(frame, timeline, body, dim, locale, widths);
         return None;
     }
     tile.fit_to(body.rows, body.cols);
@@ -834,6 +871,7 @@ pub(super) enum Key {
     Pane,
     Sidebar,
     Secretary,
+    SecretaryOverlay,
     All,
     Approve,
     Restore,
@@ -907,6 +945,23 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
             [b'\t', ..] => (Some(Key::Pane), 1),
             [b'b', ..] => (Some(Key::Sidebar), 1),
             [b't', ..] => (Some(Key::ToggleView), 1),
+            [0x0b, ..] => (Some(Key::SecretaryOverlay), 1),
+            [0x1b, b'[', b'1', b'0', b'7', b';', b'5', b'u', ..] => {
+                (Some(Key::SecretaryOverlay), 8)
+            }
+            [
+                0x1b,
+                b'[',
+                b'1',
+                b'0',
+                b'7',
+                b';',
+                b'5',
+                b':',
+                b'1',
+                b'u',
+                ..,
+            ] => (Some(Key::SecretaryOverlay), 10),
             [b's', ..] => (Some(Key::Secretary), 1),
             [b'A', ..] => (Some(Key::All), 1),
             [b'a', ..] => (Some(Key::Approve), 1),
@@ -964,7 +1019,7 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
         };
         out.extend(key);
         at += len;
-        if key == Some(Key::Find) {
+        if matches!(key, Some(Key::Find | Key::SecretaryOverlay)) {
             break;
         }
     }
@@ -1002,6 +1057,8 @@ struct Viewer {
     mode: Mode,
     render_mode: RenderMode,
     sidebar: Sidebar,
+    secretary: Secretary,
+    secretary_peek: bool,
     locale: Locale,
     prompt: Option<Prompt>,
     notice: Option<String>,
@@ -1036,6 +1093,8 @@ impl Viewer {
             mode,
             render_mode: RenderMode::Timeline,
             sidebar: Sidebar::default(),
+            secretary: Secretary::default(),
+            secretary_peek: false,
             locale: Locale::En,
             prompt: None,
             notice: None,
@@ -1051,6 +1110,23 @@ impl Viewer {
             attach_failure: None,
             unknown_csi: [0; 2],
         }
+    }
+
+    fn configure_secretary(&mut self, options: SecretaryOptions) {
+        self.secretary.bridge = options.bridge;
+        self.secretary_peek = options.secretary_peek;
+        if let Some(prompt) = options.initial_secretary_prompt {
+            self.secretary.seed(
+                prompt,
+                self.tiles.get(self.focus).map(|tile| &tile.session),
+                self.locale,
+            );
+        }
+    }
+
+    fn open_secretary(&mut self) {
+        self.secretary
+            .open(self.tiles.get(self.focus).map(|tile| &tile.session));
     }
 
     fn find_groups(&self) -> BTreeMap<&str, usize> {
@@ -1142,10 +1218,28 @@ impl Viewer {
             return (true, None);
         }
         loop {
+            if self.secretary.expanded {
+                let (changed, leave) =
+                    self.secretary
+                        .input(pending, (rows, cols), self.locale, self.widths);
+                dirty |= changed;
+                if leave.is_some() || self.secretary.expanded {
+                    return (dirty, leave);
+                }
+                continue;
+            }
             if self.mode == Mode::Grid
                 && let Some(finder) = self.finder.as_mut()
             {
+                let ctrl_k = matches!(
+                    pending.as_slice(),
+                    b"\x0b" | b"\x1b[107;5u" | b"\x1b[107;5:1u"
+                );
                 let edits = finder.keys(pending);
+                if ctrl_k && edits == [Edit::Up] {
+                    self.open_secretary();
+                    return (true, None);
+                }
                 if edits.is_empty() {
                     return (dirty, None);
                 }
@@ -1169,6 +1263,11 @@ impl Viewer {
                 return (dirty, None);
             }
             for key in keys {
+                if key == Key::SecretaryOverlay {
+                    self.open_secretary();
+                    dirty = true;
+                    break;
+                }
                 if let Key::Scroll(rows) = key {
                     dirty |= self.scroll(Some(rows));
                     continue;
@@ -1182,7 +1281,7 @@ impl Viewer {
                     return (dirty, Some(left));
                 }
             }
-            if self.finder.is_none() {
+            if self.finder.is_none() && !self.secretary.expanded {
                 return (dirty, None);
             }
         }
@@ -1365,6 +1464,14 @@ impl Viewer {
 
     /// Keep tiles whose source is still the same, in the order listed.
     /// The focus stays on its session when it can.
+    fn sync(&mut self, sessions: Vec<Session>, cols: u16, now: Instant) {
+        if self.mode == Mode::Grid && self.secretary_peek && self.secretary.recently_active(now) {
+            self.sidebar
+                .note_arrivals(&self.tiles, &sessions, cols, now);
+        }
+        self.list(sessions);
+    }
+
     fn list(&mut self, sessions: Vec<Session>) {
         let focused = self.tiles.get(self.focus).map(|t| t.session.key.clone());
         let mut known: BTreeMap<String, Tile> = std::mem::take(&mut self.tiles)
@@ -1428,6 +1535,14 @@ impl Viewer {
         let members = self.main_tiles();
         let width = cols - side;
         self.paint_sidebar(&mut frame, status_row, side);
+        let view_hint = match self.render_mode {
+            RenderMode::Timeline => self.locale.pick("[t]终端", "[t]erminal"),
+            RenderMode::Terminal => self.locale.pick("[t]对话", "[t]imeline"),
+        };
+        let hints = self.locale.pick(
+            "[b]侧栏 · [/]查找 · [?]帮助 · [q]退出",
+            "[b]ar · [/]find · [?]help · [q]uit",
+        );
         let status = match self.mode {
             Mode::One => {
                 let area = Rect {
@@ -1475,13 +1590,20 @@ impl Viewer {
                         }
                     }
                 }
-                let view_hint = match self.render_mode {
-                    RenderMode::Timeline => self.locale.pick("t 终端", "t terminal"),
-                    RenderMode::Terminal => self.locale.pick("t 对话", "t timeline"),
+                let work = if use_timeline && timeline_state(&tile.timeline).working {
+                    self.locale.pick(" · ● 工作中 ⋯", " · ● working …")
+                } else {
+                    ""
                 };
-                format!(
-                    " read-only · {} · {view_hint} · Ctrl-] leaves",
-                    tile.session.title
+                self.locale.pick(
+                    format!(
+                        " {view_hint} · Ctrl-]退出 · 只读{work} · {}",
+                        tile.session.title
+                    ),
+                    format!(
+                        " {view_hint} · Ctrl-] quit · read-only{work} · {}",
+                        tile.session.title
+                    ),
                 )
             }
             Mode::Grid if members.is_empty() => {
@@ -1498,9 +1620,7 @@ impl Viewer {
                         "No visible hosted sessions · A includes stopped sessions",
                     ),
                 );
-                self.locale
-                    .pick(" A 已停止 · q 退出", " A stopped · q quit")
-                    .to_owned()
+                format!(" {view_hint} · {hints}")
             }
             Mode::Grid => {
                 let (across, down) = grid(members.len(), rows, width);
@@ -1558,28 +1678,15 @@ impl Viewer {
                     (None, true) => " · g".to_owned(),
                     (None, false) => String::new(),
                 };
-                let view_hint = match self.render_mode {
-                    RenderMode::Timeline => self.locale.pick("t 终端", "t terminal"),
-                    RenderMode::Terminal => self.locale.pick("t 对话", "t timeline"),
-                };
-                format!(
-                    " {} {}{paging}{typed} · {} · {view_hint} · {}",
-                    members.len(),
-                    self.locale.pick("会话", "sessions"),
-                    if side > 0 && self.sidebar.focused {
-                        self.locale.pick("侧栏", "sidebar")
-                    } else {
-                        self.locale.pick("终端", "terminal")
-                    },
-                    self.locale.pick(
-                        "b 侧栏 · / 查找 · ? 帮助 · q 退出",
-                        "b sidebar · / find · ? help · q quit"
-                    )
-                )
+                format!(" {view_hint} · {hints}{paging}{typed}")
             }
         };
-        let status = if self.mode == Mode::Grid && self.help {
+        if self.mode == Mode::Grid && side == 0 && self.sidebar.peeking() {
             frame.overlay = Some(frame.regions.len());
+            self.paint_sidebar(&mut frame, status_row, Sidebar::panel_width(cols));
+        }
+        let status = if self.mode == Mode::Grid && self.help {
+            frame.overlay.get_or_insert(frame.regions.len());
             finder::paint_help(
                 &mut frame,
                 finder::centred(rows, cols, finder::help_height(), 72),
@@ -1592,7 +1699,7 @@ impl Viewer {
         } else if self.mode == Mode::Grid
             && let Some(open) = &self.finder
         {
-            frame.overlay = Some(frame.regions.len());
+            frame.overlay.get_or_insert(frame.regions.len());
             let area = finder::centred(rows, cols, finder::height(self.titles().len()), 84);
             let titles = self.titles();
             let dimmed = self.finder_dimmed(titles.len());
@@ -1625,14 +1732,38 @@ impl Viewer {
         } else {
             status
         };
-        // The status line is painted over too.
+        if self.secretary.expanded {
+            cursor = self.secretary.paint(&mut frame, self.locale, self.widths);
+        }
+        self.paint_footer(&mut frame, status_row, cols, &status);
+        frame.cursor = cursor;
+        frame
+    }
+
+    fn paint_footer(&self, frame: &mut Frame, status_row: u16, cols: u16, status: &str) {
+        let width = usize::from(cols);
+        let mut badge = self.secretary.badge(self.locale);
+        if self.widths.of(&badge) + 1 > width {
+            badge = if self.secretary.expanded {
+                "[Esc]"
+            } else {
+                "[^K]"
+            }
+            .to_owned();
+        }
+        let badge_width = self.widths.of(&badge);
         let out = frame.region(status_row, 0);
         out.push_str("\x1b[0;7m");
         erase(out, cols);
-        out.push_str(&fit_with(&status, usize::from(cols), self.widths));
+        if badge_width + 1 < width {
+            out.push_str(&fit_with(status, width - badge_width - 1, self.widths));
+            out.push(' ');
+            out.push_str("\x1b[0;1;38;2;245;158;11;48;2;30;35;52m");
+            out.push_str(&badge);
+        } else {
+            out.push_str(&fit_with(&badge, width, self.widths));
+        }
         out.push_str("\x1b[0m");
-        frame.cursor = cursor;
-        frame
     }
 
     #[cfg(test)]
@@ -1645,6 +1776,9 @@ impl Viewer {
     }
 
     fn captures_wheel(&self) -> bool {
+        if self.secretary.expanded {
+            return true;
+        }
         if self.render_mode == RenderMode::Timeline
             && let Some(tile) = self.tiles.get(self.focus)
             && timeline_state(&tile.timeline).status == TimelineStatus::Available
@@ -1712,6 +1846,7 @@ impl Viewer {
 /// What ended one stay in the viewer.
 enum Left {
     Quit,
+    OpenSecretary,
     Control(Session, Action),
     /// Attach to this session, then come back.
     Attach(Session, Trigger),
@@ -1779,7 +1914,16 @@ async fn stay(
                 }
             }
         }
+        let tick = viewer.sidebar.next_tick(Instant::now()).or_else(|| {
+            (viewer.secretary.expanded && viewer.secretary.working())
+                .then_some(Duration::from_secs(1))
+        });
         tokio::select! {
+            () = async { tokio::time::sleep(tick.unwrap_or_default()).await; }, if tick.is_some() => {
+                viewer.sidebar.expire(Instant::now());
+                dirty = true;
+            }
+            () = viewer.secretary.receive(viewer.locale) => dirty = true,
             () = viewer.changed.notified(), if !dirty => dirty = true,
             () = tokio::time::sleep(FRAME), if std::mem::take(&mut stuck) => {}
             () = terminal.resized() => dirty = true,
@@ -1792,7 +1936,7 @@ async fn stay(
             }} => {
                 in_flight = None;
                 match result {
-                    Ok(sessions) => viewer.list(sessions),
+                    Ok(sessions) => viewer.sync(sessions, terminal.window()?.1, Instant::now()),
                     Err(error) => viewer.notice = Some(format!("{error:#}")),
                 }
                 dirty = true;
@@ -1853,6 +1997,13 @@ struct GridListing<'a> {
 /// `senate attach --read-only`: show `session`'s terminal until Ctrl-],
 /// the person closes the terminal, or the session ends.
 pub async fn watch_one(session: Session) -> anyhow::Result<()> {
+    watch_one_with_secretary(session, SecretaryOptions::default()).await
+}
+
+pub async fn watch_one_with_secretary(
+    session: Session,
+    secretary: SecretaryOptions,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         session.watch_socket().exists() || !session.tty.exists(),
         "{}",
@@ -1864,7 +2015,11 @@ pub async fn watch_one(session: Session) -> anyhow::Result<()> {
         viewer.timeline_source = Some(TimelineSource::Local(paths));
     }
     viewer.list(vec![session]);
-    stay(&mut viewer, None).await.map(drop)
+    viewer.configure_secretary(secretary);
+    while let Left::OpenSecretary = stay(&mut viewer, None).await? {
+        open_secretary_session(&mut viewer).await;
+    }
+    Ok(())
 }
 
 /// `senate watch`: visible hosted sessions, asked again every
@@ -1874,9 +2029,19 @@ pub async fn watch_all(
     paths: &Paths,
     all: bool,
     preferred: Option<senate_core::CommitteeId>,
-    mut sessions: impl FnMut() -> Listing + Send,
+    sessions: impl FnMut() -> Listing + Send,
 ) -> anyhow::Result<()> {
-    watch_grid(paths, all, preferred, &mut sessions, None).await
+    watch_all_with_secretary(paths, all, preferred, sessions, SecretaryOptions::default()).await
+}
+
+pub async fn watch_all_with_secretary(
+    paths: &Paths,
+    all: bool,
+    preferred: Option<senate_core::CommitteeId>,
+    sessions: impl FnMut() -> Listing + Send,
+    secretary: SecretaryOptions,
+) -> anyhow::Result<()> {
+    watch_grid(paths, all, preferred, sessions, None, secretary).await
 }
 
 pub async fn watch_remote(
@@ -1886,7 +2051,15 @@ pub async fn watch_remote(
     mut sessions: impl FnMut() -> Listing + Send,
     client: crate::remote::Client,
 ) -> anyhow::Result<()> {
-    watch_grid(paths, all, preferred, &mut sessions, Some(client)).await
+    watch_grid(
+        paths,
+        all,
+        preferred,
+        &mut sessions,
+        Some(client),
+        SecretaryOptions::default(),
+    )
+    .await
 }
 
 pub async fn watch_remote_one(
@@ -1904,6 +2077,7 @@ async fn watch_grid(
     preferred: Option<senate_core::CommitteeId>,
     mut sessions: impl FnMut() -> Listing + Send,
     remote: Option<crate::remote::Client>,
+    secretary: SecretaryOptions,
 ) -> anyhow::Result<()> {
     let first = sessions().await?;
     let mut grid = GridListing {
@@ -1918,9 +2092,11 @@ async fn watch_grid(
     viewer.sidebar.all = all;
     viewer.list(first);
     viewer.initial(preferred.as_ref().map(|p| p.as_str()));
+    viewer.configure_secretary(secretary);
     loop {
         match stay(&mut viewer, Some(&mut grid)).await? {
             Left::Quit => return Ok(()),
+            Left::OpenSecretary => open_secretary_session(&mut viewer).await,
             Left::Control(..) => unreachable!("controls are handled in the viewer"),
             Left::Attach(mut session, trigger) => {
                 if session.state.dim() {
@@ -1967,6 +2143,15 @@ async fn watch_grid(
                     viewer.attach_failure = None;
                 }
             }
+        }
+    }
+}
+
+async fn open_secretary_session(viewer: &mut Viewer) {
+    if let Some(bridge) = &viewer.secretary.bridge {
+        match bridge.open_session().await {
+            Ok(()) => viewer.secretary.expanded = false,
+            Err(error) => viewer.secretary.set_error(format!("{error:#}")),
         }
     }
 }
@@ -2445,7 +2630,8 @@ mod tests {
             "on the next page"
         );
         assert!(
-            lines[20].contains("5 sessions · page 1/2"),
+            lines[20].contains("[t]erminal · [b]ar · [/]find · [?]help · [q]uit · page 1/2")
+                && lines[20].ends_with("✦ sec [^K]"),
             "{:?}",
             lines[20]
         );
@@ -2759,13 +2945,10 @@ mod tests {
                 .iter()
                 .map(|alias| {
                     let committee = alias.split("::").next().unwrap_or_default();
-                    let chair = if seen.insert(committee) {
-                        "[chair] "
-                    } else {
-                        ""
-                    };
+                    let chair = if seen.insert(committee) { "♛ " } else { "" };
                     let mut tile = tile(alias, alias, false);
                     tile.session.title = format!("{chair}{alias} · claude · opus · running");
+                    tile.session.chair = !chair.is_empty();
                     tile
                 })
                 .collect(),
@@ -2825,7 +3008,7 @@ mod tests {
             shows(21, 80, &v.paint(21, 80))
                 .screen()
                 .contents()
-                .contains("· 1 ·")
+                .contains("[q]uit · page 2/3 · 1")
         );
         type_in(&mut v, b"z");
         assert_eq!(v.count, None);
@@ -2839,7 +3022,7 @@ mod tests {
             .rows(0, 100)
             .nth(20)
             .unwrap();
-        assert!(footer.contains("/ find · ? help · q quit"), "{footer:?}");
+        assert!(footer.contains("[/]find · [?]help · [q]uit"), "{footer:?}");
     }
 
     #[tokio::test]
@@ -2925,7 +3108,7 @@ mod tests {
             "best first"
         );
         assert!(
-            lines[header + 4].contains("[chair] payments::lead"),
+            lines[header + 4].contains("♛ payments::lead"),
             "the chair marked"
         );
         // Centred: as far from the left edge as from the right.
@@ -2954,12 +3137,7 @@ mod tests {
         // Wide characters in the query and the list.
         type_in(&mut v, "\x15审阅".as_bytes());
         let terminal = shows(rows, cols, &v.paint(rows, cols));
-        assert!(
-            terminal
-                .screen()
-                .contents()
-                .contains("▸ [chair] 评审::审阅者")
-        );
+        assert!(terminal.screen().contents().contains("▸ ♛ 评审::审阅者"));
         // A narrow, short terminal: the whole width, what rows there are.
         for (rows, cols) in [(6, 20), (3, 10), (2, 30)] {
             let terminal = shows(rows, cols, &v.paint(rows, cols));
@@ -3108,8 +3286,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn secretary_uses_a_bottom_trailing_overlay_without_refitting_tiles() {
+        let mut v = full_grid();
+        v.render_mode = RenderMode::Terminal;
+        v.list(vec![viewer_session("demo")]);
+        v.widths = Widths::measured([1, 1, 1]);
+        let (rows, cols) = (24, 100);
+        let closed = v.compose(rows, cols);
+        let fit = asked(&v.tiles[0]);
+        assert!(matches!(type_in(&mut v, b"\n"), Some(Left::Attach(..))));
+        assert!(type_in(&mut v, b"\x0b").is_none());
+        assert!(v.secretary.expanded);
+        let open = v.compose(rows, cols);
+        let overlay = open.overlay.unwrap();
+        assert_eq!(overlay, closed.regions.len() - 1);
+        assert_eq!(open.regions[overlay].0, (16, 45));
+        assert_eq!(open.regions[..overlay], closed.regions[..overlay]);
+        assert_eq!(asked(&v.tiles[0]), fit);
+        assert!(open.regions.last().unwrap().1.contains("✦ sec [Esc]"));
+
+        type_in(&mut v, b"\x1b");
+        let closed_again = v.compose(rows, cols);
+        assert_eq!(closed_again.regions, closed.regions);
+        assert!(closed_again.changes(Some(&open), false).contains("\x1b[2J"));
+
+        v.locale = Locale::Zh;
+        let zh = v.compose(rows, cols);
+        assert!(
+            zh.regions
+                .last()
+                .unwrap()
+                .1
+                .contains("[t]对话 · [b]侧栏 · [/]查找 · [?]帮助 · [q]退出")
+        );
+        assert!(zh.regions.last().unwrap().1.ends_with("✦ 秘书 [^K]\x1b[0m"));
+
+        let mut one = Viewer::new(Mode::One, None);
+        one.list(vec![viewer_session("demo")]);
+        assert!(type_in(&mut one, b"\x1b[107;5u").is_none());
+        assert!(one.secretary.expanded);
+        assert!(one.compose(rows, cols).overlay.is_some());
+    }
+
+    #[tokio::test]
     async fn timeline_mode_reflows_full_width_and_toggles_to_pty() {
-        use crate::ipc::{TimelineItem, TimelineKind, TimelineReply};
+        use crate::ipc::{TimelineItem, TimelineKind, TimelineReply, TimelineUpdate};
 
         let mut v = full_grid();
         v.list(vec![viewer_session("wide")]);
@@ -3172,6 +3393,20 @@ mod tests {
             longest_body_line > 100,
             "expected timeline content to reflow past 100 cols, got {longest_body_line}"
         );
+
+        // Activity changes only the header once the body has content.
+        let idle = v.compose(24, 160);
+        timeline_state(&v.tiles[0].timeline).apply_update(TimelineUpdate {
+            items: Vec::new(),
+            working: true,
+            reset: false,
+        });
+        let working = v.compose(24, 160);
+        assert!(working.regions[0].1.contains("● working …"));
+        assert_eq!(idle.regions[1..], working.regions[1..]);
+        v.locale = Locale::Zh;
+        assert!(v.compose(24, 160).regions[0].1.contains("● 工作中 ⋯"));
+        v.locale = Locale::En;
 
         // Press `t` to switch to raw PTY mirror.
         let mut key_t = b"t".to_vec();
