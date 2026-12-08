@@ -198,7 +198,7 @@ final class ConversationPage: NSObject {
             switch source {
             case let .session(id):
                 if let t = store.timeline, t.sessionId == id {
-                    _ = (t.rows, t.loading, t.hasOlder, t.loadingOlder, t.working, t.available)
+                    _ = (t.rows, t.loading, t.hasOlder, t.loadingOlder, t.available)
                 }
                 _ = store.sentNotes[id]
             case .thread:
@@ -250,33 +250,33 @@ final class ConversationPage: NSObject {
                 }
             }
             return (rows.map { row in Row(id: row.id, value: row) { [unowned self] in encode(row, session: id, committee: t.committee) } } + pending,
-                    ["hasOlder": t.hasOlder, "loadingOlder": t.loadingOlder, "working": t.working])
+                    ["hasOlder": t.hasOlder, "loadingOlder": t.loadingOlder])
         case let .thread(committee, root):
             guard let view = store?.thread, view.committee == committee, view.root == root else { return ([], [:]) }
             let events = view.events.suffix(shownEvents)
             return (events.map { event in Row(id: event.seq, value: event) { [unowned self] in encode(event, committee: committee, root: root) } },
-                    ["hasOlder": view.events.count > shownEvents, "loadingOlder": false, "working": false])
+                    ["hasOlder": view.events.count > shownEvents, "loadingOlder": false])
         case let .conference(id):
             guard let detail = store?.conference, detail.summary.id == id else { return ([], [:]) }
             let events = detail.events.suffix(shownEvents)
             return (events.map { event in Row(id: event.seq, value: event) { [unowned self] in encode(event, committee: id, root: 0) } },
-                    ["hasOlder": detail.events.count > shownEvents, "loadingOlder": false, "working": false])
+                    ["hasOlder": detail.events.count > shownEvents, "loadingOlder": false])
         #if DEBUG
         case let .fixtureRows(name):
             let rows = Self.fixtureRows[name] ?? []
             return (rows.map { row in Row(id: row.id, value: row) { [unowned self] in encode(row, session: "fixture", committee: nil) } },
-                    ["hasOlder": false, "loadingOlder": false, "working": false])
+                    ["hasOlder": false, "loadingOlder": false])
         case let .fixtureThread(name):
             guard let view = Self.fixtureThreads[name] else { return ([], [:]) }
             return (view.events.map { event in
                 Row(id: event.seq, value: event) { [unowned self] in encode(event, committee: view.committee, root: view.root) }
-            }, ["hasOlder": false, "loadingOlder": false, "working": false])
+            }, ["hasOlder": false, "loadingOlder": false])
         case let .fixture(texts):
             return (texts.enumerated().map { i, text in
                 Row(id: UInt64(i + 1), value: text) { [unowned self] in
                     ["id": i + 1, "kind": "assistant", "thinking": [String](), "md": markdown("f/\(i)", text)]
                 }
-            }, ["hasOlder": false, "loadingOlder": false, "working": false])
+            }, ["hasOlder": false, "loadingOlder": false])
         #endif
         }
     }
@@ -603,7 +603,7 @@ final class ConversationPage: NSObject {
         call("window.senate.theme(vars)", ["vars": vars])
         call("window.senate.labels(l)", ["l": [
             "thinking": L("session.reasoning"), "copy": L("message.copy_code"), "commands": L("session.commands"),
-            "earlier": L("session.earlier"), "working": L("status.working"),
+            "earlier": L("session.earlier"),
         ]])
         if ProcessInfo.processInfo.environment["SENATE_APP_MD_DEBUG"] == "1" { call("window.senate.debug(true)", [:]) }
     }

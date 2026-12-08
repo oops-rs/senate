@@ -14,6 +14,7 @@ struct SettingsView: View {
     @AppStorage(Notifier.Kind.approval.defaultsKey) private var notifyApprovals = true
     @AppStorage(Notifier.Kind.prompt.defaultsKey) private var notifyPrompts = true
     @AppStorage(CoreStore.homeKey) private var home = ""
+    @AppStorage(SecretaryOverlayState.livePeekKey) private var secretaryLivePeek = false
     @State private var draft = ""
     @State private var requireApprovalTouch = false
     @State private var updatingSecurity = false
@@ -32,6 +33,10 @@ struct SettingsView: View {
                 ))
                 if let note = login.note {
                     Text(verbatim: note).font(.callout).foregroundStyle(.secondary)
+                }
+                Toggle(isOn: $secretaryLivePeek) {
+                    Text(verbatim: L("settings.secretary_live_peek"))
+                    Text(verbatim: L("settings.secretary_live_peek_help"))
                 }
             }
             Section {

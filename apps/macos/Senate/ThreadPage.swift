@@ -257,6 +257,10 @@ struct MessageComposer: View {
     var attachments: Binding<[Attachment]>?
     /// A file that could not be taken (too large, unreadable).
     var refused: ((String) -> Void)?
+    var autofocus = false
+    var maximumEditorHeight: CGFloat = 190
+    var onCancel: (() -> Void)?
+    var onNew: (() -> Void)?
     let busy: Bool
     let online: Bool
     let send: () -> Void
@@ -362,6 +366,10 @@ struct MessageComposer: View {
                 label: label,
                 accessibilityHelp: hint ?? footnote ?? "",
                 acceptsAttachments: attachments != nil,
+                autofocus: autofocus,
+                maximumHeight: maximumEditorHeight,
+                onCancel: onCancel,
+                onNew: onNew,
                 onSend: trySend,
                 onPasteFiles: takeFiles,
                 onPasteImages: takeImages
@@ -433,12 +441,15 @@ private struct ComposerTextView: NSViewRepresentable {
     let label: String
     let accessibilityHelp: String
     let acceptsAttachments: Bool
+    let autofocus: Bool
+    let maximumHeight: CGFloat
+    let onCancel: (() -> Void)?
+    let onNew: (() -> Void)?
     let onSend: () -> Void
     let onPasteFiles: ([URL]) -> Void
     let onPasteImages: ([NSImage]) -> Void
 
     static let minHeight: CGFloat = 24
-    static let maxHeight: CGFloat = 190
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -470,6 +481,8 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.setAccessibilityLabel(label)
         textView.setAccessibilityHelp(accessibilityHelp)
         textView.string = text
+        textView.autofocus = autofocus
+        textView.onNew = onNew
         textView.onPasteFiles = acceptsAttachments ? onPasteFiles : nil
         textView.onPasteImages = acceptsAttachments ? onPasteImages : nil
 
@@ -485,7 +498,8 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.setAccessibilityHelp(accessibilityHelp)
         textView.onPasteFiles = acceptsAttachments ? onPasteFiles : nil
         textView.onPasteImages = acceptsAttachments ? onPasteImages : nil
-        scrollView.hasVerticalScroller = height >= Self.maxHeight
+        scrollView.hasVerticalScroller = height >= maximumHeight
+        textView.onNew = onNew
 
         // Never overwrite while an IME is composing marked text.
         if !textView.hasMarkedText(), textView.string != text {
@@ -517,14 +531,18 @@ private struct ComposerTextView: NSViewRepresentable {
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            let marked = textView.hasMarkedText()
+                || ((textView as? ComposerNSTextView)?.hadMarkedTextAtKeyDown ?? false)
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)), let cancel = parent.onCancel, !marked {
+                cancel()
+                return true
+            }
             guard commandSelector == #selector(NSResponder.insertNewline(_:))
                     || commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:))
             else {
                 return false
             }
             let flags = NSApp.currentEvent?.modifierFlags ?? []
-            let marked = textView.hasMarkedText()
-                || ((textView as? ComposerNSTextView)?.hadMarkedTextAtKeyDown ?? false)
             switch MessageComposer.returnAction(modifiers: flags, hasMarkedText: marked) {
             case .ignoreForIME:
                 return false
@@ -544,7 +562,7 @@ private struct ComposerTextView: NSViewRepresentable {
             layoutManager.ensureLayout(for: textContainer)
             let used = layoutManager.usedRect(for: textContainer).height
             let inset = textView.textContainerInset.height * 2
-            let target = min(ComposerTextView.maxHeight, max(ComposerTextView.minHeight, ceil(used + inset)))
+            let target = min(parent.maximumHeight, max(ComposerTextView.minHeight, ceil(used + inset)))
             if abs(parent.height - target) > 0.5 {
                 DispatchQueue.main.async {
                     self.parent.height = target
@@ -556,7 +574,29 @@ private struct ComposerTextView: NSViewRepresentable {
 
 private final class ComposerNSTextView: NSTextView {
     var hadMarkedTextAtKeyDown = false
+    var autofocus = false
+    var onNew: (() -> Void)?
     var onPasteFiles: (([URL]) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard autofocus, window != nil else { return }
+        autofocus = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window else { return }
+            window.makeFirstResponder(self)
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, let onNew, !hasMarkedText(),
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers == "n" {
+            onNew()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
     var onPasteImages: (([NSImage]) -> Void)?
 
     override func keyDown(with event: NSEvent) {

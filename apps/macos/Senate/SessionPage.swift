@@ -548,9 +548,11 @@ struct SessionToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         let s = session
+        let liveWork = store.timeline?.sessionId == s.sessionId && store.timeline?.working == true
+        let status = liveWork && (s.status == .idle || s.status == .unread) ? SessionStatus.working : s.status
         ToolbarItem(placement: .navigation) {
             HStack(spacing: Theme.Space.s) {
-                SessionMark(runtime: s.runtime, status: s.status)
+                SessionMark(runtime: s.runtime, status: status)
                 VStack(alignment: .leading, spacing: 1) {
                     SenatorName(name: SessionPage.shortName(for: s), id: Mentions.id(s.mention))
                         .font(.headline)
@@ -571,7 +573,7 @@ struct SessionToolbar: ToolbarContent {
                             Text(L("committees.chair"))
                             Text(verbatim: "·")
                         }
-                        Text(verbatim: s.statusLabel)
+                        Text(verbatim: status == s.status ? s.statusLabel : status.label)
                             .lineLimit(1)
                         if s.hosted == nil {
                             Text(verbatim: "·")

@@ -31,6 +31,37 @@ import SenateCore
         #expect(ok(store))
     }
 
+    @Test func secretaryOverlayKeepsItsPageAndDerivesThreadContext() {
+        let store = store()
+        store.openThread(committee: "refund-v2", root: 140)
+        store.secretaryOverlay.open()
+        #expect(store.secretaryOverlay.expanded)
+        #expect(store.secretaryContext == "refund-v2 #140")
+        store.secretaryOverlay.draft = "Check the rollback"
+        store.secretaryOverlay.toggle()
+        #expect(store.place == .thread("refund-v2:140"))
+        #expect(store.secretaryOverlay.draft == "Check the rollback")
+        store.secretaryOverlay.open()
+        store.select(.secretary)
+        #expect(store.place == .secretary)
+        #expect(!store.secretaryOverlay.expanded)
+    }
+
+    @Test func livePeekOnlyRevealsNewVisibleRows() {
+        let before = groups([sessionLine("lead")])
+        let after = groups([
+            sessionLine("lead", status: .working),
+            sessionLine("scribe"),
+            sessionLine("ledger", committee: "payments"),
+            sessionLine("secretary", committee: "office")
+        ])
+        let visible = after.filter { $0.committee != "office" }
+        let arrivals = SidebarArrivals(previous: before, visible: visible)
+        #expect(arrivals.committees == ["payments"])
+        #expect(arrivals.sessions == ["refund-v2": ["s-scribe"], "payments": ["s-ledger"]])
+        #expect(SidebarArrivals(previous: after, visible: visible).isEmpty)
+    }
+
     @Test func deskDecisionKeepsTheActionIdOnRetry() async throws {
         let store = store()
         let item = DocketEntry(committee: "refund-v2", seq: 60, kindLabel: "Request",

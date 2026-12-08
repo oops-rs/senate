@@ -3575,6 +3575,23 @@
         }
       }
     },
+    "quickjump.ask_secretary": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask Secretary: “%@”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "问秘书：“%@”"
+          }
+        }
+      }
+    },
     "quickjump.empty": {
       "extractionState": "manual",
       "localizations": {
@@ -3895,6 +3912,244 @@
           "stringUnit": {
             "state": "translated",
             "value": "你的秘书已启动，但它的会话还没有出现在这里。请稍后再试。"
+          }
+        }
+      }
+    },
+    "secretary.overlay.check": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Secretary ⌘J"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看秘书 ⌘J"
+          }
+        }
+      }
+    },
+    "secretary.overlay.close": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close Secretary (Esc)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起秘书（Esc）"
+          }
+        }
+      }
+    },
+    "secretary.overlay.context": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ctx: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上下文：%@"
+          }
+        }
+      }
+    },
+    "secretary.overlay.context_off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ctx off: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不附带上下文：%@"
+          }
+        }
+      }
+    },
+    "secretary.overlay.needs_input": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Secretary needs your input."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "秘书需要你确认。"
+          }
+        }
+      }
+    },
+    "secretary.overlay.new": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New thread (⌘N in the composer)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建讨论串（在输入框内按 ⌘N）"
+          }
+        }
+      }
+    },
+    "secretary.overlay.open": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Secretary page (⌘2)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开秘书页面（⌘2）"
+          }
+        }
+      }
+    },
+    "secretary.overlay.reply_ready": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reply ready ⌘J"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "秘书已回复 ⌘J"
+          }
+        }
+      }
+    },
+    "secretary.overlay.sending": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending to Secretary…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在发送给秘书…"
+          }
+        }
+      }
+    },
+    "secretary.overlay.sent": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sent. Waiting for Secretary…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已发送，正在等待秘书回复…"
+          }
+        }
+      }
+    },
+    "secretary.overlay.shortcut": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Secretary ⌘J"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "秘书 ⌘J"
+          }
+        }
+      }
+    },
+    "secretary.overlay.timeout": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Timed out waiting for the Secretary."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待秘书回复超时。"
+          }
+        }
+      }
+    },
+    "secretary.overlay.toggle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toggle Secretary Overlay"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示或收起秘书浮窗"
+          }
+        }
+      }
+    },
+    "secretary.overlay.toggle_context": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toggle context for %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换是否附带 %@ 的上下文。"
           }
         }
       }
@@ -9508,6 +9763,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "退出码 %lld"
+          }
+        }
+      }
+    },
+    "settings.secretary_live_peek": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Secretary Live Peek"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "秘书侧栏预览"
+          }
+        }
+      }
+    },
+    "settings.secretary_live_peek_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Briefly show new committees and sessions in the sidebar while the Secretary works."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "秘书工作时，短暂在侧栏显示新建的委员会和会话。"
           }
         }
       }

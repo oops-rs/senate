@@ -1679,6 +1679,120 @@ pub struct ObserveGrantInfo {
     pub expires_at: String,
 }
 
+/// A Secretary message and the thread to follow for its response.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SecretaryReceipt {
+    pub committee: String,
+    pub root: u64,
+    pub seq: u64,
+}
+
+/// Post through the same person-scoped daemon path as the TUI.
+#[uniffi::export]
+pub async fn send_secretary_prompt(
+    core: Arc<AppCore>,
+    body: String,
+    thread: Option<u64>,
+) -> Result<SecretaryReceipt, CoreError> {
+    if body.trim().is_empty() {
+        return Err(CoreError::Invalid {
+            message: text::empty_reply(core.locale()),
+        });
+    }
+    core.on_runtime(move |driver| async move {
+        use senate_machine::ipc::{Posted, SayKind};
+
+        let secretary: DefaultSecretary = driver.read(&Request::EnsureSecretary).await?;
+        let recipient = secretary.senator.as_ref().unwrap_or(&secretary.alias);
+        let posted: Posted = driver
+            .read(&Request::Say {
+                session: SessionSelector::default(),
+                committee: Some(secretary.committee),
+                kind: if thread.is_some() {
+                    SayKind::Note
+                } else {
+                    SayKind::Request
+                },
+                to: vec![senate_core::Address::senator(recipient)],
+                at: None,
+                body,
+                thread: thread.map(Seq),
+                id: Some(EventId::new()),
+            })
+            .await?;
+        Ok(SecretaryReceipt {
+            committee: posted.committee.to_string(),
+            root: posted.thread.or(thread.map(Seq)).unwrap_or(posted.seq).0,
+            seq: posted.seq.0,
+        })
+    })
+    .await
+}
+
+/// Activity after one prompt. A provisional answer reports progress while
+/// the thread is still waiting on the Secretary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct SecretaryActivity {
+    pub progress: Option<String>,
+    pub steps: Vec<reads::StatusStep>,
+    pub reason: Option<String>,
+    pub reply: Option<String>,
+}
+
+impl SecretaryActivity {
+    fn after(events: &[senate_core::Event], seq: u64) -> Self {
+        let mut out = Self::default();
+        for event in events.iter().filter(|event| event.seq.0 > seq) {
+            if event.kind == senate_core::Kind::Answer {
+                if senate_core::is_provisional(event) {
+                    out.progress = Some(event.body.clone());
+                } else {
+                    out.reply = Some(event.body.clone());
+                }
+            } else if let Some(status) = senate_core::StatusPayload::of(event) {
+                if status.withdraw || status.takeover.is_some() {
+                    out.reason = None;
+                } else if status.escalated_to.is_some() {
+                    out.reason = Some(status.reason.unwrap_or_default());
+                }
+                if let Some(progress) = status.phase.or(status.title) {
+                    out.progress = Some(progress);
+                }
+                if let Some(steps) = status.steps {
+                    out.steps = steps
+                        .into_iter()
+                        .map(|step| reads::StatusStep {
+                            label: step.label,
+                            done: step.done,
+                        })
+                        .collect();
+                }
+            }
+        }
+        out
+    }
+}
+
+#[uniffi::export]
+pub async fn secretary_activity(
+    core: Arc<AppCore>,
+    receipt: SecretaryReceipt,
+) -> Result<SecretaryActivity, CoreError> {
+    let committee = core.committee_id(&receipt.committee)?;
+    core.on_runtime(move |driver| async move {
+        let thread: ThreadReply = driver
+            .read(&Request::Thread {
+                session: SessionSelector::default(),
+                committee: Some(committee),
+                thread: Seq(receipt.root),
+                mark_seen: false,
+            })
+            .await?;
+        Ok(SecretaryActivity::after(&thread.events, receipt.seq))
+    })
+    .await
+}
+
 /// The machine's default secretary ([`AppCore::default_secretary`]).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SecretaryView {

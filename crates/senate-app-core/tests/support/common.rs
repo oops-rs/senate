@@ -326,7 +326,7 @@ pub struct World {
     pub approvals: Vec<Approval>,
     pub docket: DocketReply,
     desk_receipts: std::collections::BTreeMap<EventId, DeskOutcome>,
-    desk_sources: std::collections::BTreeMap<(CommitteeId, Seq), Event>,
+    pub desk_sources: std::collections::BTreeMap<(CommitteeId, Seq), Event>,
     pub requests: Vec<Request>,
     /// Requests refused for lacking the proof `ipc::request_line` gives
     /// them ([`FakeDaemon::start`]).

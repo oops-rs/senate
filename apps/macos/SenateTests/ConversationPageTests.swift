@@ -42,6 +42,24 @@ struct ConversationPageTests {
         "<details open ontoggle=\"window.hacked = 1\">x</details>",
     ]
 
+    @Test func workingDoesNotInsertATranscriptFooter() async throws {
+        let core = FakeCore()
+        let store = CoreStore(makeCore: { core }, notifications: false)
+        let timeline = SessionTimeline(sessionId: "secretary-layout-test")
+        timeline.loading = false
+        store.timeline = timeline
+        let sessionPage = ConversationPage(store: store)
+        for _ in 0..<500 where !sessionPage.isReady { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(sessionPage.isReady)
+        sessionPage.show(.session(timeline.sessionId))
+        let idleHeight = await sessionPage.evaluate("return document.getElementById('working').offsetHeight")
+        #expect(idleHeight as? Int == 0)
+        timeline.working = true
+        sessionPage.pushFixture()
+        let height = await sessionPage.evaluate("return document.getElementById('working').offsetHeight")
+        #expect(height as? Int == 0)
+    }
+
     @Test func hostileMarkdownRendersOnlyTheFixedSet() async throws {
         let page = try await page(Self.hostile)
         let report = await page.evaluate("""
