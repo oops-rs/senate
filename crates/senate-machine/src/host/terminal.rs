@@ -599,6 +599,9 @@ fn report_result(trace: Trace<'_>, result: &anyhow::Result<()>) {
 }
 
 const ATTACH_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Coalesce rapid `SIGWINCH` bursts during window/split-pane drag-resizing so
+/// attached TUIs repaint once instead of flashing blank mid-drag.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
 
 async fn drive<S, R, W>(
     mut stream: S,
@@ -676,6 +679,7 @@ where
     let (mut screen, mut keys) = split(stream);
 
     let to_host = async {
+        let mut last_size = terminal.window().ok();
         if native {
             terminal
                 .size(&mut keys)
@@ -695,6 +699,7 @@ where
             trace.event("colors_sent", Value::Null);
         }
         if !native {
+            last_size = terminal.window().ok();
             terminal
                 .size(&mut keys)
                 .await
@@ -704,6 +709,7 @@ where
         let mut input = [0u8; IO_CHUNK];
         let mut pastes = Pastes::default();
         let mut focus = FocusFilter::default();
+        let mut pending_resize: Option<tokio::time::Instant> = None;
         let (typed_clean, focus_events) = if focus_handoff {
             focus.feed(&typed)
         } else {
@@ -735,7 +741,16 @@ where
                     continue;
                 }
                 () = terminal.resized() => {
-                    terminal.size(&mut keys).await?;
+                    pending_resize = Some(tokio::time::Instant::now() + RESIZE_DEBOUNCE);
+                    continue;
+                }
+                () = tokio::time::sleep_until(pending_resize.unwrap_or_else(tokio::time::Instant::now)), if pending_resize.is_some() => {
+                    pending_resize = None;
+                    let current = terminal.window().ok();
+                    if current != last_size {
+                        last_size = current;
+                        terminal.size(&mut keys).await?;
+                    }
                     continue;
                 }
             };
@@ -747,7 +762,11 @@ where
                 for focused in events {
                     send_focus(&mut keys, focused).await?;
                     if focused {
-                        terminal.size(&mut keys).await?;
+                        let current = terminal.window().ok();
+                        if current != last_size {
+                            last_size = current;
+                            terminal.size(&mut keys).await?;
+                        }
                     }
                 }
                 clean
