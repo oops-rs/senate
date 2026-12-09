@@ -160,11 +160,15 @@ private struct InspectorContext: View {
         let subject = InspectorSubject.of(store)
         switch subject {
         case .none:
-            InspectorEmpty(
-                symbol: "sidebar.right",
-                text: L("inspector.nothing_selected"),
-                detail: L("inspector.nothing_selected_detail")
-            )
+            if let item = store.history.selected {
+                HistoryItemInspectorFacts(store: store, item: item)
+            } else {
+                InspectorEmpty(
+                    symbol: "sidebar.right",
+                    text: L("inspector.nothing_selected"),
+                    detail: L("inspector.nothing_selected_detail")
+                )
+            }
         case let .session(s):
             SessionFacts(store: store, session: s)
             if let committee = s.committee {
