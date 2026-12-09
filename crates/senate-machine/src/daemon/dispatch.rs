@@ -67,9 +67,11 @@ impl Shared {
                 ipc::JointRequest::Open { mandate } => {
                     wrap(on_heap(|| self.api.open_joint(&mandate)).await.map_err(server_error))
                 }
-                ipc::JointRequest::Dissolve { name } => {
-                    wrap(on_heap(|| self.api.dissolve_joint(&name)).await.map_err(server_error))
-                }
+                ipc::JointRequest::Dissolve { name, summary } => wrap(
+                    on_heap(|| self.api.dissolve_joint(&name, summary.as_deref()))
+                        .await
+                        .map_err(server_error),
+                ),
                 ipc::JointRequest::List { session } => {
                     wrap(on_heap(|| self.joint_list(&session)).await)
                 }
@@ -246,6 +248,7 @@ impl Shared {
             Request::CallerSession | Request::Whoami { .. }
             | Request::DeskSessionItem { .. } | Request::DeskRespond { .. } | Request::DeskItem { .. }
             | Request::DeskDecide { .. }
+            | Request::DeskApproveBatch { .. }
             | Request::Docket { .. }
             | Request::Route { .. }
             | Request::Cover { .. }
@@ -1101,6 +1104,24 @@ async fn serve_connection(
                                 shared
                                     .primary()
                                     .on_desk_decide(committee, seq, item_id, id, decision, None)
+                                    .await,
+                            ),
+                            Err(error) => Reply::err(error),
+                        };
+                        (reply, false)
+                    }
+                    Ok(Request::DeskApproveBatch { items, note }) => {
+                        let reply = match shared
+                            .refuse_agent_caller(
+                                person_peer,
+                                "Use your Senate MCP tools or ask the person to decide a desk request from their own terminal or the Senate app",
+                            )
+                            .await
+                        {
+                            Ok(()) => wrap(
+                                shared
+                                    .primary()
+                                    .on_desk_approve_batch(items, note)
                                     .await,
                             ),
                             Err(error) => Reply::err(error),

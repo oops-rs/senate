@@ -2062,6 +2062,14 @@ pub enum Request {
         id: EventId,
         decision: DeskDecision,
     },
+    /// Forward and authorize several exact desk requests on one
+    /// confirmation by the person. Each item keeps its own id, seal and
+    /// destination check, and comes back with its own result.
+    DeskApproveBatch {
+        items: Vec<DeskBatchItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     Docket {
         session: SessionSelector,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2405,6 +2413,9 @@ pub enum JointRequest {
     },
     Dissolve {
         name: CommitteeId,
+        /// How the mandate came out, for the roll-up each member keeps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     List {
         #[serde(default)]
@@ -2572,6 +2583,36 @@ impl From<DeskResponse> for DeskDecision {
             DeskResponse::Close { reason } => Self::Close { reason },
         }
     }
+}
+
+/// The most desk requests one batched confirmation covers.
+pub const DESK_BATCH_MAX: usize = 20;
+
+/// One exact desk request in a batched approval, sealed as `DeskDecide` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskBatchItem {
+    pub committee: CommitteeId,
+    pub seq: Seq,
+    /// The request's event id as the person saw it.
+    pub item_id: EventId,
+    /// This decision's own id, so a retry is the same decision.
+    pub id: EventId,
+}
+
+/// How each item of a batched approval came out, in the order given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskBatchReply {
+    pub results: Vec<DeskBatchResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskBatchResult {
+    pub committee: CommitteeId,
+    pub seq: Seq,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<DeskOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// An outcome stored on the original request's audit event.
@@ -3831,6 +3872,7 @@ pub(crate) fn proof_kind(request: &Request) -> Option<(crate::mac_scope::ProofKi
                 | Request::ActivityWatch { .. }
                 | Request::TimelineWatch { .. }
                 | Request::DeskDecide { .. }
+                | Request::DeskApproveBatch { .. }
                 | Request::Sessions
                 | Request::Watch { .. }
         )
@@ -4400,6 +4442,7 @@ mod tests {
             scope: senate_core::joint::JointScope::Discuss,
             participants: senate_core::joint::JointParticipants::Chairs,
             ttl_secs: Some(3600),
+            goal: Some("Release together".into()),
         };
 
         let joint_cases: [(&str, Request); 4] = [
@@ -4413,6 +4456,7 @@ mod tests {
                 "dissolve",
                 Request::Joint(JointRequest::Dissolve {
                     name: CommitteeId::new("joint-release").unwrap(),
+                    summary: Some("Shipped.".into()),
                 }),
             ),
             (

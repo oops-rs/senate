@@ -85,6 +85,20 @@ enum Action {
         #[arg(long, requires = "authorize")]
         note: Option<String>,
     },
+    /// Forward and authorize several exact requests for other committees on
+    /// one confirmation (Touch ID). Each keeps its own seal, destination
+    /// check and audit record; each result is reported on its own.
+    #[command(after_help = "Examples:
+  senate desk approve billing#12 ledger#7
+  senate desk approve billing#12,ledger#7 --note 'v2 migration only'")]
+    Approve {
+        /// `committee#seq` items, space- or comma-separated.
+        #[arg(required = true, value_delimiter = ',', add = ArgValueCandidates::new(items))]
+        items: Vec<String>,
+        /// Optional scope note kept with each authorization.
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// Authorize execution of a request already forwarded to another
     /// committee without authorization, in its existing thread there
     /// (Touch ID). Sends the assignee a grant notice in the original thread.
@@ -168,6 +182,9 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
             } else {
                 (item, DeskDecision::Forward, DeskAction::Forward)
             }
+        }
+        Action::Approve { items, note } => {
+            return rt.block_on(approve(&paths, items, note, locale));
         }
         Action::Authorize { item, note } => {
             let (committee, seq) = item
@@ -349,6 +366,165 @@ pub(super) fn run(args: Desk) -> anyhow::Result<()> {
     })
 }
 
+/// One batched confirmation over exact desk requests: check each, show the
+/// person what they confirm, send the ones that can be approved, and report
+/// every item's own result.
+async fn approve(
+    paths: &Paths,
+    items: Vec<String>,
+    note: Option<String>,
+    locale: Locale,
+) -> anyhow::Result<()> {
+    let session = crate::ipc::caller_selector(&paths.socket()).await?;
+    if session != SessionSelector::default() {
+        anyhow::bail!(
+            "{}",
+            locale.pick(
+                "批量授权只能由本人在自己的终端中进行。",
+                "A batched approval is the person's own: run it from your own terminal.",
+            )
+        );
+    }
+    let mut lines: Vec<BatchLine> = Vec::new();
+    let mut batch = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+        let checked = async {
+            let (committee, seq) = resolve(paths, &session, raw).await?;
+            let detail = detail(paths, &session, &committee, seq).await?;
+            anyhow::Ok((committee, seq, detail))
+        }
+        .await;
+        match checked {
+            Err(error) => lines.push(BatchLine::skipped(raw, error.to_string())),
+            Ok((committee, seq, _)) if !seen.insert((committee.clone(), seq)) => {}
+            Ok((committee, seq, detail)) => {
+                let name = format!("{committee}#{}", seq.0);
+                if detail.actions.contains(&DeskAction::ForwardAndAuthorize) {
+                    batch.push((
+                        crate::ipc::DeskBatchItem {
+                            committee,
+                            seq,
+                            item_id: detail.item.id.clone(),
+                            id: EventId::new(),
+                        },
+                        detail,
+                    ));
+                } else {
+                    let why = detail.waits_on.clone().unwrap_or_else(|| {
+                        locale
+                            .pick(
+                                "它不能转发并授权执行。",
+                                "It cannot be forwarded with execution authorization.",
+                            )
+                            .to_owned()
+                    });
+                    lines.push(BatchLine::skipped(&name, why));
+                }
+            }
+        }
+    }
+    if batch.is_empty() {
+        print!("{}", render_batch(&lines, locale));
+        anyhow::bail!(
+            "{}",
+            locale.pick("没有可以授权的事项。", "Nothing to approve.")
+        );
+    }
+    println!(
+        "{}",
+        locale.pick(
+            format!("一次确认，转发并授权以下 {} 项：", batch.len()),
+            format!(
+                "On one confirmation, forward and authorize these {}:",
+                batch.len()
+            ),
+        )
+    );
+    for (item, detail) in &batch {
+        println!(
+            "  {}#{} -> {}  {}",
+            item.committee,
+            item.seq.0,
+            detail.destination.as_deref().unwrap_or("?"),
+            first_line(&detail.item.body, 60)
+        );
+    }
+    let reply: crate::ipc::DeskBatchReply = daemon_call(
+        paths,
+        &Request::DeskApproveBatch {
+            items: batch.into_iter().map(|(item, _)| item).collect(),
+            note,
+        },
+    )
+    .await?;
+    for result in reply.results {
+        lines.push(BatchLine {
+            item: format!("{}#{}", result.committee, result.seq.0),
+            committee: Some((result.committee, result.seq)),
+            result: result
+                .outcome
+                .ok_or_else(|| result.error.unwrap_or_else(|| "no result".to_owned())),
+        });
+    }
+    print!("{}", render_batch(&lines, locale));
+    let failed = lines.iter().filter(|l| l.result.is_err()).count();
+    if failed > 0 {
+        anyhow::bail!(
+            "{}",
+            locale.pick(
+                format!("{} 项中有 {failed} 项未授权。", lines.len()),
+                format!("{failed} of {} not approved.", lines.len()),
+            )
+        );
+    }
+    Ok(())
+}
+
+/// One item of a batched approval, as reported to the person.
+struct BatchLine {
+    item: String,
+    committee: Option<(CommitteeId, Seq)>,
+    result: Result<DeskOutcome, String>,
+}
+
+impl BatchLine {
+    fn skipped(item: &str, why: String) -> Self {
+        Self {
+            item: item.to_owned(),
+            committee: None,
+            result: Err(why),
+        }
+    }
+}
+
+fn render_batch(lines: &[BatchLine], locale: Locale) -> String {
+    let mut out = String::new();
+    for line in lines {
+        let text = match (&line.result, &line.committee) {
+            (Ok(outcome), Some((committee, seq))) => {
+                render_outcome(committee, *seq, outcome, locale)
+            }
+            (Ok(_), None) => line.item.clone(),
+            (Err(why), _) => locale.pick(
+                format!("{} 未授权：{why}", line.item),
+                format!("{} not approved: {why}", line.item),
+            ),
+        };
+        let _ = writeln!(out, "{text}");
+    }
+    let approved = lines.iter().filter(|l| l.result.is_ok()).count();
+    let _ = writeln!(
+        out,
+        "{}",
+        locale.pick(
+            format!("已授权 {approved}/{} 项。", lines.len()),
+            format!("{approved} of {} approved.", lines.len()),
+        )
+    );
+    out
+}
+
 async fn docket(paths: &Paths, session: &SessionSelector) -> anyhow::Result<DocketReply> {
     daemon_call(
         paths,
@@ -518,8 +694,8 @@ fn render_list(docket: &DocketReply, locale: Locale) -> String {
         out,
         "\n{}",
         locale.pick(
-            "`senate desk show <事项>` 查看；answer、close、forward、refuse 处理。",
-            "`senate desk show <item>` reads one; answer, close, forward or refuse decides it.",
+            "`senate desk show <事项>` 查看；answer、close、forward、refuse 处理；approve 一次确认授权多项。",
+            "`senate desk show <item>` reads one; answer, close, forward or refuse decides it; approve authorizes several at once.",
         )
     );
     out
@@ -614,5 +790,66 @@ fn render_outcome(
             format!("{item} 已关闭（#{}）。", seq.0),
             format!("{item} closed (#{}).", seq.0),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Probe {
+        #[command(subcommand)]
+        action: Action,
+    }
+
+    #[test]
+    fn approve_takes_several_items_spaced_or_comma_separated() {
+        let probe = Probe::try_parse_from([
+            "desk",
+            "approve",
+            "billing#12,ledger#7",
+            "web#3",
+            "--note",
+            "v2 only",
+        ])
+        .expect("approve");
+        let Action::Approve { items, note } = probe.action else {
+            panic!("expected approve")
+        };
+        assert_eq!(items, ["billing#12", "ledger#7", "web#3"]);
+        assert_eq!(note.as_deref(), Some("v2 only"));
+        assert!(Probe::try_parse_from(["desk", "approve"]).is_err());
+    }
+
+    #[test]
+    fn batch_report_names_each_item_and_the_partial_tally() {
+        let billing = CommitteeId::new("billing").expect("id");
+        let lines = [
+            BatchLine {
+                item: "billing#12".into(),
+                committee: Some((billing.clone(), Seq(12))),
+                result: Ok(DeskOutcome::Delivered {
+                    destination: "ledger::senator::alice".into(),
+                    committee: CommitteeId::new("ledger").expect("id"),
+                    seq: Seq(40),
+                }),
+            },
+            BatchLine {
+                item: "billing#13".into(),
+                committee: Some((billing, Seq(13))),
+                result: Err("This desk request has changed. Reopen it before deciding.".into()),
+            },
+            BatchLine::skipped("web#3", "no item #3 on the desk".into()),
+        ];
+        let text = render_batch(&lines, Locale::En);
+        assert_eq!(
+            text,
+            "billing#12 forwarded to ledger::senator::alice (#40).\n\
+             billing#13 not approved: This desk request has changed. Reopen it before deciding.\n\
+             web#3 not approved: no item #3 on the desk\n\
+             1 of 3 approved.\n"
+        );
     }
 }

@@ -1145,11 +1145,16 @@ impl ApiClient {
     pub async fn dissolve_joint(
         &self,
         name: &CommitteeId,
+        summary: Option<&str>,
     ) -> Result<senate_core::joint::JointInfo, ApiClientError> {
+        let body = senate_core::joint::JointDissolve {
+            summary: summary.map(str::to_owned),
+        };
         let resp = self
             .authed(
                 self.http
-                    .post(self.url(&format!("/v1/joints/{name}/dissolve"))),
+                    .post(self.url(&format!("/v1/joints/{name}/dissolve")))
+                    .json(&body),
             )
             .send()
             .await?;

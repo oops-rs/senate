@@ -8,7 +8,7 @@ use chrono::Utc;
 use senate_core::{
     Address, Appended, CommitteeId, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Hub,
     Kind, Locator, NewEvent, Origin,
-    joint::{JointCommittee, JointInfo, JointMandate, JointParticipants},
+    joint::{JointCommittee, JointDissolve, JointInfo, JointMandate, JointParticipants},
     meta,
 };
 use serde_json::json;
@@ -96,9 +96,20 @@ pub(super) async fn dissolve(
     person: Person,
     local: Option<Extension<LocalPerson>>,
     Path(name): Path<CommitteeId>,
+    body: Option<Json<JointDissolve>>,
 ) -> Result<Json<JointInfo>, ApiFailure> {
     person_at_desk(&state, &person, local)?;
     let hub = &state.hub;
+    let summary = body.and_then(|Json(b)| b.summary);
+    if summary
+        .as_deref()
+        .is_some_and(|s| s.chars().count() > senate_core::joint::SUMMARY_CHARS)
+    {
+        return Err(ApiFailure::bad_request(hub.locale().pick(
+            "总结最多 2000 个字符。",
+            "The summary is at most 2000 characters.",
+        )));
+    }
     let _guard = hub.joint_gate.lock().await;
     let mut joint = hub
         .joints()
@@ -111,9 +122,36 @@ pub(super) async fn dissolve(
                     .pick("找不到联席委员会。", "Joint committee not found."),
             )
         })?;
+    let newly = joint.dissolved_at.is_none();
     joint.dissolved_at.get_or_insert_with(Utc::now);
     hub.save_joint(&joint).await?;
+    if newly {
+        roll_up(hub, &joint, summary.as_deref()).await;
+    }
     Ok(Json(joint.info(Utc::now())))
+}
+
+/// Leave the record of a dissolved mandate in each member committee's own
+/// log. The mandate is already dissolved: a committee that cannot take the
+/// note (archived since) is logged and skipped, never a reason to fail.
+async fn roll_up(hub: &ServerHub, joint: &JointCommittee, summary: Option<&str>) {
+    let Some(body) = joint.roll_up(summary, hub.locale()) else {
+        return;
+    };
+    let ended = joint
+        .dissolved_at
+        .map_or(0, |t| t.timestamp_millis().cast_unsigned());
+    for committee in &joint.mandate.committees {
+        let note = NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, &body).with_id(
+            EventId::derived(
+                ended,
+                &format!("joint-dissolved:{}:{committee}", joint.mandate.name),
+            ),
+        );
+        if let Err(error) = hub.append(note).await {
+            tracing::warn!(%committee, joint = %joint.mandate.name, "joint roll-up note not recorded: {error}");
+        }
+    }
 }
 
 fn copy_id(root: &Event) -> EventId {

@@ -586,7 +586,7 @@ impl Shared {
         selector: &SessionSelector,
         mandate: senate_core::joint::JointMandate,
         reason: String,
-    ) -> Result<Posted, IpcError> {
+    ) -> Result<crate::joint::Proposed, IpcError> {
         let (session, committee) = self.chairing(selector).await?;
         mandate
             .validate(chrono::Utc::now(), self.locale)
@@ -599,18 +599,59 @@ impl Shared {
         {
             return Err(IpcError::bad_request(self.locale.pick("请填写理由，包含本委员会并指定未归档的委员会及有效的 Speaker 办公室。","Provide a reason and include your committee among open committees with an available Speaker.")));
         }
+        let dirs = self.committee_dirs()?;
+        let members = mandate.committees.clone();
+        let dependents =
+            tokio::task::spawn_blocking(move || crate::joint::omitted_dependents(&dirs, &members))
+                .await
+                .unwrap_or_default();
         let command = mandate.command();
-        let body = self.locale.pick(format!("提议设立联席委员会。请 Speaker 本人审阅并确认。\n{command}\n\n{reason}"),format!("Proposed joint committee. The human Speaker can confirm with\n{command}\n\n{reason}"));
-        self.post(
-            NewEvent::new(
-                committee,
-                Kind::Question,
-                Address::senator(&session.agent),
-                body,
+        let goal = mandate.goal.as_deref().map_or_else(String::new, |goal| {
+            self.locale
+                .pick(format!("目标：{goal}\n"), format!("Goal: {goal}\n"))
+        });
+        let mut body = self.locale.pick(format!("提议设立联席委员会。请 Speaker 本人审阅并确认。\n{goal}{command}\n\n{reason}"),format!("Proposed joint committee. The human Speaker can confirm with\n{goal}{command}\n\n{reason}"));
+        let warning = crate::joint::dependents_warning(&dependents, self.locale);
+        if !warning.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(&warning);
+        }
+        let posted = self
+            .post(
+                NewEvent::new(
+                    committee,
+                    Kind::Question,
+                    Address::senator(&session.agent),
+                    body,
+                )
+                .to(Address::Speaker),
             )
-            .to(Address::Speaker),
-        )
-        .await
+            .await?;
+        Ok(crate::joint::Proposed { posted, dependents })
+    }
+
+    /// Where each committee is checked out on this machine, as far as
+    /// sessions and saved bindings say: read fresh for each proposal.
+    fn committee_dirs(&self) -> Result<Vec<(CommitteeId, std::path::PathBuf)>, IpcError> {
+        let mut dirs = BTreeSet::new();
+        for session in self.store.sessions().map_err(internal)? {
+            if let Some(committee) = session.committee() {
+                dirs.insert((committee.clone(), session.cwd.clone()));
+                if let Some(root) = &session.git_root {
+                    dirs.insert((committee.clone(), root.clone()));
+                }
+            }
+        }
+        for row in crate::binding::list(&Paths::new(&self.home)) {
+            if let Some(committee) = row
+                .committee
+                .filter(|_| row.stale.is_none())
+                .and_then(|c| CommitteeId::new(c).ok())
+            {
+                dirs.insert((committee, row.worktree));
+            }
+        }
+        Ok(dirs.into_iter().collect())
     }
 
     pub(crate) async fn on_chair_docket(

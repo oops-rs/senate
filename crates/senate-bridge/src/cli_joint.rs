@@ -17,6 +17,8 @@ pub(super) enum JointCmd {
         ttl: Option<String>,
         #[arg(long, help=cli_help::locale().pick("一直有效，直到解散。","Keep active until dissolved."))]
         no_expiry: bool,
+        #[arg(long, help=cli_help::locale().pick("一行说明此授权的目标。","One line on what the mandate is for."))]
+        goal: Option<String>,
     },
     #[command(about = cli_help::locale().pick("列出所有授权及有效状态。","List all mandates and their status."))]
     List,
@@ -25,6 +27,8 @@ pub(super) enum JointCmd {
         #[arg(add = ArgValueCandidates::new(completion::joints))]
         #[arg(help = cli_help::locale().pick("联席委员会名称。", "Joint committee name."))]
         name: CommitteeId,
+        #[arg(long, help=cli_help::locale().pick("结果总结，记入每个成员委员会的日志。","Outcome summary, recorded in each member committee's log."))]
+        summary: Option<String>,
     },
 }
 
@@ -38,6 +42,7 @@ pub(super) fn run(action: JointCmd, paths: &Paths, locale: Locale) -> anyhow::Re
             participants,
             ttl,
             no_expiry,
+            goal,
         } => {
             let duration = (!no_expiry).then(|| ttl.as_deref().unwrap_or("7d"));
             Request::Joint(crate::ipc::JointRequest::Open {
@@ -47,12 +52,15 @@ pub(super) fn run(action: JointCmd, paths: &Paths, locale: Locale) -> anyhow::Re
                     &scope,
                     &participants,
                     duration,
+                    goal,
                     locale,
                 )
                 .map_err(anyhow::Error::msg)?,
             })
         }
-        JointCmd::Dissolve { name } => Request::Joint(crate::ipc::JointRequest::Dissolve { name }),
+        JointCmd::Dissolve { name, summary } => {
+            Request::Joint(crate::ipc::JointRequest::Dissolve { name, summary })
+        }
         JointCmd::List => {
             let rows: Vec<JointInfo> = rt.block_on(daemon_call(
                 paths,
@@ -123,5 +131,51 @@ mod tests {
         assert!(
             Cli::try_parse_from(args.into_iter().chain(["--ttl", "1d", "--no-expiry"])).is_err()
         );
+    }
+
+    #[test]
+    fn open_takes_a_goal_and_dissolve_a_summary() {
+        let cli = Cli::try_parse_from([
+            "senate",
+            "committee",
+            "joint",
+            "open",
+            "review",
+            "--committees",
+            "a,b",
+            "--goal",
+            "Ship v2 together",
+        ])
+        .expect("open with goal");
+        let Some(Cmd::Committee {
+            action:
+                Some(CommitteeCmd::Joint {
+                    action: JointCmd::Open { goal, .. },
+                }),
+        }) = cli.command
+        else {
+            panic!("expected joint open")
+        };
+        assert_eq!(goal.as_deref(), Some("Ship v2 together"));
+        let cli = Cli::try_parse_from([
+            "senate",
+            "committee",
+            "joint",
+            "dissolve",
+            "review",
+            "--summary",
+            "Shipped.",
+        ])
+        .expect("dissolve with summary");
+        let Some(Cmd::Committee {
+            action:
+                Some(CommitteeCmd::Joint {
+                    action: JointCmd::Dissolve { summary, .. },
+                }),
+        }) = cli.command
+        else {
+            panic!("expected joint dissolve")
+        };
+        assert_eq!(summary.as_deref(), Some("Shipped."));
     }
 }
