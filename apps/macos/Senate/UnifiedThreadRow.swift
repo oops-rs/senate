@@ -224,19 +224,13 @@ struct HoverActionsRow<Content: View, Actions: View>: View {
 
     var body: some View {
         content
-            .padding(.horizontal, showsActions ? 6 : 12)
+            .padding(.horizontal, showsActions ? 6 : 8)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                if hovered {
-                    if showsActions {
-                        RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
-                            .fill(Theme.container)
-                    } else {
-                        Self.plainHoverFill
-                    }
-                }
-            }
+            .background(
+                hovered ? (showsActions ? Theme.container : Self.plainHoverFill) : .clear,
+                in: RoundedRectangle(cornerRadius: showsActions ? Self.radius : 8, style: .continuous)
+            )
             .overlay(alignment: .trailing) {
                 if hovered && showsActions {
                     HStack(spacing: 2) { actions }

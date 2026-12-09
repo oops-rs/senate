@@ -129,6 +129,13 @@ struct SenateCommands: Commands {
             Button(L("update.check")) { Task { await AppUpdater.shared.check(manual: true) } }
                 .disabled(AppUpdater.shared.busy)
         }
+        CommandGroup(replacing: .help) {
+            Button(L("menu.help")) {
+                if let url = URL(string: "https://senate.elata.ai/docs/") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
         CommandGroup(before: .sidebar) {
             Button(CoreStore.Section.inbox.title) {
                 store.select(.section(.inbox))

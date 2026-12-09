@@ -2775,6 +2775,23 @@
         }
       }
     },
+    "menu.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Senate Documentation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Senate 文档"
+          }
+        }
+      }
+    },
     "menu.open": {
       "extractionState": "manual",
       "localizations": {
