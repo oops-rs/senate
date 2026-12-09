@@ -624,6 +624,9 @@ impl Front {
                     .on_desk_decide(committee, seq, item_id, id, decision, None)
                     .await,
             ),
+            Request::DeskApproveBatch { items, note } => {
+                wrap(self.primary().on_desk_approve_batch(items, note).await)
+            }
             Request::Status => {
                 // The office, the chairs and the children as the server says
                 // now, bounded: a server that does not answer leaves what
@@ -1255,6 +1258,7 @@ macro_rules! request_selector {
             | Request::Seen { .. }
             | Request::DeskItem { .. }
             | Request::DeskDecide { .. }
+            | Request::DeskApproveBatch { .. }
             | Request::SetSecretarySession { .. }
             | Request::Desk { .. }
             | Request::SetUnsafeMode { .. }

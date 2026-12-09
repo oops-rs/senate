@@ -152,6 +152,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         } => Control,
 
         Request::DeskDecide { .. }
+        | Request::DeskApproveBatch { .. }
         | Request::Forward { .. }
         | Request::Authorize { .. }
         | Request::Refuse { .. }
@@ -250,6 +251,17 @@ mod tests {
             ..Scopes::default()
         };
         assert!(admit(&read, &terminal, true).is_err());
+    }
+
+    #[test]
+    fn a_batched_desk_approval_is_a_verified_speaker_act() {
+        let batch = request(serde_json::json!({
+            "op": "desk_approve_batch",
+            "items": [{"committee": "billing", "seq": 4, "item_id": "01JZ0000000000000000000000", "id": "01JZ0000000000000000000001"}]
+        }));
+        assert_eq!(required_scope(&batch), Some(AppScope::Speaker));
+        assert_eq!(admit(&batch, &all(), false), Err(Refusal::Unverified));
+        assert_eq!(admit(&batch, &all(), true), Ok(AppScope::Speaker));
     }
 
     #[test]

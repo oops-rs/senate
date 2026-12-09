@@ -536,6 +536,18 @@ pub(crate) fn request_reason(
             format!("转发并授权执行桌面事项 {committee} #{seq}"),
             format!("Forward and authorize execution for desk item {committee} #{seq}"),
         ),
+        Request::DeskApproveBatch { items, .. } => {
+            let list = items
+                .iter()
+                .map(|i| format!("{} #{}", i.committee, i.seq))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let n = items.len();
+            locale.pick(
+                format!("一次性转发并授权执行 {n} 个桌面事项：{list}"),
+                format!("Forward and authorize execution for {n} desk items once: {list}"),
+            )
+        }
         Request::DeskDecide { committee, seq, .. } => locale.pick(
             format!("裁决桌面事项 {committee} #{seq}"),
             format!("Decide desk item {committee} #{seq}"),
@@ -632,7 +644,7 @@ pub(crate) fn request_reason(
             format!("确认联席授权 {}", mandate.command()),
             format!("Confirm joint mandate {}", mandate.command()),
         ),
-        Request::Joint(crate::ipc::JointRequest::Dissolve { name }) => locale.pick(
+        Request::Joint(crate::ipc::JointRequest::Dissolve { name, .. }) => locale.pick(
             format!("解散联席委员会 {name}"),
             format!("Dissolve joint committee {name}"),
         ),

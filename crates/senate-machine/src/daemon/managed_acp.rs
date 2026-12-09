@@ -441,6 +441,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Seen { .. }
         | Request::DeskItem { .. }
         | Request::DeskDecide { .. }
+        | Request::DeskApproveBatch { .. }
         | Request::SetSecretarySession { .. }
         | Request::Desk { .. }
         | Request::SetUnsafeMode { .. }

@@ -212,6 +212,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::ArchiveCommittee { .. }
         | Request::EnsureSecretary
         | Request::DeskDecide { .. }
+        | Request::DeskApproveBatch { .. }
         | Request::SpeakerAlias { .. }
         | Request::SpeakerUnseat { .. }
         | Request::Forward { .. }
@@ -733,7 +734,8 @@ pub(crate) fn always_requires_touch(request: &Request) -> bool {
         Request::DeskDecide {
             decision: ipc::DeskDecision::ForwardAndAuthorize { .. },
             ..
-        } | Request::Authorize { .. }
+        } | Request::DeskApproveBatch { .. }
+            | Request::Authorize { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })
             | Request::Secretaries {
                 action: ipc::SecretaryOp::GrantProxy | ipc::SecretaryOp::RevokeProxy,
@@ -2496,6 +2498,48 @@ mod tests {
         assert!(person_only(&disable_unsafe).is_some());
     }
 
+    /// A batched approval is guarded exactly as one forward-and-authorize:
+    /// it may never be the cheaper way to authorize execution.
+    #[test]
+    fn batched_desk_approval_is_guarded_as_one_forward_and_authorize() {
+        let committee: CommitteeId = "billing".parse().unwrap();
+        let single = Request::DeskDecide {
+            committee: committee.clone(),
+            seq: senate_core::Seq(1),
+            item_id: EventId::new(),
+            id: EventId::new(),
+            decision: ipc::DeskDecision::ForwardAndAuthorize { note: None },
+        };
+        let batch = Request::DeskApproveBatch {
+            items: vec![ipc::DeskBatchItem {
+                committee,
+                seq: senate_core::Seq(1),
+                item_id: EventId::new(),
+                id: EventId::new(),
+            }],
+            note: None,
+        };
+        assert!(always_requires_touch(&batch));
+        assert_eq!(request_effect(&batch), request_effect(&single));
+        assert_eq!(request_effect(&batch), RequestEffect::Presence);
+        assert_eq!(person_only(&batch), person_only(&single));
+        assert_eq!(operator_only(&batch), operator_only(&single));
+        assert_eq!(
+            person_confirmed_for_agent(&batch),
+            person_confirmed_for_agent(&single)
+        );
+        assert_eq!(requires_role_proof(&batch), requires_role_proof(&single));
+        assert!(session_selector(&batch).is_none());
+        assert_eq!(
+            crate::ipc::proof_kind(&batch).map(|(kind, _)| format!("{kind:?}")),
+            crate::ipc::proof_kind(&single).map(|(kind, _)| format!("{kind:?}"))
+        );
+        assert_eq!(
+            crate::app_confirmation::required(&batch),
+            crate::app_confirmation::required(&single)
+        );
+    }
+
     #[test]
     fn mailbox_execution_requires_person_presence_or_a_verified_session() {
         use senate_core::api::ThreadOperation;
@@ -2588,6 +2632,7 @@ mod tests {
             Request::Joint(ipc::JointRequest::Open { mandate }),
             Request::Joint(ipc::JointRequest::Dissolve {
                 name: "audit".parse().unwrap(),
+                summary: None,
             }),
         ] {
             assert_eq!(request_effect(&request), RequestEffect::Presence);

@@ -40,7 +40,14 @@ pub struct JointMandate {
     pub scope: JointScope,
     #[serde(default = "default_ttl")]
     pub ttl_secs: Option<u64>,
+    /// Commander's intent: what the mandate is for, in one line, so chairs
+    /// and the person confirming it see the purpose, not only the names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
 }
+
+/// The longest goal a mandate keeps, in characters.
+pub const GOAL_CHARS: usize = 280;
 
 pub const fn default_ttl() -> Option<u64> {
     Some(7 * 86400)
@@ -52,6 +59,16 @@ impl JointMandate {
         now: DateTime<Utc>,
         locale: Locale,
     ) -> Result<Option<DateTime<Utc>>, &'static str> {
+        if self.goal.as_deref().is_some_and(|goal| {
+            goal.trim().is_empty()
+                || goal.chars().count() > GOAL_CHARS
+                || goal.chars().any(char::is_control)
+        }) {
+            return Err(locale.pick(
+                "目标须为一行非空文本，最多 280 个字符。",
+                "The goal must be one non-empty line of at most 280 characters.",
+            ));
+        }
         let unique: BTreeSet<_> = self.committees.iter().collect();
         if unique.len() < 2 || unique.len() != self.committees.len() {
             return Err(locale.pick(
@@ -92,12 +109,73 @@ impl JointMandate {
             JointScope::Execute => "execute",
             JointScope::Discuss => "discuss",
         };
+        let goal = self
+            .goal
+            .as_deref()
+            .map(|goal| format!(" --goal '{}'", goal.replace('\'', r"'\''")))
+            .unwrap_or_default();
         format!(
-            "senate committee joint open {} --committees {committees} --scope {scope} --participants {participants} {ttl}",
+            "senate committee joint open {} --committees {committees} --scope {scope} --participants {participants} {ttl}{goal}",
             self.name
         )
     }
 }
+
+impl JointCommittee {
+    /// The note each member committee keeps of a mandate that ended: what
+    /// it was, what it was for, how long it stood, and how it came out.
+    pub fn roll_up(&self, summary: Option<&str>, locale: Locale) -> Option<String> {
+        let ended = self.dissolved_at?;
+        let m = &self.mandate;
+        let committees = m
+            .committees
+            .iter()
+            .map(CommitteeId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let goal = m
+            .goal
+            .as_deref()
+            .unwrap_or_else(|| locale.pick("（未说明）", "(not stated)"));
+        let lasted = duration_text(ended - self.created_at);
+        let outcome = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| locale.pick("（未填写总结）", "(no summary given)"));
+        let who = self.authorized_by.in_text();
+        Some(locale.pick(
+            format!(
+                "联席委员会 joint:{} 已解散。\n成员：{committees}\n目标：{goal}\n持续：{lasted}（由 {who} 授权）\n结果：{outcome}",
+                m.name
+            ),
+            format!(
+                "Joint mandate joint:{} dissolved.\nCommittees: {committees}\nGoal: {goal}\nDuration: {lasted} (authorized by {who})\nOutcome: {outcome}",
+                m.name
+            ),
+        ))
+    }
+}
+
+fn duration_text(span: TimeDelta) -> String {
+    let secs = span.num_seconds().max(0);
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    match (d, h) {
+        (0, 0) => format!("{m}m"),
+        (0, _) => format!("{h}h{m:02}m"),
+        _ => format!("{d}d{h:02}h"),
+    }
+}
+
+/// What the person says when dissolving a mandate: how it came out.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointDissolve {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// The longest outcome summary a roll-up keeps, in characters.
+pub const SUMMARY_CHARS: usize = 2000;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JointCommittee {
@@ -220,5 +298,64 @@ mod tests {
             joint.mandate.ttl_secs = Some(secs);
             assert!(joint.mandate.validate(now, Locale::Zh).is_err());
         }
+    }
+
+    #[test]
+    fn goal_is_optional_validated_and_quoted_in_the_command() {
+        let now = Utc::now();
+        let old: JointMandate =
+            serde_json::from_value(json!({"name":"audit","committees":["a","b"]}))
+                .expect("a mandate stored before goals still reads");
+        assert_eq!(old.goal, None);
+        assert!(!serde_json::to_string(&old).expect("json").contains("goal"));
+        let mut mandate: JointMandate = serde_json::from_value(
+            json!({"name":"audit","committees":["a","b"],"goal":"Ship the v2 wire format"}),
+        )
+        .expect("mandate with a goal");
+        assert!(mandate.validate(now, Locale::En).is_ok());
+        assert!(
+            mandate
+                .command()
+                .ends_with(" --goal 'Ship the v2 wire format'")
+        );
+        mandate.goal = Some("it's done; rm -rf /".into());
+        assert!(
+            mandate
+                .command()
+                .ends_with(r" --goal 'it'\''s done; rm -rf /'")
+        );
+        for bad in ["  ", "two\nlines", &"x".repeat(GOAL_CHARS + 1)] {
+            mandate.goal = Some(bad.to_owned());
+            assert!(mandate.validate(now, Locale::En).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn roll_up_records_goal_duration_and_outcome_once_dissolved() {
+        let now = Utc::now();
+        let mandate: JointMandate = serde_json::from_value(
+            json!({"name":"migrate","committees":["a","b"],"goal":"Move both to v2"}),
+        )
+        .expect("mandate");
+        let mut joint = JointCommittee {
+            authorized_by: Address::Speaker,
+            created_at: now,
+            dissolved_at: None,
+            expires_at: None,
+            mandate,
+        };
+        assert_eq!(joint.roll_up(Some("done"), Locale::En), None);
+        joint.dissolved_at = Some(now + TimeDelta::hours(26) + TimeDelta::minutes(5));
+        let note = joint
+            .roll_up(Some("  Both migrated. "), Locale::En)
+            .expect("note");
+        assert!(note.starts_with("Joint mandate joint:migrate dissolved."));
+        assert!(note.contains("Committees: a, b"));
+        assert!(note.contains("Goal: Move both to v2"));
+        assert!(note.contains("Duration: 1d02h"));
+        assert!(note.contains("Outcome: Both migrated."));
+        joint.mandate.goal = None;
+        let bare = joint.roll_up(None, Locale::En).expect("note");
+        assert!(bare.contains("Goal: (not stated)") && bare.contains("(no summary given)"));
     }
 }

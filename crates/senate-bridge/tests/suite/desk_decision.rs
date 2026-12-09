@@ -1005,3 +1005,114 @@ async fn forward_and_authorize_attaches_direct_execution_auth_and_distinguishes_
     assert_eq!(auth.note.as_deref(), Some("staging only"));
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_batched_approval_decides_each_exact_item_and_reports_each_result() {
+    let mut h = Harness::new().await;
+    h.server
+        .state
+        .inner
+        .lock()
+        .unwrap()
+        .roster
+        .name_speaker(Some("senator::alice".parse().unwrap()))
+        .unwrap();
+    let make_item = |body: &str| {
+        h.server.append(
+            NewEvent::new(
+                common::committee(),
+                Kind::Request,
+                Address::senior(&common::name("bob")),
+                body,
+            )
+            .to(Address::Speaker)
+            .with_meta(meta::INTENDED, json!("other::senator::alice")),
+        )
+    };
+    let first = make_item("Migrate the schema.");
+    let changed = make_item("Bump the client.");
+    let last = make_item("Regenerate bindings.");
+    h.start().await;
+    let socket = h.socket();
+    let entry = |event: &senate_core::Event, item_id: EventId| ipc::DeskBatchItem {
+        committee: event.committee.clone(),
+        seq: event.seq,
+        item_id,
+        id: EventId::new(),
+    };
+    let items = vec![
+        entry(&first, first.id.clone()),
+        // Sealed to a request that is no longer the one on the desk.
+        entry(&changed, EventId::new()),
+        entry(&last, last.id.clone()),
+    ];
+    let batch = Request::DeskApproveBatch {
+        items: items.clone(),
+        note: Some("one migration".into()),
+    };
+    let reply: ipc::DeskBatchReply = call(&socket, &batch).await.unwrap();
+    let seqs: Vec<_> = reply.results.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, [first.seq, changed.seq, last.seq]);
+    assert!(matches!(
+        reply.results[0].outcome,
+        Some(DeskOutcome::Delivered { .. })
+    ));
+    assert!(reply.results[1].outcome.is_none());
+    assert!(
+        reply.results[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("has changed")),
+        "{:?}",
+        reply.results[1]
+    );
+    assert!(matches!(
+        reply.results[2].outcome,
+        Some(DeskOutcome::Delivered { .. })
+    ));
+
+    // Each delivery carries the person's own direct authorization, and each
+    // original keeps its own audit record in its own thread.
+    let delivered = h.server.events("other");
+    assert_eq!(delivered.len(), 2);
+    for event in &delivered {
+        let auth = senate_core::ExecutionAuthPayload::of(event).unwrap();
+        assert_eq!(auth.authorized_by, common::name("alice"));
+        assert_eq!(auth.mode, senate_core::ExecutionAuthMode::Direct);
+        assert_eq!(auth.note.as_deref(), Some("one migration"));
+    }
+    let log = h.server.events(common::committee().as_str());
+    for (original, expected) in [(&first, 1), (&changed, 0), (&last, 1)] {
+        let audit: Vec<_> = log
+            .iter()
+            .filter(|e| e.thread == Some(original.seq))
+            .collect();
+        assert_eq!(audit.len(), expected, "audit of #{}", original.seq);
+        for event in audit {
+            assert_eq!(event.meta[meta::DESK_PERSON], "alice");
+        }
+    }
+
+    // The same batch again is the same decisions: nothing new is delivered.
+    let again: ipc::DeskBatchReply = call(&socket, &batch).await.unwrap();
+    assert_eq!(again.results[0], reply.results[0]);
+    assert_eq!(again.results[2], reply.results[2]);
+    assert_eq!(h.server.events("other").len(), 2);
+
+    for bad in [
+        Vec::new(),
+        vec![items[0].clone(), items[0].clone()],
+        vec![items[0].clone(); ipc::DESK_BATCH_MAX + 1],
+    ] {
+        let refused = call::<ipc::DeskBatchReply>(
+            &socket,
+            &Request::DeskApproveBatch {
+                items: bad,
+                note: None,
+            },
+        )
+        .await;
+        assert!(refused.is_err());
+    }
+    h.stop().await;
+}

@@ -3120,5 +3120,40 @@ async fn joint_proposal_from_current_chair_waits_on_speakers_docket() {
     assert!(event.body.contains("--participants chairs --ttl 604800s"));
     assert!(event.body.contains("Compare interfaces"));
     assert!(!event.meta.contains_key(meta::EXECUTION_AUTH));
+    assert!(!text.contains("may depend on a member"), "{text}");
+
+    // A checkout of another committee that names a member in its manifest
+    // is pointed out, without stopping the proposal; the goal travels.
+    let consumer = h.workdir("consumer", Some("consumer"));
+    std::fs::write(
+        consumer.join("Cargo.toml"),
+        "[dependencies]\nrefund-v2-client = { path = \"../refund-v2/client\" }\n",
+    )
+    .unwrap();
+    h.hook(HookKind::SessionStart, "consumer-sender", &consumer, None)
+        .await;
+    let (err, text) = mcp
+        .call(
+            "joint",
+            json!({"action":"propose","name":"review2","committees":["refund-v2","other"],"reason":"Compare interfaces","goal":"Agree the v2 refund API"}),
+        )
+        .await;
+    assert!(!err, "{text}");
+    assert!(
+        text.contains("- consumer (Cargo.toml names refund-v2)"),
+        "{text}"
+    );
+    let event = h.server.last_event("refund-v2");
+    assert!(
+        event.body.contains("Goal: Agree the v2 refund API"),
+        "{}",
+        event.body
+    );
+    assert!(event.body.contains("--goal 'Agree the v2 refund API'"));
+    assert!(
+        event
+            .body
+            .contains("- consumer (Cargo.toml names refund-v2)")
+    );
     h.stop().await;
 }

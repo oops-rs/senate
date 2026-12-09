@@ -200,6 +200,66 @@ impl Shared {
         }
     }
 
+    /// Forward and authorize each exact desk request of one batch the
+    /// person confirmed once. Every item goes through [`Self::on_desk_decide`]
+    /// on its own: its seal (`item_id`), its destination checked again, its
+    /// own decision id and audit record. One that fails does not stop the
+    /// rest; each comes back with its own result.
+    pub(super) async fn on_desk_approve_batch(
+        &self,
+        items: Vec<crate::ipc::DeskBatchItem>,
+        note: Option<String>,
+    ) -> Result<crate::ipc::DeskBatchReply, IpcError> {
+        let mut seen = std::collections::BTreeSet::new();
+        if items.is_empty()
+            || items.len() > crate::ipc::DESK_BATCH_MAX
+            || !items
+                .iter()
+                .all(|i| seen.insert((i.committee.clone(), i.seq)))
+            || items
+                .iter()
+                .map(|i| &i.id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != items.len()
+        {
+            return Err(IpcError::bad_request(self.locale.pick(
+                "批量授权需要 1 到 20 个互不相同的桌面事项。",
+                "A batched approval takes 1 to 20 distinct desk items.",
+            )));
+        }
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            let decided = self
+                .on_desk_decide(
+                    item.committee.clone(),
+                    item.seq,
+                    item.item_id,
+                    item.id,
+                    DeskDecision::ForwardAndAuthorize { note: note.clone() },
+                    None,
+                )
+                .await;
+            tracing::info!(
+                committee = %item.committee,
+                seq = %item.seq,
+                ok = decided.is_ok(),
+                "batched desk approval item"
+            );
+            let (outcome, error) = match decided {
+                Ok(outcome) => (Some(outcome), None),
+                Err(error) => (None, Some(error.message)),
+            };
+            results.push(crate::ipc::DeskBatchResult {
+                committee: item.committee,
+                seq: item.seq,
+                outcome,
+                error,
+            });
+        }
+        Ok(crate::ipc::DeskBatchReply { results })
+    }
+
     pub(super) async fn on_desk_decide(
         &self,
         committee: CommitteeId,

@@ -117,7 +117,7 @@ const SECRETARY_COVER: &str = "As an away agent's secretary, answer a question (
 
 const SECRETARY: &str = "Inspect secretaries for this session's agent (`action`: `list`; `add` and `remove` require the person's local `senate secretary` command). A secretary covers away questions via `secretary_cover`.";
 
-const JOINT: &str = "Standing cross-committee mandates. Actions: `list` (any seat: inspect active mandates covering your committee) or `propose` (committee chair only: propose a mandate with `name`, `committees` including yours, `reason`, optional `scope`/`participants`/`ttl`; only a human can activate it). See `senate://guide/joint`.";
+const JOINT: &str = "Standing cross-committee mandates. Actions: `list` (any seat: inspect active mandates covering your committee) or `propose` (committee chair only: propose a mandate with `name`, `committees` including yours, `reason`, optional `goal`/`scope`/`participants`/`ttl`; only a human can activate it). See `senate://guide/joint`.";
 
 const CONFERENCE: &str = "Asynchronous cross-committee conference rooms (`conf-<ulid>`). Actions: `convene` (`topic`, `seats`, optional `profile`/`origin`/`linked_threads`/`sla_secs`/`deadline`), `rsvp` (`id`, `response`: `attend` or `delegate` with `senator`/`brief`/`ephemeral`), `signoff` (`id`, `stance`: `approve`/`concern`/`abstain`, `note`, `target`), `escalate_overdue` (`id`), `post` (`id`, `body`, optional `to`), `read` (optional `id`; omit to list), `adjourn` (`id`, `summary`, optional `decisions`/`action_items`/`record_decision`/`decision_summary`). For a chair delegating its seat, spawn a dedicated session in the chair’s project cwd with the conference profile or local [conference].profile, then RSVP as delegate with ephemeral=true and a concise brief. Adjournment closes the dedicated session. See `senate://guide/conferences`.";
 
@@ -581,6 +581,10 @@ pub struct JointParams {
     /// Reason for the mandate (`propose`).
     #[serde(default)]
     pub reason: Option<String>,
+    /// One-line intent the mandate serves, shown to chairs and the
+    /// approver (`propose`).
+    #[serde(default)]
+    pub goal: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -3374,9 +3378,10 @@ impl SenateMcp {
                     p.scope.as_deref().unwrap_or("execute"),
                     p.participants.as_deref().unwrap_or("chairs"),
                     Some(p.ttl.as_deref().unwrap_or("7d")),
+                    p.goal,
                     self.locale,
                 )?;
-                let posted: crate::ipc::Posted = self
+                let crate::joint::Proposed { posted, dependents } = self
                     .call(&Request::Joint(crate::ipc::JointRequest::Propose {
                         session: self.selector.clone(),
                         mandate,
@@ -3384,7 +3389,7 @@ impl SenateMcp {
                     }))
                     .await
                     .map_err(|e| describe(e, self.locale))?;
-                Ok(self.locale.pick(
+                let mut receipt = self.locale.pick(
                     format!(
                         "联席授权提案已送至 Speaker：{}#{}。",
                         posted.committee, posted.seq
@@ -3393,7 +3398,13 @@ impl SenateMcp {
                         "Joint mandate proposal sent to the Speaker at {}#{}.",
                         posted.committee, posted.seq
                     ),
-                ))
+                );
+                let warning = crate::joint::dependents_warning(&dependents, self.locale);
+                if !warning.is_empty() {
+                    receipt.push('\n');
+                    receipt.push_str(&warning);
+                }
+                Ok(receipt)
             }
             other => Err(format!(
                 "unknown joint action {other:?}: use list or propose"

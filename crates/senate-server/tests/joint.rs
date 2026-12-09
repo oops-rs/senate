@@ -306,3 +306,72 @@ async fn lifecycle_validates_person_committees_and_unique_names_across_restart()
     }
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn dissolving_leaves_one_roll_up_note_in_each_member_log() {
+    let server = machine(Arc::new(MemoryStore::new()), "alice").await;
+    seed(&server).await;
+    let res = call(
+        &server,
+        Method::POST,
+        "/v1/joints",
+        Some(json!({"name":"migrate","committees":["alpha","beta"],"goal":"Move both to the v2 wire format"})),
+    )
+    .await;
+    let opened: JointInfo = res.json().await.unwrap();
+    assert_eq!(
+        opened.joint.mandate.goal.as_deref(),
+        Some("Move both to the v2 wire format")
+    );
+    let listed: Vec<JointInfo> = call(&server, Method::GET, "/v1/joints", None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed[0].joint.mandate.goal, opened.joint.mandate.goal);
+    let heads = [
+        server.hub.head(&id("alpha")).await.unwrap(),
+        server.hub.head(&id("beta")).await.unwrap(),
+    ];
+    let too_long = "x".repeat(senate_core::joint::SUMMARY_CHARS + 1);
+    assert_eq!(
+        call(
+            &server,
+            Method::POST,
+            "/v1/joints/migrate/dissolve",
+            Some(json!({ "summary": too_long })),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for _ in 0..2 {
+        let res = call(
+            &server,
+            Method::POST,
+            "/v1/joints/migrate/dissolve",
+            Some(json!({"summary":"Both on v2; old path removed."})),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    for (committee, before) in ["alpha", "beta"].into_iter().zip(heads) {
+        let head = server.hub.head(&id(committee)).await.unwrap();
+        assert_eq!(head, before.next(), "exactly one note in {committee}");
+        let note = server.hub.get(&id(committee), head).await.unwrap().unwrap();
+        assert_eq!(note.kind, Kind::Note);
+        assert_eq!(note.from, Address::Speaker);
+        assert!(note.to.is_empty());
+        assert!(!note.meta.contains_key(meta::JOINT));
+        for part in [
+            "joint:migrate dissolved",
+            "Committees: alpha, beta",
+            "Goal: Move both to the v2 wire format",
+            "Duration: 0m",
+            "Outcome: Both on v2; old path removed.",
+        ] {
+            assert!(note.body.contains(part), "{part} in {}", note.body);
+        }
+    }
+    server.shutdown().await.unwrap();
+}
