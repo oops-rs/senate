@@ -105,11 +105,12 @@ struct MainWindow: View {
                 .padding(.top, Theme.Space.s)
             }
         }
-        // The Quick Jump palette (⌘K), over the whole window.
+        // The Quick Jump palette (⌘K), over the whole window (no dimming scrim;
+        // click outside still dismisses).
         .overlay(alignment: .top) {
             if store.quickJumpShown {
                 ZStack(alignment: .top) {
-                    Color.black.opacity(0.08)
+                    Color.clear
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
                         .onTapGesture { store.quickJumpShown = false }
@@ -392,19 +393,21 @@ private struct Sidebar: View {
         .toolbar {
             ToolbarItem {
                 Button {
-                    if searching { closeSearch() } else { openSearch() }
+                    store.quickJumpShown.toggle()
                 } label: {
-                    Label(L("sidebar.search"), systemImage: "magnifyingglass")
+                    Label(L("quickjump.title"), systemImage: "magnifyingglass")
                 }
-                .help(L("sidebar.search"))
-                // The View menu's Find while in the Dock.
-                .keyboardShortcut(store.showInDock ? nil : KeyboardShortcut("f"))
+                .help(L("quickjump.title"))
             }
         }
         .sheet(item: $spawnTarget) { target in
             SpawnSessionSheet(store: store, target: target)
         }
-        .onChange(of: store.searchRequests) { openSearch() }
+        .onChange(of: store.searchRequests) {
+            if store.place != .section(.history) {
+                store.quickJumpShown = true
+            }
+        }
         .onChange(of: store.committeeFocusRequests) { listFocused = true }
     }
 

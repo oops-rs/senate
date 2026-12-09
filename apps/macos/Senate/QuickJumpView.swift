@@ -25,13 +25,14 @@ enum QuickJump {
     /// the Inbox and the Secretary, then sessions (what waits on you first),
     /// committees, and the committees' open threads.
     static func items(_ store: CoreStore) -> [QuickJumpItem] {
+        let hasInbox = store.state.online && store.count(.inbox) > 0
         var out: [QuickJumpItem] = [
             QuickJumpItem(id: "inbox", kind: .place, title: CoreStore.Section.inbox.title,
-                          subtitle: L("quickjump.kind_place"), symbol: CoreStore.Section.inbox.symbol,
+                          subtitle: L("quickjump.kind_place"), symbol: hasInbox ? "tray.full" : "tray",
                           place: .section(.inbox)),
             QuickJumpItem(id: "secretary", kind: .secretary, title: L("sidebar.secretary"),
                           subtitle: store.secretarySession?.statusLabel ?? L("quickjump.kind_secretary"),
-                          symbol: "person.crop.circle", place: .secretary),
+                          symbol: "sparkles", place: .secretary),
         ]
         guard store.state.online else { return out }
         let secretaryId = store.secretarySession?.sessionId
@@ -51,7 +52,7 @@ enum QuickJump {
         for g in store.state.groups { if let c = g.committee, !committees.contains(c) { committees.append(c) } }
         out += committees.map { c in
             QuickJumpItem(id: "committee:\(c)", kind: .committee, title: c, subtitle: L("quickjump.kind_committee"),
-                          symbol: "person.3", place: .committee(c))
+                          symbol: "door.left.hand.closed", place: .committee(c))
         }
         var seen = Set<String>()
         let waiting = store.state.inbox.filter(\.forPerson).map {
@@ -212,12 +213,8 @@ struct QuickJumpView: View {
         }
         .frame(width: 580)
         .fixedSize(horizontal: false, vertical: true)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.card)
-                .strokeBorder(Theme.outline, lineWidth: 0.75)
-        }
-        .shadow(color: .black.opacity(0.25), radius: 24, y: 8)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: .black.opacity(0.18), radius: 28, y: 12)
         .onChange(of: query) { selected = 0 }
         .onAppear {
             focused = true
