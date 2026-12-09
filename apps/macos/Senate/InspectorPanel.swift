@@ -50,29 +50,50 @@ private struct InspectorTabBar: View {
 
     var body: some View {
         let count = waiting > 99 ? "99+" : String(waiting)
-        GlassEffectContainer {
-            Picker(L("inspector.title"), selection: $tab) {
-                Label(InspectorTab.context.title, systemImage: "info.circle")
-                    .labelStyle(.iconOnly)
-                    .tag(InspectorTab.context)
-                Label(
-                    waiting > 0 ? count : "",
-                    systemImage: "hand.raised"
-                )
-                .accessibilityLabel(waiting > 0 ? "\(InspectorTab.needsYou.title) \(count)" : InspectorTab.needsYou.title)
-                .tag(InspectorTab.needsYou)
+        let picker = Picker(L("inspector.title"), selection: $tab) {
+            Label(InspectorTab.context.title, systemImage: "info.circle")
+                .labelStyle(.iconOnly)
+                .tag(InspectorTab.context)
+            Label(
+                waiting > 0 ? count : "",
+                systemImage: "hand.raised"
+            )
+            .accessibilityLabel(waiting > 0 ? "\(InspectorTab.needsYou.title) \(count)" : InspectorTab.needsYou.title)
+            .tag(InspectorTab.needsYou)
+        }
+        Group {
+            #if compiler(>=6.4)
+            if #available(macOS 27.0, *) {
+                picker
+                    .pickerStyle(.tabs)
+                    .labelsHidden()
+                    .controlSize(.large)
+                    .buttonSizing(.flexible)
+                    .accessibilityIdentifier("inspector-tab-picker")
+            } else {
+                segmentedFallback(picker)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.large)
-            .buttonSizing(.flexible)
-            .accessibilityIdentifier("inspector-tab-picker")
-            .padding(2)
-            .glassEffect(.regular.interactive(), in: .capsule)
+            #else
+            segmentedFallback(picker)
+            #endif
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private func segmentedFallback<Content: View>(_ picker: Content) -> some View {
+        GlassEffectContainer {
+            picker
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.large)
+                .buttonSizing(.flexible)
+                .accessibilityIdentifier("inspector-tab-picker")
+                .padding(2)
+                .glassEffect(.regular.interactive(), in: .capsule)
+        }
     }
 }
 
