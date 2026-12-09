@@ -589,6 +589,10 @@ private struct CommitteeGroup: View {
             }
         } label: {
             HStack(spacing: 6) {
+                Image(systemName: group.committee != nil ? "building.columns.fill" : "tray")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(group.committee != nil ? Theme.primary.opacity(0.85) : Theme.onSurfaceVariant)
+                    .frame(width: 18)
                 Text(verbatim: group.title)
                     .font(Theme.Fonts.row.weight(.semibold))
                     .foregroundStyle(group.committee == nil ? Theme.onSurfaceVariant : Theme.onSurface)

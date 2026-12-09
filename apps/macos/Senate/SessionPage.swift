@@ -1,5 +1,6 @@
-import SwiftUI
+import AppKit
 import SenateCore
+import SwiftUI
 
 /// One session on this machine: who and where it is, what can be done with
 /// it, and its conversation as the runtime's transcript has it, followed
@@ -412,19 +413,43 @@ struct SessionActions: View {
     let store: CoreStore
     let hosted: HostedSession
     let style: Style
+    @State private var optionHeld = false
 
     var body: some View {
         let h = hosted
         if h.running {
-            action(L("session.stop"), "stop", help: L("session.stop_help")) { await store.pause(h) }
-            // On the toolbar, Force Stop sits in the session's ⋯ menu.
-            if style == .menu {
-                action(L("session.force_stop"), "stop.fill", help: L("session.force_stop_help"), danger: true) {
-                    await store.stop(h)
+            if style == .toolbar {
+                let forcing = optionHeld
+                Button(role: forcing ? .destructive : nil) {
+                    let force = NSEvent.modifierFlags.contains(.option)
+                    Task {
+                        if force {
+                            await store.stop(h)
+                        } else {
+                            await store.pause(h)
+                        }
+                    }
+                } label: {
+                    Label(
+                        forcing ? L("session.force_stop") : L("session.stop"),
+                        systemImage: forcing ? "xmark.octagon.fill" : "stop.fill"
+                    )
+                    .foregroundStyle(forcing ? Color.red : Color.primary)
+                }
+                .help(forcing ? L("session.force_stop_help") : L("session.stop_help"))
+                .onModifierKeysChanged(mask: .option) { _, new in
+                    optionHeld = new.contains(.option)
+                }
+            } else {
+                action(L("session.stop"), "stop.fill", help: L("session.stop_help")) { await store.pause(h) }
+                if style == .menu {
+                    action(L("session.force_stop"), "xmark.octagon.fill", help: L("session.force_stop_help"), danger: true) {
+                        await store.stop(h)
+                    }
                 }
             }
         } else {
-            action(L("session.resume"), "play", help: L("session.resume_help"), filled: true, decisive: true) {
+            action(L("session.resume"), "play.fill", help: L("session.resume_help"), filled: true, decisive: true) {
                 await store.resumeAny(h)
             }
         }
@@ -453,8 +478,10 @@ struct SessionActions: View {
                 .buttonStyle(.pill(danger ? .danger : filled ? .filled : .tonal))
                 .help(help)
         case .menu:
-            Button(title, role: danger ? .destructive : nil) { Task { await run() } }
-                .help(help)
+            Button(role: danger ? .destructive : nil) { Task { await run() } } label: {
+                Label(title, systemImage: symbol)
+            }
+            .help(help)
         }
     }
 }
@@ -742,26 +769,15 @@ struct SessionToolbar: ToolbarContent {
                     .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
             }
             Menu {
-                if let h = s.hosted {
+                // Stop / Resume is already on the toolbar beside ⋯ (with
+                // Option-click for Force Stop); only non-toolbar actions live here.
+                if let h = s.hosted, h.running {
                     let disabled = store.isBusy("session:\(h.label)") || !store.state.online
-                    if h.running {
-                        Button { Task { await store.pause(h) } } label: {
-                            Label(L("session.stop"), systemImage: "stop")
-                        }
-                        .keyboardShortcut(SessionShortcut.stop)
-                        .disabled(disabled)
-                        Button(role: .destructive) { Task { await store.stop(h) } } label: {
-                            Label(L("session.force_stop"), systemImage: "stop.fill")
-                        }
-                        .help(L("session.force_stop_help"))
-                        .disabled(disabled)
-                    } else {
-                        Button { Task { await store.resumeAny(h) } } label: {
-                            Label(L("session.resume"), systemImage: "play")
-                        }
-                        .keyboardShortcut(SessionShortcut.resume)
-                        .disabled(disabled)
+                    Button(role: .destructive) { Task { await store.stop(h) } } label: {
+                        Label(L("session.force_stop"), systemImage: "xmark.octagon.fill")
                     }
+                    .help(L("session.force_stop_help"))
+                    .disabled(disabled)
                     Divider()
                 }
                 if let label = s.hosted?.label, Mentions.isAlias(label) {

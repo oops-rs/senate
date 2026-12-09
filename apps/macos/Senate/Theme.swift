@@ -98,8 +98,8 @@ enum Theme {
         static let reading = Font.system(size: 16)
         /// Text in cards and rows of the content column.
         static let text = Font.system(size: 14)
-        /// Sidebar rows.
-        static let row = Font.system(size: 13)
+        /// Sidebar rows (matches macOS 26+ Xcode sidebar scale).
+        static let row = Font.system(size: 14)
         /// Buttons and names.
         static let label = Font.system(size: 13, weight: .medium)
         /// Ages, paths, notes.
