@@ -12,13 +12,6 @@ name = "senate_app_core"
 # `lib` for the tests and the example, `staticlib` for the Xcode app.
 crate-type = ["lib", "staticlib"]
 
-[[bin]]
-# Generates the Swift bindings from the built library
-# (apps/macos/scripts/build-core.sh); not part of a normal build.
-name = "uniffi-bindgen"
-path = "src/bin/uniffi-bindgen.rs"
-required-features = ["bindgen"]
-
 [features]
 default = ["desktop"]
 desktop = [
@@ -26,7 +19,6 @@ desktop = [
     "dep:senate-observe-protocol",
     "dep:senate-scene",
 ]
-bindgen = ["uniffi/cli"]
 
 [dependencies]
 senate-machine = { workspace = true }

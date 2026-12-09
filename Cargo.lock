@@ -3138,6 +3138,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "senate-uniffi-bindgen"
+version = "0.25.0"
+dependencies = [
+ "uniffi",
+]
+
+[[package]]
 name = "senate-work"
 version = "0.25.0"
 dependencies = [

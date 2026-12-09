@@ -32,7 +32,7 @@ ios_sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 sim_sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 export CFLAGS_aarch64_apple_ios="-isysroot $ios_sdk -miphoneos-version-min=$min_ios"
 export CFLAGS_aarch64_apple_ios_sim="-isysroot $sim_sdk -mios-simulator-version-min=$min_ios"
-# And the host's (the bindings generator, build scripts): macOS.
+# The cross-build's host build scripts use the macOS SDK.
 export CFLAGS_aarch64_apple_darwin="-isysroot $(xcrun --sdk macosx --show-sdk-path)"
 
 profile=debug
@@ -63,8 +63,11 @@ trap 'rm -rf "$staged"' EXIT
 # bindgen of the exact UniFFI version the library was built with; they are
 # the same for every slice.
 first="$target_dir/${triples[0]}/$profile/$lib"
-cargo run --quiet --manifest-path "$root/Cargo.toml" -p "$crate" \
-  --target-dir "$target_dir" --no-default-features --features bindgen --bin uniffi-bindgen -- \
+# Keep the app SDK and C flags out of the host build.
+env -u SDKROOT -u SDK_DIR -u TOOLCHAINS -u MACOSX_DEPLOYMENT_TARGET \
+  -u IPHONEOS_DEPLOYMENT_TARGET -u CFLAGS_aarch64_apple_darwin -u CFLAGS_x86_64_apple_darwin \
+  cargo run --quiet --manifest-path "$root/Cargo.toml" -p senate-uniffi-bindgen \
+  --target-dir "$target_dir" -- \
   generate --library "$first" --language swift --out-dir "$staged/bindings" >/dev/null
 
 headers="$staged/headers"
