@@ -386,6 +386,7 @@ struct ComposerTextView: NSViewRepresentable {
     let onSend: () -> Void
     let onPasteFiles: ([URL]) -> Void
     let onPasteImages: ([NSImage]) -> Void
+    var onDragHover: ((Bool) -> Void)? = nil
     var fontSize: CGFloat = 16
     var minimumHeight: CGFloat = 24
     /// Above and below the text, inside `minimumHeight`.
@@ -445,6 +446,8 @@ struct ComposerTextView: NSViewRepresentable {
         textView.onNew = onNew
         textView.onPasteFiles = acceptsAttachments ? onPasteFiles : nil
         textView.onPasteImages = acceptsAttachments ? onPasteImages : nil
+        textView.onDragHover = acceptsAttachments ? onDragHover : nil
+        textView.registerForDraggedTypes([.fileURL, .tiff, .png])
 
         scrollView.documentView = textView
         context.coordinator.identity = identity
@@ -461,6 +464,7 @@ struct ComposerTextView: NSViewRepresentable {
         textView.setAccessibilityHelp(accessibilityHelp)
         textView.onPasteFiles = acceptsAttachments ? onPasteFiles : nil
         textView.onPasteImages = acceptsAttachments ? onPasteImages : nil
+        textView.onDragHover = acceptsAttachments ? onDragHover : nil
         scrollView.hasVerticalScroller = height >= maximumHeight
         textView.onNew = onNew
 
@@ -640,6 +644,64 @@ final class ComposerNSTextView: NSTextView {
         return super.performKeyEquivalent(with: event)
     }
     var onPasteImages: (([NSImage]) -> Void)?
+    var onDragHover: ((Bool) -> Void)?
+
+    private func canAcceptDrop(_ sender: any NSDraggingInfo) -> Bool {
+        guard onPasteFiles != nil || onPasteImages != nil else { return false }
+        let pb = sender.draggingPasteboard
+        if onPasteFiles != nil,
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            return true
+        }
+        if onPasteImages != nil, pb.canReadObject(forClasses: [NSImage.self], options: nil) {
+            return true
+        }
+        return false
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if canAcceptDrop(sender) {
+            onDragHover?(true)
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if canAcceptDrop(sender) {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        onDragHover?(false)
+        super.draggingExited(sender)
+    }
+
+    override func draggingEnded(_ sender: any NSDraggingInfo) {
+        onDragHover?(false)
+        super.draggingEnded(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        onDragHover?(false)
+        let pb = sender.draggingPasteboard
+        if let onPasteFiles,
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            onPasteFiles(urls)
+            return true
+        }
+        if let onPasteImages,
+           let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           !images.isEmpty {
+            onPasteImages(images)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
 
     override func keyDown(with event: NSEvent) {
         hadMarkedTextAtKeyDown = hasMarkedText()

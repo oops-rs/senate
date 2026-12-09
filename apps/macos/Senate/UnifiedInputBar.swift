@@ -89,6 +89,7 @@ private struct InputBarView: View {
     @State private var isComposing = false
     @State private var photosPickerShown = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var isDropTargeted = false
 
     static let fontSize: CGFloat = 14
     static let verticalInset: CGFloat = 3
@@ -168,6 +169,13 @@ private struct InputBarView: View {
         .padding(.bottom, 8)
         .frame(maxWidth: Theme.composerWidth)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        .overlay {
+            if isDropTargeted && takesFiles {
+                RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
         // A zero-height anchor on the card's top edge; the list stands on
         // it, 8 above, over the page (not laid out with it).
         .overlay(alignment: .topLeading) {
@@ -183,7 +191,7 @@ private struct InputBarView: View {
                     }
                 }
         }
-        .onDrop(of: takesFiles ? [.fileURL, .image] : [], isTargeted: nil) { intake.take($0) }
+        .onDrop(of: takesFiles ? [.fileURL, .image] : [], isTargeted: $isDropTargeted) { intake.take($0) }
         .photosPicker(
             isPresented: $photosPickerShown,
             selection: $pickedPhotos,
@@ -227,6 +235,7 @@ private struct InputBarView: View {
             onSend: { store.sendInput() },
             onPasteFiles: { intake.takeFiles($0) },
             onPasteImages: { intake.takeImages($0) },
+            onDragHover: { isDropTargeted = $0 },
             fontSize: Self.fontSize,
             minimumHeight: Self.minEditor,
             verticalInset: Self.verticalInset,
