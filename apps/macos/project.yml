@@ -30,7 +30,7 @@ packages:
   # descriptions. Builds outside Xcode pass -skipMacroValidation.
   CodableKit:
     url: https://github.com/WendellXY/CodableKit
-    exactVersion: 2.2.2
+    exactVersion: 2.2.3
   Description:
     url: https://github.com/WendellXY/Description
     exactVersion: 0.3.0
