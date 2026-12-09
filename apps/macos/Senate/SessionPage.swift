@@ -242,6 +242,11 @@ private struct SessionPageContent: View {
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if mode == .terminal, store.place == .session(session.sessionId) {
+                UnifiedBottomBar(store: store)
+            }
+        }
         .environment(\.mentionCommittee, session.committee)
         // The Session menu's keys while Senate is in the Dock; these
         // buttons' in the menu bar only.
@@ -328,6 +333,11 @@ private struct SessionPageContent: View {
                     .padding(.horizontal, UnifiedBottomBar.margin(width: contentWidth))
                     .padding(.bottom, Theme.Space.s)
                     .frame(maxWidth: .infinity)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if mode != .terminal, store.place == .session(session.sessionId) {
+                UnifiedBottomBar(store: store)
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }

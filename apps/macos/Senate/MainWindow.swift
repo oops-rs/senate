@@ -156,6 +156,7 @@ struct MainWindow: View {
     }
 
     @ViewBuilder private func framed(_ place: CoreStore.Place) -> some View {
+        let sessionOwnsBottomBar: Bool = if case .session = place { true } else { false }
         let content = page(place)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // The window's one editor, at the foot of the page shown: the
@@ -163,9 +164,11 @@ struct MainWindow: View {
             // collapsed with no tasks, no height. Mounted by the top page
             // only (one bar, one model): a page pushed on the stack is hosted
             // over the whole column, so a bar outside the stack is hidden
-            // under every page but the root.
+            // under every page but the root. SessionPage mounts its own bar
+            // inside the left Chat pane in Split mode so the Terminal keeps
+            // full height.
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if store.place == place { UnifiedBottomBar(store: store) }
+                if store.place == place, !sessionOwnsBottomBar { UnifiedBottomBar(store: store) }
             }
             .background(Theme.surface.ignoresSafeArea())
         // Inbox and an ended session supply their own visible title (and
