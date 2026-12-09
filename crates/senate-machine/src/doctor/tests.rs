@@ -1095,8 +1095,21 @@ fn windows_service_checks_read_utf16_task_xml_and_check_binary_and_status() {
         "{checks:#?}"
     );
 
-    // Stale copy warns on service.binary, stopped task fails service.running.
-    std::fs::write(&senated, b"v2").unwrap();
+    let launcher = bin.join("senatedw.exe");
+    std::fs::write(&launcher, b"launcher-v1").unwrap();
+    let ready = Says("Status:         Ready\nLast Result:    1\n");
+    let checks = service_checks(&win_spec, Some(&senated), &ready, EN);
+    assert_eq!(by_id(&checks, "service.file").status, Status::Fail);
+    assert_eq!(by_id(&checks, "service.binary").status, Status::Warn);
+
+    let plan = service::plan_install(&win_spec, &senated);
+    service::apply_install(&plan, &senated, &ready).unwrap();
+    let checks = service_checks(&win_spec, Some(&senated), &ready, EN);
+    assert_eq!(by_id(&checks, "service.file").status, Status::Ok);
+    assert_eq!(by_id(&checks, "service.binary").status, Status::Ok);
+
+    // A stale launcher alone warns on service.binary.
+    std::fs::write(&launcher, b"launcher-v2").unwrap();
     let checks = service_checks(
         &win_spec,
         Some(&senated),
@@ -1104,6 +1117,11 @@ fn windows_service_checks_read_utf16_task_xml_and_check_binary_and_status() {
         EN,
     );
     assert_eq!(by_id(&checks, "service.binary").status, Status::Warn);
+    assert!(
+        by_id(&checks, "service.binary")
+            .found
+            .contains("senatedw.exe")
+    );
     let running = by_id(&checks, "service.running");
     assert_eq!(running.status, Status::Fail);
     assert!(running.found.contains("Last Result: 1"), "{running:?}");

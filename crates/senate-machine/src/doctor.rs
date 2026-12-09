@@ -454,7 +454,9 @@ fn file_check(spec: &service::Spec, senated: &Path, now: &str, l: Locale) -> Che
         path: installed_path.clone(),
         ..spec.clone()
     };
-    if service::service_file_contents(&as_installed, &spec.managed_senated()) != now {
+    if spec.platform == service::Platform::Windows
+        || service::service_file_contents(&as_installed, &spec.managed_senated()) != now
+    {
         let (have, want) = first_difference(now, &plan.contents);
         return Check::fail(
             "service.file",

@@ -31,7 +31,7 @@
 | :--- | :--- |
 | **macOS** (`aarch64-apple-darwin`) | Prebuilt `senate` + `senated`, hosted sessions, `launchd` user service, and native SwiftUI menu-bar app ([`apps/macos`](apps/macos/README.md)). |
 | **Linux** (`x86_64`, `aarch64`) | Prebuilt `senate` + `senated`, hosted sessions, `systemd` user service, and team server deployments. |
-| **Windows** (`x86_64-pc-windows-msvc`) | Prebuilt `senate.exe` + `senated.exe`, named-pipe IPC, ConPTY hosted sessions, and Task Scheduler service; [WSL 2 guide](docs/setup.md#windows-wsl-2) also available. |
+| **Windows** (`x86_64-pc-windows-msvc`) | Prebuilt `senate.exe`, `senated.exe`, and `senatedw.exe` (Task Scheduler launcher), with named-pipe IPC and ConPTY hosted sessions. See the [WSL 2 guide](docs/setup.md#windows-wsl-2). |
 
 ## Install
 

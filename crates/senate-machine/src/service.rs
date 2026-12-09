@@ -349,6 +349,25 @@ fn windows_task_quote(s: &str) -> String {
 
 /// The Windows Task Scheduler task XML (written on disk as UTF-16LE with BOM).
 pub fn windows_task_xml(spec: &Spec, senated: &Path) -> String {
+    let launcher = windows_service_launcher(senated);
+    windows_task_xml_for_command(spec, launcher.as_deref().unwrap_or(senated))
+}
+
+const WINDOWS_LAUNCHER: &str = "senatedw.exe";
+
+fn windows_service_launcher(senated: &Path) -> Option<PathBuf> {
+    let launcher = senated.with_file_name(WINDOWS_LAUNCHER);
+    launcher.is_file().then_some(launcher)
+}
+
+fn windows_task_command(program: &Path) -> String {
+    format!(
+        "<Command>{}</Command>",
+        xml(&windows_task_quote(&text(program)))
+    )
+}
+
+fn windows_task_xml_for_command(spec: &Spec, program: &Path) -> String {
     let mut args = String::from("--machine");
     if let Some(home) = spec.home_override() {
         let _ = write!(args, " --home {}", windows_task_quote(&text(home)));
@@ -358,7 +377,7 @@ pub fn windows_task_xml(spec: &Spec, senated: &Path) -> String {
         " --log-file {}",
         windows_task_quote(&text(&spec.log()))
     );
-    let command = xml(&windows_task_quote(&text(senated)));
+    let command = windows_task_command(program);
     let arguments = xml(&args);
     let user_element = spec
         .windows_user
@@ -415,7 +434,7 @@ pub fn windows_task_xml(spec: &Spec, senated: &Path) -> String {
     out.push_str("  </Settings>\n");
     out.push_str("  <Actions Context=\"Author\">\n");
     out.push_str("    <Exec>\n");
-    let _ = writeln!(out, "      <Command>{command}</Command>");
+    let _ = writeln!(out, "      {command}");
     let _ = writeln!(out, "      <Arguments>{arguments}</Arguments>");
     out.push_str("    </Exec>\n");
     out.push_str("  </Actions>\n");
@@ -949,9 +968,8 @@ impl ProgramCopy {
     }
 }
 
-/// The programs the service gets copies of: `senated`, and the `senate`
-/// beside it, which the daemon starts hosted terminals with
-/// (`current_exe().with_file_name("senate")`).
+/// The service stages the daemon, its Windows launcher, and the sibling
+/// `senate` that runs hosted terminals.
 pub fn program_copies(spec: &Spec, senated: &Path) -> Vec<ProgramCopy> {
     let dir = spec.bin_dir();
     let (senated_name, senate_name) = match spec.platform {
@@ -962,13 +980,19 @@ pub fn program_copies(spec: &Spec, senated: &Path) -> Vec<ProgramCopy> {
         from: senated.to_path_buf(),
         to: dir.join(senated_name),
     }];
-    let senate = senated.with_file_name(senate_name);
-    if senate.is_file() {
-        copies.push(ProgramCopy {
-            from: senate,
-            to: dir.join(senate_name),
-        });
-    }
+    let launcher = (spec.platform == Platform::Windows).then_some(WINDOWS_LAUNCHER);
+    copies.extend(
+        [senate_name]
+            .into_iter()
+            .chain(launcher)
+            .filter_map(|name| {
+                let from = senated.with_file_name(name);
+                from.is_file().then(|| ProgramCopy {
+                    from,
+                    to: dir.join(name),
+                })
+            }),
+    );
     copies
         .into_iter()
         .filter(|copy| copy.from != copy.to)
@@ -1046,9 +1070,14 @@ pub fn stale_copies(spec: &Spec, senated: &Path) -> Vec<ProgramCopy> {
 
 /// Whether the decoded service file `contents` runs Senate's copy of `senated`.
 pub fn file_runs_managed_copy(spec: &Spec, contents: &str) -> bool {
-    let managed = text(&spec.managed_senated());
-    contents.contains(&*managed)
-        || (spec.platform == Platform::Windows && contents.contains(&xml(&managed)))
+    let managed = spec.managed_senated();
+    if spec.platform == Platform::Windows {
+        return contents.contains(&windows_task_command(&managed))
+            || contents.contains(&windows_task_command(
+                &managed.with_file_name(WINDOWS_LAUNCHER),
+            ));
+    }
+    contents.contains(&*text(&managed))
 }
 
 /// Whether the installed service runs Senate's copy of the programs.
@@ -1100,7 +1129,7 @@ pub struct InstallPlan {
     pub platform: Platform,
     /// launchd's `gui/<uid>/<label>`.
     pub target: String,
-    /// The program the service file starts.
+    /// The managed daemon path, also when the Windows task uses a launcher.
     pub program: PathBuf,
     pub log: PathBuf,
     /// The Senate config file the programs are recorded in.
@@ -1110,7 +1139,14 @@ pub struct InstallPlan {
 
 /// Work out the install. Reads only.
 pub fn plan_install(spec: &Spec, senated: &Path) -> InstallPlan {
-    let contents = service_file_contents(spec, &spec.managed_senated());
+    let program = spec.managed_senated();
+    let contents = if spec.platform == Platform::Windows {
+        let launcher =
+            windows_service_launcher(senated).map(|_| program.with_file_name(WINDOWS_LAUNCHER));
+        windows_task_xml_for_command(spec, launcher.as_deref().unwrap_or(&program))
+    } else {
+        service_file_contents(spec, &program)
+    };
     let file = spec.file();
     InstallPlan {
         copies: program_copies(spec, senated),
@@ -1120,7 +1156,7 @@ pub fn plan_install(spec: &Spec, senated: &Path) -> InstallPlan {
         steps: install_steps(spec),
         platform: spec.platform,
         target: spec.target(),
-        program: spec.managed_senated(),
+        program,
         log: spec.log(),
         config: spec.config.clone(),
         programs: agent_programs(&spec.config, spec.path.as_deref()),
@@ -1222,8 +1258,8 @@ fn record_programs(plan: &InstallPlan) -> anyhow::Result<()> {
 const WINDOWS_STOP_POLLS: usize = 100;
 
 /// Stop the Windows scheduled task and wait for both Task Scheduler and the
-/// `senated.exe` process itself to finish exiting (`schtasks /End` flips task
-/// status to `Ready` before the process releases its binary and pipe).
+/// managed processes to exit. Task status can turn `Ready` before either
+/// executable or the daemon's pipe has been released.
 fn stop_windows_task(
     manager: &dyn Manager,
     stop_cmd: &Cmd,
@@ -1249,8 +1285,9 @@ fn stop_windows_task(
             }
         }
     }
+    let launcher = program.with_file_name(WINDOWS_LAUNCHER);
     for _ in 0..WINDOWS_STOP_POLLS {
-        if manager.program_running(program) {
+        if manager.program_running(program) || manager.program_running(&launcher) {
             manager.sleep(BOOTOUT_POLL);
         } else {
             break;
@@ -1279,7 +1316,7 @@ pub fn apply_install(
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     // On Windows, running executables cannot be replaced in place: stop the
-    // scheduled task before copying `senate.exe` / `senated.exe` into `bin/`.
+    // scheduled task before copying executables into `bin/`.
     let remaining_steps = match (plan.platform, plan.steps.as_slice()) {
         (Platform::Windows, [stop, rest @ ..]) => {
             stop_windows_task(manager, stop, &plan.target, &plan.program)?;
@@ -1329,6 +1366,7 @@ pub struct UninstallPlan {
     pub exists: bool,
     pub stop: Vec<Cmd>,
     pub after: Vec<Cmd>,
+    windows_task: Option<(String, PathBuf)>,
 }
 
 pub fn plan_uninstall(spec: &Spec) -> UninstallPlan {
@@ -1337,12 +1375,20 @@ pub fn plan_uninstall(spec: &Spec) -> UninstallPlan {
         exists: spec.file().exists(),
         stop: uninstall_steps(spec),
         after: after_uninstall_steps(spec),
+        windows_task: (spec.platform == Platform::Windows)
+            .then(|| (spec.windows_task_name(), spec.managed_senated())),
     }
 }
 
 /// Stop the service and remove its file.
 pub fn apply_uninstall(plan: &UninstallPlan, manager: &dyn Manager) -> anyhow::Result<()> {
-    run_all(manager, &plan.stop)?;
+    match (&plan.windows_task, plan.stop.as_slice()) {
+        (Some((task, program)), [stop, rest @ ..]) => {
+            stop_windows_task(manager, stop, task, program)?;
+            run_all(manager, rest)?;
+        }
+        _ => run_all(manager, &plan.stop)?,
+    }
     match std::fs::remove_file(&plan.file) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -2776,6 +2822,7 @@ mod windows_tests {
     struct MockManager {
         script: RefCell<VecDeque<(&'static str, bool, String)>>,
         alive: RefCell<VecDeque<bool>>,
+        checked_programs: RefCell<Vec<PathBuf>>,
         calls: RefCell<Vec<Vec<String>>>,
         slept: RefCell<Vec<Duration>>,
     }
@@ -2785,6 +2832,7 @@ mod windows_tests {
             Self {
                 script: RefCell::new(steps.into()),
                 alive: RefCell::default(),
+                checked_programs: RefCell::default(),
                 calls: RefCell::default(),
                 slept: RefCell::default(),
             }
@@ -2831,7 +2879,8 @@ mod windows_tests {
             self.slept.borrow_mut().push(d);
         }
 
-        fn program_running(&self, _program: &Path) -> bool {
+        fn program_running(&self, program: &Path) -> bool {
+            self.checked_programs.borrow_mut().push(program.to_owned());
             self.alive.borrow_mut().pop_front().unwrap_or(false)
         }
     }
@@ -2946,8 +2995,10 @@ mod windows_tests {
         std::fs::create_dir_all(&cargo_bin).unwrap();
         let senated = cargo_bin.join("senated.exe");
         let senate = cargo_bin.join("senate.exe");
+        let launcher = cargo_bin.join(WINDOWS_LAUNCHER);
         std::fs::write(&senated, b"senated-v1").unwrap();
         std::fs::write(&senate, b"senate-v1").unwrap();
+        std::fs::write(&launcher, b"launcher-v1").unwrap();
 
         let spec = Spec {
             platform: Platform::Windows,
@@ -2961,11 +3012,23 @@ mod windows_tests {
 
         let plan = plan_install(&spec, &senated);
         assert!(!plan.unchanged);
+        let staged_launcher = spec.bin_dir().join(WINDOWS_LAUNCHER);
+        assert!(
+            plan.contents
+                .contains(&windows_task_command(&staged_launcher))
+        );
+        assert!(windows_task_xml(&spec, &senated).contains(&windows_task_command(&launcher)));
+        assert!(
+            stale_copies(&spec, &senated)
+                .iter()
+                .any(|copy| copy.to == staged_launcher)
+        );
         assert_eq!(
             plan.copies.iter().map(|c| c.to.clone()).collect::<Vec<_>>(),
             vec![
                 spec.bin_dir().join("senated.exe"),
                 spec.bin_dir().join("senate.exe"),
+                staged_launcher.clone(),
             ]
         );
         let dry = render_install(&plan, Platform::Windows, false, Locale::En);
@@ -3002,10 +3065,13 @@ mod windows_tests {
         );
         assert!(plan_install(&spec, &senated).unchanged);
         assert!(runs_managed_copy(&spec));
+        assert_eq!(std::fs::read(&staged_launcher).unwrap(), b"launcher-v1");
+        assert!(stale_copies(&spec, &senated).is_empty());
 
         // Upgrade: /End succeeds, polls while Status: Running, then copies new exes.
         std::fs::write(&senated, b"senated-v2").unwrap();
         std::fs::write(&senate, b"senate-v2").unwrap();
+        std::fs::write(&launcher, b"launcher-v2").unwrap();
         let upgrade = MockManager::scripted(vec![
             ("schtasks /End /TN \\Senate\\senated", true, String::new()),
             (
@@ -3037,6 +3103,18 @@ mod windows_tests {
             std::fs::read(spec.bin_dir().join("senate.exe")).unwrap(),
             b"senate-v2"
         );
+        assert_eq!(std::fs::read(&staged_launcher).unwrap(), b"launcher-v2");
+
+        // An older source installation can use the console daemon even if a
+        // previously staged launcher remains on disk.
+        std::fs::remove_file(&launcher).unwrap();
+        let fallback = plan_install(&spec, &senated);
+        assert!(
+            fallback
+                .contents
+                .contains(&windows_task_command(&spec.managed_senated()))
+        );
+        assert!(windows_task_xml(&spec, &senated).contains(&windows_task_command(&senated)));
     }
 
     #[test]
@@ -3107,6 +3185,11 @@ mod windows_tests {
         let uninstaller = MockManager::scripted(vec![
             ("schtasks /End /TN \\Senate\\senated", true, String::new()),
             (
+                "schtasks /Query /TN \\Senate\\senated /FO LIST /V",
+                true,
+                "Status:         Ready\n".into(),
+            ),
+            (
                 "schtasks /Delete /TN \\Senate\\senated /F",
                 true,
                 String::new(),
@@ -3120,14 +3203,13 @@ mod windows_tests {
     }
 
     #[test]
-    fn windows_stop_waits_for_senated_process_even_after_schtasks_reports_ready() {
+    fn windows_stop_waits_for_both_processes_after_schtasks_reports_ready() {
         let dir = tempfile::tempdir().unwrap();
         let spec = win_spec(
             &dir.path().to_string_lossy(),
             &dir.path().join(".senate").to_string_lossy(),
         );
-        // `schtasks /End` flips Status to `Ready` immediately, while the old
-        // `senated.exe` process still takes two polls before exiting.
+        // The daemon lingers on the first poll and its launcher on the second.
         let restarter = MockManager::scripted(vec![
             ("schtasks /End /TN \\Senate\\senated", true, String::new()),
             (
@@ -3137,10 +3219,22 @@ mod windows_tests {
             ),
             ("schtasks /Run /TN \\Senate\\senated", true, String::new()),
         ])
-        .with_alive(vec![true, true, false]);
+        .with_alive(vec![true, false, true, false, false]);
         restart(&spec, &restarter).unwrap();
         restarter.done();
         assert_eq!(*restarter.slept.borrow(), vec![BOOTOUT_POLL, BOOTOUT_POLL]);
+        let daemon = spec.managed_senated();
+        let launcher = daemon.with_file_name(WINDOWS_LAUNCHER);
+        assert_eq!(
+            *restarter.checked_programs.borrow(),
+            [
+                daemon.clone(),
+                daemon.clone(),
+                launcher.clone(),
+                daemon,
+                launcher
+            ]
+        );
     }
 
     #[test]

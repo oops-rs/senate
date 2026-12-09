@@ -182,9 +182,13 @@ jobs:
           if [ "${{ runner.os }}" = "macOS" ]; then
             export SDKROOT="$(xcrun --show-sdk-path)"
           fi
+          bins=(--bin senate --bin senated)
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            bins+=(--bin senatedw)
+          fi
           cargo build --locked --release --target "${{ matrix.target }}" \
             -p senate-bridge -p senated \
-            --bin senate --bin senated
+            "${bins[@]}"
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
@@ -271,6 +275,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "$binDir\senate.exe" "$stage\senate.exe"
           Copy-Item "$binDir\senated.exe" "$stage\senated.exe"
+          Copy-Item "$binDir\senatedw.exe" "$stage\senatedw.exe"
           Copy-Item "README.md" "$stage\README.md"
 
           & "$stage\senate.exe" --version

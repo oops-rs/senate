@@ -32,6 +32,7 @@ const GITHUB_API: &str = "https://api.github.com";
 const SUMS: &str = "SHA256SUMS.txt";
 /// The binaries every release archive carries, without `.exe`.
 pub const BINARIES: [&str; 2] = ["senate", "senated"];
+const WINDOWS_LAUNCHER: &str = "senatedw.exe";
 
 /// How a release archive is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -413,7 +414,7 @@ pub fn verify(archive: &[u8], sums: &str, name: &str, locale: Locale) -> anyhow:
 }
 
 /// Take `names` out of the archive's `stem/` folder into `dir`, and nothing
-/// else; a name missing from it fails.
+/// else. Older Windows archives can omit the service launcher.
 pub fn extract(
     kind: ArchiveKind,
     archive: &[u8],
@@ -468,7 +469,12 @@ pub fn extract(
     names
         .iter()
         .zip(found)
-        .map(|(name, path)| path.with_context(|| format!("the archive has no {stem}/{name}")))
+        .filter_map(|(name, path)| {
+            if path.is_none() && kind == ArchiveKind::Zip && name == WINDOWS_LAUNCHER {
+                return None;
+            }
+            Some(path.with_context(|| format!("the archive has no {stem}/{name}")))
+        })
         .collect()
 }
 
@@ -553,9 +559,11 @@ pub fn remove_aside(dir: &Path, target: Target) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let launcher = (target.exe_suffix == ".exe").then_some(format!("{WINDOWS_LAUNCHER}.old"));
     let prefixes: Vec<String> = BINARIES
         .iter()
         .map(|bin| format!("{}.old", target.exe(bin)))
+        .chain(launcher)
         .collect();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -579,9 +587,7 @@ pub fn remove_aside_beside_self() {
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
     {
-        for bin in BINARIES {
-            let _ = std::fs::remove_file(dir.join(format!("{bin}.exe.old")));
-        }
+        remove_aside(&dir, Target::WINDOWS_X64);
     }
 }
 
@@ -632,7 +638,10 @@ pub async fn install(
     ));
 
     let unpacked = tempfile::tempdir().context("creating a temporary directory")?;
-    let names: Vec<String> = BINARIES.iter().map(|bin| target.exe(bin)).collect();
+    let mut names: Vec<String> = BINARIES.iter().map(|bin| target.exe(bin)).collect();
+    if target.exe_suffix == ".exe" {
+        names.push(WINDOWS_LAUNCHER.to_owned());
+    }
     let extracted = extract(
         plan.archive_kind,
         &archive,
@@ -640,16 +649,17 @@ pub async fn install(
         &names,
         unpacked.path(),
     )?;
-    let files: Vec<(PathBuf, String)> = extracted.into_iter().zip(names.clone()).collect();
+    // The optional launcher is last, so every returned path matches its name.
+    let files: Vec<(PathBuf, String)> = extracted.into_iter().zip(names).collect();
     replace_binaries(&plan.install_dir, &files, target.exe_suffix == ".exe").map_err(|error| {
         error.context(locale.pick(
             format!("无法写入 {}", plan.install_dir.display()),
             format!("could not install into {}", plan.install_dir.display()),
         ))
     })?;
-    Ok(names
-        .iter()
-        .map(|name| plan.install_dir.join(name))
+    Ok(files
+        .into_iter()
+        .map(|(_, name)| plan.install_dir.join(name))
         .collect())
 }
 
@@ -1244,7 +1254,8 @@ mod tests {
         std::fs::write(dir.path().join("senate.exe"), b"old").unwrap();
         let exe = dir.path().join("senate.exe");
         let plan = plan_latest(&server, &exe, target).await;
-        install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        let installed = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        assert_eq!(installed.len(), 2);
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert_eq!(
             std::fs::read(dir.path().join("senated.exe")).unwrap(),
@@ -1254,6 +1265,36 @@ mod tests {
             std::fs::read(dir.path().join("senate.exe.old")).unwrap(),
             b"old"
         );
+    }
+
+    #[tokio::test]
+    async fn a_windows_update_replaces_the_launcher_when_the_zip_includes_it() {
+        let target = Target::WINDOWS_X64;
+        let stem = format!("senate-v0.18.0-{}", target.triple);
+        let archive = zip(
+            &stem,
+            &[
+                ("senate.exe", b"new"),
+                ("senated.exe", b"newd"),
+                (WINDOWS_LAUNCHER, b"new launcher"),
+            ],
+            '/',
+        );
+        let sums = sums_for(&format!("{stem}.zip"), &archive);
+        let server = release_with("v0.18.0", archive, sums, target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("senate.exe");
+        std::fs::write(&exe, b"old senate").unwrap();
+        let plan = plan_latest(&server, &exe, target).await;
+        let launcher = plan.install_dir.join(WINDOWS_LAUNCHER);
+        std::fs::write(&launcher, b"old launcher").unwrap();
+        let installed = install(&plan, target, EN, &mut |_| {}).await.unwrap();
+        assert_eq!(installed.last(), Some(&launcher));
+        assert_eq!(std::fs::read(&launcher).unwrap(), b"new launcher");
+        let old = aside_name(&launcher);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old launcher");
+        remove_aside(dir.path(), target);
+        assert!(!old.exists());
     }
 
     #[tokio::test]

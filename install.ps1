@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-Install prebuilt `senate.exe` and `senated.exe` binaries on Windows from GitHub Releases.
+Install prebuilt Senate binaries on Windows from GitHub Releases.
 
 .DESCRIPTION
 Downloads the latest (or specified) Windows release archive from GitHub Releases,
 verifies its SHA-256 checksum against SHA256SUMS.txt, and installs `senate.exe`
 and `senated.exe` into `$InstallDir` (default: `%LOCALAPPDATA%\Programs\senate\bin`).
+Installs the `senatedw.exe` service launcher when the release includes it.
 
 .EXAMPLE
 irm https://raw.githubusercontent.com/oops-rs/senate/main/install.ps1 | iex
@@ -133,7 +134,11 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    foreach ($bin in @("senate.exe", "senated.exe")) {
+    $binaries = @("senate.exe", "senated.exe")
+    if (Test-Path (Join-Path $unpacked "senatedw.exe") -PathType Leaf) {
+        $binaries += "senatedw.exe"
+    }
+    foreach ($bin in $binaries) {
         $src = Join-Path $unpacked $bin
         $dst = Join-Path $InstallDir $bin
         $tmp = Join-Path $InstallDir ".$bin.new.$PID"

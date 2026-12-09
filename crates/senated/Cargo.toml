@@ -11,6 +11,10 @@ description = "The Senate daemon, and the assembly library a private layer build
 name = "senated"
 path = "src/main.rs"
 
+[[bin]]
+name = "senatedw"
+path = "src/bin/senatedw.rs"
+
 [features]
 # A generic fake chat platform for end-to-end tests of an assembled daemon.
 testing = []
@@ -39,6 +43,15 @@ tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [[test]]
 name = "membership"

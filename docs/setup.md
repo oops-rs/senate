@@ -29,6 +29,7 @@ irm https://raw.githubusercontent.com/oops-rs/senate/main/install.ps1 | iex
 # Installs into %LOCALAPPDATA%\Programs\senate\bin (adds it to your User PATH):
 #   senate.exe
 #   senated.exe
+#   senatedw.exe  (windowless Task Scheduler launcher)
 ```
 
 Both installers verify the archive's SHA-256 checksum against the GitHub Release's `SHA256SUMS.txt` before installing. Prebuilt archives (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`) are built on every `v*` tag via `.github/workflows/release.yml`.
@@ -182,6 +183,8 @@ For production deployments with persistent storage, point `database_url` to Post
 ## Windows (WSL 2)
 
 Native Windows (`x86_64-pc-windows-msvc`) is supported via `install.ps1` (named-pipe IPC, ConPTY hosted sessions, and Windows Task Scheduler service). If you prefer running inside WSL 2 alongside Linux coding agents, Senate works there as it does on Linux.
+
+After upgrading an existing Windows installation, run `senate setup service install --yes` to register the task with `senatedw.exe`. For manual runs in a terminal, use `senated.exe`.
 
 **Everything inside the distro.** Install the build tools, Rust (or prebuilt binaries via `install.sh`), Senate, Claude Code, and Codex inside WSL (an Ubuntu distro is assumed below):
 
