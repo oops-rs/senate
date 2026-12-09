@@ -1,9 +1,138 @@
 //! Navigation uses the same session indices as the terminal mirrors. Group
 //! rows point at their first member and never open a separate watch socket.
+//!
+//! # The working set
+//!
+//! Committees sit in three bands, one rule for the TUI and the app
+//! ([`working_set`]): what waits on the person ([`Band::NeedsYou`]) on top,
+//! and only when something does; the committees being worked in
+//! ([`Band::Focus`]); every other one folded into one `N quiet` row
+//! ([`Band::Quiet`]). Inside a band committees keep their name order, so
+//! choosing one never moves a row. Under each committee of the first two
+//! bands, its latest checkpoint's line ([`headline`]), marked stale when a
+//! question was asked after it that nobody has answered.
 use super::*;
 use crate::sessions::sidebar_order_key;
-use senate_core::SeatStatus;
+use chrono::{DateTime, Utc};
+use senate_core::{Brief, SeatStatus, SenatorName, Seq};
 use std::collections::BTreeSet;
+
+/// A committee's place in the sidebar's working set, top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Band {
+    /// Something there waits on the person: a prompt, an approval, a
+    /// question or escalation for them.
+    NeedsYou,
+    /// Pinned, mid-turn, or among the most recently touched.
+    Focus,
+    /// Everything else, folded into one row.
+    Quiet,
+}
+
+/// Committees always in Focus by recency, touched or not.
+pub const FOCUS_FLOOR: usize = 3;
+/// The most committees in Focus by recency (pinned and live ones aside).
+pub const FOCUS_MOST: usize = 5;
+/// Past [`FOCUS_FLOOR`], recency counts only within this window.
+pub const FOCUS_WINDOW: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
+/// What the working set knows of one committee.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Touch {
+    /// Something there waits on the person.
+    pub needs_you: bool,
+    /// A session there is mid-turn or said something unread.
+    pub live: bool,
+    /// The person pinned it to Focus.
+    pub pinned: bool,
+    /// The last time one of its sessions did something.
+    pub touched: Option<DateTime<Utc>>,
+}
+
+/// Each committee's band, in the order given.
+pub fn working_set(touches: &[Touch], now: DateTime<Utc>) -> Vec<Band> {
+    let mut bands = vec![Band::Quiet; touches.len()];
+    let mut ranked = Vec::new();
+    for (i, t) in touches.iter().enumerate() {
+        if t.needs_you {
+            bands[i] = Band::NeedsYou;
+        } else if t.pinned {
+            bands[i] = Band::Focus;
+        } else {
+            ranked.push(i);
+        }
+    }
+    // Most recent first; never touched last; ties keep the given order.
+    ranked.sort_by(|&a, &b| touches[b].touched.cmp(&touches[a].touched).then(a.cmp(&b)));
+    for (rank, &i) in ranked.iter().enumerate() {
+        let t = &touches[i];
+        let recent = t.touched.is_some_and(|at| now - at <= FOCUS_WINDOW);
+        if t.live || rank < FOCUS_FLOOR || (rank < FOCUS_MOST && recent) {
+            bands[i] = Band::Focus;
+        }
+    }
+    bands
+}
+
+/// One agent's latest checkpoint, as one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Headline {
+    pub agent: SenatorName,
+    pub summary: String,
+    pub seq: Seq,
+    pub ts: DateTime<Utc>,
+    pub branch: Option<String>,
+    /// A question was asked after it and is still unanswered: the line may
+    /// no longer say where things are.
+    pub stale: bool,
+}
+
+/// The committee's checkpoints, newest first.
+pub fn checkpoint_lines(brief: &Brief) -> Vec<Headline> {
+    let mut lines: Vec<_> = brief
+        .checkpoints
+        .iter()
+        .map(|c| Headline {
+            agent: c.agent.clone(),
+            summary: summary_line(&c.body),
+            seq: c.seq,
+            ts: c.ts,
+            branch: c.branch.clone(),
+            stale: brief.open_questions.iter().any(|q| q.seq > c.seq),
+        })
+        .collect();
+    lines.sort_by_key(|line| std::cmp::Reverse(line.seq));
+    lines
+}
+
+/// The committee's newest checkpoint.
+pub fn headline(brief: &Brief) -> Option<Headline> {
+    checkpoint_lines(brief).into_iter().next()
+}
+
+/// The first line of a checkpoint that says something: a text line before
+/// a heading, list markers and emphasis dropped, spaces collapsed.
+pub fn summary_line(body: &str) -> String {
+    let clean = |line: &str| {
+        let line = line.trim_start_matches(['#', '>', ' ', '\t']);
+        let line = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+            .unwrap_or(line);
+        line.replace("**", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let lines: Vec<_> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines
+        .iter()
+        .find(|l| !l.trim_start().starts_with('#'))
+        .or(lines.first())
+        .map(|l| clean(l))
+        .unwrap_or_default()
+}
 
 const REVEAL: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_millis(700);
@@ -18,6 +147,11 @@ pub(super) enum Item {
     Conference(usize),
     Delegate(usize, usize, Option<usize>),
     Section(&'static str, &'static str),
+    /// The folded [`Band::Quiet`] committees, with how many there are.
+    Quiet(usize),
+    /// The latest checkpoint's line of the committee whose header is this
+    /// tile's.
+    Subtitle(usize),
 }
 
 impl Item {
@@ -48,6 +182,12 @@ pub(super) struct Sidebar {
     peek: Option<Peek>,
     new_committees: BTreeMap<String, Instant>,
     new_senators: BTreeMap<String, Instant>,
+    /// The quiet committees shown, by the person's choice.
+    quiet_open: bool,
+    /// Each committee's latest checkpoint line, read in the background.
+    briefs: Arc<Mutex<BTreeMap<String, Headline>>>,
+    briefs_at: Option<Instant>,
+    briefs_task: Option<JoinHandle<()>>,
 }
 
 impl Default for Sidebar {
@@ -65,6 +205,35 @@ impl Default for Sidebar {
             peek: None,
             new_committees: BTreeMap::new(),
             new_senators: BTreeMap::new(),
+            quiet_open: false,
+            briefs: Arc::default(),
+            briefs_at: None,
+            briefs_task: None,
+        }
+    }
+}
+
+/// How often the sidebar reads its committees' checkpoints again.
+const BRIEFS_EVERY: Duration = Duration::from_secs(30);
+const BRIEF_CONNECT: Duration = Duration::from_secs(3);
+const BRIEF_CALL: Duration = Duration::from_secs(10);
+
+async fn read_brief(source: &TimelineSource, committee: &str) -> anyhow::Result<Brief> {
+    let request = crate::ipc::Request::Brief {
+        session: crate::ipc::SessionSelector::default(),
+        committee: Some(senate_core::CommitteeId::new(committee)?),
+    };
+    match source {
+        TimelineSource::Local(paths) => {
+            Ok(crate::ipc::request(&paths.socket(), &request, BRIEF_CONNECT, BRIEF_CALL).await?)
+        }
+        TimelineSource::Remote(client) => {
+            let reply = client.app_call(&request, false, BRIEF_CALL).await?;
+            match (reply.ok, reply.result, reply.error) {
+                (true, Some(value), _) => Ok(serde_json::from_value(value)?),
+                (false, _, Some(err)) => anyhow::bail!("{}", err.message),
+                _ => anyhow::bail!("empty brief reply"),
+            }
         }
     }
 }
@@ -185,8 +354,21 @@ impl Sidebar {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Viewer {
+    /// The sidebar's rows as painted.
     fn sidebar_rows(&self) -> Vec<Item> {
+        self.sidebar_rows_with(false)
+    }
+
+    /// The rows; with `open_quiet`, the quiet committees as if shown, so
+    /// moving through the list reaches them (and selecting one shows them).
+    fn sidebar_rows_with(&self, open_quiet: bool) -> Vec<Item> {
         let mut rows = Vec::new();
         let mut visible = self.conferences.visible(self.sidebar.all).peekable();
         if visible.peek().is_some() {
@@ -207,22 +389,149 @@ impl Viewer {
                 }
             }
         }
-        rows.push(Item::Section("委员会", "COMMITTEES"));
-        let mut groups = self.sidebar.groups(&self.tiles, &self.conferences);
-        if let Some(committee) = &self.sidebar.closed_committee {
-            groups.entry(committee).or_default();
-        }
-        for (name, members) in groups {
+        let banded = self.banded_committees();
+        let briefs = lock(&self.sidebar.briefs);
+        let push = |rows: &mut Vec<Item>, name: &str, members: &[usize], subtitle: bool| {
             rows.push(
                 members
                     .first()
                     .map_or(Item::ClosedCommittee, |&i| Item::Header(i)),
             );
+            if subtitle
+                && let Some(&first) = members.first()
+                && briefs.get(name).is_some_and(|h| !h.summary.is_empty())
+            {
+                rows.push(Item::Subtitle(first));
+            }
             if !self.sidebar.collapsed.contains(name) {
-                rows.extend(members.into_iter().map(Item::Session));
+                rows.extend(members.iter().copied().map(Item::Session));
+            }
+        };
+        let in_band = |band| banded.iter().filter(move |(_, _, b)| *b == band);
+        if in_band(Band::NeedsYou).next().is_some() {
+            rows.push(Item::Section("等你处理", "NEEDS YOU"));
+            for (name, members, _) in in_band(Band::NeedsYou) {
+                push(&mut rows, name, members, true);
+            }
+        }
+        rows.push(Item::Section("委员会", "COMMITTEES"));
+        for (name, members, _) in in_band(Band::Focus) {
+            push(&mut rows, name, members, true);
+        }
+        let quiet = in_band(Band::Quiet).count();
+        if quiet > 0 {
+            rows.push(Item::Quiet(quiet));
+            if open_quiet || self.quiet_shown(&banded) {
+                for (name, members, _) in in_band(Band::Quiet) {
+                    push(&mut rows, name, members, false);
+                }
             }
         }
         rows
+    }
+
+    /// The committees in name order, each with its members and its band.
+    fn banded_committees(&self) -> Vec<(String, Vec<usize>, Band)> {
+        let mut groups = self.sidebar.groups(&self.tiles, &self.conferences);
+        if let Some(committee) = &self.sidebar.closed_committee {
+            groups.entry(committee).or_default();
+        }
+        let touches: Vec<_> = groups
+            .values()
+            .map(|members| self.committee_touch(members))
+            .collect();
+        let bands = working_set(&touches, Utc::now());
+        groups
+            .into_iter()
+            .zip(bands)
+            .map(|((name, members), band)| (name.to_owned(), members, band))
+            .collect()
+    }
+
+    fn committee_touch(&self, members: &[usize]) -> Touch {
+        use crate::ipc::AttentionTier;
+        let sessions = || members.iter().map(|&i| &self.tiles[i].session);
+        Touch {
+            needs_you: sessions()
+                .any(|s| s.approval.is_some() || s.attention_tier == AttentionTier::NeedsYou),
+            live: sessions().any(|s| {
+                s.state == State::Working
+                    || matches!(
+                        s.attention_tier,
+                        AttentionTier::Working | AttentionTier::DoneUnread
+                    )
+            }),
+            pinned: false,
+            touched: sessions()
+                .filter_map(|s| s.attention_since)
+                .max()
+                .and_then(DateTime::<Utc>::from_timestamp_millis),
+        }
+    }
+
+    /// The quiet committees are shown: chosen open, or one of them is the
+    /// one selected.
+    fn quiet_shown(&self, banded: &[(String, Vec<usize>, Band)]) -> bool {
+        if self.sidebar.quiet_open {
+            return true;
+        }
+        if self.conferences.room.is_some() || self.sidebar.delegate_room.is_some() {
+            return false;
+        }
+        let selected = self.sidebar.closed_committee.as_deref().or_else(|| {
+            self.tiles
+                .get(self.focus)
+                .filter(|t| !t.session.pinned)
+                .map(|t| t.session.committee.as_str())
+        });
+        selected.is_some_and(|name| {
+            banded
+                .iter()
+                .any(|(n, _, band)| n == name && *band == Band::Quiet)
+        })
+    }
+
+    /// Read the shown committees' briefs again, at most every
+    /// [`BRIEFS_EVERY`], one read at a time, for their checkpoint lines.
+    pub(super) fn refresh_briefs(&mut self, now: Instant) {
+        let Some(source) = self.timeline_source.clone() else {
+            return;
+        };
+        if self
+            .sidebar
+            .briefs_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            || self
+                .sidebar
+                .briefs_at
+                .is_some_and(|at| now.saturating_duration_since(at) < BRIEFS_EVERY)
+        {
+            return;
+        }
+        self.sidebar.briefs_at = Some(now);
+        let committees: Vec<String> = self
+            .banded_committees()
+            .into_iter()
+            .filter(|(name, _, band)| !name.is_empty() && *band != Band::Quiet)
+            .map(|(name, _, _)| name)
+            .collect();
+        let briefs = self.sidebar.briefs.clone();
+        let changed = self.changed.clone();
+        self.sidebar.briefs_task = Some(tokio::spawn(async move {
+            for committee in committees {
+                // A committee that cannot be read keeps the line it had.
+                let Ok(brief) = read_brief(&source, &committee).await else {
+                    continue;
+                };
+                let mut briefs = lock(&briefs);
+                match headline(&brief) {
+                    Some(line) => briefs.insert(committee, line),
+                    None => briefs.remove(&committee),
+                };
+            }
+            changed.notify_one();
+        }));
     }
 
     pub(super) fn select_session(&mut self, tile: usize) {
@@ -348,7 +657,7 @@ impl Viewer {
         self.sidebar.closed_committee = None;
         self.conferences.room = None;
         self.sidebar.delegate_room = None;
-        let rows = self.sidebar_rows();
+        let rows = self.sidebar_rows_with(true);
         let first = rows.iter().copied().find(|r| matches!(r, Item::Header(i) if Some(self.tiles[*i].session.committee.as_str()) == preferred));
         if let Some(item) = first.or_else(|| self.pinned_item()).or_else(|| {
             rows.into_iter()
@@ -540,7 +849,7 @@ impl Viewer {
                 let items = if sidebar_focus {
                     self.pinned_item()
                         .into_iter()
-                        .chain(self.sidebar_rows())
+                        .chain(self.sidebar_rows_with(true))
                         .filter(|item| {
                             item.tile().is_some()
                                 || matches!(item, Item::Conference(_) | Item::ClosedCommittee)
@@ -689,7 +998,12 @@ impl Viewer {
                         self.paint_session_row(out, item, 3, content_width, now);
                     }
                     Some(Item::Section(zh, en)) => {
-                        out.push_str("\x1b[0;2m");
+                        // Amber only while something waits on the person.
+                        out.push_str(if en == "NEEDS YOU" {
+                            "\x1b[0;33m"
+                        } else {
+                            "\x1b[0;2m"
+                        });
                         erase(out, content_width);
                         out.push_str(&fit_with(
                             &format!(" {}", self.locale.pick(zh, en)),
@@ -697,6 +1011,17 @@ impl Viewer {
                             self.widths,
                         ));
                         out.push_str("\x1b[0m");
+                    }
+                    Some(Item::Quiet(count)) => {
+                        let open = self.quiet_shown(&self.banded_committees());
+                        self.paint_quiet_row(out, count, open, content_width);
+                    }
+                    Some(Item::Subtitle(i)) => {
+                        self.paint_subtitle_row(
+                            out,
+                            &self.tiles[i].session.committee,
+                            content_width,
+                        );
                     }
                     Some(item) => self.paint_conference_row(out, item, content_width),
                     None => {
@@ -753,9 +1078,55 @@ impl Viewer {
                 .copied(),
             _ => None,
         };
-        if let Some(item) = item {
-            self.select(item);
+        match item {
+            Some(Item::Quiet(_)) => self.sidebar.quiet_open = !self.sidebar.quiet_open,
+            Some(Item::Subtitle(i)) => self.select(Item::Header(i)),
+            Some(item) => self.select(item),
+            None => {}
         }
+    }
+
+    /// `▸ 4 quiet`: the folded committees, dim.
+    fn paint_quiet_row(&self, out: &mut String, count: usize, open: bool, width: u16) {
+        out.push_str("\x1b[0;2m");
+        erase(out, width);
+        let chevron = if open { "▾" } else { "▸" };
+        let label = match self.locale {
+            Locale::Zh => format!(" {chevron} {count} 个静默"),
+            Locale::En => format!(" {chevron} {count} quiet"),
+        };
+        out.push_str(&fit_with(&label, usize::from(width), self.widths));
+        out.push_str("\x1b[0m");
+    }
+
+    /// `   ↳ wired the bands`: the committee's latest checkpoint, dim; `↻`
+    /// in amber when a question came after it unanswered.
+    fn paint_subtitle_row(&self, out: &mut String, committee: &str, width: u16) {
+        out.push_str("\x1b[0;2m");
+        erase(out, width);
+        let cw = usize::from(width);
+        let briefs = lock(&self.sidebar.briefs);
+        let Some(line) = briefs.get(committee) else {
+            out.push_str("\x1b[0m");
+            return;
+        };
+        let lead = "   ";
+        let mark = if line.stale { "↻" } else { "↳" };
+        let used = self.widths.of(lead) + self.widths.of(mark) + 1;
+        if used + 1 < cw {
+            out.push_str(lead);
+            if line.stale {
+                out.push_str("\x1b[0;33m");
+            }
+            out.push_str(mark);
+            out.push_str("\x1b[0;2m ");
+            out.push_str(&truncate_ellipsis(
+                &line.summary,
+                cw - used - 1,
+                self.widths,
+            ));
+        }
+        out.push_str("\x1b[0m");
     }
 
     fn paint_conference_row(&self, out: &mut String, item: Item, width: u16) {
@@ -1425,7 +1796,183 @@ mod tests {
         assert_eq!(side(8), "   ○ release-maintainer     ♛  │");
         assert_eq!(side(9), " ▾ mobile-e2e                1 │");
         assert_eq!(side(10), "   ● main                   ♛  │");
-        assert_eq!(side(11), " ▸ senate                    1 │");
+        // Three committees by recency (none touched yet): the fourth is quiet.
+        assert_eq!(side(11), " ▸ 1 quiet                     │");
+    }
+
+    #[test]
+    fn the_working_set_puts_what_waits_on_top_and_folds_the_rest() {
+        let now = Utc::now();
+        let ago = |hours| Some(now - chrono::TimeDelta::hours(hours));
+        let touch = |touched| Touch {
+            touched,
+            ..Touch::default()
+        };
+        let touches = [
+            Touch {
+                needs_you: true,
+                ..touch(ago(400))
+            },
+            touch(ago(1)),
+            touch(ago(2)),
+            touch(ago(3)),
+            touch(ago(4)),
+            touch(ago(5)),
+            touch(ago(100)),
+            Touch {
+                pinned: true,
+                ..touch(None)
+            },
+            Touch {
+                live: true,
+                ..touch(ago(300))
+            },
+            touch(None),
+        ];
+        assert_eq!(
+            working_set(&touches, now),
+            [
+                Band::NeedsYou,
+                Band::Focus,
+                Band::Focus,
+                Band::Focus,
+                Band::Focus,
+                // The fifth most recent, within a day.
+                Band::Focus,
+                // Sixth, and days old.
+                Band::Quiet,
+                Band::Focus,
+                Band::Focus,
+                Band::Quiet,
+            ]
+        );
+        // Days away: the three most recent still make the working set.
+        let away = [
+            touch(ago(50)),
+            touch(ago(60)),
+            touch(ago(70)),
+            touch(ago(80)),
+        ];
+        assert_eq!(
+            working_set(&away, now),
+            [Band::Focus, Band::Focus, Band::Focus, Band::Quiet]
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_line_is_its_first_words_and_stale_under_a_newer_question() {
+        assert_eq!(
+            summary_line("# Progress\n\n- **wired** the   bands\n- more"),
+            "wired the bands"
+        );
+        assert_eq!(summary_line("## Only a heading"), "Only a heading");
+        assert_eq!(summary_line("plain line\nsecond"), "plain line");
+        assert_eq!(summary_line("  \n"), "");
+
+        let brief: Brief = serde_json::from_value(serde_json::json!({
+            "committee": "build",
+            "head": 9,
+            "checkpoints": [
+                {"seq": 3, "ts": "2026-01-01T00:00:00Z", "agent": "old", "body": "first pass"},
+                {"seq": 7, "ts": "2026-01-02T00:00:00Z", "agent": "new", "body": "# P\nbands wired",
+                 "branch": "feat/x"}
+            ],
+            "open_questions": [
+                {"seq": 5, "ts": "2026-01-01T12:00:00Z", "from": "person::wendell", "body": "why?"}
+            ]
+        }))
+        .unwrap();
+        let lines = checkpoint_lines(&brief);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].summary, "bands wired");
+        assert_eq!(lines[0].branch.as_deref(), Some("feat/x"));
+        assert!(!lines[0].stale, "the question came before it");
+        assert!(lines[1].stale, "an unanswered question came after it");
+        assert_eq!(headline(&brief).unwrap().seq, Seq(7));
+    }
+
+    #[tokio::test]
+    async fn the_sidebar_bands_committees_and_shows_quiet_ones_when_one_is_chosen() {
+        let mut v = Viewer::new(Mode::Grid, None);
+        let now = Utc::now().timestamp_millis();
+        let at = |name: &str, committee: &str, hours_ago: i64| Session {
+            attention_since: Some(now - hours_ago * 3_600_000),
+            ..row(name, committee, State::Idle)
+        };
+        v.list(vec![
+            at("a", "alpha", 100),
+            at("b", "beta", 1),
+            at("c", "gamma", 2),
+            at("d", "delta", 3),
+            Session {
+                attention_tier: crate::ipc::AttentionTier::NeedsYou,
+                ..at("e", "omega", 200)
+            },
+        ]);
+        v.initial(Some("beta"));
+        lock(&v.sidebar.briefs).insert(
+            "beta".into(),
+            Headline {
+                agent: "b".parse().unwrap(),
+                summary: "wired the bands".into(),
+                seq: Seq(4),
+                ts: Utc::now(),
+                branch: None,
+                stale: true,
+            },
+        );
+        let names = |v: &Viewer| {
+            v.sidebar_rows()
+                .into_iter()
+                .map(|item| match item {
+                    Item::Header(i) => format!("[{}]", v.tiles[i].session.committee),
+                    Item::Session(i) => v.tiles[i].session.key.clone(),
+                    Item::Section(_, en) => en.to_owned(),
+                    Item::Quiet(n) => format!("{n} quiet"),
+                    Item::Subtitle(_) => "↳".to_owned(),
+                    _ => "?".to_owned(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&v),
+            [
+                "NEEDS YOU",
+                "[omega]",
+                "e",
+                "COMMITTEES",
+                "[beta]",
+                "↳",
+                "b",
+                "[delta]",
+                "d",
+                "[gamma]",
+                "c",
+                "1 quiet"
+            ]
+        );
+        let painted = v.paint(30, 120);
+        assert!(painted.contains("wired the bands") && painted.contains("↻"));
+        assert!(painted.contains("1 quiet"));
+
+        // Moving down from the last Focus committee reaches the quiet one,
+        // and choosing it shows the quiet band; leaving folds it again.
+        let alpha = v
+            .tiles
+            .iter()
+            .position(|t| t.session.committee == "alpha")
+            .unwrap();
+        v.select(Item::Header(alpha));
+        assert!(names(&v).ends_with(&["1 quiet".to_owned(), "[alpha]".into(), "a".into()]));
+        let beta = v
+            .tiles
+            .iter()
+            .position(|t| t.session.committee == "beta")
+            .unwrap();
+        v.select(Item::Header(beta));
+        assert_eq!(names(&v).last().map(String::as_str), Some("1 quiet"));
+        v.sidebar.quiet_open = true;
+        assert_eq!(names(&v).last().map(String::as_str), Some("a"));
     }
 
     #[tokio::test]

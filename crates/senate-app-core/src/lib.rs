@@ -65,6 +65,7 @@ pub mod stats;
 pub mod text;
 pub mod timeline;
 pub mod tree;
+pub mod working_set;
 
 #[cfg(feature = "desktop")]
 pub use app_link::{AppLinkRoute, AppRoute, parse_app_link};
@@ -101,6 +102,9 @@ pub use timeline::{
     EntryBody, SenateLine, TimelineDelta, TimelineEntry, TimelinePage, TodoLine, ToolCall,
 };
 pub use tree::{DEFAULT_SECRETARY_COMMITTEE, SessionGroup, SessionLine, SessionStatus};
+pub use working_set::{
+    BriefLine, CheckpointLine, CommitteeBrief, WorkingSet, committee_brief, sidebar_working_set,
+};
 
 uniffi::setup_scaffolding!();
 

@@ -1,0 +1,295 @@
+//! The sidebar's working set and the committee brief, for the app.
+//!
+//! Both are the TUI's own rules ([`senate_machine::host::view`]): the
+//! committees in three bands ([`sidebar_working_set`]), and each
+//! committee's brief with its checkpoints as one line each, stale when a
+//! question came after them unanswered ([`committee_brief`]).
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use chrono::{DateTime, Utc};
+use senate_core::{Address, Brief};
+use senate_machine::host::view::{Band, Headline, Touch, checkpoint_lines, summary_line};
+use senate_machine::ipc::{Request, SessionSelector};
+
+use crate::ffi::{AppCore, CoreError};
+use crate::tree::{SessionGroup, SessionStatus};
+
+/// The sidebar's committees in their bands, each in name order.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct WorkingSet {
+    /// Something there waits on the person. Empty when nothing does.
+    pub needs_you: Vec<SessionGroup>,
+    /// Pinned, mid-turn, or among the most recently touched.
+    pub focus: Vec<SessionGroup>,
+    /// Everything else, shown folded as `N quiet`.
+    pub quiet: Vec<SessionGroup>,
+}
+
+/// Band `groups` (the sidebar's, as shown) with the committees the person
+/// pinned to Focus.
+#[uniffi::export]
+pub fn sidebar_working_set(groups: Vec<SessionGroup>, pinned: Vec<String>) -> WorkingSet {
+    working_set_at(groups, &pinned, Utc::now())
+}
+
+fn working_set_at(groups: Vec<SessionGroup>, pinned: &[String], now: DateTime<Utc>) -> WorkingSet {
+    let touches: Vec<Touch> = groups
+        .iter()
+        .map(|g| Touch {
+            needs_you: g.waiting > 0 || g.status == Some(SessionStatus::NeedsYou),
+            live: g
+                .sessions
+                .iter()
+                .any(|s| matches!(s.status, SessionStatus::Working | SessionStatus::Unread)),
+            pinned: g.committee.as_ref().is_some_and(|c| pinned.contains(c)),
+            touched: g
+                .sessions
+                .iter()
+                .map(|s| DateTime::<Utc>::from(s.last_activity))
+                .max(),
+        })
+        .collect();
+    let bands = senate_machine::host::view::working_set(&touches, now);
+    let mut set = WorkingSet {
+        needs_you: Vec::new(),
+        focus: Vec::new(),
+        quiet: Vec::new(),
+    };
+    for (group, band) in groups.into_iter().zip(bands) {
+        match band {
+            Band::NeedsYou => set.needs_you.push(group),
+            Band::Focus => set.focus.push(group),
+            Band::Quiet => set.quiet.push(group),
+        }
+    }
+    set
+}
+
+/// One agent's latest checkpoint, as one line.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CheckpointLine {
+    /// The agent, as a mention.
+    pub agent: String,
+    pub summary: String,
+    pub seq: u64,
+    pub at: SystemTime,
+    pub branch: Option<String>,
+    /// A question was asked after it and is still unanswered.
+    pub stale: bool,
+}
+
+impl From<Headline> for CheckpointLine {
+    fn from(h: Headline) -> Self {
+        Self {
+            agent: Address::senator(&h.agent).in_text(),
+            summary: h.summary,
+            seq: h.seq.0,
+            at: h.ts.into(),
+            branch: h.branch,
+            stale: h.stale,
+        }
+    }
+}
+
+/// A decision, a question or an agent's note, as one line.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BriefLine {
+    pub seq: u64,
+    pub at: SystemTime,
+    /// Who: a mention.
+    pub by: String,
+    pub text: String,
+}
+
+/// What a person needs to pick a committee up again: its brief, newest
+/// first.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CommitteeBrief {
+    pub committee: String,
+    /// The last seq the brief folded in.
+    pub head: u64,
+    /// The Speaker's "top three things right now", when written.
+    pub top: Option<String>,
+    /// Each seated agent's latest checkpoint, newest first.
+    pub checkpoints: Vec<CheckpointLine>,
+    /// Decisions in force, newest first.
+    pub decisions: Vec<BriefLine>,
+    /// While no decision is recorded: what agents noted as decided in
+    /// their checkpoints, newest first. Confirmed by no one.
+    pub decision_notes: Vec<BriefLine>,
+    /// Questions nobody has answered, newest first.
+    pub open_questions: Vec<BriefLine>,
+}
+
+impl CommitteeBrief {
+    /// The newest checkpoint: the committee's line in the sidebar.
+    pub fn headline(&self) -> Option<&CheckpointLine> {
+        self.checkpoints.first()
+    }
+}
+
+impl From<Brief> for CommitteeBrief {
+    fn from(brief: Brief) -> Self {
+        let mut decisions: Vec<_> = brief
+            .decisions
+            .iter()
+            .map(|d| BriefLine {
+                seq: d.seq.0,
+                at: d.ts.into(),
+                by: d.by.in_text(),
+                text: summary_line(&d.body),
+            })
+            .collect();
+        decisions.reverse();
+        let decision_notes = brief
+            .decision_notes
+            .iter()
+            .map(|n| BriefLine {
+                seq: n.seq.0,
+                at: n.ts.into(),
+                by: Address::senator(&n.agent).in_text(),
+                text: summary_line(&n.notes),
+            })
+            .collect();
+        let mut open_questions: Vec<_> = brief
+            .open_questions
+            .iter()
+            .map(|q| BriefLine {
+                seq: q.seq.0,
+                at: q.ts.into(),
+                by: q.from.in_text(),
+                text: summary_line(&q.body),
+            })
+            .collect();
+        open_questions.reverse();
+        Self {
+            committee: brief.committee.to_string(),
+            head: brief.head.0,
+            top: brief.top.as_ref().map(|t| t.body.trim().to_string()),
+            checkpoints: checkpoint_lines(&brief)
+                .into_iter()
+                .map(CheckpointLine::from)
+                .collect(),
+            decisions,
+            decision_notes,
+            open_questions,
+        }
+    }
+}
+
+/// The committee's brief, read from the log now.
+#[uniffi::export]
+pub async fn committee_brief(
+    core: Arc<AppCore>,
+    committee: String,
+) -> Result<CommitteeBrief, CoreError> {
+    let request = Request::Brief {
+        session: SessionSelector::default(),
+        committee: Some(core.committee_id(&committee)?),
+    };
+    let brief: Brief = core
+        .on_runtime(move |driver| async move { driver.read(&request).await })
+        .await?;
+    Ok(brief.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::SessionLine;
+    use chrono::TimeDelta;
+
+    fn group(name: &str, waiting: u32, status: SessionStatus, hours_ago: i64) -> SessionGroup {
+        let at: SystemTime = (Utc::now() - TimeDelta::hours(hours_ago)).into();
+        SessionGroup {
+            committee: Some(name.into()),
+            title: name.into(),
+            waiting,
+            status: Some(status),
+            active: true,
+            sessions: vec![SessionLine {
+                attention_tier: None,
+                attention_since: None,
+                session_id: format!("{name}-main"),
+                display_name: format!("{name}::main"),
+                mention: format!("[senator::{name}-main]"),
+                committee: Some(name.into()),
+                chair: true,
+                runtime: "claude".into(),
+                model: None,
+                dir: "/repo".into(),
+                branch: None,
+                title: None,
+                status,
+                status_label: String::new(),
+                working: false,
+                unread: 0,
+                last_activity: at,
+                active: true,
+                hosted: None,
+                readable: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn groups_band_by_what_waits_what_is_pinned_and_what_was_touched() {
+        let groups = vec![
+            group("alpha", 0, SessionStatus::Idle, 1),
+            group("beta", 2, SessionStatus::Idle, 500),
+            group("delta", 0, SessionStatus::Idle, 2),
+            group("epsilon", 0, SessionStatus::Idle, 300),
+            group("gamma", 0, SessionStatus::Idle, 3),
+            group("kappa", 0, SessionStatus::Stopped, 400),
+            group("omega", 0, SessionStatus::Working, 900),
+        ];
+        let set = working_set_at(groups, &["kappa".to_string()], Utc::now());
+        let names = |gs: &[SessionGroup]| gs.iter().map(|g| g.title.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&set.needs_you), ["beta"]);
+        assert_eq!(
+            names(&set.focus),
+            ["alpha", "delta", "gamma", "kappa", "omega"],
+            "name order inside the band, so choosing one moves nothing"
+        );
+        assert_eq!(names(&set.quiet), ["epsilon"]);
+    }
+
+    #[test]
+    fn a_brief_reads_newest_first_with_stale_checkpoints_marked() {
+        let brief: Brief = serde_json::from_value(serde_json::json!({
+            "committee": "build",
+            "head": 12,
+            "decisions": [
+                {"seq": 2, "ts": "2026-01-01T00:00:00Z", "by": "person::wendell", "body": "ship it"},
+                {"seq": 8, "ts": "2026-01-03T00:00:00Z", "by": "person::wendell", "body": "# D\nno mobile yet"}
+            ],
+            "open_questions": [
+                {"seq": 5, "ts": "2026-01-02T00:00:00Z", "from": "senator::alpha", "body": "which branch?"},
+                {"seq": 11, "ts": "2026-01-04T00:00:00Z", "from": "senator::beta", "body": "ready?"}
+            ],
+            "checkpoints": [
+                {"seq": 9, "ts": "2026-01-03T12:00:00Z", "agent": "alpha", "body": "bands done"},
+                {"seq": 12, "ts": "2026-01-05T00:00:00Z", "agent": "beta", "body": "card done"}
+            ]
+        }))
+        .unwrap();
+        let brief = CommitteeBrief::from(brief);
+        assert_eq!(brief.head, 12);
+        assert_eq!(
+            brief
+                .decisions
+                .iter()
+                .map(|d| d.text.as_str())
+                .collect::<Vec<_>>(),
+            ["no mobile yet", "ship it"]
+        );
+        assert_eq!(brief.open_questions[0].text, "ready?");
+        assert_eq!(brief.open_questions[0].by, "[senator::beta]");
+        let headline = brief.headline().unwrap();
+        assert_eq!(headline.summary, "card done");
+        assert!(!headline.stale);
+        assert!(brief.checkpoints[1].stale, "seq 11 is asked after seq 9");
+    }
+}
