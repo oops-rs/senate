@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{directory, observed_at, watch::Screen};
+use super::{directory, evidence::ProgramReport, observed_at, watch::Screen};
 use crate::paths::Paths;
 use senate_core::EventId;
 
@@ -34,6 +34,9 @@ pub(super) struct Output {
     pub startup: bool,
     #[serde(default)]
     pub viewed: u64,
+    /// What the program last said of its state (`OSC 7501`, `OSC 9;4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ProgramReport>,
 }
 
 /// How long ago host `id`'s TUI last wrote to its terminal, to within
@@ -77,6 +80,7 @@ pub(super) async fn watch(dir: &Path, screen: &Screen) -> anyhow::Result<()> {
             at,
             startup: at == screen.started,
             viewed: screen.viewed_at.load(std::sync::atomic::Ordering::Acquire),
+            program: screen.program(),
         };
         if written == Some(output) {
             continue;

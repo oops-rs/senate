@@ -67,6 +67,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinSet;
 
 use super::IO_CHUNK;
+use super::evidence::{Program, ProgramReport};
 use super::vt::Vt;
 
 /// The host's greeting on the watch socket.
@@ -125,6 +126,8 @@ pub(super) struct Screen {
     pub(super) viewed_at: AtomicU64,
     /// Counts what changes the screen: output and resizes.
     revision: AtomicU64,
+    /// What the program last said of its state ([`super::emulation`]).
+    program: Mutex<Option<ProgramReport>>,
 }
 
 impl Screen {
@@ -140,6 +143,7 @@ impl Screen {
             last_output: AtomicU64::new(started),
             viewed_at: AtomicU64::new(0),
             revision: AtomicU64::new(0),
+            program: Mutex::new(None),
         }
     }
 
@@ -216,6 +220,29 @@ impl Screen {
     /// the screen was resized.
     pub(super) fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    /// What the program last said of its state, and since when.
+    pub(super) fn program(&self) -> Option<ProgramReport> {
+        *self
+            .program
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The program reported `state`, or withdrew its report. A repeated
+    /// state keeps the time it was first reported.
+    pub(super) fn report_program(&self, state: Option<Program>) {
+        let mut slot = self
+            .program
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.map(|report| report.state) != state {
+            *slot = state.map(|state| ProgramReport {
+                state,
+                at: super::observed_at(),
+            });
+        }
     }
 
     /// When the TUI last wrote anything.

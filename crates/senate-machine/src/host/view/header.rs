@@ -11,6 +11,7 @@ const SPINNER_STEP: Duration = Duration::from_millis(80);
 
 const DIM: &str = "\x1b[0;2m";
 const AMBER: &str = "\x1b[0;33m";
+const GREEN: &str = "\x1b[0;32m";
 
 struct Badge {
     icon: &'static str,
@@ -50,6 +51,10 @@ impl Badge {
                 label: working_verb(&session.key, step, locale),
                 style: "\x1b[0;36m",
             };
+        } else if session.attention_tier == AttentionTier::DoneUnread {
+            // A finished turn nobody has looked at, whether a stop hook or
+            // the program itself (`OSC 7501 ; done`) said so.
+            ("✓", locale.pick("已完成", "done"), GREEN)
         } else if state == State::Idle {
             ("○", state.label(locale), DIM)
         } else {
@@ -282,6 +287,18 @@ mod tests {
         let frame = viewer.compose_at(12, 80, Instant::now());
         assert!(frame.regions[0].1.ends_with("✋ 待处理\x1b[0m"));
         assert!(frame.next_header_tick.is_none());
+
+        // A finished turn nobody has seen says so, unless work resumed.
+        viewer.tiles[0].session.attention_tier = AttentionTier::DoneUnread;
+        viewer.tiles[0].session.state = State::Idle;
+        let frame = viewer.compose_at(12, 80, Instant::now());
+        assert!(frame.regions[0].1.ends_with("✓ 已完成\x1b[0m"));
+        viewer.locale = Locale::En;
+        let frame = viewer.compose_at(12, 80, Instant::now());
+        assert!(frame.regions[0].1.ends_with("✓ done\x1b[0m"));
+        viewer.tiles[0].session.state = State::Working;
+        let frame = viewer.compose_at(12, 80, Instant::now());
+        assert!(!frame.regions[0].1.contains("✓ done"));
     }
 
     #[tokio::test]

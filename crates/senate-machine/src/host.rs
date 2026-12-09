@@ -206,7 +206,15 @@ impl Tty {
 
     async fn output(&self, bytes: &[u8]) -> Vec<u8> {
         let _gate = self.output_gate.lock().await;
-        let (answer, display) = self.emulation().route(bytes);
+        let (answer, display, program) = {
+            let mut emulation = self.emulation();
+            let (answer, display) = emulation.route(bytes);
+            (answer, display, emulation.take_program())
+        };
+        if let Some(status) = program {
+            tracing::debug!(state = ?status.as_ref().map(|s| s.state), kind = ?status.as_ref().and_then(|s| s.kind.as_deref()), "program status");
+            self.screen.report_program(status.map(|s| s.state));
+        }
         if !answer.is_empty() {
             // A native terminal may answer DA as soon as the viewer sees
             // it. Send virtual replies first so DA still closes the probe.
@@ -1914,6 +1922,9 @@ pub(crate) struct HostFacts {
     /// How long its TUI has written nothing to its terminal
     /// ([`activity`]); `None` when its host does not say.
     pub(crate) quiet_for: Option<Duration>,
+    /// What its program last said of its state, and since when (Unix
+    /// milliseconds).
+    pub(crate) program: Option<(evidence::Program, i64)>,
 }
 
 pub(crate) fn facts(paths: &Paths, id: &EventId) -> io::Result<HostFacts> {
@@ -1929,6 +1940,7 @@ pub(crate) fn facts(paths: &Paths, id: &EventId) -> io::Result<HostFacts> {
             typed_secs_ago: None,
             viewer_tty: None,
             quiet_for: None,
+            program: None,
         });
     }
     let started_at = std::fs::metadata(directory(paths, id).join("owner"))
@@ -1956,6 +1968,9 @@ pub(crate) fn facts(paths: &Paths, id: &EventId) -> io::Result<HostFacts> {
         typed_secs_ago,
         viewer_tty: viewer.attached.then_some(viewer.tty).flatten(),
         quiet_for: output.map(|at| Duration::from_nanos(observed_at().saturating_sub(at))),
+        program: marker
+            .and_then(|m| m.program)
+            .and_then(|report| Some((report.state, activity::wall_time(report.at)?))),
     })
 }
 

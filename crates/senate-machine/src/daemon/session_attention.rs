@@ -103,6 +103,7 @@ impl Shared {
             chrono::Utc::now().timestamp_millis(),
             host.map_or_else(|| session.is_live(), |h| h.running),
             prompt,
+            host.and_then(|h| h.program),
             host.and_then(|h| h.input_at),
             host.and_then(|h| h.output_at),
             host.and_then(|h| h.viewed_at),

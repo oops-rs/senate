@@ -15,6 +15,9 @@
 //!   prose rarely looks like it. A standalone “Esc to dismiss” footer also
 //!   identifies a modal that needs input.
 //!
+//! A program that says it is blocked (`OSC 7501 ; blocked`,
+//! [`super::emulation`]) needs neither: its word is enough.
+//!
 //! Once both hold the host writes a marker file, `screen-prompt`, with
 //! the time the screen went quiet. The marker stays until the choice
 //! disappears. The daemon reads it beside the approval notices
@@ -25,7 +28,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{directory, observed_at, watch::Screen};
+use super::{directory, evidence::Program, observed_at, watch::Screen};
 use crate::paths::Paths;
 use senate_core::EventId;
 
@@ -261,7 +264,12 @@ pub(super) async fn watch(dir: &Path, screen: &Screen, quiet: Duration) -> anyho
     loop {
         tick.tick().await;
         let since = screen.last_output();
-        let now = if (shown.is_some() || observed_at().saturating_sub(since) >= quiet) && {
+        let blocked = screen
+            .program()
+            .filter(|report| report.state == Program::Blocked);
+        let now = if let Some(report) = blocked {
+            shown.or(Some(ScreenPrompt { since: report.at }))
+        } else if (shown.is_some() || observed_at().saturating_sub(since) >= quiet) && {
             // Before the rows: a change in between is seen at the next tick.
             let revision = screen.revision();
             match looked {
@@ -487,6 +495,32 @@ mod tests {
             permission_key(&old, PermissionChoice::Once),
             Err(NoChoice::NotShown)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_says_it_is_blocked_needs_no_quiet_or_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let screen = Screen::new(24, 80);
+        screen.output(b"Allow this edit?");
+        let marker = dir.path().join(MARKER);
+        let watching = watch(dir.path(), &screen, QUIET);
+        tokio::pin!(watching);
+        screen.report_program(Some(Program::Blocked));
+        let at = screen.program().unwrap().at;
+        tokio::select! {
+            _ = &mut watching => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        let prompt: ScreenPrompt =
+            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(prompt.since, at);
+        // Back at work: the wait is over, though nothing was redrawn.
+        screen.report_program(Some(Program::Working));
+        tokio::select! {
+            _ = &mut watching => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        assert!(!marker.exists());
     }
 
     #[tokio::test(start_paused = true)]

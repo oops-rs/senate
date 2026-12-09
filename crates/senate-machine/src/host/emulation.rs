@@ -3,10 +3,32 @@
 //! The host provides a virtual palette when headless or when the viewer
 //! lacks a reply. The attached terminal can answer its supported probes.
 //! Active reporting modes are replayed on attachment.
+//!
+//! # Program status
+//!
+//! A program can say what state it is in, rather than leave the host to
+//! guess from its screen:
+//!
+//! ```text
+//! ESC ] 7501 ; <state> [; kind=<kind>] [; message=<text>] BEL | ST
+//! ```
+//!
+//! `<state>` is `idle`, `working`, `done`, `blocked` or `error`. `kind`
+//! says what a `blocked` or `error` waits on (`permission`, `question`,
+//! `auth`, …): a short token. `message`, when given, comes last and runs to
+//! the terminator, `;` included; the host does not keep its text. The host
+//! consumes the report: the viewer's terminal never sees it.
+//!
+//! Until a program sends one, the `OSC 9 ; 4 ; <st> [; <pr>]` progress
+//! indicator (ConEmu, Windows Terminal, Ghostty) is taken as a hint:
+//! `1`/`3` working, `2` error, `0` withdrawn. It still reaches the viewer's
+//! terminal, which may draw it.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+
+use super::evidence::Program;
 
 /// Reporting modes whose state the viewer's terminal has to share with the
 /// TUI. The attach client turns the same modes off when it detaches.
@@ -20,6 +42,13 @@ pub(super) const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
 pub(super) const END_SYNC: &[u8] = b"\x1b[?2026l";
 /// Longest unfinished sequence kept between two chunks of output.
 const CARRY: usize = 32;
+/// `OSC 7501 ;`: a program's structured status report.
+const STATUS: &[u8] = b"7501;";
+/// `OSC 9 ; 4 ;`: a progress indicator.
+const PROGRESS: &[u8] = b"9;4;";
+/// The longest status or progress report read, terminator included; a
+/// longer one is passed on unread.
+const STATUS_MAX: usize = 512;
 /// Primary device attributes of a VT220 with ANSI colour, as common
 /// terminals report them. It claims nothing a viewer's terminal lacks.
 const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[?62;22c";
@@ -265,6 +294,72 @@ pub(crate) struct Emulation {
     osc10_terminator: Option<&'static [u8]>,
     osc11_terminator: Option<&'static [u8]>,
     carry: Vec<u8>,
+    /// A program status change not yet taken ([`Self::take_program`]):
+    /// `Some(None)` withdraws the last one.
+    program: Option<Option<ProgramStatus>>,
+    /// The program has sent `OSC 7501`: progress hints no longer count.
+    structured: bool,
+}
+
+/// What a program said of its state ([module docs](self)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProgramStatus {
+    pub(super) state: Program,
+    pub(super) kind: Option<String>,
+}
+
+impl ProgramStatus {
+    /// The payload of `OSC 7501`, after `7501;`.
+    fn parse(payload: &[u8]) -> Option<Self> {
+        let text = String::from_utf8_lossy(payload);
+        let (state, mut rest) = text.split_once(';').unwrap_or((&text, ""));
+        let state = match state.trim() {
+            "idle" => Program::Idle,
+            "working" => Program::Working,
+            "done" => Program::Done,
+            "blocked" => Program::Blocked,
+            "error" => Program::Error,
+            _ => return None,
+        };
+        let mut kind = None;
+        // `message=` is free text to the end, so it ends the fields.
+        while !rest.is_empty() && !rest.starts_with("message=") {
+            let (field, next) = rest.split_once(';').unwrap_or((rest, ""));
+            if let Some(value) = field.strip_prefix("kind=")
+                && (1..=32).contains(&value.len())
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                kind = Some(value.to_ascii_lowercase());
+            }
+            rest = next;
+        }
+        Some(Self { state, kind })
+    }
+
+    /// The payload of `OSC 9;4`, after `9;4;`: `Some(None)` withdraws.
+    fn progress(payload: &[u8]) -> Option<Option<Self>> {
+        let state = payload.split(|b| *b == b';').next()?;
+        let state = match state {
+            b"0" => return Some(None),
+            b"1" | b"3" => Program::Working,
+            b"2" => Program::Error,
+            _ => return None,
+        };
+        Some(Some(Self { state, kind: None }))
+    }
+}
+
+/// How long an unfinished sequence at the end of a chunk may be and still
+/// be kept for the next.
+fn carry_limit(sequence: &[u8]) -> usize {
+    let body = sequence.get(2..).unwrap_or_default();
+    if sequence.get(1) == Some(&b']') && (body.starts_with(STATUS) || body.starts_with(PROGRESS)) {
+        STATUS_MAX + 2
+    } else {
+        CARRY
+    }
 }
 
 impl Emulation {
@@ -279,7 +374,55 @@ impl Emulation {
             osc10_terminator: None,
             osc11_terminator: None,
             carry: Vec::new(),
+            program: None,
+            structured: false,
         }
+    }
+
+    /// The program's status as it last changed since the last call:
+    /// `Some(None)` when it withdrew its report.
+    pub(super) fn take_program(&mut self) -> Option<Option<ProgramStatus>> {
+        self.program.take()
+    }
+
+    /// `OSC 7501` or `OSC 9;4` at the start of `data`: `None` when it is
+    /// neither, `Some(None)` when it is unfinished.
+    fn program_status(&mut self, data: &[u8]) -> Option<Option<(usize, bool)>> {
+        let body = data.get(2..)?;
+        let (prefix, structured) = if body.starts_with(STATUS) {
+            (STATUS.len(), true)
+        } else if body.starts_with(PROGRESS) {
+            (PROGRESS.len(), false)
+        } else {
+            return None;
+        };
+        let body = &body[..body.len().min(STATUS_MAX)];
+        let unfinished = || (body.len() < STATUS_MAX).then_some(None);
+        let Some(len) = body.iter().position(|b| matches!(b, 0x07 | 0x1b)) else {
+            return Some(unfinished().unwrap_or(Some((2, false))));
+        };
+        let terminator = match (body[len], body.get(len + 1)) {
+            (0x07, _) => 1,
+            (_, Some(b'\\')) => 2,
+            (_, None) => return Some(unfinished().unwrap_or(Some((2, false)))),
+            // An ESC that is not ST cancels the string.
+            (_, Some(_)) => return Some(Some((2, false))),
+        };
+        let payload = &body[prefix..len];
+        let length = 2 + len + terminator;
+        if structured {
+            self.structured = true;
+            if let Some(status) = ProgramStatus::parse(payload) {
+                self.program = Some(Some(status));
+            }
+            return Some(Some((length, true)));
+        }
+        if !self.structured
+            && let Some(status) = ProgramStatus::progress(payload)
+        {
+            self.program = Some(status);
+        }
+        Some(Some((length, false)))
     }
 
     /// Return the response for the TUI and the bytes for the attached
@@ -310,7 +453,7 @@ impl Emulation {
                     display.append(&mut after);
                 }
                 None => {
-                    if data.len() - start <= CARRY {
+                    if data.len() - start <= carry_limit(&data[start..]) {
                         self.carry.extend_from_slice(&data[start..]);
                     } else {
                         display.extend_from_slice(&data[start..]);
@@ -441,8 +584,11 @@ impl Emulation {
                 Some((end + 1, false))
             }
             b']' => {
-                // Only `OSC 10 ; ?` and `OSC 11 ; ?` matter, so look no
-                // further than their length for the terminator.
+                if let Some(found) = self.program_status(data) {
+                    return found;
+                }
+                // Of the rest, only `OSC 10 ; ?` and `OSC 11 ; ?` matter, so look
+                // no further than their length for the terminator.
                 let body = &data[2..data.len().min(2 + 8)];
                 let bel = body.iter().position(|b| *b == 0x07);
                 let st = body.windows(2).position(|w| w == b"\x1b\\");
@@ -972,5 +1118,109 @@ mod tests {
         .checked();
         assert_eq!(colors.foreground.as_deref(), Some("rgb:ffff/ffff/ffff"));
         assert_eq!(colors.background, None);
+    }
+
+    fn status(state: Program, kind: Option<&str>) -> Option<Option<ProgramStatus>> {
+        Some(Some(ProgramStatus {
+            state,
+            kind: kind.map(str::to_owned),
+        }))
+    }
+
+    #[test]
+    fn a_program_status_report_is_read_and_kept_from_the_viewer() {
+        let mut tui = Emulation::new(Scheme::Light);
+        // BEL, ST, and the text around them untouched.
+        let (answer, display) = tui.route(b"a\x1b]7501;working\x07b");
+        assert!(answer.is_empty());
+        assert_eq!(display, b"ab");
+        assert_eq!(tui.take_program(), status(Program::Working, None));
+        assert_eq!(tui.take_program(), None, "taken once");
+
+        let (_, display) =
+            tui.route(b"\x1b]7501;blocked;kind=Permission;message=Run `ls; rm`?\x1b\\c");
+        assert_eq!(display, b"c");
+        assert_eq!(
+            tui.take_program(),
+            status(Program::Blocked, Some("permission"))
+        );
+
+        for (payload, state) in [
+            (&b"idle"[..], Program::Idle),
+            (b"done;message=ok", Program::Done),
+            (b"error;kind=auth", Program::Error),
+        ] {
+            let mut report = b"\x1b]7501;".to_vec();
+            report.extend_from_slice(payload);
+            report.push(0x07);
+            assert!(tui.route(&report).1.is_empty());
+            assert_eq!(tui.take_program().unwrap().unwrap().state, state);
+        }
+
+        // An unknown state or a malformed kind is not believed, and still
+        // consumed.
+        assert!(tui.route(b"\x1b]7501;sleeping\x07").1.is_empty());
+        assert_eq!(tui.take_program(), None);
+        tui.route(b"\x1b]7501;blocked;kind=a b;kind=\x07");
+        assert_eq!(tui.take_program(), status(Program::Blocked, None));
+    }
+
+    #[test]
+    fn a_program_status_report_split_across_reads_is_still_read() {
+        let report = b"\x1b]7501;blocked;kind=question;message=Which branch?\x1b\\after";
+        for split in 1..report.len() - 5 {
+            let mut tui = Emulation::new(Scheme::Light);
+            let (_, first) = tui.route(&report[..split]);
+            let (_, second) = tui.route(&report[split..]);
+            assert_eq!([first, second].concat(), b"after", "split at {split}");
+            assert_eq!(
+                tui.take_program(),
+                status(Program::Blocked, Some("question")),
+                "split at {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overlong_or_cancelled_status_report_is_passed_on_unread() {
+        let mut tui = Emulation::new(Scheme::Light);
+        let mut long = b"\x1b]7501;working;message=".to_vec();
+        long.extend(std::iter::repeat_n(b'x', STATUS_MAX));
+        long.push(0x07);
+        let (_, display) = tui.route(&long);
+        assert_eq!(display, long);
+        assert_eq!(tui.take_program(), None);
+
+        let (_, display) = tui.route(b"\x1b]7501;working\x1b[0m");
+        assert_eq!(display, b"\x1b]7501;working\x1b[0m");
+        assert_eq!(tui.take_program(), None);
+    }
+
+    #[test]
+    fn progress_is_a_hint_until_the_program_reports_its_status() {
+        let mut tui = Emulation::new(Scheme::Light);
+        // The viewer's terminal still gets it, to draw.
+        let (_, display) = tui.route(b"\x1b]9;4;1;40\x07");
+        assert_eq!(display, b"\x1b]9;4;1;40\x07");
+        assert_eq!(tui.take_program(), status(Program::Working, None));
+        tui.route(b"\x1b]9;4;3\x1b\\");
+        assert_eq!(tui.take_program(), status(Program::Working, None));
+        tui.route(b"\x1b]9;4;2;100\x07");
+        assert_eq!(tui.take_program(), status(Program::Error, None));
+        tui.route(b"\x1b]9;4;0\x07");
+        assert_eq!(tui.take_program(), Some(None), "withdrawn");
+        // Paused is no state, nor is a plain notification.
+        tui.route(b"\x1b]9;4;4;50\x07\x1b]9;hello\x07");
+        assert_eq!(tui.take_program(), None);
+        // Split, too.
+        tui.route(b"\x1b]9;4");
+        tui.route(b";1;5\x07");
+        assert_eq!(tui.take_program(), status(Program::Working, None));
+
+        tui.route(b"\x1b]7501;idle\x07");
+        assert_eq!(tui.take_program(), status(Program::Idle, None));
+        let (_, display) = tui.route(b"\x1b]9;4;1;40\x07");
+        assert_eq!(display, b"\x1b]9;4;1;40\x07");
+        assert_eq!(tui.take_program(), None, "the structured report wins");
     }
 }
