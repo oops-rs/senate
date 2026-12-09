@@ -2,10 +2,14 @@ import SwiftUI
 import SenateCore
 
 /// Your profile: who you are (your picture and name here, your Senate
-/// handle, online or not), then for each Senate the daemon serves: what
-/// it is, your agents as a table, the committees you chair or sit on, and
-/// the Senates registered below it, when there are any. Sections under
-/// headings, aligned columns, no cards.
+/// handle, where you are connected, your seat), your activity on this Mac,
+/// then for each Senate the daemon serves: what it is, your agents and the
+/// committees you chair or sit on as rows that open them, and the Senates
+/// registered below it, when there are any.
+///
+/// The core replaces `store.state` on every event; each part of the page
+/// takes the values it shows and is `Equatable`, so a tick that changes
+/// none of them re-lays-out none of them.
 struct SenatesView: View {
     @Bindable var store: CoreStore
     @State private var editing = false
@@ -15,25 +19,35 @@ struct SenatesView: View {
         if state.senates.isEmpty {
             EmptyState(text: L("senates.empty"))
         } else {
+            let handle = state.person ?? "Senate"
+            let name = store.profile.name(handle)
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.xxl) {
-                    header(state)
+                    ProfileHero(identity: ProfileHero.Identity(state: state, name: name, handle: handle),
+                                picture: store.profile.picture)
+                        .equatable()
+                    // The person's activity on this Mac; it reads no state.
+                    ProfileStats(store: store)
                     ForEach(state.senates) { senate in
-                        SenateSections(store: store, senate: senate, titled: state.senates.count > 1,
-                                       stats: senate.key == state.senates.first?.key)
+                        SenateSections(
+                            store: store,
+                            senate: senate,
+                            agents: state.agents.filter { $0.senate == senate.key && (store.showInactive || $0.active) },
+                            showInactive: store.showInactive,
+                            titled: state.senates.count > 1
+                        )
+                        .equatable()
                     }
                 }
-                .frame(maxWidth: Theme.readingWidth, alignment: .leading)
-                .padding(.horizontal, Theme.Space.xl)
-                .padding(.vertical, Theme.Space.xl)
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, PageLayout.margin)
+                .padding(.top, Theme.Space.l)
+                .padding(.bottom, Theme.Space.xxl)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .navigationTitle(name)
             .toolbar {
                 ToolbarItem(placement: .navigation) {
-                    Text(verbatim: L("tab.profile"))
-                        .font(.headline)
-                        .padding(.horizontal, Theme.Space.xs)
-                        .accessibilityAddTraits(.isHeader)
+                    TitleBlock(title: L("tab.profile"))
                 }
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarSpacer(.flexible)
@@ -51,54 +65,162 @@ struct SenatesView: View {
             }
         }
     }
+}
 
-    private func header(_ state: AppState) -> some View {
-        let handle = state.person ?? "Senate"
-        return HStack(alignment: .center, spacing: Theme.Space.l) {
-            Avatar(name: store.profile.name(handle), online: nil, size: 72, picture: store.profile.picture)
-            VStack(alignment: .leading, spacing: 4) {
-                let name = store.profile.name(handle)
-                Text(verbatim: name)
-                    .font(.system(size: 26, weight: .semibold))
+// MARK: - Hero
+
+/// Who you are: your picture with an online ring, your name, your handle,
+/// where you are connected and the seat you hold.
+private struct ProfileHero: View, Equatable {
+    struct Identity: Equatable {
+        let name: String
+        let handle: String
+        let online: Bool
+        let offlineReason: String?
+        /// `alice-desk` (the host the Senate is served from).
+        let place: String
+        /// `acme/north-desk`.
+        let senate: String?
+        let speaker: Bool
+        let presiding: Bool
+
+        init(state: AppState, name: String, handle: String) {
+            self.name = name
+            self.handle = handle
+            online = state.online
+            offlineReason = state.offlineReason
+            place = Profile.place(state)
+            senate = state.senates.first?.senate
+            speaker = state.senates.contains(where: \.speakerIsYou)
+            presiding = state.agents.contains(where: \.presiding)
+        }
+    }
+
+    let identity: Identity
+    let picture: NSImage?
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.identity == b.identity && a.picture === b.picture
+    }
+
+    var body: some View {
+        let id = identity
+        HStack(alignment: .center, spacing: Theme.Space.l + 4) {
+            Avatar(name: id.name, online: nil, size: 76, picture: picture)
+                .padding(4)
+                .overlay {
+                    Circle().strokeBorder(id.online ? Theme.success : Theme.outline, lineWidth: 2.5)
+                }
+                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                .accessibilityLabel(id.online ? L("a11y.online") : L("a11y.offline"))
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: id.name)
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(Theme.onSurface)
-                    .help(name == handle ? "senator::\(handle)" : "")
+                    .lineLimit(1)
+                    .help("senator::\(id.handle)")
                     .accessibilityAddTraits(.isHeader)
                 // The handle as names are shown everywhere: the name, the
                 // full id in the tooltip and the context menu. Under a name
                 // set here; otherwise the name above is the handle.
-                if name != handle {
-                    Text(verbatim: handle)
+                if id.name != id.handle {
+                    Text(verbatim: "@\(id.handle)")
                         .font(Theme.Fonts.row)
                         .foregroundStyle(Theme.onSurfaceVariant)
-                        .help("senator::\(handle)")
-                        .contextMenu {
-                            Button(L("mention.copy", "[senator::\(handle)]")) { Mentions.copy("senator::\(handle)") }
-                        }
+                        .help("senator::\(id.handle)")
                 }
-                HStack(spacing: 6) {
-                    StatusDot(online: state.online, size: 7)
-                    Text(verbatim: state.online ? L("a11y.online") : (state.offlineReason ?? L("a11y.offline")))
-                        .font(Theme.Fonts.row)
-                        .foregroundStyle(Theme.onSurfaceVariant)
+                // The badges side by side, or one under another when narrow.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) { badges }
+                    VStack(alignment: .leading, spacing: 6) { badges }
                 }
+                .padding(.top, 2)
             }
             Spacer(minLength: 0)
         }
+        .padding(Theme.Space.xl)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(LinearGradient(
+                    colors: [Theme.primaryContainer.opacity(0.7), Theme.container],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5)
+                }
+        }
+        .contextMenu {
+            Button(L("mention.copy", "[senator::\(id.handle)]")) { Mentions.copy("senator::\(id.handle)") }
+        }
+    }
+
+    @ViewBuilder private var badges: some View {
+        let id = identity
+        HeroBadge {
+            StatusDot(online: id.online, size: 7)
+            Text(verbatim: connection)
+        }
+        .help(id.online ? L("a11y.online") : (id.offlineReason ?? L("a11y.offline")))
+        if id.speaker {
+            HeroBadge(tint: Theme.speaker) {
+                Image(systemName: "building.columns.fill")
+                Text(verbatim: L("senates.speaker"))
+            }
+        }
+        if id.presiding && !id.speaker {
+            HeroBadge(tint: Theme.speaker) {
+                Image(systemName: "crown.fill")
+                Text(verbatim: L("senates.presiding"))
+            }
+        }
+    }
+
+    /// `alice-desk · /acme`, or why you are offline.
+    private var connection: String {
+        guard identity.online else { return identity.offlineReason ?? L("a11y.offline") }
+        guard let senate = identity.senate, !senate.isEmpty else { return identity.place }
+        return "\(identity.place) · \(senate.hasPrefix("/") ? senate : "/" + senate)"
     }
 }
 
-/// One Senate: what it is, your agents, your committees, the Senates below.
-private struct SenateSections: View {
-    let store: CoreStore
-    let senate: SenateInfo
-    /// More than one Senate: each section heads with its name.
-    let titled: Bool
-    /// The person's activity on this Mac, under the first Senate.
-    var stats = false
+/// A small fact in the hero: a capsule of quiet material.
+private struct HeroBadge<Content: View>: View {
+    var tint: Color = Theme.onSurfaceVariant
+    @ViewBuilder let content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xxl) {
-            Section_(titled ? senate.title : L("profile.this_senate")) {
+        HStack(spacing: 5) { content }
+            .font(Theme.Fonts.meta.weight(.medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(.regularMaterial, in: Capsule())
+            .overlay { Capsule().strokeBorder(Theme.outline.opacity(0.5), lineWidth: 0.5) }
+    }
+}
+
+// MARK: - One Senate
+
+/// One Senate: what it is, your agents, your committees, the Senates below.
+private struct SenateSections: View, Equatable {
+    let store: CoreStore
+    let senate: SenateInfo
+    /// Your agents in it, as *Show inactive* filters them.
+    let agents: [AgentInfo]
+    let showInactive: Bool
+    /// More than one Senate: each section heads with its name.
+    let titled: Bool
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.senate == b.senate && a.agents == b.agents && a.showInactive == b.showInactive && a.titled == b.titled
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xl) {
+            PageGroup(titled ? senate.title : L("profile.this_senate")) {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Theme.Space.xl, verticalSpacing: 10) {
                     fact(L("profile.senate_name")) {
                         HStack(spacing: 6) {
@@ -126,21 +248,27 @@ private struct SenateSections: View {
                         fact(L("profile.registration")) { Text(verbatim: uplink) }
                     }
                 }
+                .padding(.horizontal, Theme.Space.s)
+                .padding(.vertical, Theme.Space.xs)
             }
-            if stats { ProfileStats(store: store) }
-            let agents = store.state.agents.filter { $0.senate == senate.key && (store.showInactive || $0.active) }
             if !agents.isEmpty {
-                Section_(L("profile.agents")) { agentsTable(agents) }
+                PageGroup(L("profile.agents"), count: agents.count) {
+                    Hairlines(agents, id: \.path, inset: 40) { agent in
+                        AgentRow(agent: agent, committees: committees(of: agent)) { open(agent) }
+                    }
+                }
             }
             let mine = committees
             if !mine.isEmpty {
-                Section_(L("profile.committees")) { committeesTable(mine) }
+                PageGroup(L("profile.committees"), count: mine.count) {
+                    Hairlines(mine, id: \.committee, inset: 40) { row in
+                        CommitteeRow(row: row) { store.place = .committee(row.committee) }
+                    }
+                }
             }
             if !senate.children.isEmpty {
-                Section_(L("senates.children")) {
-                    VStack(alignment: .leading, spacing: Theme.Space.m) {
-                        ForEach(senate.children, id: \.name) { ChildBlock(child: $0) }
-                    }
+                PageGroup(L("senates.children"), count: senate.children.count) {
+                    Hairlines(senate.children, id: \.name) { ChildBlock(child: $0) }
                 }
             }
         }
@@ -157,49 +285,26 @@ private struct SenateSections: View {
         }
     }
 
-    // MARK: Your agents
-
-    private func agentsTable(_ agents: [AgentInfo]) -> some View {
-        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Theme.Space.l, verticalSpacing: 8) {
-            GridRow {
-                ColumnHead(L("profile.col.name"))
-                ColumnHead(L("profile.col.runtime"))
-                ColumnHead(L("profile.col.committees"))
-                ColumnHead(L("profile.col.sessions")).gridColumnAlignment(.trailing)
-                ColumnHead(L("profile.col.waiting")).gridColumnAlignment(.trailing)
-            }
-            Divider().gridCellUnsizedAxes(.horizontal)
-            ForEach(agents) { agent in
-                GridRow {
-                    HStack(spacing: 6) {
-                        SenatorName(name: agent.displayName, id: agent.path)
-                        if agent.presiding {
-                            Text(verbatim: L("senates.presiding")).font(Theme.Fonts.meta).foregroundStyle(Theme.primary)
-                        }
-                    }
-                    Text(verbatim: agent.runtime ?? "—").foregroundStyle(Theme.onSurfaceVariant)
-                    Text(verbatim: committees(of: agent).joined(separator: ", ").ifEmpty("—"))
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                        .lineLimit(1)
-                    Text(verbatim: agent.sessions > 0 ? String(agent.sessions) : "—")
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                    Text(verbatim: agent.pending > 0 ? String(agent.pending) : "—")
-                        .monospacedDigit()
-                        .foregroundStyle(agent.pending > 0 ? Theme.attention : Theme.onSurfaceVariant)
-                }
-                .opacity(agent.active ? 1 : 0.55)
-            }
-        }
-    }
-
     private func committees(of agent: AgentInfo) -> [String] {
         Array(Set(senate.committees.filter { $0.agent == agent.path }.map(\.committee))).sorted()
     }
 
+    /// An agent's live session on this Mac, else its last one; with none,
+    /// the Inbox filtered to it.
+    private func open(_ agent: AgentInfo) {
+        let sessions = store.state.groups.flatMap(\.sessions)
+            .filter { $0.mention == agent.mention || Mentions.id($0.mention) == agent.path }
+        if let session = sessions.first(where: \.active) ?? sessions.max(by: { $0.lastActivity < $1.lastActivity }) {
+            store.place = .session(session.sessionId)
+        } else {
+            store.agentFilter = agent.path
+            store.place = .section(.inbox)
+        }
+    }
+
     // MARK: Your committees
 
-    private struct Membership: Identifiable {
+    struct Membership: Identifiable, Equatable {
         let committee: String
         let chair: String?
         let agents: [String]
@@ -209,10 +314,10 @@ private struct SenateSections: View {
 
     /// The committees where you, or an agent of yours, sit or chair.
     private var committees: [Membership] {
-        let lines = senate.committees.filter { store.showInactive || $0.live }
+        let lines = senate.committees.filter { showInactive || $0.live }
         // An agent by the name it goes by, not its path.
         let names = Dictionary(
-            store.state.agents.filter { $0.senate == senate.key }.map { ($0.path, $0.displayName) },
+            agents.map { ($0.path, $0.displayName) },
             uniquingKeysWith: { first, _ in first }
         )
         return Dictionary(grouping: lines, by: \.committee).map { committee, lines in
@@ -225,72 +330,159 @@ private struct SenateSections: View {
         }
         .sorted { $0.committee < $1.committee }
     }
+}
 
-    private func committeesTable(_ rows: [Membership]) -> some View {
-        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Theme.Space.l, verticalSpacing: 8) {
-            GridRow {
-                ColumnHead(L("profile.col.committee"))
-                ColumnHead(L("profile.col.chair"))
-                ColumnHead(L("profile.agents"))
-            }
-            Divider().gridCellUnsizedAxes(.horizontal)
-            ForEach(rows) { row in
-                GridRow {
+/// One of your agents: its runtime, name, committees; its sessions and
+/// what waits on you from it on the right. Opens its session.
+private struct AgentRow: View {
+    let agent: AgentInfo
+    let committees: [String]
+    let open: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: Theme.Space.m) {
+                RuntimeMark(runtime: agent.runtime ?? "", tint: agent.active ? Theme.agent : Theme.onSurfaceVariant,
+                            side: 16)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
-                        StatusDot(online: row.live, size: 6)
-                        Button { store.place = .committee(row.committee) } label: {
-                            Text(verbatim: row.committee).foregroundStyle(Theme.committee)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L("committees.open", row.committee))
-                    }
-                    Group {
-                        if let chair = row.chair {
-                            MentionText(chair).environment(\.mentionCommittee, row.committee)
-                        } else {
-                            Text(verbatim: "—").foregroundStyle(Theme.onSurfaceVariant)
+                        Text(verbatim: agent.displayName)
+                            .font(Theme.Fonts.text.weight(.medium))
+                            .foregroundStyle(Theme.onSurface)
+                            .lineLimit(1)
+                        if agent.presiding {
+                            Image(systemName: "crown.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.speaker)
+                                .help(L("senates.presiding"))
+                                .accessibilityLabel(L("senates.presiding"))
                         }
                     }
-                    Text(verbatim: row.agents.joined(separator: ", "))
+                    Text(verbatim: subtitle)
+                        .font(Theme.Fonts.meta)
                         .foregroundStyle(Theme.onSurfaceVariant)
                         .lineLimit(1)
                 }
+                Spacer(minLength: Theme.Space.m)
+                if agent.pending > 0 {
+                    Metric(symbol: "hand.raised.fill", value: agent.pending, tint: Theme.attention)
+                        .help(L("profile.col.waiting"))
+                        .accessibilityLabel("\(L("profile.col.waiting")) \(agent.pending)")
+                }
+                Metric(symbol: "rectangle.stack", value: agent.sessions, tint: Theme.onSurfaceVariant)
+                    .help(L("profile.col.sessions"))
+                    .accessibilityLabel("\(L("profile.col.sessions")) \(agent.sessions)")
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .opacity(hovered ? 1 : 0.5)
+            }
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.vertical, 7)
+            .background(hovered ? Theme.containerHigh : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .opacity(agent.active ? 1 : 0.55)
+        .help(agent.mention)
+        .contextMenu {
+            Button(L("mention.copy", agent.mention)) { Mentions.copyText(agent.mention) }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var subtitle: String {
+        [agent.runtime, committees.isEmpty ? nil : committees.joined(separator: ", ")]
+            .compactMap { $0 }
+            .joined(separator: " · ")
+            .ifEmpty("—")
+    }
+}
+
+/// A count with its symbol, right-aligned in a row.
+private struct Metric: View {
+    let symbol: String
+    let value: UInt32
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).font(.system(size: 10))
+            Text(verbatim: "\(value)").monospacedDigit()
+        }
+        .font(Theme.Fonts.meta.weight(.medium))
+        .foregroundStyle(tint)
+        .frame(minWidth: 34, alignment: .trailing)
+    }
+}
+
+/// A committee you or your agents sit on: live or not, its chair, your
+/// agents there. Opens the committee.
+private struct CommitteeRow: View {
+    let row: SenateSections.Membership
+    let open: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: Theme.Space.m) {
+                Image(systemName: "person.3.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(row.live ? Theme.committee : Theme.onSurfaceVariant)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        StatusDot(online: row.live, size: 7)
+                            .overlay { Circle().stroke(Theme.surface, lineWidth: 1.5) }
+                            .offset(x: 2, y: 2)
+                    }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: row.committee)
+                        .font(Theme.Fonts.text.weight(.medium))
+                        .foregroundStyle(Theme.committee)
+                        .lineLimit(1)
+                    Text(verbatim: chair)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: Theme.Space.m)
+                Text(verbatim: row.agents.joined(separator: ", "))
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .opacity(hovered ? 1 : 0.5)
+            }
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.vertical, 7)
+            .background(hovered ? Theme.containerHigh : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(L("committees.open", row.committee))
+        .contextMenu {
+            Button(L("committees.open", row.committee), action: open)
+            if let chair = row.chair {
+                Button(L("mention.copy", chair)) { Mentions.copyText(chair) }
             }
         }
-    }
-}
-
-/// A section of the profile: a heading, then its content.
-private struct Section_<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: Content
-
-    init(_ title: String, @ViewBuilder content: () -> Content) {
-        self.title = title
-        self.content = content()
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            Text(verbatim: title)
-                .font(Theme.Fonts.heading)
-                .foregroundStyle(Theme.onSurface)
-                .accessibilityAddTraits(.isHeader)
-            content
-        }
-    }
-}
-
-/// A table's column heading.
-private struct ColumnHead: View {
-    let title: String
-    init(_ title: String) { self.title = title }
-
-    var body: some View {
-        Text(verbatim: title)
-            .font(Theme.Fonts.meta)
-            .foregroundStyle(Theme.onSurfaceVariant)
-            .textCase(nil)
+    private var chair: String {
+        guard let chair = row.chair else { return L("senates.no_chair") }
+        return L("committees.subtitle_chair", Mentions.shared.plain(chair, committee: row.committee))
     }
 }
 
@@ -326,6 +518,8 @@ private struct ChildBlock: View {
                 .padding(.leading, 14)
             }
         }
+        .padding(.horizontal, Theme.Space.s)
+        .padding(.vertical, Theme.Space.s)
     }
 }
 

@@ -1,32 +1,15 @@
 import SwiftUI
 import SenateCore
 
-/// `chair ● ledger`, or that the committee has none.
-private struct ChairLine: View {
-    let committee: RosterCommittee
-    var copyable = true
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(verbatim: L("committees.chair"))
-                .foregroundStyle(Theme.onSurfaceVariant)
-            if let id = committee.chairId {
-                ChairName(name: committee.chairDisplayName, id: id, live: committee.chairLive,
-                          committee: committee.committee, copyable: copyable)
-            } else {
-                Text(verbatim: L("senates.no_chair")).foregroundStyle(Theme.onSurfaceVariant)
-            }
-        }
-    }
-}
-
-/// One committee: its chair, what waits on you there (including terminal
-/// prompts & Codex approvals), its sessions on this machine, its threads
-/// (moved out of the sidebar, with quick Archive/Close actions), and its members.
-/// The page of no committee lists the sessions on none.
+/// One committee: its name and chair in the window's title bar, what waits
+/// on you there (including terminal prompts & Codex approvals), its sessions
+/// on this machine, its threads (with quick Archive/Close actions), and its
+/// members, as full-width groups of hairline-divided rows. The toolbar starts
+/// a session here. The page of no committee lists the sessions on none.
 struct CommitteePage: View {
     @Bindable var store: CoreStore
     let name: String
+    @State private var spawn: SpawnTarget?
 
     var body: some View {
         let roster = store.roster.first { $0.committee == name }
@@ -43,127 +26,305 @@ struct CommitteePage: View {
         let waiting = store.waitingByCommittee.first { $0.committee == name }?.items ?? []
         let committeeThreads = committeeName.map { store.threads.threads($0) } ?? []
         let working = store.agentThreads.filter { $0.committee == name }
+        let title = name.isEmpty ? L("sidebar.no_committee") : name
+        let subtitle = roster.map(Self.subtitle)
 
-        ReadingColumn(spacing: Theme.Space.xs) {
-            PageHeading(text: name.isEmpty ? L("sidebar.no_committee") : name)
-            if let roster {
-                HStack(spacing: Theme.Space.m) {
-                    ChairLine(committee: roster)
-                    Text(verbatim: L("committees.active", Int64(roster.activeMembers)))
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                }
-                .font(Theme.Fonts.row)
-                .padding(.leading, Theme.Space.xs)
-            }
-            Color.clear.frame(height: Theme.Space.m)
-
-            if !prompts.isEmpty || !approvals.isEmpty || !waiting.isEmpty {
-                SectionHeader(L("sidebar.waiting"))
-                ForEach(prompts, id: \.sessionId) { session in
-                    TerminalPromptCard(store: store, session: session)
-                }
-                ForEach(approvals) { approval in
-                    ApprovalCard(store: store, approval: approval)
-                }
-                ForEach(waiting) { item in
-                    WaitingRow(store: store, item: item)
-                        .contextMenu {
-                            if case let .thread(t) = item.kind {
-                                InboxThreadContextMenu(store: store, thread: t)
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.xl) {
+                if !prompts.isEmpty || !approvals.isEmpty || !waiting.isEmpty {
+                    PageGroup(L("sidebar.waiting"), count: prompts.count + approvals.count + waiting.count,
+                              tint: Theme.attention) {
+                        VStack(alignment: .leading, spacing: Theme.Space.s) {
+                            ForEach(prompts, id: \.sessionId) { session in
+                                TerminalPromptCard(store: store, session: session)
+                            }
+                            ForEach(approvals) { approval in
+                                ApprovalCard(store: store, approval: approval)
                             }
                         }
-                }
-            }
-
-            if !sessions.isEmpty {
-                HStack(alignment: .bottom) {
-                    SectionHeader(L("committees.sessions"))
-                    Spacer(minLength: Theme.Space.m)
-                    InactiveNote(store: store, hidden: (group?.sessions.count ?? 0) - sessions.count)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(sessions) { session in
-                        SessionLink(store: store, session: session, committee: committeeName)
-                    }
-                }
-            }
-
-            if let committeeName, !committeeThreads.isEmpty {
-                HStack(alignment: .bottom) {
-                    SectionHeader(L("threads.title"))
-                    Spacer(minLength: Theme.Space.m)
-                    if committeeThreads.count > ThreadsModel.shown || store.threads.more.contains(committeeName) {
-                        Button(L("sidebar.threads_all")) {
-                            store.place = .threads(committeeName)
+                        Hairlines(waiting, id: \.id) { item in
+                            WaitingRow(store: store, item: item)
+                                .contextMenu {
+                                    if case let .thread(t) = item.kind {
+                                        InboxThreadContextMenu(store: store, thread: t)
+                                    }
+                                }
                         }
-                        .buttonStyle(.plain)
-                        .font(Theme.Fonts.row)
-                        .foregroundStyle(Theme.primary)
                     }
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(committeeThreads.prefix(ThreadsModel.shown), id: \.root) { thread in
-                        CommitteeThreadRow(store: store, thread: thread)
-                    }
-                }
-            } else if !working.isEmpty {
-                SectionHeader(L("committees.threads"))
-                ForEach(working) { thread in
-                    WaitingRow(store: store, item: Waiting(kind: .thread(thread)))
-                        .contextMenu {
-                            InboxThreadContextMenu(store: store, thread: thread)
+
+                if !sessions.isEmpty {
+                    PageGroup(L("committees.sessions"), count: sessions.count) {
+                        Hairlines(sessions, id: \.sessionId, inset: 36) { session in
+                            SessionLink(store: store, session: session, committee: committeeName)
                         }
+                    } accessory: {
+                        InactiveNote(store: store, hidden: (group?.sessions.count ?? 0) - sessions.count)
+                    }
+                }
+
+                if let committeeName, !committeeThreads.isEmpty {
+                    PageGroup(L("threads.title"), count: committeeThreads.count) {
+                        Hairlines(Array(committeeThreads.prefix(ThreadsModel.shown)), id: \.root, inset: 36) { thread in
+                            CommitteeThreadRow(store: store, thread: thread)
+                        }
+                    } accessory: {
+                        if committeeThreads.count > ThreadsModel.shown || store.threads.more.contains(committeeName) {
+                            Button(L("sidebar.threads_all")) {
+                                store.place = .threads(committeeName)
+                            }
+                            .buttonStyle(.plain)
+                            .font(Theme.Fonts.row)
+                            .foregroundStyle(Theme.primary)
+                        }
+                    }
+                } else if !working.isEmpty {
+                    PageGroup(L("committees.threads"), count: working.count) {
+                        Hairlines(working, id: \.id) { thread in
+                            WaitingRow(store: store, item: Waiting(kind: .thread(thread)))
+                                .contextMenu {
+                                    InboxThreadContextMenu(store: store, thread: thread)
+                                }
+                        }
+                    }
+                }
+
+                if let roster {
+                    let members = roster.members
+                        .filter { store.showInactive || $0.active }
+                        .sorted { a, b in
+                            // The chair first, then by name.
+                            let chairA = a.senatorId == roster.chairId, chairB = b.senatorId == roster.chairId
+                            return chairA != chairB ? chairA : a.displayName < b.displayName
+                        }
+                    PageGroup(L("committees.members"), count: members.count) {
+                        Hairlines(members, id: \.senatorId, inset: 31) { member in
+                            MemberRow(
+                                member: member,
+                                session: member.sessionId.flatMap { store.session($0) },
+                                chair: member.senatorId == roster.chairId,
+                                secretarySessionID: store.secretarySession?.sessionId
+                            ) { id in
+                                store.place = .session(id)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                        if members.isEmpty {
+                            QuietLine(L("committees.no_members"))
+                        }
+                    } accessory: {
+                        InactiveNote(store: store, hidden: roster.members.count - members.count)
+                    }
+                }
+
+                if roster == nil && sessions.isEmpty && waiting.isEmpty && committeeThreads.isEmpty
+                    && working.isEmpty && prompts.isEmpty && approvals.isEmpty {
+                    QuietLine(L("sidebar.no_sessions"))
                 }
             }
-
-            if let roster {
-                let members = roster.members
-                    .filter { store.showInactive || $0.active }
-                    .sorted { a, b in
-                        // The chair first, then by name.
-                        let chairA = a.senatorId == roster.chairId, chairB = b.senatorId == roster.chairId
-                        return chairA != chairB ? chairA : a.displayName < b.displayName
+            .padding(.horizontal, PageLayout.margin)
+            .padding(.top, Theme.Space.m)
+            .padding(.bottom, Theme.Space.xxl)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .environment(\.mentionCommittee, committeeName)
+        .navigationTitle(title)
+        .navigationSubtitle(subtitle ?? "")
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                TitleBlock(title: title, subtitle: subtitle)
+            }
+            .sharedBackgroundVisibility(.hidden)
+            ToolbarSpacer(.flexible)
+            if let committeeName {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { spawn = SpawnTarget(committee: committeeName) } label: {
+                        Label(L("sidebar.new_session_menu"), systemImage: "plus")
                     }
-                HStack(alignment: .bottom) {
-                    SectionHeader(L("committees.members"))
-                    Spacer(minLength: Theme.Space.m)
-                    InactiveNote(store: store, hidden: roster.members.count - members.count)
+                    .help(L("sidebar.new_session", committeeName))
+                    .disabled(!store.state.online)
+                    .accessibilityIdentifier("committee-spawn")
                 }
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(members) { member in
-                        if member.senatorId != members.first?.senatorId {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button(L("sidebar.new_session_menu")) { spawn = SpawnTarget(committee: committeeName) }
+                            .disabled(!store.state.online)
+                        Button(L("sidebar.threads_all")) { store.place = .threads(committeeName) }
+                        Divider()
+                        Toggle(L("roster.show_inactive"), isOn: $store.showInactive)
+                        if let chair = roster?.chairId {
                             Divider()
-                                .padding(.horizontal, Theme.Space.xs)
+                            Button(L("mention.copy", "[senator::\(chair)]")) {
+                                Mentions.copyText("[senator::\(chair)]")
+                            }
                         }
-                        MemberRow(
-                            member: member,
-                            session: member.sessionId.flatMap { store.session($0) },
-                            chair: member.senatorId == roster.chairId,
-                            secretarySessionID: store.secretarySession?.sessionId
-                        ) { id in
-                            store.place = .session(id)
-                        }
+                    } label: {
+                        Label(L("committees.menu"), systemImage: "ellipsis")
                     }
-                    if members.isEmpty {
-                        Text(verbatim: L("committees.no_members"))
-                            .font(Theme.Fonts.meta)
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                            .padding(.horizontal, Theme.Space.xs)
-                    }
+                    .menuIndicator(.hidden)
+                    .help(L("committees.menu"))
+                    .accessibilityIdentifier("committee-menu")
                 }
             }
         }
-        .environment(\.mentionCommittee, committeeName)
+        .sheet(item: $spawn) { target in
+            SpawnSessionSheet(store: store, target: target)
+        }
         .task(id: name) {
             if let committeeName, store.state.online {
                 await store.threads.loadIfNeeded(committeeName)
             }
         }
     }
+
+    /// `Chair: ledger · 2 active`, under the committee's name in the title bar.
+    static func subtitle(_ roster: RosterCommittee) -> String {
+        let chair = roster.chairId.map { id in
+            L("committees.subtitle_chair", roster.chairDisplayName ?? Mentions.shared.plain(
+                "[senator::\(id)]", committee: roster.committee))
+        } ?? L("senates.no_chair")
+        return "\(chair) · \(L("committees.active", Int64(roster.activeMembers)))"
+    }
+}
+
+/// The page's name and what it is, where the title bar puts a window's
+/// title: the window's own title item is removed for the app's pages.
+struct TitleBlock: View {
+    let title: String
+    var subtitle: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(verbatim: title)
+                .font(.headline)
+                .lineLimit(1)
+            if let subtitle, !subtitle.isEmpty {
+                Text(verbatim: subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, Theme.Space.xs)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A full-width page's side margin.
+enum PageLayout {
+    static let margin: CGFloat = 20
+}
+
+/// A titled group of a full-width page: a quiet heading with its count and
+/// an accessory on the right, then its rows.
+struct PageGroup<Content: View, Accessory: View>: View {
+    let title: String
+    var count: Int?
+    var tint: Color = Theme.onSurfaceVariant
+    @ViewBuilder let content: Content
+    @ViewBuilder let accessory: Accessory
+
+    init(_ title: String, count: Int? = nil, tint: Color = Theme.onSurfaceVariant,
+         @ViewBuilder content: () -> Content, @ViewBuilder accessory: () -> Accessory) {
+        self.title = title
+        self.count = count
+        self.tint = tint
+        self.content = content()
+        self.accessory = accessory()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: title)
+                    .font(Theme.Fonts.label)
+                    .foregroundStyle(tint)
+                    .accessibilityAddTraits(.isHeader)
+                if let count, count > 0 {
+                    Text(verbatim: "\(count)")
+                        .font(Theme.Fonts.meta)
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.onSurfaceVariant.opacity(0.8))
+                }
+                Spacer(minLength: Theme.Space.m)
+                accessory
+            }
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.bottom, 2)
+            .overlay(alignment: .bottom) { Hairline() }
+            content
+        }
+    }
+}
+
+extension PageGroup where Accessory == EmptyView {
+    init(_ title: String, count: Int? = nil, tint: Color = Theme.onSurfaceVariant,
+         @ViewBuilder content: () -> Content) {
+        self.init(title, count: count, tint: tint, content: content) { EmptyView() }
+    }
+}
+
+/// Rows one under another, a hairline between each, inset to where the
+/// rows' text starts.
+struct Hairlines<Data: RandomAccessCollection, ID: Hashable, Row: View>: View {
+    let data: Data
+    let id: KeyPath<Data.Element, ID>
+    var inset: CGFloat
+    @ViewBuilder let row: (Data.Element) -> Row
+
+    init(_ data: Data, id: KeyPath<Data.Element, ID>, inset: CGFloat = Theme.Space.s,
+         @ViewBuilder row: @escaping (Data.Element) -> Row) {
+        self.data = data
+        self.id = id
+        self.inset = inset
+        self.row = row
+    }
+
+    var body: some View {
+        let first = data.first?[keyPath: id]
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(data, id: id) { element in
+                row(element)
+                    .overlay(alignment: .top) {
+                        if element[keyPath: id] != first {
+                            Hairline().padding(.leading, inset)
+                        }
+                    }
+            }
+        }
+    }
+}
+
+/// The thinnest line the screen draws, in the separator colour.
+struct Hairline: View {
+    @Environment(\.displayScale) private var scale
+
+    var body: some View {
+        Rectangle()
+            .fill(Theme.outline)
+            .frame(height: 1 / max(scale, 1))
+            .accessibilityHidden(true)
+    }
+}
+
+/// One quiet line where a group has nothing.
+private struct QuietLine: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(Theme.Fonts.meta)
+            .foregroundStyle(Theme.onSurfaceVariant)
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.vertical, Theme.Space.xs)
+    }
 }
 
 /// A session on the committee's page: its status, short name, title and age;
-/// it opens the session.
+/// it opens the session. Right-click: its view modes' actions, Stop/Resume,
+/// copy its name.
 private struct SessionLink: View {
     let store: CoreStore
     let session: SessionLine
@@ -183,27 +344,49 @@ private struct SessionLink: View {
                 Text(verbatim: shownName)
                     .font(Theme.Fonts.text.weight(.medium))
                     .foregroundStyle(Theme.onSurface)
+                    .lineLimit(1)
                 if let title = session.title {
                     Text(verbatim: title)
                         .font(Theme.Fonts.row)
                         .foregroundStyle(Theme.onSurfaceVariant)
                         .lineLimit(1)
+                        .layoutPriority(-1)
                 }
                 Spacer(minLength: Theme.Space.s)
+                if let branch = session.branch, !branch.isEmpty {
+                    Label(branch, systemImage: "arrow.triangle.branch")
+                        .labelStyle(.titleAndIcon)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .lineLimit(1)
+                        .layoutPriority(-2)
+                }
                 Text(verbatim: session.statusLabel)
                     .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .foregroundStyle(session.status == .needsYou ? Theme.attention : Theme.onSurfaceVariant)
+                    .lineLimit(1)
                 Ago(date: session.lastActivity)
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.onSurfaceVariant)
+                    .frame(minWidth: 28, alignment: .trailing)
             }
-            .padding(.horizontal, Theme.Space.m)
-            .padding(.vertical, 9)
-            .background(hovered ? Theme.container : .clear, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
-            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.vertical, 8)
+            .background(hovered ? Theme.containerHigh : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+        .help(session.dir)
+        .contextMenu {
+            Button(L("approvals.open_session")) { store.place = .session(session.sessionId) }
+            if let h = session.hosted {
+                Divider()
+                SessionActions(store: store, hosted: h, style: .menu)
+            }
+            Divider()
+            CopySenator(label: session.hosted?.label, mention: session.mention)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(shownName)

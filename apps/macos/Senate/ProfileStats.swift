@@ -1,24 +1,32 @@
-import Charts
 import SenateCore
 import SwiftUI
 
-/// The person's activity on this Mac, under "This Senate" on the profile:
-/// a heatmap of days, the range's headline numbers, the hours of the day
-/// they work, the committees and repos they spend it on, their streaks.
+/// The person's activity on this Mac, on the profile: the range's headline
+/// numbers, a year of days (with the streak), the hours of the day they
+/// work, the committees and repos they spend it on.
+///
+/// Cheap to keep on screen: it reads nothing observable from the store in
+/// its body (the core's state ticks pass it by); the year's cells are worked
+/// out once per report, not per frame; the heatmap and the hours are each
+/// one `Canvas`, and hovering redraws only the one hovered.
 struct ProfileStats: View {
     let store: CoreStore
     @AppStorage("profile.statsRange") private var range = StatsRange.month
     @State private var year: StatsReport?
+    @State private var cells: [Heatmap.Cell] = []
     @State private var report: StatsReport?
     @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.l) {
-            HStack {
+            HStack(alignment: .center, spacing: Theme.Space.s) {
                 Text(verbatim: L("stats.title"))
-                    .font(Theme.Fonts.heading)
+                    .font(.system(size: 17, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
-                Spacer()
+                if let year, year.currentStreak > 0 {
+                    StreakPill(current: year.currentStreak, longest: year.longestStreak)
+                }
+                Spacer(minLength: Theme.Space.m)
                 Picker(L("stats.range"), selection: $range) {
                     ForEach(StatsRange.allCases) { Text(verbatim: $0.title).tag($0) }
                 }
@@ -32,20 +40,19 @@ struct ProfileStats: View {
                 if year.indexing || report.indexing {
                     Indexing(report: year.indexing ? year : report)
                 }
-                Heatmap(days: year.days, through: Date())
-                Text(verbatim: L("stats.streaks", Int64(year.currentStreak), Int64(year.longestStreak)))
-                    .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                Headline(days: report.days)
+                Panel(title: L("stats.heatmap"),
+                      note: L("stats.streaks", Int64(year.currentStreak), Int64(year.longestStreak))) {
+                    Heatmap(cells: cells)
+                }
                 if report.days.allSatisfy({ $0.activeSecs == 0 && $0.prompts == 0 && $0.messages == 0 }) {
-                    Text(verbatim: L("stats.empty")).foregroundStyle(Theme.onSurfaceVariant)
+                    Text(verbatim: L("stats.empty"))
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .padding(.horizontal, Theme.Space.s)
                 } else {
-                    Headline(days: report.days)
-                    Hours(hours: report.hours)
-                    HStack(alignment: .top, spacing: Theme.Space.xl) {
-                        Ranked(title: L("stats.top_committees"), ranks: report.topCommittees)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Ranked(title: L("stats.top_repos"), ranks: report.topRepos)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .top, spacing: Theme.Space.m) { lower(report) }
+                        VStack(alignment: .leading, spacing: Theme.Space.m) { lower(report) }
                     }
                 }
                 ForEach(report.notes, id: \.self) { note in
@@ -60,27 +67,46 @@ struct ProfileStats: View {
         .task(id: range) { await load() }
     }
 
+    @ViewBuilder private func lower(_ report: StatsReport) -> some View {
+        Panel(title: L("stats.hours")) { Hours(hours: report.hours) }
+            .frame(minWidth: 300, maxWidth: .infinity)
+        Panel(title: L("stats.top_committees")) {
+            Ranked(ranks: report.topCommittees, tint: Theme.committee) { store.place = .committee($0) }
+        }
+        .frame(minWidth: 220, maxWidth: .infinity)
+        Panel(title: L("stats.top_repos")) { Ranked(ranks: report.topRepos, tint: Theme.primary) }
+            .frame(minWidth: 220, maxWidth: .infinity)
+    }
+
+    /// The year once (the heatmap and streaks), the range for the rest;
+    /// while the history is still being read, both again every few seconds,
+    /// what is shown kept until the new numbers replace it.
     private func load() async {
         guard let core = store.core else { return }
         let tz = TimeZone.current.identifier
-        let today = Date()
-        do {
-            // The year once (the heatmap and streaks), the range for the rest.
-            if year == nil {
-                year = try await core.stats(from: StatsRange.day(today, minus: 364), to: StatsRange.day(today), tz: tz)
+        while !Task.isCancelled {
+            let today = Date()
+            do {
+                if year == nil || year?.indexing == true {
+                    let next = try await core.stats(
+                        from: StatsRange.day(today, minus: 364), to: StatsRange.day(today), tz: tz)
+                    if next != year {
+                        cells = Heatmap.cells(next.days, through: today)
+                        year = next
+                    }
+                }
+                let next = range == .year
+                    ? year
+                    : try await core.stats(
+                        from: StatsRange.day(today, minus: range.days - 1), to: StatsRange.day(today), tz: tz)
+                if next != report { report = next }
+                error = nil
+            } catch {
+                self.error = describe(error)
+                return
             }
-            report = range == .year
-                ? year
-                : try await core.stats(from: StatsRange.day(today, minus: range.days - 1), to: StatsRange.day(today), tz: tz)
-            error = nil
-        } catch {
-            self.error = describe(error)
-        }
-        // Still reading the history: read again in a moment.
-        if year?.indexing == true || report?.indexing == true {
+            guard year?.indexing == true || report?.indexing == true else { return }
             try? await Task.sleep(for: .seconds(3))
-            year = nil
-            if !Task.isCancelled { await load() }
         }
     }
 }
@@ -99,33 +125,121 @@ enum StatsRange: String, CaseIterable, Identifiable {
     }
 }
 
-/// Five numbers for the range, and the streaks.
+// MARK: - Surfaces
+
+/// A quiet raised surface of the stats: a title (and a note), then its
+/// content.
+private struct Panel<Content: View>: View {
+    let title: String
+    var note: String?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(verbatim: title)
+                    .font(Theme.Fonts.label)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: Theme.Space.s)
+                if let note {
+                    Text(verbatim: note)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+            }
+            content
+        }
+        .padding(Theme.Space.l)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(Theme.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Theme.outline.opacity(0.5), lineWidth: 0.5)
+        }
+    }
+}
+
+/// The current streak, the longest in its tooltip.
+private struct StreakPill: View {
+    let current: UInt32
+    let longest: UInt32
+
+    var body: some View {
+        Label(L("stats.streak_pill", Int64(current)), systemImage: "flame.fill")
+            .font(Theme.Fonts.chip)
+            .foregroundStyle(Theme.attention)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Theme.attentionContainer, in: Capsule())
+            .help(L("stats.streaks", Int64(current), Int64(longest)))
+    }
+}
+
+// MARK: - Headline numbers
+
+/// Five numbers for the range, each a tile.
 struct Headline: View {
     let days: [StatsDay]
 
     var body: some View {
         let sum = { (k: KeyPath<StatsDay, UInt64>) in days.reduce(0) { $0 + $1[keyPath: k] } }
-        let numbers: [(String, String)] = [
-            (Self.duration(sum(\.activeSecs)), L("stats.active")),
-            (String(sum(\.sessions)), L("stats.sessions")),
-            (String(sum(\.prompts)), L("stats.prompts")),
-            (String(sum(\.toolCalls)), L("stats.tool_calls")),
-            (String(sum(\.messages)), L("stats.messages")),
+        let tiles: [(symbol: String, value: String, label: String)] = [
+            ("clock.fill", Self.duration(sum(\.activeSecs)), L("stats.active")),
+            ("rectangle.stack.fill", String(sum(\.sessions)), L("stats.sessions")),
+            ("text.bubble.fill", String(sum(\.prompts)), L("stats.prompts")),
+            ("hammer.fill", String(sum(\.toolCalls)), L("stats.tool_calls")),
+            ("bubble.left.and.bubble.right.fill", String(sum(\.messages)), L("stats.messages")),
         ]
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading,
-                  spacing: Theme.Space.m) {
-            ForEach(numbers, id: \.1) { value, label in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: value)
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                    Text(verbatim: label)
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(Theme.onSurfaceVariant)
+        // One strip of five when it fits; else a grid of them.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                ForEach(Array(tiles.enumerated()), id: \.offset) { i, tile in
+                    if i > 0 {
+                        Rectangle()
+                            .fill(Theme.outline)
+                            .frame(width: 0.5, height: 36)
+                            .padding(.horizontal, Theme.Space.m)
+                    }
+                    Self.tile(symbol: tile.symbol, value: tile.value, label: tile.label)
                 }
-                .accessibilityElement(children: .combine)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: Theme.Space.l, alignment: .leading)],
+                      alignment: .leading, spacing: Theme.Space.m) {
+                ForEach(tiles, id: \.label) { tile in
+                    Self.tile(symbol: tile.symbol, value: tile.value, label: tile.label)
+                }
             }
         }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.vertical, Theme.Space.m + 2)
+        .background(Theme.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Theme.outline.opacity(0.5), lineWidth: 0.5)
+        }
+    }
+
+    /// A number large, what it counts above it with its symbol.
+    private static func tile(symbol: String, value: String, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label {
+                Text(verbatim: label)
+            } icon: {
+                Image(systemName: symbol).foregroundStyle(Theme.primary)
+            }
+            .font(Theme.Fonts.meta)
+            .foregroundStyle(Theme.onSurfaceVariant)
+            .lineLimit(1)
+            Text(verbatim: value)
+                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .contentTransition(.numericText())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     static func duration(_ secs: UInt64) -> String {
@@ -134,39 +248,127 @@ struct Headline: View {
     }
 }
 
+// MARK: - Heatmap
+
 /// A day a square, a week a column (Monday at the top), darker the longer
-/// the person was active; a year, or half of one when narrow.
+/// the person was active; a year, or half of one when narrow. One `Canvas`:
+/// the months over the columns, the weekdays beside the rows; the hovered
+/// day outlined, with its date, active time and sessions.
 struct Heatmap: View {
-    let days: [StatsDay]
-    /// The last day shown.
-    let through: Date
+    /// The year's days, worked out once per report (`cells(_:through:)`).
+    let cells: [Cell]
+    @State private var width: CGFloat = 0
+    @State private var hovered: Int?
+
+    private static let gap: CGFloat = 3
+    private static let gutter: CGFloat = 28
+    private static let monthRow: CGFloat = 16
+
+    /// Where each day sits, for the width given.
+    private struct Geometry {
+        let weeks: Int
+        let firstWeek: Int
+        let side: CGFloat
+
+        init(width: CGFloat, lastWeek: Int) {
+            weeks = width > 0 && width < 520 ? 26 : 53
+            firstWeek = lastWeek - weeks + 1
+            let fit = (width - Heatmap.gutter + Heatmap.gap) / CGFloat(weeks) - Heatmap.gap
+            side = min(18, max(7, fit.isFinite ? fit : 11))
+        }
+
+        var height: CGFloat { Heatmap.monthRow + 7 * (side + Heatmap.gap) - Heatmap.gap }
+
+        func rect(week: Int, weekday: Int) -> CGRect {
+            CGRect(x: Heatmap.gutter + CGFloat(week - firstWeek) * (side + Heatmap.gap),
+                   y: Heatmap.monthRow + CGFloat(weekday) * (side + Heatmap.gap),
+                   width: side, height: side)
+        }
+    }
 
     var body: some View {
-        let cells = Self.cells(days, through: through)
-        let top = cells.map(\.secs).max() ?? 0
-        ViewThatFits(in: .horizontal) {
-            grid(cells, top: top, weeks: 53)
-            grid(cells, top: top, weeks: 26)
+        let geometry = Geometry(width: width, lastWeek: cells.last?.week ?? 0)
+        let top = cells.lazy.map(\.secs).max() ?? 0
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            Canvas { context, size in draw(&context, geometry, top: top, width: size.width) }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: geometry.height)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                .onContinuousHover { phase in
+                    switch phase {
+                    case let .active(point): hovered = index(at: point, geometry)
+                    case .ended: hovered = nil
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if let hovered, cells.indices.contains(hovered) {
+                        let cell = cells[hovered]
+                        let rect = geometry.rect(week: cell.week, weekday: cell.weekday)
+                        Tip(text: Self.tip(cell))
+                            .fixedSize()
+                            .position(x: min(max(rect.midX, 90), max(width - 90, 90)), y: rect.minY - 14)
+                            .allowsHitTesting(false)
+                    }
+                }
+            HStack(spacing: 4) {
+                Spacer()
+                Text(verbatim: L("stats.less"))
+                ForEach([0, 0.3, 0.5, 0.75, 1.0], id: \.self) { level in
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(level == 0 ? Theme.containerHigh : Theme.primary.opacity(level))
+                        .frame(width: 10, height: 10)
+                }
+                Text(verbatim: L("stats.more"))
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(Theme.onSurfaceVariant)
+            .accessibilityHidden(true)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(L("stats.heatmap"))
-        .accessibilityValue(summary(cells))
+        .accessibilityValue(summary)
     }
 
-    private func grid(_ cells: [Cell], top: UInt64, weeks: Int) -> some View {
-        let last = cells.last?.week ?? 0
-        let shown = cells.filter { $0.week > last - weeks }
-        let side: CGFloat = 11, gap: CGFloat = 3
-        return Canvas { context, _ in
-            for cell in shown {
-                let x = CGFloat(cell.week - (last - weeks + 1)) * (side + gap)
-                let y = CGFloat(cell.weekday) * (side + gap)
-                let rect = CGRect(x: x, y: y, width: side, height: side)
-                let color = cell.secs == 0 ? Theme.containerHigh : Theme.primary.opacity(Self.level(cell.secs, top))
-                context.fill(Path(roundedRect: rect, cornerRadius: 2.5), with: .color(color))
+    private func draw(_ context: inout GraphicsContext, _ g: Geometry, top: UInt64, width: CGFloat) {
+        func label(_ s: String) -> Text {
+            Text(verbatim: s).font(.system(size: 10)).foregroundStyle(Theme.onSurfaceVariant)
+        }
+        // The weekdays: Monday, Wednesday, Friday.
+        let weekdays = Calendar.current.shortWeekdaySymbols
+        for (row, symbol) in [(0, 1), (2, 3), (4, 5)] where weekdays.indices.contains(symbol) {
+            let y = Self.monthRow + CGFloat(row) * (g.side + Self.gap) + g.side / 2
+            context.draw(label(weekdays[symbol]), at: CGPoint(x: 0, y: y), anchor: .leading)
+        }
+        let months = Calendar.current.shortMonthSymbols
+        var lastLabelX = -CGFloat.infinity
+        let hover = hovered.flatMap { cells.indices.contains($0) ? cells[$0].id : nil }
+        for cell in cells where cell.week >= g.firstWeek {
+            let rect = g.rect(week: cell.week, weekday: cell.weekday)
+            // A month's name over the column of its first Monday, when
+            // there is room for it.
+            if cell.weekday == 0, cell.dayOfMonth <= 7, rect.minX - lastLabelX > 26, rect.minX + 24 <= width,
+               months.indices.contains(cell.month - 1) {
+                context.draw(label(months[cell.month - 1]), at: CGPoint(x: rect.minX, y: 0), anchor: .topLeading)
+                lastLabelX = rect.minX
+            }
+            let color = cell.secs == 0 ? Theme.containerHigh : Theme.primary.opacity(Self.level(cell.secs, top))
+            let path = Path(roundedRect: rect, cornerRadius: max(2, g.side * 0.22), style: .continuous)
+            context.fill(path, with: .color(color))
+            if cell.id == hover {
+                context.stroke(path.strokedPath(.init(lineWidth: 1.5)), with: .color(Theme.onSurface))
             }
         }
-        .frame(width: CGFloat(weeks) * (side + gap) - gap, height: 7 * (side + gap) - gap)
+    }
+
+    /// The day under the pointer.
+    private func index(at point: CGPoint, _ g: Geometry) -> Int? {
+        let step = g.side + Self.gap
+        let x = point.x - Self.gutter, y = point.y - Self.monthRow
+        guard x >= 0, y >= 0, let first = cells.first else { return nil }
+        let column = Int(x / step), row = Int(y / step)
+        guard row < 7, x - CGFloat(column) * step <= g.side, y - CGFloat(row) * step <= g.side else { return nil }
+        let offset = (g.firstWeek + column) * 7 + row - (first.week * 7 + first.weekday)
+        return cells.indices.contains(offset) ? offset : nil
     }
 
     /// Four steps of colour, by how the day compares with the busiest.
@@ -176,11 +378,16 @@ struct Heatmap: View {
         return r > 0.75 ? 1 : r > 0.5 ? 0.75 : r > 0.25 ? 0.5 : 0.3
     }
 
-    struct Cell: Identifiable {
+    struct Cell: Identifiable, Equatable {
         let id: String
         let week: Int
         let weekday: Int
         let secs: UInt64
+        var sessions: UInt64 = 0
+
+        /// 1–12, from the date.
+        var month: Int { Int(id.dropFirst(5).prefix(2)) ?? 0 }
+        var dayOfMonth: Int { Int(id.suffix(2)) ?? 0 }
     }
 
     /// Every day of the year through `through`, those without activity
@@ -191,20 +398,43 @@ struct Heatmap: View {
         let end = cal.startOfDay(for: through)
         guard let first = cal.date(byAdding: .day, value: -364, to: end),
               let start = cal.dateInterval(of: .weekOfYear, for: first)?.start else { return [] }
-        let secs = Dictionary(days.map { ($0.date, $0.activeSecs) }, uniquingKeysWith: +)
+        var byDay: [String: (secs: UInt64, sessions: UInt64)] = [:]
+        for d in days {
+            let old = byDay[d.date] ?? (0, 0)
+            byDay[d.date] = (old.secs + d.activeSecs, old.sessions + d.sessions)
+        }
         var out: [Cell] = []
+        out.reserveCapacity(371)
         var day = first
         while day <= end {
             let key = StatsRange.day(day)
             let offset = cal.dateComponents([.day], from: start, to: day).day ?? 0
-            out.append(Cell(id: key, week: offset / 7, weekday: offset % 7, secs: secs[key] ?? 0))
+            let found = byDay[key]
+            out.append(Cell(id: key, week: offset / 7, weekday: offset % 7, secs: found?.secs ?? 0,
+                            sessions: found?.sessions ?? 0))
             guard let next = cal.date(byAdding: .day, value: 1, to: day) else { break }
             day = next
         }
         return out
     }
 
-    private func summary(_ cells: [Cell]) -> String {
+    private static let parser: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    /// `Tue, 24 Nov · 1h 2m active · 3 sessions`.
+    static func tip(_ cell: Cell) -> String {
+        let date = parser.date(from: cell.id)
+            .map { $0.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)) } ?? cell.id
+        guard cell.secs > 0 || cell.sessions > 0 else { return L("stats.day_idle", date) }
+        return L("stats.day_tip", date, Headline.duration(cell.secs), Int64(cell.sessions))
+    }
+
+    private var summary: String {
         let active = cells.filter { $0.secs > 0 }
         guard let best = active.max(by: { $0.secs < $1.secs }) else { return L("stats.empty") }
         return L("stats.heatmap_summary", Int64(active.count), Int64(cells.count), best.id,
@@ -212,31 +442,88 @@ struct Heatmap: View {
     }
 }
 
-/// When in the day the person works: a bar an hour.
-private struct Hours: View {
-    let hours: [UInt64]
+/// What the pointer is over, floating above it.
+private struct Tip: View {
+    let text: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
-            Text(verbatim: L("stats.hours")).font(Theme.Fonts.label).foregroundStyle(Theme.onSurfaceVariant)
-            Chart(Array(hours.enumerated()), id: \.offset) { hour, count in
-                BarMark(x: .value("hour", hour), y: .value("count", count), width: .fixed(7))
-                    .foregroundStyle(Theme.primary.opacity(0.8))
-                    .cornerRadius(2)
+        Text(verbatim: text)
+            .font(Theme.Fonts.meta.weight(.medium))
+            .monospacedDigit()
+            .foregroundStyle(Theme.onSurface)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5)
             }
-            .chartXScale(domain: 0...23)
-            .chartXAxis {
-                AxisMarks(values: [0, 6, 12, 18, 23]) { v in
-                    AxisValueLabel { Text(verbatim: "\(v.as(Int.self) ?? 0)") }
+            .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+    }
+}
+
+// MARK: - Hours
+
+/// When in the day the person works: a bar an hour, one `Canvas`; the
+/// busiest hour full strength, the hovered one told.
+private struct Hours: View {
+    let hours: [UInt64]
+    @State private var width: CGFloat = 0
+    @State private var hovered: Int?
+
+    private static let plot: CGFloat = 84
+    private static let axis: CGFloat = 16
+    private static let gap: CGFloat = 3
+
+    var body: some View {
+        let top = hours.max() ?? 0
+        let peak = top > 0 ? hours.firstIndex(of: top) : nil
+        Canvas { context, size in
+            let bar = max(2, (size.width - 23 * Self.gap) / 24)
+            for (hour, count) in hours.prefix(24).enumerated() {
+                let x = CGFloat(hour) * (bar + Self.gap)
+                let h = top > 0 ? max(count > 0 ? 3 : 0, Self.plot * CGFloat(count) / CGFloat(top)) : 0
+                // The track, then the bar.
+                let track = CGRect(x: x, y: 0, width: bar, height: Self.plot)
+                context.fill(Path(roundedRect: track, cornerRadius: min(3, bar / 2)),
+                             with: .color(Theme.containerHigh.opacity(0.6)))
+                if h > 0 {
+                    let rect = CGRect(x: x, y: Self.plot - h, width: bar, height: h)
+                    let strong = hour == hovered || (hovered == nil && hour == peak)
+                    context.fill(Path(roundedRect: rect, cornerRadius: min(3, bar / 2)),
+                                 with: .color(Theme.primary.opacity(strong ? 1 : 0.55)))
+                }
+                if hour % 6 == 0 || hour == 23 {
+                    let text = Text(verbatim: String(format: "%02d", hour))
+                        .font(.system(size: 10)).foregroundStyle(Theme.onSurfaceVariant)
+                    context.draw(text, at: CGPoint(x: x + bar / 2, y: Self.plot + 4), anchor: .top)
                 }
             }
-            .chartYAxis(.hidden)
-            .frame(maxWidth: .infinity)
-            .frame(height: 90)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(L("stats.hours"))
-            .accessibilityValue(summary)
         }
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.plot + Self.axis)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onContinuousHover { phase in
+            switch phase {
+            case let .active(point):
+                let step = width / 24
+                let hour = step > 0 ? Int(point.x / step) : -1
+                hovered = (0..<min(24, hours.count)).contains(hour) && point.y <= Self.plot ? hour : nil
+            case .ended: hovered = nil
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if let hovered, hours.indices.contains(hovered) {
+                let step = width / 24
+                Tip(text: L("stats.hour_tip", String(format: "%02d:00", hovered), Int64(hours[hovered])))
+                    .fixedSize()
+                    .position(x: min(max(step * (CGFloat(hovered) + 0.5), 60), max(width - 60, 60)), y: -6)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L("stats.hours"))
+        .accessibilityValue(summary)
     }
 
     private var summary: String {
@@ -247,29 +534,68 @@ private struct Hours: View {
     }
 }
 
-/// The few things the person spent the most time on.
+// MARK: - Ranked
+
+/// The few things the person spent the most time on, each with a bar of its
+/// share of the first; a committee opens when clicked.
 private struct Ranked: View {
-    let title: String
     let ranks: [StatsRank]
+    let tint: Color
+    var open: ((String) -> Void)?
 
     var body: some View {
+        let shown = Array(ranks.prefix(5))
+        let top = max(shown.first?.count ?? 1, 1)
         VStack(alignment: .leading, spacing: Theme.Space.s) {
-            Text(verbatim: title).font(Theme.Fonts.label).foregroundStyle(Theme.onSurfaceVariant)
-            if ranks.isEmpty {
+            if shown.isEmpty {
                 Text(verbatim: "—").foregroundStyle(Theme.onSurfaceVariant)
             }
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Theme.Space.m, verticalSpacing: 6) {
-                ForEach(Array(ranks.prefix(5).enumerated()), id: \.offset) { i, r in
-                    GridRow {
-                        Text(verbatim: "\(i + 1)").foregroundStyle(Theme.onSurfaceVariant).monospacedDigit()
-                        Text(verbatim: r.name).lineLimit(1).truncationMode(.middle)
-                        Text(verbatim: Headline.duration(r.count))
-                            .foregroundStyle(Theme.onSurfaceVariant)
-                            .monospacedDigit()
-                            .gridColumnAlignment(.trailing)
+            ForEach(Array(shown.enumerated()), id: \.offset) { _, r in
+                RankRow(rank: r, share: Double(r.count) / Double(top), tint: tint, open: open)
+            }
+        }
+    }
+}
+
+private struct RankRow: View {
+    let rank: StatsRank
+    let share: Double
+    let tint: Color
+    let open: ((String) -> Void)?
+    @State private var hovered = false
+
+    var body: some View {
+        let row = VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(verbatim: rank.name)
+                    .font(Theme.Fonts.row.weight(.medium))
+                    .foregroundStyle(open != nil && hovered ? tint : Theme.onSurface)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: Theme.Space.s)
+                Text(verbatim: Headline.duration(rank.count))
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .monospacedDigit()
+            }
+            Capsule()
+                .fill(Theme.containerHigh)
+                .frame(height: 4)
+                .overlay(alignment: .leading) {
+                    GeometryReader { g in
+                        Capsule().fill(tint.opacity(0.85)).frame(width: max(4, g.size.width * share))
                     }
                 }
-            }
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        if let open {
+            Button { open(rank.name) } label: { row }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 }
+                .help(L("committees.open", rank.name))
+        } else {
+            row
         }
     }
 }
