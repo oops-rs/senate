@@ -43,10 +43,92 @@ pub(super) enum TimelineStatus {
     Unavailable,
 }
 
+/// What the lines are drawn for: columns, dim, tools expanded, locale.
+type Style = (u16, bool, bool, Locale);
+
+/// The rendered timeline, kept by block so a streaming update redraws only
+/// the blocks that changed or were added: the tail, nearly always.
 #[derive(Default)]
 struct CachedLines {
-    key: (u64, u16, bool, bool, Locale),
+    style: Option<Style>,
+    /// The [`TimelineState::generation`] drawn.
+    generation: Option<u64>,
     lines: Vec<String>,
+    blocks: Vec<Block>,
+}
+
+/// Items drawn together, an item or a run of tool calls, and where their
+/// lines end. The first `lead` lines separate them from the block before.
+struct Block {
+    items: Vec<TimelineItem>,
+    lead: usize,
+    end: usize,
+}
+
+fn is_tool(item: &TimelineItem) -> bool {
+    matches!(item.kind, TimelineKind::ToolCall { .. })
+}
+
+impl CachedLines {
+    /// Draw `items`, keeping the blocks drawn before that are unchanged,
+    /// from the first block on: blocks trimmed off the front are dropped
+    /// and what follows the first change is drawn again.
+    fn refresh(&mut self, items: &[TimelineItem], tools_expanded: bool, widths: Widths) {
+        let Some((cols, dim, _, locale)) = self.style else {
+            return;
+        };
+        let first = items.first().map_or(u64::MAX, |item| item.seq);
+        let gone = self
+            .blocks
+            .iter()
+            .take_while(|block| block.items.last().is_some_and(|item| item.seq < first))
+            .count();
+        let mut kept = 0;
+        let mut at = 0;
+        for block in &self.blocks[gone..] {
+            let n = block.items.len();
+            // A run of tool calls that grew is a block to draw again.
+            let same = items.get(at..at + n) == Some(&block.items[..])
+                && !(block.items.last().is_some_and(is_tool)
+                    && items.get(at + n).is_some_and(is_tool));
+            if !same {
+                break;
+            }
+            kept += 1;
+            at += n;
+        }
+        let dropped = gone.checked_sub(1).map_or(0, |last| self.blocks[last].end);
+        let kept_end = (gone + kept)
+            .checked_sub(1)
+            .map_or(0, |last| self.blocks[last].end);
+        self.lines.truncate(kept_end);
+        self.lines.drain(..dropped);
+        self.blocks.truncate(gone + kept);
+        self.blocks.drain(..gone);
+        // The block that now comes first is separated from nothing.
+        let lead = if gone > 0 {
+            self.blocks
+                .first_mut()
+                .map_or(0, |block| std::mem::take(&mut block.lead))
+        } else {
+            0
+        };
+        self.lines.drain(..lead);
+        for block in &mut self.blocks {
+            block.end -= dropped + lead;
+        }
+        render_blocks(
+            items,
+            at,
+            tools_expanded,
+            cols,
+            dim,
+            locale,
+            widths,
+            &mut self.lines,
+            &mut self.blocks,
+        );
+    }
 }
 
 #[derive(Default)]
@@ -134,16 +216,21 @@ impl TimelineState {
     }
 
     /// Ensure rendered lines are cached for `(cols, dim, tools_expanded, locale)` and return
-    /// them.
+    /// them. A new generation in the same style redraws only what changed.
     fn lines(&mut self, cols: u16, dim: bool, locale: Locale, widths: Widths) -> &[String] {
-        let key = (self.generation, cols, dim, self.tools_expanded, locale);
-        let stale = self.cache.as_ref().is_none_or(|c| c.key != key);
-        if stale {
-            let lines =
-                render_timeline(&self.items, self.tools_expanded, cols, dim, locale, widths);
-            self.cache = Some(CachedLines { key, lines });
+        let style = (cols, dim, self.tools_expanded, locale);
+        let cache = self.cache.get_or_insert_with(CachedLines::default);
+        if cache.style != Some(style) {
+            *cache = CachedLines {
+                style: Some(style),
+                ..CachedLines::default()
+            };
         }
-        &self.cache.as_ref().expect("cache populated").lines
+        if cache.generation != Some(self.generation) {
+            cache.refresh(&self.items, self.tools_expanded, widths);
+            cache.generation = Some(self.generation);
+        }
+        &cache.lines
     }
 }
 
@@ -336,27 +423,32 @@ pub(super) fn paint_timeline(
     timeline.scroll_from_bottom = clamped_scroll;
 }
 
-fn render_timeline(
+/// Draw `items` from `index` on, the items before it drawn already, onto
+/// `out`, recording each block drawn in `blocks`.
+#[allow(clippy::too_many_arguments)]
+fn render_blocks(
     items: &[TimelineItem],
+    mut index: usize,
     tools_expanded: bool,
     cols: u16,
     dim: bool,
     locale: Locale,
     widths: Widths,
-) -> Vec<String> {
+    out: &mut Vec<String>,
+    blocks: &mut Vec<Block>,
+) {
     let width = usize::from(cols).max(4);
     let content_width = width.saturating_sub(3).max(2);
     let color = if dim { Color::None } else { Color::Ansi256 };
     let terminal = Terminal::new(content_width, color);
-    let mut out = Vec::new();
 
     let rule_w = widths.of("─").max(1);
     let rule_cols = width.saturating_sub(4);
     let turn_rule = format!("\x1b[0;2m  {}\x1b[0m", "─".repeat(rule_cols / rule_w));
 
-    let mut index = 0;
     while index < items.len() {
         let item = &items[index];
+        let start = out.len();
         if index > 0 {
             if is_turn_start(&item.kind) {
                 out.push(String::new());
@@ -366,18 +458,22 @@ fn render_timeline(
                 out.push(String::new());
             }
         }
-        if matches!(item.kind, TimelineKind::ToolCall { .. }) {
-            let mut end = index + 1;
-            while end < items.len() && matches!(items[end].kind, TimelineKind::ToolCall { .. }) {
-                end += 1;
-            }
-            let group = &items[index..end];
-            if group.len() >= 2 && !tools_expanded {
-                render_collapsed_tool_group(group, width, dim, locale, widths, &mut out);
-                index = end;
-                continue;
-            }
-            if group.len() >= 2 && tools_expanded {
+        let lead = out.len() - start;
+        let end = if is_tool(item) {
+            index
+                + 1
+                + items[index + 1..]
+                    .iter()
+                    .take_while(|item| is_tool(item))
+                    .count()
+        } else {
+            index + 1
+        };
+        let group = &items[index..end];
+        if group.len() >= 2 && !tools_expanded {
+            render_collapsed_tool_group(group, width, dim, locale, widths, out);
+        } else {
+            if group.len() >= 2 {
                 let header = locale.pick(
                     format!("  ▾ {} 次工具调用 · [e]收起", group.len()),
                     format!("  ▾ {} tool calls · [e] collapse", group.len()),
@@ -388,35 +484,26 @@ fn render_timeline(
                     widths,
                 ));
             }
-            for tool in group {
+            for item in group {
                 render_item(
-                    tool,
+                    item,
                     terminal,
                     width,
                     content_width,
                     dim,
                     locale,
                     widths,
-                    &mut out,
+                    out,
                 );
             }
-            index = end;
-            continue;
         }
-        render_item(
-            item,
-            terminal,
-            width,
-            content_width,
-            dim,
-            locale,
-            widths,
-            &mut out,
-        );
-        index += 1;
+        blocks.push(Block {
+            items: group.to_vec(),
+            lead,
+            end: out.len(),
+        });
+        index = end;
     }
-
-    out
 }
 
 fn render_collapsed_tool_group(
@@ -961,6 +1048,143 @@ mod tests {
         assert!(expanded[0].contains("▾ 3 tool calls"));
         assert!(expanded.iter().any(|l| l.contains("step-1")));
         assert!(expanded.iter().any(|l| l.contains("step-2")));
+    }
+
+    fn item(seq: u64, kind: TimelineKind) -> TimelineItem {
+        TimelineItem {
+            seq,
+            ts: None,
+            truncated: false,
+            kind,
+        }
+    }
+
+    fn text(seq: u64, user: bool, text: &str) -> TimelineItem {
+        let text = text.to_owned();
+        item(
+            seq,
+            if user {
+                TimelineKind::UserMessage { text }
+            } else {
+                TimelineKind::AssistantMessage { text }
+            },
+        )
+    }
+
+    fn tool(seq: u64, status: TimelineToolStatus) -> TimelineItem {
+        item(
+            seq,
+            TimelineKind::ToolCall {
+                call_id: format!("c{seq}"),
+                name: "exec_command".into(),
+                status,
+                output: None,
+                detail: TimelineToolDetail::Other {
+                    summary: format!("step-{seq}"),
+                },
+            },
+        )
+    }
+
+    fn update(state: &mut TimelineState, items: Vec<TimelineItem>) {
+        state.apply_update(TimelineUpdate {
+            items,
+            working: true,
+            reset: false,
+        });
+    }
+
+    /// The lines as drawn from nothing.
+    fn drawn_whole(state: &TimelineState, cols: u16) -> Vec<String> {
+        let mut whole = CachedLines {
+            style: Some((cols, false, state.tools_expanded, Locale::En)),
+            ..CachedLines::default()
+        };
+        whole.refresh(&state.items, state.tools_expanded, Widths::WIDEST);
+        whole.lines
+    }
+
+    #[test]
+    fn streaming_updates_redraw_only_the_tail_and_match_a_whole_redraw() {
+        let mut state = TimelineState::default();
+        update(
+            &mut state,
+            vec![
+                text(1, true, "first question"),
+                text(2, false, "a **long** answer"),
+                tool(3, TimelineToolStatus::Completed),
+            ],
+        );
+        state.lines(80, false, Locale::En, Widths::WIDEST);
+        // Mark the first block's lines: a block kept is not drawn again.
+        let mark = |state: &mut TimelineState| {
+            let cache = state.cache.as_mut().unwrap();
+            let end = cache.blocks[0].end;
+            for line in &mut cache.lines[..end] {
+                line.push_str("<kept>");
+            }
+        };
+        let kept = |state: &mut TimelineState| {
+            state.lines(80, false, Locale::En, Widths::WIDEST)[0].ends_with("<kept>")
+        };
+        let strip = |lines: &[String]| -> Vec<String> {
+            lines.iter().map(|l| l.replace("<kept>", "")).collect()
+        };
+        mark(&mut state);
+
+        let steps: Vec<Vec<TimelineItem>> = vec![
+            // A lone tool call becomes a group, then finishes running.
+            vec![tool(4, TimelineToolStatus::Running)],
+            vec![tool(4, TimelineToolStatus::Completed)],
+            // A streaming answer grows, and a new turn starts.
+            vec![text(5, false, "partial")],
+            vec![text(5, false, "partial and more")],
+            vec![text(6, true, "next question")],
+            // An item in the middle changes.
+            vec![text(2, false, "an edited answer")],
+        ];
+        for (at, items) in steps.into_iter().enumerate() {
+            update(&mut state, items);
+            assert!(kept(&mut state), "step {at}: the first block is unchanged");
+            let lines = strip(state.lines(80, false, Locale::En, Widths::WIDEST));
+            assert_eq!(lines, drawn_whole(&state, 80), "step {at}");
+        }
+
+        // Toggling tools or a new width draws everything again.
+        state.toggle_tools();
+        assert!(!kept(&mut state));
+        for cols in [80, 60] {
+            let lines = state
+                .lines(cols, false, Locale::En, Widths::WIDEST)
+                .to_vec();
+            assert_eq!(lines, drawn_whole(&state, cols));
+        }
+    }
+
+    #[test]
+    fn items_trimmed_off_the_front_drop_their_blocks_and_keep_the_rest() {
+        let mut state = TimelineState::default();
+        let turns: Vec<_> = (1..=MAX_ITEMS as u64)
+            .map(|seq| text(seq, seq % 3 == 1, &format!("item {seq}")))
+            .collect();
+        update(&mut state, turns);
+        state.lines(80, false, Locale::En, Widths::WIDEST);
+        let last = state.cache.as_ref().unwrap().lines.len() - 1;
+        state.cache.as_mut().unwrap().lines[last].push_str("<kept>");
+        // Two appended: two trimmed, the first now a reply after a gap.
+        update(
+            &mut state,
+            vec![
+                text(MAX_ITEMS as u64 + 1, false, "more"),
+                text(MAX_ITEMS as u64 + 2, true, "again"),
+            ],
+        );
+        assert_eq!(state.items.first().unwrap().seq, 3);
+        let lines = state.lines(80, false, Locale::En, Widths::WIDEST).to_vec();
+        assert!(lines.iter().any(|l| l.ends_with("<kept>")), "the rest kept");
+        let lines: Vec<_> = lines.iter().map(|l| l.replace("<kept>", "")).collect();
+        assert_eq!(lines, drawn_whole(&state, 80));
+        assert!(!lines[0].is_empty(), "nothing separates the first block");
     }
 
     #[test]
