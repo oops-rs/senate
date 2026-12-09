@@ -1061,7 +1061,7 @@ async fn a_person_who_takes_a_terminal_over_holds_its_keyboard() {
     let mut person = senate_bridge::host::open_fixture_viewer(&host_dir(&h, &id).join("tty"), true)
         .await
         .unwrap();
-    assert_eq!(person.read_u8().await.unwrap(), 3);
+    assert_eq!(person.read_u8().await.unwrap(), 4);
     person.write_all(b"\x01\0\x18\0\x50").await.unwrap();
     eventually("the terminal to show as attached", WAIT, || {
         std::fs::read_to_string(host_dir(&h, &id).join("viewer.json"))

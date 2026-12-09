@@ -66,7 +66,7 @@ async fn wait_for_session_end(h: &Harness, session_id: &str) {
 }
 
 async fn begin_viewer(viewer: &mut tokio::net::UnixStream) {
-    assert_eq!(viewer.read_u8().await.unwrap(), 3);
+    assert_eq!(viewer.read_u8().await.unwrap(), 4);
     viewer.write_all(b"\x01\0\x18\0\x50").await.unwrap();
 }
 
@@ -3503,7 +3503,7 @@ async fn the_tui_and_the_hosts_screen_agree_on_the_size_after_every_change() {
     let mut viewer = senate_bridge::host::open_fixture_viewer(&tty, true)
         .await
         .unwrap();
-    assert_eq!(viewer.read_u8().await.unwrap(), 3);
+    assert_eq!(viewer.read_u8().await.unwrap(), 4);
     viewer.write_all(&resize(30, 100)).await.unwrap();
     watcher.until((30, 100), "resized to 30 100").await;
     let (mut screen, mut viewer) = viewer.into_split();
@@ -3527,7 +3527,7 @@ async fn the_tui_and_the_hosts_screen_agree_on_the_size_after_every_change() {
     let mut viewer = senate_bridge::host::open_fixture_viewer(&tty, true)
         .await
         .unwrap();
-    assert_eq!(viewer.read_u8().await.unwrap(), 3);
+    assert_eq!(viewer.read_u8().await.unwrap(), 4);
     viewer.write_all(&resize(40, 120)).await.unwrap();
     watcher.until((40, 120), "resized to 40 120").await;
     drop(viewer);

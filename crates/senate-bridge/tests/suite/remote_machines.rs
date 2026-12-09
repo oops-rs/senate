@@ -696,7 +696,7 @@ async fn remote_test_child() {
     )
     .await;
     let mut attached = remote.stream(session.clone(), true).await.unwrap();
-    assert_eq!(attached.read_u8().await.unwrap(), 3);
+    assert_eq!(attached.read_u8().await.unwrap(), 4);
     attached.write_all(b"\x01\0\x18\0\x50").await.unwrap();
     let mut busy = remote.stream(session.clone(), true).await.unwrap();
     assert_eq!(busy.read_u8().await.unwrap(), 0);
