@@ -594,12 +594,12 @@ private struct CommitteeGroup: View {
                     ? (open ? "door.left.hand.open" : "door.left.hand.closed")
                     : "tray")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(group.committee != nil ? Theme.primary.opacity(0.85) : Theme.onSurfaceVariant)
+                    .foregroundStyle(.secondary)
                     .frame(width: 18)
                     .contentTransition(.symbolEffect(.replace))
                 Text(verbatim: group.title)
                     .font(Theme.Fonts.row.weight(.semibold))
-                    .foregroundStyle(group.committee == nil ? Theme.onSurfaceVariant : Theme.onSurface)
+                    .foregroundStyle(group.committee == nil ? .secondary : .primary)
                     .lineLimit(1)
                     .modifier(SidebarArrivalSweep(arrival: arrivals[.committee(group.id)]))
                 Spacer(minLength: Theme.Space.xs)
@@ -708,11 +708,11 @@ private struct ConferenceSidebarRow: View {
         }
     }
 
-    private var tint: Color {
+    private var tint: AnyShapeStyle {
         switch conference.state {
-        case "in_session": Theme.primary
-        case "convening": Theme.attention
-        default: Theme.onSurfaceVariant
+        case "in_session": AnyShapeStyle(.primary)
+        case "convening": AnyShapeStyle(Theme.attention)
+        default: AnyShapeStyle(.secondary)
         }
     }
 
@@ -725,13 +725,13 @@ private struct ConferenceSidebarRow: View {
                 .accessibilityHidden(true)
             Text(verbatim: conference.topic)
                 .font(Theme.Fonts.row.weight(.semibold))
-                .foregroundStyle(conference.state == "adjourned" ? Theme.onSurfaceVariant : Theme.onSurface)
+                .foregroundStyle(conference.state == "adjourned" ? .secondary : .primary)
                 .lineLimit(1)
             Spacer(minLength: Theme.Space.xs)
             Text(verbatim: "\(conference.seatedCount)/\(conference.seats.count)")
                 .font(Theme.Fonts.meta)
                 .monospacedDigit()
-                .foregroundStyle(Theme.onSurfaceVariant)
+                .foregroundStyle(.secondary)
         }
         .help("\(conference.topic) · \(conference.stateLabel)")
         .accessibilityElement(children: .ignore)
@@ -787,7 +787,7 @@ private struct SessionRow: View {
             SessionMark(runtime: session.runtime, status: session.status)
             Text(verbatim: shownName)
                 .font(Theme.Fonts.row.weight(session.status == .unread || waits ? .semibold : .regular))
-                .foregroundStyle(waits ? Theme.attention : session.active ? Theme.onSurface : Theme.onSurfaceVariant)
+                .foregroundStyle(waits ? AnyShapeStyle(Theme.attention) : session.active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .opacity(resting ? 0.7 : 1)
                 .lineLimit(1)
                 .modifier(SidebarArrivalSweep(arrival: arrival))
@@ -809,7 +809,7 @@ private struct SessionRow: View {
             Spacer(minLength: Theme.Space.xs)
             Ago(date: session.lastActivity)
                 .font(Theme.Fonts.meta)
-                .foregroundStyle(Theme.onSurfaceVariant)
+                .foregroundStyle(.secondary)
         }
         .help(tooltip)
         // One element, read as text as the sidebar's other rows are: its
@@ -1205,7 +1205,7 @@ struct FixedRow<Icon: View>: View {
             icon.frame(width: 20, height: 20)
             Text(verbatim: title)
                 .font(Theme.Fonts.row)
-                .foregroundStyle(Theme.onSurface)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: Theme.Space.xs)
             if busy {
@@ -1214,7 +1214,7 @@ struct FixedRow<Icon: View>: View {
                 Text(verbatim: String(count))
                     .font(Theme.Fonts.meta)
                     .monospacedDigit()
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .foregroundStyle(.secondary)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -1234,7 +1234,7 @@ struct FixedSymbol: View {
             .symbolRenderingMode(.monochrome)
             .font(.system(size: 14, weight: .regular))
             .imageScale(.medium)
-            .foregroundStyle(Theme.onSurfaceVariant)
+            .foregroundStyle(.secondary)
             .accessibilityHidden(true)
     }
 }

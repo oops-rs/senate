@@ -29,46 +29,68 @@ struct CommitteePage: View {
         let title = name.isEmpty ? L("sidebar.no_committee") : name
         let subtitle = roster.map(Self.subtitle)
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.xl) {
-                if !prompts.isEmpty || !approvals.isEmpty || !waiting.isEmpty {
-                    PageGroup(L("sidebar.waiting"), count: prompts.count + approvals.count + waiting.count,
-                              tint: Theme.attention) {
-                        VStack(alignment: .leading, spacing: Theme.Space.s) {
-                            ForEach(prompts, id: \.sessionId) { session in
-                                TerminalPromptCard(store: store, session: session)
-                            }
-                            ForEach(approvals) { approval in
-                                ApprovalCard(store: store, approval: approval)
-                            }
-                        }
-                        Hairlines(waiting, id: \.id) { item in
-                            WaitingRow(store: store, item: item)
-                                .contextMenu {
-                                    if case let .thread(t) = item.kind {
-                                        InboxThreadContextMenu(store: store, thread: t)
-                                    }
-                                }
-                        }
-                    }
-                }
+        let rowInsets = EdgeInsets(top: 4, leading: PageLayout.margin, bottom: 4, trailing: PageLayout.margin)
+        let headerInsets = EdgeInsets(top: 14, leading: PageLayout.margin, bottom: 4, trailing: PageLayout.margin)
 
-                if !sessions.isEmpty {
-                    PageGroup(L("committees.sessions"), count: sessions.count) {
-                        Hairlines(sessions, id: \.sessionId, inset: 36) { session in
-                            SessionLink(store: store, session: session, committee: committeeName)
-                        }
-                    } accessory: {
+        // Native NSTableView-backed List: virtualizes hundreds of approvals,
+        // waiting items, threads and members instead of laying them all out eagerly.
+        List {
+            if !prompts.isEmpty || !approvals.isEmpty || !waiting.isEmpty {
+                Section {
+                    ForEach(prompts, id: \.sessionId) { session in
+                        TerminalPromptCard(store: store, session: session)
+                            .listRowInsets(rowInsets)
+                            .listRowBackground(Color.clear)
+                    }
+                    ForEach(approvals) { approval in
+                        ApprovalCard(store: store, approval: approval)
+                            .listRowInsets(rowInsets)
+                            .listRowBackground(Color.clear)
+                    }
+                    ForEach(waiting) { item in
+                        WaitingRow(store: store, item: item)
+                            .contextMenu {
+                                if case let .thread(t) = item.kind {
+                                    InboxThreadContextMenu(store: store, thread: t)
+                                }
+                            }
+                            .listRowInsets(rowInsets)
+                            .listRowBackground(Color.clear)
+                    }
+                } header: {
+                    PageSectionHeader(
+                        L("sidebar.waiting"),
+                        count: prompts.count + approvals.count + waiting.count,
+                        tint: Theme.attention
+                    )
+                    .listRowInsets(headerInsets)
+                }
+            }
+
+            if !sessions.isEmpty {
+                Section {
+                    ForEach(sessions, id: \.sessionId) { session in
+                        SessionLink(store: store, session: session, committee: committeeName)
+                            .listRowInsets(rowInsets)
+                            .listRowBackground(Color.clear)
+                    }
+                } header: {
+                    PageSectionHeader(L("committees.sessions"), count: sessions.count) {
                         InactiveNote(store: store, hidden: (group?.sessions.count ?? 0) - sessions.count)
                     }
+                    .listRowInsets(headerInsets)
                 }
+            }
 
-                if let committeeName, !committeeThreads.isEmpty {
-                    PageGroup(L("threads.title"), count: committeeThreads.count) {
-                        Hairlines(Array(committeeThreads.prefix(ThreadsModel.shown)), id: \.root, inset: 36) { thread in
-                            CommitteeThreadRow(store: store, thread: thread)
-                        }
-                    } accessory: {
+            if let committeeName, !committeeThreads.isEmpty {
+                Section {
+                    ForEach(Array(committeeThreads.prefix(ThreadsModel.shown)), id: \.root) { thread in
+                        CommitteeThreadRow(store: store, thread: thread)
+                            .listRowInsets(rowInsets)
+                            .listRowBackground(Color.clear)
+                    }
+                } header: {
+                    PageSectionHeader(L("threads.title"), count: committeeThreads.count) {
                         if committeeThreads.count > ThreadsModel.shown || store.threads.more.contains(committeeName) {
                             Button(L("sidebar.threads_all")) {
                                 store.place = .threads(committeeName)
@@ -78,54 +100,74 @@ struct CommitteePage: View {
                             .foregroundStyle(Theme.primary)
                         }
                     }
-                } else if !working.isEmpty {
-                    PageGroup(L("committees.threads"), count: working.count) {
-                        Hairlines(working, id: \.id) { thread in
-                            WaitingRow(store: store, item: Waiting(kind: .thread(thread)))
-                                .contextMenu {
-                                    InboxThreadContextMenu(store: store, thread: thread)
-                                }
-                        }
-                    }
+                    .listRowInsets(headerInsets)
                 }
-
-                if let roster {
-                    let members = roster.members
-                        .filter { store.showInactive || $0.active }
-                        .sorted { a, b in
-                            // The chair first, then by name.
-                            let chairA = a.senatorId == roster.chairId, chairB = b.senatorId == roster.chairId
-                            return chairA != chairB ? chairA : a.displayName < b.displayName
-                        }
-                    PageGroup(L("committees.members"), count: members.count) {
-                        Hairlines(members, id: \.senatorId, inset: 31) { member in
-                            MemberRow(
-                                member: member,
-                                session: member.sessionId.flatMap { store.session($0) },
-                                chair: member.senatorId == roster.chairId,
-                                secretarySessionID: store.secretarySession?.sessionId
-                            ) { id in
-                                store.place = .session(id)
+            } else if !working.isEmpty {
+                Section {
+                    ForEach(working, id: \.id) { thread in
+                        WaitingRow(store: store, item: Waiting(kind: .thread(thread)))
+                            .contextMenu {
+                                InboxThreadContextMenu(store: store, thread: thread)
                             }
-                            .padding(.vertical, 3)
-                        }
-                        if members.isEmpty {
-                            QuietLine(L("committees.no_members"))
-                        }
-                    } accessory: {
-                        InactiveNote(store: store, hidden: roster.members.count - members.count)
+                            .listRowInsets(rowInsets)
+                            .listRowBackground(Color.clear)
                     }
-                }
-
-                if roster == nil && sessions.isEmpty && waiting.isEmpty && committeeThreads.isEmpty
-                    && working.isEmpty && prompts.isEmpty && approvals.isEmpty {
-                    QuietLine(L("sidebar.no_sessions"))
+                } header: {
+                    PageSectionHeader(L("committees.threads"), count: working.count)
+                        .listRowInsets(headerInsets)
                 }
             }
-            .padding(.horizontal, PageLayout.margin)
-            .padding(.top, Theme.Space.m)
-            .padding(.bottom, Theme.Space.xxl)
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let roster {
+                let members = roster.members
+                    .filter { store.showInactive || $0.active }
+                    .sorted { a, b in
+                        // The chair first, then by name.
+                        let chairA = a.senatorId == roster.chairId, chairB = b.senatorId == roster.chairId
+                        return chairA != chairB ? chairA : a.displayName < b.displayName
+                    }
+                Section {
+                    ForEach(members, id: \.senatorId) { member in
+                        MemberRow(
+                            member: member,
+                            session: member.sessionId.flatMap { store.session($0) },
+                            chair: member.senatorId == roster.chairId,
+                            secretarySessionID: store.secretarySession?.sessionId
+                        ) { id in
+                            store.place = .session(id)
+                        }
+                        .padding(.vertical, 3)
+                        .listRowInsets(rowInsets)
+                        .listRowBackground(Color.clear)
+                    }
+                    if members.isEmpty {
+                        QuietLine(L("committees.no_members"))
+                            .listRowInsets(rowInsets)
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    }
+                } header: {
+                    PageSectionHeader(L("committees.members"), count: members.count) {
+                        InactiveNote(store: store, hidden: roster.members.count - members.count)
+                    }
+                    .listRowInsets(headerInsets)
+                }
+            }
+
+            if roster == nil && sessions.isEmpty && waiting.isEmpty && committeeThreads.isEmpty
+                && working.isEmpty && prompts.isEmpty && approvals.isEmpty {
+                QuietLine(L("sidebar.no_sessions"))
+                    .listRowInsets(rowInsets)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .scrollIndicators(.automatic)
+        .transaction {
+            $0.animation = nil
+            $0.disablesAnimations = true
         }
         .environment(\.mentionCommittee, committeeName)
         .navigationTitle(title)
@@ -220,6 +262,48 @@ struct TitleBlock: View {
 /// A full-width page's side margin.
 enum PageLayout {
     static let margin: CGFloat = 20
+}
+
+/// Section header matching `PageGroup`'s heading for native `List` sections.
+private struct PageSectionHeader<Accessory: View>: View {
+    let title: String
+    var count: Int?
+    var tint: Color = Theme.onSurfaceVariant
+    @ViewBuilder let accessory: Accessory
+
+    init(_ title: String, count: Int? = nil, tint: Color = Theme.onSurfaceVariant,
+         @ViewBuilder accessory: () -> Accessory) {
+        self.title = title
+        self.count = count
+        self.tint = tint
+        self.accessory = accessory()
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(verbatim: title)
+                .font(Theme.Fonts.label)
+                .foregroundStyle(tint)
+                .accessibilityAddTraits(.isHeader)
+            if let count, count > 0 {
+                Text(verbatim: "\(count)")
+                    .font(Theme.Fonts.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.onSurfaceVariant.opacity(0.8))
+            }
+            Spacer(minLength: Theme.Space.m)
+            accessory
+        }
+        .padding(.horizontal, Theme.Space.s)
+        .padding(.bottom, 2)
+        .overlay(alignment: .bottom) { Hairline() }
+    }
+}
+
+private extension PageSectionHeader where Accessory == EmptyView {
+    init(_ title: String, count: Int? = nil, tint: Color = Theme.onSurfaceVariant) {
+        self.init(title, count: count, tint: tint) { EmptyView() }
+    }
 }
 
 /// A titled group of a full-width page: a quiet heading with its count and

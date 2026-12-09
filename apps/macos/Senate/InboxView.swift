@@ -159,40 +159,21 @@ private struct InboxList: View {
     let store: CoreStore
     let items: [InboxItem]
     let isOnline: Bool
-    @State private var position = ScrollPosition(idType: String.self)
-    @State private var atTop = true
 
     var body: some View {
         let busy = store.busy
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(items, id: \.id) { item in
-                    VStack(spacing: 0) {
-                        row(item.payload, busy: busy)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 5)
-                        Divider()
-                    }
-                }
-            }
-            .scrollTargetLayout()
-            .frame(maxWidth: 840)
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity)
+        // Native NSTableView-backed List: true cell virtualization & recycling
+        // even when hundreds of approvals/threads arrive live.
+        List(items, id: \.id) { item in
+            row(item.payload, busy: busy)
+                .frame(maxWidth: 840, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                .listRowBackground(Color.clear)
         }
-        // A list: the native scroller (no turn scrubber here).
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
-        .scrollPosition($position, anchor: .top)
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top <= 1
-        } action: { _, next in
-            atTop = next
-        }
-        .onChange(of: items.first?.id) {
-            // At the head, surface the new first row. While reading, the
-            // scroll position tracks the identity of the visible row.
-            if atTop { position.scrollTo(edge: .top) }
-        }
         .transaction {
             $0.animation = nil
             $0.disablesAnimations = true
@@ -217,24 +198,52 @@ private struct InboxList: View {
 
 extension InboxFeed {
     func committees(codex: [CodexThreadInfo]) -> [String] {
-        Set(items.compactMap { $0.committee(codex: codex) }).sorted()
+        let codexCommittees = Self.codexCommitteeMap(codex)
+        return Set(items.compactMap { $0.committee(codexCommittees: codexCommittees) }).sorted()
     }
 
     /// The feed narrowed by the segmented filter, then the committee and
     /// the item type the filter menu chose. `escalated` holds the
     /// `committee:root` keys of threads escalated to the person.
+    /// Filtered directly in Swift (matching `senate_app_core::inbox::InboxItem::matches`)
+    /// so body evaluations never serialize hundreds of items across UniFFI.
     func items(
         matching filter: InboxFilter, committee: String?, type: InboxView.ItemType = .all,
         escalated: Set<String> = [], codex: [CodexThreadInfo]
     ) -> [InboxItem] {
-        filterInboxItems(feed: self, filter: filter).filter { item in
-            (committee == nil || item.committee(codex: codex) == committee)
+        let codexCommittees = committee != nil ? Self.codexCommitteeMap(codex) : [:]
+        return items.filter { item in
+            item.matches(filter)
+                && (committee == nil || item.committee(codexCommittees: codexCommittees) == committee)
                 && (type == .all || item.itemType(escalated: escalated) == type)
         }
+    }
+
+    private static func codexCommitteeMap(_ codex: [CodexThreadInfo]) -> [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(codex.count)
+        for info in codex where map[info.thread] == nil {
+            if let c = info.committee { map[info.thread] = c }
+        }
+        return map
     }
 }
 
 extension InboxItem {
+    /// Mirror of `senate_app_core::inbox::InboxItem::matches`.
+    func matches(_ filter: InboxFilter) -> Bool {
+        switch (filter, payload) {
+        case (.all, _), (.gates, .gate), (.needsMe, .gate):
+            return true
+        case let (.needsMe, .thread(thread)):
+            return thread.needsMe
+        case let (.sent, .thread(thread)):
+            return thread.initiatedByMe
+        default:
+            return false
+        }
+    }
+
     /// Which of the filter menu's types it is (never `.all`).
     func itemType(escalated: Set<String>) -> InboxView.ItemType {
         switch payload {
@@ -250,13 +259,13 @@ extension InboxItem {
 }
 
 private extension InboxItem {
-    func committee(codex: [CodexThreadInfo]) -> String? {
+    func committee(codexCommittees: [String: String]) -> String? {
         switch payload {
         case let .thread(thread): thread.committee
         case let .gate(gate):
             switch gate.kind {
             case let .prompt(hosted): hosted.committee
-            case let .toolApproval(approval): codex.first { $0.thread == approval.thread }?.committee
+            case let .toolApproval(approval): codexCommittees[approval.thread]
             }
         }
     }
