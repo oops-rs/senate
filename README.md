@@ -82,18 +82,19 @@ Run `senate` to open the live TUI (falls back to `senate status` when piped), `s
 ## Design Commitments & Clean Uninstall
 
 - **Open source & local-first:** MIT-licensed, native Rust + Swift (no Electron). In solo mode, your entire deliberation log stays on your machine in SQLite (`~/.senate/`).
-- **Zero telemetry:** No analytics, usage tracking, or background phone-home—by default or otherwise.
+- **Zero telemetry:** No analytics, usage tracking, or crash reporting—by default or otherwise. The CLI and daemon never phone home; the only automatic request is the macOS app's daily update check (one GET to GitHub, off in Settings). Every endpoint is listed in [Privacy & Network Endpoints](docs/privacy.md).
 - **No repo OAuth or credential scraping:** Senate wraps the coding CLIs you already run under your own subscriptions and logins.
 - **Zero git pollution:** No git hooks, no stray commits, and no tracked files added to your repositories.
 - **Inspectable & cleanly removable:** Run `senate setup install` (without `--yes`) anytime to see every harness file Senate touches. To uninstall:
 
 ```sh
+senate setup uninstall --yes          # Senate's hooks & MCP servers in Claude Code, Codex, agy
 senate setup service uninstall --yes
 rm -rf ~/.senate
 # Then remove the binaries (e.g. `brew uninstall senate` or `rm -f ~/.local/bin/senate ~/.local/bin/senated`)
 ```
 
-See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for reverting optional harness hook/MCP registrations.
+See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what `senate setup uninstall` removes and keeps.
 
 ## Documentation
 

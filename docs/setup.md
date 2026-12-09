@@ -75,24 +75,40 @@ Put `target/release` first on your `PATH` (or use the full paths) to run the com
 
 ### Uninstall
 
-Senate keeps all of its own state under `~/.senate` (`$SENATE_HOME`) and only registers lightweight hooks/MCP entries in detected coding harnesses. Before uninstalling, you can run `senate setup install` (without `--yes`) to see the exact harness config files Senate touches (`~/.claude/`, `~/.codex/`, `~/.gemini/`).
+Senate keeps all of its own state under `~/.senate` (`$SENATE_HOME`) and only registers lightweight hooks/MCP entries in detected coding harnesses. `senate setup install` and `senate setup uninstall` (both without `--yes`) show the exact harness config files Senate touches (`~/.claude/`, `~/.codex/`, `~/.gemini/`) and what they would change. For what Senate sends over the network, see [Privacy & Network Endpoints](privacy.md).
 
 ```sh
-# 1. Stop and remove the background daemon service (launchd / systemd / Task Scheduler)
+# 1. Remove Senate's hooks and MCP servers from Claude Code, Codex and agy
+senate setup uninstall          # preview what would be removed
+senate setup uninstall --yes
+
+# 2. Stop and remove the background daemon service (launchd / systemd / Task Scheduler)
 senate setup service uninstall --yes
 
-# 2. Remove Senate's local state, database, logs, and copied service binaries
+# 3. Remove Senate's local state, database, logs, and copied service binaries
 rm -rf ~/.senate
 
-# 3. Remove the installed binaries (pick the one matching your install method)
+# 4. Remove the installed binaries (pick the one matching your install method)
 brew uninstall senate                              # Homebrew
 rm -f ~/.local/bin/senate ~/.local/bin/senated     # install.sh
 cargo uninstall senate senated                     # cargo install
 ```
 
-On Windows PowerShell (for `install.ps1` installs), run `senate setup service uninstall --yes`, then remove `%USERPROFILE%\.senate` and `%LOCALAPPDATA%\Programs\senate`.
+On Windows PowerShell (for `install.ps1` installs), run `senate setup uninstall --yes` and `senate setup service uninstall --yes`, then remove `%USERPROFILE%\.senate` and `%LOCALAPPDATA%\Programs\senate`.
 
-If you want to strip the optional harness hook and MCP entries as well, remove the `senate` entries from the harness config files listed by `senate setup install` (for example `~/.claude/settings.json`, `~/.codex/config.toml` / `hooks.json`, or `~/.gemini/`). Any untracked `<worktree>/.senate/` directories can also be deleted safely without affecting git history.
+`senate setup uninstall` removes exactly what `senate setup install` wrote, and nothing else:
+
+| Runtime | Removed | Kept |
+| --- | --- | --- |
+| Claude Code | Senate's `SessionStart` / `UserPromptSubmit` / `SessionEnd` / `Stop` hooks in `settings.json`; `"crossSessionInbound": "accept"` when a Senate entry is there; the user-scope MCP server `senate` (via `claude mcp remove --scope user senate`); `commands/senate.md` when Senate wrote it | every other hook (also in a group shared with Senate's), key and MCP server; a `/senate` command you wrote |
+| Codex | `[mcp_servers.senate]`, Senate's hooks in `config.toml`, and the `hooks.state` trust records of those hooks | every other table, key, comment and hook; a hook after Senate's keeps its trust, re-keyed to its new index |
+| agy | `mcpServers.senate`, the named hook `senate` in `config/hooks.json`, and `mcp(senate/*)` in `antigravity-cli/settings.json` | every other server, named hook and grant |
+
+A `senate` entry that does not run a Senate binary belongs to something else; it is reported as foreign and left alone. Each changed file is saved first as `<name>.bak`. Running it again removes nothing. `--runtime claude|codex|agy` limits it to one agent; `--claude-dir`, `--codex-home` and `--gemini-dir` point it at non-default locations, as for `setup install`. Running Codex sessions and the shared app-server keep the old configuration until they restart.
+
+`senate setup doctor` shows each runtime's state in its `harness.*` rows: `current` (matches this `senate`), `outdated` (Senate's entries point at another binary or an older release), `missing` (the runtime is here, Senate's entries are not), `foreign` (an entry named `senate` does not run Senate) or `not installed`.
+
+Any untracked `<worktree>/.senate/` directories can also be deleted safely without affecting git history.
 
 ## Operational Modes
 

@@ -53,6 +53,7 @@ pub mod codex;
 mod harness;
 mod order;
 pub mod runtime;
+pub mod uninstall;
 
 use harness::HarnessSetup;
 

@@ -42,6 +42,14 @@ pub(super) enum ServiceCmd {
     },
 }
 
+/// A coding agent `setup uninstall` can be limited to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum HarnessArg {
+    Claude,
+    Codex,
+    Agy,
+}
+
 #[derive(Subcommand)]
 pub(super) enum SetupCmd {
     /// Pair and administer direct remote machines.
@@ -128,6 +136,38 @@ pub(super) enum SetupCmd {
         /// The `claude` CLI to register the MCP server with.
         #[arg(long, value_name = "PATH")]
         claude_bin: Option<PathBuf>,
+    },
+    /// Remove Senate's MCP servers and hooks from Claude Code, Codex and agy. Dry run without --yes.
+    ///
+    /// Takes out exactly what `setup install` writes: Senate's hooks, the
+    /// `senate` MCP server when it runs Senate, Senate's `/senate` command,
+    /// Codex's trust records of Senate's hooks and agy's `mcp(senate/*)`
+    /// grant. Every other server, hook, key and comment is kept, and each
+    /// changed file is saved as `<name>.bak`. A `senate` entry that does not
+    /// run Senate is left alone. Running it again removes nothing.
+    #[command(after_help = "Examples:
+  senate setup uninstall                     Show what would be removed
+  senate setup uninstall --yes               Remove it
+  senate setup uninstall --runtime codex --yes")]
+    Uninstall {
+        /// Only this coding agent (default: all three).
+        #[arg(long, value_enum)]
+        runtime: Option<HarnessArg>,
+        /// Remove the entries.
+        #[arg(long)]
+        yes: bool,
+        /// Claude config dir (default: $CLAUDE_CONFIG_DIR, else ~/.claude).
+        #[arg(long, value_name = "DIR")]
+        claude_dir: Option<PathBuf>,
+        /// The `claude` CLI that removes the MCP server.
+        #[arg(long, value_name = "PATH")]
+        claude_bin: Option<PathBuf>,
+        /// Codex home holding config.toml (default: $CODEX_HOME, else ~/.codex).
+        #[arg(long, value_name = "DIR")]
+        codex_home: Option<PathBuf>,
+        /// agy's directory holding config/ and antigravity-cli/ (default: ~/.gemini).
+        #[arg(long, value_name = "DIR")]
+        gemini_dir: Option<PathBuf>,
     },
     /// Keep the daemon running in the background, from login.
     ///
@@ -305,6 +345,14 @@ pub(super) fn run_doctor(json: bool, fix: bool) -> anyhow::Result<()> {
         manager: &service::SystemManager,
         wsl: wsl.as_ref(),
     });
+    if let Ok(opts) = &install {
+        // After the last registration check, so the table reads as one block.
+        let at = checks
+            .iter()
+            .rposition(|c| c.id.starts_with("install"))
+            .map_or(checks.len(), |i| i + 1);
+        checks.splice(at..at, harness_rows(opts, locale));
+    }
     if paths
         .hosted(crate::paths::HOSTED_KEY)
         .join("token")
@@ -355,6 +403,99 @@ pub(super) fn run_doctor(json: bool, fix: bool) -> anyhow::Result<()> {
     if report.failed() {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+/// `doctor`'s per-runtime table: one info row per coding agent saying
+/// whether its Senate hooks and MCP server match this binary. The
+/// `install.*` checks above carry the pass/fail; these only summarise.
+fn harness_rows(opts: &install::InstallOptions, l: Locale) -> Vec<crate::doctor::Check> {
+    use install::uninstall::{HarnessState, statuses};
+    statuses(opts)
+        .into_iter()
+        .map(|row| {
+            let id = format!("harness.{}", row.harness.as_str());
+            let found = match &row.state {
+                Ok(state) => {
+                    let meaning = match state {
+                        HarnessState::Current => l.pick("与此 senate 一致", "matches this senate"),
+                        HarnessState::Outdated => l.pick(
+                            "与此 senate 不一致：运行 senate setup install --yes",
+                            "differs from this senate: run senate setup install --yes",
+                        ),
+                        HarnessState::Missing => l.pick(
+                            "没有 Senate 的条目：运行 senate setup install --yes",
+                            "no Senate entries: run senate setup install --yes",
+                        ),
+                        HarnessState::Foreign => l.pick(
+                            "名为 senate 的条目不运行 Senate",
+                            "an entry named senate does not run Senate",
+                        ),
+                        HarnessState::NotInstalled => l.pick("本机没有", "not on this machine"),
+                    };
+                    let location = if row.location.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", row.location)
+                    };
+                    format!(
+                        "{:<13} {:<15} {meaning}{location}",
+                        state.as_str(),
+                        row.harness.label()
+                    )
+                }
+                Err(error) => format!(
+                    "{:<13} {:<15} {error}",
+                    l.pick("无法读取", "unreadable"),
+                    row.harness.label()
+                ),
+            };
+            crate::doctor::Check::info(id, found)
+        })
+        .collect()
+}
+
+/// `senate setup uninstall`.
+fn run_uninstall(
+    runtime: Option<HarnessArg>,
+    yes: bool,
+    dirs: (
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+    ),
+) -> anyhow::Result<()> {
+    let (claude_dir, claude_bin, codex_home, gemini_dir) = dirs;
+    let wants = |h: HarnessArg| runtime.is_none_or(|r| r == h);
+    let choice = |h: HarnessArg| {
+        if wants(h) {
+            install::Choice::Yes
+        } else {
+            install::Choice::No
+        }
+    };
+    let config = Paths::from_env()?.config();
+    let locale = BridgeConfig::locale_at(&config);
+    // The binary path only names what `install` would write; removal
+    // matches any Senate binary.
+    let exe = std::env::current_exe().context("locating this binary")?;
+    let opts = install::InstallOptions::resolve(
+        exe,
+        claude_dir,
+        claude_bin,
+        choice(HarnessArg::Codex),
+        codex_home,
+        choice(HarnessArg::Agy),
+        gemini_dir,
+    )?
+    .with_locale(locale);
+    let plan = install::uninstall::plan(&opts, wants(HarnessArg::Claude))?;
+    let apply = yes && !plan.is_noop();
+    if apply {
+        install::uninstall::apply(&plan, &opts)?;
+    }
+    print!("{}", install::uninstall::render(&plan, &opts, apply));
     Ok(())
 }
 
@@ -622,6 +763,7 @@ pub(super) fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()>
         command,
         SetupCmd::Init { .. }
             | SetupCmd::Install { yes: true, .. }
+            | SetupCmd::Uninstall { yes: true, .. }
             | SetupCmd::Guard { .. }
             | SetupCmd::Doctor { fix: true, .. }
             | SetupCmd::Clean { yes: true, .. }
@@ -740,6 +882,18 @@ pub(super) fn run_setup(command: SetupCmd, output: Output) -> anyhow::Result<()>
             }
             Ok(())
         }
+        SetupCmd::Uninstall {
+            runtime,
+            yes,
+            claude_dir,
+            claude_bin,
+            codex_home,
+            gemini_dir,
+        } => run_uninstall(
+            runtime,
+            yes,
+            (claude_dir, claude_bin, codex_home, gemini_dir),
+        ),
         SetupCmd::Service { command } => run_service(command, output),
         SetupCmd::Guard { helper, sha256 } => {
             #[cfg(target_os = "linux")]
@@ -946,4 +1100,22 @@ fn setup_init_parses_no_user_presence_auth_flag() {
             ..
         })
     ));
+}
+
+#[test]
+fn setup_uninstall_parses_runtime_and_is_a_dry_run_by_default() {
+    use clap::Parser as _;
+    let cli = Cli::try_parse_from(["senate", "setup", "uninstall", "--runtime", "codex"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Cmd::Setup {
+            command: Some(SetupCmd::Uninstall {
+                runtime: Some(HarnessArg::Codex),
+                yes: false,
+                ..
+            }),
+            ..
+        })
+    ));
+    assert!(Cli::try_parse_from(["senate", "setup", "uninstall", "--runtime", "acp"]).is_err());
 }

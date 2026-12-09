@@ -34,7 +34,7 @@ use super::{HOOK_TIMEOUT_SECS, runtime_hook_command, write_config};
 use crate::mcp::SERVER_NAME;
 
 /// The named hook in `hooks.json` that is Senate's.
-const HOOK_NAME: &str = "senate";
+pub(super) const HOOK_NAME: &str = "senate";
 /// The grant that approves every Senate tool.
 pub const GRANT: &str = "mcp(senate/*)";
 /// `(agy hook event, hook subcommand)`.
@@ -75,7 +75,7 @@ impl AgyPlan {
     }
 }
 
-fn read(path: &Path) -> anyhow::Result<(bool, Value, KeyOrder)> {
+pub(super) fn read(path: &Path) -> anyhow::Result<(bool, Value, KeyOrder)> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok((true, json!({}), KeyOrder::default())),
         Ok(text) => Ok((
