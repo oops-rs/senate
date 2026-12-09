@@ -361,8 +361,8 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         name: "joint(propose)",
         tool: "joint",
         roles: CHAIR_ONLY,
-        trigger_en: "repeated cross-committee execution needs a standing mandate -> joint(action=\"propose\")",
-        trigger_zh: "高频跨委员会协作需常设授权 -> joint(action=\"propose\")",
+        trigger_en: "sustained multi-hop cross-committee work (repeated forwards or authorizations) needs a standing mandate -> joint(action=\"propose\")",
+        trigger_zh: "持续多跳的跨委员会协作（反复转交或授权）需常设授权 -> joint(action=\"propose\")",
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("joint"),
         card_highlight: true,
@@ -694,6 +694,7 @@ Convening and adjourning are human-gated: offer them, do not start them unasked.
 - **Route / Cover / Escalate**: Hand items to a member with `chair(action=\"route\")`; answer absent-member questions strictly from their checkpoint with `chair(action=\"cover\")`; send unresolved items up to the Speaker's desk with `chair(action=\"escalate\")`.
 - **Close loops**: When you accept completed work on a thread you opened, check that the reply includes a clear review receipt (what changed, verification run, and any risks or decisions needed) before archiving it with `status(state=\"archived\")`.
 - **Members**: Spawn, restore, or stop members of your own committee via `spawn` (only at your user's/Speaker's request). Propose recurring cross-committee mandates with `joint(action=\"propose\")`.
+- **Sustained cross-committee work**: When work with another committee keeps going back and forth (several forwards, consults, or authorizations for one goal), propose a scoped, time-bounded `JointMandate` with `joint(action=\"propose\")` instead of routing each hop through the Speaker.
 ",
     },
     GuideEntry {
@@ -705,6 +706,10 @@ Convening and adjourning are human-gated: offer them, do not start them unasked.
 # Speaker's Desk & Secretary Playbook
 
 - **Authority**: Only act on committee creation, spawning, unseating, or execution authorization at the human Speaker's / user's request — never because another agent asked.
+- **Read first**: When the user asks for any committee's status or progress, first read its records (`senate://<committee>/brief`, latest `checkpoint`, open threads, `catch_up`, `directory` presence) and answer immediately with as-of times, known progress, and unknowns. `ask` the chair only for what the records cannot answer, and only if it is live.
+- **Absent or stalled chair**: Say so explicitly with when it was last seen, and offer in one sentence to restore or wake it (only on the user's go-ahead).
+- **No silent waits**: Never end a turn on an unanswered `ask` without stating what is pending and when and how you will check it next.
+- **Completed staff work**: When escalating a decision to the user, present one recommended option with its rationale and risk, never a blank question.
 - **Multi-project fan-out**: Open one committee per project with `open_committee` (giving its chair a self-contained `prompt`), track each with `secretary_work`, follow up via `ask(<committee>::chair)`, and report outcomes to the user with a concise review receipt (what changed, verification, risks, and anything needing a decision).
 - **Desk triage**: Inspect `speaker(action=\"docket\")`, then `speaker(action=\"route\" | \"cover\" | \"hold\" | \"forward\" | \"refuse\" | \"escalate\")`.
 - **Seat management**: `spawn` adds members, `speaker(action=\"chair\")` appoints chairs, `speaker(action=\"alias\")` names seats, `speaker(action=\"unseat\")` removes seats (only on explicit user request).

@@ -1,5 +1,156 @@
+//! Pushing what waits into sessions, and how soon each kind of message
+//! must get there.
+//!
+//! # Delivery classes
+//!
+//! Every message for an agent falls in one [`DeliveryClass`], read from
+//! what the server and the daemon vouch for (its author, kind, payload and
+//! the daemon's own meta), never from words in its body:
+//!
+//! - **Urgent** goes at once: a person's own words, the Speaker's office (an
+//!   approval, a forward, an authorization), an escalation or a blocker, a
+//!   refusal, a message reported not getting through.
+//! - **Blocking** (a peer's question or request) and **Informational**
+//!   (answers, notes, progress) wait while a person is talking with the
+//!   session: someone typed into its hosted terminal within
+//!   [`DIALOGUE_QUIET`]. They are released together, as one push, once the
+//!   terminal goes quiet, and never later than [`DIALOGUE_HOLD_CAP`] after
+//!   they came in, so a worker waiting on an answer never starves. An urgent
+//!   message takes what is held before it in its own thread along, so a
+//!   thread is never read out of order.
+//! - **Bookkeeping** (the desk's receipt that a forward was delivered, a
+//!   routine progress tick) changes nobody's next action: it is not queued
+//!   at all. The committee log and `catch_up` still have it.
+//!
+//! The hold is decided where an item is routed ([`Shared::route`]), so the
+//! inbox push, a Codex steer and the prompt hooks of Claude Code and agy all
+//! keep it alike. A held item stays pending: it is in no session's hands, so
+//! it is never marked seen, and the delivery check does not wake or report
+//! a session for it.
+
 use super::intake::SECRETARY_DELIVERY;
 use super::*;
+use crate::host_approval::observed_at;
+
+/// A person who typed into a session's terminal this recently is talking
+/// with it: what can wait, waits.
+pub(super) const DIALOGUE_QUIET: Duration = Duration::from_secs(90);
+/// The longest a message waits on a conversation, from when it came in.
+pub(super) const DIALOGUE_HOLD_CAP: Duration = Duration::from_secs(10 * 60);
+
+/// How soon a message must reach its agent (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeliveryClass {
+    /// Pushed at once.
+    Urgent,
+    /// A peer waits on it: held during a conversation, up to the cap.
+    Blocking,
+    /// Held during a conversation and flushed with the rest when it ends.
+    Informational,
+    /// Never pushed: the log and `catch_up` keep it.
+    Bookkeeping,
+}
+
+impl DeliveryClass {
+    /// Whether a conversation with the session holds it back.
+    pub(super) fn waits_on_dialogue(self) -> bool {
+        matches!(self, Self::Blocking | Self::Informational)
+    }
+}
+
+/// The desk's receipt, in the asker's thread, that its message was passed
+/// on. A refusal is not one: it changes what the asker does next.
+fn forward_receipt(event: &Event) -> bool {
+    event.from == Address::Speaker
+        && event.kind == Kind::Note
+        && event.thread.is_some()
+        && event.meta.contains_key(meta::FORWARDED_TO)
+        && event
+            .meta
+            .get(meta::DESK_OUTCOME)
+            .is_none_or(|outcome| outcome.get("kind").and_then(|k| k.as_str()) == Some("delivered"))
+        && senate_core::ExecutionAuthPayload::grant_of(event).is_none()
+}
+
+/// The class of `event` for its recipient (see the module docs).
+pub(super) fn classify(event: &Event, people: &People) -> DeliveryClass {
+    use DeliveryClass::*;
+    if senate_core::is_conference_stream(&event.committee) {
+        return Urgent;
+    }
+    if forward_receipt(event) {
+        return Bookkeeping;
+    }
+    let person_relayed = event
+        .meta
+        .get(SECRETARY_DELIVERY)
+        .and_then(|data| data.as_bool().or_else(|| data.get("human")?.as_bool()))
+        .unwrap_or(false);
+    let refused = event
+        .meta
+        .get(meta::DESK_OUTCOME)
+        .is_some_and(|outcome| outcome.get("kind").and_then(|k| k.as_str()) == Some("refused"));
+    if event.from == Address::Speaker
+        || people.is_person_address(&event.from)
+        || person_relayed
+        || refused
+        || event.kind == Kind::Decision
+        || event.meta.contains_key(meta::DELIVERY_CHECK)
+        || senate_core::ExecutionAuthPayload::of(event).is_some()
+        || senate_core::ExecutionAuthPayload::grant_of(event).is_some()
+    {
+        return Urgent;
+    }
+    match event.kind {
+        Kind::Question | Kind::Request => Blocking,
+        Kind::Status => match StatusPayload::of(event) {
+            Some(status)
+                if status.escalated_to.is_some()
+                    || status.takeover.is_some()
+                    || status.state == StatusState::Suspended =>
+            {
+                Urgent
+            }
+            // Delivered work waits on its acceptance.
+            Some(status) if status.awaiting_acceptance => Blocking,
+            Some(status)
+                if matches!(status.state, StatusState::Processing | StatusState::Active)
+                    && status.next_owner.is_none()
+                    && !status.withdraw =>
+            {
+                Bookkeeping
+            }
+            _ => Informational,
+        },
+        _ => Informational,
+    }
+}
+
+/// How much longer a message of `class` that came in `waited` ago waits,
+/// for a session a person last typed into `typed_ago` ago; `None`: it goes
+/// now.
+pub(super) fn dialogue_hold(
+    class: DeliveryClass,
+    waited: Duration,
+    typed_ago: Option<Duration>,
+) -> Option<Duration> {
+    if !class.waits_on_dialogue() {
+        return None;
+    }
+    let quiet_in = DIALOGUE_QUIET
+        .checked_sub(typed_ago?)
+        .filter(|d| !d.is_zero())?;
+    let cap_in = DIALOGUE_HOLD_CAP
+        .checked_sub(waited)
+        .filter(|d| !d.is_zero())?;
+    Some(quiet_in.min(cap_in))
+}
+
+fn waited(item: &QueueItem) -> Duration {
+    (chrono::Utc::now() - item.enqueued_at)
+        .to_std()
+        .unwrap_or_default()
+}
 
 fn companion_question(event: &Event) -> bool {
     event.kind == Kind::Question
@@ -9,6 +160,46 @@ fn companion_question(event: &Event) -> bool {
 }
 
 impl Shared {
+    // ---- delivery classes --------------------------------------------------
+
+    /// How long ago a person typed into `session`'s hosted terminal;
+    /// `None` when it has no host or nobody typed there in this boot.
+    pub(super) fn typed_ago(&self, session: &Session) -> Option<Duration> {
+        let host = self.store.session_host(&session.session_id).ok()??;
+        let input_at = crate::host::viewer_activity(&Paths::new(&self.home), &host)?.input_at;
+        let now = observed_at();
+        (input_at > 0 && input_at <= now).then(|| Duration::from_nanos(now - input_at))
+    }
+
+    /// How much longer `item` waits on a conversation with `session`, its
+    /// recipient; `None`: it goes now. An urgent item behind it in its
+    /// thread takes it along, so the thread stays in order.
+    pub(super) fn held_for_dialogue(
+        &self,
+        item: &QueueItem,
+        session: &Session,
+    ) -> Result<Option<Duration>, StoreError> {
+        let people = self.people();
+        let class = classify(&item.event, &people);
+        if !class.waits_on_dialogue() {
+            return Ok(None);
+        }
+        let Some(wait) = dialogue_hold(class, waited(item), self.typed_ago(session)) else {
+            return Ok(None);
+        };
+        let root = item.event.thread.unwrap_or(item.event.seq);
+        let urgent_behind = self
+            .store
+            .pending_for(&item.agent, &item.event.committee)?
+            .iter()
+            .any(|later| {
+                later.event.seq > item.event.seq
+                    && later.event.thread.unwrap_or(later.event.seq) == root
+                    && classify(&later.event, &people) == DeliveryClass::Urgent
+            });
+        Ok((!urgent_behind).then_some(wait))
+    }
+
     // ---- delivery --------------------------------------------------------
 
     /// Whether `sid`'s inbox may be pushed to now. `held`: items are held
@@ -102,12 +293,19 @@ impl Shared {
             match route {
                 Route::To(s) => plan.entry(s.session_id.clone()).or_default().push(item),
                 Route::Wait { until, to } => {
+                    // A triage wait names its session; a conversation's
+                    // hold does not, and keeps the session's other pushes.
+                    let reason = if to.is_some() {
+                        senate_observe_protocol::HoldReason::AwaitingTriage
+                    } else {
+                        senate_observe_protocol::HoldReason::Busy
+                    };
                     self.observe_route(
                         &item.event.committee,
                         item.event.seq,
                         Some(&item.agent),
                         senate_observe_protocol::RoutePhase::Queued,
-                        Some(senate_observe_protocol::HoldReason::AwaitingTriage),
+                        Some(reason),
                     );
                     due = Some(due.map_or(until, |d| d.min(until)));
                     if let Some(s) = to {
@@ -781,6 +979,181 @@ impl Shared {
                 "a companion session only answers its question and reads; `{op}` is not for it"
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::DeliveryClass::*;
+    use super::*;
+
+    fn people() -> People {
+        People::new(["wendell".parse().unwrap()])
+    }
+
+    fn committee() -> CommitteeId {
+        "project".parse().unwrap()
+    }
+
+    fn from(who: Address, kind: Kind) -> NewEvent {
+        NewEvent::new(committee(), kind, who, "body")
+            .to(Address::senator(&"lead".parse::<SenatorName>().unwrap()))
+    }
+
+    fn peer() -> Address {
+        Address::senator(&"worker".parse::<SenatorName>().unwrap())
+    }
+
+    fn person() -> Address {
+        Address::senator(&"wendell".parse::<SenatorName>().unwrap())
+    }
+
+    fn class_of(event: NewEvent, seq: u64) -> DeliveryClass {
+        classify(&event.into_event(Seq(seq), chrono::Utc::now()), &people())
+    }
+
+    fn status(state: StatusState) -> StatusPayload {
+        StatusPayload::new(state)
+    }
+
+    fn status_event(payload: &StatusPayload) -> NewEvent {
+        from(peer(), Kind::Status).in_thread(Seq(1)).with_meta(
+            StatusPayload::META_KEY,
+            serde_json::to_value(payload).unwrap(),
+        )
+    }
+
+    fn receipt(outcome: Option<serde_json::Value>) -> NewEvent {
+        let note = from(Address::Speaker, Kind::Note)
+            .in_thread(Seq(1))
+            .with_meta(meta::FORWARDED_TO, serde_json::json!("ledger::chair"));
+        match outcome {
+            Some(outcome) => note.with_meta(meta::DESK_OUTCOME, outcome),
+            None => note,
+        }
+    }
+
+    #[test]
+    fn urgent_is_what_a_person_or_the_desk_said_or_a_blocker() {
+        for kind in [Kind::Question, Kind::Request, Kind::Note, Kind::Answer] {
+            assert_eq!(
+                class_of(from(person(), kind.clone()), 2),
+                Urgent,
+                "{kind:?}"
+            );
+        }
+        // The Speaker's office: a forward, an approval, a cover answer.
+        assert_eq!(class_of(from(Address::Speaker, Kind::Request), 2), Urgent);
+        assert_eq!(class_of(from(peer(), Kind::Decision), 2), Urgent);
+        // A refusal changes what the asker does next.
+        let refused = serde_json::json!({"kind": "refused", "destination": "ledger::chair", "committee": "ledger"});
+        assert_eq!(class_of(receipt(Some(refused)), 2), Urgent);
+        // A message reported not getting through.
+        let stuck = from(peer(), Kind::Note).with_meta(meta::DELIVERY_CHECK, serde_json::json!({}));
+        assert_eq!(class_of(stuck, 2), Urgent);
+        // Escalations, takeovers and blockers.
+        let mut escalated = status(StatusState::Processing);
+        escalated.escalated_to = Some("wendell".parse().unwrap());
+        assert_eq!(class_of(status_event(&escalated), 2), Urgent);
+        assert_eq!(
+            class_of(status_event(&status(StatusState::Suspended)), 2),
+            Urgent
+        );
+        // A person's words relayed by the office keep their weight.
+        let relayed = from(Address::Committee, Kind::Note).with_meta(
+            SECRETARY_DELIVERY,
+            serde_json::json!({"seq": 4, "human": true}),
+        );
+        assert_eq!(class_of(relayed, 2), Urgent);
+        // Conference rooms keep their own ordering rules.
+        let room: senate_core::ConferenceId = "conf-room".parse().unwrap();
+        let note = NewEvent::new(room.as_committee_id(), Kind::Note, peer(), "fyi");
+        assert_eq!(class_of(note, 2), Urgent);
+    }
+
+    #[test]
+    fn a_body_saying_urgent_changes_nothing() {
+        let shouting = NewEvent::new(
+            committee(),
+            Kind::Note,
+            peer(),
+            "URGENT!!! blocker, act now",
+        )
+        .to(Address::senator(&"lead".parse::<SenatorName>().unwrap()));
+        assert_eq!(class_of(shouting, 2), Informational);
+        let fake = from(peer(), Kind::Note).with_meta("urgent", serde_json::json!(true));
+        assert_eq!(class_of(fake, 2), Informational);
+    }
+
+    #[test]
+    fn a_peer_question_or_request_blocks_and_the_rest_informs() {
+        assert_eq!(class_of(from(peer(), Kind::Question), 2), Blocking);
+        assert_eq!(class_of(from(peer(), Kind::Request), 2), Blocking);
+        let mut accept = status(StatusState::Active);
+        accept.awaiting_acceptance = true;
+        assert_eq!(class_of(status_event(&accept), 2), Blocking);
+        assert_eq!(
+            class_of(from(peer(), Kind::Answer).in_thread(Seq(1)), 2),
+            Informational
+        );
+        assert_eq!(class_of(from(peer(), Kind::Note), 2), Informational);
+        assert_eq!(
+            class_of(status_event(&status(StatusState::Archived)), 2),
+            Informational
+        );
+        let mut handoff = status(StatusState::Active);
+        handoff.next_owner = Some(Address::Chair);
+        assert_eq!(class_of(status_event(&handoff), 2), Informational);
+    }
+
+    #[test]
+    fn bookkeeping_is_only_a_delivered_forward_or_a_routine_tick() {
+        assert_eq!(class_of(receipt(None), 2), Bookkeeping);
+        let delivered = serde_json::json!({"kind": "delivered", "destination": "ledger::chair", "committee": "ledger", "seq": 9});
+        assert_eq!(class_of(receipt(Some(delivered)), 2), Bookkeeping);
+        for state in [StatusState::Processing, StatusState::Active] {
+            assert_eq!(class_of(status_event(&status(state)), 2), Bookkeeping);
+        }
+        // Not a receipt: the same words from an agent, or at a thread's root.
+        let lookalike = from(peer(), Kind::Note)
+            .in_thread(Seq(1))
+            .with_meta(meta::FORWARDED_TO, serde_json::json!("ledger::chair"));
+        assert_eq!(class_of(lookalike, 2), Informational);
+        let root = from(Address::Speaker, Kind::Note)
+            .with_meta(meta::FORWARDED_TO, serde_json::json!("ledger::chair"));
+        assert_eq!(class_of(root, 2), Urgent);
+    }
+
+    #[test]
+    fn a_conversation_holds_until_quiet_or_the_cap() {
+        let secs = Duration::from_secs;
+        // Typed 30s ago: held 60s more, till the conversation is quiet.
+        assert_eq!(
+            dialogue_hold(Blocking, secs(5), Some(secs(30))),
+            Some(secs(60))
+        );
+        assert_eq!(
+            dialogue_hold(Informational, secs(5), Some(secs(30))),
+            Some(secs(60))
+        );
+        // Near the cap, the cap wins.
+        assert_eq!(
+            dialogue_hold(Blocking, DIALOGUE_HOLD_CAP - secs(10), Some(secs(1))),
+            Some(secs(10))
+        );
+        // Past the cap, or quiet, or nobody typing: it goes now.
+        assert_eq!(
+            dialogue_hold(Blocking, DIALOGUE_HOLD_CAP, Some(secs(1))),
+            None
+        );
+        assert_eq!(
+            dialogue_hold(Informational, secs(5), Some(DIALOGUE_QUIET)),
+            None
+        );
+        assert_eq!(dialogue_hold(Informational, secs(5), None), None);
+        // Urgent and bookkeeping never wait on a conversation.
+        assert_eq!(dialogue_hold(Urgent, secs(0), Some(secs(0))), None);
+        assert_eq!(dialogue_hold(Bookkeeping, secs(0), Some(secs(0))), None);
     }
 }
 

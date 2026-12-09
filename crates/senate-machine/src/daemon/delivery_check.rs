@@ -233,6 +233,38 @@ fn age(row: &Tracked) -> Duration {
         .unwrap_or_default()
 }
 
+/// Split `rows` into those the check follows and the items held for hooks
+/// that wait on a conversation a person last typed in `typed_ago` ago,
+/// with how soon the first of those may go. Only held items wait: what a
+/// runtime already took is followed as before.
+fn dialogue_deferred_rows(
+    rows: Vec<Tracked>,
+    people: &People,
+    typed_ago: Duration,
+) -> (Vec<Tracked>, Option<Duration>) {
+    use super::delivery::{classify, dialogue_hold};
+    let mut until: Option<Duration> = None;
+    let rest = rows
+        .into_iter()
+        .filter(|row| {
+            if row.item.status != ItemStatus::Queued {
+                return true;
+            }
+            let waited = (chrono::Utc::now() - row.item.enqueued_at)
+                .to_std()
+                .unwrap_or_default();
+            match dialogue_hold(classify(&row.item.event, people), waited, Some(typed_ago)) {
+                Some(wait) => {
+                    until = Some(until.map_or(wait, |u| u.min(wait)));
+                    false
+                }
+                None => true,
+            }
+        })
+        .collect();
+    (rest, until)
+}
+
 fn keys_of_rows<'a>(rows: impl IntoIterator<Item = &'a Tracked>) -> Vec<ItemKey> {
     rows.into_iter().map(|row| row.item.key()).collect()
 }
@@ -480,6 +512,13 @@ impl Shared {
             let Some(session) = sessions.iter().find(|s| s.session_id == sid) else {
                 continue;
             };
+            // What waits on a conversation is neither woken for nor stuck:
+            // looked at again once the conversation goes quiet.
+            let (rows, until_quiet) = self.dialogue_deferred(session, rows);
+            if let Some(wait) = until_quiet {
+                let at = Instant::now() + wait.max(Duration::from_millis(50));
+                due = Some(due.map_or(at, |d| d.min(at)));
+            }
             // A runtime writes what it took into its record a moment after
             // taking it: look once more soon, whatever else is due later.
             let first_look = rows
@@ -497,6 +536,23 @@ impl Shared {
         // said in it, with no later pass to wait for.
         self.tell_recovered().await?;
         Ok(due)
+    }
+
+    /// Split off the items held for `session`'s hooks that wait on a
+    /// person talking with it ([`super::delivery`]'s dialogue hold): the
+    /// rest, and how soon the first of those may go.
+    fn dialogue_deferred(
+        &self,
+        session: &Session,
+        rows: Vec<Tracked>,
+    ) -> (Vec<Tracked>, Option<Duration>) {
+        if !rows.iter().any(|row| row.item.status == ItemStatus::Queued) {
+            return (rows, None);
+        }
+        let Some(typed_ago) = self.typed_ago(session) else {
+            return (rows, None);
+        };
+        dialogue_deferred_rows(rows, &self.people(), typed_ago)
     }
 
     /// Check one session with something not known seen. Returns when to
@@ -1250,5 +1306,59 @@ mod tests {
         );
         assert_eq!(blocked_recheck(Why::NotHosted, five_min), five_min);
         assert_eq!(blocked_recheck(Why::OldHost, five_min), five_min);
+    }
+
+    /// Items held for hooks that wait on a conversation are neither woken
+    /// for nor reported: they are looked at again once it goes quiet. What
+    /// a runtime already took, an urgent item, and anything past the cap
+    /// are followed as before.
+    #[test]
+    fn what_waits_on_a_conversation_is_not_followed_until_it_ends() {
+        let agent: SenatorName = "worker".parse().unwrap();
+        let committee: CommitteeId = "project".parse().unwrap();
+        let people = People::new(["alice".parse().unwrap()]);
+        let row = |seq: u64, from: &str, status: ItemStatus, waited: Duration| Tracked {
+            item: QueueItem {
+                agent: agent.clone(),
+                event: NewEvent::new(
+                    committee.clone(),
+                    Kind::Question,
+                    Address::senator(&from.parse::<SenatorName>().unwrap()),
+                    "q",
+                )
+                .to(Address::senator(&agent))
+                .into_event(Seq(seq), chrono::Utc::now()),
+                status,
+                session_id: Some("s".into()),
+                enqueued_at: chrono::Utc::now() - chrono::Duration::from_std(waited).unwrap(),
+                redelivered: false,
+            },
+            via: None,
+            injected_at: None,
+            seen_at: None,
+            acted_at: None,
+            stuck_at: None,
+        };
+        let secs = Duration::from_secs;
+        let rows = vec![
+            row(1, "bob", ItemStatus::Queued, secs(10)),
+            row(2, "alice", ItemStatus::Queued, secs(10)),
+            row(3, "bob", ItemStatus::Delivered, secs(10)),
+            row(
+                4,
+                "bob",
+                ItemStatus::Queued,
+                super::super::delivery::DIALOGUE_HOLD_CAP,
+            ),
+        ];
+        let (rest, until) = dialogue_deferred_rows(rows.clone(), &people, secs(30));
+        let kept: Vec<u64> = rest.iter().map(|r| r.item.event.seq.0).collect();
+        assert_eq!(kept, vec![2, 3, 4]);
+        assert_eq!(until, Some(secs(60)));
+        // Quiet: nothing waits.
+        let (rest, until) =
+            dialogue_deferred_rows(rows, &people, super::super::delivery::DIALOGUE_QUIET);
+        assert_eq!(rest.len(), 4);
+        assert_eq!(until, None);
     }
 }

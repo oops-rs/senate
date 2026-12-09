@@ -877,6 +877,23 @@ fn execution_auth_words(
     (via, note)
 }
 
+/// One sentence, at the moment cross-committee work needs the Speaker for
+/// each hop: a chair can propose a standing mandate instead. Only a person
+/// activates one.
+fn joint_nudge(locale: Locale) -> &'static str {
+    locale.pick(
+        "若与该委员会的协作会持续多轮，可用 mcp__senate__joint(action=\"propose\") 提议一项有范围、有期限的常设授权（JointMandate），由本人批准后生效。",
+        " If work with that committee will keep going back and forth, propose a scoped, time-bounded standing mandate (JointMandate) with mcp__senate__joint(action=\"propose\"); a person activates it.",
+    )
+}
+
+/// Whether the reader chairs `event`'s committee, as far as it knows.
+fn reads_as_chair(event: &Event, me: &Reader) -> bool {
+    me.chairs
+        .get(&event.committee)
+        .is_some_and(|chair| me.me == Address::senator(chair))
+}
+
 /// Receipt text for a local cross-committee request the desk has forwarded.
 pub fn forwarded_request_status(
     committee: &CommitteeId,
@@ -958,11 +975,13 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         return Some(match locale {
             Locale::Zh => {
                 format!(
-                    "↳ 跨委员会讨论。{action}：{answer}。如需执行，请通过 mcp__senate__ask(to=\"<committee>::chair\", request=true) 提交请求，由 Speaker 转交并授权。"
+                    "↳ 跨委员会讨论。{action}：{answer}。如需执行，请通过 mcp__senate__ask(to=\"<committee>::chair\", request=true) 提交请求，由 Speaker 转交并授权。{}",
+                    joint_nudge(locale)
                 )
             }
             Locale::En => format!(
-                "↳ Cross-committee discussion. {action} with {answer}. For execution, open a formal request with mcp__senate__ask(to=\"<committee>::chair\", request=true) and route it through the Speaker for authorization."
+                "↳ Cross-committee discussion. {action} with {answer}. For execution, open a formal request with mcp__senate__ask(to=\"<committee>::chair\", request=true) and route it through the Speaker for authorization.{}",
+                joint_nudge(locale)
             ),
         });
     }
@@ -1010,9 +1029,14 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             });
         }
         let status = forwarded_request_status(&event.committee, root, false, locale);
+        let nudge = if reads_as_chair(event, me) {
+            joint_nudge(locale)
+        } else {
+            ""
+        };
         return Some(locale.pick(
-            format!("↳ 此跨委员会请求缺少服务端验证的执行授权。{status} 请等待该 thread 的授权通知。等待期间如需回复，请用 {answer}{back}。"),
-            format!("↳ This cross-committee request lacks server-verified execution authorization. {status} Wait for the grant in this thread before proceeding. Use {answer} if you need to reply while waiting{back}."),
+            format!("↳ 此跨委员会请求缺少服务端验证的执行授权。{status} 请等待该 thread 的授权通知。等待期间如需回复，请用 {answer}{back}。{nudge}"),
+            format!("↳ This cross-committee request lacks server-verified execution authorization. {status} Wait for the grant in this thread before proceeding. Use {answer} if you need to reply while waiting{back}.{nudge}"),
         ));
     }
     if let Some(line) = conference_footer(event, locale) {
@@ -2933,6 +2957,18 @@ mod tests {
         );
         assert!(!control.contains("Proceed directly"), "{control}");
         assert!(!control.contains("authorized by"), "{control}");
+        // A member is not nudged; the committee's chair is, once, at the gate.
+        assert!(!control.contains("joint(action=\"propose\")"), "{control}");
+        let as_chair =
+            alices_agent().with_chair(forwarded.committee.clone(), "claude".parse().unwrap());
+        let chair_view = render_event(&forwarded, &as_chair, EN);
+        assert_eq!(
+            chair_view.matches("joint(action=\"propose\")").count(),
+            1,
+            "{chair_view}"
+        );
+        let chair_zh = render_event(&forwarded, &as_chair, Locale::Zh);
+        assert!(chair_zh.contains("joint(action=\"propose\")"), "{chair_zh}");
 
         // Secretary proxy with optional note bypasses confirmation and renders proxy provenance.
         forwarded.meta.insert(

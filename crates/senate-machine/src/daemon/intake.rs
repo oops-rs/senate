@@ -653,7 +653,11 @@ impl Shared {
             && !(event.committee.as_str() != default_secretary::COMMITTEE
                 && secretary_summon_recipient(event, agent))
             && !(event.meta.contains_key(meta::CONFERENCE_REPORT)
-                && conference_target(event, agent));
+                && conference_target(event, agent))
+            // Bookkeeping changes nobody's next action: it stays in the
+            // log and `catch_up`, and wakes nobody.
+            && super::delivery::classify(event, &self.people())
+                != super::delivery::DeliveryClass::Bookkeeping;
         let cap = if directed {
             self.unbound_cap(agent, &event.committee)?
         } else {
@@ -999,6 +1003,17 @@ impl Shared {
                 }
             }
         }
+        // A person is talking with the recipient: what can wait, waits
+        // (see `delivery`'s module docs). Held unrouted (`to: None`), so
+        // the session's urgent items still go and no session holds it.
+        if let Some(session) = target
+            && let Some(wait) = self.held_for_dialogue(item, session)?
+        {
+            return Ok(Route::Wait {
+                until: Instant::now() + wait,
+                to: None,
+            });
+        }
         Ok(target.map_or(Route::Nowhere, Route::To))
     }
 
@@ -1243,6 +1258,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    use super::super::delivery::{DIALOGUE_HOLD_CAP, DIALOGUE_QUIET};
     use super::*;
     use crate::session::CommitteeSource;
     use futures::FutureExt as _;
@@ -1608,6 +1624,217 @@ mod tests {
         event.meta.get_mut(meta::CONFERENCE_INVITE).unwrap()["profile"] = serde_json::Value::Null;
         let banner = conference_invite_banner(&event, Some("local"), Locale::En).unwrap();
         assert!(banner.contains("`local`"));
+    }
+
+    /// A hosted Claude session of `agent` on `project`, its host, and the
+    /// host's owner lock (held while it runs).
+    fn hosted_session(
+        home: &Path,
+        shared: &Shared,
+        agent: &SenatorName,
+        project: &CommitteeId,
+    ) -> anyhow::Result<(Session, EventId, std::fs::File)> {
+        let host_id = EventId::new();
+        let dir = crate::host::directory(&Paths::new(home), &host_id);
+        std::fs::create_dir_all(&dir)?;
+        // A running host holds its owner lock.
+        let owner = std::fs::File::create(dir.join("owner"))?;
+        owner.lock()?;
+        let session = shared.store.register_hosted_session(
+            &conference_session(home, agent, project),
+            &host_id,
+            project,
+            None,
+            &crate::ipc::HostedModel::default(),
+            false,
+            Default::default(),
+        )?;
+        Ok((session, host_id, owner))
+    }
+
+    fn typed(home: &Path, host_id: &EventId, ago: Duration) -> anyhow::Result<()> {
+        let activity = crate::host::ViewerActivity {
+            attached: true,
+            input_at: crate::host_approval::observed_at() - ago.as_nanos() as u64,
+            detached_at: 0,
+            tty: None,
+        };
+        let dir = crate::host::directory(&Paths::new(home), host_id);
+        std::fs::write(dir.join("viewer.json"), serde_json::to_vec(&activity)?)?;
+        Ok(())
+    }
+
+    fn pushing_fixture(home: &Path) -> (Arc<Shared>, Arc<ConferencePushes>) {
+        let mut shared = conference_fixture(home);
+        let pushes = Arc::new(ConferencePushes(Mutex::new(Vec::new())));
+        Arc::get_mut(&mut shared).unwrap().ladder = Ladder::new(vec![pushes.clone()]);
+        (shared, pushes)
+    }
+
+    fn seqs(pushes: &ConferencePushes) -> Vec<Vec<u64>> {
+        lock(&pushes.0)
+            .iter()
+            .map(|batch| batch.iter().map(|e| e.seq.0).collect())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_conversation_holds_what_can_wait_and_flushes_it_as_one_push() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, pushes) = pushing_fixture(home.path());
+        let agent: SenatorName = "worker".parse().unwrap();
+        let project: CommitteeId = "project".parse().unwrap();
+        let (_, host, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        typed(home.path(), &host, Duration::from_secs(5))?;
+        shared
+            .store
+            .seed_cursor(&agent, &project, Seq::ZERO, Seq::ZERO)?;
+        let to = |from: Address, kind: Kind, seq: u64| {
+            NewEvent::new(project.clone(), kind, from, format!("message {seq}"))
+                .to(Address::senator(&agent))
+                .into_event(Seq(seq), chrono::Utc::now())
+        };
+        let peer = Address::senator(&"bob".parse::<SenatorName>().unwrap());
+        let person = Address::senator(&"alice".parse::<SenatorName>().unwrap());
+        // In a thread already open: a root question would wait on triage.
+        let mut question = to(peer.clone(), Kind::Question, 1);
+        question.thread = Some(Seq(0));
+        for event in [
+            question.clone(),
+            to(peer.clone(), Kind::Note, 2),
+            to(person, Kind::Note, 3),
+        ] {
+            shared.store.ingest(&agent, &event, true, None)?;
+        }
+
+        // The person is talking with it: only their own message goes.
+        shared.delivery_pass().await?;
+        assert_eq!(seqs(&pushes), vec![vec![3]]);
+        for seq in [1, 2] {
+            let item = shared.store.item(&agent, &project, Seq(seq))?.unwrap();
+            assert_eq!(
+                item.status,
+                ItemStatus::Pending,
+                "seq {seq} is held unrouted"
+            );
+            assert_eq!(item.session_id, None, "no session holds seq {seq}");
+        }
+        // Held items are not seen, and nothing reports them stuck.
+        let tracked = shared.store.local_deliveries(&question)?;
+        assert!(tracked.iter().all(|d| !d.stuck));
+        assert!(shared.standings().values().all(|s| !s.stuck));
+
+        // The hook path keeps the same hold.
+        let session = shared.store.session("conference-session")?.unwrap();
+        let cands = [&session];
+        for seq in [1, 2] {
+            let item = shared.store.item(&agent, &project, Seq(seq))?.unwrap();
+            assert!(matches!(
+                shared.route(&item, &cands)?,
+                Route::Wait { to: None, .. }
+            ));
+        }
+
+        // The conversation went quiet: the rest goes as one push.
+        typed(home.path(), &host, DIALOGUE_QUIET + Duration::from_secs(1))?;
+        lock(&shared.pushes).clear(); // past the push spacing
+        shared.delivery_pass().await?;
+        assert_eq!(seqs(&pushes), vec![vec![3], vec![1, 2]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_held_message_goes_at_its_cap_or_with_an_urgent_one_in_its_thread()
+    -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, pushes) = pushing_fixture(home.path());
+        let agent: SenatorName = "worker".parse().unwrap();
+        let project: CommitteeId = "project".parse().unwrap();
+        let (session, host, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        typed(home.path(), &host, Duration::from_secs(1))?;
+        shared
+            .store
+            .seed_cursor(&agent, &project, Seq::ZERO, Seq::ZERO)?;
+        let peer = Address::senator(&"bob".parse::<SenatorName>().unwrap());
+        let person = Address::senator(&"alice".parse::<SenatorName>().unwrap());
+        let question = NewEvent::new(project.clone(), Kind::Question, peer.clone(), "q")
+            .to(Address::senator(&agent))
+            .in_thread(Seq(1))
+            .into_event(Seq(2), chrono::Utc::now());
+        shared.store.ingest(&agent, &question, true, None)?;
+
+        // Starvation cap: a question that waited past it goes even mid-talk.
+        let mut item = shared.store.item(&agent, &project, Seq(2))?.unwrap();
+        let cands = [&session];
+        assert!(matches!(shared.route(&item, &cands)?, Route::Wait { .. }));
+        item.enqueued_at -= chrono::Duration::from_std(DIALOGUE_HOLD_CAP)?;
+        assert!(matches!(shared.route(&item, &cands)?, Route::To(_)));
+
+        // An unrelated peer note stays held; the person's reply in thread 1
+        // takes the question before it along, in order.
+        let other = NewEvent::new(project.clone(), Kind::Note, peer, "fyi")
+            .to(Address::senator(&agent))
+            .into_event(Seq(3), chrono::Utc::now());
+        let reply = NewEvent::new(project.clone(), Kind::Note, person, "do this first")
+            .to(Address::senator(&agent))
+            .in_thread(Seq(1))
+            .into_event(Seq(4), chrono::Utc::now());
+        shared.store.ingest(&agent, &other, true, None)?;
+        shared.store.ingest(&agent, &reply, true, None)?;
+        shared.delivery_pass().await?;
+        assert_eq!(seqs(&pushes), vec![vec![2, 4]]);
+        assert_eq!(
+            shared.store.item(&agent, &project, Seq(3))?.unwrap().status,
+            ItemStatus::Pending
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bookkeeping_is_logged_but_never_queued() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let shared = conference_fixture(home.path());
+        let agent: SenatorName = "worker".parse().unwrap();
+        let project: CommitteeId = "project".parse().unwrap();
+        shared
+            .store
+            .upsert_session(&conference_session(home.path(), &agent, &project))?;
+        shared
+            .store
+            .seed_cursor(&agent, &project, Seq::ZERO, Seq::ZERO)?;
+        let note = |seq: u64, outcome: &str| {
+            NewEvent::new(
+                project.clone(),
+                Kind::Note,
+                Address::Speaker,
+                "alice approved forwarding. Delivered to ledger::chair #4.",
+            )
+            .to(Address::senator(&agent))
+            .in_thread(Seq(1))
+            .with_meta(meta::FORWARDED_TO, serde_json::json!("ledger::chair"))
+            .with_meta(
+                meta::DESK_OUTCOME,
+                serde_json::json!({"kind": outcome, "destination": "ledger::chair", "committee": "ledger", "seq": 4}),
+            )
+            .into_event(Seq(seq), chrono::Utc::now())
+        };
+        let dirty = Notify::new();
+        shared
+            .ingest_one(&agent, &note(2, "delivered"), &dirty)
+            .await
+            .map_err(intake_error)?;
+        assert!(shared.store.item(&agent, &project, Seq(2))?.is_none());
+        assert_eq!(shared.store.delivered_cursor(&agent, &project)?, Seq(2));
+        // A refusal is not bookkeeping: the asker has to act on it.
+        shared
+            .ingest_one(&agent, &note(3, "refused"), &dirty)
+            .await
+            .map_err(intake_error)?;
+        assert_eq!(
+            shared.store.item(&agent, &project, Seq(3))?.unwrap().status,
+            ItemStatus::Pending
+        );
+        Ok(())
     }
 
     #[test]
