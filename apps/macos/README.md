@@ -13,7 +13,13 @@ newline-delimited JSON IPC the hooks and the MCP server use. It holds no
 state of its own beyond reply drafts and settings, and never talks to a
 Senate server. When the daemon is down the window says why, keeps retrying
 (0.5 s doubling to 10 s), offers *Try Now*, and shows the command that
-installs the daemon as a service; it never starts it itself.
+installs the daemon as a service. A release build carries its own `senate`
+and `senated` (`Contents/Helpers`): when nobody has set Senate up in
+`~/.senate`, the window offers *Install & Start*, which installs them in
+`~/Library/Application Support/dev.senate.app/bin` and runs `senate setup
+--local --yes`; the app then keeps them on its own version after each update
+(`ManagedDaemon.swift`). It updates itself from GitHub releases
+(`AppUpdater.swift`).
 
 ## Build, run, test
 

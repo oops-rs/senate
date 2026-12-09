@@ -50,6 +50,14 @@ struct Report<'a> {
 pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
     let target = Target::current(locale)?;
     let exe = std::env::current_exe().context("locating this binary")?;
+    // Senate.app's own binaries (a link to them included) are updated by
+    // updating the app.
+    let home = super::Paths::from_env()
+        .ok()
+        .map(|paths| paths.home().to_path_buf());
+    if update::app_managed(&exe.canonicalize().unwrap_or(exe.clone()), home.as_deref()) {
+        anyhow::bail!("{}", update::app_managed_message(locale));
+    }
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
     let want = Want {
         version: args.version.clone(),

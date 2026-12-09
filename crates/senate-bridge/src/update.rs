@@ -208,6 +208,41 @@ pub fn homebrew_managed(exe: &Path, cellar: Option<&Path>) -> bool {
         .any(|cellar| exe.starts_with(cellar))
 }
 
+/// The marker Senate.app writes beside the `senate` and `senated` it
+/// installs, and in the Senate home it set up
+/// (apps/macos/Senate/ManagedDaemon.swift).
+pub const APP_MANAGED_MARKER: &str = ".managed-by-app";
+
+/// Whether `exe` (canonical) is a `senate` Senate.app manages: in an app
+/// bundle's `Contents/Helpers`, under the app's
+/// `Application Support/dev.senate.app`, or beside its marker; or whether
+/// the Senate home `home` is one the app set up. Senate.app updates those
+/// binaries itself, so `senate update` leaves them alone. A binary someone
+/// installed by hand elsewhere, for a home they set up, is not.
+pub fn app_managed(exe: &Path, home: Option<&Path>) -> bool {
+    let in_bundle = exe.parent().is_some_and(|helpers| {
+        helpers.ends_with("Contents/Helpers")
+            && helpers
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::extension)
+                .is_some_and(|ext| ext == "app")
+    });
+    let in_support = exe
+        .ancestors()
+        .any(|dir| dir.ends_with("Library/Application Support/dev.senate.app"));
+    let marked = |dir: Option<&Path>| dir.is_some_and(|d| d.join(APP_MANAGED_MARKER).exists());
+    in_bundle || in_support || marked(exe.parent()) || marked(home)
+}
+
+/// Why `senate update` refuses an app-managed `senate`.
+pub fn app_managed_message(locale: Locale) -> &'static str {
+    locale.pick(
+        "Senate 由 Senate.app 管理。请更新 Senate.app 来升级 senate 和 senated。",
+        "Senate is managed by Senate.app. Update Senate.app to upgrade `senate` and `senated`.",
+    )
+}
+
 /// What `senate update` would do, before it downloads anything.
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
@@ -766,6 +801,43 @@ mod tests {
             Path::new("/custom/brew/Cellar/senate/1/bin/senate"),
             Some(Path::new("/custom/brew/Cellar"))
         ));
+    }
+
+    #[test]
+    fn app_managed_binaries_are_recognised_by_place_or_marker() {
+        let none = |p: &str| app_managed(Path::new(p), None);
+        assert!(none("/Applications/Senate.app/Contents/Helpers/senate"));
+        assert!(none(
+            "/Users/me/Applications/Senate.app/Contents/Helpers/senate"
+        ));
+        assert!(none(
+            "/Users/me/Library/Application Support/dev.senate.app/bin/senate"
+        ));
+        assert!(!none("/Users/me/.local/bin/senate"));
+        assert!(!none("/opt/homebrew/Cellar/senate/0.25.0/bin/senate"));
+        assert!(!none("/Users/me/src/Contents/Helpers/senate"));
+        assert!(!none(
+            "/Users/me/Library/Application Support/dev.senate.app.old/bin/senate"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let exe = bin.join("senate");
+        assert!(!app_managed(&exe, Some(&home)));
+        std::fs::write(home.join(APP_MANAGED_MARKER), "Senate.app\n").unwrap();
+        assert!(app_managed(&exe, Some(&home)));
+        assert!(!app_managed(&exe, None));
+        std::fs::write(bin.join(APP_MANAGED_MARKER), "0.25.0\n").unwrap();
+        assert!(app_managed(&exe, None));
+    }
+
+    #[test]
+    fn the_app_managed_refusal_names_the_app() {
+        assert!(app_managed_message(EN).contains("Update Senate.app"));
+        assert!(app_managed_message(Locale::Zh).contains("Senate.app"));
     }
 
     #[test]

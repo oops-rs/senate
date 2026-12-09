@@ -320,6 +320,38 @@ final class CoreStore {
     /// The Senate home the core uses.
     var senateHome: String? { core?.senateHome() }
 
+    /// The app itself, not the unit tests' host and not a headless run:
+    /// what may install a daemon or look for updates.
+    nonisolated static var isAppRun: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil && !headless
+    }
+
+    // MARK: The daemon Senate.app manages (ManagedDaemon)
+
+    /// Install and start the daemon from the app's own binaries (or start
+    /// an app-managed one again), then reach it.
+    func installManagedDaemon(_ managed: ManagedDaemon = .forApp()) async throws {
+        let person = ManagedDaemon.handle(NSUserName())
+        try await Task.detached {
+            try managed.install(path: ManagedDaemon.loginPath(), person: person)
+        }.value
+        reconnect()
+    }
+
+    /// At launch: when the app's binaries changed since it installed its
+    /// daemon (the app was updated), put the new ones in and restart the
+    /// service on them.
+    func syncManagedDaemon(_ managed: ManagedDaemon = .forApp()) async {
+        guard managed.needsSync, managed.manages(homeInUse: senateHome) else { return }
+        do {
+            try await Task.detached { try managed.sync(path: ManagedDaemon.loginPath()) }.value
+            reconnect()
+        } catch {
+            Log.app.error("managed daemon sync: \(error.localizedDescription, privacy: .public)")
+            actionError = error.localizedDescription
+        }
+    }
+
     /// Start over with another Senate home (Settings): the old core and its
     /// connection go, a new one connects.
     func restart() {

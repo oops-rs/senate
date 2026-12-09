@@ -114,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// The main menu, while Senate is in the Dock. About with Senate's own
-/// credits; the View menu's sections, Refresh and Find; the Session menu's
+/// credits and Check for Updates…; the View menu's sections, Refresh and Find; the Session menu's
 /// view modes (⌃⌘1–3), Stop (⌘.), Resume (⇧⌘R) and copies. Settings…, Quit,
 /// Close, Edit (copy, paste, select all), Window and Help are the system's.
 /// The same shortcuts work menu-bar only, from the window's own buttons.
@@ -126,6 +126,8 @@ struct SenateCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
             Button(L("menu.about")) { About.show() }
+            Button(L("update.check")) { Task { await AppUpdater.shared.check(manual: true) } }
+                .disabled(AppUpdater.shared.busy)
         }
         CommandGroup(before: .sidebar) {
             Button(CoreStore.Section.inbox.title) {

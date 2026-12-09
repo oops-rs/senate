@@ -14,8 +14,9 @@
 #   SENATE_BUNDLED_SCENES  folder of built-in .senatescene archives to ship in
 #                          the app (default apps/macos/BundledScenes; see its README)
 #
-# Output in build/release/: Senate.app, Senate-<version>.dmg, and the
-# separate remote administrator helper and its SHA-256 checksum.
+# Output in build/release/: Senate.app (with senate and senated in
+# Contents/Helpers), Senate-<version>.dmg, and the separate remote
+# administrator helper and its SHA-256 checksum.
 set -euo pipefail
 
 app_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +29,7 @@ notarize=1
 for arg in "$@"; do
   case "$arg" in
     --no-notarize) notarize=0 ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "release.sh: unknown argument $arg" >&2; exit 2 ;;
   esac
 done
@@ -104,9 +105,16 @@ cargo build --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "
   -p senate-bridge -p senated --bin senate --bin senated
 cp "$repo/target/release/senate" "$out/senate"
 cp "$repo/target/release/senated" "$out/senated"
+# Signed as the CLI archive's are (dev.senate.cli, dev.senate.daemon), with
+# the hardened runtime: these are also the helpers the app carries.
+codesign --force --options runtime --identifier dev.senate.cli \
+  --sign "$identity" "$helper_timestamp" "$out/senate"
+codesign --force --options runtime --identifier dev.senate.daemon \
+  --sign "$identity" "$helper_timestamp" "$out/senated"
 if [[ -n "$team" ]]; then
-  codesign --force --options runtime --identifier dev.senate.daemon \
-    --sign "$identity" "$helper_timestamp" "$out/senated"
+  codesign --verify --strict \
+    -R "=anchor apple generic and identifier \"dev.senate.cli\" and certificate leaf[subject.OU] = \"$team\"" \
+    "$out/senate"
   codesign --verify --strict \
     -R "=anchor apple generic and identifier \"dev.senate.daemon\" and certificate leaf[subject.OU] = \"$team\"" \
     "$out/senated"
@@ -140,6 +148,21 @@ ditto "$archive/Products/Applications/Senate.app" "$out/Senate.app"
 app="$out/Senate.app"
 shipped="$(find "$app/Contents/Resources/Scenes" -name '*.senatescene' 2>/dev/null | wc -l | tr -d ' ')"
 [[ "$shipped" == "$scene_count" ]] || die "the app carries $shipped built-in scene(s), expected $scene_count"
+
+# The app's own senate and senated (ManagedDaemon.swift installs and updates
+# the daemon from them), already signed above. Adding them changes the
+# bundle, so the app is signed again over them, keeping what Xcode signed
+# it with (identifier, entitlements, requirements, hardened runtime).
+say "adding the senate and senated helpers"
+mkdir -p "$app/Contents/Helpers"
+ditto "$out/senate" "$app/Contents/Helpers/senate"
+ditto "$out/senated" "$app/Contents/Helpers/senated"
+codesign --force --sign "$identity" "$helper_timestamp" \
+  --preserve-metadata=identifier,entitlements,requirements,flags,runtime "$app"
+for helper in senate senated; do
+  codesign --verify --strict "$app/Contents/Helpers/$helper"
+  "$app/Contents/Helpers/$helper" --version >/dev/null || die "the bundled $helper does not run"
+done
 
 say "checking the signature"
 codesign --verify --deep --strict --verbose=2 "$app"

@@ -15,6 +15,9 @@ struct SettingsView: View {
     @AppStorage(Notifier.Kind.prompt.defaultsKey) private var notifyPrompts = true
     @AppStorage(CoreStore.homeKey) private var home = ""
     @AppStorage(InputBar.livePeekKey) private var secretaryLivePeek = true
+    @AppStorage(AppUpdater.autoCheckKey) private var autoCheckUpdates = true
+    var managed: ManagedDaemon = .forApp()
+    var updater: AppUpdater = .shared
     @State private var draft = ""
     @State private var requireApprovalTouch = false
     @State private var updatingSecurity = false
@@ -89,25 +92,48 @@ struct SettingsView: View {
                         .textSelection(.enabled)
                         .foregroundStyle(.secondary)
                 }
-                HStack {
-                    TextField(L("settings.home"), text: $draft, prompt: Text(verbatim: L("settings.home_default")))
-                    Button(L("settings.choose")) { choose() }
-                }
-                HStack {
-                    Spacer()
-                    Button(L("settings.home_reset")) {
-                        draft = ""
-                        apply()
+                if !homeLocked {
+                    HStack {
+                        TextField(L("settings.home"), text: $draft, prompt: Text(verbatim: L("settings.home_default")))
+                        Button(L("settings.choose")) { choose() }
                     }
-                    .disabled(home.isEmpty)
-                    Button(L("settings.home_apply")) { apply() }
-                        .disabled(draft == home)
-                        .keyboardShortcut(.defaultAction)
+                    HStack {
+                        Spacer()
+                        Button(L("settings.home_reset")) {
+                            draft = ""
+                            apply()
+                        }
+                        .disabled(home.isEmpty)
+                        Button(L("settings.home_apply")) { apply() }
+                            .disabled(draft == home)
+                            .keyboardShortcut(.defaultAction)
+                    }
                 }
             } header: {
                 Text(verbatim: L("settings.home_section"))
             } footer: {
-                Text(verbatim: L("settings.home_note"))
+                Text(verbatim: L(homeLocked ? "settings.home_managed" : "settings.home_note"))
+                    .accessibilityIdentifier("settings-home-footer")
+            }
+            Section {
+                Toggle(L("settings.updates_auto"), isOn: $autoCheckUpdates)
+                LabeledContent(L("settings.updates_version")) {
+                    HStack {
+                        Text(verbatim: updater.current).foregroundStyle(.secondary)
+                        if case let .available(release) = updater.phase {
+                            Text(verbatim: L("settings.updates_available", release.version))
+                                .foregroundStyle(Theme.primary)
+                        }
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button(L("update.check")) { Task { await updater.check(manual: true) } }
+                        .disabled(updater.busy)
+                        .accessibilityIdentifier("settings-check-updates")
+                }
+            } header: {
+                Text(verbatim: L("settings.updates"))
             }
             Section {
                 LabeledContent(L("settings.logs")) {
@@ -137,6 +163,15 @@ struct SettingsView: View {
             login.refresh()
             draft = home
         }
+    }
+
+    /// The Senate home is the one Senate.app set up and runs: shown, not
+    /// changed here.
+    private var homeLocked: Bool {
+        ManagedDaemon.homeLocked(
+            appManaged: managed.isAppManaged,
+            manages: managed.manages(homeInUse: store.senateHome)
+        )
     }
 
     @MainActor

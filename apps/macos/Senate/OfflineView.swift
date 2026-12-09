@@ -3,14 +3,79 @@ import SenateCore
 
 /// What the window shows while the daemon cannot be reached: why, that the
 /// app keeps trying on its own, how to start the daemon, and a way to try
-/// now. The app never starts it itself.
+/// now. The app starts it only when asked: from its own binaries, when
+/// nobody has set Senate up here (or the app did, and it stopped).
 struct OfflineView: View {
     let store: CoreStore
+    var managed: ManagedDaemon = .forApp()
     @State private var copied = false
+    @State private var installing = false
+    @State private var installError: String?
 
     static let startCommand = "senate setup service install --yes"
 
     var body: some View {
+        if let offer = managed.offer(homeInUse: store.senateHome) {
+            onboarding(offer)
+        } else {
+            manual
+        }
+    }
+
+    /// One click: install (or start again) the daemon Senate.app carries.
+    private func onboarding(_ offer: ManagedDaemon.Offer) -> some View {
+        CenteredPage(width: 520) {
+          VStack(spacing: Theme.Space.xl) {
+            VStack(spacing: Theme.Space.s) {
+                Text(verbatim: L(offer == .install ? "managed.install_title" : "managed.start_title"))
+                    .font(Theme.Fonts.display)
+                    .foregroundStyle(Theme.onSurface)
+                    .accessibilityAddTraits(.isHeader)
+                Text(verbatim: L(offer == .install ? "managed.install_detail" : "managed.start_detail"))
+                    .font(Theme.Fonts.text)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let installError {
+                    Text(verbatim: installError)
+                        .font(Theme.Fonts.row)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .lineLimit(8)
+                }
+            }
+            .multilineTextAlignment(.center)
+            HStack(spacing: Theme.Space.s) {
+                if installing {
+                    ProgressView().controlSize(.small)
+                    Text(verbatim: L("managed.installing"))
+                        .font(Theme.Fonts.row)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                } else {
+                    Button(L(offer == .install ? "managed.install" : "managed.start")) { install() }
+                        .buttonStyle(.pill(.filled))
+                        .accessibilityIdentifier("managed-install")
+                    Button(L("offline.retry")) { store.reconnect() }
+                        .buttonStyle(.pill)
+                }
+            }
+          }
+        }
+    }
+
+    private func install() {
+        installing = true
+        installError = nil
+        Task {
+            do {
+                try await store.installManagedDaemon(managed)
+            } catch {
+                installError = error.localizedDescription
+            }
+            installing = false
+        }
+    }
+
+    private var manual: some View {
         CenteredPage(width: 520) {
           VStack(spacing: Theme.Space.xl) {
             VStack(spacing: Theme.Space.s) {

@@ -420,6 +420,10 @@ jobs:
           else
             SENATE_SIGN_IDENTITY="$SIGN_IDENTITY" apps/macos/scripts/release.sh --no-notarize
           fi
+          # The app carries its own senate and senated (app-managed daemon).
+          for helper in senate senated; do
+            test -x "apps/macos/build/release/Senate.app/Contents/Helpers/$helper"
+          done
           version="${TAG#v}"
           dmg="apps/macos/build/release/Senate-${version}.dmg"
           mkdir -p dist

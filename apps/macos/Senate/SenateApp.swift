@@ -48,6 +48,14 @@ struct SenateApp: App {
         .restorationBehavior(.disabled)
         .defaultLaunchBehavior(.suppressed)
 
+        // Software Update: what a check found, and an install's progress.
+        Window(L("update.window_title"), id: AppUpdater.windowID) {
+            UpdateView(updater: AppUpdater.shared)
+        }
+        .windowResizability(.contentSize)
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.suppressed)
+
         Settings {
             SettingsView(store: store)
                 .onAppear { delegate.store = store }
@@ -86,6 +94,17 @@ struct MenuBarLabel: View {
             AppDelegate.shared?.store = store
         }
         .task { await PersonApprovalPresenter.watch(store: store) }
+        .task {
+            // Once per launch: keep an app-managed daemon on this app's
+            // binaries, then look for a newer Senate.app (when allowed).
+            guard CoreStore.isAppRun else { return }
+            AppUpdater.shared.present = {
+                NSApplication.shared.activate()
+                openWindow(id: AppUpdater.windowID)
+            }
+            await store.syncManagedDaemon()
+            await AppUpdater.shared.checkOnLaunch()
+        }
     }
 }
 
