@@ -334,6 +334,13 @@ pub(crate) async fn grant_viewer(
 /// prompt or choice as [`prompt::looks_like_prompt`] sees it, or a choice
 /// whose options are spread out by long descriptions.
 fn prompt_on_screen(tty: &Tty) -> bool {
+    if tty
+        .screen
+        .program()
+        .is_some_and(|report| report.state == super::evidence::Program::Blocked)
+    {
+        return true;
+    }
     let rows = tty.screen.rows();
     prompt::looks_like_prompt(&rows) || prompt::may_be_choice(&rows)
 }
@@ -376,7 +383,16 @@ async fn wake_once(
     };
     let wait = match remaining(input_at).filter(|_| input_at > 0) {
         Some(wait) => Some((TYPED_RECENTLY, wait)),
-        None => remaining(tty.screen.last_output()).map(|wait| (TUI_BUSY, wait)),
+        None => match tty.screen.program().map(|report| report.state) {
+            Some(
+                super::evidence::Program::Idle
+                | super::evidence::Program::Done
+                | super::evidence::Program::Error,
+            ) => None,
+            Some(super::evidence::Program::Working) => Some((TUI_BUSY, quiet)),
+            Some(super::evidence::Program::Blocked) => None,
+            None => remaining(tty.screen.last_output()).map(|wait| (TUI_BUSY, wait)),
+        },
     };
     if let Some((why, wait)) = wait {
         drop(write);
@@ -984,6 +1000,46 @@ mod tests {
         tty.screen.output(b"\x1b[2J\x1b[H> ");
         tty.screen.set_last_output(now - 60_000_000_000);
         Viewer::lock(&viewer).activity.input_at = now - 60_000_000_000;
+        wake_once(&mut server, &viewer, &tty, Duration::from_secs(10), || now).await;
+        assert_eq!(reply(&mut client).await?, (NUDGED, None));
+        let mut buf = [0; 64];
+        assert!(slave.read(&mut buf).unwrap_or(0) > 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_uses_program_osc_status_for_idle_working_and_blocked() -> anyhow::Result<()> {
+        use super::super::evidence::Program;
+
+        let (pty, pts) = pty_process::open()?;
+        let mut slave = std::fs::File::from(rustix::io::dup(&pts)?);
+        let flags = rustix::fs::fcntl_getfl(&slave)?;
+        rustix::fs::fcntl_setfl(&slave, flags | rustix::fs::OFlags::NONBLOCK)?;
+        let (_, write) = pty.into_split();
+        let tty = Tty::new(write, Scheme::Light, 24, 80);
+        let viewer = Mutex::new(Viewer {
+            path: PathBuf::new(),
+            activity: ViewerActivity::default(),
+            dirty: false,
+            draft: input::Draft::default(),
+        });
+        let (mut server, mut client) = UnixStream::pair()?;
+        let now = 100_000_000_000;
+
+        // Quiet screen, but program explicitly reports Working -> still TUI_BUSY.
+        tty.screen.set_last_output(now - 60_000_000_000);
+        tty.screen.report_program(Some(Program::Working));
+        wake_once(&mut server, &viewer, &tty, Duration::from_secs(10), || now).await;
+        assert_eq!(reply(&mut client).await?.0, TUI_BUSY);
+
+        // Program reports Blocked (even without a menu on screen) -> PROMPT_SHOWN.
+        tty.screen.report_program(Some(Program::Blocked));
+        wake_once(&mut server, &viewer, &tty, Duration::from_secs(10), || now).await;
+        assert_eq!(reply(&mut client).await?, (PROMPT_SHOWN, None));
+
+        // Recent output (e.g. status bar tick), but program reports Idle -> wakes immediately.
+        tty.screen.set_last_output(now - 100_000_000);
+        tty.screen.report_program(Some(Program::Idle));
         wake_once(&mut server, &viewer, &tty, Duration::from_secs(10), || now).await;
         assert_eq!(reply(&mut client).await?, (NUDGED, None));
         let mut buf = [0; 64];
