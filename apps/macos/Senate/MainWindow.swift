@@ -384,12 +384,8 @@ private struct Sidebar: View {
                     if let target { proxy.scrollTo(target, anchor: .center) }
                 }
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                Divider()
-                AccountRow(store: store)
-            }
+            Divider()
+            AccountRow(store: store)
         }
         .toolbar {
             ToolbarItem {
