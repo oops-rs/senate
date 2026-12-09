@@ -1455,12 +1455,51 @@ impl Shared {
                 }
                 let id = if let Some(id) = resume {
                     if codex_backend.is_some() {
-                        tokio::time::timeout(CODEX_PUSH_TIMEOUT, server.hosted_settings(&id))
+                        // A previous Codex backend may still be releasing its OS
+                        // writer lock on `$CODEX_HOME/thread-writer-locks/<id>.lock`;
+                        // retry briefly before surfacing an external-writer conflict.
+                        let mut last_error = None;
+                        for delay_ms in [0_u64, 150, 300, 500, 750] {
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            }
+                            match tokio::time::timeout(
+                                CODEX_PUSH_TIMEOUT,
+                                server.hosted_settings(&id),
+                            )
                             .await
-                            .map_err(|_| IpcError::internal("Timed out loading the existing Codex thread in its dedicated app-server"))?
-                            .map_err(|error| IpcError::bad_request(format!(
-                                "The dedicated app-server could not load the existing Codex thread: {error}"
-                            )))?;
+                            {
+                                Ok(Ok(_)) => {
+                                    last_error = None;
+                                    break;
+                                }
+                                Ok(Err(error)) => {
+                                    let retryable =
+                                        error.to_string().contains("already has an active writer");
+                                    last_error = Some(error);
+                                    if !retryable {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    return Err(IpcError::internal(
+                                        "Timed out loading the existing Codex thread in its dedicated app-server",
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(error) = last_error {
+                            let detail = error.to_string();
+                            if detail.contains("already has an active writer") {
+                                return Err(IpcError::bad_request(format!(
+                                    "Codex thread {id} is still locked by another live Codex process \
+                                     (check `lsof ~/.codex/thread-writer-locks/{id}.lock` and close or stop that process first): {detail}"
+                                )));
+                            }
+                            return Err(IpcError::bad_request(format!(
+                                "The dedicated app-server could not load the existing Codex thread: {detail}"
+                            )));
+                        }
                     }
                     id
                 } else {

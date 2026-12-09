@@ -314,13 +314,62 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
     };
     #[cfg(windows)]
     let wait_publication_close = publication.closed();
+    let shutdown_signal = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            tokio::select! {
+                _ = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+                _ = async {
+                    if let Some(s) = sigint.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+    tokio::pin!(shutdown_signal);
     let (mut attached, host) = tokio::select! {
         biased;
         result = tokio::time::timeout(HOST_LEASE, accept_host(&lease, &daemon.process, &executable)) => {
-            result.context("terminal host did not acquire its Codex backend")??
+            match result {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    let _ = backend.kill().await;
+                    return Err(error);
+                }
+                Err(_) => {
+                    let _ = backend.kill().await;
+                    anyhow::bail!("terminal host did not acquire its Codex backend");
+                }
+            }
         }
-        _ = wait_publication_close => return Ok(()),
-        result = &mut broker => return result,
+        _ = wait_publication_close => {
+            let _ = backend.kill().await;
+            return Ok(());
+        }
+        _ = &mut shutdown_signal => {
+            let _ = backend.kill().await;
+            return Ok(());
+        }
+        result = &mut broker => {
+            let _ = backend.kill().await;
+            return result;
+        }
         status = backend.wait() => anyhow::bail!("dedicated Codex app-server exited ({})", status?),
     };
     host_tx.send_replace(Some(host.clone()));
@@ -331,24 +380,48 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
             token: token.clone(),
         })?;
         line.push(b'\n');
-        tokio::time::timeout(READY, attached.write_all(&line))
-            .await
-            .context("timed out sending Codex endpoint to terminal host")??;
+        if let Err(error) = tokio::time::timeout(READY, attached.write_all(&line)).await {
+            let _ = backend.kill().await;
+            return Err(error).context("timed out sending Codex endpoint to terminal host");
+        }
     }
     let tui = tokio::select! {
-        result = tokio::time::timeout(READY, attached.read_u32()) => result.context("terminal host did not identify its TUI")??,
-        result = &mut broker => return result,
+        result = tokio::time::timeout(READY, attached.read_u32()) => {
+            match result {
+                Ok(Ok(pid)) => pid,
+                Ok(Err(error)) => {
+                    let _ = backend.kill().await;
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    let _ = backend.kill().await;
+                    anyhow::bail!("terminal host did not identify its TUI");
+                }
+            }
+        }
+        _ = &mut shutdown_signal => {
+            let _ = backend.kill().await;
+            return Ok(());
+        }
+        result = &mut broker => {
+            let _ = backend.kill().await;
+            return result;
+        }
         status = backend.wait() => anyhow::bail!("dedicated Codex app-server exited ({})", status?),
     };
-    ensure!(
-        is_child(tui, &host),
-        "Codex TUI is not a child of the terminal host"
-    );
+    if !is_child(tui, &host) {
+        let _ = backend.kill().await;
+        anyhow::bail!("Codex TUI is not a child of the terminal host");
+    }
     tui_tx.send_replace(Some(bind_process(tui)?));
     let mut byte = [0];
     tokio::select! {
-        _ = attached.read(&mut byte) => { backend.kill().await?; }
-        result = &mut broker => result?,
+        _ = attached.read(&mut byte) => { let _ = backend.kill().await; }
+        _ = &mut shutdown_signal => { let _ = backend.kill().await; }
+        result = &mut broker => {
+            let _ = backend.kill().await;
+            result?;
+        }
         status = backend.wait() => { status?; }
     }
     Ok(())

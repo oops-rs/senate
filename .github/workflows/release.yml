@@ -301,7 +301,7 @@ jobs:
   build-macos-app:
     name: Build macOS Senate.app DMG
     needs: prepare
-    runs-on: macos-26
+    runs-on: xcode-27
     env:
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
       MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -335,12 +335,12 @@ jobs:
         if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
         run: brew install xcodegen
 
-      - name: Select Xcode 26
+      - name: Select Xcode 27
         if: ${{ env.MACOS_CERT_P12_BASE64 != '' }}
         shell: bash
         run: |
           set -euo pipefail
-          xcode="$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | grep -E 'Xcode_26\.[0-9]+(\.[0-9]+)?\.app$' | python3 -c 'import sys,re; lines=[l.strip() for l in sys.stdin if l.strip()]; lines.sort(key=lambda s: [int(x) for x in re.findall(r"\d+", s)]); print(lines[-1] if lines else "")' || true)"
+          xcode="$(ls -d /Applications/Xcode_27.*.app 2>/dev/null | grep -E 'Xcode_27\.[0-9]+(\.[0-9]+)?\.app$' | python3 -c 'import sys,re; lines=[l.strip() for l in sys.stdin if l.strip()]; lines.sort(key=lambda s: [int(x) for x in re.findall(r"\d+", s)]); print(lines[-1] if lines else "")' || true)"
           if [ -n "$xcode" ]; then
             sudo xcode-select -s "$xcode/Contents/Developer"
           fi
