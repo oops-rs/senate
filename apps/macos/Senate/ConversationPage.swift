@@ -338,7 +338,9 @@ final class ConversationPage: NSObject {
         switch source {
         case let .session(id):
             guard let timeline = store?.timeline, timeline.sessionId == id, !timeline.loading else { return [] }
-            return TurnMarker.timeline(timeline.items) { Mentions.shared.plain($0, committee: timeline.committee) }
+            return TurnMarker.timeline(timeline.items, person: store?.state.person) {
+                Mentions.shared.plain($0, committee: timeline.committee)
+            }
         case let .thread(committee, root):
             guard let view = store?.thread, view.committee == committee, view.root == root else { return [] }
             return TurnMarker.thread(view.events.suffix(shownEvents)) { Mentions.shared.plain($0, committee: committee) }
@@ -445,6 +447,10 @@ final class ConversationPage: NSObject {
             out["kind"] = "todo"
             out["todo"] = items.map { ["text": $0.text, "status": $0.status] }
         case let .notice(level, text): out["kind"] = "notice"; out["text"] = text; out["level"] = level
+        case let .senate(m) where m.isFromPerson(store?.state.person):
+            out["id"] = String(row.id)
+            out["kind"] = "user"
+            out["text"] = names(m.text)
         case let .senate(m):
             out["kind"] = "senate"
             // Its body as Markdown, as every other message: the same

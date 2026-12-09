@@ -1,19 +1,47 @@
 import SenateCore
 import SwiftUI
 
+extension SenateLine {
+    /// Whether this Senate-relayed message was written by the local user
+    /// (e.g. sent from Senate.app's Composer), so it renders as a right-aligned
+    /// user bubble and appears as a turn in `TurnScrubber`.
+    func isFromPerson(_ person: String?) -> Bool {
+        guard let from = from?.trimmingCharacters(in: .whitespacesAndNewlines), !from.isEmpty else {
+            return false
+        }
+        if from.contains("(your user)") { return true }
+        guard let person = person?.trimmingCharacters(in: .whitespacesAndNewlines), !person.isEmpty else {
+            return false
+        }
+        let senderId = Mentions.id(from)
+        let personId = Mentions.id(person)
+        return !senderId.isEmpty && senderId.caseInsensitiveCompare(personId) == .orderedSame
+    }
+}
+
 struct TurnMarker: Identifiable, Equatable {
     let id: UInt64
     let prompt: String
     var replyPreview: String?
     let timestamp: Date?
 
-    static func timeline(_ entries: [TimelineEntry], nameMentions: (String) -> String) -> [Self] {
+    static func timeline(
+        _ entries: [TimelineEntry],
+        person: String? = nil,
+        nameMentions: (String) -> String
+    ) -> [Self] {
         var markers: [Self] = []
         for entry in entries {
             switch entry.body {
             case let .user(text):
                 // ConversationRows uses the entry's seq for every user row.
                 markers.append(.init(id: entry.seq, prompt: excerpt(text, lines: 1), timestamp: entry.at))
+            case let .senate(message) where message.isFromPerson(person):
+                markers.append(.init(
+                    id: entry.seq,
+                    prompt: nameMentions(excerpt(message.text, lines: 1)),
+                    timestamp: entry.at
+                ))
             case let .assistant(text):
                 addReply(text, to: &markers, nameMentions: nameMentions)
             default:
