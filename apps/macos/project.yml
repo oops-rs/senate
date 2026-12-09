@@ -26,6 +26,14 @@ packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
     exactVersion: 1.20.0
+  # Wendell's macro libraries: Codable synthesis and compile-time-checked
+  # descriptions. Builds outside Xcode pass -skipMacroValidation.
+  CodableKit:
+    url: https://github.com/WendellXY/CodableKit
+    exactVersion: 2.2.2
+  Description:
+    url: https://github.com/WendellXY/Description
+    exactVersion: 0.3.0
 targets:
   # The Rust core's UniFFI bindings, as their own module. Kept apart from
   # the app because the app's code is MainActor by default and the bindings
@@ -64,6 +72,8 @@ targets:
     dependencies:
       - target: SenateCore
       - package: SwiftTerm
+      - package: CodableKit
+      - package: Description
     sources:
       - path: Senate
         excludes:

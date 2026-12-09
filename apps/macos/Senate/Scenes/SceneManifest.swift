@@ -1,3 +1,4 @@
+import Description
 import Foundation
 import SenateCore
 
@@ -28,26 +29,22 @@ nonisolated struct SceneManifest: Equatable, Sendable {
     /// It asks to see this Senate's direct links (a separate permission).
     var wantsTopology: Bool { capabilities.contains("topology") }
 
-    enum Problem: Error, Equatable, CustomStringConvertible {
+    @Describable
+    enum Problem: Error, Equatable {
+        @Description(raw: #"{L("scenes.problem.manifest_size")}"#)
         case tooLarge
+        @Description(raw: #"{L("scenes.problem.manifest_json")}"#)
         case notJSON
+        @Description(raw: #"{L("scenes.problem.duplicate", _0)}"#)
         case duplicateKey(String)
+        @Description(raw: #"{L("scenes.problem.unknown", _0)}"#)
         case unknownField(String)
+        @Description(raw: #"{L("scenes.problem.missing", _0)}"#)
         case missingField(String)
+        @Description(raw: #"{L("scenes.problem.invalid", _0)}"#)
         case invalid(String)
+        @Description(raw: #"{L("scenes.problem.newer", Int64(_0))}"#)
         case needsNewerApp(Int)
-
-        var description: String {
-            switch self {
-            case .tooLarge: L("scenes.problem.manifest_size")
-            case .notJSON: L("scenes.problem.manifest_json")
-            case let .duplicateKey(key): L("scenes.problem.duplicate", key)
-            case let .unknownField(key): L("scenes.problem.unknown", key)
-            case let .missingField(key): L("scenes.problem.missing", key)
-            case let .invalid(key): L("scenes.problem.invalid", key)
-            case let .needsNewerApp(version): L("scenes.problem.newer", Int64(version))
-            }
-        }
 
         /// The manifest's part of a shared-rules refusal, if it is one.
         init?(_ problem: SceneProblem) {

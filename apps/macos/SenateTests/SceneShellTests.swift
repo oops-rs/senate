@@ -212,6 +212,24 @@ import SenateCore
         #expect(library.damaged.isEmpty)
     }
 
+    /// `scene.json` is on disk: its keys keep their spelling, so a scene
+    /// installed by an earlier app still loads.
+    @Test func theInstallRecordKeepsItsOnDiskKeys() throws {
+        let library = SceneFixture.library()
+        let scene = try installed(library)
+        let file = library.root.appendingPathComponent(scene.id).appendingPathComponent("scene.json")
+        let written = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        #expect(Set(written.keys) == ["installed_at", "digest"])
+
+        try Data("""
+            {"installed_at": "2026-01-02T03:04:05Z", "digest": "\(scene.digest)", "built_in": "fixture"}
+            """.utf8).write(to: file)
+        library.reload()
+        let loaded = try #require(library.scene(scene.id))
+        #expect(loaded.builtIn == "fixture")
+        #expect(loaded.installedAt == ISO8601DateFormatter().date(from: "2026-01-02T03:04:05Z"))
+    }
+
     @Test func aDevelopmentSceneIsLoadedInPlaceAndNotRemovable() throws {
         let folder = try SceneFixture.copy()
         let library = SceneLibrary(root: SceneFixture.scratch("library"), development: folder)

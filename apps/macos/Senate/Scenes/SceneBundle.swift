@@ -1,3 +1,4 @@
+import Description
 import Foundation
 import SenateCore
 
@@ -21,38 +22,34 @@ nonisolated struct SceneBundle: Sendable {
     /// The largest file a bundle may hold (the shared rules' limit).
     static let maxFile = Int(sceneMaxFile())
 
-    enum Problem: Error, Equatable, CustomStringConvertible {
+    @Describable
+    enum Problem: Error, Equatable {
+        @Description(raw: #"{L("scenes.problem.folder")}"#)
         case notAFolder
+        @Description(raw: #"{L("scenes.problem.link", _0)}"#)
         case link(String)
+        @Description(raw: #"{L("scenes.problem.special", _0)}"#)
         case special(String)
+        @Description(raw: #"{L("scenes.problem.name", _0)}"#)
         case badName(String)
+        @Description(raw: #"{L("scenes.problem.type", _0)}"#)
         case type(String)
+        @Description(raw: #"{L("scenes.problem.file_size", _0)}"#)
         case fileTooLarge(String)
+        @Description(raw: #"{L("scenes.problem.size")}"#)
         case tooLarge
+        @Description(raw: #"{L("scenes.problem.count")}"#)
         case tooMany
+        @Description(raw: #"{L("scenes.problem.no_manifest")}"#)
         case noManifest
+        @Description("{0}")
         case manifest(SceneManifest.Problem)
+        @Description(raw: #"{L("scenes.problem.no_entry")}"#)
         case noEntry
+        @Description(raw: #"{L("scenes.problem.archive", _0)}"#)
         case archive(String)
+        @Description(raw: #"{L("scenes.problem.io", _0)}"#)
         case io(String)
-
-        var description: String {
-            switch self {
-            case .notAFolder: L("scenes.problem.folder")
-            case let .link(path): L("scenes.problem.link", path)
-            case let .special(path): L("scenes.problem.special", path)
-            case let .badName(path): L("scenes.problem.name", path)
-            case let .type(path): L("scenes.problem.type", path)
-            case let .fileTooLarge(path): L("scenes.problem.file_size", path)
-            case .tooLarge: L("scenes.problem.size")
-            case .tooMany: L("scenes.problem.count")
-            case .noManifest: L("scenes.problem.no_manifest")
-            case let .manifest(problem): problem.description
-            case .noEntry: L("scenes.problem.no_entry")
-            case let .archive(why): L("scenes.problem.archive", why)
-            case let .io(path): L("scenes.problem.io", path)
-            }
-        }
 
         init(_ problem: SceneProblem) {
             if let manifest = SceneManifest.Problem(problem) {

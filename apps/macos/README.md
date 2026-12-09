@@ -30,7 +30,8 @@ aarch64-apple-darwin x86_64-apple-darwin`). From `apps/macos/`:
 ```sh
 xcodegen generate                # Senate.xcodeproj from project.yml
 xcodebuild -project Senate.xcodeproj -scheme Senate -configuration Debug \
-    -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+    -derivedDataPath build -skipPackagePluginValidation -skipMacroValidation \
+    CODE_SIGNING_ALLOWED=NO build
 open build/Build/Products/Debug/Senate.app
 scripts/ui-test.sh               # unit tests, then the UI smoke run (--unit-only: just the first)
 scripts/release.sh               # signed, notarized Senate.app and DMG (see Release)

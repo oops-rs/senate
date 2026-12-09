@@ -1,4 +1,5 @@
 import AppKit
+import CodableKit
 import CryptoKit
 import Foundation
 import Observation
@@ -189,14 +190,19 @@ final class AppUpdater {
 
     // MARK: The release
 
-    private nonisolated struct GitHubRelease: Decodable {
-        struct Asset: Decodable {
+    @Decodable
+    fileprivate nonisolated struct GitHubRelease {
+        @Decodable
+        struct Asset {
             let name: String
-            let browser_download_url: URL
+            @CodableKey("browser_download_url")
+            let url: URL
         }
-        let tag_name: String
+        @CodableKey("tag_name")
+        let tag: String
         let body: String?
-        let html_url: URL
+        @CodableKey("html_url")
+        let page: URL
         let assets: [Asset]
     }
 
@@ -204,13 +210,13 @@ final class AppUpdater {
     /// checksums when it has them.
     nonisolated static func parseRelease(_ data: Data) throws -> Release {
         let json = try JSONDecoder().decode(GitHubRelease.self, from: data)
-        var version = json.tag_name
+        var version = json.tag
         if version.first == "v" || version.first == "V" { version.removeFirst() }
-        let asset = { (name: String) in json.assets.first { $0.name == name }?.browser_download_url }
+        let asset = { (name: String) in json.assets.first { $0.name == name }?.url }
         return Release(
             version: version,
             notes: shortNotes(json.body ?? ""),
-            page: json.html_url,
+            page: json.page,
             dmg: asset("Senate-\(version).dmg"),
             sums: asset("SHA256SUMS.txt")
         )

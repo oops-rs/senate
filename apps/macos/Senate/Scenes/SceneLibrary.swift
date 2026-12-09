@@ -1,3 +1,4 @@
+import CodableKit
 import CryptoKit
 import Foundation
 import Observation
@@ -162,10 +163,14 @@ final class SceneLibrary {
     private func folder(_ id: String) -> URL { root.appendingPathComponent(id, isDirectory: true) }
     func storageFolder(_ id: String) -> URL { folder(id).appendingPathComponent("storage", isDirectory: true) }
 
-    private struct Record: Codable {
-        var installed_at: Date
+    /// `scene.json`: its keys are on disk, so they keep their spelling.
+    @Codable
+    fileprivate struct Record {
+        @CodableKey("installed_at")
+        var installedAt: Date
         var digest: String
-        var built_in: String?
+        @CodableKey("built_in")
+        var builtIn: String?
     }
 
     /// Read the installed scenes again from disk.
@@ -181,7 +186,7 @@ final class SceneLibrary {
         for id in names where InstalledScene.validID(id) && id != developmentID {
             let dir = folder(id)
             let record = readRecord(in: dir)
-            if let key = record?.built_in { builtIn.insert(key) }
+            if let key = record?.builtIn { builtIn.insert(key) }
             guard let record,
                   let bundle = try? SceneBundle.scan(dir.appendingPathComponent("bundle", isDirectory: true)),
                   // Exactly what was installed: a changed file makes it unreadable, not different.
@@ -191,7 +196,7 @@ final class SceneLibrary {
                 continue
             }
             found.append(InstalledScene(id: id, manifest: bundle.manifest, root: bundle.root, digest: bundle.digest,
-                                        installedAt: record.installed_at, development: false, builtIn: record.built_in))
+                                        installedAt: record.installedAt, development: false, builtIn: record.builtIn))
         }
         found.sort { ($0.installedAt, $0.id) < ($1.installedAt, $1.id) }
         if let development, let id = developmentID {
@@ -321,7 +326,7 @@ final class SceneLibrary {
             try candidate.bundle.copy(to: staged.appendingPathComponent("bundle", isDirectory: true))
             let copied = try SceneBundle.scan(staged.appendingPathComponent("bundle", isDirectory: true))
             guard copied.digest == candidate.bundle.digest else { throw CocoaError(.fileWriteUnknown) }
-            try writeRecord(Record(installed_at: now, digest: copied.digest, built_in: candidate.builtIn), in: staged)
+            try writeRecord(Record(installedAt: now, digest: copied.digest, builtIn: candidate.builtIn), in: staged)
             try fm.moveItem(at: staged, to: folder(id))
         } catch {
             try? fm.removeItem(at: staged)
@@ -351,7 +356,7 @@ final class SceneLibrary {
         }
         let current = dir.appendingPathComponent("bundle", isDirectory: true)
         _ = try fm.replaceItemAt(current, withItemAt: next)
-        try writeRecord(Record(installed_at: old.installedAt, digest: candidate.bundle.digest, built_in: old.builtIn), in: dir)
+        try writeRecord(Record(installedAt: old.installedAt, digest: candidate.bundle.digest, builtIn: old.builtIn), in: dir)
         waitingUpdates.removeValue(forKey: id)
         reload()
     }
@@ -362,7 +367,7 @@ final class SceneLibrary {
     func remove(_ id: String) throws {
         guard InstalledScene.validID(id), scene(id)?.development != true else { return }
         let dir = folder(id)
-        let key = scene(id)?.builtIn ?? readRecord(in: dir)?.built_in
+        let key = scene(id)?.builtIn ?? readRecord(in: dir)?.builtIn
         if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at: dir) }
         reload()
         if key != nil { loadBuiltIn() }
