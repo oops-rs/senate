@@ -12,7 +12,7 @@ use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use senate_core::EventId;
 
-use super::{BridgeConfig, print_json, require_terminal, runtime};
+use super::{BridgeConfig, Classified, ProgramExit, Status, print_json, require_terminal, runtime};
 use crate::Paths;
 use crate::ipc::{
     self, Request, SessionSelector, TerminalAction, TerminalReply, TerminalScreen, TerminalTarget,
@@ -65,9 +65,10 @@ enum Action {
   senate terminal screen 01J… --scrollback 100
   senate terminal screen --of reviewer   A hosted session's (its chair, or you)")]
     Screen {
-        /// The scratch terminal.
+        /// The scratch terminal: its id, or the last 4 or more characters
+        /// of it.
         #[arg(required_unless_present = "of")]
-        id: Option<EventId>,
+        id: Option<String>,
         /// A hosted session instead, by alias: read only.
         #[arg(long, value_name = "ALIAS", conflicts_with = "id")]
         of: Option<String>,
@@ -80,8 +81,9 @@ enum Action {
     /// The text is typed as it is; a line end in it is Enter. Use `key` for
     /// Enter on its own and for every other key.
     Type {
-        /// The scratch terminal.
-        id: EventId,
+        /// The scratch terminal: its id, or the last 4 or more characters
+        /// of it.
+        id: String,
         /// The text; `-` reads it from stdin.
         #[arg(required = true)]
         text: Vec<String>,
@@ -92,8 +94,9 @@ enum Action {
   senate terminal key 01J… down down enter
   senate terminal key 01J… ctrl-c")]
     Key {
-        /// The scratch terminal.
-        id: EventId,
+        /// The scratch terminal: its id, or the last 4 or more characters
+        /// of it.
+        id: String,
         /// enter, tab, esc, space, backspace, delete, up, down, left, right,
         /// home, end, pageup, pagedown, f1 to f12, or one character; with
         /// ctrl-, alt- or shift- in front.
@@ -102,26 +105,42 @@ enum Action {
     },
     /// Wait for a scratch terminal's screen, then print it.
     ///
-    /// Without --text or --still, waits until the screen is other than you
-    /// were last shown. Returns at once when the program exits. Exits with
-    /// a failure when the time runs out.
+    /// Without --text, --still or --exit, waits until the screen is other
+    /// than you were last shown. Returns at once when the program exits.
+    /// Exits with a failure when the time runs out. With --exit or
+    /// --exit-status, a program that has exited makes this command exit
+    /// with the program's status: its code, or 128 + the signal that
+    /// ended it.
+    #[command(after_help = "Examples:
+  senate terminal wait 01J… --text 'ready>'
+  senate terminal wait 5FAV --exit    Exit with the program's status
+  senate terminal wait 5FAV --json    The screen; exit_code once it ended")]
     Wait {
-        /// The scratch terminal.
-        id: EventId,
+        /// The scratch terminal: its id, or the last 4 or more characters
+        /// of it.
+        id: String,
         /// Until the screen contains this.
         #[arg(long, conflicts_with = "still")]
         text: Option<String>,
         /// Until nothing was written for this many milliseconds.
         #[arg(long, value_name = "MS")]
         still: Option<u64>,
+        /// Until the program exits; then exit with its status.
+        #[arg(long, conflicts_with_all = ["text", "still"])]
+        exit: bool,
+        /// If the program has exited when the wait ends, exit with its
+        /// status.
+        #[arg(long)]
+        exit_status: bool,
         /// The longest to wait.
         #[arg(long, default_value_t = 30, value_name = "SECONDS")]
         timeout: u64,
     },
     /// Set a scratch terminal's size, then print its screen.
     Resize {
-        /// The scratch terminal.
-        id: EventId,
+        /// The scratch terminal: its id, or the last 4 or more characters
+        /// of it.
+        id: String,
         /// The new height.
         rows: u16,
         /// The new width.
@@ -129,8 +148,9 @@ enum Action {
     },
     /// End a scratch terminal's program and forget the terminal.
     Close {
-        /// The scratch terminal.
-        id: EventId,
+        /// The scratch terminal: its id, or the last 4 or more characters
+        /// of it.
+        id: String,
     },
     /// Open a scratch terminal in this one: yours to type in until Ctrl-].
     ///
@@ -138,8 +158,9 @@ enum Action {
     /// session that opened the terminal can read it but not type into it.
     /// With --read-only nothing you type reaches it.
     Attach {
-        /// The scratch terminal.
-        id: EventId,
+        /// The scratch terminal: its id, or the last 4 or more characters
+        /// of it.
+        id: String,
         /// Look without typing.
         #[arg(long)]
         read_only: bool,
@@ -179,12 +200,91 @@ fn screen_of(reply: TerminalReply) -> anyhow::Result<TerminalScreen> {
     }
 }
 
+/// The fewest last characters of an id that name a terminal.
+const SUFFIX_MIN: usize = 4;
+
+/// The terminal `wanted` names: a whole id as it is, else the one listed
+/// id that ends in it. Several or none is an error, and nothing is done.
+async fn resolve(
+    paths: &Paths,
+    session: &SessionSelector,
+    wanted: &str,
+    timeout: Duration,
+) -> anyhow::Result<EventId> {
+    if let Ok(id) = wanted.parse::<EventId>() {
+        return Ok(id);
+    }
+    if wanted.chars().count() < SUFFIX_MIN || !wanted.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(Classified::error(
+            Status::Usage,
+            format!(
+                "`{wanted}` is not a terminal id, nor its last {SUFFIX_MIN} or more characters"
+            ),
+        ));
+    }
+    let reply = call(paths, session, TerminalAction::List, timeout).await?;
+    let TerminalReply::List { terminals } = reply else {
+        anyhow::bail!("the daemon answered something else: {reply:?}");
+    };
+    pick(wanted, terminals.into_iter().map(|row| row.id))
+}
+
+/// The one of `ids` that ends in `suffix` (case aside).
+fn pick(suffix: &str, ids: impl IntoIterator<Item = EventId>) -> anyhow::Result<EventId> {
+    let suffix = suffix.to_ascii_uppercase();
+    let mut found: Vec<EventId> = ids
+        .into_iter()
+        .filter(|id| id.to_string().ends_with(&suffix))
+        .collect();
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(Classified::error(
+            Status::NotFound,
+            format!(
+                "no scratch terminal of yours ends in {suffix}; `senate terminal list` shows them"
+            ),
+        )),
+        _ => Err(Classified::error(
+            Status::NotFound,
+            format!(
+                "{suffix} is ambiguous: {} terminals end in it; give more of the id:\n  {}",
+                found.len(),
+                found
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            ),
+        )),
+    }
+}
+
+/// What `senate` exits with for a program that ended as `exited` says
+/// (`code 2`, `signal 9`): its code, or 128 + the signal, as a shell has it.
+fn program_status(exited: &str) -> u8 {
+    if let Some(code) = TerminalScreen::exit_code_of(exited) {
+        // A shell sees only the low byte too.
+        return (code & 0xff) as u8;
+    }
+    match TerminalScreen::exit_signal_of(exited) {
+        Some(signal) => (128 + (signal & 0x7f)) as u8,
+        None => Status::Failure as u8,
+    }
+}
+
 pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     let json = args.json;
     let short = Duration::from_secs(20);
-    let show = |screen: TerminalScreen| -> anyhow::Result<()> {
+    let show = |mut screen: TerminalScreen| -> anyhow::Result<()> {
+        // A daemon from before `exit_code` says only `exited`.
+        if screen.exit_code.is_none() {
+            screen.exit_code = screen
+                .exited
+                .as_deref()
+                .and_then(TerminalScreen::exit_code_of);
+        }
         if json {
             print_json(&screen)
         } else {
@@ -261,7 +361,9 @@ pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
         }
         Action::Screen { id, of, scrollback } => {
             let target = match (id, of) {
-                (Some(id), None) => TerminalTarget::Id(id),
+                (Some(id), None) => {
+                    TerminalTarget::Id(rt.block_on(resolve(&paths, &session, &id, short))?)
+                }
                 (None, Some(alias)) => TerminalTarget::Session(
                     crate::mcp::parse_alias_name(&alias).map_err(anyhow::Error::msg)?,
                 ),
@@ -278,12 +380,14 @@ pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
             } else {
                 text.join(" ")
             };
+            let id = rt.block_on(resolve(&paths, &session, &id, short))?;
             let action = TerminalAction::Type { id, text };
             show(screen_of(
                 rt.block_on(call(&paths, &session, action, short))?,
             )?)
         }
         Action::Key { id, keys } => {
+            let id = rt.block_on(resolve(&paths, &session, &id, short))?;
             let action = TerminalAction::Key {
                 id,
                 keys: keys.join(" "),
@@ -296,18 +400,35 @@ pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
             id,
             text,
             still,
+            exit,
+            exit_status,
             timeout,
         } => {
-            let action = TerminalAction::Wait {
-                id,
-                text,
-                still_ms: still,
-                timeout_ms: timeout.saturating_mul(1000),
+            let id = rt.block_on(resolve(&paths, &session, &id, short))?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
+            let screen = loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let action = TerminalAction::Wait {
+                    id: id.clone(),
+                    text: text.clone(),
+                    still_ms: still,
+                    exit,
+                    timeout_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+                };
+                let patience = left + Duration::from_secs(15);
+                let screen = screen_of(rt.block_on(call(&paths, &session, action, patience))?)?;
+                // A daemon from before `exit` ends the wait on any change:
+                // wait on until the program has exited, or the time is up.
+                if !exit || screen.exited.is_some() || screen.timed_out || left.is_zero() {
+                    break screen;
+                }
             };
-            let patience = Duration::from_secs(timeout.saturating_add(15));
-            let screen = screen_of(rt.block_on(call(&paths, &session, action, patience))?)?;
             let timed_out = screen.timed_out;
+            let ended = screen.exited.clone();
             show(screen)?;
+            if let Some(exited) = ended.filter(|_| exit || exit_status) {
+                return Err(ProgramExit(program_status(&exited)).into());
+            }
             anyhow::ensure!(
                 !timed_out,
                 "{}",
@@ -319,12 +440,14 @@ pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
             Ok(())
         }
         Action::Resize { id, rows, cols } => {
+            let id = rt.block_on(resolve(&paths, &session, &id, short))?;
             let action = TerminalAction::Resize { id, rows, cols };
             show(screen_of(
                 rt.block_on(call(&paths, &session, action, short))?,
             )?)
         }
         Action::Close { id } => {
+            let id = rt.block_on(resolve(&paths, &session, &id, short))?;
             rt.block_on(call(
                 &paths,
                 &session,
@@ -342,6 +465,7 @@ pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
             }
         }
         Action::Attach { id, read_only } => {
+            let id = rt.block_on(resolve(&paths, &session, &id, short))?;
             let tty = crate::host::socket(&paths, &id);
             anyhow::ensure!(
                 tty.exists() && crate::host::scratch::is_scratch(&paths, &id),
@@ -384,5 +508,54 @@ pub(super) fn run(args: Terminal) -> anyhow::Result<()> {
                 other => other,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids() -> Vec<EventId> {
+        [
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "01BX5ZZKBKACTAV9WEVGEMMVRZ",
+            "01BX5ZZKBKACTAV9WEVGEM5FAV",
+        ]
+        .iter()
+        .map(|id| id.parse().unwrap())
+        .collect()
+    }
+
+    #[test]
+    fn a_unique_suffix_names_its_terminal_in_either_case() {
+        assert_eq!(pick("mmvrz", ids()).unwrap(), ids()[1]);
+        assert_eq!(pick("Q69G5FAV", ids()).unwrap(), ids()[0]);
+    }
+
+    #[test]
+    fn an_ambiguous_or_unknown_suffix_names_none_and_exits_3() {
+        let error = pick("5FAV", ids()).unwrap_err();
+        assert_eq!(Status::of(&error), Status::NotFound);
+        let message = error.to_string();
+        assert!(message.contains("ambiguous"), "{message}");
+        for id in [&ids()[0], &ids()[2]] {
+            assert!(message.contains(&id.to_string()), "{message}");
+        }
+        assert!(!message.contains(&ids()[1].to_string()), "{message}");
+        let error = pick("ZZZZ", ids()).unwrap_err();
+        assert_eq!(Status::of(&error), Status::NotFound);
+        assert!(error.to_string().contains("no scratch terminal"));
+    }
+
+    #[test]
+    fn a_program_s_status_is_what_a_shell_would_see() {
+        assert_eq!(program_status("code 0"), 0);
+        assert_eq!(program_status("code 3"), 3);
+        assert_eq!(program_status("code 256"), 0);
+        assert_eq!(program_status("signal 9"), 137);
+        assert_eq!(program_status("signal 15"), 143);
+        assert_eq!(program_status("unknown"), 1);
+        assert_eq!(TerminalScreen::exit_code_of("code -1"), Some(-1));
+        assert_eq!(TerminalScreen::exit_code_of("signal 9"), None);
     }
 }

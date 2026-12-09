@@ -2827,6 +2827,7 @@ impl SenateMcp {
                     id: id()?,
                     text: p.text.clone(),
                     still_ms: p.still_ms,
+                    exit: false,
                     timeout_ms: seconds * 1000,
                 }
             }

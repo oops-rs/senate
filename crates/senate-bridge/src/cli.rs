@@ -959,11 +959,102 @@ pub fn main() -> ExitCode {
     match run_cli(cli, output) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // The program `terminal wait` waited on said how it ended: that
+            // is the answer, already printed.
+            if let Some(ProgramExit(code)) = e.downcast_ref::<ProgramExit>() {
+                return ExitCode::from(*code);
+            }
             eprintln!("senate: {}", describe_error(&e));
-            ExitCode::FAILURE
+            ExitCode::from(Status::of(&e) as u8)
         }
     }
 }
+
+/// What `senate` exits with when a command fails: a contract scripts and
+/// agents rely on, so a value never changes meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// Anything not below.
+    Failure = 1,
+    /// The command was used wrongly: invalid arguments (clap's own errors
+    /// exit with 2 too).
+    Usage = 2,
+    /// What the command names is not there, or names more than one thing.
+    NotFound = 3,
+    /// The Senate daemon could not be reached, or stopped answering.
+    Unreachable = 4,
+    /// Refused at an authorization boundary: only a person may do it, or
+    /// only a chair, or the person declined a confirmation.
+    Refused = 5,
+}
+
+impl Status {
+    /// The status `error` ends `senate` with: the first cause in its chain
+    /// that says.
+    pub(crate) fn of(error: &anyhow::Error) -> Self {
+        error
+            .chain()
+            .find_map(|cause| {
+                if let Some(classified) = cause.downcast_ref::<Classified>() {
+                    return Some(classified.status);
+                }
+                // A check made here rather than by the daemon.
+                if let Some(local) = cause.downcast_ref::<ipc::IpcError>() {
+                    return Some(Self::of_code(&local.code));
+                }
+                match cause.downcast_ref::<ipc::ClientError>()? {
+                    ipc::ClientError::Connect { .. }
+                    | ipc::ClientError::Timeout
+                    | ipc::ClientError::Io(_) => Some(Self::Unreachable),
+                    ipc::ClientError::Protocol(_) => Some(Self::Failure),
+                    ipc::ClientError::Remote(remote) => Some(Self::of_code(&remote.code)),
+                }
+            })
+            .unwrap_or(Self::Failure)
+    }
+
+    /// The status a daemon error code ([`ipc::codes`]) stands for.
+    fn of_code(code: &str) -> Self {
+        use ipc::codes;
+        match code {
+            codes::BAD_REQUEST => Self::Usage,
+            codes::NO_SESSION | codes::AMBIGUOUS_RECIPIENT => Self::NotFound,
+            codes::VIEWER_HOST_UNREACHABLE => Self::Unreachable,
+            codes::NOT_A_PERSON
+            | codes::NOT_PRESIDING
+            | codes::NOT_CHAIRING
+            | codes::CONFIRMATION_DECLINED
+            | codes::CONFIRMATION_EXPIRED => Self::Refused,
+            // `server` is the server refusing as often as it being away:
+            // no promise either way.
+            _ => Self::Failure,
+        }
+    }
+}
+
+/// A failure the CLI itself found, with the [`Status`] it exits with.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct Classified {
+    pub(crate) status: Status,
+    pub(crate) message: String,
+}
+
+impl Classified {
+    pub(crate) fn error(status: Status, message: impl Into<String>) -> anyhow::Error {
+        Self {
+            status,
+            message: message.into(),
+        }
+        .into()
+    }
+}
+
+/// `senate terminal wait` mirrors the waited program's exit status: exit
+/// with this, printing nothing more.
+#[derive(Debug, thiserror::Error)]
+#[error("the program exited with status {0}")]
+pub(crate) struct ProgramExit(pub(crate) u8);
 
 fn run_cli(cli: Cli, output: Output) -> anyhow::Result<()> {
     match (cli.command, cli.prompt) {
@@ -992,4 +1083,119 @@ fn default_watch_args() -> anyhow::Result<WatchArgs> {
 
 fn run_watch_with_secretary_prompt(output: Output, prompt: String) -> anyhow::Result<()> {
     cli_attach::run_watch_with_secretary_prompt(default_watch_args()?, output, prompt)
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    fn remote(code: &str) -> anyhow::Error {
+        ipc::ClientError::Remote(ipc::IpcError::new(code, "no")).into()
+    }
+
+    #[test]
+    fn each_failure_exits_with_its_own_status() {
+        use ipc::codes;
+        let cases: [(anyhow::Error, Status); 15] = [
+            (anyhow::anyhow!("anything else"), Status::Failure),
+            (remote(codes::INTERNAL), Status::Failure),
+            (remote(codes::SERVER), Status::Failure),
+            (remote(codes::BAD_REQUEST), Status::Usage),
+            (remote(codes::NO_SESSION), Status::NotFound),
+            (remote(codes::AMBIGUOUS_RECIPIENT), Status::NotFound),
+            (
+                ipc::ClientError::Connect {
+                    path: "/nowhere".into(),
+                    source: std::io::ErrorKind::NotFound.into(),
+                }
+                .into(),
+                Status::Unreachable,
+            ),
+            (ipc::ClientError::Timeout.into(), Status::Unreachable),
+            (remote(codes::NOT_A_PERSON), Status::Refused),
+            (
+                ipc::IpcError::new(codes::NOT_A_PERSON, "from your own terminal").into(),
+                Status::Refused,
+            ),
+            (remote(codes::NOT_CHAIRING), Status::Refused),
+            (remote(codes::NOT_PRESIDING), Status::Refused),
+            (remote(codes::CONFIRMATION_DECLINED), Status::Refused),
+            (
+                Classified::error(Status::NotFound, "no such terminal"),
+                Status::NotFound,
+            ),
+            (Classified::error(Status::Usage, "bad id"), Status::Usage),
+        ];
+        for (error, status) in cases {
+            assert_eq!(Status::of(&error), status, "{error:#}");
+        }
+        assert_eq!(
+            [
+                Status::Failure,
+                Status::Usage,
+                Status::NotFound,
+                Status::Unreachable,
+                Status::Refused
+            ]
+            .map(|status| status as u8),
+            [1, 2, 3, 4, 5],
+            "the numbers are a contract"
+        );
+    }
+
+    #[test]
+    fn a_status_survives_added_context() {
+        let error = Err::<(), _>(remote(ipc::codes::NOT_A_PERSON))
+            .context("opening the terminal")
+            .unwrap_err();
+        assert_eq!(Status::of(&error), Status::Refused);
+        let error = Err::<(), _>(Classified::error(Status::NotFound, "gone"))
+            .context("waiting")
+            .unwrap_err();
+        assert_eq!(Status::of(&error), Status::NotFound);
+    }
+
+    #[test]
+    fn clap_usage_errors_exit_with_the_usage_status() {
+        let error = <Cli as clap::CommandFactory>::command()
+            .try_get_matches_from(["senate", "terminal", "wait"])
+            .unwrap_err();
+        assert_eq!(error.exit_code(), Status::Usage as i32);
+    }
+
+    #[test]
+    fn session_list_and_inspect_commands_take_json() {
+        for args in [
+            &["senate", "session", "list", "--json"][..],
+            &["senate", "session", "list", "--all", "--json"],
+            &["senate", "session", "history", "--json"],
+            &["senate", "session", "history", "--search", "x", "--json"],
+            &["senate", "session", "show", "reviewer", "--json"],
+            &["senate", "session", "profiles", "--json"],
+            &["senate", "terminal", "wait", "5FAV", "--exit"],
+            &[
+                "senate",
+                "terminal",
+                "wait",
+                "5FAV",
+                "--text",
+                "ok",
+                "--exit-status",
+            ],
+        ] {
+            let matches = <Cli as clap::CommandFactory>::command().try_get_matches_from(args);
+            assert!(matches.is_ok(), "{args:?}: {}", matches.unwrap_err());
+        }
+        for args in [
+            &["senate", "session", "list", "--json", "--all-machines"][..],
+            &[
+                "senate", "terminal", "wait", "5FAV", "--exit", "--text", "ok",
+            ],
+        ] {
+            let error = <Cli as clap::CommandFactory>::command()
+                .try_get_matches_from(args)
+                .unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+    }
 }

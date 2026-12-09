@@ -938,14 +938,17 @@ pub enum TerminalAction {
         keys: String,
     },
     /// Wait until the screen shows `text`, or has been still for
-    /// `still_ms`, or (given neither) is other than the caller was last
-    /// shown; at most `timeout_ms`.
+    /// `still_ms`, or the program has exited (`exit`), or (given none) is
+    /// other than the caller was last shown; at most `timeout_ms`.
     Wait {
         id: EventId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         still_ms: Option<u64>,
+        /// Only the program's exit ends the wait.
+        #[serde(default, skip_serializing_if = "is_false")]
+        exit: bool,
         timeout_ms: u64,
     },
     Resize {
@@ -1024,12 +1027,29 @@ pub struct TerminalScreen {
     /// How the program ended, once it has (`code 0`, `signal 9`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exited: Option<String>,
+    /// The program's exit code, once it has exited with one; `None` while
+    /// it runs, and when a signal ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
     /// A person is attached and has its keyboard.
     #[serde(default, skip_serializing_if = "is_false")]
     pub attached: bool,
     /// A `wait` ran out before what it waited for.
     #[serde(default, skip_serializing_if = "is_false")]
     pub timed_out: bool,
+}
+
+impl TerminalScreen {
+    /// The exit code in an [`exited`](Self::exited) such as `code 2`;
+    /// `None` for `signal 9` and anything else.
+    pub fn exit_code_of(exited: &str) -> Option<i32> {
+        exited.strip_prefix("code ")?.trim().parse().ok()
+    }
+
+    /// The signal in an [`exited`](Self::exited) such as `signal 9`.
+    pub fn exit_signal_of(exited: &str) -> Option<i32> {
+        exited.strip_prefix("signal ")?.trim().parse().ok()
+    }
 }
 
 /// `Request::PruneHosts`: what it stopped and what it removed.

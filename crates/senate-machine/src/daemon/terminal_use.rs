@@ -144,6 +144,8 @@ enum Until {
     Still(Duration),
     /// The screen is other than its opener last saw.
     Changed,
+    /// Only the program's exit.
+    Exit,
 }
 
 fn screen(shown: Shown) -> TerminalScreen {
@@ -255,10 +257,17 @@ impl Shared {
                 id,
                 text,
                 still_ms,
+                exit,
                 timeout_ms,
             } => {
                 let mine = self.scratch_of(&paths, &caller, &id)?;
                 let until = match (text, still_ms) {
+                    (None, None) if exit => Until::Exit,
+                    _ if exit => {
+                        return Err(IpcError::bad_request(
+                            "wait for the exit alone, not also for a text or stillness",
+                        ));
+                    }
                     (Some(text), None) if !text.is_empty() => Until::Text(text),
                     (None, Some(still)) => Until::Still(Duration::from_millis(still)),
                     (None, None) => Until::Changed,
@@ -420,9 +429,11 @@ impl Shared {
         if mine.opener {
             lock(&self.terminal_use.shown).insert(mine.id.clone(), fingerprint(&shown));
         }
+        let exited = scratch::exit_status(mine.paths, mine.id);
         TerminalScreen {
             id: Some(mine.id.clone()),
-            exited: scratch::exit_status(mine.paths, mine.id),
+            exit_code: exited.as_deref().and_then(TerminalScreen::exit_code_of),
+            exited,
             attached: host::viewer_activity(mine.paths, mine.id)
                 .is_some_and(|viewer| viewer.attached),
             ..screen(shown)
@@ -479,6 +490,8 @@ impl Shared {
                 Until::Text(text) => shown.text().contains(text.as_str()),
                 Until::Still(still) => last_change.elapsed() >= *still,
                 Until::Changed => fingerprint(&shown) != baseline,
+                // Checked just below, as for every wait.
+                Until::Exit => false,
             };
             if met {
                 break false;

@@ -1508,7 +1508,8 @@ fn a_command_that_needs_the_daemon_says_how_to_start_it() {
         .args(["thread", "1", "--committee", "refund-v2"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // 4: the daemon cannot be reached, so a script can tell.
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
     let text = String::from_utf8(out.stderr).unwrap();
     for needle in [
         "senate: the Senate daemon is not running",

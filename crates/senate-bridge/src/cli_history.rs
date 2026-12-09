@@ -3,10 +3,10 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
 
-use super::{daemon_call, runtime};
+use super::{Classified, Status, daemon_call, print_json, runtime};
 use crate::ipc::{
     Request, SessionHistoryReply, SessionHistoryRow, SessionSearchReply, TimelineDirection,
-    TimelineKind, TimelineReply, TimelineToolDetail,
+    TimelineItem, TimelineKind, TimelineReply, TimelineToolDetail,
 };
 use crate::{BridgeConfig, Paths};
 use senate_core::{CommitteeId, Locale};
@@ -39,12 +39,15 @@ async fn history_page(
 pub(super) fn history(
     committee: Option<CommitteeId>,
     search: Option<String>,
+    json: bool,
 ) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     runtime(false)?.block_on(async {
         let mut cursor = None;
         let mut reported_build = false;
+        // With --json, every page in one array, printed at the end.
+        let mut found = Vec::new();
         loop {
             if let Some(query) = &search {
                 let reply: SessionSearchReply = daemon_call(
@@ -71,7 +74,10 @@ pub(super) fn history(
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     continue;
                 }
-                for hit in reply.hits {
+                if json {
+                    found.extend(reply.hits.iter().map(serde_json::to_value));
+                }
+                for hit in reply.hits.iter().filter(|_| !json) {
                     println!(
                         "{} #{}  {}",
                         crate::terminal::printable(&hit.session_id),
@@ -82,9 +88,12 @@ pub(super) fn history(
                 cursor = reply.next_cursor;
             } else {
                 let reply = history_page(&paths, committee.clone(), cursor).await?;
-                for row in reply.rows {
+                if json {
+                    found.extend(reply.rows.iter().map(serde_json::to_value));
+                }
+                for row in reply.rows.iter().filter(|_| !json) {
                     let title = row.title.as_deref().unwrap_or("");
-                    let name = label(&row);
+                    let name = label(row);
                     println!(
                         "{}  {}  {:?}  {}  {}",
                         row.last_activity.format("%Y-%m-%d %H:%M"),
@@ -99,6 +108,9 @@ pub(super) fn history(
             if cursor.is_none() {
                 break;
             }
+        }
+        if json {
+            print_json(&found.into_iter().collect::<Result<Vec<_>, _>>()?)?;
         }
         Ok(())
     })
@@ -128,14 +140,22 @@ async fn resolve(paths: &Paths, name: &str) -> anyhow::Result<String> {
         before = reply.next_before;
         if before.is_none() {
             if ambiguous {
-                bail!("ambiguous session; use its ID from senate session history");
+                return Err(Classified::error(
+                    Status::NotFound,
+                    "ambiguous session; use its ID from senate session history",
+                ));
             }
-            return selected.context("no past session of that name; use senate session history");
+            return selected.ok_or_else(|| {
+                Classified::error(
+                    Status::NotFound,
+                    "no past session of that name; use senate session history",
+                )
+            });
         }
     }
 }
 
-pub(super) fn show(name: &str) -> anyhow::Result<()> {
+pub(super) fn show(name: &str, json: bool) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
     let role = super::session_role::resolve(&paths, name, None)?;
@@ -146,6 +166,14 @@ pub(super) fn show(name: &str) -> anyhow::Result<()> {
             .context("the role has no local hosted session")?,
         None => rt.block_on(resolve(&paths, name))?,
     };
+    if json {
+        let mut items = Vec::new();
+        rt.block_on(timeline(&paths, id, locale, |item| {
+            items.push(item);
+            Ok(())
+        }))?;
+        return print_json(&items);
+    }
     let terminal = Terminal::stdout(None);
     let tty = io::stdout().is_terminal();
     if tty {
@@ -176,12 +204,13 @@ pub(super) fn show(name: &str) -> anyhow::Result<()> {
     ))
 }
 
-async fn print(
+/// Each item of session `id`'s conversation, oldest first, to `each`; a
+/// broken pipe ends it quietly.
+async fn timeline(
     paths: &Paths,
     id: String,
-    terminal: Terminal,
     locale: Locale,
-    out: &mut impl Write,
+    mut each: impl FnMut(TimelineItem) -> io::Result<()>,
 ) -> anyhow::Result<()> {
     let mut cursor = 0;
     loop {
@@ -205,54 +234,7 @@ async fn print(
             );
         }
         for item in page.items {
-            let (role, text) = match item.kind {
-                TimelineKind::UserMessage { text } => (locale.pick("用户", "User"), text),
-                TimelineKind::AssistantMessage { text } => (locale.pick("助手", "Assistant"), text),
-                TimelineKind::Reasoning { text } => (locale.pick("思考", "Reasoning"), text),
-                TimelineKind::SenateMessage { text, .. } => ("Senate", text),
-                TimelineKind::Notice { text, .. } => (locale.pick("提示", "Notice"), text),
-                TimelineKind::Todo { items } => (
-                    locale.pick("待办", "To do"),
-                    items
-                        .into_iter()
-                        .map(|item| format!("- {} ({})", item.text, item.status))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-                TimelineKind::ToolCall {
-                    name,
-                    detail,
-                    output,
-                    ..
-                } => {
-                    let (mut text, shell_output) = match detail {
-                        TimelineToolDetail::Shell {
-                            command, output, ..
-                        } => (command, output),
-                        TimelineToolDetail::Read { path }
-                        | TimelineToolDetail::Write { path }
-                        | TimelineToolDetail::Edit { path, .. } => (path, None),
-                        TimelineToolDetail::Search { query } => (query, None),
-                        TimelineToolDetail::Fetch { url } => (url, None),
-                        TimelineToolDetail::SubAgent { description } => (description, None),
-                        TimelineToolDetail::Other { summary } => (summary, None),
-                    };
-                    for output in [shell_output, output].into_iter().flatten() {
-                        text.push('\n');
-                        text.push_str(&output);
-                    }
-                    if !text.is_empty() {
-                        text.insert(0, '\n');
-                    }
-                    text.insert_str(0, &name);
-                    (locale.pick("工具", "Tool"), text)
-                }
-            };
-            let output = writeln!(
-                out,
-                "{role}\n{}",
-                crate::format::markdown_for(terminal, &text)
-            );
+            let output = each(item);
             if output
                 .as_ref()
                 .is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
@@ -266,4 +248,64 @@ async fn print(
             _ => return Ok(()),
         }
     }
+}
+
+async fn print(
+    paths: &Paths,
+    id: String,
+    terminal: Terminal,
+    locale: Locale,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    timeline(paths, id, locale, |item| {
+        let (role, text) = match item.kind {
+            TimelineKind::UserMessage { text } => (locale.pick("用户", "User"), text),
+            TimelineKind::AssistantMessage { text } => (locale.pick("助手", "Assistant"), text),
+            TimelineKind::Reasoning { text } => (locale.pick("思考", "Reasoning"), text),
+            TimelineKind::SenateMessage { text, .. } => ("Senate", text),
+            TimelineKind::Notice { text, .. } => (locale.pick("提示", "Notice"), text),
+            TimelineKind::Todo { items } => (
+                locale.pick("待办", "To do"),
+                items
+                    .into_iter()
+                    .map(|item| format!("- {} ({})", item.text, item.status))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            TimelineKind::ToolCall {
+                name,
+                detail,
+                output,
+                ..
+            } => {
+                let (mut text, shell_output) = match detail {
+                    TimelineToolDetail::Shell {
+                        command, output, ..
+                    } => (command, output),
+                    TimelineToolDetail::Read { path }
+                    | TimelineToolDetail::Write { path }
+                    | TimelineToolDetail::Edit { path, .. } => (path, None),
+                    TimelineToolDetail::Search { query } => (query, None),
+                    TimelineToolDetail::Fetch { url } => (url, None),
+                    TimelineToolDetail::SubAgent { description } => (description, None),
+                    TimelineToolDetail::Other { summary } => (summary, None),
+                };
+                for output in [shell_output, output].into_iter().flatten() {
+                    text.push('\n');
+                    text.push_str(&output);
+                }
+                if !text.is_empty() {
+                    text.insert(0, '\n');
+                }
+                text.insert_str(0, &name);
+                (locale.pick("工具", "Tool"), text)
+            }
+        };
+        writeln!(
+            out,
+            "{role}\n{}",
+            crate::format::markdown_for(terminal, &text)
+        )
+    })
+    .await
 }

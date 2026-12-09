@@ -221,6 +221,7 @@ async fn wait_for(h: &Harness, session: Option<&str>, id: &EventId, text: &str) 
         id: id.clone(),
         text: Some(text.to_owned()),
         still_ms: None,
+        exit: false,
         timeout_ms: 10_000,
     };
     match ask(h, session, action).await.unwrap() {
@@ -256,6 +257,7 @@ fn driving(id: &EventId) -> Vec<TerminalAction> {
             id: id.clone(),
             text: None,
             still_ms: Some(10),
+            exit: false,
             timeout_ms: 100,
         },
         TerminalAction::Close { id: id.clone() },
@@ -1290,6 +1292,7 @@ async fn a_wait_ends_on_stillness_on_any_change_or_on_time_and_scrollback_is_kep
         id: id.clone(),
         text: text.map(str::to_owned),
         still_ms,
+        exit: false,
         timeout_ms,
     };
     let shown = |reply: TerminalReply| match reply {
@@ -1403,5 +1406,92 @@ async fn a_wait_ends_on_stillness_on_any_change_or_on_time_and_scrollback_is_kep
         "{:?}",
         changed.lines
     );
+    h.stop().await;
+}
+
+/// `senate <args>` in `cwd`: its exit status, stdout and stderr.
+async fn senate_status(h: &Harness, cwd: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = command(h, cwd, args).output().await.unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_terminal_is_named_by_a_suffix_and_a_wait_exits_with_its_programs_status() {
+    let mut h = daemon(None).await;
+    let cwd = session(&h, "scripter", "refund-v2").await;
+    let id = open(
+        &h,
+        "scripter",
+        &cwd,
+        &[],
+        &["/bin/sh", "-c", "read x; echo got-$x; exit 7"],
+    )
+    .await;
+    let full = id.to_string();
+    let suffix = &full[full.len() - 6..];
+    let as_scripter = |args: &[&str]| {
+        let mut all = vec!["terminal", "--session", "scripter"];
+        all.extend_from_slice(args);
+        all.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let run = async |args: &[&str]| {
+        let args = as_scripter(args);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        senate_status(&h, &cwd, &args).await
+    };
+
+    // A suffix in lower case names it; too short a one is a usage error,
+    // and one that ends no terminal of the caller's is not found.
+    let (code, _, stderr) = run(&["type", &suffix.to_lowercase(), "go\n"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, _, stderr) = run(&["screen", &full[full.len() - 3..]]).await;
+    assert_eq!(code, Some(2), "{stderr}");
+    let (code, _, stderr) = run(&["screen", "ZZZZZZ"]).await;
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stderr.contains("no scratch terminal"), "{stderr}");
+
+    // Waiting for the exit mirrors the program's code, and the JSON says
+    // it as a number.
+    let (code, stdout, stderr) =
+        run(&["--json", "wait", suffix, "--exit", "--timeout", "10"]).await;
+    assert_eq!(code, Some(7), "{stdout}{stderr}");
+    assert_eq!(
+        stderr, "",
+        "the program's status is the answer: nothing more"
+    );
+    let screen: TerminalScreen = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(screen.exit_code, Some(7));
+    assert_eq!(screen.exited.as_deref(), Some("code 7"));
+    assert!(
+        screen.lines.iter().any(|line| line == "got-go"),
+        "{:?}",
+        screen.lines
+    );
+
+    // A plain wait on an exited program still succeeds as it always did;
+    // --exit-status mirrors the code there too.
+    let (code, stdout, stderr) = run(&["wait", suffix, "--text", "got-"]).await;
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let (code, _, stderr) = run(&["wait", suffix, "--text", "got-", "--exit-status"]).await;
+    assert_eq!(code, Some(7), "{stderr}");
+
+    // A terminal of someone else's is not found, by suffix or by id.
+    session(&h, "other", "refund-v2").await;
+    for name in [suffix, full.as_str()] {
+        let (code, _, stderr) = senate_status(
+            &h,
+            &cwd,
+            &["terminal", "--session", "other", "screen", name],
+        )
+        .await;
+        assert_eq!(code, Some(3), "{name}: {stderr}");
+    }
+
+    let (code, _, stderr) = run(&["close", suffix]).await;
+    assert_eq!(code, Some(0), "{stderr}");
     h.stop().await;
 }

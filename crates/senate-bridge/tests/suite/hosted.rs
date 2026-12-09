@@ -6786,6 +6786,17 @@ async fn pause_waits_for_the_checkpoint_and_resume_points_at_it() {
         let (ok, listed) = senate(h, args).await;
         assert!(ok && listed.contains("paused"), "{listed}");
     }
+    // The same, for a script: the daemon's own rows as JSON.
+    let (ok, listed) = senate(h, &["session", "list", "--all", "--json"]).await;
+    assert!(ok, "{listed}");
+    let listed: ipc::SessionsReply = serde_json::from_str(&listed).expect("JSON alone");
+    assert!(
+        listed
+            .rows
+            .iter()
+            .any(|row| row.primary == senator && row.paused),
+        "{listed:?}"
+    );
     let events = h.server.events("refund-v2");
     assert!(
         events

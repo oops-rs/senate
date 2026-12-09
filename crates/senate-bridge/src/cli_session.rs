@@ -110,7 +110,11 @@ impl From<ModelArgs> for crate::ipc::HostedModel {
 #[derive(Subcommand)]
 pub(super) enum SessionCmd {
     /// List this machine's named launch profiles and when to use them.
-    Profiles,
+    Profiles {
+        /// Print JSON: each profile by name, as senate.toml has it.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start fresh: remove what ended sessions left behind, in one go.
     ///
     /// For every senator that is dead it removes the seat on each
@@ -202,12 +206,18 @@ pub(super) enum SessionCmd {
         /// Search conversation text, commands and paths.
         #[arg(long)]
         search: Option<String>,
+        /// Print JSON: one array of every session (or search hit).
+        #[arg(long)]
+        json: bool,
     },
     /// Read a past conversation.
     Show {
         /// Session ID, name, alias or role (chair, committee::chair, secretary, speaker).
         #[arg(add = ArgValueCandidates::new(completion::history))]
         session: String,
+        /// Print JSON: one array of the conversation's items, with no pager.
+        #[arg(long)]
+        json: bool,
     },
     /// List this machine's hosted sessions.
     ///
@@ -224,6 +234,9 @@ pub(super) enum SessionCmd {
         /// Include stopped hosted sessions.
         #[arg(long)]
         all: bool,
+        /// Print JSON: this machine's sessions as the daemon reports them.
+        #[arg(long, conflicts_with_all = ["machine", "all_machines"])]
+        json: bool,
     },
     /// Stop hosted sessions, to resume them later where they were.
     ///
@@ -1461,9 +1474,12 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
 
 pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
     match command {
-        SessionCmd::Profiles => {
+        SessionCmd::Profiles { json } => {
             let paths = Paths::from_env()?;
             let config = BridgeConfig::load_unchecked(&paths.config())?;
+            if json {
+                return print_json(&config.profiles);
+            }
             if config.profiles.is_empty() {
                 println!("No launch profiles configured.");
                 // The how-to goes to stderr: stdout stays as scripts read it.
@@ -1512,12 +1528,17 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                 },
             ))
         }
-        SessionCmd::History { committee, search } => cli_history::history(committee, search),
-        SessionCmd::Show { session } => cli_history::show(&session),
+        SessionCmd::History {
+            committee,
+            search,
+            json,
+        } => cli_history::history(committee, search, json),
+        SessionCmd::Show { session, json } => cli_history::show(&session, json),
         SessionCmd::List {
             all,
             machine,
             all_machines,
+            json,
         } => {
             let paths = Paths::from_env()?;
             if let Some(machine) = machine {
@@ -1534,6 +1555,9 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                 Ok(mut reply) => {
                     if !all {
                         reply.rows.retain(ipc::SessionRow::is_active);
+                    }
+                    if json {
+                        return print_json(&reply);
                     }
                     println!(
                         "{}",
