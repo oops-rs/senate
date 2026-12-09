@@ -5,6 +5,19 @@ use crate::ipc::{TimelineDirection, TimelineReply, TimelineUpdate};
 use crate::timeline::{self, SidebarTranscript, Transcript};
 use chrono::{DateTime, Utc};
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite};
+use tokio::time::Instant;
+
+const ACTIVE_POLL: Duration = Duration::from_millis(100);
+const IDLE_POLL: Duration = Duration::from_secs(1);
+const ACTIVITY_GRACE: Duration = Duration::from_secs(2);
+
+fn poll_interval(working: bool, since_activity: Duration) -> Duration {
+    if working || since_activity < ACTIVITY_GRACE {
+        ACTIVE_POLL
+    } else {
+        IDLE_POLL
+    }
+}
 
 impl Shared {
     pub(super) fn timeline_session(&self, id: &str) -> Result<Session, IpcError> {
@@ -19,8 +32,8 @@ impl Shared {
         session.is_live() && lock(&self.working_sessions).contains_key(&session.session_id)
     }
 
-    // Timeline watches sample every 100ms. Hook timestamps are sufficient
-    // for local sessions. Hosted sessions can additionally report PTY output.
+    // Hook timestamps are sufficient for local sessions. Hosted sessions
+    // can additionally report PTY output.
     fn timeline_working(&self, session: &Session) -> bool {
         if !session.is_live() {
             return false;
@@ -235,6 +248,7 @@ async fn stream(
         }
     };
     let mut previous_working = None;
+    let mut last_change = Instant::now();
     loop {
         let session = shared.timeline_session(id).ok();
         let working = session
@@ -266,8 +280,9 @@ async fn stream(
         };
         transcript = next;
         let sent = !items.is_empty() || previous_working != Some(working);
-        if sent
-            && !send_ipc_line(
+        if sent {
+            last_change = Instant::now();
+            if !send_ipc_line(
                 write,
                 &TimelineUpdate {
                     items,
@@ -276,16 +291,33 @@ async fn stream(
                 },
             )
             .await
-        {
-            return;
-        }
-        if sent
-            && let Some(session) = &session
-            && let Err(error) = shared.timeline_viewed(session, read_at)
-        {
-            tracing::warn!(%error,"recording timeline read");
+            {
+                return;
+            }
+            if let Some(session) = &session
+                && let Err(error) = shared.timeline_viewed(session, read_at)
+            {
+                tracing::warn!(%error,"recording timeline read");
+            }
         }
         previous_working = Some(working);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(poll_interval(working, last_change.elapsed())).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_polling_backs_off_only_after_activity_grace() {
+        let fast = Duration::from_millis(100);
+        assert_eq!(poll_interval(true, Duration::from_secs(60)), fast);
+        assert_eq!(poll_interval(false, Duration::ZERO), fast);
+        assert_eq!(poll_interval(false, Duration::from_millis(1999)), fast);
+        assert_eq!(
+            poll_interval(false, Duration::from_secs(2)),
+            Duration::from_secs(1)
+        );
     }
 }

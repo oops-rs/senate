@@ -119,6 +119,9 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+[profile.release]
+strip = "symbols"
+
 # The benchmark fixture's build (scripts/perf): optimised as a release is,
 # with debug assertions on, since an unsigned daemon takes a person's
 # requests only as a debug fixture confined to a temp home, and with line
@@ -127,6 +130,7 @@ debug = false
 inherits = "release"
 debug-assertions = true
 debug = "line-tables-only"
+strip = "none"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

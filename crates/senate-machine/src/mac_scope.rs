@@ -17,6 +17,37 @@ use crate::kernel_process::{self, ProcessIdentity};
 
 const TTL: Duration = Duration::from_secs(5);
 const LIMIT: usize = 256;
+const REFUSAL_WARNING_WINDOW: Duration = Duration::from_secs(5 * 60);
+const REFUSAL_WARNING_LIMIT: usize = 1024;
+
+#[derive(Default)]
+struct RefusalWarnings {
+    until: HashMap<(u32, &'static str), Instant>,
+    next_expiry: Option<Instant>,
+}
+
+impl RefusalWarnings {
+    fn should_log(&mut self, pid: u32, reason: &'static str, now: Instant) -> bool {
+        let key = (pid, reason);
+        if self.until.get(&key).is_some_and(|until| now < *until) {
+            return false;
+        }
+        if self.until.len() == REFUSAL_WARNING_LIMIT {
+            if self.next_expiry.is_some_and(|expiry| now >= expiry) {
+                self.until.retain(|_, until| now < *until);
+                self.next_expiry = self.until.values().copied().min();
+            }
+            // Keep existing windows intact even if more callers arrive.
+            if self.until.len() == REFUSAL_WARNING_LIMIT {
+                return false;
+            }
+        }
+        let until = now + REFUSAL_WARNING_WINDOW;
+        self.until.insert(key, until);
+        self.next_expiry = Some(self.next_expiry.map_or(until, |next| next.min(until)));
+        true
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Scope {
@@ -25,6 +56,7 @@ pub(crate) struct Scope {
     allow_any_terminal: bool,
     trusted_terminals: Vec<TrustedTerminal>,
     receipts: Mutex<HashMap<String, Receipt>>,
+    refusal_warnings: Mutex<RefusalWarnings>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -409,6 +441,7 @@ impl Scope {
             allow_any_terminal: !security.user_presence_auth_enabled(),
             trusted_terminals: security.trusted_terminals.clone(),
             receipts: Mutex::default(),
+            refusal_warnings: Mutex::default(),
         });
         // The listener takes ownership of the boxed Arc. Any same-user process
         // may ask for proof; the kernel audit token determines eligibility.
@@ -539,19 +572,21 @@ extern "C" fn handle(
     let answer = match answer {
         Ok(ticket) => Answer::Ticket(ticket),
         Err(refused) => {
-            let detail = match &refused {
-                Refusal::ProcessUnreadable { detail } | Refusal::NoTrustedOrigin { detail } => {
-                    detail.as_str()
-                }
-                _ => "",
-            };
-            tracing::warn!(
-                pid = audit[5],
-                ?kind,
-                stage = refused.code(),
-                detail,
-                "refused a caller proof"
-            );
+            let pid = audit[5];
+            let stage = refused.code();
+            let should_log = scope
+                .refusal_warnings
+                .lock()
+                .is_ok_and(|mut warnings| warnings.should_log(pid, stage, Instant::now()));
+            if should_log {
+                let detail = match &refused {
+                    Refusal::ProcessUnreadable { detail } | Refusal::NoTrustedOrigin { detail } => {
+                        detail.as_str()
+                    }
+                    _ => "",
+                };
+                tracing::warn!(pid, ?kind, stage, detail, "refused a caller proof");
+            }
             Answer::Refused { refused }
         }
     };
@@ -648,6 +683,38 @@ pub(crate) async fn prove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_warnings_have_independent_pid_and_reason_windows() {
+        let mut warnings = RefusalWarnings::default();
+        let now = Instant::now();
+        let reason = Refusal::HostedAgent.code();
+        assert!(warnings.should_log(1, reason, now));
+        assert!(!warnings.should_log(1, reason, now + Duration::from_secs(299)));
+        assert!(warnings.should_log(2, reason, now + Duration::from_secs(299)));
+        assert!(warnings.should_log(1, Refusal::BadClaim.code(), now));
+        assert!(warnings.should_log(1, reason, now + Duration::from_secs(300)));
+        assert!(!warnings.should_log(2, reason, now + Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn refusal_warnings_reclaim_expired_slots_at_capacity() {
+        let mut warnings = RefusalWarnings::default();
+        let now = Instant::now();
+        let reason = Refusal::HostedAgent.code();
+        let limit = u32::try_from(REFUSAL_WARNING_LIMIT).expect("limit fits a PID");
+        assert!(warnings.should_log(0, reason, now));
+        let later = now + Duration::from_secs(1);
+        for pid in 1..limit {
+            assert!(warnings.should_log(pid, reason, later));
+        }
+        assert!(!warnings.should_log(limit, reason, later));
+        let expiry = now + REFUSAL_WARNING_WINDOW;
+        assert!(warnings.should_log(limit, reason, expiry));
+        assert!(!warnings.should_log(0, reason, expiry));
+        assert!(!warnings.should_log(1, reason, expiry));
+        assert_eq!(warnings.until.len(), REFUSAL_WARNING_LIMIT);
+    }
 
     #[test]
     #[allow(deprecated)]

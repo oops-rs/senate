@@ -222,7 +222,7 @@ pub fn launchd_plist(spec: &Spec, senated: &Path) -> String {
     let _ = writeln!(
         out,
         "  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n    \
-         <string>--machine</string>\n  </array>",
+         <string>--machine</string>\n    <string>--log-file</string>\n    <string>{log}</string>\n  </array>",
         xml(&text(senated))
     );
     out.push_str("  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n");
@@ -239,11 +239,6 @@ pub fn launchd_plist(spec: &Spec, senated: &Path) -> String {
     let _ = writeln!(
         out,
         "  <key>ExitTimeOut</key>\n  <integer>{STOP_TIMEOUT_SECS}</integer>"
-    );
-    let _ = writeln!(
-        out,
-        "  <key>StandardOutPath</key>\n  <string>{log}</string>\n  \
-         <key>StandardErrorPath</key>\n  <string>{log}</string>"
     );
     let mut env = Vec::new();
     if let Some(path) = &spec.path {
@@ -289,23 +284,17 @@ fn systemd_quoted(s: &str) -> String {
     out
 }
 
-/// A value taken whole to the end of the line (`StandardOutput=append:`):
-/// only `%` needs care.
-fn systemd_rest_of_line(s: &str) -> String {
-    s.replace('%', "%%").replace('\n', " ")
-}
-
 /// The systemd user unit.
 pub fn systemd_unit(spec: &Spec, senated: &Path) -> String {
-    let log = systemd_rest_of_line(&text(&spec.log()));
     let mut out = String::new();
     out.push_str("[Unit]\nDescription=Senate daemon for this machine (senated --machine)\n\n");
     out.push_str("[Service]\nType=simple\n");
     let _ = writeln!(out, "LimitNOFILE={}", crate::fd::SERVICE_LIMIT);
     let _ = writeln!(
         out,
-        "ExecStart={} --machine",
-        systemd_quoted(&text(senated))
+        "ExecStart={} --machine --log-file {}",
+        systemd_quoted(&text(senated)),
+        systemd_quoted(&text(&spec.log())),
     );
     // The detached terminal hosts stay in the unit's cgroup. Only
     // senated should receive the service manager's stop signal.
@@ -326,8 +315,6 @@ pub fn systemd_unit(spec: &Spec, senated: &Path) -> String {
             systemd_quoted(&format!("SENATE_HOME={}", text(home)))
         );
     }
-    let _ = writeln!(out, "StandardOutput=append:{log}");
-    let _ = writeln!(out, "StandardError=append:{log}");
     out.push_str("\n[Install]\nWantedBy=default.target\n");
     out
 }
@@ -1310,8 +1297,7 @@ pub fn apply_install(
     if let Some(dir) = plan.file.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    // launchd, systemd and `senated --log-file` open the log file in a
-    // directory that must exist.
+    // Ensure the log directory exists before starting the daemon.
     if let Some(dir) = plan.log.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -1992,6 +1978,8 @@ mod tests {
   <array>
     <string>/Users/alice/.cargo/bin/senated</string>
     <string>--machine</string>
+    <string>--log-file</string>
+    <string>/Users/alice/.senate/senated.log</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -2011,10 +1999,6 @@ mod tests {
   <string>Interactive</string>
   <key>ExitTimeOut</key>
   <integer>120</integer>
-  <key>StandardOutPath</key>
-  <string>/Users/alice/.senate/senated.log</string>
-  <key>StandardErrorPath</key>
-  <string>/Users/alice/.senate/senated.log</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>LANG</key>
@@ -2045,7 +2029,7 @@ mod tests {
             "<key>SENATE_HOME</key>\n    <string>/Volumes/Work &amp; Play/&lt;senate&gt;</string>"
         ));
         assert!(plist.contains(
-            "<key>StandardOutPath</key>\n  <string>/Volumes/Work &amp; Play/&lt;senate&gt;/senated.log</string>"
+            "<string>--log-file</string>\n    <string>/Volumes/Work &amp; Play/&lt;senate&gt;/senated.log</string>"
         ));
         // The default home passes nothing.
         let default = spec(Platform::Macos, "/Users/al ice", "/Users/al ice/.senate");
@@ -2064,13 +2048,11 @@ mod tests {
              [Service]\n\
              Type=simple\n\
              LimitNOFILE=10240\n\
-             ExecStart=\"/home/alice/.cargo/bin/senated\" --machine\n\
+             ExecStart=\"/home/alice/.cargo/bin/senated\" --machine --log-file \"/home/alice/.senate/senated.log\"\n\
              KillMode=process\n\
              Restart=always\n\
              RestartSec=5\n\
              TimeoutStopSec=120\n\
-             StandardOutput=append:/home/alice/.senate/senated.log\n\
-             StandardError=append:/home/alice/.senate/senated.log\n\
              \n\
              [Install]\n\
              WantedBy=default.target\n"
@@ -2086,15 +2068,11 @@ mod tests {
         let s = spec(Platform::Linux, "/home/al ice", "/srv/sen ate/100%/$x");
         let unit = systemd_unit(&s, Path::new("/opt/my \"tools\"/senated"));
         assert!(
-            unit.contains("ExecStart=\"/opt/my \\\"tools\\\"/senated\" --machine\n"),
+            unit.contains("ExecStart=\"/opt/my \\\"tools\\\"/senated\" --machine --log-file \"/srv/sen ate/100%%/$$x/senated.log\"\n"),
             "{unit}"
         );
         assert!(
             unit.contains("Environment=\"SENATE_HOME=/srv/sen ate/100%%/$$x\"\n"),
-            "{unit}"
-        );
-        assert!(
-            unit.contains("StandardOutput=append:/srv/sen ate/100%%/$x/senated.log\n"),
             "{unit}"
         );
     }

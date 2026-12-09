@@ -48,6 +48,8 @@ use senate_machine::daemon::Timing;
 use senated::{Assembly, Machine, SenatedConfig};
 use tracing_subscriber::EnvFilter;
 
+mod rotating_log;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "senated",
@@ -64,7 +66,7 @@ struct Cli {
     /// The Senate home for --machine (default: $SENATE_HOME, else ~/.senate).
     #[arg(long, value_name = "DIR", requires = "machine")]
     home: Option<PathBuf>,
-    /// Write daemon logs to this file (appending) instead of stderr.
+    /// Write daemon logs to this file, rotating at 10 MiB with one backup.
     #[arg(long, value_name = "PATH")]
     log_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -151,6 +153,15 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     init_tracing(cli.log_file.as_deref())?;
+    let logs_to_file = cli.log_file.is_some();
+    let result = run(cli).await;
+    if logs_to_file && let Err(error) = &result {
+        tracing::error!(error = %format_args!("{error:#}"), "senated exited with an error");
+    }
+    result
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Some(Command::FlattenLog { database_url }) => return flatten_log(&database_url).await,
         Some(Command::Doctor {
@@ -318,7 +329,7 @@ fn load_secretary(
     })
 }
 
-/// Configure tracing to write either to `--log-file` (plain text, appended) or
+/// Configure tracing to write either to `--log-file` (plain text, rotated) or
 /// to stderr.
 fn init_tracing(log_file: Option<&std::path::Path>) -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -330,10 +341,7 @@ fn init_tracing(log_file: Option<&std::path::Path>) -> anyhow::Result<()> {
                 std::fs::create_dir_all(dir)
                     .with_context(|| format!("creating log directory {}", dir.display()))?;
             }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
+            let file = rotating_log::RotatingLog::open(path, 10 * 1024 * 1024)
                 .with_context(|| format!("opening log file {}", path.display()))?;
             tracing_subscriber::fmt()
                 .with_ansi(false)
