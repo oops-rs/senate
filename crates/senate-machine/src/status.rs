@@ -32,6 +32,46 @@ use crate::state::{QueueCounts, Store};
 
 pub use terminal::{render_brief, render_terminal};
 
+/// The time between successive working verbs in a turn.
+pub const WORKING_VERB_PERIOD: Duration = Duration::from_secs(15);
+
+/// English working verbs in rotation order.
+pub const EN_WORKING_VERBS: &[&str] = &[
+    "Deliberating…",
+    "Caucusing…",
+    "Drafting bill…",
+    "Convening…",
+    "Filibustering…",
+    "Quorum checking…",
+    "Amending…",
+    "Presiding…",
+    "Consulting archives…",
+    "Tabling motion…",
+];
+/// Chinese working verbs in rotation order.
+pub const ZH_WORKING_VERBS: &[&str] = &[
+    "审议中…",
+    "起草议案…",
+    "合议中…",
+    "查阅档案…",
+    "辩论中…",
+    "核对法条…",
+    "提案推演…",
+    "议事中…",
+];
+
+/// Select the localized working verb for a session or turn identifier.
+/// Start `step` at zero and advance it once per [`WORKING_VERB_PERIOD`].
+pub fn working_verb(seed: &str, step: u64, locale: Locale) -> &'static str {
+    // FNV-1a keeps the same seed stable across platforms and Rust versions.
+    let hash = seed.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    let verbs = locale.pick(ZH_WORKING_VERBS, EN_WORKING_VERBS);
+    let count = verbs.len() as u64;
+    verbs[((hash % count + step % count) % count) as usize]
+}
+
 /// Everything `status` prints.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusView {

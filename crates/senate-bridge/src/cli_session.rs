@@ -536,7 +536,6 @@ pub(super) async fn hosted_sessions(
     paths: &Paths,
     committees: &[CommitteeId],
     verbose: bool,
-    locale: Locale,
 ) -> anyhow::Result<Vec<crate::host::view::Session>> {
     let (sessions, roles, approvals) = tokio::join!(
         daemon_call::<ipc::SessionsReply>(paths, &Request::Sessions),
@@ -549,7 +548,6 @@ pub(super) async fn hosted_sessions(
         approvals.ok(),
         committees,
         verbose,
-        locale,
     ))
 }
 

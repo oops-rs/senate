@@ -32,7 +32,6 @@ pub(super) fn watch_tiles(
     approvals: Option<ipc::ApprovalsReply>,
     committees: &[CommitteeId],
     verbose: bool,
-    locale: Locale,
 ) -> Vec<crate::host::view::Session> {
     use crate::daemon::default_secretary::{ALIAS, COMMITTEE};
     use crate::host::view::{Approval, Session, State};
@@ -98,10 +97,9 @@ pub(super) fn watch_tiles(
             Session {
                 started_at: row.sidebar_started_at(),
                 title: format!(
-                    "{chair}{name} · {} · {} · {}",
+                    "{chair}{name} · {} · {}",
                     row.runtime.as_str(),
-                    row.model.label(),
-                    state.label(locale)
+                    row.model.label()
                 ),
                 attention_tier: row.attention_tier,
                 attention_since: row.attention_since,
@@ -130,11 +128,10 @@ pub(super) fn local_watch_tiles(
     approvals: Option<ipc::ApprovalsReply>,
     committees: &[CommitteeId],
     verbose: bool,
-    locale: Locale,
 ) -> Vec<crate::host::view::Session> {
     use crate::host::view::{Session, State};
 
-    let mut tiles = watch_tiles(inventory.rows, desk, approvals, committees, verbose, locale);
+    let mut tiles = watch_tiles(inventory.rows, desk, approvals, committees, verbose);
     tiles.extend(inventory.local_rows.into_iter().filter_map(|row| {
         // Only show native sessions that belong to a Senate committee; omit
         // un-senated local sessions.
@@ -148,6 +145,8 @@ pub(super) fn local_watch_tiles(
         };
         let name = if verbose {
             row.primary.to_string()
+        } else if row.alias.is_some() {
+            alias.clone()
         } else {
             row.shown_name.unwrap_or_else(|| alias.clone())
         };
@@ -165,11 +164,7 @@ pub(super) fn local_watch_tiles(
             attention_since: row.attention_since,
             key: row.session_id,
             alias,
-            title: format!(
-                "{chair}{name} · {} · {}",
-                row.runtime.as_str(),
-                state.label(locale)
-            ),
+            title: format!("{chair}{name} · {}", row.runtime.as_str()),
             state,
             committee: committee.to_string(),
             primary: row.primary.to_string(),
@@ -220,15 +215,14 @@ fn watch_tiles_group_each_committee_in_spawn_order() {
         None,
         &[],
         false,
-        Locale::En,
     );
     let labels: Vec<_> = tiles.iter().map(|tile| tile.alias.as_str()).collect();
     assert_eq!(
         labels,
         ["east::builder", "east::lead", "west::builder", "west::lead"]
     );
-    assert!(!tiles[0].title.starts_with("♛ "));
-    assert!(tiles[1].title.starts_with("♛ "));
+    assert_eq!(tiles[0].title, "east::builder · claude · default");
+    assert_eq!(tiles[1].title, "♛ east::lead · claude · default");
     assert!(tiles[3].title.starts_with("♛ "));
 
     let mut secretary = row("office", "secretary", false);
@@ -236,13 +230,13 @@ fn watch_tiles_group_each_committee_in_spawn_order() {
     let desk = [secretary.primary.clone()];
     let committee = [CommitteeId::new("west").unwrap()];
     let rows = vec![secretary, row("west", "lead", true)];
-    let tiles = watch_tiles(rows.clone(), &desk, None, &committee, false, Locale::En);
+    let tiles = watch_tiles(rows.clone(), &desk, None, &committee, false);
     assert!(
         tiles
             .iter()
             .any(|s| s.secretary && s.pinned && s.state == crate::host::view::State::Stopped)
     );
-    let no_appointment = watch_tiles(rows, &[], None, &committee, false, Locale::En);
+    let no_appointment = watch_tiles(rows, &[], None, &committee, false);
     assert_eq!(no_appointment.len(), 1);
     assert!(!no_appointment[0].pinned);
     // `--committee west` leaves the other committees out.
@@ -257,7 +251,6 @@ fn watch_tiles_group_each_committee_in_spawn_order() {
         None,
         &west,
         false,
-        Locale::En,
     )
     .into_iter()
     .map(|tile| tile.alias)
@@ -282,17 +275,18 @@ fn local_watch_lists_native_sessions_under_their_own_committee() {
     })).unwrap();
     let west = CommitteeId::new("west").unwrap();
     let east = CommitteeId::new("east").unwrap();
-    let tiles = local_watch_tiles(inventory.clone(), &[], None, &[west], false, Locale::En);
+    let tiles = local_watch_tiles(inventory.clone(), &[], None, &[west], false);
     let session = &tiles[0];
     assert_eq!(session.alias, "west::lead");
+    assert_eq!(session.title, "♛ west::lead · agy");
     assert_eq!(session.primary, "agy-native");
     assert_eq!(session.committee, "west");
     assert!(session.chair && session.tty.as_os_str().is_empty());
     assert_eq!(session.state, crate::host::view::State::Working);
-    let all = local_watch_tiles(inventory.clone(), &[], None, &[], false, Locale::En);
+    let all = local_watch_tiles(inventory.clone(), &[], None, &[], false);
     assert_eq!(all.len(), 1, "un-senated native sessions must be omitted");
     assert_eq!(all[0].primary, "agy-native");
-    assert!(local_watch_tiles(inventory, &[], None, &[east], false, Locale::En).is_empty());
+    assert!(local_watch_tiles(inventory, &[], None, &[east], false).is_empty());
 }
 
 #[test]
@@ -304,7 +298,7 @@ fn watch_omits_unbound_hosted_sessions_even_if_listed_on_the_desk() {
     let bound = row("codex-bound", None, ipc::HostState::Running);
     let bound_key = bound.session_id.clone();
     let desk = [unbound.primary.clone(), bound.primary.clone()];
-    let tiles = watch_tiles(vec![unbound, bound], &desk, None, &[], false, Locale::En);
+    let tiles = watch_tiles(vec![unbound, bound], &desk, None, &[], false);
     assert_eq!(tiles.len(), 1);
     assert_eq!(tiles[0].key, bound_key);
     assert!(tiles[0].pinned);
@@ -334,7 +328,7 @@ fn watch_inventory_preserves_paused_and_stopped_for_live_filtering() {
             row("stopped", "stopped", false),
         ]
     };
-    let tiles = watch_tiles(rows(), &[], None, &[], false, Locale::En);
+    let tiles = watch_tiles(rows(), &[], None, &[], false);
     assert_eq!(
         tiles.iter().map(|s| s.state).collect::<Vec<_>>(),
         [
@@ -557,11 +551,26 @@ pub(super) async fn attach_target(
                     .into_iter()
                     .find(|row| row.session_id == info.session_id)
             });
+            let alias = row
+                .as_ref()
+                .map_or_else(|| label.clone(), ipc::SessionRow::label);
+            let title = row.as_ref().map_or_else(
+                || alias.clone(),
+                |row| {
+                    let chair = if row.chair { "♛ " } else { "" };
+                    format!(
+                        "{chair}{alias} · {} · {}",
+                        row.runtime.as_str(),
+                        row.model.label()
+                    )
+                },
+            );
             let session = crate::host::view::Session {
-                title: label.clone(),
+                title,
                 key: info.session_id,
                 primary: info.primary.to_string(),
-                alias: row.as_ref().map_or(label, ipc::SessionRow::label),
+                alias,
+                chair: row.as_ref().is_some_and(|row| row.chair),
                 committee: row
                     .and_then(|row| row.committee)
                     .map(|committee| committee.to_string())
@@ -713,9 +722,7 @@ pub(super) fn watch(
         || {
             let paths = paths.clone();
             let committee = committee.clone();
-            Box::pin(
-                async move { hosted_sessions(&paths, &committee, output.verbose, locale).await },
-            )
+            Box::pin(async move { hosted_sessions(&paths, &committee, output.verbose).await })
         },
         LocalSecretary::options(&paths, initial_secretary_prompt, secretary_peek),
     ))

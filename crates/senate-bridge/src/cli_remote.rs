@@ -728,8 +728,15 @@ pub(super) async fn find_senators(paths: &Paths, senators: &[SenatorName]) -> Ve
     locations
 }
 
-fn tile(row: Row, machine: &Name) -> Session {
-    let title = label(&row, machine);
+fn tile(row: Row) -> Session {
+    use crate::host::view::State;
+    use crate::ipc::AttentionTier;
+
+    let chair = if row.chair { "♛ " } else { "" };
+    let title = crate::terminal::printable(&format!("{chair}{} · {}", row.label, row.runtime))
+        .chars()
+        .filter(|ch| !remote::authority::unsafe_display(*ch))
+        .collect();
     Session {
         title,
         attention_tier: row.attention_tier.unwrap_or_default(),
@@ -741,12 +748,14 @@ fn tile(row: Row, machine: &Name) -> Session {
         runtime: row.runtime,
         alias: row.label,
         tty: Default::default(),
-        state: if row.running {
-            host::view::State::Running
-        } else if row.paused {
-            host::view::State::Paused
+        state: if row.paused {
+            State::Paused
+        } else if !row.running {
+            State::Stopped
+        } else if row.attention_tier == Some(AttentionTier::Working) {
+            State::Working
         } else {
-            host::view::State::Stopped
+            State::Running
         },
         attached: row.attached,
         ..Default::default()
@@ -762,7 +771,6 @@ pub(super) async fn watch(
     verbose: bool,
 ) -> anyhow::Result<()> {
     let client = Client::open(paths, &machine)?;
-    let locale = BridgeConfig::locale_at(&paths.config());
     // Basic terminal pairings grant only list/watch. Richer app-read
     // pairings can use the same committee, office and approval projection.
     let rich = host::view::remote_request::<crate::ipc::Pong>(&client, &Request::Ping)
@@ -798,7 +806,6 @@ pub(super) async fn watch(
                         approvals.ok(),
                         &committees,
                         verbose,
-                        locale,
                     ));
                 }
                 let rows = client
@@ -807,7 +814,7 @@ pub(super) async fn watch(
                     .with_context(|| format!("{machine} is unreachable"))?;
                 Ok(rows
                     .into_iter()
-                    .map(|row| tile(row, &machine))
+                    .map(tile)
                     .filter(|s| {
                         committees.is_empty()
                             || committees.iter().any(|c| c.as_str() == s.committee)
@@ -867,15 +874,15 @@ pub(super) async fn attach(
         row.running,
         "remote session is not running; restore it on its host"
     );
-    let tile = tile(row, machine);
     if read_only {
-        return host::view::watch_remote_one(tile, client).await;
+        return host::view::watch_remote_one(tile(row), client).await;
     }
     super::require_attach_terminal()?;
     eprintln!("Requesting writable remote attach (confirm on the target host if prompted).");
     use host::diagnostics::{AttemptId, Trace};
     let trace = Trace::new(paths, AttemptId::new(), "client");
-    host::attach_remote(&client, tile.key, &tile.title, trace).await
+    let title = label(&row, machine);
+    host::attach_remote(&client, row.session, &title, trace).await
 }
 
 #[cfg(test)]

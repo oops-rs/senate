@@ -1107,34 +1107,6 @@ fn session_tag(s: &Session, locale: Locale) -> &'static str {
     }
 }
 
-fn truncate_ellipsis(text: &str, max_width: usize, widths: Widths) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-    if widths.of(&clean) <= max_width {
-        return clean;
-    }
-    let ellipsis = if widths.of("…") <= max_width {
-        "…"
-    } else {
-        "."
-    };
-    let target = max_width - widths.of(ellipsis);
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in clean.chars() {
-        let w = widths.of(ch.encode_utf8(&mut [0; 4]));
-        if used + w > target {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push_str(ellipsis);
-    out
-}
-
 fn paint_lr(out: &mut String, left: &str, right: &str, width: usize, widths: Widths) {
     let rw = widths.of(right);
     if width > rw + 3 {

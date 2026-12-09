@@ -46,6 +46,7 @@
 //! status line. The wheel scrolls main-screen history in the focused tile;
 //! Ctrl-] leaves a read-only attach.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -65,6 +66,7 @@ mod conference;
 mod control;
 mod finder;
 mod footer;
+mod header;
 mod secretary;
 mod sidebar;
 mod timeline;
@@ -144,7 +146,7 @@ pub struct Session {
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The name a command takes for it: its alias, else its senator name.
     pub alias: String,
-    /// What the header says of it: name, runtime, model, state.
+    /// What the header says of its identity: name, runtime, optional model.
     pub title: String,
     /// The host's attach socket (`tty`).
     pub tty: PathBuf,
@@ -178,6 +180,7 @@ struct Shown {
 
 struct Tile {
     session: Session,
+    working_since: Cell<Option<Instant>>,
     shown: Arc<Mutex<Shown>>,
     timeline: Arc<Mutex<TimelineState>>,
     timeline_task: Mutex<Option<JoinHandle<()>>>,
@@ -352,6 +355,7 @@ impl Tile {
             shown: shown_,
             timeline: Arc::new(Mutex::new(TimelineState::default())),
             timeline_task: Mutex::new(None),
+            working_since: Cell::new(None),
             fit: fits.then_some(fit),
             watching,
             viewed,
@@ -481,6 +485,34 @@ fn fit_with(text: &str, width: usize, widths: Widths) -> String {
     out
 }
 
+fn truncate_ellipsis(text: &str, max_width: usize, widths: Widths) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    if widths.of(&clean) <= max_width {
+        return clean;
+    }
+    let ellipsis = if widths.of("…") <= max_width {
+        "…"
+    } else {
+        "."
+    };
+    let target = max_width - widths.of(ellipsis);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in clean.chars() {
+        let w = widths.of(ch.encode_utf8(&mut [0; 4]));
+        if used + w > target {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push_str(ellipsis);
+    out
+}
+
 fn at(out: &mut String, row: u16, col: u16) {
     let _ = write!(out, "\x1b[{};{}H", row + 1, col + 1);
 }
@@ -538,6 +570,8 @@ struct Frame {
     /// The regions from this one on are painted over the others (the
     /// finder, the help): repainted whenever one before them is.
     overlay: Option<usize>,
+    /// Earliest spinner transition among the painted tiles.
+    next_header_tick: Option<Instant>,
 }
 
 impl Frame {
@@ -728,26 +762,18 @@ fn paint_tile(
     locale: Locale,
     timeline_source: Option<&TimelineSource>,
     changed: &Arc<Notify>,
-) {
+    now: Instant,
+) -> Option<(u16, u16)> {
+    if area.rows == 0 || area.cols == 0 {
+        return None;
+    }
     let state = shown(&tile.shown);
-    let mut timeline = if render_mode == RenderMode::Chat {
+    if render_mode == RenderMode::Chat {
         tile.ensure_timeline(timeline_source, changed);
-        Some(timeline_state(&tile.timeline))
-    } else {
-        None
-    };
-    let working =
-        tile.session.state == State::Working || timeline.as_ref().is_some_and(|t| t.working);
-    let mut badge = String::new();
-    if working {
-        badge.push_str(locale.pick("● 工作中 ⋯ ", "● working … "));
     }
-    if let Some(timeline) = &timeline
-        && timeline.scroll_from_bottom > 0
-    {
-        let _ = write!(&mut badge, "↑{} ", timeline.scroll_from_bottom);
-    }
-    let dim = tile.session.state.dim() || (timeline.is_none() && state.note.is_some()) || behind;
+    let mut timeline = timeline_state(&tile.timeline);
+    let chat = render_mode == RenderMode::Chat;
+    let dim = tile.session.state.dim() || (!chat && state.note.is_some()) || behind;
     let top_rule = area.row > 0 && area.rows >= 3;
     let header_row = if top_rule {
         let sep = frame.region(area.row, area.col);
@@ -764,54 +790,19 @@ fn paint_tile(
     } else {
         area.row
     };
-    let out = frame.region(header_row, area.col);
-    let mark = if focused { "▶ " } else { "  " };
-    let title = tile.session.title.as_str();
-    let title = if working {
-        title
-            .strip_suffix(&format!(" · {}", tile.session.state.label(locale)))
-            .unwrap_or(title)
-    } else {
-        title
-    };
-    let total_cols = usize::from(area.cols);
-    let badge_width = widths.of(&badge);
-    let with_badge = !badge.is_empty() && total_cols > badge_width + 4;
-    let mut title_cols = total_cols - if with_badge { badge_width } else { 0 };
-    out.push_str("\x1b[0m");
-    erase(out, area.cols);
-    out.push_str(if focused { "\x1b[1;36m" } else { "\x1b[0;2m" });
-    out.push_str(&fit_with(mark, widths.of(mark).min(title_cols), widths));
-    title_cols = title_cols.saturating_sub(widths.of(mark));
-    let crown = "♛ ";
-    let title = if tile.session.chair
-        && let Some(title) = title.strip_prefix(crown)
-        && widths.of(crown) <= title_cols
-    {
-        out.push_str("\x1b[0;38;2;245;158;11m");
-        out.push_str(crown);
-        title_cols -= widths.of(crown);
-        title
-    } else {
-        title
-    };
-    let (name, metadata) = title
-        .find(" · ")
-        .map_or((title, ""), |at| title.split_at(at));
-    let name_cols = widths.of(name).min(title_cols);
-    out.push_str(match (focused, dim) {
-        (true, _) => "\x1b[0;1m",
-        (false, true) => "\x1b[0;2m",
-        _ => "\x1b[0m",
-    });
-    out.push_str(&fit_with(name, name_cols, widths));
-    out.push_str("\x1b[0;2m");
-    out.push_str(&fit_with(metadata, title_cols - name_cols, widths));
-    if with_badge {
-        out.push_str(if working { "\x1b[0;33m" } else { "\x1b[0;2m" });
-        out.push_str(&badge);
-    }
-    out.push_str("\x1b[0m");
+    header::paint(
+        frame,
+        tile,
+        (header_row, area.col),
+        area.cols,
+        focused,
+        dim,
+        locale,
+        widths,
+        timeline.status == TimelineStatus::Available && timeline.working,
+        if chat { timeline.scroll_from_bottom } else { 0 },
+        now,
+    );
     let body = Rect {
         row: header_row + 1,
         rows: area.rows.saturating_sub(1 + u16::from(top_rule)),
@@ -826,13 +817,13 @@ fn paint_tile(
             erase(gutter, 1);
         }
     }
-    if let Some(timeline) = timeline.as_mut() {
+    if chat {
         match timeline.status {
             TimelineStatus::Available if !timeline.items.is_empty() => {
                 if state.received && !dim && body.rows > 0 {
                     frame.viewed.push(tile.viewed.clone());
                 }
-                paint_timeline(frame, timeline, body, dim, locale, widths);
+                paint_timeline(frame, &mut timeline, body, dim, locale, widths);
             }
             TimelineStatus::Loading if timeline_source.is_some() => paint_note(
                 frame,
@@ -851,10 +842,10 @@ fn paint_tile(
                 paint_note(frame, body, note);
             }
         }
-        return;
+        return None;
     }
     tile.fit_to(body.rows, body.cols);
-    paint_terminal(frame, tile, &state, body, dim, widths);
+    paint_terminal(frame, tile, &state, body, dim, widths)
 }
 
 fn paint_terminal(
@@ -1807,7 +1798,12 @@ impl Viewer {
         }
     }
 
+    #[cfg(test)]
     fn compose(&self, rows: u16, cols: u16) -> Frame {
+        self.compose_at(rows, cols, Instant::now())
+    }
+
+    fn compose_at(&self, rows: u16, cols: u16, now: Instant) -> Frame {
         let mut frame = Frame {
             size: (rows, cols),
             ..Frame::default()
@@ -1849,30 +1845,20 @@ impl Viewer {
                 let Some(tile) = self.tiles.first() else {
                     return frame;
                 };
-                if self.render_mode == RenderMode::Chat {
-                    paint_tile(
-                        &mut frame,
-                        tile,
-                        area,
-                        true,
-                        false,
-                        self.widths,
-                        false,
-                        self.render_mode,
-                        self.locale,
-                        self.timeline_source.as_ref(),
-                        &self.changed,
-                    );
-                } else {
-                    cursor = paint_terminal(
-                        &mut frame,
-                        tile,
-                        &shown(&tile.shown),
-                        area,
-                        false,
-                        self.widths,
-                    );
-                }
+                cursor = paint_tile(
+                    &mut frame,
+                    tile,
+                    area,
+                    true,
+                    false,
+                    self.widths,
+                    false,
+                    self.render_mode,
+                    self.locale,
+                    self.timeline_source.as_ref(),
+                    &self.changed,
+                    now,
+                );
                 format!("{} · {}", self.read_only_label(), tile.session.title)
             }
             Mode::Grid if members.is_empty() => {
@@ -1931,6 +1917,7 @@ impl Viewer {
                         self.locale,
                         self.timeline_source.as_ref(),
                         &self.changed,
+                        now,
                     );
                 }
                 let used_rows = on_page_u16.div_ceil(across);
@@ -2147,7 +2134,7 @@ async fn stay(
     let left = loop {
         if dirty {
             let (rows, cols) = terminal.window()?;
-            let frame = viewer.compose(rows, cols);
+            let frame = viewer.compose_at(rows, cols, Instant::now());
             let mut changes = frame.changes(previous.as_ref(), recover);
             let capture = viewer.captures_wheel();
             if recover || capture != captures_wheel {
@@ -2187,10 +2174,18 @@ async fn stay(
                 }
             }
         }
-        let tick = viewer
-            .sidebar
-            .next_tick(Instant::now())
-            .or_else(|| viewer.secretary.working().then_some(Duration::from_secs(1)));
+        let now = Instant::now();
+        let tick = [
+            viewer.sidebar.next_tick(now),
+            viewer.secretary.working().then_some(Duration::from_secs(1)),
+            previous
+                .as_ref()
+                .and_then(|frame| frame.next_header_tick)
+                .map(|deadline| deadline.saturating_duration_since(now)),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         tokio::select! {
             () = async { tokio::time::sleep(tick.unwrap_or_default()).await; }, if tick.is_some() => {
                 viewer.sidebar.expire(Instant::now());
@@ -2383,6 +2378,9 @@ pub async fn watch_remote_one(
     client: crate::remote::Client,
 ) -> anyhow::Result<()> {
     let mut viewer = Viewer::new(Mode::One, Some(client));
+    if let Ok(paths) = Paths::from_env() {
+        viewer.locale = crate::BridgeConfig::locale_at(&paths.config());
+    }
     viewer.list(vec![session]);
     stay(&mut viewer, None).await.map(drop)
 }
@@ -2864,7 +2862,7 @@ mod tests {
             session: Session {
                 key: alias.to_owned(),
                 alias: alias.to_owned(),
-                title: format!("{alias} · refund-v2 · claude · live"),
+                title: format!("{alias} · claude · refund-v2"),
                 tty: PathBuf::from(format!("/nowhere/{alias}/tty")),
                 state: if dim { State::Paused } else { State::Running },
                 ..Default::default()
@@ -2876,6 +2874,7 @@ mod tests {
             })),
             timeline: Arc::new(Mutex::new(TimelineState::default())),
             timeline_task: Mutex::new(None),
+            working_since: Cell::new(None),
             fit: Some(tokio::sync::watch::channel(None).0),
             watching: tokio::spawn(async {}),
             viewed: Arc::new(Notify::new()),
@@ -2932,7 +2931,7 @@ mod tests {
         let terminal = shows(rows, cols, &viewer.paint(rows, cols));
         let lines: Vec<String> = terminal.screen().rows(0, cols).collect();
         assert!(
-            lines[0].starts_with("  a · refund-v2 · claude · live"),
+            lines[0].starts_with("  a · claude · refund-v2"),
             "{:?}",
             lines[0]
         );
@@ -2945,7 +2944,11 @@ mod tests {
         assert!(lines[1].starts_with("screen of a"), "{:?}", lines[1]);
         assert!(lines[1].contains("screen of b"), "{:?}", lines[1]);
         assert!(lines[10].starts_with('─'), "{:?}", lines[10]);
-        assert!(lines[11].starts_with("  c · refund-v2"), "{:?}", lines[11]);
+        assert!(
+            lines[11].starts_with("  c · claude · refund-v2"),
+            "{:?}",
+            lines[11]
+        );
         assert!(lines[12].starts_with("screen of c"));
         assert!(lines[12].contains("screen of d"));
         assert!(
@@ -2977,7 +2980,11 @@ mod tests {
         assert_eq!(viewer.focus, 4, "no further than the last");
         let terminal = shows(rows, cols, &viewer.paint(rows, cols));
         let lines: Vec<String> = terminal.screen().rows(0, cols).collect();
-        assert!(lines[0].starts_with("▶ e · refund-v2"), "{:?}", lines[0]);
+        assert!(
+            lines[0].starts_with("▶ e · claude · refund-v2"),
+            "{:?}",
+            lines[0]
+        );
         assert!(lines[1].starts_with("screen of e"));
         assert!(!lines.iter().any(|l| l.contains("screen of a")));
         assert!(lines[20].contains("page 2/2"));
@@ -3096,6 +3103,7 @@ mod tests {
             Locale::En,
             None,
             &Arc::new(Notify::new()),
+            Instant::now(),
         );
         let before = "NNNNNNNNN\r\n".repeat(6);
         let terminal = shows(7, 9, &(before + &out.changes(None, false)));
@@ -3144,6 +3152,7 @@ mod tests {
                 Locale::En,
                 None,
                 &Arc::new(Notify::new()),
+                Instant::now(),
             );
             // The tile asked to be fitted to its body: the session's size.
             assert_eq!(asked(&tile), Some((3, 46)));
@@ -3277,7 +3286,7 @@ mod tests {
                     let committee = alias.split("::").next().unwrap_or_default();
                     let chair = if seen.insert(committee) { "♛ " } else { "" };
                     let mut tile = tile(alias, alias, false);
-                    tile.session.title = format!("{chair}{alias} · claude · opus · running");
+                    tile.session.title = format!("{chair}{alias} · claude · opus");
                     tile.session.chair = !chair.is_empty();
                     tile
                 })
@@ -3933,11 +3942,8 @@ mod tests {
             reset: false,
         });
         let working = v.compose(24, 160);
-        assert!(working.regions[0].1.contains("● working …"));
+        assert!(working.next_header_tick.is_some());
         assert_eq!(idle.regions[1..], working.regions[1..]);
-        v.locale = Locale::Zh;
-        assert!(v.compose(24, 160).regions[0].1.contains("● 工作中 ⋯"));
-        v.locale = Locale::En;
 
         // Press `t` to switch to raw PTY mirror.
         let mut key_t = b"t".to_vec();
