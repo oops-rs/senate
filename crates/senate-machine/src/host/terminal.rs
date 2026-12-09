@@ -40,6 +40,22 @@ mod win_console;
 // Ctrl-] in the legacy and Kitty keyboard encodings. Kitty can also
 // include the event type when the terminal reports key presses separately.
 const DETACH: &[&[u8]] = &[b"\x1d", b"\x1b[93;5u", b"\x1b[93;5:1u"];
+/// Where Ctrl-] stands in `bytes` as a non-Latin layout reports it
+/// ([`super::keyboard::base_layout_key`]): `CSI 1098::93;5u`, say.
+fn layout_detach(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| *w == b"\x1b[")
+        .find_map(|(at, _)| {
+            let end = bytes[at + 2..]
+                .iter()
+                .position(|b| (0x40..=0x7e).contains(b))?;
+            let key = super::keyboard::base_layout_key(&bytes[at..at + end + 3])?;
+            DETACH.contains(&key.as_slice()).then_some(at)
+        })
+}
+
 pub(super) const RESET_DISPLAY: &[u8] =
     b"\x1b[0m\x1b[?2004l\x1b[?1004l\x1b[?2031l\x1b[?1000;1001;1002;1003;1005;1006;1015;1016l\x1b[?25h\x1b[?1049l";
 
@@ -62,6 +78,7 @@ pub(super) fn split_input(bytes: &[u8]) -> (usize, bool) {
     if let Some(detach) = DETACH
         .iter()
         .filter_map(|key| bytes.windows(key.len()).position(|w| w == *key))
+        .chain(layout_detach(bytes))
         .min()
     {
         return (detach, true);
@@ -967,6 +984,10 @@ mod tests {
         assert_eq!(split_input(b"hello\x1d"), (5, true));
         assert_eq!(split_input(b"hello\x1b[93;5u"), (5, true));
         assert_eq!(split_input(b"\x1b[93;5:1u"), (0, true));
+        // Ctrl-] on a Russian layout, reported with its US-layout key.
+        assert_eq!(split_input(b"hi\x1b[1098::93;5u"), (2, true));
+        assert_eq!(split_input(b"\x1b[1098::93;5:1u"), (0, true));
+        assert_eq!(split_input(b"\x1b[1098::93;1u"), (13, false));
         assert_eq!(split_input(b"hello\x1b[93;"), (5, false));
         assert_eq!(split_input(b"\x1b[D"), (3, false));
     }

@@ -15,6 +15,7 @@
 //! What is typed here is the finder's: it goes into the query, never to a
 //! session (the viewer has no way to send anything to one).
 
+use super::super::keyboard::base_layout_key;
 use super::super::scroll::{self, Mouse};
 use super::super::terminal::split_input;
 use super::{Frame, Rect, Widths, erase, fit_with};
@@ -361,7 +362,13 @@ fn escape(rest: &[u8]) -> Escape {
                 (b'B', _) => Escape::Key(Some(Edit::Down), len),
                 (b'~', b"200") => Escape::Paste(true),
                 (b'~', b"201") => Escape::Paste(false),
-                (b'u', params) => Escape::Key(kitty(params), len),
+                (b'u', params) => Escape::Key(
+                    match base_layout_key(&rest[..len]) {
+                        Some(key) => kitty(&key[2..key.len() - 1]),
+                        None => kitty(params),
+                    },
+                    len,
+                ),
                 _ => Escape::Key(None, len),
             }
         }
@@ -371,6 +378,8 @@ fn escape(rest: &[u8]) -> Escape {
 }
 
 /// A kitty keyboard report's parameters, `code[:shifted];mods[:event]`.
+/// A shortcut on a non-Latin layout is read by its US-layout key first
+/// ([`base_layout_key`]).
 fn kitty(params: &[u8]) -> Option<Edit> {
     let params = std::str::from_utf8(params).ok()?;
     let mut fields = params.split(';');
@@ -861,5 +870,29 @@ mod tests {
         assert_eq!(f.keys(&mut b"\x1b[27u".to_vec()), [Edit::Close]);
         // Other sequences are skipped whole.
         assert!(f.keys(&mut b"\x1b[1;5C\x1b[3~".to_vec()).is_empty());
+    }
+
+    #[test]
+    fn non_latin_layouts_keep_ctrl_shortcuts_and_type_their_own_letters() {
+        let mut f = Finder::default();
+        // Ctrl+Т, Ctrl+З, Ctrl+Л, Ctrl+Г on a Russian layout.
+        assert_eq!(
+            typed(
+                &mut f,
+                b"\x1b[1090::110;5u\x1b[1079::112;5:1u\x1b[1083::107;5u\x1b[1075::117;5u"
+            ),
+            [Edit::Down, Edit::Up, Edit::Up, Edit::Clear]
+        );
+        // Unmodified, the layout's own letter is typed.
+        typed(&mut f, b"\x1b[1089::99u\x1b[1089:1057:99;2u");
+        assert_eq!(f.query, "сС");
+        let mut pending = b"\x1b[1089::99;5ujj".to_vec();
+        assert_eq!(f.keys(&mut pending), [Edit::Close], "Ctrl+С");
+        assert_eq!(pending, b"jj");
+        assert_eq!(
+            f.keys(&mut b"\x1b[1098::93;5u".to_vec()),
+            [Edit::Detach],
+            "Ctrl+Ъ is Ctrl-]"
+        );
     }
 }

@@ -1010,6 +1010,16 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
         if !detach && KITTY_ENTER.iter().any(|key| key.starts_with(rest)) {
             break;
         }
+        // A shortcut on a non-Latin layout is read by its US-layout key,
+        // and stands for the whole sequence that was typed.
+        let layout = rest
+            .strip_prefix(b"\x1b[")
+            .and_then(|tail| tail.iter().position(|b| (0x40..=0x7e).contains(b)))
+            .and_then(|end| Some((super::keyboard::base_layout_key(&rest[..end + 3])?, end + 3)));
+        let (rest, typed) = match &layout {
+            Some((key, typed)) => (key.as_slice(), Some(*typed)),
+            None => (rest, None),
+        };
         let (key, len) = match rest {
             // Ctrl-C, in raw mode a plain byte.
             [b'q' | 0x03, ..] => (Some(Key::Quit), 1),
@@ -1094,6 +1104,7 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
             [0x1b, _, ..] => (alt_task(&rest[..2]).map(Key::OverlayTask).or(unknown), 2),
             _ => (unknown, 1),
         };
+        let len = typed.unwrap_or(len);
         out.extend(key);
         at += len;
         if matches!(
@@ -3232,6 +3243,25 @@ mod tests {
         pending.extend_from_slice(b"1u");
         assert_eq!(keys(&mut pending), [Key::Open(Trigger::KittyEnter)]);
         assert!(keys(&mut b"\x1b[13;2u".to_vec()).is_empty());
+    }
+
+    #[test]
+    fn shortcuts_on_a_non_latin_layout_are_read_by_their_us_layout_key() {
+        // Ctrl+К, Ctrl+З on a Russian layout, then what follows.
+        let mut pending = b"\x1b[1082::107;5u".to_vec();
+        assert_eq!(keys(&mut pending), [Key::SecretaryOverlay]);
+        assert!(pending.is_empty());
+        let mut pending = b"\x1b[1079::112;5uj".to_vec();
+        assert_eq!(keys(&mut pending), [Key::Find]);
+        assert_eq!(pending, b"j", "the finder's");
+        // Ctrl+Ъ (Ctrl-]) leaves; Alt+digits pick an overlay task.
+        assert_eq!(keys(&mut b"\x1b[1098::93;5u".to_vec()), [Key::Detach]);
+        assert_eq!(
+            keys(&mut b"\x1b[233::50;3u".to_vec()),
+            [Key::OverlayTask(1)]
+        );
+        // Typing a non-Latin letter is no key, and is not misread.
+        assert!(keys(&mut b"\x1b[1082::107u\x1b[1082::107;1u".to_vec()).is_empty());
     }
 
     #[test]

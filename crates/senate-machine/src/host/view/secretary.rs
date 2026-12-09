@@ -513,7 +513,9 @@ impl Secretary {
         if bytes[0] == 0x1b {
             if bytes[1] == b'[' {
                 let end = bytes[2..].iter().position(|b| (0x40..=0x7e).contains(b))? + 3;
-                let key = &bytes[..end];
+                // A shortcut on a non-Latin layout, by its US-layout key.
+                let layout = super::super::keyboard::base_layout_key(&bytes[..end]);
+                let key = layout.as_deref().unwrap_or(&bytes[..end]);
                 match key {
                     b"\x1b[200~" => self.pasting = true,
                     b"\x1b[201~" => self.pasting = false,
@@ -886,6 +888,28 @@ mod tests {
         fn open_session(&self) -> SecretaryCall<'_> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[test]
+    fn composer_shortcuts_work_on_a_non_latin_layout() {
+        let mut secretary = Secretary::default();
+        let decode = |secretary: &mut Secretary, key: &[u8]| {
+            let (len, input) = secretary.decode(key).unwrap();
+            assert_eq!(len, key.len());
+            input
+        };
+        // Ctrl+Л, Ctrl+Т, Ctrl+Щ, Ctrl+З, Ctrl+Ц on a Russian layout.
+        for (key, input) in [
+            (&b"\x1b[1083::107;5u"[..], Input::Secretary),
+            (b"\x1b[1090::110;5:1u", Input::New),
+            (b"\x1b[1097::111;5u", Input::Open),
+            (b"\x1b[1079::112;5u", Input::Cycle(1)),
+            (b"\x1b[1094::119;5u", Input::Dismiss),
+        ] {
+            assert_eq!(decode(&mut secretary, key), Some(input));
+        }
+        // The same keys unmodified are the layout's letters, not shortcuts.
+        assert_eq!(decode(&mut secretary, b"\x1b[1083::107;1u"), None);
     }
 
     #[tokio::test]
