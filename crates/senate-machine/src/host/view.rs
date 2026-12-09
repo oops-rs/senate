@@ -80,6 +80,10 @@ pub use secretary::{
 };
 use senate_core::conference::ConferenceState;
 use senate_core::{ConferenceDetail, ConferenceId, ConferenceList, Locale};
+pub use sidebar::{
+    Band, FOCUS_FLOOR, FOCUS_MOST, FOCUS_WINDOW, Headline, Touch, checkpoint_lines, headline,
+    summary_line, working_set,
+};
 use sidebar::{Item, Sidebar};
 use timeline::{TimelineSource, TimelineState, TimelineStatus, paint_timeline};
 mod widths;
@@ -2212,6 +2216,7 @@ async fn stay(
                 if in_flight.is_none() {
                     in_flight = relist.as_mut().map(|r| (r.fetch)());
                 }
+                viewer.refresh_briefs(Instant::now());
                 if conference_refresh.is_none() && let Some(bridge) = viewer.secretary.bridge.clone() {
                     let selected = viewer.conferences.room.as_ref().map(|room| room.id.clone());
                     conference_refresh = Some(refresh_conferences(bridge, selected));

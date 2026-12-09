@@ -1,7 +1,8 @@
 import SwiftUI
 import SenateCore
 
-/// One committee: its name and chair in the window's title bar, what waits
+/// One committee: its name and chair in the window's title bar, its brief
+/// first (where things stand, what was decided, what is still open), what waits
 /// on you there (including terminal prompts & Codex approvals), its sessions
 /// on this machine, its threads (with quick Archive/Close actions), and its
 /// members, as full-width groups of hairline-divided rows. The toolbar starts
@@ -35,6 +36,21 @@ struct CommitteePage: View {
         // Native NSTableView-backed List: virtualizes hundreds of approvals,
         // waiting items, threads and members instead of laying them all out eagerly.
         List {
+            // Brief first: coming back after a day or two, where things
+            // stand without reading the threads.
+            if let committeeName {
+                Section {
+                    CommitteeBriefCard(
+                        brief: CommitteeBriefs.shared.brief(committeeName),
+                        failed: CommitteeBriefs.shared.failed.contains(committeeName),
+                        committee: committeeName
+                    )
+                    .listRowInsets(EdgeInsets(top: 12, leading: PageLayout.margin, bottom: 4, trailing: PageLayout.margin))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                }
+            }
+
             if !prompts.isEmpty || !approvals.isEmpty || !waiting.isEmpty {
                 Section {
                     ForEach(prompts, id: \.sessionId) { session in
@@ -220,6 +236,7 @@ struct CommitteePage: View {
         }
         .task(id: name) {
             if let committeeName, store.state.online {
+                await CommitteeBriefs.shared.load([committeeName], core: store.core, force: true)
                 await store.threads.loadIfNeeded(committeeName)
             }
         }
@@ -480,5 +497,136 @@ private struct SessionLink: View {
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(shownName)
         .accessibilityValue("\(session.statusLabel), \(session.title ?? "")")
+    }
+}
+
+/// The committee's brief as a card at the top of its page: the Speaker's
+/// top things, each agent's latest checkpoint (marked when a question came
+/// after it unanswered), the decisions in force (or, before any, what agents
+/// noted as decided), and the questions still open; newest first.
+private struct CommitteeBriefCard: View {
+    let brief: CommitteeBrief?
+    let failed: Bool
+    let committee: String
+
+    private static let most = 3
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            HStack(alignment: .firstTextBaseline) {
+                Label(L("brief.title"), systemImage: "doc.text")
+                    .font(Theme.Fonts.label)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                Spacer(minLength: Theme.Space.s)
+                if let brief {
+                    Text(verbatim: "seq \(brief.head)")
+                        .font(Theme.Fonts.meta)
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                }
+            }
+            if let brief {
+                content(brief)
+            } else if failed {
+                quiet(L("brief.unavailable"))
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .padding(Theme.Space.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.container, in: RoundedRectangle(cornerRadius: Theme.Radius.pane))
+        .environment(\.mentionCommittee, committee)
+    }
+
+    @ViewBuilder private func content(_ brief: CommitteeBrief) -> some View {
+        let decisions = brief.decisions.isEmpty ? brief.decisionNotes : brief.decisions
+        if brief.top == nil && brief.checkpoints.isEmpty && decisions.isEmpty && brief.openQuestions.isEmpty {
+            quiet(L("brief.empty"))
+        }
+        if let top = brief.top, !top.isEmpty {
+            part(L("brief.top")) {
+                Text(verbatim: plain(top))
+                    .font(Theme.Fonts.row)
+                    .foregroundStyle(Theme.onSurface)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+            }
+        }
+        if !brief.checkpoints.isEmpty {
+            part(L("brief.checkpoints")) {
+                ForEach(brief.checkpoints.prefix(4), id: \.seq) { line in
+                    row(by: line.agent, text: line.summary, at: line.at, stale: line.stale)
+                }
+            }
+        }
+        if !decisions.isEmpty {
+            part(brief.decisions.isEmpty ? L("brief.noted") : L("brief.decisions")) {
+                ForEach(decisions.prefix(Self.most), id: \.seq) { line in
+                    row(by: line.by, text: line.text, at: line.at)
+                }
+            }
+        }
+        if !brief.openQuestions.isEmpty {
+            part(L("brief.open_questions"), count: brief.openQuestions.count, tint: Theme.attention) {
+                ForEach(brief.openQuestions.prefix(Self.most), id: \.seq) { line in
+                    row(by: line.by, text: line.text, at: line.at)
+                }
+            }
+        }
+    }
+
+    private func part<Content: View>(_ title: String, count: Int? = nil, tint: Color = Theme.onSurfaceVariant,
+                                     @ViewBuilder rows: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(verbatim: title)
+                if let count, count > Self.most {
+                    Text(verbatim: "\(count)").monospacedDigit()
+                }
+            }
+            .font(Theme.Fonts.meta.weight(.semibold))
+            .foregroundStyle(tint)
+            .accessibilityAddTraits(.isHeader)
+            rows()
+        }
+    }
+
+    private func row(by: String, text: String, at: Date, stale: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(verbatim: plain(by))
+                .font(Theme.Fonts.meta.weight(.medium))
+                .foregroundStyle(Theme.onSurfaceVariant)
+                .lineLimit(1)
+                .frame(maxWidth: 140, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+            Text(verbatim: plain(text))
+                .font(Theme.Fonts.row)
+                .foregroundStyle(Theme.onSurface)
+                .lineLimit(2)
+                .textSelection(.enabled)
+            Spacer(minLength: Theme.Space.s)
+            if stale {
+                Label(L("brief.stale"), systemImage: "clock.arrow.circlepath")
+                    .labelStyle(.titleAndIcon)
+                    .font(Theme.Fonts.chip)
+                    .foregroundStyle(Theme.attention)
+                    .help(L("brief.stale_help"))
+            }
+            Ago(date: at)
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.onSurfaceVariant)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func quiet(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(Theme.Fonts.meta)
+            .foregroundStyle(Theme.onSurfaceVariant)
+    }
+
+    private func plain(_ text: String) -> String {
+        Mentions.shared.plain(text, committee: committee)
     }
 }

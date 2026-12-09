@@ -376,6 +376,11 @@ private struct Sidebar: View {
     @State private var opened: Set<String> = []
     /// The committee a session is being started on (its header's `+`).
     @State private var spawnTarget: SpawnTarget?
+    /// The committees pinned to Focus (`FocusPins`).
+    @AppStorage(FocusPins.key) private var pins = ""
+    /// The quiet committees shown: opened by the person, or by choosing
+    /// one of them elsewhere (Quick Jump, a link).
+    @State private var quietExpanded = false
     @FocusState private var searchFocused: Bool
     @FocusState private var listFocused: Bool
 
@@ -441,13 +446,35 @@ private struct Sidebar: View {
                         Text(verbatim: L("sidebar.conferences"))
                     }
                 }
-                Section {
-                    ForEach(groups) { group in
-                        CommitteeGroup(store: store, group: group, open: opened.contains(group.id),
-                                       arrivals: arrivals,
-                                       searching: !store.query.isEmpty) { spawnTarget = SpawnTarget(committee: $0) }
+                // The working set: what waits on you (only when something
+                // does), the committees being worked in, and the rest folded
+                // into one quiet row. Each band keeps name order, so choosing
+                // a row never moves one.
+                let set = workingSet
+                let needsYou = Set(set.needsYou.map(\.id))
+                let quiet = Set(set.quiet.map(\.id))
+                if !needsYou.isEmpty {
+                    Section {
+                        ForEach(groups.filter { needsYou.contains($0.id) }) { group in
+                            committeeGroup(group, brief: true)
+                        }
+                    } header: {
+                        Text(verbatim: L("sidebar.needs_you"))
+                            .foregroundStyle(Theme.attention)
                     }
-                    if groups.isEmpty {
+                }
+                Section {
+                    ForEach(groups.filter { !needsYou.contains($0.id) && !quiet.contains($0.id) }) { group in
+                        committeeGroup(group, brief: true)
+                    }
+                    if !set.quiet.isEmpty {
+                        QuietRow(count: set.quiet.count, expanded: quietShown) { quietExpanded.toggle() }
+                            .selectionDisabled()
+                        ForEach(groups.filter { quiet.contains($0.id) }) { group in
+                            committeeGroup(group, brief: false)
+                        }
+                    }
+                    if set.needsYou.isEmpty && set.focus.isEmpty && set.quiet.isEmpty {
                         Text(verbatim: store.query.isEmpty ? L("sidebar.no_sessions") : L("sidebar.no_matches"))
                             .font(Theme.Fonts.row)
                             .foregroundStyle(Theme.onSurfaceVariant)
@@ -480,6 +507,22 @@ private struct Sidebar: View {
         }
         .onChange(of: store.sidebarGroups, initial: true) { catchUp() }
         .onChange(of: store.folded) { catchUp() }
+        .onChange(of: pins) { catchUp() }
+        .onChange(of: quietExpanded) { catchUp() }
+        .onChange(of: selectedCommittee, initial: true) { _, committee in
+            // Chosen from elsewhere: show where it is.
+            if let committee, workingSet.quiet.contains(where: { $0.id == committee }) { quietExpanded = true }
+        }
+        // The shown committees' briefs, for their checkpoint lines: read
+        // now, and again every minute while shown.
+        .task(id: "\(store.state.online) \(briefCommittees)") {
+            guard store.state.online else { return }
+            let committees = briefCommittees
+            while !Task.isCancelled {
+                await CommitteeBriefs.shared.load(committees, core: store.core)
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
         .onChange(of: peekGroups) { catchUp() }
         .onChange(of: store.query.isEmpty) { catchUp() }
         .environment(\.defaultMinListRowHeight, Theme.rowHeight)
@@ -496,6 +539,37 @@ private struct Sidebar: View {
             } else {
                 store.threads.stop()
             }
+        }
+    }
+
+    private func committeeGroup(_ group: SessionGroup, brief: Bool) -> some View {
+        CommitteeGroup(store: store, group: group, open: opened.contains(group.id),
+                       arrivals: arrivals,
+                       searching: !store.query.isEmpty,
+                       showsBrief: brief) { spawnTarget = SpawnTarget(committee: $0) }
+    }
+
+    /// The store's committees in their bands (`senate-app-core`'s rule,
+    /// the TUI's too).
+    private var workingSet: WorkingSet {
+        sidebarWorkingSet(groups: store.sidebarGroups, pinned: FocusPins.list(pins))
+    }
+
+    /// While searching, every match shows.
+    private var quietShown: Bool { quietExpanded || !store.query.isEmpty }
+
+    /// The committees whose checkpoint lines show: Needs You and Focus.
+    private var briefCommittees: [String] {
+        let set = workingSet
+        return (set.needsYou + set.focus).compactMap(\.committee)
+    }
+
+    /// The committee of what the sidebar has chosen.
+    private var selectedCommittee: String? {
+        switch store.root {
+        case let .committee(name): name
+        case let .session(id): store.session(id)?.committee
+        default: nil
         }
     }
 
@@ -541,7 +615,8 @@ private struct Sidebar: View {
     /// Bring the list to the store's committees, a step a turn of the run
     /// loop (`SidebarStaging`).
     private func catchUp() {
-        let target = store.sidebarGroups
+        let set = workingSet
+        let target = set.needsYou + set.focus + (quietShown ? set.quiet : [])
         let searching = !store.query.isEmpty
         let wantOpen = Set(target.map(\.id).filter { searching || peekGroups.contains($0) || !store.folded.contains($0) })
         let (next, nextOpen) = SidebarStaging.step(shown: shown, opened: opened, target: target, wantOpen: wantOpen)
@@ -582,14 +657,20 @@ private struct CommitteeGroup: View {
     let arrivals: [CoreStore.Place: ContinuousClock.Instant]
     /// While searching every group is open.
     let searching: Bool
+    /// Its latest checkpoint's line under its name (Needs You and Focus).
+    var showsBrief = true
     /// Start a session on this committee (the header's `+`).
     var spawn: ((String) -> Void)?
+    @AppStorage(FocusPins.key) private var pins = ""
     @State private var hovered = false
 
     var body: some View {
+        let brief = CommitteeBriefs.shared.brief(group.committee)
+        let pinned = group.committee.map { FocusPins.list(pins).contains($0) } ?? false
         DisclosureGroup(isExpanded: expanded) {
             ForEach(group.sessions) { session in
-                SessionRow(session: session, committee: group.committee, arrival: arrivals[.session(session.sessionId)])
+                SessionRow(session: session, committee: group.committee, arrival: arrivals[.session(session.sessionId)],
+                           subtitle: session.title ?? brief?.checkpoint(for: session.mention)?.summary)
                     .id(CoreStore.Place.session(session.sessionId))
                     .tag(CoreStore.Place.session(session.sessionId))
                     .contextMenu { SessionMenu(store: store, session: session) }
@@ -602,6 +683,8 @@ private struct CommitteeGroup: View {
                 expanded: expanded.wrappedValue,
                 arrival: arrivals[.committee(group.id)],
                 hovered: hovered,
+                headline: showsBrief ? brief?.checkpoints.first : nil,
+                pinned: pinned,
                 spawn: spawn
             )
             .onHover { hovered = $0 }
@@ -610,6 +693,12 @@ private struct CommitteeGroup: View {
                 if let committee = group.committee, let spawn {
                     Button(L("sidebar.new_session_menu")) { spawn(committee) }
                         .disabled(!store.state.online)
+                }
+                if let committee = group.committee {
+                    Button(pinned ? L("sidebar.unpin_focus") : L("sidebar.pin_focus"),
+                           systemImage: pinned ? "pin.slash" : "pin") {
+                        pins = FocusPins.toggled(pins, committee)
+                    }
                 }
             }
         }
@@ -638,6 +727,10 @@ private struct CommitteeHeaderLabel: View {
     let expanded: Bool
     let arrival: ContinuousClock.Instant?
     let hovered: Bool
+    /// Its latest checkpoint, one line under its name.
+    var headline: CheckpointLine?
+    /// Pinned to Focus.
+    var pinned = false
     let spawn: ((String) -> Void)?
     @Environment(\.backgroundProminence) private var backgroundProminence
 
@@ -650,11 +743,24 @@ private struct CommitteeHeaderLabel: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 18)
                 .contentTransition(.symbolEffect(.replace))
-            Text(verbatim: group.title)
-                .font(Theme.Fonts.row.weight(.semibold))
-                .foregroundStyle(group.committee == nil ? .secondary : .primary)
-                .lineLimit(1)
-                .modifier(SidebarArrivalSweep(arrival: arrival))
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(verbatim: group.title)
+                        .font(Theme.Fonts.row.weight(.semibold))
+                        .foregroundStyle(group.committee == nil ? .secondary : .primary)
+                        .lineLimit(1)
+                        .modifier(SidebarArrivalSweep(arrival: arrival))
+                    if pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityLabel(L("sidebar.pinned"))
+                    }
+                }
+                if let headline, !headline.summary.isEmpty {
+                    CheckpointSubtitle(line: headline)
+                }
+            }
             Spacer(minLength: Theme.Space.xs)
             if !expanded, let status = group.status {
                 StatusMark(status: status)
@@ -806,6 +912,8 @@ private struct SessionRow: View {
     let session: SessionLine
     let committee: String?
     var arrival: ContinuousClock.Instant?
+    /// What it is on: its own title, else its latest checkpoint's line.
+    var subtitle: String?
     @Environment(\.backgroundProminence) private var backgroundProminence
 
     private var shownName: String {
@@ -817,16 +925,24 @@ private struct SessionRow: View {
         let resting = session.status == .paused || session.status == .stopped
         HStack(spacing: 7) {
             SessionMark(runtime: session.runtime, status: session.status)
-            Text(verbatim: shownName)
-                .font(Theme.Fonts.row.weight(session.status == .unread || waits ? .semibold : .regular))
-                .foregroundStyle(
-                    waits && backgroundProminence != .increased
-                        ? AnyShapeStyle(Theme.attention)
-                        : session.active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
-                )
-                .opacity(resting ? 0.7 : 1)
-                .lineLimit(1)
-                .modifier(SidebarArrivalSweep(arrival: arrival))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: shownName)
+                    .font(Theme.Fonts.row.weight(session.status == .unread || waits ? .semibold : .regular))
+                    .foregroundStyle(
+                        waits && backgroundProminence != .increased
+                            ? AnyShapeStyle(Theme.attention)
+                            : session.active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
+                    )
+                    .opacity(resting ? 0.7 : 1)
+                    .lineLimit(1)
+                    .modifier(SidebarArrivalSweep(arrival: arrival))
+                if let subtitle, !subtitle.isEmpty {
+                    Text(verbatim: subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
             Spacer(minLength: Theme.Space.xs)
             if session.hosted?.hostWarning != nil {
                 Image(systemName: "exclamationmark.triangle")
@@ -856,6 +972,7 @@ private struct SessionRow: View {
 
     private var accessibilityStatus: String {
         ["\(session.statusLabel), \(session.runtime), \(session.lastActivity.formatted(.relative(presentation: .named)))",
+         subtitle,
          session.chair ? L("committees.chair") : nil,
          session.hosted?.attached == true ? L("sessions.attached") : nil,
          session.hosted?.hostWarning].compactMap { $0 }.joined(separator: ", ")
@@ -1378,5 +1495,114 @@ enum SidebarStaging {
             if isOpen { nextOpen.insert(group.id) }
         }
         return (next, nextOpen)
+    }
+}
+
+/// The committees the person pinned to the sidebar's Focus band, one per
+/// line in `@AppStorage`, in the order pinned.
+enum FocusPins {
+    static let key = "sidebar.focusPins"
+
+    static func list(_ stored: String) -> [String] {
+        stored.split(separator: "\n").map(String.init)
+    }
+
+    static func toggled(_ stored: String, _ committee: String) -> String {
+        var pins = list(stored)
+        if let i = pins.firstIndex(of: committee) { pins.remove(at: i) } else { pins.append(committee) }
+        return pins.joined(separator: "\n")
+    }
+}
+
+/// `▸ 4 quiet`: the committees outside the working set, folded into one
+/// muted row at the foot of Committees.
+private struct QuietRow: View {
+    let count: Int
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .frame(width: 18)
+                Text(verbatim: L("sidebar.quiet", Int64(count)))
+                    .font(Theme.Fonts.row)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L("sidebar.quiet", Int64(count)))
+        .accessibilityValue(expanded ? L("a11y.expanded") : L("a11y.collapsed"))
+    }
+}
+
+/// A checkpoint's line under a committee's name; `↻` when a question came
+/// after it that nobody has answered.
+struct CheckpointSubtitle: View {
+    let line: CheckpointLine
+    @Environment(\.backgroundProminence) private var backgroundProminence
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if line.stale {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
+                    .help(L("brief.stale_help"))
+                    .accessibilityLabel(L("brief.stale"))
+            }
+            Text(verbatim: line.summary)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// Each committee's brief as last read, shared by the sidebar (checkpoint
+/// lines) and the committee's page (its brief card).
+@Observable
+final class CommitteeBriefs {
+    static let shared = CommitteeBriefs()
+    /// A brief read this recently is not read again unless asked to.
+    static let fresh: Duration = .seconds(30)
+
+    private(set) var briefs: [String: CommitteeBrief] = [:]
+    /// Committees whose last read failed.
+    private(set) var failed: Set<String> = []
+    @ObservationIgnored private var readAt: [String: ContinuousClock.Instant] = [:]
+
+    func brief(_ committee: String?) -> CommitteeBrief? {
+        committee.flatMap { briefs[$0] }
+    }
+
+    /// Read `committees`' briefs, skipping those read within `fresh`
+    /// unless `force`.
+    func load(_ committees: [String], core: (any AppCoreProtocol)?, force: Bool = false) async {
+        guard let core = core as? AppCore else { return }
+        for committee in committees {
+            let now = ContinuousClock.now
+            if !force, let at = readAt[committee], at.duration(to: now) < Self.fresh { continue }
+            readAt[committee] = now
+            do {
+                let brief = try await committeeBrief(core: core, committee: committee)
+                if briefs[committee] != brief { briefs[committee] = brief }
+                failed.remove(committee)
+            } catch {
+                if briefs[committee] == nil { failed.insert(committee) }
+            }
+        }
+    }
+}
+
+extension CommitteeBrief {
+    /// The latest checkpoint of the agent `mention` names.
+    func checkpoint(for mention: String) -> CheckpointLine? {
+        checkpoints.first { $0.agent == mention }
     }
 }
