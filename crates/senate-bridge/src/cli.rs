@@ -218,7 +218,7 @@ enum Cmd {
         #[arg(long, hide = true)]
         duty: Option<String>,
     },
-    /// List, stop or restore this machine's hosted sessions.
+    /// List, stop or resume this machine's hosted sessions.
     Session {
         #[command(subcommand)]
         command: SessionCmd,
@@ -476,7 +476,7 @@ stdin.")]
     ///
     /// After /new or /clear in hosted Codex, Senate still delivers to the
     /// original thread, which the TUI no longer shows. Exit that TUI and use
-    /// senate session restore to return. A Codex session that was live before restore
+    /// senate session resume to return. A Codex session that was live before restore
     /// stays live on host close because a native client may remain.
     ///
     /// Hosted Claude keeps the senator when the same process reports a new

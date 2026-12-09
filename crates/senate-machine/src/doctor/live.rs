@@ -525,7 +525,7 @@ fn secretary_check(secretary: &crate::ipc::DefaultSecretary, l: Locale) -> Check
     };
     let id = "secretary.default";
     match secretary.state {
-        S::Stopped => Check::warn(id, found, Some("senate session restore office::secretary")),
+        S::Stopped => Check::warn(id, found, Some("senate session resume office::secretary")),
         _ => Check::ok(id, found),
     }
 }

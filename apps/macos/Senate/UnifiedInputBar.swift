@@ -800,7 +800,7 @@ private struct ProposalPreview: View {
     private var destructive: Bool {
         switch proposal.change {
         case let .approval(_, decision), let .prompt(_, decision): decision == .deny
-        case let .session(_, verb): verb == .stop || verb == .pause
+        case let .session(_, verb): verb == .stop || verb == .forceStop
         case .archive: true
         }
     }

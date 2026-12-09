@@ -653,7 +653,7 @@ const HELP: &[(&str, &str, &str)] = &[
     ("j/k · ↑/↓", "移动或滚动", "Move or scroll"),
     ("Tab", "切换窗格焦点", "Switch pane focus"),
     ("a/y/d", "查看审批、批准或拒绝", "Review, approve or deny"),
-    ("r/x", "恢复或停止会话", "Restore or stop a session"),
+    ("r/x", "恢复或停止会话", "Resume or stop a session"),
     ("q", "退出", "Quit"),
 ];
 

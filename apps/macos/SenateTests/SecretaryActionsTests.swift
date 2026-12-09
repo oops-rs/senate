@@ -164,7 +164,53 @@ import SenateCore
         }
         #expect(threads.map(\.root) == [191])
         #expect(archive.count == 1)
-        #expect(parse("resume payments lead", store) == .notFound("payments / lead"), "it is not paused")
+        #expect(parse("resume payments lead", store) == .notFound("payments / lead"), "it is running")
+    }
+
+    /// The Secretary speaks the app's two verbs, Stop and Resume, and
+    /// reads the old ones as them: "pause" is Stop (a checkpoint first),
+    /// "restore" is Resume, which picks a paused session up at its
+    /// checkpoint and restores a stopped one. Force Stop is only said
+    /// outright.
+    @Test func pauseAndRestoreReadAsStopAndResume() async throws {
+        var state = baseState()
+        state.sessions[0].running = false
+        state.sessions[0].paused = true
+        state.sessions[2].running = false
+        state.groups = groups(state.sessions.map { sessionLine($0.displayName, committee: $0.committee, hosted: $0) })
+        let store = store(state)
+
+        func verb(_ text: String) -> SecretaryProposal.SessionVerb? {
+            guard case let .proposeChange(proposal) = parse(text, store),
+                  case let .session(_, verb) = proposal.change else { return nil }
+            return verb
+        }
+        #expect(verb("stop ledger") == .stop)
+        #expect(verb("pause ledger") == .stop)
+        #expect(verb("暂停 ledger") == .stop)
+        #expect(verb("force stop ledger") == .forceStop)
+        #expect(verb("立即强制停止 ledger") == .forceStop)
+        #expect(verb("resume payments lead") == .resume)
+        #expect(verb("restore infra lead") == .resume)
+        #expect(verb("恢复 infra lead") == .resume)
+        #expect(parse("pause payments lead", store) == .notFound("payments / lead"), "it is not running")
+
+        ask("restore payments lead", store)
+        let paused = try #require(store.input.proposal)
+        #expect(paused.verb == LFallback("app.proposal.resume", "Resume Session"))
+        await store.confirmProposal(paused.id)
+        ask("restore infra lead", store)
+        let stopped = try #require(store.input.proposal)
+        await store.confirmProposal(stopped.id)
+        #expect(core.calls.filter { $0.hasPrefix("resume") || $0.hasPrefix("restore") }
+            == ["resume payments::lead", "restore infra::lead"])
+
+        ask("force stop ledger", store)
+        let force = try #require(store.input.proposal)
+        #expect(force.verb == LFallback("app.proposal.force_stop", "Force Stop Session"))
+        await store.confirmProposal(force.id)
+        #expect(core.calls.contains("stop payments::ledger"))
+        #expect(!core.calls.contains { $0.hasPrefix("pause") })
     }
 
     // MARK: Invariant 6: the local fast path
@@ -293,13 +339,13 @@ import SenateCore
         #expect(store.input.escape() == .proposal)
         #expect(store.input.proposal == nil)
         await store.confirmProposal(proposal.id)
-        #expect(!core.calls.contains { $0.hasPrefix("stop") }, "cancelled: never run")
+        #expect(!core.calls.contains { $0.hasPrefix("pause") }, "cancelled: never run")
 
         ask("stop payments lead", store)
         let second = try #require(store.input.proposal)
         store.cancelProposal(second.id)
         await store.confirmProposal(second.id)
-        #expect(!core.calls.contains { $0.hasPrefix("stop") })
+        #expect(!core.calls.contains { $0.hasPrefix("pause") })
     }
 
     /// Confirming spends the proposal at once: twice, even while the first
@@ -310,13 +356,13 @@ import SenateCore
         let proposal = try #require(store.input.proposal)
         core.holdActions = true
         let first = Task { await store.confirmProposal(proposal.id) }
-        try await until(store) { _ in core.calls.contains("stop payments::lead") }
+        try await until(store) { _ in core.calls.contains("pause payments::lead") }
         #expect(store.input.proposal?.confirmed == true, "its button is spent")
         await store.confirmProposal(proposal.id)
         core.release()
         await first.value
         await store.confirmProposal(proposal.id)
-        #expect(core.calls.filter { $0.hasPrefix("stop") } == ["stop payments::lead"])
+        #expect(core.calls.filter { $0.hasPrefix("pause") } == ["pause payments::lead"])
         #expect(store.input.proposal == nil)
         #expect(store.input.receipt?.text == LFallback("app.receipt.stopped", "Stopped · %@", "payments / lead"))
     }
@@ -332,7 +378,7 @@ import SenateCore
         state.sessions[0].running = false
         store.handle(.state(state))
         await store.confirmProposal(stop.id)
-        #expect(!core.calls.contains { $0.hasPrefix("stop") })
+        #expect(!core.calls.contains { $0.hasPrefix("pause") })
         #expect(store.input.receipt?.text == LFallback("app.receipt.stale", "Already handled · %@", "payments / lead"))
 
         ask("approve ledger", store)
@@ -419,7 +465,7 @@ import SenateCore
         let proposalA = try #require(store.input.proposal)
         #expect(proposalA.source.committee == "infra", "from where it was asked")
         #expect(store.input.escape() == .proposal)
-        #expect(!core.calls.contains { $0.hasPrefix("stop") })
+        #expect(!core.calls.contains { $0.hasPrefix("pause") })
 
         // 5. Proposal B, confirmed twice: run once.
         ask("stop payments lead", store)
@@ -429,6 +475,6 @@ import SenateCore
         async let two: Void = store.confirmProposal(proposalB.id)
         _ = await (one, two)
         await store.confirmProposal(proposalA.id)
-        #expect(core.calls.filter { $0.hasPrefix("stop") } == ["stop payments::lead"])
+        #expect(core.calls.filter { $0.hasPrefix("pause") } == ["pause payments::lead"])
     }
 }

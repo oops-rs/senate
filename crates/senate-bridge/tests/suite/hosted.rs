@@ -2882,6 +2882,9 @@ async fn watched_session() -> (Harness, String, PathBuf) {
 async fn fixture_daemon(limit: usize) -> (Harness, PathBuf, PathBuf) {
     let mut h = Harness::new().await;
     h.config.hosted_session_limit = Some(limit);
+    // Fixture TUIs never write a checkpoint: a graceful stop takes the
+    // zero-token snapshot at once instead of waiting for one.
+    h.config.auto_checkpoint = false;
     h.dir = tempfile::tempdir_in("/tmp").unwrap();
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
@@ -3200,7 +3203,7 @@ async fn spawn_attach_and_automatic_restore_use_the_hosted_session() {
         h.server
             .events("refund-v2")
             .iter()
-            .any(|event| event.body.contains("resumed after a pause"))
+            .any(|event| event.body.contains("You are resumed"))
     );
 }
 
@@ -3888,11 +3891,11 @@ async fn watch_stop_restore_attach_returns_to_the_same_session() {
     .await;
     tokio::time::timeout(TIMEOUT, async {
         input.write_all(b"jx").await.unwrap();
-        wait_terminal_output(&mut output, b"Stop refund-v2::reviewer?").await;
+        wait_terminal_output(&mut output, b"Stop refund-v2::reviewer (checkpoint first)?").await;
         input.write_all(b"n").await.unwrap();
         wait_terminal_output(&mut output, b"[?]help").await;
         input.write_all(b"x").await.unwrap();
-        wait_terminal_output(&mut output, b"Stop refund-v2::reviewer?").await;
+        wait_terminal_output(&mut output, b"Stop refund-v2::reviewer (checkpoint first)?").await;
         input.write_all(b"y").await.unwrap();
         wait_terminal_output(&mut output, b"Stopped").await;
         input.write_all(b"o").await.unwrap();
@@ -4428,7 +4431,7 @@ async fn session_role_addresses_follow_the_chair_and_desk() {
         &["session", "pause", "chair", "--dry-run"],
     )
     .await;
-    assert!(ok && pause.contains("would pause"), "{pause}");
+    assert!(ok && pause.contains("would stop"), "{pause}");
     let names: Vec<String> = call(&h, &Request::SessionRoleNames).await;
     assert!(
         names.iter().any(|name| name == "refund-v2::chair"),
@@ -4468,7 +4471,7 @@ async fn session_role_addresses_follow_the_chair_and_desk() {
         ],
     )
     .await;
-    assert!(ok && paused.contains("paused"), "{paused}");
+    assert!(ok && paused.contains("stopped"), "{paused}");
     let (ok, resume) = senate(&h, &["session", "resume", "refund-v2::chair", "--dry-run"]).await;
     assert!(ok && resume.contains("would resume"), "{resume}");
     let (ok, resume) = senate(&h, &["session", "resume", "refund-v2::chair"]).await;
@@ -4889,7 +4892,7 @@ async fn joining_offline_binds_and_says_when_the_committee_opens() {
     );
 }
 
-/// A message for a stopped hosted senator waits; once `senate session restore`
+/// A message for a stopped hosted senator waits; once `senate session resume`
 /// brings it back and its terminal reports in, it is pushed into the
 /// session's inbox with nothing new arriving for it, not left as start
 /// context in a conversation nobody is typing in.
@@ -6636,7 +6639,7 @@ async fn restart_upgrades_an_outdated_host_without_changing_its_seat() {
         h.server
             .events("refund-v2")
             .into_iter()
-            .find(|event| event.body.contains("about to be paused"))
+            .find(|event| event.body.contains("about to stop"))
     })
     .await;
     let checkpoint: ipc::CheckpointReply = call(
@@ -6690,7 +6693,7 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     );
 }
 
-/// `session pause` asks the session for a checkpoint with a Senate note,
+/// A graceful `session stop` asks the session for a checkpoint with a Senate note,
 /// waits for it and for the session to go quiet, stops the terminal and
 /// records it paused: its presence goes absent and paused, and mail for it
 /// waits. `session resume` restores it into the same conversation, points
@@ -6746,7 +6749,7 @@ async fn pause_waits_for_the_checkpoint_and_resume_points_at_it() {
         first
             .messages()
             .into_iter()
-            .find(|text| text.contains("about to be paused") && text.contains("checkpoint"))
+            .find(|text| text.contains("about to stop") && text.contains("checkpoint"))
     })
     .await;
     assert!(!pausing.is_finished(), "it waits for the checkpoint");
@@ -6857,7 +6860,10 @@ async fn pause_waits_for_the_checkpoint_and_resume_points_at_it() {
     )
     .await
     .unwrap_err();
-    assert!(again.to_string().contains("not paused"), "{again}");
+    assert!(
+        again.to_string().contains("already has a running terminal"),
+        "{again}"
+    );
 
     // The held mail and the resumed note reach the restored terminal.
     let terminal: PathBuf = call(h, &HostedClaude::attach_request()).await;
@@ -6874,7 +6880,7 @@ async fn pause_waits_for_the_checkpoint_and_resume_points_at_it() {
     .await;
     eventually("the held note and the resumed note pushed", TIMEOUT, || {
         let all = inbox.messages().join("\n");
-        (all.contains(body) && all.contains("resumed after a pause")).then_some(())
+        (all.contains(body) && all.contains("You are resumed")).then_some(())
     })
     .await;
     rustix::process::kill_process_group(
@@ -7031,8 +7037,10 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
 }
 
 /// A session typed into lately is skipped unless `--force`; `--dry-run`
-/// pauses nothing; a pause with no checkpoint in time still records it
-/// paused; and `session resume` brings back only what is paused.
+/// stops nothing; a graceful stop with no checkpoint in time still records
+/// it paused; `session resume --all` brings back only what is paused, and
+/// `session resume <name>` any stopped session. The hidden `pause` alias
+/// still works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pause_cli_spares_recent_typing_dry_runs_and_resumes() {
     let (h, _typed) = watched_sessions(&["main"]).await;
@@ -7050,15 +7058,20 @@ async fn pause_cli_spares_recent_typing_dry_runs_and_resumes() {
     })
     .await;
 
-    let (ok, said) = senate(&h, &["session", "pause", "--all", "--dry-run"]).await;
+    let (ok, said) = senate(&h, &["session", "stop", "--all", "--dry-run"]).await;
     assert!(ok, "{said}");
     assert!(said.contains(&format!("skipped {label}")), "{said}");
-    assert!(!said.contains("would pause"), "{said}");
-    let (ok, said) = senate(&h, &["session", "pause", label]).await;
+    assert!(!said.contains("would stop"), "{said}");
+    let (ok, said) = senate(&h, &["session", "stop", label]).await;
     assert!(!ok && said.contains("someone typed into it"), "{said}");
     let (ok, said) = senate(&h, &["session", "pause", "--all", "--force", "--dry-run"]).await;
     assert!(
-        ok && said.contains(&format!("would pause {label}")),
+        ok && said.contains(&format!("would stop {label}")),
+        "{said}"
+    );
+    let (ok, said) = senate(&h, &["session", "stop", "--all", "--force", "--dry-run"]).await;
+    assert!(
+        ok && said.contains(&format!("would stop {label}")),
         "{said}"
     );
     let reply: ipc::SessionsReply = call(&h, &Request::Sessions).await;
@@ -7078,10 +7091,7 @@ async fn pause_cli_spares_recent_typing_dry_runs_and_resumes() {
     )
     .await;
     assert!(ok, "{said}");
-    assert!(
-        said.contains(&format!("paused {label} (no new checkpoint")),
-        "{said}"
-    );
+    assert!(said.contains(&format!("stopped {label} (")), "{said}");
     let reply: ipc::SessionsReply = call(&h, &Request::Sessions).await;
     assert!(reply.rows[0].paused, "{reply:?}");
     assert_eq!(reply.rows[0].state, ipc::HostState::Stopped);
@@ -7093,19 +7103,23 @@ async fn pause_cli_spares_recent_typing_dry_runs_and_resumes() {
     );
     let (ok, said) = senate(&h, &["session", "resume", "main"]).await;
     assert!(ok, "{said}");
-    assert!(said.contains(&format!("resumed {label}")), "{said}");
+    assert!(said.contains("resumed main"), "{said}");
     let reply: ipc::SessionsReply = call(&h, &Request::Sessions).await;
     assert_eq!(reply.rows[0].state, ipc::HostState::Running);
     assert!(!reply.rows[0].paused);
 
-    // Stopped on purpose, it is not paused, and resume leaves it.
+    // Stopped at once, it is not paused: a sweep leaves it, its name
+    // brings it back.
     let (ok, said) = senate(&h, &["session", "stop", label, "--force"]).await;
     assert!(ok, "{said}");
+    let reply: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    assert!(!reply.rows[0].paused, "{reply:?}");
+    let (ok, said) = senate(&h, &["session", "resume", "--all", "--dry-run"]).await;
+    assert!(ok && !said.contains("would resume"), "{said}");
     let (ok, said) = senate(&h, &["session", "resume", "main"]).await;
-    assert!(
-        !ok && said.contains("no paused hosted session named main"),
-        "{said}"
-    );
+    assert!(ok && said.contains("resumed main"), "{said}");
+    let reply: ipc::SessionsReply = call(&h, &Request::Sessions).await;
+    assert_eq!(reply.rows[0].state, ipc::HostState::Running);
 }
 
 /// With `pause_on_shutdown`, the daemon's SIGTERM step pauses every
@@ -7135,7 +7149,7 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
         )
         .await;
     }
-    let (ok, said) = senate(&h, &["session", "stop", "refund-v2::ended"]).await;
+    let (ok, said) = senate(&h, &["session", "stop", "refund-v2::ended", "--force"]).await;
     assert!(ok, "{said}");
 
     // Off: SIGTERM's step does nothing.
@@ -7592,7 +7606,7 @@ async fn attaching_a_session_senate_does_not_host_says_what_it_is() {
     .await;
     let message = refused("other::main").await;
     assert!(
-        message.contains("It has ended; `senate session restore other::main` reopens it"),
+        message.contains("It has ended; `senate session resume other::main` reopens it"),
         "{message}"
     );
     let _ = hosted;
@@ -7719,11 +7733,13 @@ async fn managed_worktree_cli_stop_and_cleanup() {
         if name == "ahead" {
             git(&dir, &["commit", "--allow-empty", "-m", "unmerged"]);
         }
+        // At once: a graceful stop would leave it paused, to be resumed,
+        // and so out of the cleanup plan.
         let mut args = vec!["session", "stop", name];
         if name != "keep" {
             args.push("--cleanup-worktree");
         }
-        if name == "forced" {
+        if matches!(name, "forced" | "keep") {
             args.push("--force");
         }
         let (ok, msg) = senate(&h, &args).await;

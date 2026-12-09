@@ -739,7 +739,7 @@ pub struct SessionRow {
     /// for and since when. A fact only: deciding stays in the terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<HostedPrompt>,
-    /// Recorded paused (`senate session pause`): stopped, to be resumed.
+    /// Recorded paused (`senate session stop`): stopped, to be resumed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub paused: bool,
     /// What it is doing and what waits for it unseen.
@@ -1046,7 +1046,7 @@ pub struct PruneReply {
 #[serde(rename_all = "snake_case")]
 pub enum HostState {
     Running,
-    /// Its host has ended; `senate session restore` reopens it.
+    /// Its host has ended; `senate session resume` reopens it.
     Stopped,
 }
 
@@ -1071,17 +1071,24 @@ pub struct StopReply {
     pub audit_pending: bool,
 }
 
-/// How long `senate session pause` waits for a checkpoint by default.
-pub const PAUSE_TIMEOUT_SECS: u64 = 90;
+/// How long a graceful `senate session stop` waits for the agent's
+/// handover checkpoint by default, before the daemon's own zero-token
+/// snapshot stands in for it.
+pub const PAUSE_TIMEOUT_SECS: u64 = 30;
 
 /// What [`Request::Pause`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PauseReply {
     pub senator: SenatorName,
     pub committee: CommitteeId,
-    /// The checkpoint it left after the request, if it left one in time.
+    /// The checkpoint that stands for it: the one it left after the
+    /// request, else the daemon's snapshot ([`Self::snapshot`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Seq>,
+    /// `checkpoint` is the daemon's zero-token snapshot (branch, commit,
+    /// notes on disk), not one the agent wrote.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub snapshot: bool,
     /// Seconds spent waiting for it.
     pub waited_secs: u64,
 }
@@ -1491,10 +1498,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
     },
-    /// `senate session pause`: ask `senator` to checkpoint, wait for it
-    /// (at most `timeout_secs`, default [`PAUSE_TIMEOUT_SECS`]), stop its
-    /// terminal as [`Request::Stop`] does, and record it paused
-    /// ([`PauseReply`]). The local operator's: the CLI only.
+    /// A graceful `senate session stop`: with `auto_checkpoint` on, ask
+    /// `senator` to checkpoint and wait for it (at most `timeout_secs`,
+    /// default [`PAUSE_TIMEOUT_SECS`]); record the daemon's zero-token
+    /// snapshot when it wrote none; stop its terminal as [`Request::Stop`]
+    /// does, and record it paused ([`PauseReply`]). The local operator's.
     Pause {
         senator: AliasName,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -1502,9 +1510,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
     },
-    /// `senate session resume`: restore a paused `senator` into the same
-    /// conversation and send it a note pointing at its last checkpoint
-    /// ([`ResumeReply`]). The CLI only.
+    /// `senate session resume`: restore `senator` (paused by a graceful
+    /// stop, or stopped outright) into the same conversation and send it a
+    /// note pointing at its last checkpoint ([`ResumeReply`]).
     Resume {
         senator: AliasName,
     },
@@ -3352,7 +3360,7 @@ pub enum DefaultSecretaryState {
     /// Its terminal ended without anyone stopping it (a restart): the next
     /// ask restores it.
     Ended,
-    /// Stopped on purpose: only `senate session restore` brings it back.
+    /// Stopped on purpose: only `senate session resume` brings it back.
     Stopped,
     /// Its seat has no session on this machine.
     Elsewhere,

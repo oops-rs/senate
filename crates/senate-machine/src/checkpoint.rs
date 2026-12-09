@@ -23,6 +23,14 @@ pub const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Appended to a file the cap cut.
 pub const TRUNCATED: &str = "\n\n…(truncated to fit the checkpoint)";
 
+/// The subject line of HEAD's commit, if git can say.
+pub async fn subject(dir: &Path) -> Option<String> {
+    git(dir, &["log", "-1", "--format=%s", "HEAD"], GIT_TIMEOUT)
+        .await
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
 /// Run git in `dir`; its trimmed stdout, or why it failed.
 pub async fn git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let directory = crate::safe_path::Directory::open(dir).map_err(|error| error.to_string())?;

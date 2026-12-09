@@ -360,7 +360,7 @@ pub struct PresencePayload {
     /// `reassigned`: the agent that has the work now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_owner: Option<SenatorName>,
-    /// Away on purpose: its terminal was paused (`senate session pause`)
+    /// Away on purpose: its terminal was paused (`senate session stop`)
     /// and is expected back. The state is still `absent`, so a client that
     /// does not know the flag treats it as any absent agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

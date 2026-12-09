@@ -125,16 +125,17 @@ enum SecretaryAppAction: Equatable {
 /// Senate it was made for, the objects it names as they were when it was
 /// shown, and the request it came from.
 struct SecretaryProposal: Identifiable, Equatable {
+    /// The session verbs the app shows: Stop (a checkpoint first), Force
+    /// Stop (now) and Resume (a paused session at its checkpoint, a stopped
+    /// one restored). "Pause" and "restore" are read as Stop and Resume.
     enum SessionVerb: String, Equatable {
-        case stop, pause, resume, restore
+        case stop, forceStop, resume
 
         /// Whether a session in this state can take it.
         func applies(to session: HostedSession) -> Bool {
             switch self {
-            case .stop: session.running
-            case .pause: session.running && !session.paused
-            case .resume: session.paused
-            case .restore: !session.running && !session.paused
+            case .stop, .forceStop: session.running
+            case .resume: !session.running
             }
         }
     }
@@ -165,9 +166,8 @@ struct SecretaryProposal: Identifiable, Equatable {
         case let .session(_, verb):
             switch verb {
             case .stop: LFallback("app.proposal.stop", "Stop Session")
-            case .pause: LFallback("app.proposal.pause", "Pause Session")
+            case .forceStop: LFallback("app.proposal.force_stop", "Force Stop Session")
             case .resume: LFallback("app.proposal.resume", "Resume Session")
-            case .restore: LFallback("app.proposal.restore", "Restart Session")
             }
         case let .archive(threads):
             LFallback("app.proposal.archive", "Archive %lld Threads", threads.count)
@@ -206,10 +206,9 @@ struct SecretaryProposal: Identifiable, Equatable {
                 : LFallback("app.impact.allow", "Runs this once; the next request asks again.")
         case let .session(_, verb):
             switch verb {
-            case .stop: LFallback("app.impact.stop", "Its current task is interrupted.")
-            case .pause: LFallback("app.impact.pause", "It checkpoints and stops; Resume brings it back.")
+            case .stop: LFallback("app.impact.stop", "It leaves a checkpoint, then stops; Resume brings it back.")
+            case .forceStop: LFallback("app.impact.force_stop", "It stops now, without a checkpoint; its current task is interrupted.")
             case .resume: LFallback("app.impact.resume", "It continues where it was.")
-            case .restore: LFallback("app.impact.restore", "It starts again in the background.")
             }
         case .archive:
             LFallback("app.impact.archive", "They leave the Inbox; their committee keeps them.")
@@ -378,10 +377,12 @@ enum SecretaryCommand {
     private static func changeVerb(_ scan: inout Scan) -> ChangeVerb? {
         if scan.take(["approve", "allow", "批准", "允许", "放行", "同意"]) { return .decide(.allow) }
         if scan.take(["deny", "reject", "refuse", "拒绝", "驳回"]) { return .decide(.deny) }
-        if scan.take(["stop", "停止", "终止"]) { return .session(.stop) }
-        if scan.take(["pause", "暂停"]) { return .session(.pause) }
-        if scan.take(["resume", "恢复"]) { return .session(.resume) }
-        if scan.take(["restart", "restore", "重启"]) { return .session(.restore) }
+        // Force first: "force stop" also says "stop".
+        if scan.take(["force stop", "force-stop", "立即强制停止", "强制停止", "强行停止", "强制终止", "立即停止"]) {
+            return .session(.forceStop)
+        }
+        if scan.take(["stop", "pause", "停止", "终止", "暂停"]) { return .session(.stop) }
+        if scan.take(["resume", "restore", "restart", "恢复", "继续", "重启"]) { return .session(.resume) }
         if scan.take(["archive", "归档"]) { return .archive }
         return nil
     }
@@ -762,13 +763,11 @@ extension CoreStore {
             let name = SecretaryProposal.name(session)
             switch verb {
             case .stop:
-                return receipt(await stop(session), LFallback("app.receipt.stopped", "Stopped · %@", name))
-            case .pause:
-                return receipt(await pause(session), LFallback("app.receipt.paused", "Paused · %@", name))
+                return receipt(await pause(session), LFallback("app.receipt.stopped", "Stopped · %@", name))
+            case .forceStop:
+                return receipt(await stop(session), LFallback("app.receipt.force_stopped", "Force stopped · %@", name))
             case .resume:
-                return receipt(await resume(session), LFallback("app.receipt.resumed", "Resumed · %@", name))
-            case .restore:
-                return receipt(await restore(session), LFallback("app.receipt.restarted", "Restarted · %@", name))
+                return receipt(await resumeAny(session), LFallback("app.receipt.resumed", "Resumed · %@", name))
             }
         case let .archive(threads):
             // One at a time; what failed is named, so a retry is only those.

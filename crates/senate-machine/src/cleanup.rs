@@ -941,8 +941,8 @@ pub fn render_plan(plan: &Plan, locale: Locale, all: bool, now: DateTime<Utc>) -
             out,
             "{}",
             locale.pick(
-                "保留：消息日志、会话历史（senate session history / show）、对话记录和搜索。被遗忘的会话不再列出，也不能直接恢复；需要时先 `senate senator seat <id> --committee <c>`，再 `senate session restore <id>`。",
-                "Kept: the message log, session history (senate session history / show), transcripts and search. A forgotten session is no longer listed and is not restored as it stands; to bring one back, `senate senator seat <id> --committee <c>`, then `senate session restore <id>`.",
+                "保留：消息日志、会话历史（senate session history / show）、对话记录和搜索。被遗忘的会话不再列出，也不能直接恢复；需要时先 `senate senator seat <id> --committee <c>`，再 `senate session resume <id>`。",
+                "Kept: the message log, session history (senate session history / show), transcripts and search. A forgotten session is no longer listed and is not restored as it stands; to bring one back, `senate senator seat <id> --committee <c>`, then `senate session resume <id>`.",
             )
         );
     }

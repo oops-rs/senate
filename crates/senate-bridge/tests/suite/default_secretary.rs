@@ -410,7 +410,7 @@ async fn the_default_secretary_is_started_once_and_brought_back_as_it_was_left()
     let message = refused(&h, &Request::EnsureSecretary).await;
     assert!(
         message.contains("stopped on purpose")
-            && message.contains("senate session restore office::secretary"),
+            && message.contains("senate session resume office::secretary"),
         "{message}"
     );
 

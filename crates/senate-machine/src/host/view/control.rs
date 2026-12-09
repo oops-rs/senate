@@ -8,7 +8,9 @@ use senate_core::alias::AliasName;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
+    /// The graceful stop: checkpoint, then stop (`senate session stop`).
     Stop,
+    /// Resume a paused or stopped session (`senate session resume`).
     Restore,
     Approve(Decision),
 }
@@ -22,8 +24,8 @@ impl Prompt {
     pub fn text(&self, locale: Locale) -> String {
         match self {
             Self::Stop(s) => locale.pick(
-                format!("停止 {}？ [y/N]", s.alias),
-                format!("Stop {}? [y/N]", s.alias),
+                format!("停止 {}（先留检查点）？ [y/N]", s.alias),
+                format!("Stop {} (checkpoint first)? [y/N]", s.alias),
             ),
             Self::Approve(_) => locale
                 .pick(
@@ -155,17 +157,25 @@ pub(super) async fn act(
             Ok(Some(restored.session_id))
         }
         Action::Stop => {
-            let _: ipc::StopReply = request(
-                paths,
-                remote,
-                &Request::Stop {
-                    senator,
-                    session: selector().await?,
-                    cleanup_worktree: false,
-                    force: false,
-                },
-            )
-            .await?;
+            // The graceful stop: a checkpoint first (up to its timeout),
+            // so it runs behind the viewer, which relists as it ends.
+            let paths = paths.clone();
+            let remote = remote.cloned();
+            tokio::spawn(async move {
+                let stopped: anyhow::Result<ipc::PauseReply> = request(
+                    &paths,
+                    remote.as_ref(),
+                    &Request::Pause {
+                        senator,
+                        force: false,
+                        timeout_secs: None,
+                    },
+                )
+                .await;
+                if let Err(error) = stopped {
+                    tracing::warn!(error = %format!("{error:#}"), "stopping a hosted session");
+                }
+            });
             Ok(None)
         }
         Action::Approve(decision) => {

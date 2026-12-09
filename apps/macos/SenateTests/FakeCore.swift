@@ -347,7 +347,10 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         if let sayError { throw sayError }
         return nextSent
     }
-    func pauseSession(label: String) async throws { try record("pause \(label)") }
+    func pauseSession(label: String) async throws {
+        try record("pause \(label)")
+        await hold()
+    }
 
     /// This machine's Observe installation id; `nil`: no Observe here.
     var installationId: String? = "this-mac"

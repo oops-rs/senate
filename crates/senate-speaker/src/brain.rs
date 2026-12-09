@@ -131,7 +131,7 @@ pub struct Takeover {
     pub age: Duration,
     /// The committee's brief, when it could be read.
     pub brief: Option<Brief>,
-    /// The agent is paused on purpose (`senate session pause`), not gone:
+    /// The agent is paused on purpose (`senate session stop`), not gone:
     /// it is resumed later and sees the question then.
     pub paused: bool,
 }

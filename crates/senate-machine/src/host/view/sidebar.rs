@@ -1491,7 +1491,7 @@ mod tests {
         });
         key(&mut v, b"j");
         key(&mut v, b"x");
-        assert!(v.paint(30, 120).contains("Stop first?"));
+        assert!(v.paint(30, 120).contains("Stop first (checkpoint first)?"));
         assert!(key(&mut v, b"\r").is_none());
         assert!(v.prompt.is_none());
         assert!(matches!(key(&mut v,b"xy"),Some(Left::Control(s,Action::Stop)) if s.key=="first"));

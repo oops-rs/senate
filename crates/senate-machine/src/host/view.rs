@@ -215,13 +215,8 @@ fn shown(shown: &Mutex<Shown>) -> MutexGuard<'_, Shown> {
 pub fn cannot_watch(alias: &str) -> String {
     format!(
         "this session's terminal host was started before sessions could be watched; \
-         restart it with `senate session stop {alias}` then `senate session restore {alias}`"
+         restart it with `senate session stop {alias}` then `senate session resume {alias}`"
     )
-}
-
-/// What a paused session's tile says.
-pub fn paused_note(alias: &str) -> String {
-    format!("paused; `senate session resume {alias}` brings it back")
 }
 
 impl Tile {
@@ -246,7 +241,6 @@ impl Tile {
             let state = shown_.clone();
             let socket = session.watch_socket();
             let alias = session.alias.clone();
-            let state_label = session.state;
             let dim = session.state.dim();
             async move {
                 if chat_only {
@@ -256,13 +250,12 @@ impl Tile {
                     return;
                 }
                 if dim {
-                    // Paused: no terminal to watch until it is resumed.
+                    // Paused or stopped: no terminal to watch until it is resumed.
                     shown(&state).note = Some(if remote.is_some() {
                         "not running on the target machine".into()
-                    } else if state_label == State::Stopped {
-                        locale.pick("已停止 · r 恢复", "Stopped · r restore").into()
                     } else {
-                        locale.pick(format!("已暂停 · r 恢复 {alias}"), paused_note(&alias))
+                        // Paused or stopped: one verb brings it back.
+                        locale.pick("已停止 · r 恢复", "Stopped · r resume").into()
                     });
                     changed.notify_one();
                     return;
@@ -2270,8 +2263,14 @@ async fn stay(
                     Some(Left::Control(session, action)) => {
                         if let Some(grid) = relist.as_mut() {
                             in_flight = None;
-                            viewer.notice = perform(grid, viewer, &session, action).await.err()
-                                .map(|error| format!("{error:#}"));
+                            viewer.notice = match perform(grid, viewer, &session, action).await {
+                                Err(error) => Some(format!("{error:#}")),
+                                Ok(_) if action == Action::Stop => Some(viewer.locale.pick(
+                                    format!("正在停止 {}：先给它最多 {} 秒留检查点。", session.alias, crate::ipc::PAUSE_TIMEOUT_SECS),
+                                    format!("Stopping {}: it has up to {} s to leave a checkpoint.", session.alias, crate::ipc::PAUSE_TIMEOUT_SECS),
+                                )),
+                                Ok(_) => None,
+                            };
                             dirty = true;
                         }
                     }
@@ -3048,7 +3047,7 @@ mod tests {
         assert_eq!(
             cannot_watch("north"),
             "this session's terminal host was started before sessions could be watched; \
-             restart it with `senate session stop north` then `senate session restore north`"
+             restart it with `senate session stop north` then `senate session resume north`"
         );
     }
 

@@ -1,5 +1,8 @@
 use super::*;
 
+/// Bound on the zero-token snapshot a stop takes before the terminal ends.
+const STOP_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Shared {
     pub(super) fn on_hook_dropped(&self, report: HookDropReport) {
         // These are unverified diagnostic hints only. Keep session, seat,
@@ -1309,30 +1312,25 @@ impl Shared {
         })
     }
 
-    /// An automatic checkpoint (see the module docs): never pushes, and is
-    /// skipped when the log's latest one of the session's agent already says
-    /// the same. Another agent's checkpoint does not count.
-    async fn auto_checkpoint(&self, session: &Session, trigger: CheckpointTrigger) {
-        let Some(root) = self.checkpoint_cwd(session) else {
-            return;
-        };
-        let Ok(session) = self.follow_branch(session, &root).await else {
-            return;
-        };
+    /// An automatic checkpoint (see the module docs): never pushes, costs
+    /// the agent no tokens, and is skipped when the log's latest one of the
+    /// session's agent already says the same. Another agent's checkpoint
+    /// does not count. The seq of the checkpoint that now stands for the
+    /// session (the new one, or the unchanged latest), if any.
+    async fn auto_checkpoint(&self, session: &Session, trigger: CheckpointTrigger) -> Option<Seq> {
+        let root = self.checkpoint_cwd(session)?;
+        let session = self.follow_branch(session, &root).await.ok()?;
         let session = &session;
-        let Some(committee) = session.committee().cloned() else {
-            return;
-        };
+        let committee = session.committee().cloned()?;
         if trigger == CheckpointTrigger::SessionEnd
             && self.seat_is_unseated(&committee, &session.agent).await != Ok(false)
         {
-            return;
+            return None;
         }
-        let Ok((payload, _)) =
-            checkpoint::snapshot(&root, trigger, session.transcript_path.as_deref(), None).await
-        else {
-            return;
-        };
+        let (payload, _) =
+            checkpoint::snapshot(&root, trigger, session.transcript_path.as_deref(), None)
+                .await
+                .ok()?;
         match self.api.latest_checkpoint(&committee, &session.agent).await {
             Ok(Some(latest))
                 if latest.checkpoint.commit == payload.commit
@@ -1341,20 +1339,47 @@ impl Shared {
                     && latest.checkpoint.files == payload.files =>
             {
                 tracing::debug!(%committee, trigger = trigger.as_str(), "checkpoint unchanged; skipped");
-                return;
+                return Some(latest.seq);
             }
             Ok(_) => {}
             Err(e) => {
                 tracing::debug!(%committee, "no automatic checkpoint: the latest is unknown ({e})");
-                return;
+                return None;
             }
         }
-        if let Err(e) = self
-            .append_checkpoint(session, committee.clone(), &payload, None, None)
+        let subject = checkpoint::subject(&root).await;
+        let summary = auto_summary(&payload, subject.as_deref());
+        match self
+            .append_checkpoint(session, committee.clone(), &payload, Some(summary), None)
             .await
         {
-            tracing::warn!(%committee, trigger = trigger.as_str(), "automatic checkpoint failed: {e}");
+            Ok(posted) => Some(posted.seq),
+            Err(e) => {
+                tracing::warn!(%committee, trigger = trigger.as_str(), "automatic checkpoint failed: {e}");
+                None
+            }
         }
+    }
+
+    /// The zero-token handover snapshot of `agent`'s hosted session, taken
+    /// while its process still runs (a stopped one has no worktree to
+    /// read): branch, commit, the `.senate/` notes if any, and a one-line
+    /// summary. Bounded by [`STOP_SNAPSHOT_TIMEOUT`]; `None` when there is
+    /// nothing to record or it took too long.
+    pub(super) async fn stop_snapshot(&self, agent: &SenatorName) -> Option<Seq> {
+        let session = self
+            .store
+            .current_sessions()
+            .ok()?
+            .into_iter()
+            .find(|s| &s.agent == agent && s.agent_source == AgentSource::Session)?;
+        tokio::time::timeout(
+            STOP_SNAPSHOT_TIMEOUT,
+            self.auto_checkpoint(&session, CheckpointTrigger::SessionEnd),
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Poll each live bound worktree for a commit or branch change, or an
@@ -1472,20 +1497,81 @@ fn rebind_note(locale: Locale, branch: Option<&str>, committee: Option<&Committe
     }
 }
 
-/// A checkpoint's body when the agent gave none: the first line of
-/// `PROGRESS.md` that says something, else where the worktree is.
-fn default_summary(payload: &CheckpointPayload) -> String {
-    let line = payload.files.progress.as_deref().and_then(|p| {
+/// The first line of `PROGRESS.md` that says something.
+fn progress_line(payload: &CheckpointPayload) -> Option<String> {
+    payload.files.progress.as_deref().and_then(|p| {
         p.lines()
             .map(|l| l.trim().trim_start_matches(['#', '-', '*', ' ']).trim())
             .find(|l| !l.is_empty())
             .map(|l| format::truncate_chars(l, 120).0)
-    });
-    line.unwrap_or_else(|| {
+    })
+}
+
+/// An automatic checkpoint's body: the first line of `PROGRESS.md` that
+/// says something, else the last commit's subject, else where the
+/// worktree is. Read from the worktree, never asked of the agent.
+fn auto_summary(payload: &CheckpointPayload, subject: Option<&str>) -> String {
+    progress_line(payload)
+        .or_else(|| {
+            let subject = subject.map(str::trim).filter(|s| !s.is_empty())?;
+            Some(format!(
+                "{} · {}",
+                payload.at(),
+                format::truncate_chars(subject, 120).0
+            ))
+        })
+        .unwrap_or_else(|| default_summary(payload))
+}
+
+/// A checkpoint's body when the agent gave none: the first line of
+/// `PROGRESS.md` that says something, else where the worktree is.
+fn default_summary(payload: &CheckpointPayload) -> String {
+    progress_line(payload).unwrap_or_else(|| {
         format!(
             "checkpoint · {} · {}",
             payload.trigger.as_str(),
             payload.at()
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(progress: Option<&str>) -> CheckpointPayload {
+        CheckpointPayload {
+            branch: "feat/x".into(),
+            commit: "a".repeat(40),
+            pushed: false,
+            remote_url: None,
+            files: CheckpointFiles {
+                progress: progress.map(str::to_string),
+                ..CheckpointFiles::default()
+            },
+            session_transcript: false,
+            trigger: CheckpointTrigger::SessionEnd,
+        }
+    }
+
+    #[test]
+    fn an_automatic_summary_reads_progress_then_the_last_commit() {
+        assert_eq!(
+            auto_summary(&payload(Some("# Progress\n- parser done\n")), Some("wip")),
+            "Progress"
+        );
+        let at = payload(None).at();
+        assert_eq!(
+            auto_summary(&payload(None), Some("Fix the parser")),
+            format!("{at} · Fix the parser")
+        );
+        assert_eq!(
+            auto_summary(&payload(None), Some("  ")),
+            default_summary(&payload(None))
+        );
+        assert_eq!(
+            auto_summary(&payload(None), None),
+            format!("checkpoint · session_end · {at}")
+        );
+    }
 }

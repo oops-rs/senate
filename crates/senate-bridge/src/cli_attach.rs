@@ -1094,9 +1094,9 @@ fn a_list_without_a_terminal_names_the_command_and_the_sessions() {
         attach.contains("`senate attach reviewer`.") && !attach.contains("--all"),
         "{attach}"
     );
-    let zh = picker_refusal("senate session pause", &rows, true, Locale::Zh);
+    let zh = picker_refusal("senate session stop", &rows, true, Locale::Zh);
     assert!(
-        zh.contains("`senate session pause reviewer`（或 --all）"),
+        zh.contains("`senate session stop reviewer`（或 --all）"),
         "{zh}"
     );
 }

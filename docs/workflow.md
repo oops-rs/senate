@@ -115,17 +115,18 @@ senate watch --all                                # also show stopped sessions
 senate watch --committee ibot                     # focus on ibot and keep the secretary pinned
 senate session approve reviewer                   # answer its permission prompt (--always, --deny)
 senate session approve --once                     # the one prompt waiting, whoever's it is
-senate session stop reviewer                      # end its terminal...
-senate session restore reviewer                   # ...and reopen it later (add --attach to enter)
-senate session pause --all                        # checkpoint, then stop each one...
-senate session resume --all                       # ...and bring them back where they were
+senate session stop reviewer                      # checkpoint, then end its terminal...
+senate session resume reviewer                    # ...and bring it back where it was (add --attach to enter)
+senate session stop reviewer --force              # stop at once, without waiting for a checkpoint
+senate session stop --all                         # stop every running session...
+senate session resume --all                       # ...and resume each one a graceful stop left
 senate session replace reviewer                   # a fresh session takes the seat
 senate senator chair main --committee ibot        # make an existing senator the chair
 ```
 
 Run `senate watch` to see running, attached and paused sessions. The secretary stays pinned when stopped. The current worktree’s committee is selected on entry. Select a committee for its terminal grid or a session to zoom. Use `j`/`k` or the arrows to move, `h`/`l` to collapse or expand a group, `gg`/`G` for the first or last item, and `Tab` to switch panes. The sidebar folds on narrow terminals. `b` toggles it, `g` switches between grid and zoom, `s` selects the secretary, and `A` toggles stopped sessions.
 
-Press `/` or `Ctrl-P` to search committees and sessions, including stopped sessions. `Enter` or `o` attaches to the selection, resuming or restoring it if needed. Detach with `Ctrl-]` to return. Watch input stays in the viewer until you attach. On a session, `r` restores, `x` then `y` stops, and `a` opens a pending approval with choices for once, for this session, or deny. `?` shows the keys and `q` quits.
+Press `/` or `Ctrl-P` to search committees and sessions, including stopped sessions. `Enter` or `o` attaches to the selection, resuming or restoring it if needed. Detach with `Ctrl-]` to return. Watch input stays in the viewer until you attach. On a session, `r` resumes, `x` then `y` stops (checkpoint first), and `a` opens a pending approval with choices for once, for this session, or deny. `?` shows the keys and `q` quits.
 
 Use `--machine NAME` for a paired machine. Its grants determine which metadata and actions are available. Basic watch pairings support viewing and use a separate grant for attaching. Lifecycle actions require app control. Speaker approvals require verified user presence on a supported device.
 
@@ -151,7 +152,9 @@ A senator is active while present online or while its hosted terminal is running
 
 While a terminal is attached, its title is the session's name (the agent's own title changes are kept from it), and it is restored when you detach. A second `senate attach` of the same session is refused, naming the terminal that holds it (its device and when someone last typed there) and offering `--read-only`; that terminal rings and flashes `"Senate: this terminal"` in its title for a few seconds, as `senate session find` makes it do. Only the viewer's own title and bell are touched, never the agent's screen or input.
 
-`senate session pause` sends each session a Senate note asking it to finish its current step and write a checkpoint. It waits up to 90 s for the checkpoint (`--timeout` changes that), or until the session has been quiet for 10 s after writing it. Then it stops the terminal and records the session as paused. A session someone typed into in the last 5 minutes is skipped unless you pass `--force`. `--dry-run` lists what would be paused. `senate session resume` restores each paused session into the same conversation and points it at its last checkpoint. A session you stopped on purpose is never resumed. In `senate.toml`, `pause_on_shutdown = true` pauses every session when the service stops (90 s at most), and `resume_on_start = true` resumes them when it starts again (both off by default).
+A hosted session has two lifecycle verbs: `stop` and `resume`. `senate session stop` is graceful: it sends each session a Senate note asking it to finish its current step and leave a short checkpoint, and waits up to 30 s for it (`--timeout` changes that), or until the session has been quiet for 10 s after writing it. Whether or not the agent wrote one, the daemon also records its own zero-token snapshot as it stops (branch, commit, the last commit's subject, and `.senate/PROGRESS.md`, `DECISIONS.md` and `OPEN.md` when they exist; they are optional). Then it stops the terminal and records the session as stopped to be resumed (`paused` in listings). A session someone typed into in the last 5 minutes is skipped. `--force` (`-f`) stops at once, without the checkpoint wait and even when typed into lately; it still takes the snapshot. `--dry-run` lists what would be stopped. Set `auto_checkpoint = false` in `senate.toml` to never ask the agent (it costs the agent a turn); only the zero-token snapshot is recorded then.
+
+`senate session resume <name>` reopens a stopped session in the same conversation, however it stopped, and points it at its last checkpoint; `--attach` (`-a`) enters it. `resume --all` and `resume --committee` bring back only the sessions a graceful stop left, never every session that ever ended. The former verbs `session pause` and `session restore` still work for scripts. In `senate.toml`, `pause_on_shutdown = true` gracefully stops every session when the service stops (90 s at most), and `resume_on_start = true` resumes them when it starts again (both off by default).
 
 `senate session replace` starts a new session of the same runtime in the same directory and committee. Once connected, it hands over the old seat's alias, duty, place among the desk workers, the chair (if the old seat held it), and its open questions and requests, then stops and unseats the old session. It reports each step; if one fails, running the command again resumes from that step.
 
@@ -198,7 +201,7 @@ senate desk secretary ask 'Carry the logging change to ~/dev/api and ~/dev/web'
 senate thread 12 --committee office   # its answer
 ```
 
-The first `ask` starts it, using `[local] secretary_profile` when set, else the first of Claude Code, Codex, and agy configured on this machine at its default model. A paused secretary is resumed and one whose terminal ended is restored by the next `ask`; one stopped on purpose (`senate session stop`) requires `senate session restore office::secretary`. Only you can start it (`ask` from inside a coding session is refused).
+The first `ask` starts it, using `[local] secretary_profile` when set, else the first of Claude Code, Codex, and agy configured on this machine at its default model. A paused secretary is resumed and one whose terminal ended is restored by the next `ask`; one stopped on purpose (`senate session stop`) requires `senate session resume office::secretary`. Only you can start it (`ask` from inside a coding session is refused).
 
 Asked to carry work across projects, it opens one committee per project with `open_committee`, starting each chair in the named directory with a self-contained brief, records a work item per committee (`senate desk secretary work list`), tells you their names, and follows up through the chairs. `senate setup doctor` shows its state.
 
@@ -288,7 +291,7 @@ The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `
 | `senate committee` | `list` (default) · `joint` · `archive` · `unarchive` · `leave` · `where` · `memory` · `stats` |
 | `senate thread` | `show <seq>` (also `thread <seq>`) · `take` · `close` · `conference` · `chat` |
 | `senate app` | `open` · `scene` (Unix) |
-| `senate session` | `list` · `start` · `watch` · `find` · `approve` · `stop` · `restore` · `pause` · `resume` · `replace` · `restart` · `authorize` · `history` · `show` · `rebind` · `prune` · `profiles` · `cleanup` · `acp` |
+| `senate session` | `list` · `start` · `watch` · `find` · `approve` · `stop` · `resume` · `replace` · `restart` · `authorize` · `history` · `show` · `rebind` · `prune` · `profiles` · `cleanup` · `acp` |
 | `senate terminal` | `open -- <command>` · `list` · `screen` · `type` · `key` · `wait` · `resize` · `close` · `attach` |
 | `senate senator` | `list` · `alias` · `unalias` · `chair` · `seat` · `unseat` · `duty` · `a2a` · `card` · `observe` |
 | `senate desk` | `list` · `show <item>` · `answer <item> <text>` · `authorize <item>` · `close <item> [--reason]` · `forward <item>` · `refuse <item> <reason>` · `secretary` · `worker` · `unsafe` |
@@ -300,7 +303,7 @@ The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `
 | `senate thread conference` | Convene and run cross-committee multi-party conferences |
 | `senate setup` | `init` · `install` · `completions <zsh\|bash\|fish>` · `service install\|uninstall\|status` · `remote` · `guard` · `doctor` · `clean` · `update` |
 
-`spawn`, `session restore`, and `session replace` accept `--attach` (`-a`). Without a name, `attach` offers running, paused, and stopped hosted sessions. `attach --read-only` opens a running terminal for watching only.
+`spawn`, `session resume`, and `session replace` accept `--attach` (`-a`). Without a name, `attach` offers running, paused, and stopped hosted sessions. `attach --read-only` opens a running terminal for watching only.
 
 ## Launch Profiles
 
@@ -328,7 +331,7 @@ senate spawn codex --profile review --alias second-review --effort xhigh
 senate spawn codex --speed fast
 ```
 
-`model`, `effort`, and `speed` are optional. `speed` is Codex's service tier (`fast`, `ultrafast`, `flex`, or `default`; only Codex accepts `speed`). Explicit `--model`, `--effort`, and `--speed` override profile values, and `session restore` / `session replace` preserve the recorded values unless overridden. If `--alias` is omitted, Senate uses the profile name.
+`model`, `effort`, and `speed` are optional. `speed` is Codex's service tier (`fast`, `ultrafast`, `flex`, or `default`; only Codex accepts `speed`). Explicit `--model`, `--effort`, and `--speed` override profile values, and `session resume` / `session replace` preserve the recorded values unless overridden. If `--alias` is omitted, Senate uses the profile name.
 
 ## Personal Activity Statistics & Observe
 
@@ -411,7 +414,7 @@ For servers, run `senated doctor --config senated.toml [--json] [--no-model]` to
 - **Shift+Enter:** Works when the terminal sends a distinct modified Enter (e.g., Ghostty, Kitty). In Apple Terminal, use `Ctrl+J` for a newline (Claude Code and agy also accept trailing `\` + Enter).
 - **Colors:** Attached terminals supply fresh palette queries; headless sessions use the system palette.
 - **History & Search:** `senate session history` builds a rebuildable SQLite index in `$SENATE_HOME/history/session-search.sqlite` from runtime transcripts (source of truth). To rebuild it, stop the daemon, remove `history/session-search.sqlite` and its sidecars, and restart.
-- **Changing conversations inside a hosted terminal:** A verified Claude or agy context switch follows the new conversation while keeping the terminal's seat. For a legacy split agy registration, run `senate session rebind <old-senator-or-host-id> --to <new-senator>`. For hosted Codex (shared app-server), exit the terminal and run `senate session restore` to return to the registered thread.
+- **Changing conversations inside a hosted terminal:** A verified Claude or agy context switch follows the new conversation while keeping the terminal's seat. For a legacy split agy registration, run `senate session rebind <old-senator-or-host-id> --to <new-senator>`. For hosted Codex (shared app-server), exit the terminal and run `senate session resume` to return to the registered thread.
 
 ## Using the CLI from a hosted session
 

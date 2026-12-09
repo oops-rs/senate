@@ -691,6 +691,8 @@ impl Shared {
             }
         } else {
             self.store.clear_paused(primary).map_err(internal)?;
+            // Zero agent tokens: read while its process still runs.
+            self.stop_snapshot(primary).await;
             let reply = self
                 .stop_audited(&auth, &target, force, false, false)
                 .await?;

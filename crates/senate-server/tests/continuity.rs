@@ -629,7 +629,7 @@ async fn leave(server: &TestServer, token: &str, agent: &str, cursor: u64) {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
 
-/// `senate session pause`: the bridge's leave says paused, so the agent is
+/// `senate session stop`: the bridge's leave says paused, so the agent is
 /// `absent` with `paused` at once (written, and in the live view and the
 /// presence page an older client reads as plain absent), and its next
 /// heartbeat brings it back online, not paused.

@@ -1809,7 +1809,7 @@ const DIRECTORY_POLL: Duration = Duration::from_secs(1);
 ///
 /// The host does not watch its daemon: a hosted session is meant to
 /// outlive a daemon restart, which finds it again by its directory and
-/// lock (`senate session restore`).
+/// lock (`senate session resume`).
 async fn vanished(dir: &Path) {
     // Started for a test: the test's process ending is the same to this
     // host as its home being deleted, which an aborted test never does.

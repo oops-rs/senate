@@ -417,11 +417,11 @@ struct PastSessionPage: View {
                 if store.isBusy("session:\(row.label)") { ProgressView().controlSize(.small) }
                 if row.restorable {
                     Button { Task { await store.history.restore(row) } } label: {
-                        Label(L("sessions.restore"), systemImage: "arrow.counterclockwise")
+                        Label(L("session.resume"), systemImage: "play")
                     }
                     // The page's one decisive action: tinted.
                     .buttonStyle(.borderedProminent)
-                    .help(L("sessions.restore_help"))
+                    .help(L("session.resume_help"))
                     .accessibilityIdentifier("past-restore")
                     .disabled(store.isBusy("session:\(row.label)") || !store.state.online)
                 }

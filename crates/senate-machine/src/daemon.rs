@@ -625,7 +625,7 @@ pub(crate) struct Shared {
     history_background: session_history::Background,
     stats: personal_stats::Background,
     /// Each agent's latest checkpoint it wrote itself (the tool, not an
-    /// automatic one) this run: when, and its seq. `session pause` waits
+    /// automatic one) this run: when, and its seq. graceful `session stop` waits
     /// for one newer than its request.
     tool_checkpoints: Mutex<HashMap<SenatorName, (Instant, Seq)>>,
     companion_config: CompanionConfig,

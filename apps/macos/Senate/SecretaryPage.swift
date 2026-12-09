@@ -76,11 +76,11 @@ private struct SecretaryIntro: View {
         if store.secretary?.state == .stopped {
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await store.restoreSecretary() } } label: {
-                    Label(L("secretary.restore"), systemImage: "arrow.counterclockwise")
+                    Label(L("session.resume"), systemImage: "play")
                 }
                 // The page's one decisive action: tinted.
                 .buttonStyle(.borderedProminent)
-                .help(L("secretary.restore"))
+                .help(L("session.resume_help"))
                 .disabled(!store.state.online || store.isBusy("session:office::secretary"))
             }
         }

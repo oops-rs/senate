@@ -760,7 +760,7 @@ impl Shared {
             return Err(IpcError::new(
                 codes::NO_SESSION,
                 format!(
-                    "no running terminal host for {senator}. Use senate session restore to resume it"
+                    "no running terminal host for {senator}. Use senate session resume to resume it"
                 ),
             ));
         }
@@ -1043,7 +1043,7 @@ impl Shared {
             IpcError::new(
                 codes::NO_SESSION,
                 format!(
-                    "no running terminal host for {senator}; use senate session restore to resume it"
+                    "no running terminal host for {senator}; use senate session resume to resume it"
                 ),
             )
         };
@@ -1151,9 +1151,9 @@ impl Shared {
             )
         } else {
             self.locale.pick(
-                format!("它已结束；`senate session restore {name}` 会在 Senate 托管的终端里重新打开它。"),
+                format!("它已结束；`senate session resume {name}` 会在 Senate 托管的终端里重新打开它。"),
                 format!(
-                    "It has ended; `senate session restore {name}` reopens it in a terminal Senate hosts."
+                    "It has ended; `senate session resume {name}` reopens it in a terminal Senate hosts."
                 ),
             )
         };

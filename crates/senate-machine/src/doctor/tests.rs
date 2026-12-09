@@ -731,7 +731,7 @@ fn the_default_secretary_is_reported_and_only_a_stop_on_purpose_needs_a_command(
     );
     assert_eq!(
         check.fix.as_deref(),
-        Some("senate session restore office::secretary")
+        Some("senate session resume office::secretary")
     );
     assert!(
         by_id(&live(&machine, Locale::Zh), "secretary.default")

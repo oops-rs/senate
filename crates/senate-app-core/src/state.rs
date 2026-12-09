@@ -274,7 +274,7 @@ pub struct HostedSession {
     /// a Codex or Claude Code permission prompt, not a choice only seen on
     /// the screen.
     pub prompt_answerable: bool,
-    /// Recorded paused (`senate session pause`): resume brings it back
+    /// Recorded paused (`senate session stop`): resume brings it back
     /// where it was.
     pub paused: bool,
     pub host_warning: Option<String>,

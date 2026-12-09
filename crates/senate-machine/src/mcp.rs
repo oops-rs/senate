@@ -801,14 +801,7 @@ fn render_checkpoint(reply: &CheckpointReply, push: bool, locale: Locale) -> Str
             format!(" Wrote {files}.")
         });
     }
-    if reply.files.is_empty() {
-        text.push_str(locale.pick(
-            "还没有 checkpoint 文件：请维护 .senate/PROGRESS.md、DECISIONS.md 和 OPEN.md，\
-             这样你不在时 Speaker 能替你回答。",
-            " No checkpoint files exist yet: keep .senate/PROGRESS.md, DECISIONS.md and OPEN.md \
-             so the Speaker can answer for you while you are away.",
-        ));
-    } else {
+    if !reply.files.is_empty() {
         let files = reply.files.join(", ");
         text.push_str(&if zh {
             format!("发送了 {files}。")

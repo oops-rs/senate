@@ -743,8 +743,9 @@ impl AppCore {
         .await
     }
 
-    /// End a hosted session's terminal, as the person (`senate session
-    /// stop <label>`). Never forced: the daemon spares a terminal someone
+    /// Force Stop: end a hosted session's terminal at once, as the person
+    /// (no checkpoint wait; the daemon still records its zero-token
+    /// snapshot). Never forced past typing: the daemon spares a terminal someone
     /// is typing in, and says so.
     pub async fn stop_session(&self, label: String) -> Result<(), CoreError> {
         let senator = self.session_label(&label)?;
@@ -788,9 +789,10 @@ impl AppCore {
         self.act(Action::ResumeSession { senator }).await
     }
 
-    /// Pause a hosted session (`senate session pause <label>`): it is asked
-    /// to checkpoint (the daemon waits up to 90 s), its terminal stops and
-    /// it is recorded paused; Resume brings it back where it was.
+    /// The graceful Stop of a hosted session (`senate session stop <label>`):
+    /// with `auto_checkpoint` it is asked to checkpoint (the daemon waits up
+    /// to 30 s), a zero-token snapshot is recorded when it leaves none, its
+    /// terminal stops and it is recorded paused; Resume brings it back.
     pub async fn pause_session(&self, label: String) -> Result<(), CoreError> {
         let senator = self.session_label(&label)?;
         self.act(Action::PauseSession { senator }).await
@@ -1723,7 +1725,7 @@ pub async fn send_senator_overlay_prompt(
         .parse()
         .ok()
         .filter(|address: &Address| address.as_senator().is_some())
-        .ok_or_else(|| CoreError::Invalid { message: senator })?;
+        .ok_or(CoreError::Invalid { message: senator })?;
     if body.trim().is_empty() {
         return Err(CoreError::Invalid {
             message: text::empty_reply(core.locale()),

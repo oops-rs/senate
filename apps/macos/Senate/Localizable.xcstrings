@@ -4120,23 +4120,6 @@
         }
       }
     },
-    "secretary.restore": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Restore"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "恢复"
-          }
-        }
-      }
-    },
     "secretary.starting": {
       "extractionState": "manual",
       "localizations": {
@@ -4194,7 +4177,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your secretary was stopped on purpose, so a message won't start it. Restore it to talk to it again."
+            "value": "Your secretary was stopped on purpose, so a message won't start it. Resume it to talk to it again."
           }
         },
         "zh-Hans": {
@@ -4665,36 +4648,104 @@
         }
       }
     },
-    "session.pause": {
+    "session.force_stop": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pause"
+            "value": "Force Stop"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "暂停"
+            "value": "立即强制停止"
           }
         }
       }
     },
-    "session.pause_help": {
+    "session.force_stop_help": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ask it to checkpoint, then stop its terminal; Resume brings it back where it was"
+            "value": "Stop now, without waiting for a checkpoint."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "让它先写检查点，再停止终端；“继续”会让它回到原处"
+            "value": "立即停止，不等待检查点。"
+          }
+        }
+      }
+    },
+    "session.resume": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复"
+          }
+        }
+      }
+    },
+    "session.resume_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bring it back where it was, from its last checkpoint."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让它从最后的检查点回到原处。"
+          }
+        }
+      }
+    },
+    "session.stop": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止"
+          }
+        }
+      }
+    },
+    "session.stop_help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask the session to leave a checkpoint, then stop it. Resume brings it back where it was."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让会话先留下检查点，再停止它。“恢复”会让它回到原处。"
           }
         }
       }
@@ -4848,108 +4899,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已连接"
-          }
-        }
-      }
-    },
-    "sessions.restore": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Restore"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "恢复"
-          }
-        }
-      }
-    },
-    "sessions.restore_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Resume it in the background with the model it last had"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在后台以上次的模型恢复它"
-          }
-        }
-      }
-    },
-    "sessions.resume": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Resume"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "继续"
-          }
-        }
-      }
-    },
-    "sessions.resume_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bring it back in the same conversation, pointed at its last checkpoint"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在同一个对话中恢复它，并指向它最后的检查点"
-          }
-        }
-      }
-    },
-    "sessions.stop": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Stop"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "停止"
-          }
-        }
-      }
-    },
-    "sessions.stop_help": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "End its terminal; Restore resumes it. A terminal someone is typing in is spared."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "结束它的终端；“恢复”可继续。有人正在输入的终端不会被停止。"
           }
         }
       }
@@ -10447,40 +10396,6 @@
         }
       }
     },
-    "app.impact.pause": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "It checkpoints and stops; Resume brings it back."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "会先存档再停止，之后可恢复。"
-          }
-        }
-      }
-    },
-    "app.impact.restore": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "It starts again in the background."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在后台重新启动。"
-          }
-        }
-      }
-    },
     "app.impact.resume": {
       "extractionState": "manual",
       "localizations": {
@@ -10493,7 +10408,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "从暂停处继续。"
+            "value": "从原处继续。"
           }
         }
       }
@@ -10504,13 +10419,30 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Its current task is interrupted."
+            "value": "It leaves a checkpoint, then stops; Resume brings it back."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前任务会中断。"
+            "value": "会先留下检查点再停止，之后可恢复。"
+          }
+        }
+      }
+    },
+    "app.impact.force_stop": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "It stops now, without a checkpoint; its current task is interrupted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即停止，不留检查点；当前任务会中断。"
           }
         }
       }
@@ -10617,40 +10549,6 @@
         }
       }
     },
-    "app.proposal.pause": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pause Session"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂停会话"
-          }
-        }
-      }
-    },
-    "app.proposal.restore": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Restart Session"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重启会话"
-          }
-        }
-      }
-    },
     "app.proposal.resume": {
       "extractionState": "manual",
       "localizations": {
@@ -10681,6 +10579,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "停止会话"
+          }
+        }
+      }
+    },
+    "app.proposal.force_stop": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Force Stop Session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即强制停止会话"
           }
         }
       }
@@ -10889,40 +10804,6 @@
         }
       }
     },
-    "app.receipt.paused": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Paused · %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已暂停 · %@"
-          }
-        }
-      }
-    },
-    "app.receipt.restarted": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Restarted · %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已重启 · %@"
-          }
-        }
-      }
-    },
     "app.receipt.resumed": {
       "extractionState": "manual",
       "localizations": {
@@ -10970,6 +10851,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已停止 · %@"
+          }
+        }
+      }
+    },
+    "app.receipt.force_stopped": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Force stopped · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已强制停止 · %@"
           }
         }
       }

@@ -1332,7 +1332,7 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
             let action = match w.secretary {
                 St::Stopped => {
                     return Reply::err(IpcError::bad_request(
-                        "The secretary was stopped on purpose; `senate session restore office::secretary` brings it back."
+                        "The secretary was stopped on purpose; `senate session resume office::secretary` brings it back."
                             .to_string(),
                     ));
                 }

@@ -175,15 +175,12 @@ struct SenateCommands: Commands {
             let online = store.state.online
             if let h = hosted {
                 if h.running {
-                    Button(L("session.pause")) { Task { await store.pause(h) } }
+                    Button(L("session.stop")) { Task { await store.pause(h) } }
                         .disabled(busy || !online)
-                    Button(L("sessions.stop")) { Task { await store.stop(h) } }
-                        .disabled(busy || !online)
-                } else if h.paused {
-                    Button(L("sessions.resume")) { Task { await store.resume(h) } }
+                    Button(L("session.force_stop")) { Task { await store.stop(h) } }
                         .disabled(busy || !online)
                 } else {
-                    Button(L("sessions.restore")) { Task { await store.restore(h) } }
+                    Button(L("session.resume")) { Task { await store.resumeAny(h) } }
                         .disabled(busy || !online)
                 }
                 Divider()
@@ -195,7 +192,7 @@ struct SenateCommands: Commands {
                 Button(L("copy.senator_mention")) { Mentions.copyText(s.mention) }
                 Button(L("copy.session_id")) { Mentions.copyText(s.sessionId) }
             } else {
-                Button(L("session.pause")) {}
+                Button(L("session.stop")) {}
                     .disabled(true)
             }
         }

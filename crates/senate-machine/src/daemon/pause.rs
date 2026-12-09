@@ -1,27 +1,31 @@
-//! `senate session pause` and `resume`: stop a hosted session so that it
-//! can be brought back where it was, and bring it back.
+//! The graceful `senate session stop` (internally a *pause*) and `resume`:
+//! stop a hosted session so that it can be brought back where it was, and
+//! bring it back.
 //!
-//! # Pause
+//! # Graceful stop
 //!
-//! 1. A Senate note asks the session to finish its current step and write
-//!    a checkpoint.
-//! 2. The daemon waits until it has: a checkpoint the session wrote itself
+//! 1. With `auto_checkpoint` on (the default), a Senate note asks the
+//!    session to finish its current step and write a checkpoint, and the
+//!    daemon waits until it has: a checkpoint the session wrote itself
 //!    after the note, and then [`Timing::pause_quiet`] with no hook from
 //!    it. It waits no longer than the timeout ([`PAUSE_TIMEOUT_SECS`]
 //!    unless given), and not at all when the note could not be posted.
+//!    With `auto_checkpoint = false` nothing is asked: no agent tokens.
+//! 2. When the session wrote none, the daemon records its own zero-token
+//!    snapshot (branch, commit, the `.senate/` notes if present, the last
+//!    commit's subject) while the process still runs.
 //! 3. The session is recorded paused ([`crate::state::Store::mark_paused`]),
 //!    so the bridge's leave tells the server it is paused: its presence is
 //!    `absent` with `paused`, away rules unchanged.
-//! 4. Its terminal is stopped as `senate session stop` stops one (asked to
-//!    end, then killed). What waits for it stays queued.
-//!
-//! A session that left no checkpoint in time is still recorded paused.
+//! 4. Its terminal is stopped as a forced `senate session stop --force`
+//!    stops one (asked to end, then killed). What waits for it stays
+//!    queued.
 //!
 //! # Resume
 //!
-//! Only a session recorded paused: it is restored into the same
-//! conversation (as `senate session restore`), and a note points it at its
-//! last checkpoint. A session stopped on purpose is never resumed.
+//! A session recorded paused, or one stopped outright: it is restored into
+//! the same conversation (as `senate session resume`), and a note points
+//! it at its last checkpoint. `resume_on_start` resumes only the paused.
 //!
 //! # Shutdown
 //!
@@ -42,7 +46,7 @@ const PAUSE_POLL: Duration = Duration::from_millis(100);
 const NOTE_TIMEOUT: Duration = Duration::from_secs(4);
 
 impl Shared {
-    /// `senate session pause <senator>` ([`Request::Pause`]).
+    /// `senate session stop <senator>` ([`Request::Pause`]).
     pub(super) async fn on_pause(
         &self,
         senator: &AliasName,
@@ -165,8 +169,9 @@ impl Shared {
         Ok(())
     }
 
-    /// Ask `target` to checkpoint, wait for it until `deadline` at most,
-    /// record it paused and stop its terminal. A failed stop leaves it
+    /// With `auto_checkpoint`, ask `target` to checkpoint and wait for it
+    /// until `deadline` at most; else (or when none came) record the
+    /// zero-token snapshot. Then record it paused and stop its terminal. A failed stop leaves it
     /// not paused, unless `shutdown`: then the daemon is going, and it is
     /// paused whatever happens to its terminal.
     async fn pause_target(
@@ -181,35 +186,18 @@ impl Shared {
         let asked = Instant::now();
         let primary = &target.senator;
         let committee = &target.committee;
-        let secs = deadline.saturating_duration_since(asked).as_secs();
-        let body = self.locale.pick(
-            format!(
-                "你的终端即将暂停，稍后会在同一个对话中恢复。请完成当前这一步，然后用 Senate 的 checkpoint 工具写一个检查点（让 PROGRESS、DECISIONS、OPEN 保持最新）。最多 {secs} 秒后终端会停止；在此期间请不要开始新的工作。"
-            ),
-            format!(
-                "Your terminal is about to be paused, to be resumed later in this same conversation. Finish your current step, then write a checkpoint with the Senate checkpoint tool (keep PROGRESS, DECISIONS and OPEN current). The terminal stops within {secs} s; start nothing new before then."
-            ),
-        );
-        let note = auth
-            .note(committee.clone(), body)
-            .to(Address::senator(primary));
-        let asked_ok = match tokio::time::timeout(NOTE_TIMEOUT, self.post(note)).await {
-            Ok(Ok(_)) => true,
-            Ok(Err(error)) => {
-                tracing::warn!(%primary, %error, "the pause note was not posted; pausing without waiting");
-                false
-            }
-            Err(_) => {
-                tracing::warn!(%primary, "the pause note was not acknowledged; pausing without waiting");
-                false
-            }
-        };
-        let checkpoint = if asked_ok {
-            self.await_checkpoint(primary, asked, deadline).await
+        let checkpoint = if self.config.auto_checkpoint {
+            self.ask_checkpoint(auth, primary, committee, asked, deadline)
+                .await
         } else {
             None
         };
         let waited_secs = asked.elapsed().as_secs();
+        let snapshot = match checkpoint {
+            Some(_) => None,
+            None => self.stop_snapshot(primary).await,
+        };
+        let checkpoint = checkpoint.or(snapshot);
         if restart && !force {
             self.check_restart_idle(target).await?;
         }
@@ -225,6 +213,7 @@ impl Shared {
                 senator: primary.clone(),
                 committee: committee.clone(),
                 checkpoint,
+                snapshot: snapshot.is_some(),
                 waited_secs,
             }),
             Err(error) => {
@@ -239,6 +228,42 @@ impl Shared {
                     tracing::warn!(%primary, error = %e, "clearing a failed pause");
                 }
                 Err(error)
+            }
+        }
+    }
+
+    /// Ask `primary` for a short handover checkpoint and wait for it until
+    /// `deadline` at most: its seq, or `None` when the note could not be
+    /// posted or nothing came in time.
+    async fn ask_checkpoint(
+        &self,
+        auth: &HostAuthority,
+        primary: &SenatorName,
+        committee: &CommitteeId,
+        asked: Instant,
+        deadline: Instant,
+    ) -> Option<Seq> {
+        let secs = deadline.saturating_duration_since(asked).as_secs();
+        let body = self.locale.pick(
+            format!(
+                "你的终端即将停止，稍后可以在同一个对话中恢复。请完成当前这一步，然后用 Senate 的 checkpoint 工具写一个简短的检查点（一句话说明做到哪里、下一步是什么即可）。最多 {secs} 秒后终端会停止；没有检查点时 Senate 会自动记录分支和提交。在此期间请不要开始新的工作。"
+            ),
+            format!(
+                "Your terminal is about to stop, to be resumed later in this same conversation. Finish your current step, then write a short checkpoint with the Senate checkpoint tool (a line on where you are and what is next is enough). The terminal stops within {secs} s; without a checkpoint Senate records the branch and commit for you. Start nothing new before then."
+            ),
+        );
+        let note = auth
+            .note(committee.clone(), body)
+            .to(Address::senator(primary));
+        match tokio::time::timeout(NOTE_TIMEOUT, self.post(note)).await {
+            Ok(Ok(_)) => self.await_checkpoint(primary, asked, deadline).await,
+            Ok(Err(error)) => {
+                tracing::warn!(%primary, %error, "the stop note was not posted; stopping without waiting");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(%primary, "the stop note was not acknowledged; stopping without waiting");
+                None
             }
         }
     }
@@ -297,17 +322,12 @@ impl Shared {
         self.store.session_host(&session.session_id).ok().flatten()
     }
 
-    /// `senate session resume <senator>` ([`Request::Resume`]).
+    /// `senate session resume <senator>` ([`Request::Resume`]): one paused
+    /// by a graceful stop, or one stopped outright, alike.
     pub(super) async fn on_resume(&self, senator: &AliasName) -> Result<ResumeReply, IpcError> {
         let target = self.resolve_restore(senator, None).await?;
         let primary = target.session.agent.clone();
-        let Some(paused) = self.store.paused(&primary).map_err(internal)? else {
-            let who = Address::senator(&primary).in_text();
-            return Err(IpcError::bad_request(self.locale.pick(
-                format!("{who} 没有被暂停；要重新打开它，用 senate session restore。"),
-                format!("{who} is not paused; senate session restore reopens it."),
-            )));
-        };
+        let paused = self.store.paused(&primary).map_err(internal)?;
         let selector = SessionSelector::default();
         let reply = self
             .on_hosted_restore(
@@ -316,7 +336,7 @@ impl Shared {
                 HostedModel::default(),
             )
             .await?;
-        let checkpoint = match paused.checkpoint {
+        let checkpoint = match paused.as_ref().and_then(|p| p.checkpoint) {
             Some(seq) => Some(seq),
             None => tokio::time::timeout(
                 NOTE_TIMEOUT,
@@ -330,13 +350,13 @@ impl Shared {
         };
         let body = match (checkpoint, self.locale) {
             (Some(seq), Locale::Zh) => format!(
-                "你已从暂停中恢复，仍是同一个对话。你最后的检查点是 seq {seq}；先读它（再 catch_up 看暂停期间的消息），从你停下的地方继续。"
+                "你已恢复，仍是同一个对话。你最后的检查点是 seq {seq}；先读它（再 catch_up 看停止期间的消息），从你停下的地方继续。"
             ),
             (Some(seq), Locale::En) => format!(
-                "You are resumed after a pause, in the same conversation. Your last checkpoint is seq {seq}: read it (and catch_up on what came while you were paused), then pick up where you left off."
+                "You are resumed, in the same conversation. Your last checkpoint is seq {seq}: read it (and catch_up on what came while you were stopped), then pick up where you left off."
             ),
-            (None, Locale::Zh) => "你已从暂停中恢复，仍是同一个对话。暂停前没有检查点；先 catch_up 看暂停期间的消息，再从你停下的地方继续。".to_owned(),
-            (None, Locale::En) => "You are resumed after a pause, in the same conversation. You left no checkpoint before it: catch_up on what came while you were paused, then pick up where you left off.".to_owned(),
+            (None, Locale::Zh) => "你已恢复，仍是同一个对话。停止前没有检查点；先 catch_up 看停止期间的消息，再从你停下的地方继续。".to_owned(),
+            (None, Locale::En) => "You are resumed, in the same conversation. There is no checkpoint from before you stopped: catch_up on what came while you were stopped, then pick up where you left off.".to_owned(),
         };
         let auth = self.authorize_host_action(&selector).await?;
         let event = auth

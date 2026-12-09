@@ -271,8 +271,11 @@ private struct SplitHandle: View {
     }
 }
 
-/// Stop, Pause, Resume or Restore, as the hosted session's state allows:
-/// pill buttons in the page's header, items in the sidebar's menu.
+/// Stop or Resume, as the hosted session's state allows: pill buttons in
+/// the page's header, icons on its toolbar, items in the sidebar's menu.
+/// Stop asks for a checkpoint first; Force Stop, which does not wait, is
+/// only in menus. Resume picks up a paused session at its checkpoint and
+/// restores a stopped one: one verb either way.
 struct SessionActions: View {
     enum Style { case buttons, menu, toolbar }
 
@@ -283,16 +286,16 @@ struct SessionActions: View {
     var body: some View {
         let h = hosted
         if h.running {
-            action(L("session.pause"), "pause", help: L("session.pause_help")) { await store.pause(h) }
-            // On the toolbar, Stop sits in the session's menu, not as a button.
-            if style != .toolbar {
-                action(L("sessions.stop"), "stop", help: L("sessions.stop_help"), danger: true) { await store.stop(h) }
+            action(L("session.stop"), "stop", help: L("session.stop_help")) { await store.pause(h) }
+            // On the toolbar, Force Stop sits in the session's ⋯ menu.
+            if style == .menu {
+                action(L("session.force_stop"), "stop.fill", help: L("session.force_stop_help"), danger: true) {
+                    await store.stop(h)
+                }
             }
-        } else if h.paused {
-            action(L("sessions.resume"), "play", help: L("sessions.resume_help"), filled: true) { await store.resume(h) }
         } else {
-            action(L("sessions.restore"), "arrow.counterclockwise", help: L("sessions.restore_help"), filled: true, decisive: true) {
-                await store.restore(h)
+            action(L("session.resume"), "play", help: L("session.resume_help"), filled: true, decisive: true) {
+                await store.resumeAny(h)
             }
         }
     }
@@ -305,15 +308,15 @@ struct SessionActions: View {
     ) -> some View {
         switch style {
         case .toolbar:
-            // Every action is its icon, its title in the tooltip; the
-            // page's one decisive action (Restore) is tinted.
+            // Every action is its icon, what it does in the tooltip; the
+            // page's one decisive action (Resume) is tinted.
             if decisive {
                 Button { Task { await run() } } label: { Label(title, systemImage: symbol) }
                     .buttonStyle(.borderedProminent)
-                    .help(title)
+                    .help(help)
             } else {
                 Button { Task { await run() } } label: { Label(title, systemImage: symbol) }
-                    .help(title)
+                    .help(help)
             }
         case .buttons:
             Button(title) { Task { await run() } }
@@ -321,6 +324,7 @@ struct SessionActions: View {
                 .help(help)
         case .menu:
             Button(title, role: danger ? .destructive : nil) { Task { await run() } }
+                .help(help)
         }
     }
 }
@@ -408,17 +412,20 @@ private struct WorkingRing: View {
 struct SessionMark: View {
     let runtime: String
     let status: SessionStatus
+    /// Its square; the glyph inside keeps its 14-in-20 proportion.
+    var size: CGFloat = 20
 
     var body: some View {
+        let glyph = size * 14 / 20
         Group {
             if status == .working {
-                WorkingRuntimeMark(runtime: runtime)
+                WorkingRuntimeMark(runtime: runtime, side: glyph)
             } else {
-                RuntimeMark(runtime: runtime, tint: status.tint)
+                RuntimeMark(runtime: runtime, tint: status.tint, side: glyph)
             }
         }
             .opacity(status == .stopped ? 0.4 : status == .paused ? 0.6 : 1)
-            .frame(width: 20, height: 20)
+            .frame(width: size, height: size)
             .overlay(alignment: .topTrailing) { badge.offset(x: 2, y: -1) }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(runtime), \(status.label)")
@@ -453,13 +460,14 @@ struct SessionMark: View {
 struct RuntimeMark: View {
     let runtime: String
     var tint: Color = Theme.onSurfaceVariant
+    var side: CGFloat = 14
 
     var body: some View {
         Image(Self.asset(runtime))
             .renderingMode(.template)
             .resizable()
             .interpolation(.high)
-            .frame(width: 14, height: 14)
+            .frame(width: side, height: side)
             .foregroundStyle(tint)
             .help(runtime)
             .accessibilityLabel(runtime)
@@ -547,7 +555,7 @@ struct SessionToolbar: ToolbarContent {
         let status = liveWork && (s.status == .idle || s.status == .unread) ? SessionStatus.working : s.status
         ToolbarItem(placement: .navigation) {
             HStack(spacing: Theme.Space.s) {
-                SessionMark(runtime: s.runtime, status: status)
+                SessionMark(runtime: s.runtime, status: status, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     SenatorName(name: SessionPage.shortName(for: s), id: Mentions.id(s.mention))
                         .font(.headline)
@@ -610,8 +618,9 @@ struct SessionToolbar: ToolbarContent {
             Menu {
                 if let h = s.hosted, h.running {
                     Button(role: .destructive) { Task { await store.stop(h) } } label: {
-                        Label(L("sessions.stop"), systemImage: "stop")
+                        Label(L("session.force_stop"), systemImage: "stop.fill")
                     }
+                    .help(L("session.force_stop_help"))
                     .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
                     Divider()
                 }

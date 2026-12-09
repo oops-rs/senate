@@ -273,8 +273,8 @@ extension SmokeTests {
         let opened = XCTNSPredicateExpectation(predicate: NSPredicate(format: "title == 'mender-1'"), object: window)
         XCTAssertEqual(XCTWaiter.wait(for: [opened], timeout: 10), .completed, "its session opened")
 
-        let restore = window.buttons["Restore"].firstMatch
-        XCTAssertTrue(restore.waitForExistence(timeout: 5), "Restore")
+        let restore = window.buttons["Resume"].firstMatch
+        XCTAssertTrue(restore.waitForExistence(timeout: 5), "Resume")
         restore.click()
         XCTAssertTrue(window.buttons["Attach"].firstMatch.waitForExistence(timeout: 15), "live again")
     }

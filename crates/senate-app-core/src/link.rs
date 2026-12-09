@@ -49,7 +49,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Ops that append to the server's log through the daemon.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A pause: the daemon's own wait for the checkpoint, and a margin.
-const PAUSE_TIMEOUT: Duration = Duration::from_secs(senate_machine::ipc::PAUSE_TIMEOUT_SECS + 15);
+const PAUSE_TIMEOUT: Duration = Duration::from_secs(senate_machine::ipc::PAUSE_TIMEOUT_SECS + 45);
 /// Ensuring the default secretary may start it: as long as a spawn.
 const SPAWN_TIMEOUT: Duration =
     Duration::from_secs(senate_machine::host::REQUEST_TIMEOUT.as_secs() + 15);
@@ -173,6 +173,7 @@ impl Link {
             | Request::Task { .. }
             | Request::Stop { .. }
             | Request::Restore { .. }
+            | Request::Resume { .. }
             | Request::Say { .. }
             | Request::Conference(
                 ipc::ConferenceRequest::Convene { .. }
@@ -183,7 +184,7 @@ impl Link {
                 | ipc::ConferenceRequest::Post { .. }
                 | ipc::ConferenceRequest::Adjourn { .. },
             ) => WRITE_TIMEOUT,
-            // It waits for the agent's checkpoint (90 s at most).
+            // It waits for the agent's checkpoint (30 s by default) and snapshot.
             Request::Pause { .. } => PAUSE_TIMEOUT,
             Request::EnsureSecretary | Request::Spawn { .. } => SPAWN_TIMEOUT,
             _ => READ_TIMEOUT,

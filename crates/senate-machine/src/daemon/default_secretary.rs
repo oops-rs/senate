@@ -154,11 +154,11 @@ impl Shared {
             DefaultSecretaryState::Stopped => {
                 return Err(IpcError::bad_request(self.locale.pick(
                     format!(
-                        "默认 secretary（{senator}）是被有意停止的，不会自动再启动。用 `senate session restore {COMMITTEE}::{ALIAS}` 让它回来。"
+                        "默认 secretary（{senator}）是被有意停止的，不会自动再启动。用 `senate session resume {COMMITTEE}::{ALIAS}` 让它回来。"
                     ),
                     format!(
                         "The default secretary ({senator}) was stopped on purpose and is not started again unasked. \
-                         `senate session restore {COMMITTEE}::{ALIAS}` brings it back."
+                         `senate session resume {COMMITTEE}::{ALIAS}` brings it back."
                     ),
                 )));
             }

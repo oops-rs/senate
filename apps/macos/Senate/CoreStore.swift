@@ -1112,6 +1112,7 @@ final class CoreStore {
         runInTerminal { $0.attachTerminalForSession(sessionId: session.sessionId) }
     }
 
+    /// Force Stop: end its terminal now, without waiting for a checkpoint.
     @discardableResult
     func stop(_ session: HostedSession) async -> Bool {
         await run("session:\(session.label)") { core in
@@ -1129,6 +1130,8 @@ final class CoreStore {
         }
     }
 
+    /// Stop, as the person sees it: ask it for a checkpoint, then stop it;
+    /// `resumeAny` brings it back where it was.
     @discardableResult
     func pause(_ session: HostedSession) async -> Bool {
         await run("session:\(session.label)") { core in
@@ -1211,6 +1214,14 @@ final class CoreStore {
         await run("session:\(session.label)") { core in
             try await core.resumeSession(label: session.label)
         }
+    }
+
+    /// The one Resume a stopped session offers: a paused one resumes at its
+    /// checkpoint, a stopped or ended one is restored.
+    @discardableResult
+    func resumeAny(_ session: HostedSession) async -> Bool {
+        if session.paused { return await resume(session) }
+        return await restore(session)
     }
 
     /// The launch profiles the daemon's machine has (none when it cannot say).

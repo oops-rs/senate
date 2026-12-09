@@ -84,7 +84,7 @@ struct Agent {
     /// When its bridge said it left (no session bound any more), with no
     /// activity seen since: quiet from then on, whatever the threshold.
     left: Option<Instant>,
-    /// It left paused (`senate session pause`), with no activity since:
+    /// It left paused (`senate session stop`), with no activity since:
     /// it goes `absent` with `paused` at once.
     pausing: bool,
     /// The committed state carries `paused`.

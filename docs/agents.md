@@ -93,7 +93,7 @@ An `agy` session joins as `[senator::agy-<conversation-id>]` and receives its br
 ```sh
 senate spawn agy --alias triage --prompt 'Triage the failing tests'
 senate attach triage
-senate session restore triage      # resumes the same agy conversation
+senate session resume triage       # resumes the same agy conversation
 ```
 
 A hosted `agy` starts from Senate's fixed seed prompt and receives `--prompt` as an ordinary Senate request. `--model` resolves against `agy models` (for `agy`) or the app-server's `model/list` (for Codex): an exact ID wins, and a family name selects its newest numeric version. `agy` accepts `--effort` from `low` to `max`; `[agy] bin` in `senate.toml` picks the executable. Hosted `agy` passes session-only `--settings` trusting only its canonical spawn directory realpath (for example `/private/tmp/x` on macOS).

@@ -30,6 +30,11 @@
 //! # paused. Both off by default.
 //! pause_on_shutdown = true
 //! resume_on_start = true
+//! # Optional: a graceful `senate session stop` asks the agent for a quick
+//! # handover checkpoint first (a turn of its tokens). `false` skips the ask;
+//! # the daemon's zero-token snapshot (branch, commit, last activity) is
+//! # recorded either way. On by default.
+//! auto_checkpoint = false
 //!
 //! # Optional: the agent each kind of coding session speaks as. These are
 //! # the defaults.
@@ -126,7 +131,8 @@ pub struct BridgeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_session_limit: Option<usize>,
     /// On SIGTERM (a logout, a shutdown, the service stopping), pause every
-    /// running hosted session as `senate session pause --all --force` does,
+    /// running hosted session as a graceful `senate session stop --all --force` does
+    /// (not `--force` on the CLI: that skips the checkpoint),
     /// within [`SHUTDOWN_PAUSE_SECS`] in all. Off unless set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pause_on_shutdown: bool,
@@ -134,6 +140,11 @@ pub struct BridgeConfig {
     /// (never one stopped on purpose). Off unless set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_on_start: bool,
+    /// A graceful stop (and a shutdown pause) first asks the agent to write
+    /// a handover checkpoint, which costs it a turn. `false`: never ask;
+    /// only the daemon's zero-token snapshot is recorded. On unless set.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_checkpoint: bool,
     /// First segment of a developer branch, `<prefix>/<committee>/<person>`.
     #[serde(default = "default_branch_prefix")]
     pub branch_prefix: String,
@@ -478,6 +489,14 @@ fn default_brief_chars() -> usize {
     DEFAULT_BRIEF_CHARS
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn default_free_after_days() -> u64 {
     crate::binding::DEFAULT_FREE_AFTER_DAYS
 }
@@ -500,6 +519,7 @@ impl fmt::Debug for BridgeConfig {
             .field("hosted_session_limit", &self.hosted_session_limit)
             .field("pause_on_shutdown", &self.pause_on_shutdown)
             .field("resume_on_start", &self.resume_on_start)
+            .field("auto_checkpoint", &self.auto_checkpoint)
             .field("branch_prefix", &self.branch_prefix)
             .field("agents", &self.agents)
             .field("agent", &self.agent)
@@ -978,6 +998,7 @@ impl BridgeConfig {
             conference: ConferenceConfig::default(),
             pause_on_shutdown: false,
             resume_on_start: false,
+            auto_checkpoint: true,
             branch_prefix: default_branch_prefix(),
             agents: AgentNames::default(),
             agent: AgentDefaults::default(),

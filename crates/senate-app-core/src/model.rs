@@ -664,8 +664,8 @@ pub enum Action {
     ResumeSession {
         senator: AliasName,
     },
-    /// Pause a hosted session (`senate session pause`): it checkpoints, its
-    /// terminal stops, and it is recorded paused.
+    /// The graceful Stop of a hosted session (`senate session stop`): it
+    /// checkpoints, its terminal stops, and it is recorded paused.
     PauseSession {
         senator: AliasName,
     },

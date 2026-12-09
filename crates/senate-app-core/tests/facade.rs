@@ -908,7 +908,7 @@ async fn the_default_secretary_is_read_then_ensured_and_a_stopped_one_refused() 
     match core.ensure_secretary(false).await {
         Err(e) => assert!(
             e.to_string()
-                .contains("senate session restore office::secretary"),
+                .contains("senate session resume office::secretary"),
             "{e}"
         ),
         Ok(s) => panic!("a stopped secretary was ensured: {s:?}"),
@@ -1085,10 +1085,10 @@ async fn direct_overlay_follows_its_recipient_in_the_right_committee() {
     let requests = daemon.requests();
     assert!(requests.iter().any(|r| matches!(r,
         Request::Say { session, committee: Some(c), to, kind: SayKind::Request, thread: None, .. }
-        if *session == SessionSelector::default() && c == &committee && to == &[recipient.clone()])));
+        if *session == SessionSelector::default() && c == &committee && to == std::slice::from_ref(&recipient))));
     assert!(requests.iter().any(|r| matches!(r,
         Request::Say { committee: Some(c), to, kind: SayKind::Note, thread: Some(root), .. }
-        if c == &committee && to == &[recipient.clone()] && root.0 == receipt.root)));
+        if c == &committee && to == std::slice::from_ref(&recipient) && root.0 == receipt.root)));
     assert!(requests.iter().any(|r| matches!(r,
         Request::Thread { committee: Some(c), thread, mark_seen: false, .. }
         if c == &committee && thread.0 == receipt.root)));

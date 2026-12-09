@@ -142,11 +142,13 @@ something to you that you have not read: an accent dot at its corner),
   message starts it (the daemon's `ensure_secretary`, as you), shows
   *Starting…* until its session is seated, then sends. Paused or ended,
   that message brings it back; stopped on purpose, the page says so and
-  offers *Restore*; a seat that is someone else's, or on another Mac, has
+  offers *Resume*; a seat that is someone else's, or on another Mac, has
   no composer.
 - **A session**: its name, title, committee, runtime · model · effort,
-  directory and branch, status, and *Pause* / *Resume*, *Stop* (never
-  forced) or *Restore* as they apply. Below, the reading column shows the
+  directory and branch, status, and *Stop* (it leaves a checkpoint first)
+  or *Resume* (a paused session at its checkpoint, a stopped one restored)
+  as they apply; *Force Stop*, which does not wait for a checkpoint, is
+  only in the session's ⋯ and right-click menus. Below, the reading column shows the
   conversation from its transcript: what was typed in a bubble, the agent's
   replies as Markdown (below), each tool call one row (an icon by kind,
   the command or path, how it went) that opens to its output or diff in a
@@ -254,7 +256,7 @@ streamed in Terminal.
 
 In the app: reading and answering what waits on you, approvals, each
 committee's sessions and their conversations, a note to a session's
-senator, attaching to hosted sessions (pause, resume, stop, restore), the
+senator, attaching to hosted sessions (stop, force stop, resume), the
 Speaker's desk, your profile and the Senates you sit in.
 In the CLI and the agents: `spawn`, `join`/`leave`, `setup` (install, the
 daemon service), aliases and seats, secretaries, `prune`, and
@@ -349,11 +351,12 @@ lacks either language.
 | `sessions` | on connect, on the `sessions` line (at most every 300 ms), after a stop, pause or restore, on lagged |
 | `timeline` (tail, before) / `timeline_watch` | a session's page: its latest page, older pages on scroll-up, and a watch while it is open (a `reset` reads the tail again) |
 | `say {kind: note, to: [senator]}` (as the person) | a session page's composer |
-| `pause` (as the person) | a session's *Pause* |
+| `pause` (as the person) | a session's *Stop* (a checkpoint first) |
 | `thread {mark_seen: true}` | opening a thread |
 | `answer` / `take` / `task archived` (as the person) | Reply, Take, Close |
 | `approve` | the approval buttons and notification actions |
-| `stop` / `restore` / `resume` (as the person, never forced) | a session's page and its sidebar menu |
+| `stop` (as the person, never forced: a terminal someone is typing in is spared) | a session's *Force Stop*, in its ⋯ and right-click menus |
+| `resume` / `restore` (as the person) | a session's *Resume*: `resume` when it is paused, `restore` when it is stopped or ended |
 | `approve_session` (as the person; the daemon checks the app is outside every agent's process tree) | a hosted terminal's permission prompt: its session's page, Approvals |
 
 ## Logs, crashes, performance

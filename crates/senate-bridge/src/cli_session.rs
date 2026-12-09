@@ -136,7 +136,7 @@ pub(super) enum SessionCmd {
     /// session stays in `senate session history`, `session show` and
     /// search whenever it has a transcript; it is no longer listed, attached to or
     /// restored as it stands (`senate senator seat <id> --committee <c>`,
-    /// then `senate session restore <id>`, brings one back). It never
+    /// then `senate session resume <id>`, brings one back). It never
     /// stops a running session, touches a running terminal or removes a
     /// committee.
     ///
@@ -225,30 +225,50 @@ pub(super) enum SessionCmd {
         #[arg(long)]
         all: bool,
     },
-    /// End hosted sessions' terminals (`senate session restore` reopens one).
+    /// Stop hosted sessions, to resume them later where they were.
     ///
-    /// Each TUI is asked to end, then killed. A session someone typed into
-    /// in the last 5 minutes is skipped unless --force.
+    /// A graceful stop asks each session to leave a short checkpoint
+    /// (unless `auto_checkpoint = false` in senate.toml) and waits up to
+    /// 30 s for it (--timeout changes that). When it leaves none, Senate
+    /// records its own zero-token snapshot: branch, commit, last commit
+    /// subject, `.senate/` notes if present.
+    /// Then the terminal is asked to end, then killed, and `senate session
+    /// resume` brings it back in the same conversation. A session someone
+    /// typed into in the last 5 minutes is skipped unless --force.
+    ///
+    /// --force stops at once, without waiting for a checkpoint (the snapshot
+    /// is still taken).
     #[command(after_help = "Examples:
-  senate session stop reviewer       Stop one, by alias or committee::alias
-  senate session stop --idle         Stop each one nobody is attached to
-  senate session stop --all --force  Stop all, even if typed into lately")]
+  senate session stop reviewer           Stop one, by alias or committee::alias
+  senate session stop --committee refund-v2
+  senate session stop --idle             Stop each one nobody is attached to
+  senate session stop --all --dry-run    Show what would be stopped
+  senate session stop reviewer --force   Stop now, without waiting")]
     Stop {
         /// Sessions by name, alias or role (chair, committee::chair, secretary, speaker).
-        #[arg(required_unless_present_any = ["idle", "all"], add = ArgValueCandidates::new(completion::sessions))]
+        #[arg(required_unless_present_any = ["idle", "all", "committee"], add = ArgValueCandidates::new(completion::sessions))]
         names: Vec<String>,
         /// Every running session nobody is attached to.
-        #[arg(long, conflicts_with_all = ["names", "all"])]
+        #[arg(long, conflicts_with_all = ["names", "all", "committee"])]
         idle: bool,
         /// Every running session.
-        #[arg(long, conflicts_with = "names")]
+        #[arg(long, conflicts_with_all = ["names", "committee"])]
         all: bool,
-        #[arg(long, help = cli_help::locale().pick("移除干净且已合并的托管工作树（--force 可丢弃修改）。", "Remove a clean, merged managed worktree (--force discards changes)."))]
+        /// Every running session on this committee.
+        #[arg(long, conflicts_with = "names", add = ArgValueCandidates::new(completion::committees))]
+        committee: Option<CommitteeId>,
+        #[arg(long, help = cli_help::locale().pick("停止并移除干净且已合并的托管工作树，不等待检查点（--force 可丢弃修改）。", "Stop without waiting for a checkpoint and remove a clean, merged managed worktree (--force discards changes)."))]
         cleanup_worktree: bool,
-        /// Stop even a session typed into in the last 5 minutes, or with a
-        /// viewer attending it.
-        #[arg(long)]
+        /// Stop now, without waiting for a checkpoint, even a session typed
+        /// into in the last 5 minutes or with a viewer attending it.
+        #[arg(short, long)]
         force: bool,
+        /// List what would be stopped, and stop nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for each session's checkpoint (default 30).
+        #[arg(long, value_name = "SECS", conflicts_with = "force")]
+        timeout: Option<u64>,
     },
     /// Make the terminal a hosted session is attached in ring and flash its
     /// title, to find the panel that holds it.
@@ -293,21 +313,8 @@ pub(super) enum SessionCmd {
         #[arg(long)]
         deny: bool,
     },
-    /// Pause hosted sessions, to resume them later where they were.
-    ///
-    /// Each is sent a Senate note asking it to finish its current step and
-    /// write a checkpoint. The pause waits up to 90 s for the checkpoint
-    /// (--timeout changes that), or until the session has been quiet for
-    /// 10 s after writing it. Then its terminal is stopped as `session
-    /// stop` stops one, and it is recorded paused: its presence shows
-    /// paused, and what is sent to it waits. A session someone typed into
-    /// in the last 5 minutes is skipped unless --force. With no name and
-    /// no --all or --committee, choose one from a list (in a terminal).
-    #[command(after_help = "Examples:
-  senate session pause reviewer          Pause one, by alias or committee::alias
-  senate session pause --committee refund-v2
-  senate session pause --all --dry-run   Show what would be paused
-  senate session pause --all --timeout 30")]
+    /// Former name of the graceful `session stop`; kept for scripts.
+    #[command(hide = true)]
     Pause {
         #[command(flatten)]
         which: PauseSelection,
@@ -318,7 +325,7 @@ pub(super) enum SessionCmd {
         /// List what would be paused, and pause nothing.
         #[arg(long)]
         dry_run: bool,
-        /// Seconds to wait for each session's checkpoint (default 90).
+        /// Seconds to wait for each session's checkpoint (default 30).
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
     },
@@ -337,14 +344,16 @@ pub(super) enum SessionCmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Resume paused hosted sessions in the same conversation.
+    /// Resume stopped hosted sessions in the same conversation.
     ///
-    /// Each session recorded paused is restored as `session restore` does,
-    /// then sent a note pointing at its last checkpoint. A session stopped
-    /// on purpose is not paused, and is not resumed. With no name and no
-    /// --all or --committee, choose one from a list (in a terminal).
+    /// Each is reopened in a detached Senate-owned terminal, then sent a
+    /// note pointing at its last checkpoint. By name, any stopped session
+    /// is resumed, however it stopped; --all and --committee resume only
+    /// those a graceful stop left. With no name and no --all or
+    /// --committee, choose one from a list (in a terminal).
     #[command(after_help = "Examples:
   senate session resume reviewer
+  senate session resume reviewer --attach
   senate session resume --all")]
     Resume {
         #[command(flatten)]
@@ -352,12 +361,14 @@ pub(super) enum SessionCmd {
         /// List what would be resumed, and resume nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Attach to the resumed terminal once it is ready (one session;
+        /// requires a TTY).
+        #[arg(short = 'a', long, conflicts_with = "dry_run")]
+        attach: bool,
     },
-    /// Resume a stopped hosted senator in the background.
-    ///
-    /// The recorded session reopens in a detached Senate-owned terminal. A
-    /// hosted Claude session with no saved conversation opens with its
-    /// original ID.
+    /// Former name of `session resume` for a stopped session; kept for
+    /// scripts.
+    #[command(hide = true)]
     Restore {
         /// Name, alias or role (chair, committee::chair, secretary, speaker).
         #[arg(add = ArgValueCandidates::new(completion::sessions))]
@@ -406,7 +417,7 @@ pub(super) enum SessionCmd {
     Prune,
 }
 
-/// Which sessions `session pause` and `resume` are for.
+/// Which sessions graceful `session stop` and `resume` are for.
 #[derive(Args)]
 pub(super) struct PauseSelection {
     /// Sessions by name, alias or role (chair, committee::chair, secretary, speaker).
@@ -586,14 +597,15 @@ fn session_senator(paths: &Paths, written: &str) -> anyhow::Result<AliasName> {
     pick_alias(written.parse()?)
 }
 
-/// `senate session stop`: stops each chosen session as the daemon's `Stop`
-/// does, one after another, and says what it left and why. Fails when
-/// any stop failed.
+/// `senate session stop --force` (or `--cleanup-worktree`): stops each
+/// chosen session at once as the daemon's `Stop` does, one after another,
+/// and says what it left and why. Fails when any stop failed.
 async fn stop_sessions(
     paths: &Paths,
     selector: &crate::sessions::StopSelector,
     cleanup_worktree: bool,
     force: bool,
+    dry_run: bool,
     locale: Locale,
 ) -> anyhow::Result<()> {
     let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
@@ -615,6 +627,18 @@ async fn stop_sessions(
                 ),
             )
         );
+    }
+    if dry_run {
+        for row in &stop {
+            println!(
+                "{}",
+                locale.pick(
+                    format!("将停止 {}", row.label()),
+                    format!("would stop {}", row.label())
+                )
+            );
+        }
+        return Ok(());
     }
     let session = ipc::caller_selector(&paths.socket()).await?;
     let mut failed = 0;
@@ -675,13 +699,14 @@ async fn stop_sessions(
     Ok(())
 }
 
-/// What `session pause` (or, `paused`, `resume`) is for: the names given,
+/// What a graceful `session stop` (or, `resume`, `session resume`) is for:
+/// the names given,
 /// each resolved as `attach` resolves one (an alias several agents have is
 /// the person's to pick), a committee, or all; with none, the session the
 /// person picks from the eligible ones. `None` when the person cancels.
 fn pause_selector(
     which: PauseSelection,
-    paused: bool,
+    resume: bool,
 ) -> anyhow::Result<Option<crate::sessions::StopSelector>> {
     use crate::sessions::StopSelector;
     if which.all {
@@ -698,16 +723,16 @@ fn pause_selector(
         let eligible: Vec<crate::ipc::SessionRow> = reply
             .rows
             .into_iter()
-            .filter(|r| if paused { r.paused } else { r.is_running() })
+            .filter(|r| r.is_running() != resume)
             .collect();
         let locale = cli_locale();
         anyhow::ensure!(
             !eligible.is_empty(),
             "{}",
-            if paused {
+            if resume {
                 locale.pick(
-                    "没有暂停的托管会话；`senate session list` 列出它们。",
-                    "no hosted session is paused; `senate session list` lists them",
+                    "没有已停止的托管会话；`senate session list --all` 列出它们。",
+                    "no hosted session is stopped; `senate session list --all` lists them",
                 )
             } else {
                 locale.pick(
@@ -716,17 +741,17 @@ fn pause_selector(
                 )
             }
         );
-        let command = if paused {
+        let command = if resume {
             "senate session resume"
         } else {
-            "senate session pause"
+            "senate session stop"
         };
         require_picker_terminal(command, &eligible, true)?;
         let locale = cli_locale();
-        let prompt = if paused {
+        let prompt = if resume {
             locale.pick("要恢复哪个会话？", "Resume which session?")
         } else {
-            locale.pick("要暂停哪个会话？", "Pause which session?")
+            locale.pick("要停止哪个会话？", "Stop which session?")
         };
         return Ok(rt
             .block_on(crate::host::pick_in(
@@ -744,15 +769,16 @@ fn pause_selector(
     Ok(Some(StopSelector::Named(names)))
 }
 
-/// How long one pause may take the daemon: its checkpoint wait, the stop,
-/// and room for the notes.
+/// How long one graceful stop may take the daemon: its checkpoint wait,
+/// the snapshot, the stop, and room for the notes.
 fn pause_request_timeout(timeout: Option<u64>) -> Duration {
     Duration::from_secs(timeout.unwrap_or(crate::ipc::PAUSE_TIMEOUT_SECS) + 60)
 }
 
-/// `senate session pause`: pauses each chosen session, all at once, and
-/// says what it left and why. Fails when any pause failed, or a session
-/// named was skipped.
+/// The graceful `senate session stop` (and the hidden `pause`): stops each
+/// chosen session after its checkpoint, all at once, recorded so that
+/// `resume` brings it back, and says what it left and why. Fails when any
+/// stop failed, or a session named was skipped.
 async fn pause_sessions(
     paths: &Paths,
     selector: &crate::sessions::StopSelector,
@@ -770,12 +796,12 @@ async fn pause_sessions(
             "{}",
             locale.pick(
                 format!(
-                    "跳过 {}：{} 秒前有人在它的终端输入（加 --force 也暂停）",
+                    "跳过 {}：{} 秒前有人在它的终端输入（加 --force 立即停止）",
                     row.label(),
                     ago
                 ),
                 format!(
-                    "skipped {}: someone typed into it {ago}s ago (--force pauses it too)",
+                    "skipped {}: someone typed into it {ago}s ago (--force stops it at once)",
                     row.label()
                 ),
             )
@@ -784,7 +810,7 @@ async fn pause_sessions(
     if stop.is_empty() && kept.is_empty() {
         println!(
             "{}",
-            locale.pick("没有要暂停的会话。", "No session to pause.")
+            locale.pick("没有要停止的会话。", "No session to stop.")
         );
     }
     if dry_run {
@@ -792,8 +818,8 @@ async fn pause_sessions(
             println!(
                 "{}",
                 locale.pick(
-                    format!("将暂停 {}", row.label()),
-                    format!("would pause {}", row.label())
+                    format!("将停止 {}", row.label()),
+                    format!("would stop {}", row.label())
                 )
             );
         }
@@ -817,25 +843,7 @@ async fn pause_sessions(
     let mut failed = 0;
     for (row, result) in futures::future::join_all(pauses).await {
         match result {
-            Ok(reply) => println!(
-                "{}",
-                match (reply.checkpoint, locale) {
-                    (Some(seq), Locale::Zh) =>
-                        format!("已暂停 {}（检查点 seq {seq}）", row.label()),
-                    (Some(seq), Locale::En) =>
-                        format!("paused {} (checkpoint seq {seq})", row.label()),
-                    (None, Locale::Zh) => format!(
-                        "已暂停 {}（{} 秒内没有新的检查点）",
-                        row.label(),
-                        reply.waited_secs
-                    ),
-                    (None, Locale::En) => format!(
-                        "paused {} (no new checkpoint in {}s)",
-                        row.label(),
-                        reply.waited_secs
-                    ),
-                }
-            ),
+            Ok(reply) => println!("{}", render_graceful_stop(&row.label(), &reply, locale)),
             Err(error) => {
                 failed += 1;
                 eprintln!("{}: {error}", row.label());
@@ -845,8 +853,20 @@ async fn pause_sessions(
     if matches!(selector, crate::sessions::StopSelector::Named(_)) {
         failed += kept.len();
     }
-    anyhow::ensure!(failed == 0, "{failed} session(s) could not be paused");
+    anyhow::ensure!(failed == 0, "{failed} session(s) could not be stopped");
     Ok(())
+}
+
+/// One line for a graceful stop: which checkpoint stands for the session.
+fn render_graceful_stop(label: &str, reply: &crate::ipc::PauseReply, locale: Locale) -> String {
+    match (reply.checkpoint, reply.snapshot, locale) {
+        (Some(seq), false, Locale::Zh) => format!("已停止 {label}（检查点 seq {seq}）"),
+        (Some(seq), false, Locale::En) => format!("stopped {label} (checkpoint seq {seq})"),
+        (Some(seq), true, Locale::Zh) => format!("已停止 {label}（自动快照 seq {seq}）"),
+        (Some(seq), true, Locale::En) => format!("stopped {label} (snapshot seq {seq})"),
+        (None, _, Locale::Zh) => format!("已停止 {label}（没有检查点）"),
+        (None, _, Locale::En) => format!("stopped {label} (no checkpoint)"),
+    }
 }
 
 /// `senate session resume`: resumes each chosen paused session, one after
@@ -855,11 +875,31 @@ async fn resume_sessions(
     paths: &Paths,
     selector: &crate::sessions::StopSelector,
     dry_run: bool,
+    attach: bool,
     locale: Locale,
 ) -> anyhow::Result<()> {
-    let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
-    let chosen =
-        crate::sessions::select_for_resume(&reply.rows, selector).map_err(anyhow::Error::msg)?;
+    // By name: any stopped session, paused or not (the daemon says when it
+    // runs already). A sweep: only those a graceful stop left paused.
+    let chosen: Vec<(String, AliasName)> = match selector {
+        crate::sessions::StopSelector::Named(names) => names
+            .iter()
+            .map(|name| Ok((name.clone(), name.parse()?)))
+            .collect::<anyhow::Result<_>>()?,
+        _ => {
+            let reply: crate::ipc::SessionsReply = daemon_call(paths, &Request::Sessions).await?;
+            crate::sessions::select_for_resume(&reply.rows, selector)
+                .map_err(anyhow::Error::msg)?
+                .into_iter()
+                .map(|row| (row.label(), AliasName::bare(row.primary.clone())))
+                .collect()
+        }
+    };
+    anyhow::ensure!(
+        !attach || chosen.len() <= 1,
+        "{}",
+        locale.pick("--attach 只能用于一个会话。", "--attach takes one session.")
+    );
+    let mut attach_to = None;
     if chosen.is_empty() {
         println!(
             "{}",
@@ -867,20 +907,18 @@ async fn resume_sessions(
         );
     }
     let mut failed = 0;
-    for row in chosen {
+    for (label, senator) in chosen {
         if dry_run {
             println!(
                 "{}",
                 locale.pick(
-                    format!("将恢复 {}", row.label()),
-                    format!("would resume {}", row.label())
+                    format!("将恢复 {}", label.clone()),
+                    format!("would resume {}", label.clone())
                 )
             );
             continue;
         }
-        let request = Request::Resume {
-            senator: AliasName::bare(row.primary.clone()),
-        };
+        let request = Request::Resume { senator };
         let result: Result<crate::ipc::ResumeReply, _> = ipc::request(
             &paths.socket(),
             &request,
@@ -889,24 +927,34 @@ async fn resume_sessions(
         )
         .await;
         match result {
-            Ok(reply) => println!(
-                "{}",
-                match (reply.checkpoint, locale) {
-                    (Some(seq), Locale::Zh) =>
-                        format!("已恢复 {}（检查点 seq {seq}）", row.label()),
-                    (Some(seq), Locale::En) =>
-                        format!("resumed {} (checkpoint seq {seq})", row.label()),
-                    (None, Locale::Zh) => format!("已恢复 {}", row.label()),
-                    (None, Locale::En) => format!("resumed {}", row.label()),
+            Ok(reply) => {
+                println!(
+                    "{}",
+                    match (reply.checkpoint, locale) {
+                        (Some(seq), Locale::Zh) =>
+                            format!("已恢复 {}（检查点 seq {seq}）", label.clone()),
+                        (Some(seq), Locale::En) =>
+                            format!("resumed {} (checkpoint seq {seq})", label.clone()),
+                        (None, Locale::Zh) => format!("已恢复 {}", label.clone()),
+                        (None, Locale::En) => format!("resumed {}", label.clone()),
+                    }
+                );
+                if attach {
+                    attach_to = reply.session_id.map(|id| (id, label.clone()));
                 }
-            ),
+            }
             Err(error) => {
                 failed += 1;
-                eprintln!("{}: {error}", row.label());
+                eprintln!("{}: {error}", label.clone());
             }
         }
     }
     anyhow::ensure!(failed == 0, "{failed} session(s) could not be resumed");
+    if let Some((session_id, label)) = attach_to {
+        use std::io::Write as _;
+        std::io::stdout().flush()?;
+        return attach_launched(paths, session_id, &label).await;
+    }
     Ok(())
 }
 
@@ -1512,7 +1560,10 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             names,
             idle,
             all,
+            committee,
             force,
+            dry_run,
+            timeout,
         } => {
             let paths = Paths::from_env()?;
             let locale = BridgeConfig::locale_at(&paths.config());
@@ -1520,16 +1571,31 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                 crate::sessions::StopSelector::All
             } else if idle {
                 crate::sessions::StopSelector::Idle
+            } else if let Some(committee) = committee {
+                crate::sessions::StopSelector::Committee(committee)
             } else {
                 let names = resolve_session_roles(&paths, names)?;
                 crate::sessions::StopSelector::Named(names)
             };
-            runtime(false)?.block_on(stop_sessions(
-                &paths,
-                &selector,
-                cleanup_worktree,
-                force,
-                locale,
+            // At once: --force, a stop that removes the worktree (no place
+            // left to resume in), or one a coding session asks for (a chair
+            // stopping a member: the graceful stop is the person's own).
+            // The daemon still takes its zero-token snapshot.
+            let rt = runtime(false)?;
+            let from_session = rt.block_on(ipc::caller_selector(&paths.socket()))?
+                != ipc::SessionSelector::default();
+            if force || cleanup_worktree || from_session {
+                return rt.block_on(stop_sessions(
+                    &paths,
+                    &selector,
+                    cleanup_worktree,
+                    force,
+                    dry_run,
+                    locale,
+                ));
+            }
+            rt.block_on(pause_sessions(
+                &paths, &selector, false, dry_run, timeout, locale,
             ))
         }
         SessionCmd::Pause {
@@ -1631,13 +1697,20 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             }
             Ok(())
         }
-        SessionCmd::Resume { which, dry_run } => {
+        SessionCmd::Resume {
+            which,
+            dry_run,
+            attach,
+        } => {
+            if attach {
+                require_attach_terminal()?;
+            }
             let paths = Paths::from_env()?;
             let locale = BridgeConfig::locale_at(&paths.config());
             let Some(selector) = pause_selector(which, true)? else {
                 return Ok(());
             };
-            runtime(false)?.block_on(resume_sessions(&paths, &selector, dry_run, locale))
+            runtime(false)?.block_on(resume_sessions(&paths, &selector, dry_run, attach, locale))
         }
         SessionCmd::Restore {
             senator,
