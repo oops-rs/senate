@@ -572,7 +572,7 @@ async fn stop_tool_enforces_authority_and_records_the_actor() {
         .await
         .unwrap();
     use tokio::io::AsyncReadExt as _;
-    assert_eq!(viewer.read_u8().await.unwrap(), 3);
+    assert_eq!(viewer.read_u8().await.unwrap(), 4);
     viewer.write_all(b"\x01\0\x18\0\x50").await.unwrap();
     viewer.write_all(b"\x02\x00\x01x").await.unwrap();
     let viewer_record = || -> Option<Value> {
