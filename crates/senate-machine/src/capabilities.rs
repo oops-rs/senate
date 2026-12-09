@@ -290,9 +290,9 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         name: "take",
         tool: "take",
         roles: ALL_ROLES,
-        trigger_en: "claim an open thread you are handling -> take",
-        trigger_zh: "认领你正在处理的开放 thread -> take",
-        mode: CapabilityMode::Silent,
+        trigger_en: "person-only thread takeover: they run `senate thread take`; to hand off, use escalate -> take",
+        trigger_zh: "接管 thread 仅限本人：由其运行 `senate thread take`；agent 交接请用 escalate -> take",
+        mode: CapabilityMode::OfferOnFriction,
         guide_topic: None,
         card_highlight: false,
     },
@@ -330,9 +330,9 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         name: "secretary",
         tool: "secretary",
         roles: ALL_ROLES,
-        trigger_en: "delegate away-coverage to a peer secretary -> secretary",
-        trigger_zh: "为离线期间指派代理 secretary -> secretary",
-        mode: CapabilityMode::OfferOnFriction,
+        trigger_en: "list who covers for you while away (the person manages them with `senate desk secretary`) -> secretary(action=\"list\")",
+        trigger_zh: "查看离线时代你答复的 secretary（由本人用 `senate desk secretary` 管理）-> secretary(action=\"list\")",
+        mode: CapabilityMode::Silent,
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
@@ -346,7 +346,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         guide_topic: Some("secretary"),
         card_highlight: false,
     },
-    // --- Joint mandates & Conferences (per-action modes) ---
+    // --- Joint mandates (per-action modes) & Conferences (one entry; actions in the guide) ---
     CapabilityEntry {
         name: "joint(list)",
         tool: "joint",
@@ -368,7 +368,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         card_highlight: true,
     },
     CapabilityEntry {
-        name: "conference(convene)",
+        name: "conference",
         tool: "conference",
         roles: ALL_ROLES,
         trigger_en: "multi-committee design review or sign-off needed -> conference(action=\"convene\")",
@@ -376,66 +376,6 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         mode: CapabilityMode::OfferOnFriction,
         guide_topic: Some("conferences"),
         card_highlight: true,
-    },
-    CapabilityEntry {
-        name: "conference(rsvp)",
-        tool: "conference",
-        roles: ALL_ROLES,
-        trigger_en: "respond to a conference invite (attend/delegate) -> conference(action=\"rsvp\")",
-        trigger_zh: "响应会议邀请（出席或委派）-> conference(action=\"rsvp\")",
-        mode: CapabilityMode::Silent,
-        guide_topic: Some("conferences"),
-        card_highlight: false,
-    },
-    CapabilityEntry {
-        name: "conference(signoff)",
-        tool: "conference",
-        roles: ALL_ROLES,
-        trigger_en: "record seat sign-off (approve/concern/abstain) -> conference(action=\"signoff\")",
-        trigger_zh: "记录席位签署意见（同意/保留/弃权）-> conference(action=\"signoff\")",
-        mode: CapabilityMode::Silent,
-        guide_topic: Some("conferences"),
-        card_highlight: false,
-    },
-    CapabilityEntry {
-        name: "conference(escalate_overdue)",
-        tool: "conference",
-        roles: ALL_ROLES,
-        trigger_en: "remind seats that missed conference sign-off SLA -> conference(action=\"escalate_overdue\")",
-        trigger_zh: "提醒逾期未签署的会议席位 -> conference(action=\"escalate_overdue\")",
-        mode: CapabilityMode::Silent,
-        guide_topic: Some("conferences"),
-        card_highlight: false,
-    },
-    CapabilityEntry {
-        name: "conference(post)",
-        tool: "conference",
-        roles: ALL_ROLES,
-        trigger_en: "post in an active conference room -> conference(action=\"post\")",
-        trigger_zh: "在活跃会议室发言 -> conference(action=\"post\")",
-        mode: CapabilityMode::Silent,
-        guide_topic: Some("conferences"),
-        card_highlight: false,
-    },
-    CapabilityEntry {
-        name: "conference(read)",
-        tool: "conference",
-        roles: ALL_ROLES,
-        trigger_en: "read conference room state, sign-offs, and messages -> conference(action=\"read\")",
-        trigger_zh: "读取会议室状态、签署表与记录 -> conference(action=\"read\")",
-        mode: CapabilityMode::Silent,
-        guide_topic: Some("conferences"),
-        card_highlight: false,
-    },
-    CapabilityEntry {
-        name: "conference(adjourn)",
-        tool: "conference",
-        roles: ALL_ROLES,
-        trigger_en: "close a conference and publish its report/decision -> conference(action=\"adjourn\")",
-        trigger_zh: "结束会议并发布纪要或决策 -> conference(action=\"adjourn\")",
-        mode: CapabilityMode::OfferOnFriction,
-        guide_topic: Some("conferences"),
-        card_highlight: false,
     },
     // --- Chair capabilities (per-action) ---
     CapabilityEntry {
@@ -685,6 +625,8 @@ Conference rooms (`conf-<ulid>`) let multiple committees align and record formal
 3. **Discuss**: Use `conference(action=\"post\")` and `conference(action=\"read\")`.
 4. **Sign-off**: Record each seat's position with `conference(action=\"signoff\")` (`stance: \"approve\"`, `\"concern\"` with `note`, or `\"abstain\"`). The convener can nudge overdue seats once with `conference(action=\"escalate_overdue\")`.
 5. **Adjourn**: `conference(action=\"adjourn\")` publishes the structured report (and optional `record_decision`) back to the origin committee and linked threads.
+
+Convening and adjourning are human-gated: offer them, do not start them unasked. When invited, `rsvp`, `post`, `read` and `signoff` directly.
 ",
     },
     GuideEntry {
@@ -703,19 +645,25 @@ Conference rooms (`conf-<ulid>`) let multiple committees align and record formal
     GuideEntry {
         topic: "automation",
         title: "Interactive Scratch Terminals",
-        description: "How to drive REPLs, debuggers, installers, and TUIs using `senate terminal open` and the `terminal` MCP tool.",
+        description: "How to drive REPLs, debuggers, installers, and TUIs with `senate terminal` and the `terminal` MCP tool, and script the `senate` CLI (exit codes, `--json`).",
         roles: ALL_ROLES,
         markdown: "\
-# Interactive Scratch Terminals
+# Interactive Scratch Terminals & Scripting
 
 1. Open a scratch terminal from your own shell tool so it inherits your exact environment and sandbox:
    `senate terminal open -- <command>` (optional flags before `--`: `--rows`, `--cols`, `--cwd`).
-2. Drive it with `mcp__senate__terminal` using the returned `id`:
+2. Drive it with `mcp__senate__terminal` using the full `id` it printed:
    - `screen`: read rendered screen (`scrollback` optional).
    - `type` / `key`: send text or key sequences (`enter`, `ctrl-c`, `tab`, etc.); both wait for settle and return the updated screen.
    - `wait`: wait for `text`, `still_ms`, or any screen change instead of polling.
    - `resize` / `list` / `close`: manage up to 4 concurrent terminals; close when finished.
-3. Committee chairs may pass `session: \"<alias>\"` with `action: \"screen\"` to inspect a stuck hosted member read-only.
+3. The same actions exist in the shell as `senate terminal screen|type|key|wait|resize|close <id>`, where `<id>` may be the last 4+ characters of the id. `senate terminal wait <id> --exit` waits for the program to end and exits with its status (its code, or 128 + signal); `--exit-status` does that only if it has ended when the wait ends.
+4. Committee chairs may pass `session: \"<alias>\"` with `action: \"screen\"` to inspect a stuck hosted member read-only.
+5. Programs may report their state with `OSC 7501`: `ESC ] 7501 ; <idle|working|done|blocked|error> [; kind=<permission|question|auth|…>] [; message=<text>] BEL`. The host consumes it (the viewer never sees it) and trusts it over screen heuristics.
+
+## Scripting the `senate` CLI
+- Exit codes: `0` success, `1` failure, `2` usage error, `3` not found or ambiguous, `4` daemon unreachable, `5` refused at an authorization boundary (person/chair only, or a declined confirmation).
+- Machine-readable output: `senate session list --json`, `senate session history --json` (with `--committee`, `--search`), `senate session show <session> --json`, `senate session profiles --json`.
 ",
     },
     GuideEntry {
@@ -1046,6 +994,65 @@ mod tests {
                 CapabilityMode::OfferOnFriction,
                 "{tool} must be OfferOnFriction"
             );
+        }
+    }
+
+    #[test]
+    fn conference_is_one_entry_and_guide_keeps_every_action() {
+        let entries: Vec<_> = CAPABILITIES
+            .iter()
+            .filter(|c| c.tool == "conference")
+            .collect();
+        assert_eq!(entries.len(), 1, "conference must be one whoami entry");
+        let guide = find_guide("conferences").unwrap().markdown;
+        for action in [
+            "convene",
+            "rsvp",
+            "signoff",
+            "escalate_overdue",
+            "post",
+            "read",
+            "adjourn",
+        ] {
+            assert!(
+                guide.contains(&format!("conference(action=\"{action}\")")),
+                "conferences guide lost `{action}`"
+            );
+        }
+    }
+
+    #[test]
+    fn take_and_secretary_describe_what_the_tools_do() {
+        let take = CAPABILITIES.iter().find(|c| c.name == "take").unwrap();
+        assert!(take.trigger_en.contains("senate thread take"), "{take:?}");
+        assert!(!take.trigger_en.contains("claim"), "{take:?}");
+        assert_eq!(take.mode, CapabilityMode::OfferOnFriction);
+
+        let secretary = CAPABILITIES.iter().find(|c| c.name == "secretary").unwrap();
+        assert!(
+            secretary.trigger_en.contains("action=\"list\""),
+            "{secretary:?}"
+        );
+        assert!(
+            secretary.trigger_en.contains("senate desk secretary"),
+            "{secretary:?}"
+        );
+    }
+
+    #[test]
+    fn automation_guide_documents_cli_contract() {
+        let guide = find_guide("automation").unwrap().markdown;
+        for needle in [
+            "`5` refused",
+            "senate session list --json",
+            "senate session history --json",
+            "senate session show <session> --json",
+            "senate session profiles --json",
+            "last 4+ characters",
+            "--exit-status",
+            "OSC 7501",
+        ] {
+            assert!(guide.contains(needle), "automation guide lacks {needle}");
         }
     }
 

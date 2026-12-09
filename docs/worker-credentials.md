@@ -58,7 +58,7 @@ If the caller names a committee, submit `committee`. For a question with
 no committee, send `"desk_intake": true` and omit `committee`. Senate puts
 it in the grant's configured inbox and marks it internally for the
 Speaker's desk. The inbox grants no direct-submission rights by itself.
-The desk can answer in place or use `speaker_route` with `target_committee`
+The desk can answer in place or use `speaker(action="route")` with `target_committee`
 to send it to an agent in another committee of this Senate. The final answer
 is relayed into the original inbox thread.
 
