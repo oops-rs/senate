@@ -91,28 +91,26 @@ struct InboxView: View {
         let active = selectedCommittee != nil || store.agentFilter != nil
         return Menu {
             if committees.count > 1 || selectedCommittee != nil {
-                Section(L("inbox.filter.committee")) {
-                    Picker(L("inbox.filter.committee"), selection: $store.inboxCommittee) {
-                        Text(verbatim: L("inbox.filter.all_committees")).tag(String?.none)
-                        ForEach(committees, id: \.self) { name in
-                            Text(verbatim: name).tag(Optional(name))
-                        }
+                // An inline picker is its own titled section in a menu: no
+                // Section around it, or its title shows twice.
+                Picker(L("inbox.filter.committee"), selection: $store.inboxCommittee) {
+                    Text(verbatim: L("inbox.filter.all_committees")).tag(String?.none)
+                    ForEach(committees, id: \.self) { name in
+                        Text(verbatim: name).tag(Optional(name))
                     }
-                    .pickerStyle(.inline)
                 }
+                .pickerStyle(.inline)
             }
             if agents.count > 1 {
-                Section(L("inbox.agent")) {
-                    Picker(L("inbox.agent"), selection: $store.agentFilter) {
-                        Text(verbatim: L("inbox.all_agents")).tag(String?.none)
-                        ForEach(agents) { agent in
-                            Text(verbatim: agent.pending > 0 ? "\(agent.displayName) (\(agent.pending))" : agent.displayName)
-                                .help(agent.path)
-                                .tag(Optional(agent.path))
-                        }
+                Picker(L("inbox.agent"), selection: $store.agentFilter) {
+                    Text(verbatim: L("inbox.all_agents")).tag(String?.none)
+                    ForEach(agents) { agent in
+                        Text(verbatim: agent.pending > 0 ? "\(agent.displayName) (\(agent.pending))" : agent.displayName)
+                            .help(agent.path)
+                            .tag(Optional(agent.path))
                     }
-                    .pickerStyle(.inline)
                 }
+                .pickerStyle(.inline)
             }
             if active {
                 Divider()
@@ -146,7 +144,7 @@ private struct InboxList: View {
                     VStack(spacing: 0) {
                         row(item.payload, busy: busy)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 10)
                         Divider()
                     }
                 }
@@ -156,6 +154,8 @@ private struct InboxList: View {
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity)
         }
+        // A list: the native scroller (no turn scrubber here).
+        .scrollIndicators(.automatic)
         .scrollPosition($position, anchor: .top)
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.contentOffset.y + geometry.contentInsets.top <= 1

@@ -88,6 +88,8 @@ private struct SessionPageContent: View {
     @State private var dragFraction: Double?
     @State private var terminalActivated = false
     @State private var terminalController = EmbeddedTerminalController()
+    /// The page's width: the prompt above the input card takes its margins.
+    @State private var contentWidth: CGFloat = 0
 
     /// The session has a terminal to show: hosted, and running.
     private var terminalAvailable: Bool { session.hosted?.running == true }
@@ -198,13 +200,15 @@ private struct SessionPageContent: View {
                 .accessibilityHidden(true)
             }
             if let hosted = session.hosted, hosted.promptSince != nil {
+                // Edge to edge and curve for curve with the input card below.
                 PromptBlock(store: store, session: hosted, tinted: true)
-                    .frame(maxWidth: Theme.composerWidth - 2 * Theme.Space.s)
-                    .padding(.horizontal, Theme.Space.l)
-                    .padding(.bottom, Theme.Space.xs)
+                    .frame(maxWidth: UnifiedBottomBar.maxWidth)
+                    .padding(.horizontal, UnifiedBottomBar.margin(width: contentWidth))
+                    .padding(.bottom, Theme.Space.s)
                     .frame(maxWidth: .infinity)
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
     }
 
     /// Start the terminal the first time a mode shows it (it then stays

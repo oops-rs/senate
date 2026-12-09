@@ -44,22 +44,24 @@ enum InspectorTab: String, CaseIterable, Identifiable {
     }
 }
 
-private struct InspectorTabBar: View {
+struct InspectorTabBar: View {
     @Binding var tab: InspectorTab
     let waiting: Int
 
     var body: some View {
-        let count = waiting > 99 ? "99+" : String(waiting)
+        // Both tabs are icons, as Xcode's inspector tabs are; how many wait
+        // is said to VoiceOver and in the tooltip, never drawn as text.
+        let needs = InspectorTabBar.needsYouLabel(waiting: waiting)
         let picker = Picker(L("inspector.title"), selection: $tab) {
             Label(InspectorTab.context.title, systemImage: "info.circle")
                 .labelStyle(.iconOnly)
+                .help(InspectorTab.context.title)
                 .tag(InspectorTab.context)
-            Label(
-                waiting > 0 ? count : "",
-                systemImage: "hand.raised"
-            )
-            .accessibilityLabel(waiting > 0 ? "\(InspectorTab.needsYou.title) \(count)" : InspectorTab.needsYou.title)
-            .tag(InspectorTab.needsYou)
+            Label(InspectorTab.needsYou.title, systemImage: "hand.raised")
+                .labelStyle(.iconOnly)
+                .accessibilityLabel(needs)
+                .help(needs)
+                .tag(InspectorTab.needsYou)
         }
         Group {
             #if compiler(>=6.4)
@@ -80,6 +82,13 @@ private struct InspectorTabBar: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
+    }
+
+    /// `Needs You`, with how many wait when any do: `Needs You (12)`.
+    static func needsYouLabel(waiting: Int) -> String {
+        guard waiting > 0 else { return InspectorTab.needsYou.title }
+        let count = waiting > 99 ? "99+" : String(waiting)
+        return "\(InspectorTab.needsYou.title) (\(count))"
     }
 
     @ViewBuilder
@@ -378,19 +387,23 @@ private struct ThreadFacts: View {
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
-                HStack(spacing: Theme.Space.xs) {
-                    if awaiting {
-                        Chip(text: L("thread.pending_acceptance"), tone: .attention)
+                // How it stands, in plain secondary text: no pills.
+                let standing = [phase, row?.stateLabel, row?.kindLabel]
+                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                if awaiting || !standing.isEmpty {
+                    HStack(spacing: 4) {
+                        if awaiting {
+                            Text(verbatim: L("thread.pending_acceptance"))
+                                .foregroundStyle(Theme.attention)
+                                .fontWeight(.medium)
+                            if !standing.isEmpty { Text(verbatim: "·").accessibilityHidden(true) }
+                        }
+                        Text(verbatim: standing)
+                            .foregroundStyle(row?.forPerson == true ? Theme.attention : Theme.onSurfaceVariant)
                     }
-                    if let phase {
-                        Chip(text: phase)
-                    }
-                    if let state = row?.stateLabel, !state.isEmpty {
-                        Chip(text: state, tone: row?.forPerson == true ? .attention : .neutral)
-                    }
-                    if let kind = row?.kindLabel, !kind.isEmpty {
-                        Chip(text: kind)
-                    }
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .lineLimit(1)
                 }
             }
             .padding(.horizontal, Theme.Space.xs)
@@ -712,58 +725,92 @@ private struct MemberRow: View {
 
 /// Everything waiting on the person: what holds an agent at a permission
 /// first (answered here), then what is put to them (opened where it is
-/// answered).
+/// answered). On a committee, a thread in it or a session, only what waits
+/// there, with `Show all (N)` for the rest; on a global page, everything.
 private struct InspectorNeedsYou: View {
     @Bindable var store: CoreStore
+    @State private var showAll = false
 
     var body: some View {
-        let permissions = store.permissionsWaiting
-        let others = store.waitingByCommittee.flatMap(\.items)
-        if !store.state.online {
-            InspectorEmpty(symbol: "wifi.slash", text: L("a11y.offline"))
-        } else if permissions.isEmpty && others.isEmpty {
-            InspectorEmpty(
-                symbol: "checkmark.circle",
-                text: L("inspector.all_clear"),
-                detail: L("inspector.all_clear_detail")
-            )
-        } else {
-            if !permissions.isEmpty {
-                InspectorGroup(title: L("inspector.permissions"), count: permissions.count, showsDivider: false) {
-                    ForEach(permissions) { item in
-                        if item.id != permissions.first?.id { Divider() }
-                        Group {
-                            switch item.kind {
-                            case let .prompt(session):
-                                TerminalPromptCard(store: store, session: session)
-                            case let .approval(approval):
-                                ApprovalCard(store: store, approval: approval)
-                            case .thread, .docket:
-                                EmptyView()
-                            }
-                        }
-                        .padding(.vertical, 3)
-                    }
+        let scope = NeedsYouScope.of(store.place, in: store)
+        let list = store.needsYou(showAll: showAll)
+        Group {
+            if !store.state.online {
+                InspectorEmpty(symbol: "wifi.slash", text: L("a11y.offline"))
+            } else if list.isEmpty && list.hidden == 0 {
+                InspectorEmpty(
+                    symbol: "checkmark.circle",
+                    text: L("inspector.all_clear"),
+                    detail: L("inspector.all_clear_detail")
+                )
+            } else {
+                if list.isEmpty {
+                    InspectorEmpty(
+                        symbol: "checkmark.circle",
+                        text: L("inspector.scope_clear", scope?.committee ?? L("inspector.scope_here"))
+                    )
                 }
+                groups(list)
+                footer(list, scoped: scope != nil)
             }
-            if !others.isEmpty {
-                InspectorGroup(title: L("inspector.escalations"), count: others.count, showsDivider: !permissions.isEmpty) {
-                    ForEach(others) { item in
-                        if item.id != others.first?.id { Divider() }
-                        InspectorRowButton {
-                            store.open(item)
-                        } label: {
-                            WaitingLine(item: item)
-                        }
-                    }
-                }
-            }
-            Button(L("inspector.open_inbox")) { store.select(.section(.inbox)) }
-                .buttonStyle(.plain)
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(Theme.primary)
-                .padding(.horizontal, Theme.Space.xs)
         }
+        .onChange(of: scope) { showAll = false }
+    }
+
+    @ViewBuilder private func groups(_ list: NeedsYouList) -> some View {
+        let permissions = list.permissions
+        let others = list.others
+        if !permissions.isEmpty {
+            InspectorGroup(title: L("inspector.permissions"), count: permissions.count, showsDivider: false) {
+                ForEach(permissions) { item in
+                    if item.id != permissions.first?.id { Divider() }
+                    Group {
+                        switch item.kind {
+                        case let .prompt(session):
+                            TerminalPromptCard(store: store, session: session)
+                        case let .approval(approval):
+                            ApprovalCard(store: store, approval: approval)
+                        case .thread, .docket:
+                            EmptyView()
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+        }
+        if !others.isEmpty {
+            InspectorGroup(title: L("inspector.escalations"), count: others.count, showsDivider: !permissions.isEmpty) {
+                ForEach(others) { item in
+                    if item.id != others.first?.id { Divider() }
+                    InspectorRowButton {
+                        store.open(item)
+                    } label: {
+                        WaitingLine(item: item)
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Show all (N)` while scoped with more elsewhere; `Show only here`
+    /// once expanded; then the Inbox.
+    private func footer(_ list: NeedsYouList, scoped: Bool) -> some View {
+        HStack(spacing: Theme.Space.m) {
+            if scoped && !showAll && list.hidden > 0 {
+                Button(L("inspector.show_all_waiting", Int64(list.hidden))) { showAll = true }
+                    .accessibilityIdentifier("inspector-needs-show-all")
+            } else if scoped && showAll {
+                Button(L("inspector.show_scoped")) { showAll = false }
+                    .accessibilityIdentifier("inspector-needs-show-scoped")
+            }
+            Spacer(minLength: 0)
+            Button(L("inspector.open_inbox")) { store.select(.section(.inbox)) }
+        }
+        .buttonStyle(.plain)
+        .font(Theme.Fonts.meta)
+        .foregroundStyle(Theme.primary)
+        .padding(.horizontal, Theme.Space.xs)
+        .padding(.top, 2)
     }
 }
 

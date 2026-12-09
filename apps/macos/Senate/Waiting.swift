@@ -304,3 +304,78 @@ extension CoreStore {
         return line.count > limit ? line.prefix(limit - 1) + "…" : line
     }
 }
+
+/// What the inspector's *Needs You* is scoped to: the committee (and the
+/// senator) the centre shows. A global page (Inbox, History, the
+/// Secretary) has no scope, and shows everything.
+struct NeedsYouScope: Equatable {
+    var committee: String?
+    /// The senator the shown session speaks as, as a mention.
+    var senator: String?
+    /// The shown session, whose own prompt belongs to it.
+    var sessionId: String?
+
+    /// Whether an item waits in this scope: on its committee, asked by its
+    /// senator, or at its session's prompt.
+    func contains(_ item: Waiting) -> Bool {
+        if let committee, item.committee == committee { return true }
+        if let senator, item.asker == senator { return true }
+        if let sessionId, case let .prompt(session) = item.kind, session.sessionId == sessionId { return true }
+        return false
+    }
+
+    /// The scope of a place: a session (its committee and senator), a
+    /// committee, its threads, or a thread in it. Nil elsewhere.
+    @MainActor static func of(_ place: CoreStore.Place, in store: CoreStore) -> NeedsYouScope? {
+        switch place {
+        case let .session(id):
+            guard let s = store.session(id) else { return nil }
+            return NeedsYouScope(committee: s.committee, senator: s.mention, sessionId: s.sessionId)
+        case let .committee(name), let .threads(name):
+            return name.isEmpty ? nil : NeedsYouScope(committee: name)
+        case let .thread(key):
+            guard let colon = key.lastIndex(of: ":") else { return nil }
+            let committee = String(key[..<colon])
+            return committee.isEmpty ? nil : NeedsYouScope(committee: committee)
+        case let .desk(entry):
+            return NeedsYouScope(committee: entry.committee)
+        default:
+            return nil
+        }
+    }
+}
+
+/// What *Needs You* lists: the items in scope, and how many more wait
+/// elsewhere (the `Show all (N)` footer).
+struct NeedsYouList {
+    let permissions: [Waiting]
+    let others: [Waiting]
+    /// Items left out by the scope.
+    let hidden: Int
+
+    var isEmpty: Bool { permissions.isEmpty && others.isEmpty }
+
+    init(permissions: [Waiting], others: [Waiting], scope: NeedsYouScope?, showAll: Bool) {
+        guard let scope, !showAll else {
+            self.permissions = permissions
+            self.others = others
+            self.hidden = 0
+            return
+        }
+        self.permissions = permissions.filter(scope.contains)
+        self.others = others.filter(scope.contains)
+        self.hidden = permissions.count + others.count - self.permissions.count - self.others.count
+    }
+}
+
+extension CoreStore {
+    /// *Needs You* for the place shown, scoped unless `showAll`.
+    func needsYou(showAll: Bool = false) -> NeedsYouList {
+        NeedsYouList(
+            permissions: permissionsWaiting,
+            others: waitingByCommittee.flatMap(\.items),
+            scope: NeedsYouScope.of(place, in: self),
+            showAll: showAll
+        )
+    }
+}

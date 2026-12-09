@@ -18,11 +18,19 @@ struct UnifiedBottomBar: View {
     /// Narrower Content: 12 at the sides, two capsules.
     static let narrowWidth: CGFloat = 520
     static let previewWidth: CGFloat = 360
+    /// The input card's corner; what stands just above it (a session's
+    /// permission prompt) curves the same.
+    static let cardRadius: CGFloat = 22
+
+    /// The side margin at a content width: 12 when narrow, else 20.
+    static func margin(width: CGFloat) -> CGFloat {
+        width > 0 && width < narrowWidth ? 12 : 20
+    }
 
     var body: some View {
         let input = store.input
         let narrow = width > 0 && width < Self.narrowWidth
-        let margin: CGFloat = narrow ? 12 : 20
+        let margin = Self.margin(width: width)
         let target = store.inputTarget
         let strip = input.stripTasks
         let hidden = input.tasks.filter(\.hidden)
@@ -82,7 +90,7 @@ private struct InputBarView: View {
     static let verticalInset: CGFloat = 3
     static let minEditor = ComposerTextView.height(lines: 1, fontSize: fontSize, verticalInset: verticalInset)
     static let maxEditor = ComposerTextView.height(lines: 5, fontSize: fontSize, verticalInset: verticalInset)
-    static let cornerRadius: CGFloat = 22
+    static let cornerRadius = UnifiedBottomBar.cardRadius
 
     private var key: DraftKey { store.draftKey(target) }
 
@@ -350,7 +358,8 @@ private struct NewTaskButton: View {
         let title = LFallback("input.new_task_button", "New Task")
         Button { store.startNewTask() } label: {
             HStack(spacing: 4) {
-                Image(systemName: "square.and.pencil")
+                // A new thread, not an edit.
+                Image(systemName: "plus.bubble")
                 if !narrow { Text(verbatim: title) }
             }
             .font(.callout)
