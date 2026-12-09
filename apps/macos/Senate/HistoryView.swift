@@ -21,8 +21,9 @@ struct HistoryView: View {
         }
         .task { if !h.loadedOnce { await h.reload() } }
         .toolbar { toolbar(h) }
-        // The system's search field, in the toolbar: ⌘F focuses it, Esc clears.
-        .searchable(text: $h.query, placement: .toolbar, prompt: Text(verbatim: L("history.search")))
+        // The system's search field, in the content toolbar (not over the
+        // inspector): ⌘F focuses it, Esc clears.
+        .searchable(text: $h.query, placement: .toolbarPrincipal, prompt: Text(verbatim: L("history.search")))
         .searchFocused($searchFocused)
         .background {
             Button("") { searchFocused = true }
