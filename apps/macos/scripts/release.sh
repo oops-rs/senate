@@ -162,11 +162,7 @@ fi
 
 say "making the DMG"
 dmg="$out/Senate-$version.dmg"
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
-ditto "$app" "$stage/Senate.app"
-ln -s /Applications "$stage/Applications"
-hdiutil create -quiet -volname "Senate $version" -srcfolder "$stage" -ov -format UDZO "$dmg"
+scripts/make-dmg.sh "$app" "Senate $version" "$dmg"
 # A secure timestamp needs Apple's timestamp service, and only a notarized
 # build needs one: without notarizing, sign without it.
 timestamp=(--timestamp)
