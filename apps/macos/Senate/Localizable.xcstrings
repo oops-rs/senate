@@ -6083,13 +6083,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Active on %1$lld of %2$lld days; the busiest was %3$@, %4$@"
+            "value": "Active on %1$lld of %2$lld days, %3$@ in all; the busiest was %4$@, %5$@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%2$lld 天中有 %1$lld 天活跃；最忙的是 %3$@，%4$@"
+            "value": "%2$lld 天中有 %1$lld 天活跃，共 %3$@；最忙的是 %4$@，%5$@"
           }
         }
       }
@@ -6134,13 +6134,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Busiest at %@"
+            "value": "Busiest at %1$@; %2$lld events in all"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "最忙的时段：%@"
+            "value": "最忙的时段：%1$@；共 %2$lld 次活动"
           }
         }
       }
@@ -11447,6 +11447,74 @@
           "stringUnit": {
             "state": "translated",
             "value": "Senate 守护进程作为服务运行时会写入 %@。"
+          }
+        }
+      }
+    },
+    "a11y.filtered": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filtered"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已筛选"
+          }
+        }
+      }
+    },
+    "a11y.turn_of": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn %1$lld of %2$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %1$lld / %2$lld 轮"
+          }
+        }
+      }
+    },
+    "feedback.copied": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拷贝"
+          }
+        }
+      }
+    },
+    "profile.picture_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chooses a photo; its menu also offers a file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选取照片；菜单中也可选取文件"
           }
         }
       }

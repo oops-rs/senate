@@ -53,6 +53,9 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 struct InspectorTabBar: View {
     @Binding var tab: InspectorTab
     let waiting: Int
+    /// Counts up as more come to wait: the hand wiggles once each time.
+    @State private var arrivals = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // Both tabs are icons, as Xcode's inspector tabs are; how many wait
@@ -63,7 +66,13 @@ struct InspectorTabBar: View {
                 .labelStyle(.iconOnly)
                 .help(InspectorTab.context.title)
                 .tag(InspectorTab.context)
-            Label(InspectorTab.needsYou.title, systemImage: "hand.raised")
+            Label {
+                Text(verbatim: InspectorTab.needsYou.title)
+            } icon: {
+                Image(systemName: "hand.raised")
+                    .symbolEffect(.wiggle, value: arrivals)
+                    .symbolEffectsRemoved(reduceMotion)
+            }
                 .labelStyle(.iconOnly)
                 .accessibilityLabel(needs)
                 .help(needs)
@@ -88,6 +97,7 @@ struct InspectorTabBar: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
+        .onChange(of: waiting) { old, new in if new > old { arrivals += 1 } }
     }
 
     /// `Needs You`, with how many wait when any do: `Needs You (12)`.
@@ -377,16 +387,10 @@ private struct SessionFacts: View {
                         .textSelection(.enabled)
                         .help(s.sessionId)
                     Spacer(minLength: 0)
-                    Button {
-                        Mentions.copyText(s.sessionId)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("copy.session_id"))
-                    .accessibilityLabel(L("copy.session_id"))
+                    CopyButton(text: s.sessionId, label: L("copy.session_id"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
                 }
             }
             if let started = s.hosted?.startedAt {

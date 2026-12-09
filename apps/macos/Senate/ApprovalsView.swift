@@ -394,14 +394,18 @@ struct PromptBlock: View {
     let store: CoreStore
     let session: HostedSession
     var tinted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let busy = store.isBusy("session:\(session.label)")
         VStack(alignment: .leading, spacing: Theme.Space.m) {
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    // A wiggle as a new prompt comes in.
                     Image(systemName: "hand.raised.fill")
                         .foregroundStyle(Theme.attention)
+                        .symbolEffect(.wiggle, value: session.promptSince)
+                        .symbolEffectsRemoved(reduceMotion)
                         .accessibilityHidden(true)
                     if let since = session.promptSince {
                         TimedMention(date: since) { L("prompt.waiting", $0) }

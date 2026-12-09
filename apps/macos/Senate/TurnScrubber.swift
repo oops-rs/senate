@@ -241,7 +241,7 @@ struct TurnScrubber: View {
                     .accessibilityRepresentation {
                         ForEach(Array(markers.enumerated()), id: \.element.id) { index, marker in
                             Button { jump(marker.id) } label: { Text(verbatim: marker.prompt) }
-                                .accessibilityValue(Text(verbatim: "\(index + 1)/\(markers.count)"))
+                                .accessibilityValue(L("a11y.turn_of", Int64(index + 1), Int64(markers.count)))
                                 .accessibilityAddTraits(marker.id == activeID ? .isSelected : [])
                         }
                     }

@@ -173,6 +173,9 @@ private struct StreakPill: View {
             .padding(.vertical, 3)
             .background(Theme.attentionContainer, in: Capsule())
             .help(L("stats.streaks", Int64(current), Int64(longest)))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L("stats.streak_pill", Int64(current)))
+            .accessibilityValue(L("stats.streaks", Int64(current), Int64(longest)))
     }
 }
 
@@ -433,11 +436,15 @@ struct Heatmap: View {
         return L("stats.day_tip", date, Headline.duration(cell.secs), Int64(cell.sessions))
     }
 
+    /// The days active of all, the time in all, and the busiest day.
     private var summary: String {
         let active = cells.filter { $0.secs > 0 }
         guard let best = active.max(by: { $0.secs < $1.secs }) else { return L("stats.empty") }
-        return L("stats.heatmap_summary", Int64(active.count), Int64(cells.count), best.id,
-                 Headline.duration(best.secs))
+        let total = active.reduce(0) { $0 + $1.secs }
+        let date = Self.parser.date(from: best.id)
+            .map { $0.formatted(.dateTime.weekday(.wide).day().month(.wide)) } ?? best.id
+        return L("stats.heatmap_summary", Int64(active.count), Int64(cells.count), Headline.duration(total),
+                 date, Headline.duration(best.secs))
     }
 }
 
@@ -529,7 +536,8 @@ private struct Hours: View {
         guard let top = hours.enumerated().max(by: { $0.element < $1.element }), top.element > 0 else {
             return L("stats.empty")
         }
-        return L("stats.hours_summary", String(format: "%02d:00", top.offset))
+        let total = hours.prefix(24).reduce(0, +)
+        return L("stats.hours_summary", String(format: "%02d:00", top.offset), Int64(total))
     }
 }
 

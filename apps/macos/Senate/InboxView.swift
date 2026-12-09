@@ -37,6 +37,7 @@ struct InboxView: View {
     }
 
     @Bindable var store: CoreStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The filter a page opens with (Commissions, Approvals); nil keeps the
     /// one in use. The filter and committee are the store's: the toolbar
     /// and the Secretary's app control set the same values.
@@ -142,11 +143,14 @@ struct InboxView: View {
                 }
             }
         } label: {
-            Label(L("inbox.filters"), systemImage: "line.3.horizontal.decrease")
+            Label(L("inbox.filters"), systemImage: FilterSymbol.name(active: active))
                 .foregroundStyle(active ? Theme.primary : .primary)
+                .contentTransition(.symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .default, value: active)
         }
         .menuIndicator(.hidden)
         .help(L("inbox.filters"))
+        .accessibilityValue(FilterSymbol.spoken(active: active))
         .accessibilityIdentifier("inbox-scope-filter")
     }
 }
@@ -259,6 +263,18 @@ private extension InboxItem {
 }
 
 /// Context menu for a thread in Inbox: Take, Accept & Close / Mark Done, Archive/Close.
+/// The filter menu's symbol, filled while a filter narrows the list; and
+/// what VoiceOver says of it, since the tint alone shows that.
+enum FilterSymbol {
+    static func name(active: Bool) -> String {
+        active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease"
+    }
+
+    static func spoken(active: Bool) -> String {
+        active ? L("a11y.filtered") : ""
+    }
+}
+
 struct InboxThreadContextMenu: View {
     let store: CoreStore
     let thread: InboxThread
@@ -391,6 +407,12 @@ struct WaitingRow: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(Mentions.shared.plain(item.title, committee: item.committee))
             .accessibilityValue(spoken)
+            // Done and Archive show on hover; VoiceOver has them always.
+            .accessibilityActions {
+                if case let .thread(t) = item.kind, !store.isBusy(t.key), store.state.online {
+                    InboxThreadContextMenu(store: store, thread: t)
+                }
+            }
 
             if case let .thread(t) = item.kind {
                 let busy = store.isBusy(t.key)

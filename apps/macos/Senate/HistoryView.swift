@@ -7,6 +7,7 @@ import SwiftUI
 /// filter). Its search finds words in past and live conversations.
 struct HistoryView: View {
     @Bindable var store: CoreStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -72,11 +73,14 @@ struct HistoryView: View {
                 Button(L("inbox.filter.clear")) { h.clearFilters() }
             }
         } label: {
-            Label(LFallback("history.filters", "Filters"), systemImage: "line.3.horizontal.decrease")
+            Label(LFallback("history.filters", "Filters"), systemImage: FilterSymbol.name(active: active))
                 .foregroundStyle(active ? Theme.primary : .primary)
+                .contentTransition(.symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .default, value: active)
         }
         .menuIndicator(.hidden)
         .help(Self.filterHelp(committee: h.committee, runtime: h.runtime))
+        .accessibilityValue(active ? Self.filterHelp(committee: h.committee, runtime: h.runtime) : "")
         .accessibilityIdentifier("history-filter")
     }
 

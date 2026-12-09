@@ -182,23 +182,26 @@ private struct AvatarPicker: View {
     let files: () -> Void
     let remove: () -> Void
     @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let size: CGFloat = 88
 
     var body: some View {
+        // The picker's label is a Sendable closure: it gets copies.
+        let lit = hovered, size = Self.size, outline = Theme.outline
         PhotosPicker(selection: $photo, matching: .images) {
-            Avatar(name: name, online: nil, size: Self.size, picture: picture)
+            Avatar(name: name, online: nil, size: size, picture: picture)
                 .overlay {
                     Circle()
-                        .fill(.black.opacity(hovered ? 0.42 : 0))
+                        .fill(.black.opacity(lit ? 0.42 : 0))
                         .overlay {
                             Image(systemName: "camera.fill")
                                 .font(.system(size: 22, weight: .medium))
                                 .foregroundStyle(.white)
-                                .opacity(hovered ? 1 : 0)
+                                .opacity(lit ? 1 : 0)
                         }
                 }
-                .overlay { Circle().strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5) }
+                .overlay { Circle().strokeBorder(outline.opacity(0.6), lineWidth: 0.5) }
                 .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
                 .contentShape(Circle())
         }
@@ -207,6 +210,7 @@ private struct AvatarPicker: View {
         .animation(.easeOut(duration: 0.15), value: hovered)
         .help(L("profile.picture_change"))
         .accessibilityLabel(L("profile.picture_change"))
+        .accessibilityHint(L("profile.picture_hint"))
         .accessibilityIdentifier("profile-picture")
         .contextMenu {
             Button(L("profile.picture_files"), action: files)
@@ -228,7 +232,7 @@ private struct AvatarPicker: View {
                 .help(L("profile.picture_remove"))
                 .accessibilityLabel(L("profile.picture_remove"))
                 .accessibilityIdentifier("profile-picture-remove")
-                .transition(.scale.combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
             }
         }
         .animation(.easeOut(duration: 0.15), value: picture != nil)

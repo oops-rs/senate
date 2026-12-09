@@ -6,6 +6,9 @@ struct UnifiedThreadRow: View {
     let item: UnifiedThread
     let isBusy: Bool
     let isOnline: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Counts what is newly said on an open thread: its arrows turn once each.
+    @State private var turns = 0
 
     private var statusColor: Color {
         switch item.state {
@@ -63,9 +66,15 @@ struct UnifiedThreadRow: View {
                 Button(action: open) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            // Morphs as the state changes; an open thread's
+                            // arrows turn once when something new is said.
                             Image(systemName: symbol)
                                 .font(.system(size: 13))
                                 .foregroundStyle(statusColor)
+                                .contentTransition(.symbolEffect(.replace))
+                                .symbolEffect(.rotate.byLayer, value: turns)
+                                .symbolEffectsRemoved(reduceMotion)
+                                .animation(reduceMotion ? nil : .default, value: symbol)
                                 .frame(width: 16)
                             Text(verbatim: title)
                                 .font(Theme.Fonts.text.weight(item.unread ? .semibold : .medium))
@@ -99,9 +108,22 @@ struct UnifiedThreadRow: View {
                     item.unread ? L("a11y.unread") : nil,
                 ].compactMap { $0 }.joined(separator: ", "))
                 .accessibilityIdentifier(item.docket.map { "desk-open-\($0.id)" } ?? item.id)
+                // What the hover icon and the context menu do, for
+                // VoiceOver: no action needs the pointer.
                 .accessibilityActions {
-                    if let root, acceptable {
-                        Button(L("commissions.accept_close")) { accept(root) }
+                    if let root, isOnline, !isBusy {
+                        if acceptable || (item.awaitingAcceptance && item.updated != nil) {
+                            Button(L("commissions.accept_close")) { accept(root) }
+                        }
+                        if let seen = item.updated {
+                            if item.unread {
+                                Button(L("inbox.done")) { markRead(root, seen: seen) }
+                            }
+                            if item.canTake {
+                                Button(L("inbox.take")) { Task { await store.take(committee: item.committee, root: root) } }
+                            }
+                            Button(L("inbox.archive")) { close(root) }
+                        }
                     }
                 }
 
@@ -132,6 +154,9 @@ struct UnifiedThreadRow: View {
                 ) { accept(root) }
                 .disabled(isBusy || !isOnline)
             }
+        }
+        .onChange(of: item.updated) { old, new in
+            if item.state == .inProgress, old != nil, new != old { turns += 1 }
         }
         .contextMenu {
             if let root, let seen = item.updated {

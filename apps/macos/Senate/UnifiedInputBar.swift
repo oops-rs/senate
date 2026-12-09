@@ -503,6 +503,7 @@ private struct TaskCapsule: View {
     let title: String
     @State private var hovering = false
     @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let selected = store.input.preview == .reply(task.id)
@@ -527,7 +528,11 @@ private struct TaskCapsule: View {
             Button { store.input.togglePreview(task.id) } label: {
                 HStack(spacing: 4) {
                     if task.recipient.isSecretary {
-                        Image(systemName: "sparkle").accessibilityHidden(true)
+                        // Breathes while the Secretary works on it.
+                        Image(systemName: "sparkle")
+                            .symbolEffect(.breathe, options: .repeat(.continuous),
+                                          isActive: task.status.working && !reduceMotion)
+                            .accessibilityHidden(true)
                     }
                     Text(verbatim: title).lineLimit(1)
                 }
@@ -536,6 +541,11 @@ private struct TaskCapsule: View {
             }
             .buttonStyle(.plain)
             .focused($focused)
+            // Hide from the keyboard too, where the hover ✕ is out of reach.
+            .onKeyPress(.delete) {
+                store.input.hide(task.id)
+                return .handled
+            }
             .help(TaskStatusGlyph.describe(task))
             .accessibilityLabel(title)
             .accessibilityValue(TaskStatusGlyph.describe(task))
@@ -565,21 +575,36 @@ private struct TaskStatusGlyph: View {
 
     var body: some View {
         Group {
-            if task.status.failed {
-                Image(systemName: "exclamationmark.circle").foregroundStyle(Theme.danger)
-            } else if task.needsDecision {
-                Image(systemName: "hand.raised").foregroundStyle(Theme.attention)
-            } else if task.status.working {
-                Image(systemName: "circle.dotted")
-                    .symbolEffect(.rotate, options: .repeat(.continuous).speed(0.3), isActive: !reduceMotion)
-            } else if task.unread {
+            if task.unread && !task.status.failed && !task.needsDecision && !task.status.working {
                 Circle().fill(Theme.primary).frame(width: 7, height: 7)
             } else {
-                Image(systemName: "checkmark").foregroundStyle(.secondary)
+                // One image, so a change of state morphs in place.
+                Image(systemName: symbol)
+                    .foregroundStyle(tint)
+                    .contentTransition(.symbolEffect(.replace))
+                    .symbolEffect(.rotate, options: .repeat(.continuous).speed(0.3),
+                                  isActive: task.status.working)
+                    .symbolEffect(.wiggle, options: .nonRepeating, isActive: task.needsDecision)
+                    .symbolEffectsRemoved(reduceMotion)
             }
         }
         .font(.system(size: 11, weight: .medium))
+        .animation(reduceMotion ? nil : .default, value: symbol)
         .accessibilityHidden(true)
+    }
+
+    private var symbol: String {
+        if task.status.failed { return "exclamationmark.circle" }
+        if task.needsDecision { return "hand.raised" }
+        if task.status.working { return "circle.dotted" }
+        return "checkmark"
+    }
+
+    private var tint: Color {
+        if task.status.failed { return Theme.danger }
+        if task.needsDecision { return Theme.attention }
+        if task.status.working { return .primary }
+        return .secondary
     }
 
     static func describe(_ task: InputTask) -> String {
@@ -689,7 +714,8 @@ private struct ReceiptBar: View {
                 } label: {
                     Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
                 }
-                .accessibilityLabel(LFallback("link.cancel", "Cancel"))
+                .help(L("a11y.dismiss"))
+                .accessibilityLabel(L("a11y.dismiss"))
             }
         }
         .buttonStyle(.borderless)
@@ -739,6 +765,9 @@ private struct ReceiptBar: View {
 private struct ProposalPreview: View {
     let store: CoreStore
     let proposal: SecretaryProposal
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Counts the changes put here: the hand wiggles once for each.
+    @State private var arrivals = 0
 
     static let shownTargets = 3
 
@@ -746,7 +775,11 @@ private struct ProposalPreview: View {
         let source = proposal.source.detail ?? proposal.source.place.receiptTitle
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
-                Image(systemName: "hand.raised").foregroundStyle(Theme.attention).accessibilityHidden(true)
+                Image(systemName: "hand.raised")
+                    .foregroundStyle(Theme.attention)
+                    .symbolEffect(.wiggle, value: arrivals)
+                    .symbolEffectsRemoved(reduceMotion)
+                    .accessibilityHidden(true)
                 Text(verbatim: LFallback("app.proposal.from", "From %@", source))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -799,6 +832,7 @@ private struct ProposalPreview: View {
         .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
         .onExitCommand { store.cancelProposal(proposal.id) }
         .task(id: proposal.id) {
+            arrivals += 1
             AccessibilityNotification.Announcement("\(proposal.verb)? \(proposal.target)").post()
         }
         .accessibilityElement(children: .contain)

@@ -41,7 +41,8 @@ struct AppToastView: View {
                 .font(Theme.Fonts.text)
                 .lineLimit(2)
             if toast.kind == .error {
-                action("feedback.copy", symbol: "doc.on.doc") { Mentions.copyText(toast.message) }
+                CopyButton(text: toast.message, label: L("feedback.copy"), side: 24)
+                    .buttonStyle(.borderless)
             }
             action("a11y.dismiss", symbol: "xmark", perform: dismiss)
         }
@@ -60,6 +61,10 @@ struct AppToastView: View {
                 deadline = .now + remaining
             }
         }
+        .task(id: toast.id) {
+            // Heard at once, wherever VoiceOver is: the toast is gone in seconds.
+            AccessibilityNotification.Announcement(toast.message).post()
+        }
         .task(id: deadline) { [deadline] in
             guard let deadline else { return }
             do { try await ContinuousClock().sleep(until: deadline) } catch { return }
@@ -77,6 +82,37 @@ struct AppToastView: View {
         .buttonStyle(.borderless)
         .help(L(key))
         .accessibilityLabel(L(key))
+    }
+}
+
+/// A copy icon that turns into a checkmark for a moment once copied, and
+/// says so to VoiceOver. Font, tint and button style are the caller's.
+struct CopyButton: View {
+    let text: String
+    let label: String
+    /// A square hit area this wide, when the glyph alone is too small.
+    var side: CGFloat?
+    @State private var copied = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            Mentions.copyText(text)
+            withAnimation(reduceMotion ? nil : .default) { copied = true }
+            AccessibilityNotification.Announcement(L("feedback.copied")).post()
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: side, height: side)
+                .contentShape(Rectangle())
+        }
+        .help(label)
+        .accessibilityLabel(label)
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            withAnimation(reduceMotion ? nil : .default) { copied = false }
+        }
     }
 }
 
