@@ -2832,13 +2832,30 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show All %lld…"
+            "value": "Show All…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "显示全部 %lld 项…"
+            "value": "显示全部…"
+          }
+        }
+      }
+    },
+    "menu.waiting_many": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld+ waiting on you"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld+ 项等你处理"
           }
         }
       }

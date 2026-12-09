@@ -231,8 +231,8 @@ extension CoreStore {
 
 /// The menu bar's menu: one line saying how much waits, and the first few
 /// items. Nothing else about Senate is in the menu.
-struct WaitingMenu {
-    struct Row: Identifiable {
+struct WaitingMenu: Equatable {
+    struct Row: Identifiable, Equatable {
         let item: Waiting
         /// What it is, with mentions as names.
         let title: String
@@ -240,18 +240,29 @@ struct WaitingMenu {
         let subtitle: String
 
         var id: String { item.id }
+
+        static func == (lhs: Row, rhs: Row) -> Bool {
+            lhs.id == rhs.id && lhs.title == rhs.title && lhs.subtitle == rhs.subtitle
+        }
     }
 
-    /// How many items the menu lists before "Show All".
-    static let limit = 8
+    /// How many items the menu lists before "Show All…".
+    static let limit = 5
 
-    /// `3 waiting on you`, `Nothing waiting on you`, `Offline`.
+    /// `3 waiting on you`, `5+ waiting on you`, `Nothing waiting on you`, `Offline`.
     let header: String
     let rows: [Row]
     /// Everything that waits, when the menu shows only the first of it.
     let total: Int
 
     var truncated: Bool { rows.count < total }
+
+    /// Once truncated (> limit), changes to `total` alone do not alter the
+    /// rendered menu, so SwiftUI does not rebuild an open NSMenu while items
+    /// keep arriving in the background.
+    static func == (lhs: WaitingMenu, rhs: WaitingMenu) -> Bool {
+        lhs.header == rhs.header && lhs.truncated == rhs.truncated && lhs.rows == rhs.rows
+    }
 }
 
 extension CoreStore {
@@ -274,7 +285,10 @@ extension CoreStore {
                 subtitle: Self.menuSubtitle(item, now: now)
             )
         }
-        return WaitingMenu(header: L("menu.waiting", Int64(total)), rows: rows, total: total)
+        let header = total > WaitingMenu.limit
+            ? L("menu.waiting_many", Int64(WaitingMenu.limit))
+            : L("menu.waiting", Int64(total))
+        return WaitingMenu(header: header, rows: rows, total: total)
     }
 
     private static func menuSubtitle(_ item: Waiting, now: Date) -> String {

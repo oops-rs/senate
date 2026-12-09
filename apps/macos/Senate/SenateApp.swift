@@ -108,15 +108,86 @@ struct MenuBarLabel: View {
     }
 }
 
-/// The status item's menu: what waits on you and nothing else. One line
-/// saying how much, the first few items (each opens in the window), then
-/// Open Senate and Quit. Settings, About and everything about the
-/// connection live in the window.
+/// The status item's menu: up to 5 waiting items (capped so background
+/// churn above 5 never rebuilds an open NSMenu), common navigation entries,
+/// tools, and Quit.
 struct MenuContent: View {
     let store: CoreStore
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        let menu = store.waitingMenu()
+        WaitingMenuBody(menu: store.waitingMenu(), store: store)
+            .equatable()
+        Divider()
+        Button {
+            store.showWindow()
+        } label: {
+            Label(L("menu.open"), systemImage: "macwindow")
+        }
+        .keyboardShortcut("o")
+        Button {
+            store.select(.section(.inbox))
+            store.showWindow()
+        } label: {
+            Label(CoreStore.Section.inbox.title, systemImage: "tray")
+        }
+        Button {
+            store.select(.secretary)
+            store.showWindow()
+        } label: {
+            Label(L("sidebar.secretary"), systemImage: "sparkles")
+        }
+        Button {
+            store.select(.section(.history))
+            store.showWindow()
+        } label: {
+            Label(L("tab.history"), systemImage: "clock")
+        }
+        Button {
+            store.showWindow()
+            store.summonSecretary()
+        } label: {
+            Label(LFallback("input.summon", "Ask Secretary"), systemImage: "text.bubble")
+        }
+        Divider()
+        Button {
+            NSApplication.shared.activate()
+            openWindow(id: LiveLogView.windowID)
+        } label: {
+            Label(L("livelog.title"), systemImage: "doc.text")
+        }
+        Button {
+            Task { await AppUpdater.shared.check(manual: true) }
+        } label: {
+            Label(L("update.check"), systemImage: "arrow.triangle.2.circlepath")
+        }
+        .disabled(AppUpdater.shared.busy)
+        Button {
+            NSApplication.shared.activate()
+            openSettings()
+        } label: {
+            Label(L("menu.settings"), systemImage: "gearshape")
+        }
+        .keyboardShortcut(",")
+        Divider()
+        Button(L("menu.quit")) { NSApplication.shared.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+}
+
+/// Equatable waiting section for `MenuContent` so SwiftUI skips rebuilding
+/// the NSMenu when the count stays above `WaitingMenu.limit` and the top
+/// rows have not changed.
+private struct WaitingMenuBody: View, Equatable {
+    let menu: WaitingMenu
+    let store: CoreStore
+
+    static func == (lhs: WaitingMenuBody, rhs: WaitingMenuBody) -> Bool {
+        lhs.menu == rhs.menu
+    }
+
+    var body: some View {
         Text(verbatim: menu.header)
         ForEach(menu.rows) { row in
             Button {
@@ -127,13 +198,12 @@ struct MenuContent: View {
             }
         }
         if menu.truncated {
-            Button(L("menu.show_all", Int64(menu.total))) { store.showHome() }
+            Button {
+                store.showHome()
+            } label: {
+                Label(L("menu.show_all"), systemImage: "tray.full")
+            }
         }
-        Divider()
-        Button(L("menu.open")) { store.showWindow() }
-            .keyboardShortcut("o")
-        Button(L("menu.quit")) { NSApplication.shared.terminate(nil) }
-            .keyboardShortcut("q")
     }
 }
 
