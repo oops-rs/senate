@@ -292,15 +292,194 @@ import SenateCore
     @Test func atSecCompletesToTheSecretary() throws {
         let (store, lead, _) = storeWithSessions()
         store.select(.session(lead.sessionId))
-        #expect(CoreStore.secretaryMention(in: "@se hi") == nil)
-        #expect(CoreStore.secretaryMention(in: "hi @secretary") == nil)
-        #expect(CoreStore.secretaryMention(in: "@secret") != nil)
-        store.setDraftText("@sec  where is lead?", for: .session(lead.sessionId))
-        #expect(store.acceptSecretaryMention())
+        store.setDraft(ComposerDraft(text: "@sec  where is lead?", selection: NSRange(location: 4, length: 0)),
+                       for: .session(lead.sessionId))
+        #expect(store.mentionCompletion?.candidates.first?.role == .secretary)
+        #expect(store.acceptMention())
         #expect(store.inputTarget == .newTask(.secretary(committee: "refund-v2")))
         #expect(store.draft(for: .newTask(.secretary(committee: "refund-v2"))).text == "where is lead?")
         #expect(store.draft(for: .session(lead.sessionId)).isEmpty)
-        #expect(!store.acceptSecretaryMention(), "already the Secretary")
+        #expect(!store.acceptMention(), "no @ word left")
+    }
+
+    /// A store whose roster makes `ledger` the chair of payments, with a
+    /// live chair `warden` of ops (no session here) and an active codex
+    /// member.
+    func storeWithRoster() -> (CoreStore, SessionLine, SessionLine) {
+        let (store, lead, ledger) = storeWithSessions()
+        var state = store.state
+        var ops = committee("ops", chair: "senator::warden", live: true, members: [("senator::codex-7", true)])
+        ops.chairDisplayName = "warden"
+        ops.members[0].runtime = "codex"
+        ops.members[0].displayName = "builder"
+        state.senates = [senate(roster: [committee("payments", chair: "senator::ledger", live: true), ops])]
+        store.handle(.state(state))
+        return (store, lead, ledger)
+    }
+
+    /// Each target's icon: ✦ the Secretary, a crown a chair, a terminal a
+    /// senator, three people a conference.
+    @Test func targetRolesTellTheSecretaryChairsSenatorsAndRoomsApart() {
+        let (store, lead, ledger) = storeWithRoster()
+        #expect(store.inputRole(.secretaryIntro) == .secretary)
+        #expect(store.inputRole(.newTask(.secretary(committee: "payments"))) == .secretary)
+        #expect(store.inputRole(.session(ledger.sessionId)) == .chair)
+        #expect(store.inputRole(.newTask(.senator(committee: "payments", alias: "ledger", senator: "senator::ledger"))) == .chair)
+        #expect(store.inputRole(.session(lead.sessionId)) == .senator)
+        #expect(store.inputRole(.newTask(.senator(committee: "refund-v2", alias: "lead", senator: "senator::lead-agent"))) == .senator)
+        #expect(store.inputRole(.conference("conf-1")) == .conference)
+        #expect(store.inputRole(.thread(committee: "payments", root: 184)) == .thread)
+        #expect(InputRole.secretary.symbol == "sparkles")
+        #expect(InputRole.chair.symbol == "crown")
+        #expect(InputRole.senator.symbol == "terminal")
+        #expect(InputRole.conference.symbol == "person.3")
+        #expect(CoreStore.senatorName("[senator::lead]") == "lead")
+        #expect(CoreStore.senatorName("home/senator::lead") == "lead")
+        #expect(CoreStore.senatorName("lead") == "lead")
+    }
+
+    /// `@` opens on a word of its own; the list matches names, committees,
+    /// runtimes and the Secretary's aliases, the Secretary first.
+    @Test func atQueriesFindTheSecretaryChairsAndSenators() throws {
+        #expect(CoreStore.mentionToken(in: "@", selection: nil) == MentionToken(range: NSRange(location: 0, length: 1), query: ""))
+        #expect(CoreStore.mentionToken(in: "ask @le", selection: nil) == MentionToken(range: NSRange(location: 4, length: 3), query: "le"))
+        #expect(CoreStore.mentionToken(in: "@lead now", selection: NSRange(location: 3, length: 0))
+                == MentionToken(range: NSRange(location: 0, length: 5), query: "le"))
+        #expect(CoreStore.mentionToken(in: "mail a@b", selection: nil) == nil, "not after whitespace")
+        #expect(CoreStore.mentionToken(in: "@lead ", selection: nil) == nil, "the word is over")
+        #expect(CoreStore.mentionToken(in: "@lead", selection: NSRange(location: 1, length: 3)) == nil, "a selection")
+        #expect(CoreStore.mentionToken(in: "我 @秘", selection: nil)?.query == "秘")
+
+        let (store, lead, ledger) = storeWithRoster()
+        store.select(.session(lead.sessionId))
+        let candidates = store.mentionCandidates
+        #expect(candidates.first?.role == .secretary)
+        #expect(candidates.first?.target == .newTask(.secretary(committee: "refund-v2")))
+        let lead1 = try #require(candidates.first { $0.name == "lead" })
+        #expect(lead1.target == .session(lead.sessionId), "the page's own senator is the page")
+        #expect(candidates.dropFirst().first?.committee == "refund-v2", "the page's committee first")
+        #expect(candidates.filter { $0.name == "ledger" }.count == 1, "a session and the roster: one row")
+        #expect(candidates.first { $0.name == "ledger" }?.role == .chair)
+        #expect(candidates.first { $0.name == "warden" }?.role == .chair)
+        #expect(candidates.first { $0.name == "warden" }?.target
+                == .newTask(.senator(committee: "ops", alias: "warden", senator: "senator::warden")))
+
+        func names(_ query: String) -> [String] { CoreStore.filterMentions(candidates, query: query).map(\.name) }
+        #expect(names("").first == L("sidebar.secretary"))
+        #expect(names("sec") == [L("sidebar.secretary")])
+        #expect(names("秘书") == [L("sidebar.secretary")])
+        #expect(names("lea") == ["lead"])
+        #expect(names("pay") == ["ledger"], "by committee")
+        #expect(names("cod") == ["builder"], "by runtime")
+        #expect(names("zzz").isEmpty)
+
+        // No match, no list.
+        store.setDraftText("@zzz", for: .session(lead.sessionId))
+        #expect(store.mentionCompletion == nil)
+        _ = ledger
+    }
+
+    /// ↑/↓ pick a row (round); Tab or Return on it: the editor addresses
+    /// them, `@query` leaves the text and the rest goes with it.
+    @Test func acceptingAMentionSwitchesTheTargetAndStripsTheWord() throws {
+        let (store, lead, _) = storeWithRoster()
+        store.select(.session(lead.sessionId))
+        let own = InputTarget.session(lead.sessionId)
+        store.setDraft(ComposerDraft(text: "Ship @led now", selection: NSRange(location: 9, length: 0)), for: own)
+        let completion = try #require(store.mentionCompletion)
+        #expect(completion.token.range == NSRange(location: 5, length: 4))
+        #expect(completion.candidates.map(\.name) == ["ledger"])
+        #expect(store.acceptMention())
+        let ledger = InputTarget.newTask(.senator(committee: "payments", alias: "ledger", senator: "senator::ledger"))
+        #expect(store.inputTarget == ledger)
+        #expect(store.draft(for: ledger).text == "Ship now")
+        #expect(store.draft(for: ledger).selection == NSRange(location: 5, length: 0))
+        #expect(store.draft(for: own).isEmpty)
+        #expect(store.input.escape() == .temporary, "Esc goes back to lead, as from the menu")
+        #expect(store.inputTarget == own)
+
+        store.setDraftText("@", for: own)
+        let count = try #require(store.mentionCompletion).candidates.count
+        #expect(count > 2)
+        #expect(store.moveMention(1))
+        #expect(store.mentionCompletion?.selected == 1)
+        #expect(store.moveMention(-1))
+        #expect(store.moveMention(-1))
+        #expect(store.mentionCompletion?.selected == count - 1, "round")
+        store.setDraftText("@s", for: own)
+        #expect(store.mentionCompletion?.selected == 0, "a new query starts at the top")
+        // Choosing the page's own senator keeps the target, strips the word.
+        store.setDraft(ComposerDraft(text: "hi @lea", selection: nil), for: own)
+        #expect(store.acceptMention())
+        #expect(store.inputTarget == own)
+        #expect(store.draft(for: own).text == "hi ")
+        #expect(!store.moveMention(1), "no list")
+    }
+
+    /// Esc closes the `@` list first, keeping the text; then the preview,
+    /// then the summoned target. A new `@` opens it again.
+    @Test func escapeClosesTheMentionListBeforeThePreviewAndTarget() throws {
+        let (store, _, _) = storeWithRoster()
+        store.select(.committee("payments"))
+        store.summonSecretary()
+        let secretary = InputTarget.newTask(.secretary(committee: "payments"))
+        let id = store.input.addTask(.secretary(committee: "payments"), context: "payments", origin: store.place)
+        store.input.togglePreview(id)
+        store.setDraftText("@le", for: secretary)
+        #expect(store.mentionCompletion != nil)
+
+        #expect(store.escapeInput() == .mention)
+        #expect(store.mentionCompletion == nil)
+        #expect(store.draft(for: secretary).text == "@le")
+        #expect(store.input.preview == .reply(id))
+        store.setDraftText("@led", for: secretary)
+        #expect(store.mentionCompletion == nil, "still that @")
+        #expect(!store.acceptMention())
+
+        #expect(store.escapeInput() == .preview)
+        #expect(store.escapeInput() == .temporary)
+        #expect(store.inputTarget == nil)
+
+        store.summonSecretary()
+        store.setDraftText("", for: secretary)
+        store.setDraftText("@", for: secretary)
+        #expect(store.mentionCompletion != nil, "a new @")
+    }
+
+    /// New Task starts another request to the same recipient; the tasks
+    /// under way keep going.
+    @Test func newTaskStartsAParallelTaskWithoutLosingOthers() async throws {
+        let (store, lead, _) = storeWithSessions()
+        store.input.transport = TaskTransport(post: receipt(184, committee: "payments"), read: { _ in
+            SecretaryActivity(progress: "Looking", steps: [], reason: nil, reply: nil)
+        })
+        defer { store.input.reset() }
+        store.select(.committee("payments"))
+        store.summonSecretary()
+        let secretary = InputTarget.newTask(.secretary(committee: "payments"))
+        store.setDraftText("Which refunds wait?", for: secretary)
+        store.sendInput()
+        let first = try #require(store.input.tasks.first?.id)
+        try await until(store) { $0.inputTarget == .task(first) }
+
+        store.startNewTask()
+        #expect(store.inputTarget == secretary)
+        #expect(store.draft(for: secretary).isEmpty)
+        #expect(store.input.tasks.count == 1)
+        #expect(store.input.task(first)?.status.working == true, "still followed")
+        store.setDraftText("And the ledger?", for: secretary)
+        store.sendInput()
+        #expect(store.input.tasks.count == 2)
+        let second = try #require(store.input.tasks.last?.id)
+        try await until(store) { $0.inputTarget == .task(second) }
+        #expect(store.input.stripTasks.map(\.id) == [first, second])
+
+        // On a senator's page: a new task to that senator.
+        store.select(.session(lead.sessionId))
+        store.startNewTask()
+        #expect(store.inputTarget == .newTask(.senator(committee: "refund-v2", alias: "lead", senator: "senator::lead-agent")))
+        #expect(store.input.escape() == .temporary)
+        #expect(store.inputTarget == .session(lead.sessionId))
     }
 
     /// Sending clears only what was sent; a new request's editor then

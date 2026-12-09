@@ -67,8 +67,10 @@ struct UnifiedBottomBar: View {
 
 // MARK: - The input bar
 
-/// The target menu, the editor, the paperclip (for targets that take
-/// files) and Send, in one glass contour.
+/// One glass card, two rows: the editor across the top (attachments above
+/// it); below, `+` (targets that take files), the target menu, New Task,
+/// then where a continued task came from (or why it cannot send) and Send.
+/// An `@` word opens the completion list above the card.
 private struct InputBarView: View {
     @Bindable var store: CoreStore
     let target: InputTarget
@@ -77,9 +79,10 @@ private struct InputBarView: View {
     @State private var isComposing = false
 
     static let fontSize: CGFloat = 14
-    static let verticalInset: CGFloat = 7
-    static let minEditor: CGFloat = 32
+    static let verticalInset: CGFloat = 3
+    static let minEditor = ComposerTextView.height(lines: 1, fontSize: fontSize, verticalInset: verticalInset)
     static let maxEditor = ComposerTextView.height(lines: 5, fontSize: fontSize, verticalInset: verticalInset)
+    static let cornerRadius: CGFloat = 22
 
     private var key: DraftKey { store.draftKey(target) }
 
@@ -103,52 +106,61 @@ private struct InputBarView: View {
         let ready = blocked == nil && MessageComposer.canSend(
             draft.text, busy: busy, online: store.state.online, composing: isComposing,
             attachments: takesFiles ? draft.attachments.count : 0)
-        let mention = !store.inputShowsSparkle(target) && !target.isSecretaryRequest
-            && CoreStore.secretaryMention(in: draft.text) != nil
-        VStack(alignment: .leading, spacing: 6) {
-            if mention {
-                caption(LFallback("input.sec_completion", "Tab: ask Secretary instead"), symbol: "sparkle")
-            } else if let caption = store.inputCaption(target) {
-                self.caption(caption, symbol: nil)
-            }
+        let completion = isComposing ? nil : store.mentionCompletion
+        VStack(alignment: .leading, spacing: 8) {
             if takesFiles, !draft.attachments.isEmpty {
                 AttachmentChips(attachments: attachments)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                TargetMenu(store: store, target: target, narrow: narrow)
-                    .frame(height: 32)
-                editor(draft)
+            editor(draft)
+            HStack(spacing: 4) {
                 if takesFiles {
                     Button(action: chooseFiles) {
-                        Image(systemName: "paperclip")
-                            .frame(width: 32, height: 32)
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .help(LFallback("input.attach", "Attach files"))
                     .accessibilityLabel(LFallback("input.attach", "Attach files"))
                 }
+                TargetMenu(store: store, target: target, narrow: narrow)
+                NewTaskButton(store: store, narrow: narrow)
+                Spacer(minLength: 8)
+                if let status = blocked ?? store.inputCaption(target) {
+                    Text(verbatim: status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(status)
+                }
                 sendButton(ready: ready, busy: busy, blocked: blocked)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(minHeight: 48)
-        .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+        .frame(maxWidth: Theme.composerWidth)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        // A zero-height anchor on the card's top edge; the list stands on
+        // it, 8 above, over the page (not laid out with it).
+        .overlay(alignment: .topLeading) {
+            Color.clear
+                .frame(height: 0)
+                .overlay(alignment: .bottomLeading) {
+                    if let completion {
+                        MentionPopup(store: store, completion: completion)
+                            .padding(.leading, 8)
+                            .padding(.bottom, 8)
+                            .fixedSize()
+                            .transition(.opacity)
+                    }
+                }
+        }
         .onDrop(of: takesFiles ? [.fileURL, .image] : [], isTargeted: nil) { intake.take($0) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("unified-input-bar")
-    }
-
-    private func caption(_ text: String, symbol: String?) -> some View {
-        HStack(spacing: 4) {
-            if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
-            Text(verbatim: text).lineLimit(1).truncationMode(.middle)
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .padding(.leading, 4)
-        .padding(.top, 2)
     }
 
     private func editor(_ draft: ComposerDraft) -> some View {
@@ -163,7 +175,7 @@ private struct InputBarView: View {
             // conversation page reading keeps it.
             autofocus: store.inputPresence == .summoned,
             maximumHeight: Self.maxEditor,
-            onEscape: { store.input.escape() == .temporary },
+            onEscape: { store.escapeInput() == .temporary },
             onNew: nil,
             onEmptyTab: nil,
             onSend: { store.sendInput() },
@@ -179,7 +191,9 @@ private struct InputBarView: View {
                 store.setDraft(draft, for: target)
             }),
             focusToken: store.input.focusRequests,
-            onTab: { store.acceptSecretaryMention() }
+            onTab: { store.acceptMention() },
+            onMove: { store.moveMention($0) },
+            onAccept: { store.acceptMention() }
         )
         .frame(height: editorHeight)
         .overlay(alignment: .topLeading) {
@@ -203,13 +217,12 @@ private struct InputBarView: View {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(ready ? Theme.onPrimary : Theme.onSurfaceVariant)
                 }
             }
-            .frame(width: 28, height: 28)
-            .background(ready ? Theme.primary : Theme.containerHigh, in: Circle())
             .frame(width: 32, height: 32)
+            .background(ready ? Theme.primary : Theme.containerHigh, in: Circle())
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -226,38 +239,77 @@ private struct InputBarView: View {
     }
 }
 
-/// `lead ⌄` / `✦ Secretary ⌄`: the current target checked, with its
-/// committee and thread; tasks to continue; New task….
+/// A role's icon in its color: ✦ the Secretary (accent), a crown a chair
+/// (amber), a terminal a senator, three people a conference.
+struct RoleIcon: View {
+    let role: InputRole
+
+    var body: some View {
+        Image(systemName: role.symbol)
+            .foregroundStyle(role.tint)
+            .accessibilityHidden(true)
+    }
+}
+
+/// `✦ Secretary ⌄` / `♛ lead ⌄`: one flat menu, by section: the page's own
+/// target, the Secretary, the page's committee (chair first), everyone else
+/// live, then tasks to continue. Each row has its role's icon.
 private struct TargetMenu: View {
     let store: CoreStore
     let target: InputTarget
     let narrow: Bool
 
+    static let othersShown = 12
+
     var body: some View {
-        Menu {
-            if let own = store.pageTarget, store.inputPresence == .persistent {
-                item(own, title: store.inputDetail(own))
+        let candidates = store.mentionCandidates
+        let listed = Set(candidates.map(\.target))
+        let here = store.secretaryContext?.committee
+        let people = candidates.dropFirst()
+        let committee = people.filter { here != nil && $0.committee == here }
+        let others = people.filter { here == nil || $0.committee != here }
+        let recent = store.input.tasks.suffix(5).reversed().filter { target != .task($0.id) }
+        var extras: [InputTarget] = []
+        if let own = store.pageTarget, store.inputPresence == .persistent { extras.append(own) }
+        if !extras.contains(target) { extras.append(target) }
+        let unlisted = extras.filter { !listed.contains($0) }
+        let role = store.inputRole(target)
+        return Menu {
+            ForEach(unlisted, id: \.self) { choice in
+                item(choice, title: store.inputDetail(choice), role: store.inputRole(choice))
             }
-            if target != store.pageTarget || store.inputPresence != .persistent {
-                item(target, title: store.inputDetail(target))
+            if let secretary = candidates.first {
+                Section(L("sidebar.secretary")) {
+                    item(secretary.target, title: store.inputDetail(secretary.target), role: .secretary)
+                }
             }
-            let recent = store.input.tasks.suffix(5).reversed().filter { target != .task($0.id) }
-            if !recent.isEmpty {
-                Section(LFallback("input.continue_section", "Continue")) {
-                    ForEach(Array(recent)) { task in
-                        Button(store.inputDetail(.task(task.id))) { store.continueTask(task.id) }
+            if let here, !committee.isEmpty {
+                Section(here) {
+                    ForEach(committee) { item($0.target, title: $0.name, role: $0.role) }
+                }
+            }
+            if !others.isEmpty {
+                Section(LFallback("input.others_section", "Others")) {
+                    ForEach(others.prefix(Self.othersShown)) { candidate in
+                        item(candidate.target, title: candidate.committee.map { "\(candidate.name) · \($0)" } ?? candidate.name,
+                             role: candidate.role)
                     }
                 }
             }
-            Divider()
-            Menu(LFallback("input.new_task", "New Task…")) {
-                ForEach(store.taskRecipients, id: \.self) { recipient in
-                    Button(recipient.title) { store.chooseInputTarget(.newTask(recipient)) }
+            if !recent.isEmpty {
+                Section(LFallback("input.continue_section", "Continue")) {
+                    ForEach(Array(recent)) { task in
+                        Button {
+                            store.continueTask(task.id)
+                        } label: {
+                            Label(store.inputDetail(.task(task.id)), systemImage: store.inputRole(task.recipient).symbol)
+                        }
+                    }
                 }
             }
         } label: {
             // One text, so the menu keeps its order: `✦ Secretary ⌄`.
-            Text("\(store.inputShowsSparkle(target) ? Text(Image(systemName: "sparkle")) + Text(verbatim: " ") : Text(verbatim: ""))\(Text(verbatim: Self.clip(store.inputTitle(target), narrow: narrow))) \(Text(Image(systemName: "chevron.down")).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary))")
+            Text("\(Text(Image(systemName: role.symbol)).foregroundStyle(role.tint)) \(Text(verbatim: Self.clip(store.inputTitle(target), narrow: narrow))) \(Text(Image(systemName: "chevron.down")).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary))")
                 .font(.callout.weight(.medium))
                 .lineLimit(1)
         }
@@ -265,10 +317,11 @@ private struct TargetMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .frame(minWidth: 56, minHeight: 28, maxHeight: 28, alignment: .leading)
-        .padding(.leading, 4)
+        .padding(.horizontal, 4)
         .help(store.inputDetail(target))
         .accessibilityLabel(LFallback("input.recipient", "Recipient"))
         .accessibilityValue(store.inputDetail(target))
+        .accessibilityIdentifier("input-target-menu")
     }
 
     /// Usually 56–144 wide, 112 at most when narrow.
@@ -277,16 +330,84 @@ private struct TargetMenu: View {
         return title.count > limit ? title.prefix(limit - 1) + "…" : title
     }
 
-    @ViewBuilder private func item(_ choice: InputTarget, title: String) -> some View {
-        Button {
+    /// The current target checked.
+    private func item(_ choice: InputTarget, title: String, role: InputRole) -> some View {
+        Toggle(isOn: Binding(get: { choice == target }, set: { _ in
             store.chooseInputTarget(choice == store.pageTarget ? nil : choice)
-        } label: {
-            if choice == target {
-                Label(title, systemImage: "checkmark")
-            } else {
-                Text(verbatim: title)
+        })) {
+            Label(title, systemImage: role.symbol)
+        }
+    }
+}
+
+/// Another task beside the ones under way, in one click: to whom the
+/// editor addresses, else the Secretary.
+private struct NewTaskButton: View {
+    let store: CoreStore
+    let narrow: Bool
+
+    var body: some View {
+        let title = LFallback("input.new_task_button", "New Task")
+        Button { store.startNewTask() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "square.and.pencil")
+                if !narrow { Text(verbatim: title) }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 28, minHeight: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("input-new-task")
+    }
+}
+
+/// The `@` list, above the card: role icon, name, committee; the picked row
+/// tinted. ↑/↓ pick, Tab or Return (or a click) choose, Esc closes.
+private struct MentionPopup: View {
+    let store: CoreStore
+    let completion: MentionCompletion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(completion.candidates.enumerated()), id: \.element.id) { index, candidate in
+                let picked = index == completion.selected
+                Button { store.acceptMention(candidate) } label: {
+                    HStack(spacing: 8) {
+                        RoleIcon(role: candidate.role)
+                            .frame(width: 18)
+                        Text(verbatim: candidate.name)
+                            .foregroundStyle(Theme.onSurface)
+                            .lineLimit(1)
+                        if let committee = candidate.committee {
+                            Text(verbatim: committee)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .font(.callout)
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .background(picked ? Theme.primary.opacity(0.16) : .clear,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(candidate.committee.map { "\(candidate.name), \($0)" } ?? candidate.name)
+                .accessibilityAddTraits(picked ? .isSelected : [])
             }
         }
+        .padding(6)
+        .frame(width: 280, alignment: .leading)
+        .glassEffect(.regular, in: .rect(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(LFallback("input.mention_list", "Mention"))
+        .accessibilityIdentifier("mention-completion")
     }
 }
 

@@ -93,6 +93,13 @@ enum Snapshot {
             // ⌘J on a browse page: the Secretary, summoned in place.
             store.summonSecretary(text: "Summarize what waits on me")
             await shot("inbox-secretary")
+            // `@` in it: the completion list above the bar.
+            if let target = store.inputTarget {
+                let draft = store.draft(for: target)
+                store.setDraftText("@", for: target)
+                await shot("inbox-mention")
+                store.setDraft(draft, for: target)
+            }
             store.input.escape()
             // The pinned Secretary row's page (the fake's FAKE_SECRETARY).
             store.place = .secretary

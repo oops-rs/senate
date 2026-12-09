@@ -10005,6 +10005,23 @@
         }
       }
     },
+    "input.mention_list": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mention"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提及"
+          }
+        }
+      }
+    },
     "input.offline": {
       "extractionState": "manual",
       "localizations": {
@@ -10158,23 +10175,6 @@
         }
       }
     },
-    "input.sec_completion": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tab: ask Secretary instead"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "按 Tab 改为问秘书"
-          }
-        }
-      }
-    },
     "input.attach": {
       "extractionState": "manual",
       "localizations": {
@@ -10226,19 +10226,36 @@
         }
       }
     },
-    "input.new_task": {
+    "input.new_task_button": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New Task…"
+            "value": "New Task"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新任务…"
+            "value": "新任务"
+          }
+        }
+      }
+    },
+    "input.others_section": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Others"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他"
           }
         }
       }

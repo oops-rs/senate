@@ -396,8 +396,14 @@ struct ComposerTextView: NSViewRepresentable {
     var selection: Binding<NSRange?>?
     /// Bumped to take the keyboard.
     var focusToken = 0
-    /// Tab with text; true when handled (an `@sec` completion).
+    /// Tab with text; true when handled (an `@` completion accepted).
     var onTab: (() -> Bool)?
+    /// ↑ (-1) / ↓ (+1); true when handled (an `@` list is open), and the
+    /// cursor stays.
+    var onMove: ((Int) -> Bool)?
+    /// Return that would send; true when handled (an `@` completion
+    /// accepted) and nothing is sent.
+    var onAccept: (() -> Bool)?
 
     /// The height of `lines` lines of text at `fontSize`, with the insets.
     static func height(lines: Int, fontSize: CGFloat, verticalInset: CGFloat) -> CGFloat {
@@ -532,7 +538,13 @@ struct ComposerTextView: NSViewRepresentable {
                 cycle()
                 return true
             }
-            // The bottom bar's: Tab accepts an `@sec` completion, else moves
+            if commandSelector == #selector(NSResponder.moveUp(_:)), let move = parent.onMove, !marked, move(-1) {
+                return true
+            }
+            if commandSelector == #selector(NSResponder.moveDown(_:)), let move = parent.onMove, !marked, move(1) {
+                return true
+            }
+            // The bottom bar's: Tab accepts an `@` completion, else moves
             // on in the window's key-view order, as ⇧Tab moves back.
             if commandSelector == #selector(NSResponder.insertTab(_:)), let tab = parent.onTab, !marked {
                 if !tab() { textView.window?.selectNextKeyView(textView) }
@@ -556,6 +568,7 @@ struct ComposerTextView: NSViewRepresentable {
                 recomputeHeight(for: textView)
                 return true
             case .send:
+                if let accept = parent.onAccept, accept() { return true }
                 parent.onSend()
                 return true
             }

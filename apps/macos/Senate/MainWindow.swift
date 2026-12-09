@@ -57,9 +57,6 @@ struct MainWindow: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    SecretaryToolbarItem(store: store)
-                }
                 if store.state.online, let warning = store.activeCoreError {
                     ToolbarItem(placement: .primaryAction) {
                         CoreWarningToolbarItem(store: store, message: warning)

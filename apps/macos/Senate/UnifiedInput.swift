@@ -6,7 +6,7 @@ import SwiftUI
 //
 // - Page presence (`CoreStore.inputPresence`): from the page alone.
 //   Conversation pages keep the bar; browse pages and a terminal-only
-//   session collapse it to nothing until ⌘J or the toolbar's ✦ summon it.
+//   session collapse it to nothing until ⌘J (or the View menu) summons it.
 // - The editor (`InputBar.override`, `InputBar.drafts`): whom it addresses
 //   and what is written to each, by `DraftKey`.
 // - The tasks (`InputBar.tasks`): each tracked request's thread, progress,
@@ -15,6 +15,8 @@ import SwiftUI
 // - The Secretary's app control (`SecretaryActions.swift`): one pending
 //   confirmation (`InputBar.proposal`) and one short receipt
 //   (`InputBar.receipt`), in the same slot as the preview.
+// - The `@` completion (`CoreStore.mentionCompletion`): from the draft's
+//   text and cursor; its pick and Esc dismissal in `InputBar`.
 
 /// Whom a tracked task (a request whose thread is followed) is addressed to.
 enum TaskRecipient: Hashable {
@@ -141,7 +143,67 @@ enum InputEscape: Equatable {
     /// The temporary target: the previous one is back, and so should the
     /// keyboard be where it was.
     case temporary
+    /// The `@` completion list, closed; the text is as it was.
+    case mention
     case none
+}
+
+/// What a target is, as its icon says in the target menu and the `@` list.
+enum InputRole: Equatable {
+    case secretary, chair, senator, conference, thread
+
+    var symbol: String {
+        switch self {
+        case .secretary: "sparkles"
+        case .chair: "crown"
+        case .senator: "terminal"
+        case .conference: "person.3"
+        case .thread: "number"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .secretary: Theme.primary
+        case .chair: Theme.attention
+        default: .secondary
+        }
+    }
+}
+
+/// Someone the editor can address: a row of the target menu and of the `@`
+/// list.
+struct MentionCandidate: Identifiable, Equatable {
+    let target: InputTarget
+    let name: String
+    let committee: String?
+    let role: InputRole
+    /// Matched by prefix as well as the name: the committee, the runtime,
+    /// the Secretary's aliases.
+    let keywords: [String]
+
+    var id: InputTarget { target }
+}
+
+/// `@query` in the editor: from an `@` at the start or after whitespace to
+/// the end of that word, in UTF-16 (`NSRange`, as the text view counts).
+struct MentionToken: Equatable {
+    let range: NSRange
+    /// What was typed between the `@` and the cursor.
+    let query: String
+}
+
+/// The `@` list as shown: the token it completes, its rows, the one picked.
+struct MentionCompletion: Equatable {
+    let token: MentionToken
+    let candidates: [MentionCandidate]
+    let selected: Int
+}
+
+/// Where an `@` completion sits: the draft and the `@`'s offset.
+struct MentionAnchor: Equatable {
+    let key: DraftKey
+    let location: Int
 }
 
 struct InputTask: Identifiable {
@@ -227,6 +289,10 @@ final class InputBar {
     @ObservationIgnored private let defaults: UserDefaults?
     /// Set by tests: posts instead of the core.
     @ObservationIgnored var transport: TaskTransport?
+    /// The `@` row picked with ↑/↓, for the query it was picked in.
+    private(set) var mentionPick: (anchor: MentionAnchor, query: String, index: Int)?
+    /// An `@` list closed with Esc: it stays closed while that `@` stands.
+    private(set) var mentionDismissed: MentionAnchor?
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
@@ -249,6 +315,27 @@ final class InputBar {
         guard old != draft else { return }
         drafts[key] = draft.isEmpty ? nil : draft
         if case .thread = key.target, old?.text != draft.text { persist() }
+        // The `@` that was dismissed is gone: a new one opens the list again.
+        if let dismissed = mentionDismissed, dismissed.key == key {
+            let text = draft.text as NSString
+            if dismissed.location >= text.length || text.character(at: dismissed.location) != 0x40 {
+                mentionDismissed = nil
+            }
+        }
+    }
+
+    func pickMention(_ anchor: MentionAnchor, query: String, index: Int) {
+        mentionPick = (anchor, query, index)
+    }
+
+    func dismissMention(_ anchor: MentionAnchor) {
+        mentionDismissed = anchor
+        mentionPick = nil
+    }
+
+    func clearMention() {
+        mentionPick = nil
+        mentionDismissed = nil
     }
 
     /// After a send: clear what was sent and keep what was written since.
@@ -298,6 +385,7 @@ final class InputBar {
         temporary = nil
         preview = nil
         receipt = nil
+        clearMention()
     }
 
     /// The slot above the capsules: an opened reply, else the pending
@@ -399,6 +487,7 @@ final class InputBar {
         proposal = nil
         receipt = nil
         lastSecretaryActivity = nil
+        clearMention()
     }
 
     // MARK: Receipts and confirmations
@@ -576,8 +665,19 @@ extension CoreStore {
 
     /// The senator of the session shown, when it can be addressed directly.
     var senatorRecipient: TaskRecipient? {
-        guard case let .session(id) = place, let session = session(id),
-              let committee = session.committee, !committee.isEmpty,
+        guard case let .session(id) = place else { return nil }
+        return senatorRecipient(session: id)
+    }
+
+    /// A session's senator, when it can be addressed directly (not the
+    /// Secretary's own session).
+    func senatorRecipient(session id: String) -> TaskRecipient? {
+        guard secretarySession?.sessionId != id, let session = session(id) else { return nil }
+        return Self.senatorRecipient(session)
+    }
+
+    static func senatorRecipient(_ session: SessionLine) -> TaskRecipient? {
+        guard let committee = session.committee, !committee.isEmpty,
               session.mention.hasPrefix("[senator::"), session.mention.hasSuffix("]") else { return nil }
         return .senator(committee: committee, alias: session.shortDisplayName,
                         senator: String(session.mention.dropFirst().dropLast()))
@@ -818,7 +918,7 @@ extension CoreStore {
 
     // MARK: Actions
 
-    /// ⌘J and the toolbar's ✦: the Secretary, about this page, in the
+    /// ⌘J (and the View menu): the Secretary, about this page, in the
     /// editor, focused. Again on the same target keeps what is written. On
     /// the Secretary's own page, its editor.
     func summonSecretary(text: String? = nil) {
@@ -870,32 +970,262 @@ extension CoreStore {
         openThread(committee: committee, root: root)
     }
 
-    /// `@sec…` at the start of the editor: what Tab completes to the
-    /// Secretary.
-    nonisolated static func secretaryMention(in text: String) -> Range<String.Index>? {
-        guard text.hasPrefix("@") else { return nil }
-        let end = text.firstIndex(where: \.isWhitespace) ?? text.endIndex
-        let token = text[..<end].lowercased()
-        guard token.count >= 4, "@secretary".hasPrefix(token) else { return nil }
-        return text.startIndex..<end
+    // MARK: Roles
+
+    /// What a target is: the Secretary, a committee's chair, a senator, a
+    /// conference room or a thread.
+    func inputRole(_ target: InputTarget) -> InputRole {
+        switch target {
+        case .secretaryIntro:
+            return .secretary
+        case let .session(id):
+            if secretarySession?.sessionId == id { return .secretary }
+            guard let line = session(id) else { return .senator }
+            if line.chair { return .chair }
+            guard let recipient = Self.senatorRecipient(line) else { return .senator }
+            return inputRole(recipient)
+        case .thread:
+            return .thread
+        case .conference:
+            return .conference
+        case let .newTask(recipient):
+            return inputRole(recipient)
+        case let .task(id):
+            return input.task(id).map { inputRole($0.recipient) } ?? .secretary
+        }
     }
 
-    /// Tab after `@sec…`: the editor addresses the Secretary, and the text
-    /// after the mention is its draft. False when there is no mention to
-    /// accept.
+    func inputRole(_ recipient: TaskRecipient) -> InputRole {
+        switch recipient {
+        case .secretary:
+            return .secretary
+        case let .senator(committee, _, senator):
+            return isChair(senator, of: committee) ? .chair : .senator
+        }
+    }
+
+    /// Whether `senator` (`senator::name`, bracketed or not) chairs
+    /// `committee`, by the roster or a session here that says so.
+    func isChair(_ senator: String, of committee: String) -> Bool {
+        let name = Self.senatorName(senator)
+        if roster.contains(where: { $0.committee == committee && $0.chairId.map(Self.senatorName) == name }) {
+            return true
+        }
+        return state.groups.flatMap(\.sessions).contains {
+            $0.chair && $0.committee == committee && Self.senatorName($0.mention) == name
+        }
+    }
+
+    /// A senator id's name: `[senator::lead]`, `senator::lead`, `lead` and
+    /// `other-senate/senator::lead` are all `lead`.
+    nonisolated static func senatorName(_ id: String) -> String {
+        var id = Substring(id)
+        if id.hasPrefix("["), id.hasSuffix("]") { id = id.dropFirst().dropLast() }
+        if let range = id.range(of: "senator::", options: .backwards) { id = id[range.upperBound...] }
+        return String(id)
+    }
+
+    // MARK: Whom the editor can address
+
+    /// The Secretary first, then the live chairs and senators: the page's
+    /// committee first, chairs before members. A session shown on its own
+    /// page is that page's target; anyone else is a new task to them.
+    var mentionCandidates: [MentionCandidate] {
+        let secretaryTarget = place == .secretary ? pageTarget ?? .newTask(secretaryRecipient)
+            : .newTask(secretaryRecipient)
+        let secretaryName = L("sidebar.secretary")
+        var out = [MentionCandidate(
+            target: secretaryTarget, name: secretaryName, committee: secretaryRecipient.committee, role: .secretary,
+            keywords: ["secretary", "sec", "秘书", secretaryName])]
+
+        var people: [MentionCandidate] = []
+        var seen: Set<String> = []
+        for line in state.groups.flatMap(\.sessions) where line.active && line.sessionId != secretarySession?.sessionId {
+            guard case let .senator(committee, alias, senator)? = Self.senatorRecipient(line) else { continue }
+            guard seen.insert("\(committee)/\(Self.senatorName(senator))").inserted else { continue }
+            let target: InputTarget = pageTarget == .session(line.sessionId) ? .session(line.sessionId)
+                : .newTask(.senator(committee: committee, alias: alias, senator: senator))
+            let chair = line.chair || isChair(senator, of: committee)
+            people.append(MentionCandidate(target: target, name: alias, committee: committee,
+                                           role: chair ? .chair : .senator, keywords: [committee, line.runtime]))
+        }
+        // Live chairs and members elsewhere, by the roster.
+        for entry in roster {
+            var seats: [(id: String, name: String, runtime: String?, chair: Bool)] = []
+            if entry.chairLive, let chair = entry.chairId {
+                let name = entry.chairDisplayName ?? Self.senatorName(chair)
+                seats.append((chair, name, entry.members.first { Self.senatorName($0.senatorId) == Self.senatorName(chair) }?.runtime, true))
+            }
+            for member in entry.members where member.active {
+                seats.append((member.senatorId, member.displayName, member.runtime, false))
+            }
+            for seat in seats {
+                let name = Self.senatorName(seat.id)
+                guard !name.isEmpty, seen.insert("\(entry.committee)/\(name)").inserted else { continue }
+                let senator = Self.senatorName(seat.id) == seat.id ? "senator::\(seat.id)" : seat.id
+                people.append(MentionCandidate(
+                    target: .newTask(.senator(committee: entry.committee, alias: seat.name, senator: senator)),
+                    name: seat.name, committee: entry.committee, role: seat.chair ? .chair : .senator,
+                    keywords: [entry.committee, seat.runtime ?? ""]))
+            }
+        }
+        let here = secretaryContext?.committee
+        people.sort { a, b in
+            if (a.committee == here) != (b.committee == here) { return a.committee == here }
+            if a.committee != b.committee { return (a.committee ?? "") < (b.committee ?? "") }
+            if (a.role == .chair) != (b.role == .chair) { return a.role == .chair }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+        out += people
+        return out
+    }
+
+    /// The `@` word the cursor is in: `@` at the start of the text or after
+    /// whitespace, the cursor after it and inside the same word. A selection
+    /// (not a caret) has none.
+    nonisolated static func mentionToken(in text: String, selection: NSRange?) -> MentionToken? {
+        if let selection, selection.length > 0 { return nil }
+        let string = text as NSString
+        let cursor = min(selection?.location ?? string.length, string.length)
+        func space(_ index: Int) -> Bool {
+            UnicodeScalar(string.character(at: index)).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
+        }
+        var start = cursor
+        while start > 0, !space(start - 1) { start -= 1 }
+        guard start < cursor, string.character(at: start) == 0x40 else { return nil }
+        var end = cursor
+        while end < string.length, !space(end) { end += 1 }
+        let query = string.substring(with: NSRange(location: start + 1, length: cursor - start - 1))
+        guard !query.contains("@") else { return nil }
+        return MentionToken(range: NSRange(location: start, length: end - start), query: query)
+    }
+
+    /// The candidates `query` matches, best first: a name that starts
+    /// with it, a name that has it, then a committee, runtime or alias that
+    /// starts with it. At most `limit`.
+    nonisolated static func filterMentions(_ candidates: [MentionCandidate], query: String,
+                                           limit: Int = 8) -> [MentionCandidate] {
+        let query = query.lowercased()
+        guard !query.isEmpty else { return Array(candidates.prefix(limit)) }
+        let ranked = candidates.enumerated().compactMap { index, candidate -> (Int, Int, MentionCandidate)? in
+            let name = candidate.name.lowercased()
+            let rank: Int
+            if name.hasPrefix(query) { rank = 0 }
+            else if name.contains(query) { rank = 1 }
+            else if candidate.keywords.contains(where: { !$0.isEmpty && $0.lowercased().hasPrefix(query) }) { rank = 2 }
+            else { return nil }
+            return (rank, index, candidate)
+        }
+        return ranked.sorted { ($0.0, $0.1) < ($1.0, $1.1) }.prefix(limit).map(\.2)
+    }
+
+    /// The `@` list for the editor's draft now, unless closed with Esc.
+    var mentionCompletion: MentionCompletion? {
+        guard let target = inputTarget else { return nil }
+        let draft = draft(for: target)
+        guard let token = Self.mentionToken(in: draft.text, selection: draft.selection) else { return nil }
+        let anchor = MentionAnchor(key: draftKey(target), location: token.range.location)
+        guard input.mentionDismissed != anchor else { return nil }
+        let candidates = Self.filterMentions(mentionCandidates, query: token.query)
+        guard !candidates.isEmpty else { return nil }
+        var selected = 0
+        if let pick = input.mentionPick, pick.anchor == anchor, pick.query == token.query {
+            selected = min(pick.index, candidates.count - 1)
+        }
+        return MentionCompletion(token: token, candidates: candidates, selected: selected)
+    }
+
+    /// ↑ / ↓ while the `@` list shows: the pick moves (round), the cursor
+    /// does not. False with no list.
     @discardableResult
-    func acceptSecretaryMention() -> Bool {
-        guard let target = inputTarget, !target.isSecretaryRequest, !inputShowsSparkle(target) else { return false }
-        let text = draft(for: target).text
-        guard let mention = Self.secretaryMention(in: text) else { return false }
-        let rest = String(text[mention.upperBound...].drop { $0.isWhitespace })
-        setDraftText("", for: target)
-        let secretary = InputTarget.newTask(secretaryRecipient)
-        input.choose(secretary)
-        let current = draft(for: secretary).text
-        setDraft(ComposerDraft(text: current.isEmpty ? rest : current + "\n" + rest), for: secretary)
-        input.requestFocus()
+    func moveMention(_ delta: Int) -> Bool {
+        guard let target = inputTarget, let completion = mentionCompletion else { return false }
+        let count = completion.candidates.count
+        let index = ((completion.selected + delta) % count + count) % count
+        input.pickMention(MentionAnchor(key: draftKey(target), location: completion.token.range.location),
+                          query: completion.token.query, index: index)
         return true
+    }
+
+    /// Tab, Return or a click in the `@` list: the editor addresses the
+    /// candidate (the picked one when nil), the `@query` word leaves the
+    /// text, and the rest of the text goes with it. False with no list.
+    @discardableResult
+    func acceptMention(_ candidate: MentionCandidate? = nil) -> Bool {
+        guard let target = inputTarget, let completion = mentionCompletion else { return false }
+        let choice = candidate ?? completion.candidates[completion.selected]
+        let token = completion.token.range
+        let text = draft(for: target).text as NSString
+        var rest = text.replacingCharacters(in: token, with: "") as NSString
+        var cursor = token.location
+        if cursor == 0 {
+            let trimmed = String((rest as String).drop { $0.isWhitespace })
+            rest = trimmed as NSString
+        } else if cursor < rest.length,
+                  let next = UnicodeScalar(rest.character(at: cursor)), CharacterSet.whitespaces.contains(next),
+                  let before = UnicodeScalar(rest.character(at: cursor - 1)), CharacterSet.whitespaces.contains(before) {
+            // `a @lead b` is `a b`, not `a  b`.
+            rest = rest.replacingCharacters(in: NSRange(location: cursor, length: 1), with: "") as NSString
+        }
+        input.clearMention()
+        if choice.target == target {
+            var draft = draft(for: target)
+            draft.text = rest as String
+            draft.selection = NSRange(location: cursor, length: 0)
+            setDraft(draft, for: target)
+            input.requestFocus()
+            return true
+        }
+        var left = draft(for: target)
+        left.text = ""
+        left.selection = nil
+        setDraft(left, for: target)
+        chooseInputTarget(choice.target)
+        let destination = inputTarget ?? choice.target
+        var moved = draft(for: destination)
+        if rest.length > 0 {
+            if moved.text.isEmpty {
+                moved.text = rest as String
+            } else {
+                cursor += (moved.text as NSString).length + 1
+                moved.text += "\n" + (rest as String)
+            }
+            moved.selection = NSRange(location: cursor, length: 0)
+            setDraft(moved, for: destination)
+        }
+        return true
+    }
+
+    /// Esc in the editor, innermost first: the `@` list, then what
+    /// `InputBar.escape` unwinds.
+    @discardableResult
+    func escapeInput() -> InputEscape {
+        if let target = inputTarget, let completion = mentionCompletion {
+            input.dismissMention(MentionAnchor(key: draftKey(target), location: completion.token.range.location))
+            return .mention
+        }
+        return input.escape()
+    }
+
+    /// The bar's New Task: a fresh request beside the tasks under way, to
+    /// whom the editor addresses (a task's recipient, a session's senator),
+    /// else the Secretary about this page.
+    func startNewTask() {
+        let recipient: TaskRecipient
+        switch inputTarget {
+        case let .newTask(current)?:
+            recipient = current
+        case let .task(id)?:
+            recipient = input.task(id)?.recipient ?? secretaryRecipient
+        case let .session(id)?:
+            recipient = senatorRecipient(session: id) ?? secretaryRecipient
+        default:
+            recipient = secretaryRecipient
+        }
+        quickJumpShown = false
+        input.closePreview()
+        input.choose(.newTask(recipient))
+        input.requestFocus()
     }
 
     /// Return in the editor, or its send button. Addressed to the
@@ -976,30 +1306,5 @@ extension CoreStore {
         }, read: { receipt in
             try await secretaryActivity(core: core, receipt: receipt)
         })
-    }
-}
-
-/// The toolbar's ✦: summons the Secretary into the bottom editor (⌘J), and
-/// shows when tasks are under way or have replied.
-struct SecretaryToolbarItem: View {
-    let store: CoreStore
-
-    var body: some View {
-        let input = store.input
-        Button { store.summonSecretary() } label: {
-            Label(L("sidebar.secretary"), systemImage: "sparkle")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(input.hasAttention ? Theme.primary : .primary)
-                .overlay(alignment: .topTrailing) {
-                    if input.hasAttention {
-                        Circle().fill(Theme.primary).frame(width: 5, height: 5)
-                            .offset(x: 3, y: -2)
-                    }
-                }
-        }
-        .help(LFallback("input.summon", "Ask Secretary (⌘J)"))
-        .accessibilityValue(input.unreadCount > 0 ? L("secretary.overlay.reply_ready")
-                            : input.workingCount > 0 ? L("status.working") : "")
-        .accessibilityIdentifier("secretary-summon")
     }
 }
