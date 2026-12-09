@@ -1,20 +1,21 @@
 import SenateCore
 import SwiftUI
 
-/// The person's activity on this Mac, on the profile: the range's headline
-/// numbers, a year of days (with the streak), the hours of the day they
-/// work, the committees and repos they spend it on.
+/// The person's activity on this Mac, on the profile, the way a code host
+/// shows a year of contributions: how many things they did in the last
+/// year over a full year of days (with the streak), the year's headline
+/// numbers, then an overview: the hours of the day they work, the
+/// committees and repos they spend it on.
 ///
 /// Cheap to keep on screen: it reads nothing observable from the store in
-/// its body (the core's state ticks pass it by); the year's cells are worked
-/// out once per report, not per frame; the heatmap and the hours are each
-/// one `Canvas`, and hovering redraws only the one hovered.
+/// its body (the core's state ticks pass it by); the year is asked for
+/// once, and again only while the history is still being read; its cells
+/// are worked out once per report, not per frame; the heatmap and the hours
+/// are each one `Canvas`, and hovering redraws only the one hovered.
 struct ProfileStats: View {
     let store: CoreStore
-    @AppStorage("profile.statsRange") private var range = StatsRange.month
     @State private var year: StatsReport?
     @State private var cells: [Heatmap.Cell] = []
-    @State private var report: StatsReport?
     @State private var error: String?
 
     var body: some View {
@@ -26,36 +27,35 @@ struct ProfileStats: View {
                 if let year, year.currentStreak > 0 {
                     StreakPill(current: year.currentStreak, longest: year.longestStreak)
                 }
-                Spacer(minLength: Theme.Space.m)
-                Picker(L("stats.range"), selection: $range) {
-                    ForEach(StatsRange.allCases) { Text(verbatim: $0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
+                Spacer(minLength: 0)
             }
             if let error {
                 Text(verbatim: error).foregroundStyle(Theme.onSurfaceVariant)
-            } else if let year, let report {
-                if year.indexing || report.indexing {
-                    Indexing(report: year.indexing ? year : report)
-                }
-                Headline(days: report.days)
-                Panel(title: L("stats.heatmap"),
-                      note: L("stats.streaks", Int64(year.currentStreak), Int64(year.longestStreak))) {
+            } else if let year {
+                if year.indexing { Indexing(report: year) }
+                Panel(title: L("stats.year_count", Int64(Self.activities(year.days))),
+                      note: L("stats.streaks", Int64(year.currentStreak), Int64(year.longestStreak)),
+                      prominent: true) {
                     Heatmap(cells: cells)
                 }
-                if report.days.allSatisfy({ $0.activeSecs == 0 && $0.prompts == 0 && $0.messages == 0 }) {
+                Headline(days: year.days)
+                if Self.activities(year.days) == 0 && year.days.allSatisfy({ $0.activeSecs == 0 }) {
                     Text(verbatim: L("stats.empty"))
                         .foregroundStyle(Theme.onSurfaceVariant)
                         .padding(.horizontal, Theme.Space.s)
                 } else {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: Theme.Space.m) { lower(report) }
-                        VStack(alignment: .leading, spacing: Theme.Space.m) { lower(report) }
+                    VStack(alignment: .leading, spacing: Theme.Space.m) {
+                        Text(verbatim: L("stats.overview"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.onSurface)
+                            .accessibilityAddTraits(.isHeader)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .top, spacing: Theme.Space.m) { overview(year) }
+                            VStack(alignment: .leading, spacing: Theme.Space.m) { overview(year) }
+                        }
                     }
                 }
-                ForEach(report.notes, id: \.self) { note in
+                ForEach(year.notes, id: \.self) { note in
                     Text(verbatim: note).font(Theme.Fonts.meta).foregroundStyle(Theme.onSurfaceVariant)
                 }
             } else {
@@ -64,59 +64,55 @@ struct ProfileStats: View {
         }
         .font(Theme.Fonts.text)
         .foregroundStyle(Theme.onSurface)
-        .task(id: range) { await load() }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task { await load() }
     }
 
-    @ViewBuilder private func lower(_ report: StatsReport) -> some View {
-        Panel(title: L("stats.hours")) { Hours(hours: report.hours) }
-            .frame(minWidth: 300, maxWidth: .infinity)
+    @ViewBuilder private func overview(_ report: StatsReport) -> some View {
         Panel(title: L("stats.top_committees")) {
             Ranked(ranks: report.topCommittees, tint: Theme.committee) { store.place = .committee($0) }
         }
         .frame(minWidth: 220, maxWidth: .infinity)
         Panel(title: L("stats.top_repos")) { Ranked(ranks: report.topRepos, tint: Theme.primary) }
             .frame(minWidth: 220, maxWidth: .infinity)
+        Panel(title: L("stats.hours")) { Hours(hours: report.hours) }
+            .frame(minWidth: 300, maxWidth: .infinity)
     }
 
-    /// The year once (the heatmap and streaks), the range for the rest;
-    /// while the history is still being read, both again every few seconds,
-    /// what is shown kept until the new numbers replace it.
+    /// What the person did, the count over the heatmap: the prompts they
+    /// gave and the messages they posted.
+    static func activities(_ days: [StatsDay]) -> UInt64 {
+        days.reduce(0) { $0 + $1.prompts + $1.messages }
+    }
+
+    /// The year, once; while the history is still being read, again every
+    /// few seconds, what is shown kept until new numbers replace it (and
+    /// not replaced by the same ones, so nothing redraws for nothing).
     private func load() async {
         guard let core = store.core else { return }
         let tz = TimeZone.current.identifier
         while !Task.isCancelled {
             let today = Date()
             do {
-                if year == nil || year?.indexing == true {
-                    let next = try await core.stats(
-                        from: StatsRange.day(today, minus: 364), to: StatsRange.day(today), tz: tz)
-                    if next != year {
-                        cells = Heatmap.cells(next.days, through: today)
-                        year = next
-                    }
+                let next = try await core.stats(
+                    from: StatsRange.day(today, minus: 364), to: StatsRange.day(today), tz: tz)
+                if next != year {
+                    cells = Heatmap.cells(next.days, through: today)
+                    year = next
                 }
-                let next = range == .year
-                    ? year
-                    : try await core.stats(
-                        from: StatsRange.day(today, minus: range.days - 1), to: StatsRange.day(today), tz: tz)
-                if next != report { report = next }
                 error = nil
             } catch {
                 self.error = describe(error)
                 return
             }
-            guard year?.indexing == true || report?.indexing == true else { return }
+            guard year?.indexing == true else { return }
             try? await Task.sleep(for: .seconds(3))
         }
     }
 }
 
-enum StatsRange: String, CaseIterable, Identifiable {
-    case week, month, year
-    var id: String { rawValue }
-    var days: Int { switch self { case .week: 7; case .month: 30; case .year: 365 } }
-    var title: String { L("stats.range_\(rawValue)") }
-
+/// Days as the core's stats name them.
+enum StatsRange {
     nonisolated static func day(_ date: Date, minus days: Int = 0) -> String {
         let cal = Calendar.current
         let d = cal.date(byAdding: .day, value: -days, to: date) ?? date
@@ -132,14 +128,17 @@ enum StatsRange: String, CaseIterable, Identifiable {
 private struct Panel<Content: View>: View {
     let title: String
     var note: String?
+    /// The title as the surface's heading (the year's count), not a label.
+    var prominent = false
     @ViewBuilder let content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
             HStack(alignment: .firstTextBaseline) {
                 Text(verbatim: title)
-                    .font(Theme.Fonts.label)
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .font(prominent ? .system(size: 13, weight: .semibold) : Theme.Fonts.label)
+                    .foregroundStyle(prominent ? Theme.onSurface : Theme.onSurfaceVariant)
+                    .monospacedDigit()
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: Theme.Space.s)
                 if let note {
@@ -179,7 +178,7 @@ private struct StreakPill: View {
 
 // MARK: - Headline numbers
 
-/// Five numbers for the range, each a tile.
+/// Five numbers for the year, each a tile.
 struct Headline: View {
     let days: [StatsDay]
 

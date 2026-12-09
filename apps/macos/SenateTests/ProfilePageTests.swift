@@ -1,10 +1,12 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Senate
 import SenateCore
 
-/// The committee page's title-bar subtitle and the profile's heatmap cells,
-/// as the Canvas draws and the hover tells them.
+/// The committee page's title-bar subtitle, the profile's year of activity
+/// (its count and heatmap cells, as the Canvas draws and the hover tells
+/// them) and the picture the profile editor takes.
 @MainActor
 struct ProfilePageTests {
     private func day(_ date: String, secs: UInt64, sessions: UInt64) -> StatsDay {
@@ -51,5 +53,55 @@ struct ProfilePageTests {
             committee: "payments", chairId: nil, chairDisplayName: nil, chairLive: false,
             activeMembers: 0, pending: 0, members: [])
         #expect(!CommitteePage.subtitle(chairless).contains("ledger"))
+    }
+
+    @Test func yearCountsPromptsAndMessages() {
+        let a = StatsDay(date: "2026-11-24", sessions: 2, sessionsStarted: 2, activeSecs: 3600, prompts: 1,
+                         agentTurns: 1, toolCalls: 9, commands: 0, edits: 0, mcpCalls: 0, messages: 4,
+                         threadsOpened: 0, threadsClosed: 0, threadsTaken: 0, threadsAnswered: 0,
+                         approvalsDecided: 0)
+        let b = day("2026-11-02", secs: 0, sessions: 0)
+        // One prompt each, plus four messages; sessions and tool calls are not counted.
+        #expect(ProfileStats.activities([a, b]) == 6)
+        #expect(ProfileStats.activities([]) == 0)
+    }
+
+    @Test func pictureFromPhotoDataIsStoredRoundAndRemoved() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("profile-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = UserDefaults(suiteName: "profile-tests-\(UUID().uuidString)")!
+        let profile = LocalProfile(defaults: defaults, folder: folder)
+        #expect(profile.picture == nil)
+
+        // A wide photo, as the picker hands it over: PNG data.
+        let photo = NSImage(size: NSSize(width: 40, height: 20))
+        photo.lockFocus()
+        NSColor.systemTeal.setFill()
+        NSRect(x: 0, y: 0, width: 40, height: 20).fill()
+        photo.unlockFocus()
+        let rep = NSBitmapImageRep(data: photo.tiffRepresentation!)!
+        let data = rep.representation(using: .png, properties: [:])!
+
+        try profile.setPicture(data: data)
+        #expect(profile.picture?.size == NSSize(width: LocalProfile.side, height: LocalProfile.side))
+        let stored = folder.appendingPathComponent("avatar.png")
+        #expect(FileManager.default.fileExists(atPath: stored.path))
+        // Kept across launches.
+        #expect(LocalProfile(defaults: defaults, folder: folder).picture != nil)
+
+        profile.removePicture()
+        #expect(profile.picture == nil)
+        #expect(!FileManager.default.fileExists(atPath: stored.path))
+    }
+
+    @Test func pictureFromDataThatIsNoImageIsRefused() {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("profile-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let profile = LocalProfile(defaults: UserDefaults(suiteName: "profile-tests-\(UUID().uuidString)")!,
+                                   folder: folder)
+        #expect(throws: (any Error).self) { try profile.setPicture(data: Data("not an image".utf8)) }
+        #expect(profile.picture == nil)
     }
 }
