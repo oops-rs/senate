@@ -192,6 +192,8 @@ final class CoreStore {
     /// the Secretary's app control. Kept across pages.
     var inboxFilter: InboxView.Filter = .all
     var inboxCommittee: String?
+    /// The Inbox filter menu's Type: permissions, escalations or threads.
+    var inboxItemType: InboxView.ItemType = .all
     /// The Quick Jump palette (⌘K) is open.
     var quickJumpShown = false
     /// The window's one bottom editor: its target, every target's draft,
@@ -403,6 +405,12 @@ final class CoreStore {
 
     /// The search, trimmed; empty when not searching.
     var query: String { search.trimmingCharacters(in: .whitespaces) }
+
+    /// The `committee:root` keys of the threads escalated to the person,
+    /// which the Inbox's Type filter counts as escalations.
+    var escalatedThreadKeys: Set<String> {
+        Set(state.inbox.lazy.filter(\.escalated).map(\.key))
+    }
 
     /// The inbox, narrowed to one agent when a filter is set and to what
     /// matches the search. A thread put to the person waits on them

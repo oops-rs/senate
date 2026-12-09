@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import SenateCore
 
@@ -12,16 +13,21 @@ struct InspectorPanel: View {
     @Bindable var store: CoreStore
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                switch store.inspectorTab {
-                case .context: InspectorContext(store: store)
-                case .needsYou: InspectorNeedsYou(store: store)
+        Group {
+            switch store.inspectorTab {
+            case .context:
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        InspectorContext(store: store)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            case .needsYou:
+                // A list of its own, so a two-finger swipe decides a row.
+                InspectorNeedsYou(store: store)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             InspectorTabBar(tab: $store.inspectorTab, waiting: store.state.online ? store.waitingCount : 0)
@@ -213,6 +219,9 @@ private struct InspectorGroup<Content: View>: View {
 /// An Xcode-style inspector row: right-aligned muted label beside its value.
 private struct Fact<Value: View>: View {
     let label: String
+    /// It holds a button (an arrow, Copy): its parts stay separate for
+    /// VoiceOver rather than read as one.
+    var actionable = false
     @ViewBuilder let value: Value
 
     var body: some View {
@@ -228,8 +237,38 @@ private struct Fact<Value: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 1.5)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: actionable ? .contain : .combine)
     }
+}
+
+/// A fact's value with Xcode's trailing go-to arrow: the arrow reveals or
+/// opens what the value names.
+private struct FactLink<Value: View>: View {
+    let help: String
+    let action: () -> Void
+    @ViewBuilder let value: Value
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            value
+            Spacer(minLength: 0)
+            Button(action: action) {
+                Image(systemName: "arrow.right.circle.fill")
+                    .font(.system(size: 12))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.secondary)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(help)
+            .accessibilityLabel(help)
+        }
+    }
+}
+
+/// Reveal a folder in a Finder window rooted at it.
+@MainActor func revealInFinder(_ dir: String) {
+    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir)
 }
 
 /// A row of the inspector that opens something: hovered, it lights.
@@ -283,26 +322,94 @@ private struct InspectorEmpty: View {
     }
 }
 
-/// The open session: its workspace and runtime properties in Xcode's
-/// two-column right-aligned inspector grid.
+/// The open session: who the senator is (as Xcode's Identity inspector
+/// reads), then its workspace and runtime, in Xcode's two-column
+/// right-aligned grid. Read-only: the core has no alias or duty setter yet.
 private struct SessionFacts: View {
     let store: CoreStore
     let session: SessionLine
 
     var body: some View {
         let s = session
-        InspectorGroup(title: L("inspector.workspace"), showsDivider: false) {
+        let roster = s.committee.flatMap { c in store.roster.first { $0.committee == c } }
+        InspectorGroup(title: L("inspector.senator"), showsDivider: false) {
+            Fact(label: L("inspector.alias")) {
+                Text(verbatim: s.displayName)
+                    .fontWeight(.medium)
+                    .textSelection(.enabled)
+            }
+            Fact(label: L("inspector.senator_id")) {
+                Text(verbatim: Mentions.id(s.mention))
+                    .font(.system(size: 11, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(Mentions.id(s.mention))
+            }
+            if let committee = s.committee {
+                Fact(label: LFallback("summary.committee", "Committee"), actionable: true) {
+                    FactLink(help: L("committees.open", committee)) {
+                        store.place = .committee(committee)
+                    } value: {
+                        Text(verbatim: committee).foregroundStyle(Theme.committee)
+                    }
+                }
+            }
+            Fact(label: L("inspector.role")) {
+                Text(verbatim: L(s.chair ? "inspector.role_chair" : "inspector.role_member"))
+            }
+            if !s.chair, let roster, let chairId = roster.chairId {
+                ChairFact(store: store, roster: roster, chairId: chairId)
+            }
+            Fact(label: L("inspector.status")) {
+                Text(verbatim: s.statusLabel)
+            }
+            Fact(label: L("inspector.session_id"), actionable: true) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(verbatim: s.sessionId)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(s.sessionId)
+                    Spacer(minLength: 0)
+                    Button {
+                        Mentions.copyText(s.sessionId)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("copy.session_id"))
+                    .accessibilityLabel(L("copy.session_id"))
+                }
+            }
+            if let started = s.hosted?.startedAt {
+                Fact(label: L("inspector.started")) {
+                    Text(started, format: .dateTime.month(.abbreviated).day().hour().minute())
+                }
+            }
+            Fact(label: L("inspector.last_activity")) {
+                TimedMention(date: s.lastActivity) { L("session.active_ago", $0) }
+            }
+        }
+        InspectorGroup(title: L("inspector.workspace")) {
             Fact(label: L("inspector.runtime")) {
                 Text(verbatim: [s.runtime, s.model].compactMap { $0 }.joined(separator: " · "))
                     .textSelection(.enabled)
             }
-            Fact(label: L("inspector.directory")) {
-                Text(verbatim: s.dir)
-                    .font(.system(size: 11, design: .monospaced))
-                    .lineLimit(3)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                    .help(s.dir)
+            Fact(label: L("inspector.directory"), actionable: true) {
+                FactLink(help: L("inspector.reveal_in_finder")) {
+                    revealInFinder(s.dir)
+                } value: {
+                    Text(verbatim: s.dir)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(3)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(s.dir)
+                }
             }
             if let branch = s.branch {
                 Fact(label: L("inspector.branch")) {
@@ -311,15 +418,34 @@ private struct SessionFacts: View {
                         .textSelection(.enabled)
                 }
             }
-            Fact(label: L("inspector.last_activity")) {
-                TimedMention(date: s.lastActivity) { L("session.active_ago", $0) }
-            }
             if let warning = s.hosted?.hostWarning {
                 Fact(label: L("inspector.warning")) {
                     Text(verbatim: warning)
                         .foregroundStyle(Theme.attention)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+        }
+    }
+}
+
+/// A committee's chair, with an arrow to the chair's session when this Mac
+/// has it, else to the committee.
+private struct ChairFact: View {
+    let store: CoreStore
+    let roster: RosterCommittee
+    let chairId: String
+
+    var body: some View {
+        let session = roster.members.first { $0.senatorId == chairId }?.sessionId.flatMap { store.session($0) }
+        Fact(label: L("inspector.chair"), actionable: true) {
+            FactLink(help: session.map { L("inspector.open_session", $0.displayName) }
+                     ?? L("committees.open", roster.committee)) {
+                if let session { store.place = .session(session.sessionId) }
+                else { store.place = .committee(roster.committee) }
+            } value: {
+                ChairName(name: roster.chairDisplayName, id: chairId, live: roster.chairLive,
+                          committee: roster.committee, copyable: false)
             }
         }
     }
@@ -344,19 +470,26 @@ private struct CommitteeFacts: View {
             }
         }
         .padding(.horizontal, Theme.Space.xs)
+        if let roster, let chairId = roster.chairId {
+            ChairFact(store: store, roster: roster, chairId: chairId)
+        }
         let dirs = Array(Set((store.state.groups.first { $0.committee == committee }?.sessions ?? []).map(\.dir))).sorted()
         if !dirs.isEmpty {
             InspectorGroup(title: L("inspector.workspace")) {
                 ForEach(dirs, id: \.self) { dir in
-                    Text(verbatim: dir)
-                        .font(Theme.Fonts.code)
-                        .foregroundStyle(Theme.onSurface)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .help(dir)
-                        .padding(.horizontal, Theme.Space.xs)
-                        .padding(.vertical, 2)
+                    FactLink(help: L("inspector.reveal_in_finder")) {
+                        revealInFinder(dir)
+                    } value: {
+                        Text(verbatim: dir)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Theme.onSurface)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help(dir)
+                    }
+                    .padding(.horizontal, Theme.Space.xs)
+                    .padding(.vertical, 2)
                 }
             }
         }
@@ -414,15 +547,12 @@ private struct ThreadFacts: View {
                         .font(.system(size: 11, design: .monospaced))
                         .textSelection(.enabled)
                 }
-                Fact(label: LFallback("summary.committee", "Committee")) {
-                    Button {
+                Fact(label: LFallback("summary.committee", "Committee"), actionable: true) {
+                    FactLink(help: L("committees.open", committee)) {
                         store.place = .committee(committee)
-                    } label: {
-                        Text(verbatim: committee)
-                            .foregroundStyle(Theme.primary)
+                    } value: {
+                        Text(verbatim: committee).foregroundStyle(Theme.committee)
                     }
-                    .buttonStyle(.plain)
-                    .help(L("committees.open", committee))
                 }
                 if let row {
                     Fact(label: LFallback("summary.from", "From")) {
@@ -591,6 +721,18 @@ private struct ConferenceFacts: View {
     }
 }
 
+/// How many of a committee's threads the inspector lists, and when it
+/// offers the rest.
+enum InspectorThreads {
+    static let shown = 8
+
+    /// `Show all threads` only when some are not listed: more than shown,
+    /// or more than the app has read.
+    static func showsAll(total: Int, displayed: Int, hasMore: Bool) -> Bool {
+        hasMore || total > displayed
+    }
+}
+
 /// A committee's threads (opening one shows it in the centre) and its
 /// members with their roles; a member with a session here opens it.
 private struct CommitteeContext: View {
@@ -599,9 +741,9 @@ private struct CommitteeContext: View {
     let currentThread: UInt64?
 
     var body: some View {
-        let threads = store.threads.threads(committee)
+        let visible = store.threads.threads(committee)
             .filter { store.showInactive || $0.state != "archived" }
-            .prefix(8)
+        let threads = visible.prefix(InspectorThreads.shown)
         InspectorGroup(title: L("inspector.threads"), count: threads.isEmpty ? nil : threads.count) {
             if threads.isEmpty {
                 Text(verbatim: L("inspector.no_threads"))
@@ -635,7 +777,10 @@ private struct CommitteeContext: View {
                 }
                 .help(ThreadStateMark.label(t.state, waiting: t.waitsOn != nil))
             }
-            if !store.threads.threads(committee).isEmpty {
+            if InspectorThreads.showsAll(
+                total: visible.count, displayed: threads.count,
+                hasMore: store.threads.more.contains(committee)
+            ) {
                 Button(L("inspector.show_all")) { store.place = .threads(committee) }
                     .buttonStyle(.plain)
                     .font(Theme.Fonts.meta)
@@ -685,69 +830,65 @@ private struct CommitteeContext: View {
 /// first (answered here), then what is put to them (opened where it is
 /// answered). On a committee, a thread in it or a session, only what waits
 /// there, with `Show all (N)` for the rest; on a global page, everything.
+/// A native list, so a two-finger swipe decides a row: Allow, or Accept &
+/// Close / Mark Done, from the leading edge; Deny or Archive from the
+/// trailing. The same actions are hover icons and in each row's menu.
 private struct InspectorNeedsYou: View {
     @Bindable var store: CoreStore
     @State private var showAll = false
 
+    private static let insets = EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6)
+
     var body: some View {
         let scope = NeedsYouScope.of(store.place, in: store)
         let list = store.needsYou(showAll: showAll)
-        Group {
-            if !store.state.online {
-                InspectorEmpty(symbol: "wifi.slash", text: L("a11y.offline"))
-            } else if list.isEmpty && list.hidden == 0 {
-                InspectorEmpty(
-                    symbol: "checkmark.circle",
-                    text: L("inspector.all_clear"),
-                    detail: L("inspector.all_clear_detail")
-                )
-            } else {
-                if list.isEmpty {
+        List {
+            Group {
+                if !store.state.online {
+                    InspectorEmpty(symbol: "wifi.slash", text: L("a11y.offline"))
+                } else if list.isEmpty && list.hidden == 0 {
+                    InspectorEmpty(
+                        symbol: "checkmark.circle",
+                        text: L("inspector.all_clear"),
+                        detail: L("inspector.all_clear_detail")
+                    )
+                } else if list.isEmpty {
                     InspectorEmpty(
                         symbol: "checkmark.circle",
                         text: L("inspector.scope_clear", scope?.committee ?? L("inspector.scope_here"))
                     )
                 }
-                groups(list)
-                footer(list, scoped: scope != nil)
             }
-        }
-        .onChange(of: scope) { showAll = false }
-    }
-
-    @ViewBuilder private func groups(_ list: NeedsYouList) -> some View {
-        let permissions = list.permissions
-        let others = list.others
-        if !permissions.isEmpty {
-            InspectorGroup(title: L("inspector.permissions"), count: permissions.count, showsDivider: false) {
-                ForEach(permissions) { item in
-                    if item.id != permissions.first?.id { Divider() }
-                    Group {
-                        switch item.kind {
-                        case let .prompt(session):
-                            TerminalPromptCard(store: store, session: session)
-                        case let .approval(approval):
-                            ApprovalCard(store: store, approval: approval)
-                        case .thread, .docket:
-                            EmptyView()
+            .listRowSeparator(.hidden)
+            if store.state.online && !(list.isEmpty && list.hidden == 0) {
+                if !list.permissions.isEmpty {
+                    Section {
+                        ForEach(list.permissions) { item in
+                            PermissionRow(store: store, item: item)
+                                .listRowInsets(Self.insets)
                         }
-                    }
-                    .padding(.vertical, 3)
-                }
-            }
-        }
-        if !others.isEmpty {
-            InspectorGroup(title: L("inspector.escalations"), count: others.count, showsDivider: !permissions.isEmpty) {
-                ForEach(others) { item in
-                    if item.id != others.first?.id { Divider() }
-                    InspectorRowButton {
-                        store.open(item)
-                    } label: {
-                        WaitingLine(item: item)
+                    } header: {
+                        NeedsYouHeader(title: L("inspector.permissions"), count: list.permissions.count)
                     }
                 }
+                if !list.others.isEmpty {
+                    Section {
+                        ForEach(list.others) { item in
+                            NeedsYouRow(store: store, item: item)
+                                .listRowInsets(Self.insets)
+                        }
+                    } header: {
+                        NeedsYouHeader(title: L("inspector.escalations"), count: list.others.count)
+                    }
+                }
+                footer(list, scoped: scope != nil)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(Self.insets)
             }
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .onChange(of: scope) { showAll = false }
     }
 
     /// `Show all (N)` while scoped with more elsewhere; `Show only here`
@@ -769,6 +910,184 @@ private struct InspectorNeedsYou: View {
         .foregroundStyle(Theme.primary)
         .padding(.horizontal, Theme.Space.xs)
         .padding(.top, 2)
+    }
+}
+
+/// A Needs You section's title and count, as the inspector's groups read.
+private struct NeedsYouHeader: View {
+    let title: String
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(verbatim: title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(verbatim: String(count))
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A permission prompt or a Codex approval: Allow from the leading edge,
+/// Deny from the trailing. Neither on a full swipe: a permission is
+/// decided on purpose.
+private struct PermissionRow: View {
+    let store: CoreStore
+    let item: Waiting
+
+    var body: some View {
+        let online = store.state.online
+        switch item.kind {
+        case let .prompt(session):
+            let disabled = store.isBusy("session:\(session.label)") || !online
+            TerminalPromptCard(store: store, session: session)
+                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                    if session.promptAnswerable {
+                        Button { decide(session, .allow) } label: {
+                            Label(L("prompt.allow"), systemImage: "checkmark.circle.fill")
+                        }
+                        .tint(Theme.success)
+                        .disabled(disabled)
+                    } else {
+                        Button { store.attach(session) } label: {
+                            Label(L("prompt.attach"), systemImage: "terminal")
+                        }
+                        .tint(Theme.primary)
+                        .disabled(disabled)
+                    }
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if session.promptAnswerable {
+                        Button { decide(session, .deny) } label: {
+                            Label(L("prompt.deny"), systemImage: "xmark.circle")
+                        }
+                        .tint(Theme.danger)
+                        .disabled(disabled)
+                    }
+                }
+        case let .approval(approval):
+            let disabled = store.isBusy("approval:\(approval.id)") || !online
+            ApprovalCard(store: store, approval: approval)
+                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                    Button { decide(approval, .allow) } label: {
+                        Label(L("approvals.allow"), systemImage: "checkmark.circle.fill")
+                    }
+                    .tint(Theme.success)
+                    .disabled(disabled)
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button { decide(approval, .deny) } label: {
+                        Label(L("approvals.deny"), systemImage: "xmark.circle")
+                    }
+                    .tint(Theme.danger)
+                    .disabled(disabled)
+                }
+        case .thread, .docket:
+            EmptyView()
+        }
+    }
+
+    private func decide(_ session: HostedSession, _ decision: ApprovalDecision) {
+        Task { _ = await store.decide(session, decision) }
+    }
+
+    private func decide(_ approval: ApprovalRequest, _ decision: ApprovalDecision) {
+        Task { _ = await store.decide(approval, decision) }
+    }
+}
+
+/// An escalation or thread put to the person: it opens where it is
+/// answered. A thread swipes to Accept & Close (or Mark Done) from the
+/// leading edge and to Archive from the trailing; the same are hover icons
+/// and in its menu.
+private struct NeedsYouRow: View {
+    let store: CoreStore
+    let item: Waiting
+
+    var body: some View {
+        let thread: InboxThread? = if case let .thread(t) = item.kind { t } else { nil }
+        let disabled = thread.map { store.isBusy($0.key) } ?? false || !store.state.online
+        HoverActionsRow {
+            Button { store.open(item) } label: {
+                WaitingLine(item: item).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityActions {
+                if let thread { actions(thread, disabled: disabled, icons: false) }
+            }
+        } actions: {
+            if let thread { actions(thread, disabled: disabled, icons: true) }
+        }
+        .contextMenu {
+            if let thread { InboxThreadContextMenu(store: store, thread: thread) }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            if let thread {
+                if thread.awaitingAcceptance {
+                    Button { accept(thread) } label: {
+                        Label(L("commissions.accept_close"), systemImage: "checkmark.circle")
+                    }
+                    .tint(Theme.success)
+                    .disabled(disabled)
+                } else if thread.unread {
+                    Button { markDone(thread) } label: {
+                        Label(L("inbox.done"), systemImage: "checkmark.circle")
+                    }
+                    .tint(Theme.primary)
+                    .disabled(disabled)
+                }
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            if let thread {
+                Button { archive(thread) } label: {
+                    Label(L("inbox.archive"), systemImage: "archivebox")
+                }
+                .tint(Theme.attention)
+                .disabled(disabled)
+            }
+        }
+    }
+
+    /// Accept & Close or Mark Done, then Archive: as icons for the pointer,
+    /// as named buttons for VoiceOver.
+    @ViewBuilder private func actions(_ thread: InboxThread, disabled: Bool, icons: Bool) -> some View {
+        if thread.awaitingAcceptance {
+            action(icons, "checkmark.circle", L("commissions.accept_close"), Theme.primary) { accept(thread) }
+                .disabled(disabled)
+        } else if thread.unread {
+            action(icons, "checkmark.circle", L("inbox.done"), Theme.onSurfaceVariant) { markDone(thread) }
+                .disabled(disabled)
+        }
+        action(icons, "archivebox", L("inbox.archive"), Theme.onSurfaceVariant) { archive(thread) }
+            .disabled(disabled)
+    }
+
+    @ViewBuilder private func action(
+        _ icon: Bool, _ symbol: String, _ label: String, _ tint: Color, _ run: @escaping () -> Void
+    ) -> some View {
+        if icon {
+            RowIconButton(symbol: symbol, label: label, tint: tint, action: run)
+        } else {
+            Button(label, action: run)
+        }
+    }
+
+    private func accept(_ thread: InboxThread) {
+        Task { await store.accept(thread) }
+    }
+
+    private func markDone(_ thread: InboxThread) {
+        Task { await store.markRead(committee: thread.committee, root: thread.root, seen: thread.updated) }
+    }
+
+    private func archive(_ thread: InboxThread) {
+        Task { await store.close(thread) }
     }
 }
 

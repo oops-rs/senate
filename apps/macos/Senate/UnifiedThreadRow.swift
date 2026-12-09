@@ -46,81 +46,93 @@ struct UnifiedThreadRow: View {
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    /// In three lines, as Mail's rows are: what it is and when; where, its
-    /// number and state; what was last said, with Accept & Close when it
-    /// waits on that. Mark Done, Take and Archive are in the context menu.
+    /// In three lines, as Mail's rows are: what it is; where, its number
+    /// and state; what was last said, with how long ago at its end. Calm
+    /// until hovered: then Accept & Close, when it waits on that, as an
+    /// icon at the row's trailing edge. Mark Done, Take and Archive are in
+    /// the context menu.
     var body: some View {
         let root = item.rootSeq
         let title = Mentions.shared.plain(item.title, committee: item.committee)
         let summary = Mentions.shared.plain(detail, committee: item.committee)
         let status = item.statusLabel ?? item.phase
         let meta = Self.meta(committee: item.committee, seq: root ?? item.docket?.seq, status: status)
-        VStack(alignment: .leading, spacing: 3) {
-            Button(action: open) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: symbol)
-                            .font(.system(size: 13))
-                            .foregroundStyle(statusColor)
-                            .frame(width: 16)
-                        Text(verbatim: title)
-                            .font(Theme.Fonts.text.weight(item.unread ? .semibold : .medium))
-                            .foregroundStyle(Theme.onSurface)
-                            .lineLimit(1)
-                        if item.unread {
-                            Circle()
-                                .fill(Theme.primary)
-                                .frame(width: 7, height: 7)
-                                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
+        let acceptable = root != nil && item.awaitingAcceptance && item.needsMe
+        HoverActionsRow {
+            VStack(alignment: .leading, spacing: 3) {
+                Button(action: open) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: symbol)
+                                .font(.system(size: 13))
+                                .foregroundStyle(statusColor)
+                                .frame(width: 16)
+                            Text(verbatim: title)
+                                .font(Theme.Fonts.text.weight(item.unread ? .semibold : .medium))
+                                .foregroundStyle(Theme.onSurface)
+                                .lineLimit(1)
+                            if item.unread {
+                                Circle()
+                                    .fill(Theme.primary)
+                                    .frame(width: 7, height: 7)
+                                    .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
+                            }
+                            Spacer(minLength: 0)
                         }
-                        Spacer(minLength: Theme.Space.s)
-                        Ago(date: item.since)
+                        Text(verbatim: meta)
                             .font(Theme.Fonts.meta)
                             .foregroundStyle(.secondary)
-                            .fixedSize()
+                            .lineLimit(1)
+                            .padding(.leading, 22)
                     }
-                    Text(verbatim: meta)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(title)
+                .accessibilityValue([
+                    status,
+                    summary.isEmpty ? nil : summary,
+                    item.committee,
+                    item.since.formatted(.relative(presentation: .named)),
+                    item.unread ? L("a11y.unread") : nil,
+                ].compactMap { $0 }.joined(separator: ", "))
+                .accessibilityIdentifier(item.docket.map { "desk-open-\($0.id)" } ?? item.id)
+                .accessibilityActions {
+                    if let root, acceptable {
+                        Button(L("commissions.accept_close")) { accept(root) }
+                    }
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: summary)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: open)
+                        .accessibilityHidden(true)
+                    if isBusy { ProgressView().controlSize(.mini) }
+                    Ago(date: item.since)
                         .font(Theme.Fonts.meta)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .padding(.leading, 22)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(title)
-            .accessibilityValue([
-                status,
-                summary.isEmpty ? nil : summary,
-                item.committee,
-                item.since.formatted(.relative(presentation: .named)),
-                item.unread ? L("a11y.unread") : nil,
-            ].compactMap { $0 }.joined(separator: ", "))
-            .accessibilityIdentifier(item.docket.map { "desk-open-\($0.id)" } ?? item.id)
-
-            HStack(alignment: .center, spacing: 6) {
-                Text(verbatim: summary)
-                    .font(Theme.Fonts.meta)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: open)
-                    .accessibilityHidden(true)
-                if let root, item.awaitingAcceptance && item.needsMe {
-                    Button(L("commissions.accept_close")) { accept(root) }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                         .fixedSize()
-                        .disabled(isBusy || !isOnline)
+                        .accessibilityHidden(true)
                 }
-                if isBusy { ProgressView().controlSize(.mini) }
+                .padding(.leading, 22)
             }
-            .padding(.leading, 22)
+        } actions: {
+            if let root, acceptable {
+                RowIconButton(
+                    symbol: "checkmark.circle",
+                    label: L("commissions.accept_close"),
+                    tint: Theme.primary
+                ) { accept(root) }
+                .disabled(isBusy || !isOnline)
+            }
         }
-        .contentShape(Rectangle())
         .contextMenu {
             if let root, let seen = item.updated {
                 if item.awaitingAcceptance {
@@ -162,5 +174,80 @@ struct UnifiedThreadRow: View {
 
     private func close(_ root: UInt64) {
         Task { await store.close(committee: item.committee, root: root) }
+    }
+}
+
+/// A row whose quick actions show only while the pointer is over it: icon
+/// buttons at its trailing edge, centred over the row's full height, on the
+/// row's hover fill so they cover what lies under them without reflowing
+/// it. Away from the pointer the row is text alone. The actions stay in the
+/// row's context menu and, for VoiceOver, in its accessibility actions.
+struct HoverActionsRow<Content: View, Actions: View>: View {
+    @ViewBuilder let content: Content
+    @ViewBuilder let actions: Actions
+    @State private var hovered = false
+
+    static var radius: CGFloat { 6 }
+
+    var body: some View {
+        content
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                hovered ? Theme.container : .clear,
+                in: RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+            )
+            .overlay(alignment: .trailing) {
+                if hovered {
+                    HStack(spacing: 2) { actions }
+                        .padding(.leading, 18)
+                        .padding(.trailing, 4)
+                        .frame(maxHeight: .infinity)
+                        .background {
+                            // The row's hover fill made opaque, fading in from
+                            // the left so text under it reads as covered, not cut.
+                            ZStack {
+                                Rectangle().fill(.background)
+                                Theme.container
+                            }
+                            .mask {
+                                HStack(spacing: 0) {
+                                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                                        .frame(width: 18)
+                                    Color.black
+                                }
+                            }
+                        }
+                        .clipShape(UnevenRoundedRectangle(
+                            bottomTrailingRadius: Self.radius, topTrailingRadius: Self.radius, style: .continuous
+                        ))
+                }
+            }
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+    }
+}
+
+/// A calm icon button for a row's hover actions, named for VoiceOver and
+/// in its tooltip.
+struct RowIconButton: View {
+    let symbol: String
+    let label: String
+    var tint: Color = Theme.onSurfaceVariant
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .regular))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(tint)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
     }
 }

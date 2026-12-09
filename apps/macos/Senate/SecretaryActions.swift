@@ -636,7 +636,10 @@ extension CoreStore {
             if place != .section(.inbox) { place = .section(.inbox) }
             inboxFilter = filter
             inboxCommittee = committee
-            let shown = inboxFeed.items(matching: filter.core, committee: committee, codex: state.codex).count
+            let shown = inboxFeed.items(
+                matching: filter.core, committee: committee, type: inboxItemType,
+                escalated: escalatedThreadKeys, codex: state.codex
+            ).count
             let scope = [committee, filter.title].compactMap { $0 }.joined(separator: " / ")
             done(LFallback("app.receipt.filtered", "Filtered · %@ · %lld shown", scope, shown),
                  undo: LFallback("app.undo", "Undo"))

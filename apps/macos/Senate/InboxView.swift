@@ -26,6 +26,16 @@ struct InboxView: View {
         }
     }
 
+    /// What kind of item a row is, for the filter menu's Type: what holds
+    /// an agent at a permission; what is escalated or put to the person to
+    /// decide (an escalation, a forward to authorize, an item at the
+    /// Speaker's desk); every other thread.
+    enum ItemType: String, CaseIterable, Hashable {
+        case all, permissions, escalations, threads
+
+        var title: String { L("inbox.type.\(rawValue)") }
+    }
+
     @Bindable var store: CoreStore
     /// The filter a page opens with (Commissions, Approvals); nil keeps the
     /// one in use. The filter and committee are the store's: the toolbar
@@ -46,10 +56,15 @@ struct InboxView: View {
         let selectedCommittee = store.inboxCommittee
         let committees = Array(Set(store.state.inboxFeed.committees(codex: codex) + [selectedCommittee].compactMap { $0 }))
             .sorted()
-        let items = feed.items(matching: filter.core, committee: selectedCommittee, codex: codex)
+        let itemType = store.inboxItemType
+        let items = feed.items(
+            matching: filter.core, committee: selectedCommittee, type: itemType,
+            escalated: store.escalatedThreadKeys, codex: codex
+        )
         Group {
             if items.isEmpty {
                 let isFiltered = !store.query.isEmpty || selectedCommittee != nil || store.agentFilter != nil
+                    || itemType != .all
                 Text(verbatim: isFiltered ? L("inbox.empty.no_matches") : filter.empty)
                     .font(Theme.Fonts.heading)
                     .foregroundStyle(Theme.onSurface)
@@ -77,22 +92,28 @@ struct InboxView: View {
                 .fixedSize()
                 .accessibilityIdentifier("inbox-view-filter")
             }
+            // Type always narrows something; Committee and Agent only show
+            // when there is more than one to choose from.
             let agents = store.inboxAgents
-            if committees.count > 1 || selectedCommittee != nil || agents.count > 1 || store.agentFilter != nil {
-                ToolbarSpacer(.flexible)
-                ToolbarItem(placement: .primaryAction) {
-                    filterMenu(committees: committees, agents: agents, selectedCommittee: selectedCommittee)
-                }
+            ToolbarSpacer(.flexible)
+            ToolbarItem(placement: .primaryAction) {
+                filterMenu(committees: committees, agents: agents, selectedCommittee: selectedCommittee)
             }
         }
     }
 
     private func filterMenu(committees: [String], agents: [AgentInfo], selectedCommittee: String?) -> some View {
-        let active = selectedCommittee != nil || store.agentFilter != nil
+        let active = selectedCommittee != nil || store.agentFilter != nil || store.inboxItemType != .all
         return Menu {
+            // An inline picker is its own titled section in a menu: no
+            // Section around it, or its title shows twice.
+            Picker(L("inbox.filter.type"), selection: $store.inboxItemType) {
+                ForEach(ItemType.allCases, id: \.self) { type in
+                    Text(verbatim: type.title).tag(type)
+                }
+            }
+            .pickerStyle(.inline)
             if committees.count > 1 || selectedCommittee != nil {
-                // An inline picker is its own titled section in a menu: no
-                // Section around it, or its title shows twice.
                 Picker(L("inbox.filter.committee"), selection: $store.inboxCommittee) {
                     Text(verbatim: L("inbox.filter.all_committees")).tag(String?.none)
                     ForEach(committees, id: \.self) { name in
@@ -117,6 +138,7 @@ struct InboxView: View {
                 Button(L("inbox.filter.clear")) {
                     store.inboxCommittee = nil
                     store.agentFilter = nil
+                    store.inboxItemType = .all
                 }
             }
         } label: {
@@ -144,7 +166,7 @@ private struct InboxList: View {
                     VStack(spacing: 0) {
                         row(item.payload, busy: busy)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 5)
                         Divider()
                     }
                 }
@@ -194,10 +216,32 @@ extension InboxFeed {
         Set(items.compactMap { $0.committee(codex: codex) }).sorted()
     }
 
-    func items(matching filter: InboxFilter, committee: String?, codex: [CodexThreadInfo]) -> [InboxItem] {
-        let items = filterInboxItems(feed: self, filter: filter)
-        guard let committee else { return items }
-        return items.filter { $0.committee(codex: codex) == committee }
+    /// The feed narrowed by the segmented filter, then the committee and
+    /// the item type the filter menu chose. `escalated` holds the
+    /// `committee:root` keys of threads escalated to the person.
+    func items(
+        matching filter: InboxFilter, committee: String?, type: InboxView.ItemType = .all,
+        escalated: Set<String> = [], codex: [CodexThreadInfo]
+    ) -> [InboxItem] {
+        filterInboxItems(feed: self, filter: filter).filter { item in
+            (committee == nil || item.committee(codex: codex) == committee)
+                && (type == .all || item.itemType(escalated: escalated) == type)
+        }
+    }
+}
+
+extension InboxItem {
+    /// Which of the filter menu's types it is (never `.all`).
+    func itemType(escalated: Set<String>) -> InboxView.ItemType {
+        switch payload {
+        case .gate: return .permissions
+        case let .thread(thread):
+            let key = thread.rootSeq.map { "\(thread.committee):\($0)" }
+            if thread.docket != nil || thread.needsAuthorization || key.map(escalated.contains) == true {
+                return .escalations
+            }
+            return .threads
+        }
     }
 }
 

@@ -22,25 +22,25 @@ struct TerminalPromptCard: View {
             isCommand: !tool.isEmpty,
             meta: GateMeta.line(committee: session.committee, agent: session.displayName),
             since: session.promptSince,
-            context: session.dir.isEmpty ? [] : [L("approvals.in", session.dir)]
+            context: session.dir.isEmpty ? [] : [L("approvals.in", session.dir)],
+            busy: busy
         ) {
             if canAllow {
-                Button(L("prompt.allow")) { decide(.allow) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(actionsDisabled)
+                RowIconButton(symbol: "checkmark.circle.fill", label: L("prompt.allow"), tint: Theme.primary) {
+                    decide(.allow)
+                }
+                .disabled(actionsDisabled)
             }
             if canDeny {
-                Button(L("prompt.deny")) { decide(.deny) }
-                    .buttonStyle(.bordered)
+                RowIconButton(symbol: "xmark.circle", label: L("prompt.deny"), tint: Theme.danger) { decide(.deny) }
                     .disabled(actionsDisabled)
             }
             if canAttach && !hasDecisions {
-                Button(L("prompt.attach")) { store.attach(session) }
-                    .buttonStyle(.borderedProminent)
-                    .help(L("prompt.attach_help"))
-                    .disabled(actionsDisabled)
+                RowIconButton(symbol: "terminal", label: L("prompt.attach"), tint: Theme.primary) {
+                    store.attach(session)
+                }
+                .disabled(actionsDisabled)
             }
-            if busy { ProgressView().controlSize(.mini) }
         } menu: {
             if canAllow {
                 Button(L("prompt.allow")) { decide(.allow) }
@@ -494,19 +494,19 @@ struct ApprovalCard: View {
                 agent: session?.displayName ?? codex?.agent ?? "codex"
             ),
             since: approval.receivedAt,
-            context: context
+            context: context,
+            busy: busy
         ) {
             if canAllow {
-                Button(L("approvals.allow")) { decide(.allow) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(actionsDisabled)
+                RowIconButton(symbol: "checkmark.circle.fill", label: L("approvals.allow"), tint: Theme.primary) {
+                    decide(.allow)
+                }
+                .disabled(actionsDisabled)
             }
             if canDeny {
-                Button(L("approvals.deny")) { decide(.deny) }
-                    .buttonStyle(.bordered)
+                RowIconButton(symbol: "xmark.circle", label: L("approvals.deny"), tint: Theme.danger) { decide(.deny) }
                     .disabled(actionsDisabled)
             }
-            if busy { ProgressView().controlSize(.mini) }
         } menu: {
             if canAllow {
                 Button(L("approvals.allow")) { decide(.allow) }
@@ -546,9 +546,10 @@ enum GateMeta {
 }
 
 /// A row of something holding an agent at a permission, in three lines as
-/// Mail's are: what it is and how long it has waited; where and who, in
-/// plain secondary text; its context, with Allow and Deny. Everything else
-/// it can do is in its context menu (right-click).
+/// Mail's are: what it is; where and who, in plain secondary text; its
+/// context, with how long it has waited at the end. Allow and Deny are icons
+/// shown only while the row is hovered; everything else it can do is in its
+/// context menu (right-click), and both are its VoiceOver actions.
 struct GateRow<Actions: View, MenuItems: View>: View {
     let symbol: String
     let title: String
@@ -557,54 +558,58 @@ struct GateRow<Actions: View, MenuItems: View>: View {
     let meta: String
     let since: Date?
     let context: [String]
+    var busy = false
     @ViewBuilder let actions: Actions
     @ViewBuilder let menu: MenuItems
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: symbol)
-                    .font(.system(size: 13))
-                    .foregroundStyle(Theme.attention)
-                    .frame(width: 16)
-                    .accessibilityHidden(true)
-                Text(verbatim: title)
-                    .font((isCommand ? Theme.Fonts.code : Theme.Fonts.text).weight(.semibold))
-                    .foregroundStyle(Theme.onSurface)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(title)
-                Spacer(minLength: Theme.Space.s)
-                if let since {
-                    Ago(date: since)
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                }
-            }
-            Group {
-                if !meta.isEmpty {
-                    Text(verbatim: meta)
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                HStack(alignment: .center, spacing: 6) {
-                    Text(verbatim: context.joined(separator: " · "))
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(.tertiary)
+        HoverActionsRow {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.attention)
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
+                    Text(verbatim: title)
+                        .font((isCommand ? Theme.Fonts.code : Theme.Fonts.text).weight(.semibold))
+                        .foregroundStyle(Theme.onSurface)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(context.joined(separator: "\n"))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 6) { actions }
-                        .controlSize(.small)
-                        .fixedSize()
+                        .help(title)
+                    Spacer(minLength: 0)
                 }
+                Group {
+                    if !meta.isEmpty {
+                        Text(verbatim: meta)
+                            .font(Theme.Fonts.meta)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: context.joined(separator: " · "))
+                            .font(Theme.Fonts.meta)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(context.joined(separator: "\n"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if busy { ProgressView().controlSize(.mini) }
+                        if let since {
+                            Ago(date: since)
+                                .font(Theme.Fonts.meta)
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+                    }
+                }
+                .padding(.leading, 22)
             }
-            .padding(.leading, 22)
+            .accessibilityElement(children: .combine)
+            .accessibilityActions { actions }
+        } actions: {
+            actions
         }
-        .contentShape(Rectangle())
         .contextMenu { menu }
     }
 }
