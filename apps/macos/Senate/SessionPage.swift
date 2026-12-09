@@ -492,29 +492,31 @@ struct SessionActions: View {
 /// (accent), idle, paused, stopped.
 struct StatusMark: View {
     let status: SessionStatus
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
+        let onAccent = backgroundProminence == .increased
         Group {
             switch status {
             case .needsYou:
-                Circle().fill(Theme.attention)
+                Circle().fill(onAccent ? Color.white : Theme.attention)
                     .frame(width: 8, height: 8)
                     .padding(2)
-                    .overlay { Circle().stroke(Theme.attention.opacity(0.35), lineWidth: 2) }
+                    .overlay { Circle().stroke((onAccent ? Color.white : Theme.attention).opacity(0.35), lineWidth: 2) }
             case .notResponding:
-                Circle().stroke(Theme.attention, lineWidth: 1.6).frame(width: 8, height: 8)
+                Circle().stroke(onAccent ? Color.white : Theme.attention, lineWidth: 1.6).frame(width: 8, height: 8)
             case .working:
                 WorkingRing()
             case .unread:
-                Circle().fill(Theme.primary).frame(width: 8, height: 8)
+                Circle().fill(onAccent ? Color.white : Theme.primary).frame(width: 8, height: 8)
             case .idle:
-                Circle().fill(Theme.onSurfaceVariant.opacity(0.45)).frame(width: 7, height: 7)
+                Circle().fill((onAccent ? Color.white : Theme.onSurfaceVariant).opacity(0.45)).frame(width: 7, height: 7)
             case .paused:
                 Image(systemName: "pause.fill")
                     .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .foregroundStyle(.secondary)
             case .stopped:
-                Circle().stroke(Theme.onSurfaceVariant.opacity(0.6), lineWidth: 1.2).frame(width: 7, height: 7)
+                Circle().stroke((onAccent ? Color.white : Theme.onSurfaceVariant).opacity(0.6), lineWidth: 1.2).frame(width: 7, height: 7)
             }
         }
         .frame(width: 12, height: 12)
@@ -571,42 +573,44 @@ struct SessionMark: View {
     let status: SessionStatus
     /// Its square; the glyph inside keeps its 14-in-20 proportion.
     var size: CGFloat = 20
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
         let glyph = size * 14 / 20
+        let onAccent = backgroundProminence == .increased
         Group {
             if status == .working {
                 WorkingRuntimeMark(runtime: runtime, side: glyph)
             } else {
-                RuntimeMark(runtime: runtime, tint: status.tint, side: glyph)
+                RuntimeMark(runtime: runtime, tint: onAccent ? .white : status.tint, side: glyph)
             }
         }
             .opacity(status == .stopped ? 0.4 : status == .paused ? 0.6 : 1)
             .frame(width: size, height: size)
-            .overlay(alignment: .topTrailing) { badge.offset(x: 2, y: -1) }
+            .overlay(alignment: .topTrailing) { badge(onAccent: onAccent).offset(x: 2, y: -1) }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(runtime), \(status.label)")
     }
 
-    @ViewBuilder private var badge: some View {
+    @ViewBuilder private func badge(onAccent: Bool) -> some View {
         switch status {
-        case .needsYou, .notResponding: dot(Theme.attention)
-        case .unread: dot(Theme.primary)
+        case .needsYou, .notResponding: dot(onAccent ? .white : Theme.attention, onAccent: onAccent)
+        case .unread: dot(onAccent ? .white : Theme.primary, onAccent: onAccent)
         case .paused:
             Image(systemName: "pause.fill")
                 .font(.system(size: 5, weight: .black))
-                .foregroundStyle(Theme.sidebar)
+                .foregroundStyle(onAccent ? Color.accentColor : Theme.sidebar)
                 .frame(width: 9, height: 9)
-                .background(Theme.onSurfaceVariant, in: Circle())
-                .overlay { Circle().stroke(Theme.sidebar, lineWidth: 1.5) }
+                .background(onAccent ? Color.white : Theme.onSurfaceVariant, in: Circle())
+                .overlay { Circle().stroke(onAccent ? Color.accentColor : Theme.sidebar, lineWidth: 1.5) }
         case .working, .idle, .stopped: EmptyView()
         }
     }
 
-    private func dot(_ color: Color) -> some View {
+    private func dot(_ color: Color, onAccent: Bool) -> some View {
         Circle().fill(color)
             .frame(width: 7, height: 7)
-            .overlay { Circle().stroke(Theme.sidebar, lineWidth: 1.5) }
+            .overlay { Circle().stroke(onAccent ? Color.accentColor : Theme.sidebar, lineWidth: 1.5) }
     }
 }
 

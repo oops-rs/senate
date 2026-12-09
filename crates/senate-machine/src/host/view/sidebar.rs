@@ -624,7 +624,7 @@ impl Viewer {
                     let bar_style = if self.sidebar.focused && !self.sidebar.peeking() {
                         "\x1b[0;1;7m"
                     } else {
-                        "\x1b[0;2;7m"
+                        "\x1b[0;2m"
                     };
                     let right = if self.sidebar.all {
                         format!("{} {visible_sessions}", self.locale.pick("全部", "all"))
@@ -760,7 +760,13 @@ impl Viewer {
 
     fn paint_conference_row(&self, out: &mut String, item: Item, width: u16) {
         let selected = self.selected_row(item);
-        let style = if selected { "\x1b[0;7m" } else { "\x1b[0m" };
+        let sidebar_active = self.sidebar.focused && !self.sidebar.peeking();
+        let style = match (selected, sidebar_active) {
+            (true, true) => "\x1b[0;1;7m",
+            (true, false) => "\x1b[0m",
+            (false, true) => "\x1b[0m",
+            (false, false) => "\x1b[0;2m",
+        };
         out.push_str(style);
         erase(out, width);
         let cw = usize::from(width);
@@ -777,7 +783,7 @@ impl Viewer {
                     .iter()
                     .filter(|s| matches!(s.status, SeatStatus::Seated { .. }))
                     .count();
-                if !selected {
+                if !selected && sidebar_active {
                     out.push_str("\x1b[1m");
                 }
                 paint_lr(
@@ -794,7 +800,7 @@ impl Viewer {
                 let width = self.widths.of("   ↳");
                 if width < cw {
                     out.push_str("   ");
-                    if !selected {
+                    if !selected && sidebar_active {
                         out.push_str(
                             tile.map_or("\x1b[0;2m", |i| session_glyph(&self.tiles[i].session).1),
                         );
@@ -861,16 +867,45 @@ impl Viewer {
             cw.saturating_sub(prefix_w + name.width)
         };
 
-        if selected {
-            let style = if self.sidebar.focused && !self.sidebar.peeking() {
-                "\x1b[0;1;7m"
-            } else {
-                "\x1b[0;2;7m"
-            };
+        let sidebar_active = self.sidebar.focused && !self.sidebar.peeking();
+        if selected && sidebar_active {
+            let style = "\x1b[0;1;7m";
             out.push_str(style);
             erase(out, content_width);
             out.push_str(&prefix);
             name.paint(out, style);
+            out.extend(std::iter::repeat_n(' ', gap));
+            if suffix_total > 0 {
+                out.push_str(&count_str);
+                out.push(' ');
+            }
+            out.push_str("\x1b[0m");
+        } else if selected {
+            // Unfocused sidebar: quiet non-reverse anchor instead of muddy dim-reverse.
+            out.push_str("\x1b[0m");
+            erase(out, content_width);
+            out.push_str("\x1b[0;2m");
+            if let Some(rest) = prefix.strip_prefix(' ') {
+                out.push('▎');
+                out.push_str(rest);
+            } else {
+                out.push_str(&prefix);
+            }
+            out.push_str("\x1b[0m");
+            name.paint(out, "\x1b[0m");
+            out.push_str("\x1b[0;2m");
+            out.extend(std::iter::repeat_n(' ', gap));
+            if suffix_total > 0 {
+                out.push_str(&count_str);
+                out.push(' ');
+            }
+            out.push_str("\x1b[0m");
+        } else if !sidebar_active {
+            // Unfocused sidebar: uniform grayscale dim so the focused pane stands out.
+            out.push_str("\x1b[0;2m");
+            erase(out, content_width);
+            out.push_str(&prefix);
+            name.paint(out, "\x1b[0;2m");
             out.extend(std::iter::repeat_n(' ', gap));
             if suffix_total > 0 {
                 out.push_str(&count_str);
@@ -941,12 +976,52 @@ impl Viewer {
             cw.saturating_sub(prefix_w + name.width)
         };
 
-        if selected {
-            let style = match (self.sidebar.focused && !self.sidebar.peeking(), approval) {
-                (true, true) => "\x1b[0;1;7;33m",
-                (true, false) => "\x1b[0;7m",
-                (false, true) => "\x1b[0;2;7;33m",
-                (false, false) => "\x1b[0;2;7m",
+        let sidebar_active = self.sidebar.focused && !self.sidebar.peeking();
+        if selected && sidebar_active {
+            let style = if approval {
+                "\x1b[0;1;7;33m"
+            } else {
+                "\x1b[0;1;7m"
+            };
+            out.push_str(style);
+            erase(out, content_width);
+            out.extend(std::iter::repeat_n(' ', indent));
+            out.push_str(glyph);
+            out.push(' ');
+            name.paint(out, style);
+            out.extend(std::iter::repeat_n(' ', gap));
+            if show_tag {
+                out.push_str(tag);
+                out.push(' ');
+            }
+            out.push_str("\x1b[0m");
+        } else if selected {
+            // Unfocused sidebar: quiet left marker + non-reverse text so focus
+            // stays unmistakably on the main pane without muddy dim-reverse.
+            out.push_str("\x1b[0m");
+            erase(out, content_width);
+            if indent > 0 {
+                out.push_str("\x1b[0;2m▎");
+                out.extend(std::iter::repeat_n(' ', indent - 1));
+            }
+            let style = if approval { "\x1b[0;33m" } else { "\x1b[0m" };
+            out.push_str(style);
+            out.push_str(glyph);
+            out.push(' ');
+            name.paint(out, style);
+            out.push_str("\x1b[0;2m");
+            out.extend(std::iter::repeat_n(' ', gap));
+            if show_tag {
+                out.push_str(tag);
+                out.push(' ');
+            }
+            out.push_str("\x1b[0m");
+        } else if !sidebar_active {
+            // Unfocused sidebar: grayscale dim for all non-selected rows.
+            let style = if approval {
+                "\x1b[0;2;33m"
+            } else {
+                "\x1b[0;2m"
             };
             out.push_str(style);
             erase(out, content_width);

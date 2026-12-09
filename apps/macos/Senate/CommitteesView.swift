@@ -296,7 +296,6 @@ private struct PageSectionHeader<Accessory: View>: View {
         }
         .padding(.horizontal, Theme.Space.s)
         .padding(.bottom, 2)
-        .overlay(alignment: .bottom) { Hairline() }
     }
 }
 

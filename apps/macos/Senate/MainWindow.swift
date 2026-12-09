@@ -589,48 +589,15 @@ private struct CommitteeGroup: View {
                     .contextMenu { SessionMenu(store: store, session: session) }
             }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: group.committee != nil
-                    ? (open ? "door.left.hand.open" : "door.left.hand.closed")
-                    : "tray")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18)
-                    .contentTransition(.symbolEffect(.replace))
-                Text(verbatim: group.title)
-                    .font(Theme.Fonts.row.weight(.semibold))
-                    .foregroundStyle(group.committee == nil ? .secondary : .primary)
-                    .lineLimit(1)
-                    .modifier(SidebarArrivalSweep(arrival: arrivals[.committee(group.id)]))
-                Spacer(minLength: Theme.Space.xs)
-                if !expanded.wrappedValue, let status = group.status {
-                    StatusMark(status: status)
-                }
-                // Hovered, a `+` starts a session on the committee; when not
-                // hovered, the waiting count aligns flush with session times.
-                if hovered, let committee = group.committee, let spawn {
-                    Button {
-                        spawn(committee)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("sidebar.new_session", committee))
-                    .accessibilityLabel(L("sidebar.new_session", committee))
-                    .disabled(!store.state.online)
-                }
-                if group.waiting > 0 {
-                    Text(verbatim: "\(group.waiting)")
-                        .font(Theme.Fonts.meta.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.attention)
-                        .accessibilityLabel(L("sidebar.waiting_count", Int64(group.waiting)))
-                }
-            }
+            CommitteeHeaderLabel(
+                store: store,
+                group: group,
+                open: open,
+                expanded: expanded.wrappedValue,
+                arrival: arrivals[.committee(group.id)],
+                hovered: hovered,
+                spawn: spawn
+            )
             .onHover { hovered = $0 }
             .help(group.committee.map { L("committees.open", $0) } ?? "")
             .contextMenu {
@@ -653,6 +620,62 @@ private struct CommitteeGroup: View {
                 if open { store.folded.remove(group.id) } else { store.folded.insert(group.id) }
             }
         )
+    }
+}
+
+/// Reads `backgroundProminence` inside `DisclosureGroup`'s label cell so the
+/// waiting count and status mark invert to white when the committee row is selected.
+private struct CommitteeHeaderLabel: View {
+    let store: CoreStore
+    let group: SessionGroup
+    let open: Bool
+    let expanded: Bool
+    let arrival: ContinuousClock.Instant?
+    let hovered: Bool
+    let spawn: ((String) -> Void)?
+    @Environment(\.backgroundProminence) private var backgroundProminence
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: group.committee != nil
+                ? (open ? "door.left.hand.open" : "door.left.hand.closed")
+                : "tray")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+                .contentTransition(.symbolEffect(.replace))
+            Text(verbatim: group.title)
+                .font(Theme.Fonts.row.weight(.semibold))
+                .foregroundStyle(group.committee == nil ? .secondary : .primary)
+                .lineLimit(1)
+                .modifier(SidebarArrivalSweep(arrival: arrival))
+            Spacer(minLength: Theme.Space.xs)
+            if !expanded, let status = group.status {
+                StatusMark(status: status)
+            }
+            if hovered, let committee = group.committee, let spawn {
+                Button {
+                    spawn(committee)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("sidebar.new_session", committee))
+                .accessibilityLabel(L("sidebar.new_session", committee))
+                .disabled(!store.state.online)
+            }
+            if group.waiting > 0 {
+                Text(verbatim: "\(group.waiting)")
+                    .font(Theme.Fonts.meta.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
+                    .accessibilityLabel(L("sidebar.waiting_count", Int64(group.waiting)))
+            }
+        }
     }
 }
 
@@ -699,6 +722,7 @@ private struct ConferenceSidebarGroup: View {
 
 private struct ConferenceSidebarRow: View {
     let conference: ConferenceSummaryView
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     private var symbol: String {
         switch conference.state {
@@ -709,10 +733,11 @@ private struct ConferenceSidebarRow: View {
     }
 
     private var tint: AnyShapeStyle {
+        if backgroundProminence == .increased { return AnyShapeStyle(.primary) }
         switch conference.state {
-        case "in_session": AnyShapeStyle(.primary)
-        case "convening": AnyShapeStyle(Theme.attention)
-        default: AnyShapeStyle(.secondary)
+        case "in_session": return AnyShapeStyle(.primary)
+        case "convening": return AnyShapeStyle(Theme.attention)
+        default: return AnyShapeStyle(.secondary)
         }
     }
 
@@ -775,6 +800,7 @@ private struct SessionRow: View {
     let session: SessionLine
     let committee: String?
     var arrival: ContinuousClock.Instant?
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     private var shownName: String {
         session.shortDisplayName(in: committee)
@@ -787,7 +813,11 @@ private struct SessionRow: View {
             SessionMark(runtime: session.runtime, status: session.status)
             Text(verbatim: shownName)
                 .font(Theme.Fonts.row.weight(session.status == .unread || waits ? .semibold : .regular))
-                .foregroundStyle(waits ? AnyShapeStyle(Theme.attention) : session.active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                .foregroundStyle(
+                    waits && backgroundProminence != .increased
+                        ? AnyShapeStyle(Theme.attention)
+                        : session.active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
+                )
                 .opacity(resting ? 0.7 : 1)
                 .lineLimit(1)
                 .modifier(SidebarArrivalSweep(arrival: arrival))
@@ -800,11 +830,11 @@ private struct SessionRow: View {
             if waits {
                 Image(systemName: "hand.raised.fill")
                     .font(.system(size: 10))
-                    .foregroundStyle(Theme.attention)
+                    .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
             }
             if session.hosted?.hostWarning != nil {
                 Image(systemName: "exclamationmark.triangle")
-                    .foregroundStyle(Theme.attention)
+                    .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
             }
             Spacer(minLength: Theme.Space.xs)
             Ago(date: session.lastActivity)
@@ -1250,11 +1280,11 @@ private struct ArchivedRow: View {
         HStack(spacing: 6) {
             Image(systemName: "archivebox")
                 .font(.system(size: 12))
-                .foregroundStyle(Theme.onSurfaceVariant)
+                .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             Text(verbatim: committee)
                 .font(Theme.Fonts.row.weight(.semibold))
-                .foregroundStyle(Theme.onSurfaceVariant)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: Theme.Space.xs)
             if busy {
@@ -1262,7 +1292,7 @@ private struct ArchivedRow: View {
             } else {
                 Button { Task { await store.unarchive(committee) } } label: {
                     Image(systemName: "arrow.uturn.backward.circle")
-                        .foregroundStyle(Theme.onSurfaceVariant)
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
                 .help(L("committees.unarchive_help", committee))

@@ -845,7 +845,8 @@ private struct CommitteeContext: View {
 private struct InspectorNeedsYou: View {
     @Bindable var store: CoreStore
 
-    private static let insets = EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6)
+    /// Edge-to-edge row insets so hover highlights span the full Inspector width.
+    private static let insets = EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
 
     var body: some View {
         let scope = NeedsYouScope.of(store.place, in: store)

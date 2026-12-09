@@ -773,7 +773,8 @@ fn paint_tile(
     }
     let mut timeline = timeline_state(&tile.timeline);
     let chat = render_mode == RenderMode::Chat;
-    let dim = tile.session.state.dim() || (!chat && state.note.is_some()) || behind;
+    let dim = tile.session.state.dim() || (!chat && state.note.is_some()) || behind || !focused;
+    let mark_viewed = !tile.session.state.dim() && !behind;
     let top_rule = area.row > 0 && area.rows >= 3;
     let header_row = if top_rule {
         let sep = frame.region(area.row, area.col);
@@ -820,7 +821,7 @@ fn paint_tile(
     if chat {
         match timeline.status {
             TimelineStatus::Available if !timeline.items.is_empty() => {
-                if state.received && !dim && body.rows > 0 {
+                if state.received && mark_viewed && body.rows > 0 {
                     frame.viewed.push(tile.viewed.clone());
                 }
                 paint_timeline(frame, &mut timeline, body, dim, locale, widths);
@@ -1895,6 +1896,7 @@ impl Viewer {
                 let page_start = page * per_page;
                 let on_page = members.len().saturating_sub(page_start).min(per_page);
                 let on_page_u16 = u16::try_from(on_page).unwrap_or(u16::MAX);
+                let sidebar_focused = self.sidebar_focused(cols);
                 for slot in 0..on_page {
                     let mut area = rect(
                         u16::try_from(slot).unwrap_or(u16::MAX),
@@ -1909,7 +1911,7 @@ impl Viewer {
                         &mut frame,
                         &self.tiles[members[page_start + slot]],
                         area,
-                        members[page_start + slot] == self.focus,
+                        !sidebar_focused && members[page_start + slot] == self.focus,
                         self.help || self.finder.is_some(),
                         self.widths,
                         !self.sidebar.zoom,
@@ -2973,7 +2975,9 @@ mod tests {
         assert!(!terminal.screen().cell(0, 2).unwrap().inverse());
         assert!(terminal.screen().cell(10, 2).unwrap().dim());
         assert!(terminal.screen().cell(11, 0).unwrap().dim());
-        assert!(!terminal.screen().cell(1, 0).unwrap().dim());
+        // Unfocused tile 0 dims in grayscale; focused tile 1 stays full contrast.
+        assert!(terminal.screen().cell(1, 0).unwrap().dim());
+        assert!(!terminal.screen().cell(1, 42).unwrap().dim());
 
         // The next page: the fifth alone, the rest of the page blank.
         viewer.sidebar_key(Key::PageDown, 80, None, 2, 4);
