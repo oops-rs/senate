@@ -3632,13 +3632,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Attach to decide"
+            "value": "Open Terminal"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "连接并决定"
+            "value": "打开终端"
           }
         }
       }
@@ -4892,13 +4892,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Senate cannot read this session's conversation. Attach to see it."
+            "value": "Senate cannot read this session's conversation. Open Terminal to see it."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Senate 读不到这个会话的对话。接入终端可以看到它。"
+            "value": "Senate 读不到这个会话的对话。打开终端可以看到它。"
           }
         }
       }
@@ -4926,13 +4926,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Attach"
+            "value": "Open Terminal"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "连接"
+            "value": "打开终端"
           }
         }
       }
@@ -4943,13 +4943,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "attached"
+            "value": "in terminal"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已连接"
+            "value": "终端已打开"
           }
         }
       }

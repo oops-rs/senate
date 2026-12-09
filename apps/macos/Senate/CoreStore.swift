@@ -1136,9 +1136,15 @@ final class CoreStore {
         }
     }
 
-    /// Open a hosted session's terminal in Terminal (`senate attach`).
+    /// Open a hosted session's built-in terminal inside Senate.
     func attach(_ session: HostedSession) {
-        runInTerminal { $0.attachTerminalForSession(sessionId: session.sessionId) }
+        let current = UserDefaults.standard.string(forKey: SessionViewMode.key)
+            .flatMap(SessionViewMode.init(rawValue:)) ?? .chat
+        if current == .chat {
+            UserDefaults.standard.set(SessionViewMode.terminal.rawValue, forKey: SessionViewMode.key)
+        }
+        select(.session(session.sessionId))
+        showWindow()
     }
 
     /// Force Stop: end its terminal now, without waiting for a checkpoint.
