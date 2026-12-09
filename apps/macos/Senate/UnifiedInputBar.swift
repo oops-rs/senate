@@ -1,6 +1,8 @@
 import AppKit
+import PhotosUI
 import SenateCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The shown page's bottom inset, bottom-up: the input bar 12 above
 /// the edge, the task capsules 8 above it, and the one slot above them: an
@@ -76,15 +78,17 @@ struct UnifiedBottomBar: View {
 // MARK: - The input bar
 
 /// One glass card, two rows: the editor across the top (attachments above
-/// it); below, `+` (targets that take files), the target menu, New Task,
-/// then where a continued task came from (or why it cannot send) and Send.
-/// An `@` word opens the completion list above the card.
+/// it); below, `+` (attach files/photos when supported, plus New Task), the
+/// target menu, then where a continued task came from (or why it cannot send)
+/// and Send. An `@` word opens the completion list above the card.
 private struct InputBarView: View {
     @Bindable var store: CoreStore
     let target: InputTarget
     let narrow: Bool
     @State private var editorHeight: CGFloat = Self.minEditor
     @State private var isComposing = false
+    @State private var photosPickerShown = false
+    @State private var pickedPhotos: [PhotosPickerItem] = []
 
     static let fontSize: CGFloat = 14
     static let verticalInset: CGFloat = 3
@@ -121,19 +125,32 @@ private struct InputBarView: View {
             }
             editor(draft)
             HStack(spacing: 4) {
-                if takesFiles {
-                    Button(action: chooseFiles) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .medium))
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                Menu {
+                    if takesFiles {
+                        Button(action: chooseFiles) {
+                            Label(LFallback("input.attach_files", "Attach Files…"), systemImage: "paperclip")
+                        }
+                        Button { photosPickerShown = true } label: {
+                            Label(LFallback("input.attach_photos", "Photos…"), systemImage: "photo.on.rectangle.angled")
+                        }
+                        Divider()
                     }
-                    .buttonStyle(.borderless)
-                    .help(LFallback("input.attach", "Attach files"))
-                    .accessibilityLabel(LFallback("input.attach", "Attach files"))
+                    Button { store.startNewTask() } label: {
+                        Label(LFallback("input.new_task_button", "New Task"), systemImage: "plus.bubble")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(LFallback("input.add", "Add"))
+                .accessibilityLabel(LFallback("input.add", "Add"))
+                .accessibilityIdentifier("input-add-menu")
                 TargetMenu(store: store, target: target, narrow: narrow)
-                NewTaskButton(store: store, narrow: narrow)
                 Spacer(minLength: 8)
                 if let status = blocked ?? store.inputCaption(target) {
                     Text(verbatim: status)
@@ -167,6 +184,27 @@ private struct InputBarView: View {
                 }
         }
         .onDrop(of: takesFiles ? [.fileURL, .image] : [], isTargeted: nil) { intake.take($0) }
+        .photosPicker(
+            isPresented: $photosPickerShown,
+            selection: $pickedPhotos,
+            maxSelectionCount: 10,
+            matching: .images
+        )
+        .onChange(of: pickedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            pickedPhotos = []
+            let targetIntake = intake
+            Task {
+                for (index, item) in items.enumerated() {
+                    guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+                    targetIntake.takePhoto(
+                        data,
+                        contentType: item.supportedContentTypes.first,
+                        index: items.count > 1 ? index + 1 : nil
+                    )
+                }
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("unified-input-bar")
     }
@@ -345,33 +383,6 @@ private struct TargetMenu: View {
         })) {
             Label(title, systemImage: role.symbol)
         }
-    }
-}
-
-/// Another task beside the ones under way, in one click: to whom the
-/// editor addresses, else the Secretary.
-private struct NewTaskButton: View {
-    let store: CoreStore
-    let narrow: Bool
-
-    var body: some View {
-        let title = LFallback("input.new_task_button", "New Task")
-        Button { store.startNewTask() } label: {
-            HStack(spacing: 4) {
-                // A new thread, not an edit.
-                Image(systemName: "plus.bubble")
-                if !narrow { Text(verbatim: title) }
-            }
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .frame(minWidth: 28, minHeight: 28)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .help(title)
-        .accessibilityLabel(title)
-        .accessibilityIdentifier("input-new-task")
     }
 }
 

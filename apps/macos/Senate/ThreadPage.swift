@@ -706,6 +706,14 @@ struct AttachmentIntake {
             if let a = Attachment.picture(image) { attachments.wrappedValue.append(a) }
         }
     }
+
+    func takePhoto(_ data: Data, contentType: UTType? = nil, index: Int? = nil) {
+        do {
+            attachments.wrappedValue.append(try Attachment.photo(data, contentType: contentType, index: index))
+        } catch {
+            refused?(describe(error))
+        }
+    }
 }
 
 /// The composer's attachments: a small picture (or the file's icon) and

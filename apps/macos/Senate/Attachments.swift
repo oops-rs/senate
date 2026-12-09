@@ -38,6 +38,20 @@ struct Attachment: Identifiable, Equatable {
         return Attachment(name: "paste-\(f.string(from: date)).png", data: png, thumbnail: Thumbnails.image(png))
     }
 
+    /// A photo chosen from the system Photos picker.
+    static func photo(_ data: Data, contentType: UTType? = nil, index: Int? = nil, at date: Date = Date()) throws -> Attachment {
+        guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+        let detected = CGImageSourceCreateWithData(data as CFData, nil)
+            .flatMap { CGImageSourceGetType($0) as String? }
+            .flatMap { UTType($0) }
+        let ext = (detected ?? contentType)?.preferredFilenameExtension ?? "png"
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let suffix = index.map { "-\($0)" } ?? ""
+        return Attachment(name: "photo-\(f.string(from: date))\(suffix).\(ext)", data: data, thumbnail: Thumbnails.image(data))
+    }
+
     /// The note as sent: what was written, then each staged file's path on
     /// a line of its own, shell-quoted when it has spaces or quotes (the
     /// terminal relay's form), so the agent can open it.
