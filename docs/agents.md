@@ -70,13 +70,18 @@ Run `senate setup` to configure the machine and its detected runtimes. For harne
 
 ### Presiding & Chair Tools
 
-- `speaker_docket`: Inspect picks, committee crossings, and unattended agent questions.
-- `speaker_route`, `speaker_cover`, `speaker_escalate`: Re-route queries, provide checkpoint answers for absent agents, or escalate to human principals.
-- `speaker_forward`, `speaker_refuse`: Forward committee crossings or reject out-of-boundary requests. `speaker_forward(authorize=true)` attaches execution authorization under the secretary's active execution proxy; without one, the person confirms that forward in person (Touch ID, one minute) and the root carries the person's own direct authorization.
-- `speaker_authorize`: Authorize a request already forwarded without authorization, in its existing thread, without delivering it again. The person's CLI equivalent is `senate desk authorize <committee#seq>`.
-- `speaker_alias`, `speaker_unseat`: At the person's request, give a senator an alias on a committee or remove its seat there.
+Presiding tools are consolidated: one tool per office, with the operation in `action`.
+
+- `speaker(action="docket")`: Inspect picks, committee crossings, and unattended agent questions.
+- `speaker(action="route" | "cover" | "hold" | "escalate")`: Re-route queries, provide checkpoint answers for absent agents, hold an item pending context, or escalate to human principals.
+- `speaker(action="forward" | "refuse")`: Forward committee crossings or reject out-of-boundary requests. `speaker(action="forward", authorize=true)` attaches execution authorization under the secretary's active execution proxy; without one, the person confirms that forward in person (Touch ID, one minute) and the root carries the person's own direct authorization.
+- `speaker(action="authorize")`: Authorize a request already forwarded without authorization, in its existing thread, without delivering it again. The person's CLI equivalent is `senate desk authorize <committee#seq>`.
+- `speaker(action="chair" | "alias" | "unseat")`: At the person's request, appoint a committee chair, give a senator an alias on a committee, or remove its seat there.
 - `open_committee`: At the person's request, open a committee for a project directory and start its chair there in one step.
-- `chair_docket`, `chair_route`, `chair_cover`: Coordinate single-committee agent queues.
+- `chair(action="docket" | "route" | "cover" | "escalate")`: Coordinate single-committee agent queues; `escalate` sends an unsettled item to the Speaker's desk.
+- `joint(action="list" | "propose")` and `conference(action=…)`: Standing cross-committee mandates and asynchronous conference rooms (see [Workflow](workflow.md)).
+- `secretary(action="list")`: List who covers for this session's agent while it is away. The person appoints and dismisses secretaries with `senate desk secretary appoint|dismiss`; `senate secretary "<prompt>"` asks the default secretary.
+- `take`: Person-only. A thread takeover speaks in the person's name, so the person runs `senate thread take <seq>`; an agent hands a thread off with `escalate`.
 
 ## Antigravity CLI (`agy`) Integration
 

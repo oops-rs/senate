@@ -190,7 +190,7 @@ and scope checks. Appointing a desk secretary still requires presence.
 
 **Agent-initiated execution authorization.** One desk act is the exception
 that asks the person from a session: a desk secretary's
-`speaker_forward(authorize=true)` or `speaker_authorize` when it holds no
+`speaker(action="forward", authorize=true)` or `speaker(action="authorize")` when it holds no
 active execution proxy. The daemon checks the request before asking (the item
 is still on the desk, a request, for one resolved seat of this Senate; or a
 forwarded request with no authorization yet; and the person here owns the

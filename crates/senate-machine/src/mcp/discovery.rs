@@ -1,4 +1,6 @@
-use senate_core::api::{DirectoryPresence, DirectoryReply, DirectoryRole, FederationMemoryReply};
+use senate_core::api::{
+    DirectoryMember, DirectoryPresence, DirectoryReply, DirectoryRole, FederationMemoryReply,
+};
 use senate_core::{Locale, Retired};
 use std::fmt::Write;
 
@@ -20,7 +22,15 @@ pub fn directory(reply: &DirectoryReply, l: Locale) -> String {
         if let Some(card) = &c.card {
             let _ = write!(out, " · {}", serde_json::json!(card));
         }
-        for m in &c.members {
+        // A chaired committee shows its chair and live seats; the absent
+        // rest are mostly ended one-shot workers, counted rather than listed.
+        let shown = |m: &&DirectoryMember| {
+            c.chair.is_none()
+                || m.role == DirectoryRole::Chair
+                || m.presence != DirectoryPresence::Absent
+        };
+        let omitted = c.members.iter().filter(|m| !shown(m)).count();
+        for m in c.members.iter().filter(shown) {
             let role = match m.role {
                 DirectoryRole::Chair => l.pick("主席", "chair"),
                 DirectoryRole::Member => l.pick("成员", "member"),
@@ -43,6 +53,12 @@ pub fn directory(reply: &DirectoryReply, l: Locale) -> String {
             if let Some(card) = &m.card {
                 let _ = write!(out, " · {}", serde_json::json!(card));
             }
+        }
+        if omitted > 0 {
+            let _ = match l {
+                Locale::Zh => write!(out, "\n  （另有 {omitted} 个已离线）"),
+                Locale::En => write!(out, "\n  (+{omitted} absent)"),
+            };
         }
     }
     if let Some(parent) = &reply.parent {
@@ -128,4 +144,87 @@ pub fn memory(reply: &FederationMemoryReply, l: Locale) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use senate_core::api::DirectoryCommittee;
+    use senate_core::{Address, CommitteeId, Name, SenatorName, Seq};
+
+    fn member(name: &str, role: DirectoryRole, presence: DirectoryPresence) -> DirectoryMember {
+        DirectoryMember {
+            address: Address::senator(&SenatorName::new(Name::new(name).unwrap()).unwrap()),
+            alias: None,
+            role,
+            duty: None,
+            card: None,
+            presence,
+        }
+    }
+
+    fn reply(chair: Option<&str>, members: Vec<DirectoryMember>) -> DirectoryReply {
+        DirectoryReply {
+            senate: Name::new("home").unwrap(),
+            committees: vec![DirectoryCommittee {
+                id: CommitteeId::new("senate").unwrap(),
+                chair: chair.map(|c| SenatorName::new(Name::new(c).unwrap()).unwrap()),
+                card: None,
+                active_members: 2,
+                head: Seq(7),
+                last_activity: None,
+                members,
+            }],
+            parent: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn crowd() -> Vec<DirectoryMember> {
+        use DirectoryPresence::*;
+        use DirectoryRole::*;
+        vec![
+            member("chief", Chair, Absent),
+            member("builder", Member, Online),
+            member("napper", Member, Idle),
+            member("lost", Member, Disconnected),
+            member("done-1", Member, Absent),
+            member("done-2", Member, Absent),
+            member("old-sec", Secretary, Absent),
+        ]
+    }
+
+    #[test]
+    fn chaired_committee_lists_chair_and_live_seats_and_counts_absent() {
+        let out = directory(&reply(Some("chief"), crowd()), Locale::En);
+        for shown in ["chief", "builder", "napper", "lost"] {
+            assert!(out.contains(&format!("senator::{shown}")), "{out}");
+        }
+        for hidden in ["done-1", "done-2", "old-sec"] {
+            assert!(!out.contains(hidden), "{out}");
+        }
+        assert!(out.contains("senator::chief · chair · absent"), "{out}");
+        assert!(out.ends_with("\n  (+3 absent)"), "{out}");
+
+        let zh = directory(&reply(Some("chief"), crowd()), Locale::Zh);
+        assert!(zh.ends_with("\n  （另有 3 个已离线）"), "{zh}");
+    }
+
+    #[test]
+    fn committee_without_chair_lists_everyone() {
+        let out = directory(&reply(None, crowd()), Locale::En);
+        for name in ["builder", "done-1", "done-2", "old-sec"] {
+            assert!(out.contains(&format!("senator::{name}")), "{out}");
+        }
+        assert!(!out.contains("absent)"), "{out}");
+    }
+
+    #[test]
+    fn no_note_when_nothing_is_omitted() {
+        use DirectoryPresence::*;
+        use DirectoryRole::*;
+        let members = vec![member("chief", Chair, Online), member("b", Member, Idle)];
+        let out = directory(&reply(Some("chief"), members), Locale::En);
+        assert!(!out.contains("absent"), "{out}");
+    }
 }

@@ -221,7 +221,7 @@ By default, each committee’s chair can send questions, notes and execution req
 
 Use `--participants all` to include seated members, `--scope discuss` for questions and notes, and `--ttl 2d` or `--no-expiry` to change the lifetime. New messages follow ordinary routing as soon as the mandate expires or is dissolved. Existing direct chair discussions continue under the usual rules. Permission prompts, appointments, host configuration and human decisions retain their own authorization checks.
 
-Chairs can send a proposal with `joint_propose(name, committees, reason, scope?, participants?, ttl?)`. The Speaker’s docket shows the reason and exact activation command. Submitting or answering the proposal grants no authority. Senators can use `joint_list` to see active mandates for their seat.
+Chairs can send a proposal with `joint(action="propose", name, committees, reason, scope?, participants?, ttl?)`. The Speaker’s docket shows the reason and exact activation command. Submitting or answering the proposal grants no authority. Senators can use `joint(action="list")` to see active mandates for their seat.
 
 A committee that has served its purpose can be archived. Nothing is deleted: archiving is an event in the committee's own log, and unarchiving undoes it.
 
@@ -443,7 +443,7 @@ senate thread conference adjourn "$id" "Reviewed compatibility" \
 
 The convener can close with outstanding concerns or missing responses. The record preserves each seat’s final position, author, note, and missing responses, together with the conference ID and topic. A person records a decision. An agent submits a decision proposal for human confirmation. Search the origin committee’s Memory by conference ID and follow the point’s reference to the full ledger. Ordinary adjournment publishes the existing conference report.
 
-MCP follows the same workflow with `conference_convene` (`origin`, `sla_secs` or `deadline`), `conference_signoff` (`conference_id`, `stance`, optional `note` and `target`), `conference_read`, `conference_escalate_overdue`, and `conference_adjourn` (`record_decision` and optional `decision_summary`).
+MCP follows the same workflow with the one `conference` tool: `conference(action="convene")` (`topic`, `seats`, optional `origin`, `sla_secs` or `deadline`), `action="rsvp"`, `action="post"`, `action="signoff"` (`id`, `stance`, optional `note` and `target`), `action="read"`, `action="escalate_overdue"`, and `action="adjourn"` (`id`, `summary`, `record_decision` and optional `decision_summary`).
 
 ## Inspecting and testing triggers
 
