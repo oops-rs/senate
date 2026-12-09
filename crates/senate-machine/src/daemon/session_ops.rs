@@ -413,6 +413,7 @@ impl Shared {
                 .into_iter()
                 .map(|p| p.agent)
                 .collect(),
+            auto_resume: self.store.auto_resumes().map_err(internal)?,
             queue: self.store.counts().map_err(internal)?,
             speaker: self.speaker_seat(),
             roles: Some(self.roles_now()),

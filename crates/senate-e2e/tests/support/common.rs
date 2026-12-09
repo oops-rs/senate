@@ -608,6 +608,8 @@ token = "tok-carol"
         .unwrap();
         let mut config = BridgeConfig::new(&self.server_url(), &format!("tok-{who}"), name(who));
         config.locale = self.locale;
+        // Tests restart daemons with sessions paused on purpose.
+        config.resume_on_start = false;
         if who == "bob" {
             config.agents.claude = path(BOB_CLAUDE);
         }

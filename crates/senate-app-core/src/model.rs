@@ -959,6 +959,7 @@ mod tests {
             descriptors: None,
             person_guard_advisory: None,
             paused: Default::default(),
+            auto_resume: Default::default(),
             pid: 1,
             version: "0.1.0".into(),
             person: Name::new("alice").unwrap(),

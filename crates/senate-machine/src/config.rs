@@ -26,10 +26,20 @@
 //! # Absent: no limit. 0: none may start.
 //! hosted_session_limit = 4
 //! # Optional: on SIGTERM, pause every hosted session (ask it to checkpoint,
-//! # then stop it, 90 s at most in all), and on start resume those recorded
-//! # paused. Both off by default.
+//! # then stop it, 90 s at most in all). Off by default: it costs each
+//! # session a turn and delays the shutdown.
 //! pause_on_shutdown = true
-//! resume_on_start = true
+//! # Optional: on start, resume each hosted session recorded paused (by a
+//! # graceful `senate session stop` or `pause_on_shutdown`), from Senate's
+//! # own launch record. Each pause is tried once: one that fails is not tried
+//! # again on the next start. `senate status` says why each did or did not
+//! # come back. On by default; `false` opts out.
+//! resume_on_start = false
+//! # Optional: an auto-resume leaves the launch record's permission-skipping
+//! # flags out (`--dangerously-skip-permissions`, `--yolo`, an ACP
+//! # `allow_all` permission mode, ...) and reports each it dropped. `true`
+//! # keeps them. Off by default.
+//! resume_keep_permission_skips = true
 //! # Optional: a graceful `senate session stop` asks the agent for a quick
 //! # handover checkpoint first (a turn of its tokens). `false` skips the ask;
 //! # the daemon's zero-token snapshot (branch, commit, last activity) is
@@ -137,9 +147,14 @@ pub struct BridgeConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pause_on_shutdown: bool,
     /// When the daemon starts, resume each hosted session recorded paused
-    /// (never one stopped on purpose). Off unless set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// (never one stopped on purpose), from Senate's own launch record and
+    /// once per pause ([`crate::ipc::AutoResume`]). On unless set `false`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub resume_on_start: bool,
+    /// `resume_on_start` keeps the launch record's permission-skipping
+    /// flags. Off unless set: they are left out, and each is reported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_keep_permission_skips: bool,
     /// A graceful stop (and a shutdown pause) first asks the agent to write
     /// a handover checkpoint, which costs it a turn. `false`: never ask;
     /// only the daemon's zero-token snapshot is recorded. On unless set.
@@ -529,6 +544,10 @@ impl fmt::Debug for BridgeConfig {
             .field("hosted_session_limit", &self.hosted_session_limit)
             .field("pause_on_shutdown", &self.pause_on_shutdown)
             .field("resume_on_start", &self.resume_on_start)
+            .field(
+                "resume_keep_permission_skips",
+                &self.resume_keep_permission_skips,
+            )
             .field("auto_checkpoint", &self.auto_checkpoint)
             .field("branch_prefix", &self.branch_prefix)
             .field("agents", &self.agents)
@@ -1007,7 +1026,8 @@ impl BridgeConfig {
             worktrees: None,
             conference: ConferenceConfig::default(),
             pause_on_shutdown: false,
-            resume_on_start: false,
+            resume_on_start: true,
+            resume_keep_permission_skips: false,
             auto_checkpoint: true,
             branch_prefix: default_branch_prefix(),
             agents: AgentNames::default(),

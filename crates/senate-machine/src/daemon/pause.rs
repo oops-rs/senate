@@ -25,7 +25,8 @@
 //!
 //! A session recorded paused, or one stopped outright: it is restored into
 //! the same conversation (as `senate session resume`), and a note points
-//! it at its last checkpoint. `resume_on_start` resumes only the paused.
+//! it at its last checkpoint. `resume_on_start` resumes only the paused
+//! ([`super::auto_resume`]).
 //!
 //! # Shutdown
 //!
@@ -325,16 +326,22 @@ impl Shared {
     /// `senate session resume <senator>` ([`Request::Resume`]): one paused
     /// by a graceful stop, or one stopped outright, alike.
     pub(super) async fn on_resume(&self, senator: &AliasName) -> Result<ResumeReply, IpcError> {
+        self.resume_with(senator, HostedModel::default()).await
+    }
+
+    /// [`Self::on_resume`], with `model` set over the launch record (an
+    /// auto-resume's record without its permission-skipping flags).
+    pub(super) async fn resume_with(
+        &self,
+        senator: &AliasName,
+        model: HostedModel,
+    ) -> Result<ResumeReply, IpcError> {
         let target = self.resolve_restore(senator, None).await?;
         let primary = target.session.agent.clone();
         let paused = self.store.paused(&primary).map_err(internal)?;
         let selector = SessionSelector::default();
         let reply = self
-            .on_hosted_restore(
-                &selector,
-                &AliasName::bare(primary.clone()),
-                HostedModel::default(),
-            )
+            .on_hosted_restore(&selector, &AliasName::bare(primary.clone()), model)
             .await?;
         let checkpoint = match paused.as_ref().and_then(|p| p.checkpoint) {
             Some(seq) => Some(seq),
@@ -451,26 +458,6 @@ impl Shared {
         let all = async { while tasks.join_next().await.is_some() {} };
         if tokio::time::timeout_at(deadline, all).await.is_err() {
             tracing::warn!("the shutdown pause cap passed; the rest are recorded paused");
-        }
-    }
-
-    /// `resume_on_start`: resume each session recorded paused, and none
-    /// stopped on purpose.
-    pub(super) async fn resume_paused_on_start(&self) {
-        let paused = match self.store.all_paused() {
-            Ok(paused) => paused,
-            Err(error) => {
-                tracing::warn!(%error, "reading paused sessions to resume");
-                return;
-            }
-        };
-        for p in paused {
-            match self.on_resume(&AliasName::bare(p.agent.clone())).await {
-                Ok(_) => tracing::info!(senator = %p.agent, "resumed a paused hosted session"),
-                Err(error) => {
-                    tracing::warn!(senator = %p.agent, %error, "resuming a paused hosted session");
-                }
-            }
         }
     }
 }

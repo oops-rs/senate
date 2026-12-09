@@ -74,6 +74,7 @@ pub fn status(sessions: Vec<Session>) -> StatusReply {
         descriptors: None,
         person_guard_advisory: None,
         paused: Default::default(),
+        auto_resume: Default::default(),
         pid: 4242,
         version: "0.1.0".into(),
         person: alice(),

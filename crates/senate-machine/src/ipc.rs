@@ -3556,6 +3556,91 @@ pub struct WorktreeInfo {
     pub base: String,
 }
 
+/// What one daemon start's auto-resume (`resume_on_start`) did with a
+/// session it found paused: at most one try per pause, never a retry loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoResume {
+    pub agent: SenatorName,
+    /// The pause this record is for: a later pause may be tried again.
+    pub paused_at: DateTime<Utc>,
+    /// When the outcome was recorded.
+    pub at: DateTime<Utc>,
+    pub outcome: AutoResumeOutcome,
+    /// Why, in a line: the error of a failed try, the earlier outcome of an
+    /// `already_attempted` one, the directory of a `dir_missing` one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Permission-skipping flags the try left out of the launch record
+    /// (`resume_keep_permission_skips` is off).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<String>,
+}
+
+impl AutoResume {
+    /// The structured reason: `resumed`, `already_attempted`, `disabled`,
+    /// `dir_missing`, `already_running`, `interrupted` or
+    /// `failed:<summary>`.
+    pub fn reason(&self) -> String {
+        match (self.outcome, &self.detail) {
+            (AutoResumeOutcome::Failed, Some(detail)) => format!("failed:{detail}"),
+            (outcome, _) => outcome.as_str().to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoResumeOutcome {
+    /// Claimed and being tried; left as it is only when the daemon died
+    /// before the try finished, which is reported as `interrupted`.
+    Attempting,
+    Resumed,
+    /// Its terminal still ran (it outlived the daemon): nothing to start.
+    AlreadyRunning,
+    /// This pause was tried by an earlier start: never tried again.
+    AlreadyAttempted,
+    /// `resume_on_start = false`.
+    Disabled,
+    /// Its project directory is gone.
+    DirMissing,
+    Failed,
+}
+
+impl AutoResumeOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Attempting => "interrupted",
+            Self::Resumed => "resumed",
+            Self::AlreadyRunning => "already_running",
+            Self::AlreadyAttempted => "already_attempted",
+            Self::Disabled => "disabled",
+            Self::DirMissing => "dir_missing",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "attempting" => Self::Attempting,
+            "resumed" => Self::Resumed,
+            "already_running" => Self::AlreadyRunning,
+            "already_attempted" => Self::AlreadyAttempted,
+            "disabled" => Self::Disabled,
+            "dir_missing" => Self::DirMissing,
+            "failed" => Self::Failed,
+            _ => return None,
+        })
+    }
+
+    /// As stored: `attempting` is the claim, not a reason.
+    pub(crate) fn stored(self) -> &'static str {
+        match self {
+            Self::Attempting => "attempting",
+            other => other.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReply {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3587,6 +3672,10 @@ pub struct StatusReply {
     /// pause`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub paused: std::collections::BTreeSet<SenatorName>,
+    /// What the last daemon start's `resume_on_start` did with each session
+    /// it found paused, and why ([`AutoResume`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resume: Vec<AutoResume>,
     /// Live terminal hosts by session ID, with the latest refused native ID if any.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub hosted: std::collections::BTreeMap<String, Option<String>>,

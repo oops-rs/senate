@@ -7225,6 +7225,19 @@ async fn shutdown_pauses_within_its_cap_and_start_resumes_only_the_paused() {
         ipc::HostState::Stopped,
         "never resumed"
     );
+    // `senate status` says why: the paused one was resumed; the one stopped
+    // on purpose was never a candidate.
+    let status: ipc::StatusReply = call(&h, &Request::Status).await;
+    let kept = reply
+        .rows
+        .iter()
+        .find(|r| r.label() == "refund-v2::kept")
+        .unwrap()
+        .primary
+        .clone();
+    assert_eq!(status.auto_resume.len(), 1, "{:?}", status.auto_resume);
+    assert_eq!(status.auto_resume[0].agent, kept);
+    assert_eq!(status.auto_resume[0].reason(), "resumed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -220,6 +220,14 @@ CREATE TABLE IF NOT EXISTS hosted_stopped (
     agent      TEXT PRIMARY KEY,
     stopped_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hosted_auto_resume (
+    agent      TEXT PRIMARY KEY,
+    paused_at  INTEGER NOT NULL,
+    at         INTEGER NOT NULL,
+    outcome    TEXT NOT NULL,
+    detail     TEXT,
+    dropped    TEXT NOT NULL DEFAULT '[]'
+);
 CREATE TABLE IF NOT EXISTS spawn_attempts (
     id      TEXT PRIMARY KEY,
     record  TEXT NOT NULL,
@@ -239,6 +247,70 @@ const SESSION_COLS: &str = "session_id, cwd, git_root, branch, inferred_committe
 
 /// Columns of a queue row, in the order [`item_from_row`] reads them.
 const ITEM_COLS: &str = "agent, event, status, session_id, enqueued_at, redelivered";
+
+const AUTO_RESUME_COLS: &str = "agent, paused_at, at, outcome, detail, dropped";
+
+type AutoResumeRow = (String, i64, i64, String, Option<String>, String);
+
+fn auto_resume_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutoResumeRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+fn auto_resume_from(
+    (agent, paused_at, at, outcome, detail, dropped): AutoResumeRow,
+) -> Result<crate::ipc::AutoResume, StoreError> {
+    Ok(crate::ipc::AutoResume {
+        agent: agent
+            .parse()
+            .map_err(|e| StoreError::Corrupt(format!("auto-resume agent {agent}: {e}")))?,
+        paused_at: DateTime::from_timestamp_millis(paused_at).unwrap_or_default(),
+        at: DateTime::from_timestamp_millis(at).unwrap_or_default(),
+        outcome: crate::ipc::AutoResumeOutcome::parse(&outcome)
+            .ok_or_else(|| StoreError::Corrupt(format!("auto-resume outcome {outcome}")))?,
+        detail,
+        dropped: serde_json::from_str(&dropped)
+            .map_err(|e| StoreError::Corrupt(format!("auto-resume dropped flags: {e}")))?,
+    })
+}
+
+fn auto_resume_of(
+    conn: &Connection,
+    agent: &SenatorName,
+) -> Result<Option<crate::ipc::AutoResume>, StoreError> {
+    conn.query_row(
+        &format!("SELECT {AUTO_RESUME_COLS} FROM hosted_auto_resume WHERE agent = ?1"),
+        [agent_text(agent)],
+        auto_resume_row,
+    )
+    .optional()?
+    .map(auto_resume_from)
+    .transpose()
+}
+
+fn write_auto_resume(conn: &Connection, record: &crate::ipc::AutoResume) -> Result<(), StoreError> {
+    let dropped = serde_json::to_string(&record.dropped)
+        .map_err(|e| StoreError::Corrupt(format!("auto-resume dropped flags: {e}")))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO hosted_auto_resume (agent, paused_at, at, outcome, detail, dropped)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            agent_text(&record.agent),
+            record.paused_at.timestamp_millis(),
+            record.at.timestamp_millis(),
+            record.outcome.stored(),
+            record.detail,
+            dropped
+        ],
+    )?;
+    Ok(())
+}
 
 /// A hosted session recorded paused ([`Store::mark_paused`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1850,6 +1922,85 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT 1 FROM hosted_stopped WHERE agent = ?1")?;
         Ok(stmt.exists([agent_text(agent)])?)
+    }
+
+    /// Claim this start's one auto-resume of `paused`'s pause. `Ok(None)`:
+    /// claimed, recorded `attempting` before anything starts, so a daemon
+    /// that dies mid-try never tries this pause again. `Ok(Some(earlier))`:
+    /// an earlier start already tried this same pause (anything but
+    /// `disabled` counts), and it is not tried again. A later pause of the
+    /// same agent is a new pause, and may be tried.
+    pub(crate) fn claim_auto_resume(
+        &self,
+        paused: &Paused,
+        at: DateTime<Utc>,
+    ) -> Result<Option<crate::ipc::AutoResume>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if let Some(earlier) = auto_resume_of(&tx, &paused.agent)?
+            && earlier.paused_at.timestamp_millis() == paused.paused_at.timestamp_millis()
+            && earlier.outcome != crate::ipc::AutoResumeOutcome::Disabled
+        {
+            return Ok(Some(earlier));
+        }
+        write_auto_resume(
+            &tx,
+            &crate::ipc::AutoResume {
+                agent: paused.agent.clone(),
+                paused_at: paused.paused_at,
+                at,
+                outcome: crate::ipc::AutoResumeOutcome::Attempting,
+                detail: None,
+                dropped: Vec::new(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Record what an auto-resume did (replacing `agent`'s earlier record).
+    pub(crate) fn record_auto_resume(
+        &self,
+        record: &crate::ipc::AutoResume,
+    ) -> Result<(), StoreError> {
+        write_auto_resume(&self.conn(), record)
+    }
+
+    /// `agent`'s last auto-resume record.
+    pub(crate) fn auto_resume(
+        &self,
+        agent: &SenatorName,
+    ) -> Result<Option<crate::ipc::AutoResume>, StoreError> {
+        auto_resume_of(&self.conn(), agent)
+    }
+
+    /// Forget the auto-resume records of agents no longer paused: what an
+    /// earlier start reported is settled. A still-paused agent's record
+    /// stays, as its pause's try-once mark.
+    pub(crate) fn forget_settled_auto_resumes(&self) -> Result<usize, StoreError> {
+        Ok(self.conn().execute(
+            "DELETE FROM hosted_auto_resume WHERE agent NOT IN (SELECT agent FROM hosted_paused)",
+            [],
+        )?)
+    }
+
+    /// Every auto-resume record, oldest first; none from a database older
+    /// than the records (read-only `status` with the daemon down).
+    pub(crate) fn auto_resumes(&self) -> Result<Vec<crate::ipc::AutoResume>, StoreError> {
+        let conn = self.conn();
+        if !conn
+            .prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hosted_auto_resume'",
+            )?
+            .exists([])?
+        {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AUTO_RESUME_COLS} FROM hosted_auto_resume ORDER BY at, agent"
+        ))?;
+        let rows = stmt.query_map([], auto_resume_row)?;
+        rows.map(|row| auto_resume_from(row?)).collect()
     }
 
     /// `agent`'s pause, if it is recorded paused.
@@ -3864,6 +4015,70 @@ mod tests {
 
     fn committee() -> CommitteeId {
         CommitteeId::new("refund-v2").unwrap()
+    }
+
+    /// A pause is tried once: a second start, even after a daemon that
+    /// died mid-try, finds the claim and does not try it again. A later
+    /// pause is new; `disabled` is no try.
+    #[test]
+    fn an_auto_resume_is_claimed_once_per_pause() {
+        use crate::ipc::{AutoResume, AutoResumeOutcome as O};
+        let store = Store::in_memory().unwrap();
+        let first = DateTime::from_timestamp_millis(1_000).unwrap();
+        store
+            .mark_paused(&claude(), &committee(), first, None)
+            .unwrap();
+        let paused = store.paused(&claude()).unwrap().unwrap();
+        assert_eq!(store.claim_auto_resume(&paused, Utc::now()).unwrap(), None);
+        // The daemon died mid-try: the claim stands, reported interrupted.
+        let earlier = store
+            .claim_auto_resume(&paused, Utc::now())
+            .unwrap()
+            .expect("claimed already");
+        assert_eq!(earlier.outcome, O::Attempting);
+        assert_eq!(earlier.reason(), "interrupted");
+
+        let failed = AutoResume {
+            outcome: O::Failed,
+            detail: Some("no such agent".into()),
+            dropped: vec!["--yolo".into()],
+            ..earlier
+        };
+        store.record_auto_resume(&failed).unwrap();
+        let again = store.claim_auto_resume(&paused, Utc::now()).unwrap();
+        assert_eq!(
+            again.as_ref().map(AutoResume::reason).as_deref(),
+            Some("failed:no such agent")
+        );
+        assert_eq!(store.auto_resume(&claude()).unwrap(), Some(failed.clone()));
+        assert_eq!(store.auto_resumes().unwrap(), vec![failed]);
+
+        // Recorded `disabled`: not a try, so it may be claimed.
+        store
+            .record_auto_resume(&AutoResume {
+                agent: claude(),
+                paused_at: first,
+                at: Utc::now(),
+                outcome: O::Disabled,
+                detail: None,
+                dropped: vec![],
+            })
+            .unwrap();
+        assert_eq!(store.claim_auto_resume(&paused, Utc::now()).unwrap(), None);
+
+        // A new pause is tried anew.
+        let second = DateTime::from_timestamp_millis(2_000).unwrap();
+        store
+            .mark_paused(&claude(), &committee(), second, None)
+            .unwrap();
+        let paused = store.paused(&claude()).unwrap().unwrap();
+        assert_eq!(store.claim_auto_resume(&paused, Utc::now()).unwrap(), None);
+
+        // Once it is no longer paused, its record is settled and forgotten.
+        assert_eq!(store.forget_settled_auto_resumes().unwrap(), 0);
+        store.clear_paused(&claude()).unwrap();
+        assert_eq!(store.forget_settled_auto_resumes().unwrap(), 1);
+        assert!(store.auto_resumes().unwrap().is_empty());
     }
 
     fn agent(s: &str) -> SenatorName {

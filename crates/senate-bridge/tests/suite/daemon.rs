@@ -754,6 +754,7 @@ async fn streams_follow_sessions_and_configured_committees() {
             managed_worktrees: status.managed_worktrees.clone(),
             aliases: None,
             paused: Default::default(),
+            auto_resume: Default::default(),
             daemon: Some(status.pid),
             person_guard_advisory: status.person_guard_advisory.clone(),
             socket: h.socket(),

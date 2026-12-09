@@ -171,6 +171,7 @@ use crate::stream::{self, CommitteeWorker};
 mod acp_approvals;
 mod activity;
 pub mod approval_guard;
+mod auto_resume;
 mod cleanup;
 mod committee_ops;
 pub mod default_secretary;
@@ -1200,9 +1201,8 @@ async fn start_bridge(
         tokio::spawn(async move {
             // Keep the two startup paths from racing for a paused secretary.
             startup.restore_default_secretary_on_start().await;
-            if startup.config.resume_on_start {
-                startup.resume_paused_on_start().await;
-            }
+            // Also with `resume_on_start` off: it records why none came back.
+            startup.auto_resume_on_start().await;
         });
         tracing::info!(
             person = %shared.config.person,

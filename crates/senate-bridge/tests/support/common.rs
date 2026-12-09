@@ -2002,6 +2002,9 @@ impl Harness {
             .collect();
         // English unless a test sets `zh`, where it asserts Chinese.
         config.locale = Locale::En;
+        // Tests restart daemons with sessions paused on purpose; the one
+        // that tests `resume_on_start` turns it on.
+        config.resume_on_start = false;
         Self {
             dir,
             paths,

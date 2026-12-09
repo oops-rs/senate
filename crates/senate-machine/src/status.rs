@@ -90,6 +90,9 @@ pub struct StatusView {
     pub sessions: Vec<Session>,
     /// Agents whose hosted session is recorded paused.
     pub paused: std::collections::BTreeSet<senate_core::SenatorName>,
+    /// What the last start's `resume_on_start` did with each paused
+    /// session, and why.
+    pub auto_resume: Vec<crate::ipc::AutoResume>,
     pub hosted: std::collections::BTreeMap<String, Option<String>>,
     pub managed_worktrees: std::collections::BTreeMap<String, crate::ipc::WorktreeInfo>,
     pub hosted_unbound: std::collections::BTreeMap<String, String>,
@@ -168,6 +171,7 @@ impl StatusView {
             committees: reply.committees,
             sessions: reply.sessions,
             paused: reply.paused,
+            auto_resume: reply.auto_resume,
             hosted: reply.hosted,
             managed_worktrees: reply.managed_worktrees,
             hosted_unbound: reply.hosted_unbound,
@@ -331,6 +335,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
         committees: Vec::new(),
         sessions: Vec::new(),
         paused: Default::default(),
+        auto_resume: Default::default(),
         hosted: Default::default(),
         managed_worktrees: Default::default(),
         hosted_unbound: Default::default(),
@@ -351,6 +356,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
     let store = Store::open_read_only(&paths.state_db())?;
     view.sessions = store.sessions()?;
     view.managed_worktrees = store.managed_worktrees()?;
+    view.auto_resume = store.auto_resumes()?;
     let host_status = crate::host::status(paths, &store, &view.sessions)?;
     view.hosted = host_status.hosted;
     view.hosted_unbound = host_status.unbound;
@@ -692,6 +698,9 @@ pub fn render_scope(
     };
     render_senate(view, now, full_ids, scope, &mut out);
     render_managed(view, &mut out);
+    if scope.is_none() {
+        render_auto_resume(view, full_ids, &mut out);
+    }
     render_secretary_problems(&view.secretary_problems, l, &mut out);
     out
 }
@@ -709,6 +718,41 @@ fn render_managed(view: &StatusView, out: &mut String) {
     );
     for seat in &view.managed_senators {
         let _ = writeln!(out, "  {}", seat.describe(view.locale));
+    }
+}
+
+/// Why each session the last start found paused did or did not come back
+/// (`resume_on_start`), and the flags its relaunch left out.
+fn render_auto_resume(view: &StatusView, full_ids: bool, out: &mut String) {
+    use crate::ipc::AutoResumeOutcome as O;
+    if view.auto_resume.is_empty() {
+        return;
+    }
+    let l = view.locale;
+    let _ = writeln!(
+        out,
+        "\n{}",
+        l.pick("启动时自动恢复", "Auto-resume on start")
+    );
+    for record in &view.auto_resume {
+        let name = view.display(&record.agent, None, full_ids);
+        let mut line = format!("  {name}: {}", record.reason());
+        if let (O::AlreadyAttempted | O::DirMissing, Some(detail)) =
+            (record.outcome, &record.detail)
+        {
+            let _ = write!(line, " ({detail})");
+        }
+        if !record.dropped.is_empty() {
+            let flags = record.dropped.join(", ");
+            line.push_str(&l.pick(format!("；未带上 {flags}"), format!("; left out {flags}")));
+        }
+        if !matches!(record.outcome, O::Resumed | O::AlreadyRunning) {
+            line.push_str(&l.pick(
+                format!("；用 `senate session resume {name}` 恢复"),
+                format!("; resume it with `senate session resume {name}`"),
+            ));
+        }
+        let _ = writeln!(out, "{line}");
     }
 }
 
@@ -1144,6 +1188,7 @@ mod tests {
             committees: vec![row("claude", 1), row("codex", 0)],
             sessions: Vec::new(),
             paused: Default::default(),
+            auto_resume: Default::default(),
             hosted: Default::default(),
             managed_worktrees: Default::default(),
             hosted_unbound: Default::default(),
@@ -1176,6 +1221,51 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("daemon:").count(), 1);
+    }
+
+    /// A person always sees why a paused session did or did not come back.
+    #[test]
+    fn each_auto_resume_says_why_and_what_it_left_out() {
+        use crate::ipc::{AutoResume, AutoResumeOutcome as O};
+        let now = Utc::now();
+        let mut v = view(Locale::En);
+        assert!(!render(&v, now).contains("Auto-resume"), "none recorded");
+        let record = |agent: &str, outcome, detail: Option<&str>, dropped: &[&str]| AutoResume {
+            agent: agent.parse().unwrap(),
+            paused_at: now,
+            at: now,
+            outcome,
+            detail: detail.map(str::to_owned),
+            dropped: dropped.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        v.auto_resume = vec![
+            record("claude", O::Resumed, None, &["--yolo"]),
+            record("codex", O::Failed, Some("no such agent"), &[]),
+            record("agy", O::AlreadyAttempted, Some("failed:boom"), &[]),
+            record("opus", O::DirMissing, Some("/gone"), &[]),
+        ];
+        let text = render_with_ids(&v, now, true);
+        assert!(text.contains("\nAuto-resume on start\n"), "{text}");
+        assert!(
+            text.contains("  claude: resumed; left out --yolo\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  codex: failed:no such agent; resume it with `senate session resume codex`"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  agy: already_attempted (failed:boom); resume it with"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  opus: dir_missing (/gone); resume it"),
+            "{text}"
+        );
+        v.locale = Locale::Zh;
+        assert!(render_with_ids(&v, now, true).contains("启动时自动恢复"));
     }
 
     #[test]
