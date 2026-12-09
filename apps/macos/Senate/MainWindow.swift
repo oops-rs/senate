@@ -329,7 +329,7 @@ private struct Shortcuts: View {
             if !store.showInDock {
                 Button(L("quickjump.title")) { store.quickJumpShown.toggle() }
                     .keyboardShortcut("k")
-                Button(LFallback("input.summon", "Ask Secretary (⌘J)")) { store.summonSecretary() }
+                Button(LFallback("input.summon", "Ask Secretary")) { store.summonSecretary() }
                     .keyboardShortcut("j")
                 Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])

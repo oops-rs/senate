@@ -164,7 +164,7 @@ struct SenateCommands: Commands {
                 store.quickJumpShown.toggle()
             }
             .keyboardShortcut("k")
-            Button(LFallback("input.summon", "Ask Secretary (⌘J)")) {
+            Button(LFallback("input.summon", "Ask Secretary")) {
                 store.showWindow()
                 store.summonSecretary()
             }

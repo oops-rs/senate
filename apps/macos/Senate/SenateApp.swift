@@ -133,23 +133,19 @@ struct MenuContent: View {
             let hasInbox = store.state.online && store.count(.inbox) > 0
             Label(CoreStore.Section.inbox.title, systemImage: hasInbox ? "tray.full" : "tray")
         }
+        .keyboardShortcut("1")
         Button {
             store.select(.secretary)
             store.showWindow()
         } label: {
             Label(L("sidebar.secretary"), systemImage: "sparkles")
         }
+        .keyboardShortcut("2")
         Button {
             store.select(.section(.history))
             store.showWindow()
         } label: {
             Label(L("tab.history"), systemImage: "clock")
-        }
-        Button {
-            store.showWindow()
-            store.summonSecretary()
-        } label: {
-            Label(LFallback("input.summon", "Ask Secretary"), systemImage: "text.bubble")
         }
         Divider()
         Button {

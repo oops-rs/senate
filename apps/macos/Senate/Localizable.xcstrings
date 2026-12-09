@@ -10233,13 +10233,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ask Secretary (⌘J)"
+            "value": "Ask Secretary"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "问秘书（⌘J）"
+            "value": "问秘书"
           }
         }
       }
