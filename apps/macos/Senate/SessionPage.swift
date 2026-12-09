@@ -127,7 +127,10 @@ struct SessionModePicker: View {
     var body: some View {
         Picker(L("session.mode_help"), selection: $mode) {
             ForEach(SessionViewMode.allCases) { m in
-                Text(m.title).tag(m)
+                Image(systemName: m.symbol)
+                    .accessibilityLabel(m.title)
+                    .help(m.title)
+                    .tag(m)
             }
         }
         .pickerStyle(.segmented)
