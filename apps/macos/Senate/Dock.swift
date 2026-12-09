@@ -114,11 +114,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// The main menu, while Senate is in the Dock. About with Senate's own
-/// credits; the View menu's sections, Refresh and Find. Settings…, Quit,
+/// credits; the View menu's sections, Refresh and Find; the Session menu's
+/// view modes (⌃⌘1–3), Stop (⌘.), Resume (⇧⌘R) and copies. Settings…, Quit,
 /// Close, Edit (copy, paste, select all), Window and Help are the system's.
 /// The same shortcuts work menu-bar only, from the window's own buttons.
 struct SenateCommands: Commands {
     let store: CoreStore
+    /// The session page's Chat | Split | Terminal, the one the page reads.
+    @AppStorage(SessionViewMode.key) private var sessionMode: SessionViewMode = .chat
 
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
@@ -173,21 +176,31 @@ struct SenateCommands: Commands {
             let hosted = active?.hosted
             let busy = hosted.map { store.isBusy("session:\($0.label)") } ?? false
             let online = store.state.online
+            // A session with no running terminal shows its conversation.
+            let terminal = online && hosted?.running == true
+            SessionModeItems(
+                mode: Binding(get: { terminal ? sessionMode : .chat }, set: { sessionMode = $0 }),
+                enabled: terminal
+            )
+            Divider()
             if let h = hosted {
                 if h.running {
                     Button(L("session.stop")) { Task { await store.pause(h) } }
+                        .keyboardShortcut(SessionShortcut.stop)
                         .disabled(busy || !online)
                     Button(L("session.force_stop")) { Task { await store.stop(h) } }
                         .disabled(busy || !online)
                 } else {
                     Button(L("session.resume")) { Task { await store.resumeAny(h) } }
+                        .keyboardShortcut(SessionShortcut.resume)
                         .disabled(busy || !online)
                 }
                 Divider()
             }
             if let s = active {
-                if let label = s.hosted?.label {
+                if let label = s.hosted?.label, Mentions.isAlias(label) {
                     Button(L("copy.senator_alias")) { Mentions.copyText(label) }
+                        .keyboardShortcut(SessionShortcut.copyAlias)
                 }
                 Button(L("copy.senator_mention")) { Mentions.copyText(s.mention) }
                 Button(L("copy.session_id")) { Mentions.copyText(s.sessionId) }

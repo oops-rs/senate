@@ -48,6 +48,42 @@ enum SessionViewMode: String, CaseIterable, Identifiable {
     }
 
     var showsTerminal: Bool { self != .chat }
+
+    /// ⌃⌘1 Chat, ⌃⌘2 Split, ⌃⌘3 Terminal: the Session menu's and the
+    /// page's view menu's.
+    var shortcut: KeyboardShortcut {
+        switch self {
+        case .chat: KeyboardShortcut("1", modifiers: [.control, .command])
+        case .split: KeyboardShortcut("2", modifiers: [.control, .command])
+        case .terminal: KeyboardShortcut("3", modifiers: [.control, .command])
+        }
+    }
+}
+
+/// The session's keys, shown beside its items in the Session menu and the
+/// page's menus: ⌘. Stop (as Xcode's), ⇧⌘R Resume, ⇧⌘C Copy Senator Alias.
+/// Force Stop has none: it does not wait for a checkpoint.
+enum SessionShortcut {
+    static let stop = KeyboardShortcut(".", modifiers: .command)
+    static let resume = KeyboardShortcut("r", modifiers: [.command, .shift])
+    static let copyAlias = KeyboardShortcut("c", modifiers: [.command, .shift])
+}
+
+/// Chat, Split and Terminal as menu items, the one shown checked, each
+/// with its key: in the Session menu and the page's view menu.
+struct SessionModeItems: View {
+    @Binding var mode: SessionViewMode
+    let enabled: Bool
+
+    var body: some View {
+        ForEach(SessionViewMode.allCases) { m in
+            Toggle(isOn: Binding(get: { mode == m }, set: { if $0 { mode = m } })) {
+                Label(m.title, systemImage: m.symbol)
+            }
+            .keyboardShortcut(m.shortcut)
+            .disabled(!enabled)
+        }
+    }
 }
 
 /// Where the panes of a session's page go: full width for one, side by side
@@ -150,6 +186,13 @@ private struct SessionPageContent: View {
             }
         }
         .environment(\.mentionCommittee, session.committee)
+        // The Session menu's keys while Senate is in the Dock; these
+        // buttons' in the menu bar only.
+        .background {
+            if !store.showInDock {
+                SessionKeys(store: store, session: session, mode: modeBinding, terminalAvailable: terminalAvailable)
+            }
+        }
         .toolbar {
             SessionToolbar(
                 store: store,
@@ -222,6 +265,37 @@ private struct SessionPageContent: View {
         } else {
             terminalController.setFocused(false)
         }
+    }
+}
+
+/// The session's keys as invisible buttons, for a menu-bar-only Senate,
+/// which has no Session menu to carry them.
+private struct SessionKeys: View {
+    let store: CoreStore
+    let session: SessionLine
+    @Binding var mode: SessionViewMode
+    let terminalAvailable: Bool
+
+    var body: some View {
+        ZStack {
+            SessionModeItems(mode: $mode, enabled: store.state.online && terminalAvailable)
+            if let h = session.hosted, store.state.online, !store.isBusy("session:\(h.label)") {
+                if h.running {
+                    Button(L("session.stop")) { Task { await store.pause(h) } }
+                        .keyboardShortcut(SessionShortcut.stop)
+                } else {
+                    Button(L("session.resume")) { Task { await store.resumeAny(h) } }
+                        .keyboardShortcut(SessionShortcut.resume)
+                }
+            }
+            if let label = session.hosted?.label, Mentions.isAlias(label) {
+                Button(L("copy.senator_alias")) { Mentions.copyText(label) }
+                    .keyboardShortcut(SessionShortcut.copyAlias)
+            }
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
     }
 }
 
@@ -541,9 +615,9 @@ struct Nothing: View {
     }
 }
 
-/// Compact session toolbar: Chat | Split | Terminal (hosted), mark, short
-/// name, inline chips on the leading edge; lifecycle actions, menu, and
-/// info summary toggle on the trailing edge.
+/// Compact session toolbar: mark, short name and inline chips on the
+/// leading edge; lifecycle actions, the Chat | Split | Terminal menu and
+/// the ⋯ menu on the trailing edge. The menus show the session's keys.
 struct SessionToolbar: ToolbarContent {
     let store: CoreStore
     let session: SessionLine
@@ -590,41 +664,51 @@ struct SessionToolbar: ToolbarContent {
             .padding(.horizontal, Theme.Space.xs)
         }
         .sharedBackgroundVisibility(.hidden)
-        if s.hosted != nil {
-            ToolbarItem(placement: .principal) {
-                Picker(L("session.mode"), selection: $mode) {
-                    ForEach(SessionViewMode.allCases) { m in
-                        Label(m.title, systemImage: m.symbol)
-                            .help(m.title)
-                            .tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelStyle(.iconOnly)
-                .labelsHidden()
-                .fixedSize()
-                .help(L("session.mode_help"))
-                .disabled(!store.state.online || s.hosted?.running != true)
-                .accessibilityIdentifier("session-mode")
-            }
-        }
         ToolbarSpacer(.flexible)
         ToolbarItemGroup(placement: .primaryAction) {
             if let h = s.hosted {
                 if store.isBusy("session:\(h.label)") { ProgressView().controlSize(.small) }
                 SessionActions(store: store, hosted: h, style: .toolbar)
                     .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
+                // Chat | Split | Terminal, as Xcode's editor options: the
+                // mode shown is the menu's icon, each item checked with its key.
+                Menu {
+                    SessionModeItems(mode: $mode, enabled: store.state.online && h.running)
+                } label: {
+                    Label(mode.title, systemImage: mode.symbol)
+                }
+                .menuIndicator(.hidden)
+                .help(L("session.mode_help"))
+                .accessibilityIdentifier("session-mode")
             }
             Menu {
-                if let h = s.hosted, h.running {
-                    Button(role: .destructive) { Task { await store.stop(h) } } label: {
-                        Label(L("session.force_stop"), systemImage: "stop.fill")
+                if let h = s.hosted {
+                    let disabled = store.isBusy("session:\(h.label)") || !store.state.online
+                    if h.running {
+                        Button { Task { await store.pause(h) } } label: {
+                            Label(L("session.stop"), systemImage: "stop")
+                        }
+                        .keyboardShortcut(SessionShortcut.stop)
+                        .disabled(disabled)
+                        Button(role: .destructive) { Task { await store.stop(h) } } label: {
+                            Label(L("session.force_stop"), systemImage: "stop.fill")
+                        }
+                        .help(L("session.force_stop_help"))
+                        .disabled(disabled)
+                    } else {
+                        Button { Task { await store.resumeAny(h) } } label: {
+                            Label(L("session.resume"), systemImage: "play")
+                        }
+                        .keyboardShortcut(SessionShortcut.resume)
+                        .disabled(disabled)
                     }
-                    .help(L("session.force_stop_help"))
-                    .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
                     Divider()
                 }
-                CopySenator(label: s.hosted?.label, mention: s.mention)
+                if let label = s.hosted?.label, Mentions.isAlias(label) {
+                    Button(L("copy.senator_alias")) { Mentions.copyText(label) }
+                        .keyboardShortcut(SessionShortcut.copyAlias)
+                }
+                Button(L("copy.senator_id")) { Mentions.copyText(Mentions.id(s.mention)) }
                 Button(L("copy.session_id")) { Mentions.copyText(s.sessionId) }
             } label: {
                 Label(L("thread.more"), systemImage: "ellipsis")

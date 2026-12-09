@@ -30,9 +30,9 @@ struct HistoryView: View {
         }
     }
 
-    /// A plain title; the filters as toolbar items.
+    /// A plain title; one filter menu, as Inbox's: committee and runtime
+    /// inline, tinted while either narrows the list.
     @ToolbarContentBuilder private func toolbar(_ h: HistoryModel) -> some ToolbarContent {
-        @Bindable var h = h
         ToolbarItem(placement: .navigation) {
             Text(verbatim: L("tab.history"))
                 .font(.headline)
@@ -41,33 +41,48 @@ struct HistoryView: View {
         }
         .sharedBackgroundVisibility(.hidden)
         ToolbarSpacer(.flexible)
-        ToolbarItemGroup(placement: .primaryAction) {
-            Menu {
-                Picker(L("history.filter.committee"), selection: $h.committee) {
-                    Text(verbatim: L("history.filter.all_committees")).tag(String?.none)
-                    ForEach(committees(h), id: \.self) { c in
-                        Text(verbatim: c.isEmpty ? L("sidebar.no_committee") : c).tag(String?.some(c))
-                    }
-                }
-                .pickerStyle(.inline)
-            } label: {
-                // Filled while it narrows the list.
-                Label(L("history.filter.committee"), systemImage: h.committee == nil ? "person.3" : "person.3.fill")
-            }
-            .help(h.committee.map { $0.isEmpty ? L("sidebar.no_committee") : $0 } ?? L("history.filter.all_committees"))
-            Menu {
-                Picker(L("history.filter.runtime"), selection: $h.runtime) {
-                    Text(verbatim: L("history.filter.all_runtimes")).tag(String?.none)
-                    ForEach(["claude", "codex", "agy", "acp"], id: \.self) { r in
-                        Text(verbatim: r).tag(String?.some(r))
-                    }
-                }
-                .pickerStyle(.inline)
-            } label: {
-                Label(L("history.filter.runtime"), systemImage: h.runtime == nil ? "cpu" : "cpu.fill")
-            }
-            .help(h.runtime ?? L("history.filter.all_runtimes"))
+        ToolbarItem(placement: .primaryAction) {
+            filterMenu(h)
         }
+    }
+
+    private func filterMenu(_ h: HistoryModel) -> some View {
+        @Bindable var h = h
+        let active = h.committee != nil || h.runtime != nil
+        return Menu {
+            // An inline picker is its own titled section in a menu: no
+            // Section around it, or its title shows twice.
+            Picker(L("history.filter.committee"), selection: $h.committee) {
+                Text(verbatim: L("history.filter.all_committees")).tag(String?.none)
+                ForEach(committees(h), id: \.self) { c in
+                    Text(verbatim: c.isEmpty ? L("sidebar.no_committee") : c).tag(String?.some(c))
+                }
+            }
+            .pickerStyle(.inline)
+            Picker(L("history.filter.runtime"), selection: $h.runtime) {
+                Text(verbatim: L("history.filter.all_runtimes")).tag(String?.none)
+                ForEach(HistoryModel.runtimes, id: \.self) { r in
+                    Text(verbatim: r).tag(String?.some(r))
+                }
+            }
+            .pickerStyle(.inline)
+            if active {
+                Divider()
+                Button(L("inbox.filter.clear")) { h.clearFilters() }
+            }
+        } label: {
+            Label(LFallback("history.filters", "Filters"), systemImage: "line.3.horizontal.decrease")
+                .foregroundStyle(active ? Theme.primary : .primary)
+        }
+        .menuIndicator(.hidden)
+        .help(Self.filterHelp(committee: h.committee, runtime: h.runtime))
+        .accessibilityIdentifier("history-filter")
+    }
+
+    /// What the filter narrows to, for its tooltip.
+    static func filterHelp(committee: String?, runtime: String?) -> String {
+        let parts = [committee.map { $0.isEmpty ? L("sidebar.no_committee") : $0 }, runtime].compactMap { $0 }
+        return parts.isEmpty ? LFallback("history.filters", "Filters") : parts.joined(separator: " · ")
     }
 
     private func controls(_ h: HistoryModel) -> some View {
@@ -352,8 +367,10 @@ private struct SearchResults: View {
     }
 }
 
-/// An ended or stopped session, read-only: what it was, Restore when it
-/// can be, Forget in a menu, and its conversation (no composer).
+/// An ended or stopped session, read-only: its conversation (no
+/// composer) under its name and a short subtitle; Restore when it can be,
+/// Forget in a menu. What it was (where, when, how long) is the
+/// inspector's: `HistoryItemInspectorFacts`.
 struct PastSessionPage: View {
     @Bindable var store: CoreStore
     let sessionId: String
@@ -362,11 +379,9 @@ struct PastSessionPage: View {
     var body: some View {
         let row = store.history.row(sessionId)
         VStack(spacing: 0) {
-            header(row)
-                .frame(maxWidth: Theme.readingWidth, alignment: .leading)
-                .padding(.horizontal, Theme.Space.xl)
-                .padding(.bottom, Theme.Space.s)
-                .frame(maxWidth: .infinity)
+            if row == nil {
+                ProgressView().controlSize(.small).padding(Theme.Space.l)
+            }
             if let row, !row.readable {
                 Text(verbatim: L("past.unreadable"))
                     .font(Theme.Fonts.text)
@@ -379,6 +394,8 @@ struct PastSessionPage: View {
             }
         }
         .task(id: sessionId) { if store.history.row(sessionId) == nil { await store.history.find(sessionId) } }
+        .navigationTitle(row?.name ?? sessionId)
+        .navigationSubtitle(Self.subtitle(row))
         .toolbar { toolbar(row) }
         .confirmationDialog(L("past.forget_title", row?.name ?? sessionId), isPresented: $confirmForget) {
             Button(L("past.forget_confirm"), role: .destructive) {
@@ -394,24 +411,14 @@ struct PastSessionPage: View {
         }
     }
 
-    /// Its name as a plain title; Restore with its words, when it can be;
-    /// Forget and Copy in the menu.
+    /// Under its name: ended, on which committee, with which runtime.
+    static func subtitle(_ row: HistoryRow?) -> String {
+        [L("history.ended"), row?.committee, row?.runtime].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Restore with its words, when it can be; Forget and Copy in the menu.
+    /// Its name and subtitle are the window's title.
     @ToolbarContentBuilder private func toolbar(_ row: HistoryRow?) -> some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(verbatim: row?.name ?? sessionId)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text(verbatim: L("history.ended"))
-                    .font(.caption)
-                    .foregroundStyle(Theme.onSurfaceVariant)
-            }
-            .padding(.horizontal, Theme.Space.xs)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-        }
-        .sharedBackgroundVisibility(.hidden)
-        ToolbarSpacer(.flexible)
         if let row {
             ToolbarItemGroup(placement: .primaryAction) {
                 if store.isBusy("session:\(row.label)") { ProgressView().controlSize(.small) }
@@ -444,41 +451,102 @@ struct PastSessionPage: View {
             }
         }
     }
+}
 
-    /// What it was: its title, where it ran, when.
-    @ViewBuilder private func header(_ row: HistoryRow?) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            if let row {
+/// An ended session in the inspector, as Xcode's: right-aligned labels
+/// beside what it was (its title, committee, runtime, where it ran, when,
+/// how long) and its session id. `InspectorPanel` shows it for `.past`
+/// (`store.history.selected`).
+struct HistoryItemInspectorFacts: View {
+    let store: CoreStore
+    let item: HistoryRow
+
+    var body: some View {
+        let row = item
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: L("inspector.workspace"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 3) {
                 if let title = row.title {
-                    Text(verbatim: title).font(Theme.Fonts.text).foregroundStyle(Theme.onSurface).lineLimit(2)
+                    HistoryFact(label: LFallback("inspector.title_label", "Title")) {
+                        Text(verbatim: title)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
-                MetaLine {
-                    if let c = row.committee {
+                if let c = row.committee {
+                    HistoryFact(label: LFallback("summary.committee", "Committee")) {
                         Button { store.place = .committee(c) } label: {
                             Text(verbatim: c).foregroundStyle(Theme.committee)
                         }
                         .buttonStyle(.plain)
-                        Text(verbatim: "·")
+                        .help(L("committees.open", c))
                     }
+                }
+                HistoryFact(label: L("inspector.runtime")) {
                     Text(verbatim: [row.runtime, row.model].compactMap { $0 }.joined(separator: " · "))
+                        .textSelection(.enabled)
                 }
-                MetaLine {
-                    Text(verbatim: row.dir).truncationMode(.middle).textSelection(.enabled)
-                    if let branch = row.branch {
-                        Text(verbatim: "·")
-                        Label(branch, systemImage: "arrow.triangle.branch").labelStyle(.titleAndIcon)
+                HistoryFact(label: L("inspector.directory")) {
+                    Text(verbatim: row.dir)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(3)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(row.dir)
+                }
+                if let branch = row.branch {
+                    HistoryFact(label: L("inspector.branch")) {
+                        Label(branch, systemImage: "arrow.triangle.branch")
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
                     }
                 }
-                MetaLine {
-                    Text(verbatim: L("past.meta",
-                                     row.startedAt.formatted(date: .abbreviated, time: .shortened),
-                                     row.lastActivity.formatted(.relative(presentation: .named)),
-                                     HistoryView.ran(row)))
+                HistoryFact(label: LFallback("inspector.started", "Started")) {
+                    Text(verbatim: row.startedAt.formatted(date: .abbreviated, time: .shortened))
                 }
-            } else {
-                ProgressView().controlSize(.small)
+                HistoryFact(label: L("inspector.last_activity")) {
+                    Text(verbatim: row.lastActivity.formatted(.relative(presentation: .named)))
+                        .help(row.lastActivity.formatted(date: .abbreviated, time: .shortened))
+                }
+                HistoryFact(label: LFallback("inspector.ran", "Ran")) {
+                    Text(verbatim: HistoryView.ran(row))
+                }
+                HistoryFact(label: "ID") {
+                    Text(verbatim: row.sessionId)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(row.sessionId)
+                }
             }
         }
-        .padding(.top, Theme.Space.m)
+    }
+}
+
+/// The inspector's right-aligned label beside its value (InspectorPanel's
+/// `Fact`, which is private to it).
+private struct HistoryFact<Value: View>: View {
+    let label: String
+    @ViewBuilder let value: Value
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(verbatim: label)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(width: 76, alignment: .trailing)
+                .lineLimit(1)
+            value
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 1.5)
+        .accessibilityElement(children: .combine)
     }
 }

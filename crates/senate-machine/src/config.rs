@@ -221,13 +221,23 @@ pub enum OverlayPosition {
 }
 
 /// Local interface preferences from `[ui]` in `senate.toml`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
-    /// Show the secretary peek in the watch interface.
+    /// Show the secretary peek in the watch interface. On unless
+    /// `secretary_peek = false`.
     pub secretary_peek: bool,
     /// Where the messaging overlay docks (`left` or `right`).
     pub overlay_position: OverlayPosition,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            secretary_peek: true,
+            overlay_position: OverlayPosition::default(),
+        }
+    }
 }
 
 /// Read UI preferences independently of the daemon's connection settings.
@@ -1232,16 +1242,16 @@ mod tests {
     }
 
     #[test]
-    fn secretary_peek_is_optional_and_off_by_default() {
+    fn secretary_peek_is_optional_and_on_by_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("senate.toml");
-        assert!(!load_ui_config(&path).secretary_peek);
+        assert!(load_ui_config(&path).secretary_peek);
         for (text, enabled) in [
-            ("[local]\nspeaker = \"senator::alice\"\n", false),
-            ("[ui]\n", false),
+            ("[local]\nspeaker = \"senator::alice\"\n", true),
+            ("[ui]\n", true),
             ("[ui]\nsecretary_peek = false\n", false),
             ("[ui]\nsecretary_peek = true\n", true),
-            ("[ui]\nsecretary_peek = \"yes\"\n", false),
+            ("[ui]\nsecretary_peek = \"yes\"\n", true),
         ] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(load_ui_config(&path).secretary_peek, enabled, "{text}");

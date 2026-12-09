@@ -6,7 +6,7 @@ import SenateCore
 /// above the content but what it needs at its top right.
 struct MainWindow: View {
     @Bindable var store: CoreStore
-    @AppStorage(InputBar.livePeekKey) private var livePeek = false
+    @AppStorage(InputBar.livePeekKey) private var livePeek = true
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var closePeek = false
     @State private var arrivals: [CoreStore.Place: ContinuousClock.Instant] = [:]
@@ -167,9 +167,11 @@ struct MainWindow: View {
                 if store.place == place { UnifiedBottomBar(store: store) }
             }
             .background(Theme.surface.ignoresSafeArea())
-        // Inbox supplies its own visible title. Other pages provide a window name.
+        // Inbox and an ended session supply their own visible title (and
+        // subtitle). Other pages provide a window name.
         switch (place, store.state.online && store.setupError == nil) {
-        case (.item, true), (.section(.inbox), true), (.section(.commissions), true), (.section(.approvals), true):
+        case (.item, true), (.section(.inbox), true), (.section(.commissions), true), (.section(.approvals), true),
+             (.past, true):
             content
         default:
             content.navigationTitle(title(place)).toolbar(removing: .title)

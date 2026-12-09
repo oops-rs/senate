@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Senate
 
@@ -68,5 +69,13 @@ import Testing
         #expect(SessionViewMode.allCases.map(\.rawValue) == ["chat", "split", "terminal"])
         #expect(!SessionViewMode.chat.showsTerminal)
         #expect(SessionViewMode.split.showsTerminal && SessionViewMode.terminal.showsTerminal)
+    }
+
+    @Test func theSessionKeysAreDistinct() {
+        let keys = SessionViewMode.allCases.map(\.shortcut)
+            + [SessionShortcut.stop, SessionShortcut.resume, SessionShortcut.copyAlias]
+        let names = keys.map { "\($0.modifiers.rawValue)-\($0.key.character)" }
+        #expect(Set(names).count == names.count)
+        #expect(SessionViewMode.allCases.allSatisfy { $0.shortcut.modifiers == [.control, .command] })
     }
 }

@@ -17,6 +17,14 @@ final class HistoryModel {
     var committee: String? { didSet { if committee != oldValue { Task { await reload() } } } }
     /// Only this runtime; nil: all.
     var runtime: String?
+    /// The runtimes the filter offers.
+    static let runtimes = ["claude", "codex", "agy", "acp"]
+
+    /// Show everything again.
+    func clearFilters() {
+        committee = nil
+        runtime = nil
+    }
 
     /// The search, and what it found.
     var query = "" { didSet { if query != oldValue { scheduleSearch() } } }
@@ -37,6 +45,13 @@ final class HistoryModel {
     }
 
     func row(_ sessionId: String) -> HistoryRow? { rows.first { $0.sessionId == sessionId } }
+
+    /// The ended session open in the window (`.past`), once its row is
+    /// read: what the inspector describes.
+    var selected: HistoryRow? {
+        guard case let .past(id) = store?.place else { return nil }
+        return row(id)
+    }
 
     // MARK: Reading
 

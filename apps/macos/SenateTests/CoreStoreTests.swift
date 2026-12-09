@@ -1435,6 +1435,23 @@ import SenateCore
         #expect(days.flatMap(\.rows).map(\.sessionId) == h.rows.map(\.sessionId))
     }
 
+    @Test func oneFilterClearsAndTheOpenRowIsTheInspectors() async throws {
+        let store = store()
+        let h = store.history
+        await h.reload()
+        h.runtime = "codex"
+        h.committee = "c1"
+        #expect(HistoryView.filterHelp(committee: "c1", runtime: "codex") == "c1 · codex")
+        h.clearFilters()
+        #expect(h.committee == nil && h.runtime == nil)
+        for _ in 0..<100 where h.rows.count < 12 || h.loading { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(h.selected == nil)
+        let row = try #require(h.rows.first)
+        store.place = .past(row.sessionId)
+        #expect(h.selected?.sessionId == row.sessionId)
+        #expect(PastSessionPage.subtitle(row).hasPrefix(L("history.ended")))
+    }
+
     @Test func searchAsksAgainWhileTheDaemonIndexes() async throws {
         let store = store()
         core.indexingFor = 1
