@@ -335,17 +335,6 @@ final class CoreStore {
         connect()
     }
 
-    /// The app's and the core's unified log, live, in Terminal. By its path:
-    /// in zsh, the default shell, `log` is a builtin.
-    func openLogStream() {
-        let line = "/usr/bin/log stream --info --predicate 'subsystem == \"\(Log.subsystem)\"'"
-        do {
-            try Terminal.run(shell: line)
-        } catch {
-            actionError = describe(error)
-        }
-    }
-
     /// Make and start the core. After a setup error, tries again.
     func connect() {
         guard core == nil else { return }

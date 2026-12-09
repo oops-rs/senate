@@ -10,10 +10,8 @@ struct HistoryView: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        let h = store.history
-        VStack(spacing: 0) {
-            controls(h)
-            Divider().opacity(0.4)
+        @Bindable var h = store.history
+        Group {
             if !h.query.trimmingCharacters(in: .whitespaces).isEmpty {
                 SearchResults(store: store)
             } else {
@@ -22,6 +20,9 @@ struct HistoryView: View {
         }
         .task { if !h.loadedOnce { await h.reload() } }
         .toolbar { toolbar(h) }
+        // The system's search field, in the toolbar: ⌘F focuses it, Esc clears.
+        .searchable(text: $h.query, placement: .toolbar, prompt: Text(verbatim: L("history.search")))
+        .searchFocused($searchFocused)
         .background {
             Button("") { searchFocused = true }
                 .keyboardShortcut("f")
@@ -83,38 +84,6 @@ struct HistoryView: View {
     static func filterHelp(committee: String?, runtime: String?) -> String {
         let parts = [committee.map { $0.isEmpty ? L("sidebar.no_committee") : $0 }, runtime].compactMap { $0 }
         return parts.isEmpty ? LFallback("history.filters", "Filters") : parts.joined(separator: " · ")
-    }
-
-    private func controls(_ h: HistoryModel) -> some View {
-        @Bindable var h = h
-        return VStack(alignment: .leading, spacing: Theme.Space.s) {
-            HStack(spacing: Theme.Space.s) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                        .accessibilityHidden(true)
-                    TextField(L("history.search"), text: $h.query)
-                        .textFieldStyle(.plain)
-                        .focused($searchFocused)
-                        .onExitCommand { h.query = "" }
-                    if !h.query.isEmpty {
-                        Button { h.query = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.onSurfaceVariant)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L("sidebar.close_search"))
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(Theme.containerHigh, in: Capsule())
-            }
-        }
-        .frame(maxWidth: Theme.readingWidth, alignment: .leading)
-        .padding(.horizontal, Theme.Space.xl)
-        .padding(.top, Theme.Space.m)
-        .padding(.bottom, Theme.Space.m)
-        .frame(maxWidth: .infinity)
     }
 
     private func committees(_ h: HistoryModel) -> [String] {

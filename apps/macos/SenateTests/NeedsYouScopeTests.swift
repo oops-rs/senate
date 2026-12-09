@@ -44,19 +44,12 @@ import SenateCore
 
     private func ids(_ items: [Waiting]) -> Set<String> { Set(items.map(\.id)) }
 
-    @Test func aCommitteeShowsOnlyWhatWaitsThereWithTheRestCounted() {
+    @Test func aCommitteeShowsOnlyWhatWaitsThere() {
         let store = store()
         store.place = .committee("refund-v2")
         let scoped = store.needsYou()
         #expect(ids(scoped.permissions) == ["prompt:refund-v2::tester"])
         #expect(ids(scoped.others) == ["thread:refund-v2:7"])
-        // The prompt, the thread and the docket item on payments.
-        #expect(scoped.hidden == 3)
-
-        let all = store.needsYou(showAll: true)
-        #expect(all.permissions.count == 2)
-        #expect(all.others.count == 3)
-        #expect(all.hidden == 0)
     }
 
     @Test func aThreadAndTheCommitteesThreadsScopeToTheirCommittee() {
@@ -66,7 +59,6 @@ import SenateCore
         let list = store.needsYou()
         #expect(ids(list.permissions) == ["prompt:payments::auditor"])
         #expect(ids(list.others) == ["thread:payments:9", "docket:payments:40"])
-        #expect(list.hidden == 2)
 
         store.place = .threads("refund-v2")
         #expect(NeedsYouScope.of(store.place, in: store)?.committee == "refund-v2")
@@ -77,7 +69,9 @@ import SenateCore
         store.place = .session("s-auditor")
         let scope = NeedsYouScope.of(store.place, in: store)
         #expect(scope == NeedsYouScope(committee: "payments", senator: "[senator::auditor]", sessionId: "s-auditor"))
-        #expect(store.needsYou().hidden == 2)
+        let list = store.needsYou()
+        #expect(ids(list.permissions) == ["prompt:payments::auditor"])
+        #expect(ids(list.others) == ["thread:payments:9", "docket:payments:40"])
 
         // Without a committee, its own prompt and what its senator asked still belong to it.
         let unbound = NeedsYouScope(committee: nil, senator: "[senator::claude]", sessionId: "s-tester")
@@ -95,16 +89,18 @@ import SenateCore
             let list = store.needsYou()
             #expect(list.permissions.count == 2)
             #expect(list.others.count == 3)
-            #expect(list.hidden == 0)
         }
     }
 
-    @Test func anEmptyScopeStillCountsWhatWaitsElsewhere() {
+    /// A committee with nothing of its own is calmly empty: what waits
+    /// elsewhere is the Inbox's, not offered here.
+    @Test func anEmptyScopeIsEmpty() {
         let store = store()
         store.place = .committee("docs")
+        #expect(NeedsYouScope.of(store.place, in: store) == NeedsYouScope(committee: "docs"))
         let list = store.needsYou()
         #expect(list.isEmpty)
-        #expect(list.hidden == 5)
+        #expect(L("inspector.scope_clear", "docs").contains("docs"))
     }
 
     @Test func theNeedsYouTabSaysItsCountOnlyInWords() {

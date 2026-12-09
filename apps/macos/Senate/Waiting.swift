@@ -345,37 +345,32 @@ struct NeedsYouScope: Equatable {
     }
 }
 
-/// What *Needs You* lists: the items in scope, and how many more wait
-/// elsewhere (the `Show all (N)` footer).
+/// What *Needs You* lists: the items in scope, or everything on a global
+/// page.
 struct NeedsYouList {
     let permissions: [Waiting]
     let others: [Waiting]
-    /// Items left out by the scope.
-    let hidden: Int
 
     var isEmpty: Bool { permissions.isEmpty && others.isEmpty }
 
-    init(permissions: [Waiting], others: [Waiting], scope: NeedsYouScope?, showAll: Bool) {
-        guard let scope, !showAll else {
+    init(permissions: [Waiting], others: [Waiting], scope: NeedsYouScope?) {
+        guard let scope else {
             self.permissions = permissions
             self.others = others
-            self.hidden = 0
             return
         }
         self.permissions = permissions.filter(scope.contains)
         self.others = others.filter(scope.contains)
-        self.hidden = permissions.count + others.count - self.permissions.count - self.others.count
     }
 }
 
 extension CoreStore {
-    /// *Needs You* for the place shown, scoped unless `showAll`.
-    func needsYou(showAll: Bool = false) -> NeedsYouList {
+    /// *Needs You* for the place shown, scoped to it.
+    func needsYou() -> NeedsYouList {
         NeedsYouList(
             permissions: permissionsWaiting,
             others: waitingByCommittee.flatMap(\.items),
-            scope: NeedsYouScope.of(place, in: self),
-            showAll: showAll
+            scope: NeedsYouScope.of(place, in: self)
         )
     }
 }

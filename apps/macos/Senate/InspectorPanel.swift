@@ -833,38 +833,38 @@ private struct CommitteeContext: View {
 /// Everything waiting on the person: what holds an agent at a permission
 /// first (answered here), then what is put to them (opened where it is
 /// answered). On a committee, a thread in it or a session, only what waits
-/// there, with `Show all (N)` for the rest; on a global page, everything.
+/// there; on a global page, everything. The Sidebar's Inbox holds the rest.
 /// A native list, so a two-finger swipe decides a row: Allow, or Accept &
 /// Close / Mark Done, from the leading edge; Deny or Archive from the
-/// trailing. The same actions are hover icons and in each row's menu.
+/// trailing. The same actions are in each row's menu. The column is narrow,
+/// so a hovered row only lights: no icons over its title and time.
 private struct InspectorNeedsYou: View {
     @Bindable var store: CoreStore
-    @State private var showAll = false
 
     private static let insets = EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6)
 
     var body: some View {
         let scope = NeedsYouScope.of(store.place, in: store)
-        let list = store.needsYou(showAll: showAll)
+        let list = store.needsYou()
         List {
             Group {
                 if !store.state.online {
                     InspectorEmpty(symbol: "wifi.slash", text: L("a11y.offline"))
-                } else if list.isEmpty && list.hidden == 0 {
+                } else if list.isEmpty, let scope {
+                    InspectorEmpty(
+                        symbol: "checkmark.circle",
+                        text: L("inspector.scope_clear", scope.committee ?? L("inspector.scope_here"))
+                    )
+                } else if list.isEmpty {
                     InspectorEmpty(
                         symbol: "checkmark.circle",
                         text: L("inspector.all_clear"),
                         detail: L("inspector.all_clear_detail")
                     )
-                } else if list.isEmpty {
-                    InspectorEmpty(
-                        symbol: "checkmark.circle",
-                        text: L("inspector.scope_clear", scope?.committee ?? L("inspector.scope_here"))
-                    )
                 }
             }
             .listRowSeparator(.hidden)
-            if store.state.online && !(list.isEmpty && list.hidden == 0) {
+            if store.state.online && !list.isEmpty {
                 if !list.permissions.isEmpty {
                     Section {
                         ForEach(list.permissions) { item in
@@ -885,35 +885,11 @@ private struct InspectorNeedsYou: View {
                         NeedsYouHeader(title: L("inspector.escalations"), count: list.others.count)
                     }
                 }
-                footer(list, scoped: scope != nil)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(Self.insets)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .onChange(of: scope) { showAll = false }
-    }
-
-    /// `Show all (N)` while scoped with more elsewhere; `Show only here`
-    /// once expanded; then the Inbox.
-    private func footer(_ list: NeedsYouList, scoped: Bool) -> some View {
-        HStack(spacing: Theme.Space.m) {
-            if scoped && !showAll && list.hidden > 0 {
-                Button(L("inspector.show_all_waiting", Int64(list.hidden))) { showAll = true }
-                    .accessibilityIdentifier("inspector-needs-show-all")
-            } else if scoped && showAll {
-                Button(L("inspector.show_scoped")) { showAll = false }
-                    .accessibilityIdentifier("inspector-needs-show-scoped")
-            }
-            Spacer(minLength: 0)
-            Button(L("inspector.open_inbox")) { store.select(.section(.inbox)) }
-        }
-        .buttonStyle(.plain)
-        .font(Theme.Fonts.meta)
-        .foregroundStyle(Theme.primary)
-        .padding(.horizontal, Theme.Space.xs)
-        .padding(.top, 2)
+        .rowHoverActions(false)
     }
 }
 
@@ -1007,8 +983,8 @@ private struct PermissionRow: View {
 
 /// An escalation or thread put to the person: it opens where it is
 /// answered. A thread swipes to Accept & Close (or Mark Done) from the
-/// leading edge and to Archive from the trailing; the same are hover icons
-/// and in its menu.
+/// leading edge and to Archive from the trailing; the same are in its menu
+/// and its VoiceOver actions.
 private struct NeedsYouRow: View {
     let store: CoreStore
     let item: Waiting

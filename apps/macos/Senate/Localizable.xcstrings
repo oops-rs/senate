@@ -2367,23 +2367,6 @@
         }
       }
     },
-    "inspector.open_inbox": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Inbox"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开收件箱"
-          }
-        }
-      }
-    },
     "inspector.permissions": {
       "extractionState": "manual",
       "localizations": {
@@ -5198,13 +5181,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The app and its core log to the unified log under dev.senate.app (Console.app, or log stream)."
+            "value": "The daemon's log (senated.log in the Senate home), live in its own window. The app and its core also log to the unified log under dev.senate.app (Console.app)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "应用及其核心写入统一日志，子系统为 dev.senate.app（控制台 App 或 log stream）。"
+            "value": "守护进程日志（Senate 主目录中的 senated.log），在独立窗口中实时显示。应用及其核心也写入统一日志，子系统为 dev.senate.app（控制台 App）。"
           }
         }
       }
@@ -5215,13 +5198,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Stream in Terminal"
+            "value": "Open Live Log Window"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在终端中查看"
+            "value": "打开实时日志窗口"
           }
         }
       }
@@ -11077,40 +11060,6 @@
         }
       }
     },
-    "inspector.show_all_waiting": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show all (%lld)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "显示全部 (%lld)"
-          }
-        }
-      }
-    },
-    "inspector.show_scoped": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show only here"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅显示此处"
-          }
-        }
-      }
-    },
     "inbox.filter.type": {
       "extractionState": "manual",
       "localizations": {
@@ -11396,6 +11345,108 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开 %@ 的会话"
+          }
+        }
+      }
+    },
+    "livelog.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live Log"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "实时日志"
+          }
+        }
+      }
+    },
+    "livelog.follow": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-Scroll"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动滚动"
+          }
+        }
+      }
+    },
+    "livelog.copy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝"
+          }
+        }
+      }
+    },
+    "livelog.clear": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空"
+          }
+        }
+      }
+    },
+    "livelog.missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No daemon log yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有守护进程日志"
+          }
+        }
+      }
+    },
+    "livelog.missing_detail": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Senate writes %@ while its daemon runs as a service."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Senate 守护进程作为服务运行时会写入 %@。"
           }
         }
       }

@@ -39,6 +39,15 @@ struct SenateApp: App {
 
         .commands { SenateCommands(store: store) }
 
+        // The daemon's log, live, opened from Settings.
+        Window(L("livelog.title"), id: LiveLogView.windowID) {
+            LiveLogView(store: store)
+        }
+        .defaultSize(width: 820, height: 520)
+        .windowToolbarStyle(.unifiedCompact)
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.suppressed)
+
         Settings {
             SettingsView(store: store)
                 .onAppear { delegate.store = store }

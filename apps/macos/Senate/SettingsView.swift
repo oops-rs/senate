@@ -19,6 +19,7 @@ struct SettingsView: View {
     @State private var requireApprovalTouch = false
     @State private var updatingSecurity = false
     @State private var securityNotice: String?
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Form {
@@ -110,7 +111,11 @@ struct SettingsView: View {
             }
             Section {
                 LabeledContent(L("settings.logs")) {
-                    Button(L("settings.logs_open")) { store.openLogStream() }
+                    Button(L("settings.logs_open")) {
+                        NSApplication.shared.activate()
+                        openWindow(id: LiveLogView.windowID)
+                    }
+                    .accessibilityIdentifier("settings-open-live-log")
                 }
                 Text(verbatim: L("settings.logs_note"))
                     .font(.callout).foregroundStyle(.secondary)

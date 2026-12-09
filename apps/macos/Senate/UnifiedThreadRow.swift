@@ -182,12 +182,20 @@ struct UnifiedThreadRow: View {
 /// row's hover fill so they cover what lies under them without reflowing
 /// it. Away from the pointer the row is text alone. The actions stay in the
 /// row's context menu and, for VoiceOver, in its accessibility actions.
+///
+/// Where the row is too narrow for icons over its text (the inspector),
+/// `.rowHoverActions(false)` leaves the hover a plain, subtle highlight:
+/// the actions are then the row's swipe actions and context menu alone.
 struct HoverActionsRow<Content: View, Actions: View>: View {
     @ViewBuilder let content: Content
     @ViewBuilder let actions: Actions
+    @Environment(\.rowHoverActions) private var showsActions
     @State private var hovered = false
 
     static var radius: CGFloat { 6 }
+
+    /// The calm highlight a hovered row takes where it shows no icons.
+    static var plainHoverFill: Color { Color.primary.opacity(0.05) }
 
     var body: some View {
         content
@@ -195,11 +203,11 @@ struct HoverActionsRow<Content: View, Actions: View>: View {
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                hovered ? Theme.container : .clear,
+                hovered ? (showsActions ? Theme.container : Self.plainHoverFill) : .clear,
                 in: RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
             )
             .overlay(alignment: .trailing) {
-                if hovered {
+                if hovered && showsActions {
                     HStack(spacing: 2) { actions }
                         .padding(.leading, 18)
                         .padding(.trailing, 4)
@@ -226,6 +234,19 @@ struct HoverActionsRow<Content: View, Actions: View>: View {
             }
             .contentShape(Rectangle())
             .onHover { hovered = $0 }
+    }
+}
+
+extension EnvironmentValues {
+    /// Whether a `HoverActionsRow` shows its action icons on hover. On by
+    /// default (the wide Inbox and Approvals lists); off in the inspector.
+    @Entry var rowHoverActions: Bool = true
+}
+
+extension View {
+    /// Shows or leaves out the hover action icons of the rows within.
+    func rowHoverActions(_ shown: Bool) -> some View {
+        environment(\.rowHoverActions, shown)
     }
 }
 

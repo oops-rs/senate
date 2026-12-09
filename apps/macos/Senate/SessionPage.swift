@@ -86,6 +86,59 @@ struct SessionModeItems: View {
     }
 }
 
+/// The Senate-themed working verbs the TUI shows (`Deliberating…`,
+/// `审议中…`), from the core so both say the same. The step counts 15-second
+/// periods of the clock, so a view drawn again keeps its verb.
+enum WorkingVerb {
+    static let period: TimeInterval = 15
+
+    static func step(at date: Date) -> UInt64 {
+        UInt64(max(date.timeIntervalSinceReferenceDate, 0) / period)
+    }
+
+    static func text(seed: String, at date: Date = .now) -> String {
+        workingVerb(seed: seed, step: step(at: date), locale: appLanguage())
+    }
+
+    /// When the current period began: what a periodic timeline starts from
+    /// so it ticks as the verb changes.
+    static func periodStart(at date: Date = .now) -> Date {
+        Date(timeIntervalSinceReferenceDate: Double(step(at: date)) * period)
+    }
+}
+
+/// A working verb that moves on every 15 seconds.
+struct WorkingVerbText: View {
+    let seed: String
+
+    var body: some View {
+        TimelineView(.periodic(from: WorkingVerb.periodStart(), by: WorkingVerb.period)) { context in
+            Text(verbatim: WorkingVerb.text(seed: seed, at: context.date))
+        }
+    }
+}
+
+/// Chat | Split | Terminal as a native segmented control, for the session
+/// page's toolbar. Its keys (⌃⌘1–3) are on `SessionModeItems`.
+struct SessionModePicker: View {
+    @Binding var mode: SessionViewMode
+    let enabled: Bool
+
+    var body: some View {
+        Picker(L("session.mode_help"), selection: $mode) {
+            ForEach(SessionViewMode.allCases) { m in
+                Text(m.title).tag(m)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .disabled(!enabled)
+        .help(L("session.mode_help"))
+        .accessibilityIdentifier("session-mode")
+    }
+}
+
 /// Where the panes of a session's page go: full width for one, side by side
 /// (inset and apart, each framed) for both.
 struct SessionPaneLayout: Equatable {
@@ -616,8 +669,9 @@ struct Nothing: View {
 }
 
 /// Compact session toolbar: mark, short name and inline chips on the
-/// leading edge; lifecycle actions, the Chat | Split | Terminal menu and
-/// the ⋯ menu on the trailing edge. The menus show the session's keys.
+/// leading edge; on the trailing edge the Chat | Split | Terminal segmented
+/// control on its own, then lifecycle actions and the ⋯ menu. The menus
+/// show the session's keys.
 struct SessionToolbar: ToolbarContent {
     let store: CoreStore
     let session: SessionLine
@@ -650,8 +704,13 @@ struct SessionToolbar: ToolbarContent {
                             Text(L("committees.chair"))
                             Text(verbatim: "·")
                         }
-                        Text(verbatim: status == s.status ? s.statusLabel : status.label)
-                            .lineLimit(1)
+                        if status == .working {
+                            WorkingVerbText(seed: s.sessionId)
+                                .lineLimit(1)
+                        } else {
+                            Text(verbatim: status == s.status ? s.statusLabel : status.label)
+                                .lineLimit(1)
+                        }
                         if s.hosted == nil {
                             Text(verbatim: "·")
                             Text(L("session.yours"))
@@ -665,21 +724,19 @@ struct SessionToolbar: ToolbarContent {
         }
         .sharedBackgroundVisibility(.hidden)
         ToolbarSpacer(.flexible)
+        if let h = s.hosted {
+            // Chat | Split | Terminal, a segmented control on its own: the
+            // ⌃⌘1–3 keys are the Session menu's and the page's.
+            ToolbarItem(placement: .primaryAction) {
+                SessionModePicker(mode: $mode, enabled: store.state.online && h.running)
+            }
+            ToolbarSpacer(.fixed)
+        }
         ToolbarItemGroup(placement: .primaryAction) {
             if let h = s.hosted {
                 if store.isBusy("session:\(h.label)") { ProgressView().controlSize(.small) }
                 SessionActions(store: store, hosted: h, style: .toolbar)
                     .disabled(store.isBusy("session:\(h.label)") || !store.state.online)
-                // Chat | Split | Terminal, as Xcode's editor options: the
-                // mode shown is the menu's icon, each item checked with its key.
-                Menu {
-                    SessionModeItems(mode: $mode, enabled: store.state.online && h.running)
-                } label: {
-                    Label(mode.title, systemImage: mode.symbol)
-                }
-                .menuIndicator(.hidden)
-                .help(L("session.mode_help"))
-                .accessibilityIdentifier("session-mode")
             }
             Menu {
                 if let h = s.hosted {

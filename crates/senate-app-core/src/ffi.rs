@@ -216,6 +216,16 @@ pub fn mention_names_version() -> u64 {
     names::version()
 }
 
+/// The Senate-themed working verb the TUI shows for a working turn
+/// (`Deliberating…`, `审议中…`), so the app says the same. `seed` names the
+/// session or turn (the same seed keeps the same rotation); `step` starts
+/// at zero and advances once per 15 seconds; `locale` is the app's language
+/// tag (`zh-Hans`, `en`), English when it is neither.
+#[uniffi::export]
+pub fn working_verb(seed: String, step: u64, locale: String) -> String {
+    senate_machine::status::working_verb(&seed, step, locale_of(Some(&locale))).to_string()
+}
+
 /// Canonical short session name inside a committee section (e.g. `main`
 /// instead of `commons::main` when inside `commons`; falls back to
 /// `display_name` when committee-less or when no matching prefix exists).
@@ -1566,6 +1576,22 @@ fn init_logging() {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_verbs_are_the_tuis_in_the_apps_language() {
+        let seed = "s-auditor".to_string();
+        let en = working_verb(seed.clone(), 0, "en-US".into());
+        assert_eq!(
+            en,
+            senate_machine::status::working_verb(&seed, 0, Locale::En)
+        );
+        assert!(senate_machine::status::EN_WORKING_VERBS.contains(&en.as_str()));
+        let zh = working_verb(seed.clone(), 3, "zh-Hans".into());
+        assert!(senate_machine::status::ZH_WORKING_VERBS.contains(&zh.as_str()));
+        // Each step moves to the next verb; an unknown language is English.
+        assert_ne!(working_verb(seed.clone(), 1, "en".into()), en);
+        assert_eq!(working_verb(seed, 0, "fr".into()), en);
+    }
 
     #[test]
     fn decisions_map_to_the_daemon() {

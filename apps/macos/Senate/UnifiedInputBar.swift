@@ -585,7 +585,7 @@ private struct TaskStatusGlyph: View {
     static func describe(_ task: InputTask) -> String {
         if case let .error(message) = task.status { return message }
         if task.needsDecision { return L("secretary.overlay.needs_input") }
-        if task.status.working { return L("status.working") }
+        if task.status.working { return WorkingVerb.text(seed: task.id.uuidString) }
         if task.unread { return L("secretary.overlay.reply_ready") }
         return L("status.idle")
     }
@@ -607,12 +607,20 @@ private struct ReplyPreview: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-            Text(verbatim: text)
-                .font(.callout)
-                .foregroundStyle(task.status.failed ? Theme.danger : Theme.onSurface)
-                .lineLimit(3)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            Group {
+                if let text {
+                    Text(verbatim: text)
+                        .textSelection(.enabled)
+                } else {
+                    // Sent, and nothing heard yet: the TUI's working verb.
+                    WorkingVerbText(seed: task.id.uuidString)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(task.status.failed ? Theme.danger : Theme.onSurface)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
                 Button(LFallback("input.open_thread", "Open Thread")) { store.openTaskThread(task.id) }
                     .disabled(task.root == nil)
@@ -630,7 +638,8 @@ private struct ReplyPreview: View {
         .accessibilityIdentifier("task-reply-preview")
     }
 
-    private var text: String {
+    /// What it says; nil while it works with nothing to show yet.
+    private var text: String? {
         if let reply = task.activity?.reply { return reply }
         if case let .error(message) = task.status { return message }
         if let reason = task.activity?.reason {
@@ -639,7 +648,7 @@ private struct ReplyPreview: View {
         if let progress = task.activity?.progress { return progress }
         switch task.status {
         case .sending: return L("secretary.overlay.sending")
-        case .waiting: return L("secretary.overlay.sent")
+        case .waiting: return nil
         default: return task.prompt ?? ""
         }
     }
