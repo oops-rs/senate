@@ -21,6 +21,7 @@ pub struct Terminal {
     width: usize,
     color: Color,
     utf8: bool,
+    hyperlinks: bool,
 }
 
 impl Terminal {
@@ -30,6 +31,7 @@ impl Terminal {
             width: width.clamp(2, 4096),
             color,
             utf8: true,
+            hyperlinks: false,
         }
     }
 
@@ -38,6 +40,19 @@ impl Terminal {
     pub fn with_utf8(mut self, utf8: bool) -> Self {
         self.utf8 = utf8;
         self
+    }
+
+    /// Enable or disable OSC 8 clickable hyperlinks for Markdown links.
+    pub fn with_hyperlinks(mut self, hyperlinks: bool) -> Self {
+        self.hyperlinks = hyperlinks;
+        self
+    }
+
+    /// Whether stdout appears to support OSC 8 hyperlinks.
+    pub fn stdout_supports_hyperlinks() -> bool {
+        let out = std::io::stdout();
+        let term = std::env::var("TERM").unwrap_or_default();
+        detect_hyperlinks(out.is_terminal(), &term)
     }
 
     pub fn stdout(width: Option<usize>) -> Self {
@@ -67,7 +82,10 @@ impl Terminal {
                     matches!(locale.rsplit('.').next(), Some("utf-8" | "utf8"))
                 })
             });
-        Self::new(width, color).with_utf8(utf8)
+        let hyperlinks = detect_hyperlinks(out.is_terminal(), &term);
+        Self::new(width, color)
+            .with_utf8(utf8)
+            .with_hyperlinks(hyperlinks)
     }
 
     pub(crate) fn layout(self, block: &Block) -> Layout {
@@ -148,7 +166,7 @@ impl Terminal {
 
     fn inline_string(self, items: &[Inline], soft_break: char) -> String {
         let mut out = String::new();
-        inlines(self.color, items, soft_break, &mut out);
+        inlines(self.color, self.hyperlinks, items, soft_break, &mut out);
         out
     }
 
@@ -452,19 +470,23 @@ fn printable(text: &str, out: &mut String) {
 }
 
 pub(crate) fn plain_inlines(items: &[Inline], out: &mut String) {
-    inlines(Color::None, items, ' ', out);
+    inlines(Color::None, false, items, ' ', out);
 }
 
-fn inlines(color: Color, items: &[Inline], soft_break: char, out: &mut String) {
+fn inlines(color: Color, hyperlinks: bool, items: &[Inline], soft_break: char, out: &mut String) {
     for item in items {
         match item {
             Inline::Text(text) => printable(text, out),
             Inline::SoftBreak => out.push(soft_break),
             Inline::HardBreak => out.push('\n'),
-            Inline::Strong(children) => inline_style(color, "1", "22", children, soft_break, out),
-            Inline::Emphasis(children) => inline_style(color, "3", "23", children, soft_break, out),
+            Inline::Strong(children) => {
+                inline_style(color, hyperlinks, "1", "22", children, soft_break, out)
+            }
+            Inline::Emphasis(children) => {
+                inline_style(color, hyperlinks, "3", "23", children, soft_break, out)
+            }
             Inline::Strikethrough(children) => {
-                inline_style(color, "9", "29", children, soft_break, out)
+                inline_style(color, hyperlinks, "9", "29", children, soft_break, out)
             }
             Inline::Code(text) => {
                 if color != Color::None {
@@ -476,13 +498,21 @@ fn inlines(color: Color, items: &[Inline], soft_break: char, out: &mut String) {
                 }
             }
             Inline::Link { url, content } => {
-                let mut label = String::new();
-                plain_inlines(content, &mut label);
-                inline_style(color, "4", "24", content, soft_break, out);
-                if url != &label && url.strip_prefix("mailto:") != Some(label.as_str()) {
-                    out.push_str(" (");
-                    printable(url, out);
-                    out.push(')');
+                if hyperlinks && safe_osc8_url(url) {
+                    out.push_str("\x1b]8;;");
+                    out.push_str(url);
+                    out.push_str("\x1b\\");
+                    inline_style(color, false, "4", "24", content, soft_break, out);
+                    out.push_str("\x1b]8;;\x1b\\");
+                } else {
+                    let mut label = String::new();
+                    plain_inlines(content, &mut label);
+                    inline_style(color, hyperlinks, "4", "24", content, soft_break, out);
+                    if url != &label && url.strip_prefix("mailto:") != Some(label.as_str()) {
+                        out.push_str(" (");
+                        printable(url, out);
+                        out.push(')');
+                    }
                 }
             }
         }
@@ -491,6 +521,7 @@ fn inlines(color: Color, items: &[Inline], soft_break: char, out: &mut String) {
 
 fn inline_style(
     color: Color,
+    hyperlinks: bool,
     begin: &str,
     end: &str,
     items: &[Inline],
@@ -500,8 +531,119 @@ fn inline_style(
     if color != Color::None {
         let _ = write!(out, "\x1b[{begin}m");
     }
-    inlines(color, items, soft_break, out);
+    inlines(color, hyperlinks, items, soft_break, out);
     if color != Color::None {
         let _ = write!(out, "\x1b[{end}m");
+    }
+}
+
+/// Only allow well-known safe schemes and reject ASCII control characters
+/// (including ESC/BEL/newlines) so untrusted Markdown cannot inject OSC escapes.
+fn safe_osc8_url(url: &str) -> bool {
+    if url.is_empty() || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    !rest.is_empty()
+        && matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "mailto" | "file" | "senate"
+        )
+}
+
+fn detect_hyperlinks(is_tty: bool, term: &str) -> bool {
+    if let Some(force) = std::env::var_os("FORCE_HYPERLINK") {
+        return force != "0" && !force.is_empty();
+    }
+    if !is_tty || term == "dumb" {
+        return false;
+    }
+    if std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("ITERM_SESSION_ID").is_some()
+        || std::env::var_os("WT_SESSION").is_some()
+        || std::env::var_os("KONSOLE_VERSION").is_some()
+    {
+        return true;
+    }
+    if let Ok(vte) = std::env::var("VTE_VERSION")
+        && vte.parse::<u32>().is_ok_and(|v| v >= 5000)
+    {
+        return true;
+    }
+    if let Ok(program) = std::env::var("TERM_PROGRAM")
+        && matches!(
+            program.as_str(),
+            "ghostty"
+                | "WezTerm"
+                | "iTerm.app"
+                | "Apple_Terminal"
+                | "vscode"
+                | "Hyper"
+                | "Tabby"
+                | "Alacritty"
+                | "WarpTerminal"
+                | "rio"
+        )
+    {
+        return true;
+    }
+    let lower = term.to_ascii_lowercase();
+    lower.contains("kitty")
+        || lower.contains("ghostty")
+        || lower.contains("wezterm")
+        || lower.contains("alacritty")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Document, Format, RenderCache};
+
+    fn render_doc(source: &str, terminal: Terminal) -> String {
+        let doc = Document::parse(source);
+        let mut cache = RenderCache::new(terminal);
+        let mut out = String::new();
+        cache.render_document(&doc, Format::Terminal, &mut out);
+        out
+    }
+
+    #[test]
+    fn osc8_links_emit_hyperlink_and_skip_inline_url_suffix() {
+        let src = "See [Senate docs](https://senate.elata.ai/docs/) now.";
+        let plain = render_doc(src, Terminal::new(80, Color::Ansi16));
+        assert!(plain.contains("Senate docs"));
+        assert!(plain.contains("(https://senate.elata.ai/docs/)"));
+        assert!(!plain.contains("\x1b]8;;"));
+
+        let linked = render_doc(src, Terminal::new(80, Color::Ansi16).with_hyperlinks(true));
+        assert!(
+            linked.contains("\x1b]8;;https://senate.elata.ai/docs/\x1b\\"),
+            "{linked:?}"
+        );
+        assert!(linked.contains("\x1b]8;;\x1b\\"), "{linked:?}");
+        assert!(!linked.contains("(https://senate.elata.ai/docs/)"));
+    }
+
+    #[test]
+    fn osc8_rejects_unsafe_schemes_and_control_chars() {
+        assert!(safe_osc8_url("https://senate.elata.ai/docs/"));
+        assert!(safe_osc8_url("senate://open/v1/inbox"));
+        assert!(safe_osc8_url("file:///tmp/test.rs"));
+        assert!(!safe_osc8_url("javascript:alert(1)"));
+        assert!(!safe_osc8_url("https://example.com/\x1b]52;c;?\x07"));
+        assert!(!safe_osc8_url("https://example.com/\nfoo"));
+    }
+
+    #[test]
+    fn osc8_wrapping_ignores_hidden_url_width() {
+        let long_url = "https://senate.elata.ai/docs/very/long/path/that/exceeds/thirty/columns";
+        let src = format!("Read [docs]({long_url}) today.");
+        let rendered = render_doc(&src, Terminal::new(30, Color::Ansi16).with_hyperlinks(true));
+        // "Read docs today." is 16 visible cols, so it must stay on ONE line.
+        assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
     }
 }
