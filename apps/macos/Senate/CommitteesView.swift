@@ -147,15 +147,21 @@ struct CommitteePage: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button(L("sidebar.new_session_menu")) { spawn = SpawnTarget(committee: committeeName) }
-                            .disabled(!store.state.online)
-                        Button(L("sidebar.threads_all")) { store.place = .threads(committeeName) }
+                        Button { spawn = SpawnTarget(committee: committeeName) } label: {
+                            Label(L("sidebar.new_session_menu"), systemImage: "plus.circle")
+                        }
+                        .disabled(!store.state.online)
+                        Button { store.place = .threads(committeeName) } label: {
+                            Label(L("sidebar.threads_all"), systemImage: "text.bubble")
+                        }
                         Divider()
-                        Toggle(L("roster.show_inactive"), isOn: $store.showInactive)
+                        Toggle(isOn: $store.showInactive) {
+                            Label(L("roster.show_inactive"), systemImage: "eye")
+                        }
                         if let chair = roster?.chairId {
                             Divider()
-                            Button(L("mention.copy", "[senator::\(chair)]")) {
-                                Mentions.copyText("[senator::\(chair)]")
+                            Button { Mentions.copyText("[senator::\(chair)]") } label: {
+                                Label(L("mention.copy", "[senator::\(chair)]"), systemImage: "doc.on.doc")
                             }
                         }
                     } label: {

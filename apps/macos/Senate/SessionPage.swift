@@ -765,11 +765,17 @@ struct SessionToolbar: ToolbarContent {
                     Divider()
                 }
                 if let label = s.hosted?.label, Mentions.isAlias(label) {
-                    Button(L("copy.senator_alias")) { Mentions.copyText(label) }
-                        .keyboardShortcut(SessionShortcut.copyAlias)
+                    Button { Mentions.copyText(label) } label: {
+                        Label(L("copy.senator_alias"), systemImage: "at")
+                    }
+                    .keyboardShortcut(SessionShortcut.copyAlias)
                 }
-                Button(L("copy.senator_id")) { Mentions.copyText(Mentions.id(s.mention)) }
-                Button(L("copy.session_id")) { Mentions.copyText(s.sessionId) }
+                Button { Mentions.copyText(Mentions.id(s.mention)) } label: {
+                    Label(L("copy.senator_id"), systemImage: "person.text.rectangle")
+                }
+                Button { Mentions.copyText(s.sessionId) } label: {
+                    Label(L("copy.session_id"), systemImage: "doc.on.doc")
+                }
             } label: {
                 Label(L("thread.more"), systemImage: "ellipsis")
             }

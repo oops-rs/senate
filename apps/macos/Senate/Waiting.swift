@@ -238,11 +238,13 @@ struct WaitingMenu: Equatable {
         let title: String
         /// What it asks or where it is, who, and for how long.
         let subtitle: String
+        /// SF Symbol identifying the item's kind in the menu bar sheet.
+        let symbol: String
 
         var id: String { item.id }
 
         static func == (lhs: Row, rhs: Row) -> Bool {
-            lhs.id == rhs.id && lhs.title == rhs.title && lhs.subtitle == rhs.subtitle
+            lhs.id == rhs.id && lhs.title == rhs.title && lhs.subtitle == rhs.subtitle && lhs.symbol == rhs.symbol
         }
     }
 
@@ -282,13 +284,23 @@ extension CoreStore {
             WaitingMenu.Row(
                 item: item,
                 title: Self.short(Mentions.shared.plain(item.title, committee: item.committee), 64),
-                subtitle: Self.menuSubtitle(item, now: now)
+                subtitle: Self.menuSubtitle(item, now: now),
+                symbol: Self.menuSymbol(item)
             )
         }
         let header = total > WaitingMenu.limit
             ? L("menu.waiting_many", Int64(WaitingMenu.limit))
             : L("menu.waiting", Int64(total))
         return WaitingMenu(header: header, rows: rows, total: total)
+    }
+
+    private static func menuSymbol(_ item: Waiting) -> String {
+        switch item.kind {
+        case .prompt: "hand.raised"
+        case .approval: "checkmark.shield"
+        case .docket: "arrow.up.right.circle"
+        case .thread: "bubble.left.and.bubble.right"
+        }
     }
 
     private static func menuSubtitle(_ item: Waiting, now: Date) -> String {

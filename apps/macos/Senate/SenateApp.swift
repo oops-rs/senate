@@ -171,8 +171,12 @@ struct MenuContent: View {
         }
         .keyboardShortcut(",")
         Divider()
-        Button(L("menu.quit")) { NSApplication.shared.terminate(nil) }
-            .keyboardShortcut("q")
+        Button {
+            NSApplication.shared.terminate(nil)
+        } label: {
+            Label(L("menu.quit"), systemImage: "power")
+        }
+        .keyboardShortcut("q")
     }
 }
 
@@ -193,6 +197,7 @@ private struct WaitingMenuBody: View, Equatable {
             Button {
                 store.open(row.item)
             } label: {
+                Image(systemName: row.symbol)
                 Text(verbatim: row.title)
                 Text(verbatim: row.subtitle)
             }
