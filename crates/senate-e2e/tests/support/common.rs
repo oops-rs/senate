@@ -870,6 +870,7 @@ impl Laptop {
             refs: None,
             id: None,
             request,
+            thread: None,
         }
     }
 

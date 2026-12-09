@@ -785,17 +785,20 @@ impl Shared {
     /// not say in time. A session restored after a stop has no memory of
     /// what it was asked meanwhile, or of what it had left unfinished.
     async fn hook_owed(&self, committee: &CommitteeId, agent: &SenatorName) -> Option<String> {
-        let threads = tokio::time::timeout(
-            HOOK_COMMITTEE_TIMEOUT,
-            self.api.threads(committee, Some(agent)),
-        )
-        .await
-        .ok()?
-        .ok()?
-        .threads;
+        let threads =
+            tokio::time::timeout(HOOK_COMMITTEE_TIMEOUT, self.api.threads(committee, None))
+                .await
+                .ok()?
+                .ok()?
+                .threads;
+        let chair = self.chair_of(committee);
+        let agents = std::slice::from_ref(agent);
         let mut roots: Vec<Seq> = threads
             .iter()
-            .filter(|t| t.is_for(agent) && t.waits() == Some(senate_core::WaitsOn::Agents))
+            .filter(|t| {
+                (t.is_for(agent) && t.waits() == Some(senate_core::WaitsOn::Agents))
+                    || super::query_ops::awaits_acceptance_of(t, agents, chair.as_ref())
+            })
             .map(|t| t.root)
             .collect();
         roots.sort();
@@ -1332,7 +1335,7 @@ impl Shared {
             checkpoint::snapshot(&root, trigger, session.transcript_path.as_deref(), None)
                 .await
                 .ok()?;
-        match self.api.latest_checkpoint(&committee, &session.agent).await {
+        let same_notes = match self.api.latest_checkpoint(&committee, &session.agent).await {
             Ok(Some(latest))
                 if latest.checkpoint.commit == payload.commit
                     && latest.checkpoint.branch == payload.branch
@@ -1342,14 +1345,18 @@ impl Shared {
                 tracing::debug!(%committee, trigger = trigger.as_str(), "checkpoint unchanged; skipped");
                 return Some(latest.seq);
             }
-            Ok(_) => {}
+            Ok(latest) => latest.is_some_and(|l| l.checkpoint.files == payload.files),
             Err(e) => {
                 tracing::debug!(%committee, "no automatic checkpoint: the latest is unknown ({e})");
                 return None;
             }
-        }
+        };
         let subject = checkpoint::subject(&root).await;
-        let summary = auto_summary(&payload, subject.as_deref());
+        let summary = if trigger == CheckpointTrigger::Commit && same_notes {
+            commit_summary(&payload, subject.as_deref())
+        } else {
+            auto_summary(&payload, subject.as_deref())
+        };
         match self
             .append_checkpoint(session, committee.clone(), &payload, Some(summary), None)
             .await
@@ -1524,16 +1531,35 @@ fn auto_summary(payload: &CheckpointPayload, subject: Option<&str>) -> String {
         .unwrap_or_else(|| default_summary(payload))
 }
 
+/// A commit's checkpoint whose notes did not change since the last one:
+/// the commit it records (`branch@commit · subject`), not the notes'
+/// first line again, which would read as the previous checkpoint. The
+/// notes stay in the payload: the latest checkpoint is what the brief and
+/// a secretary read them from.
+fn commit_summary(payload: &CheckpointPayload, subject: Option<&str>) -> String {
+    match subject.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(subject) => format!(
+            "{} · {}",
+            payload.at(),
+            format::truncate_chars(subject, 120).0
+        ),
+        None => default_summary_at(payload),
+    }
+}
+
+/// `checkpoint · <trigger> · <branch>@<commit>`.
+fn default_summary_at(payload: &CheckpointPayload) -> String {
+    format!(
+        "checkpoint · {} · {}",
+        payload.trigger.as_str(),
+        payload.at()
+    )
+}
+
 /// A checkpoint's body when the agent gave none: the first line of
 /// `PROGRESS.md` that says something, else where the worktree is.
 fn default_summary(payload: &CheckpointPayload) -> String {
-    progress_line(payload).unwrap_or_else(|| {
-        format!(
-            "checkpoint · {} · {}",
-            payload.trigger.as_str(),
-            payload.at()
-        )
-    })
+    progress_line(payload).unwrap_or_else(|| default_summary_at(payload))
 }
 
 #[cfg(test)]
@@ -1574,5 +1600,23 @@ mod tests {
             auto_summary(&payload(None), None),
             format!("checkpoint · session_end · {at}")
         );
+    }
+
+    #[test]
+    fn a_commit_with_unchanged_notes_is_summarised_by_its_commit() {
+        let mut p = payload(Some("# Progress\n- parser done\n"));
+        p.trigger = CheckpointTrigger::Commit;
+        let at = p.at();
+        // Not the notes' first line again: the commit it records.
+        assert_eq!(
+            commit_summary(&p, Some("Fix the parser")),
+            format!("{at} · Fix the parser")
+        );
+        assert_eq!(
+            commit_summary(&p, None),
+            format!("checkpoint · commit · {at}")
+        );
+        // The notes are still the payload's.
+        assert!(p.files.progress.is_some());
     }
 }

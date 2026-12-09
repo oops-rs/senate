@@ -1073,6 +1073,7 @@ async fn ask_refuses_recipients_that_would_never_answer() {
                 refs: None,
                 id: None,
                 request: false,
+                thread: None,
             },
             Duration::from_secs(1),
             Duration::from_secs(5),
@@ -1105,6 +1106,7 @@ async fn a_resent_request_with_the_same_id_posts_once() {
         refs: None,
         id: Some(id.clone()),
         request: false,
+        thread: None,
     };
     let call = |r: Request| {
         let socket = h.socket();
@@ -1792,6 +1794,7 @@ async fn an_ambiguous_recipient_comes_back_as_a_choice_and_the_retry_lands() {
             refs: None,
             id: None,
             request: false,
+            thread: None,
         },
         Duration::from_secs(1),
         Duration::from_secs(5),

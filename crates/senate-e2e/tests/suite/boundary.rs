@@ -261,6 +261,7 @@ async fn the_request_author_can_follow_up_with_the_assignee_and_other_writers() 
                 refs: None,
                 id: None,
                 request: true,
+                thread: None,
             })
             .await;
         assignee.wait_for("Update the retry tests.").await;

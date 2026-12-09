@@ -164,12 +164,18 @@ impl Shared {
             seen,
             at_desk: Vec::new(),
         };
+        // An agent's inbox also holds what waits on its acceptance: the
+        // threads it opened (or chairs) whose work was delivered to it.
+        let chair = (!for_person)
+            .then(|| self.chair_of(&reply.committee))
+            .flatten();
         let mut threads: Vec<_> = page
             .threads
             .into_iter()
             .filter(|t| t.state != senate_core::StatusState::Archived)
             .filter(|t| {
                 reply.agents.iter().any(|a| t.is_for(a))
+                    || !for_person && awaits_acceptance_of(t, &reply.agents, chair.as_ref())
                     || t.escalated_to.as_ref() == Some(person)
                     || for_person && t.directed_to(person).is_some()
                     || for_person && t.is_sponsored_by(person)
@@ -912,5 +918,137 @@ impl Shared {
             session_id: session.session_id,
             cwd: Some(session.cwd),
         })
+    }
+}
+
+/// Whether `thread` waits on the acceptance of one of `agents`: the owner
+/// is one of them, or it is the committee's chair and `chair` is one of
+/// them ([`senate_core::WaitsOn::Acceptance`]).
+pub(super) fn awaits_acceptance_of(
+    thread: &senate_core::ThreadSummary,
+    agents: &[SenatorName],
+    chair: Option<&SenatorName>,
+) -> bool {
+    match thread.waits() {
+        Some(senate_core::WaitsOn::Acceptance { owner }) => agents
+            .iter()
+            .any(|a| owner == Address::senator(a) || (owner == Address::Chair && chair == Some(a))),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use senate_core::{Kind, NewEvent, StatusPayload, StatusState, TaskBoard, meta};
+
+    use super::*;
+
+    /// The opener's inbox holds work delivered to it for acceptance; the
+    /// chair's, what is handed to `chair`.
+    #[test]
+    fn delivered_work_waits_in_its_acceptance_owners_inbox() {
+        let committee = CommitteeId::new("refund-v2").unwrap();
+        let claude: SenatorName = "claude".parse().unwrap();
+        let codex: SenatorName = "codex".parse().unwrap();
+        let people = senate_core::People::new([senate_core::Name::new("alice").unwrap()]);
+        let mut board = TaskBoard::new(people);
+        let put = |board: &mut TaskBoard, e: NewEvent, seq: u64| {
+            board.observe(&e.into_event(Seq(seq), Utc::now()));
+        };
+        put(
+            &mut board,
+            NewEvent::new(
+                committee.clone(),
+                Kind::Request,
+                Address::senator(&claude),
+                "Fix it",
+            )
+            .to(Address::senator(&codex)),
+            1,
+        );
+        let mut status = StatusPayload::new(StatusState::Active);
+        status.awaiting_acceptance = true;
+        put(
+            &mut board,
+            NewEvent::new(
+                committee.clone(),
+                Kind::Status,
+                Address::senator(&codex),
+                "",
+            )
+            .in_thread(Seq(1))
+            .with_meta(meta::STATUS, status.value()),
+            2,
+        );
+        put(
+            &mut board,
+            NewEvent::new(
+                committee.clone(),
+                Kind::Answer,
+                Address::senator(&codex),
+                "Done",
+            )
+            .in_thread(Seq(1))
+            .to(Address::senator(&claude)),
+            3,
+        );
+        let t = board.get(Seq(1)).unwrap().clone();
+        assert!(awaits_acceptance_of(
+            &t,
+            std::slice::from_ref(&claude),
+            None
+        ));
+        assert!(!awaits_acceptance_of(
+            &t,
+            std::slice::from_ref(&codex),
+            None
+        ));
+
+        // Handed to `chair`: the chair's, nobody else's.
+        let mut to_chair = StatusPayload::new(StatusState::Active);
+        to_chair.awaiting_acceptance = true;
+        to_chair.next_owner = Some(Address::Chair);
+        put(
+            &mut board,
+            NewEvent::new(
+                committee.clone(),
+                Kind::Status,
+                Address::senator(&codex),
+                "",
+            )
+            .in_thread(Seq(1))
+            .with_meta(meta::STATUS, to_chair.value()),
+            4,
+        );
+        let t = board.get(Seq(1)).unwrap().clone();
+        assert!(!awaits_acceptance_of(
+            &t,
+            std::slice::from_ref(&claude),
+            None
+        ));
+        assert!(awaits_acceptance_of(
+            &t,
+            std::slice::from_ref(&claude),
+            Some(&claude)
+        ));
+
+        // Archived (accepted): it waits on no one.
+        put(
+            &mut board,
+            NewEvent::new(committee, Kind::Status, Address::senator(&claude), "")
+                .in_thread(Seq(1))
+                .with_meta(
+                    meta::STATUS,
+                    StatusPayload::new(StatusState::Archived).value(),
+                ),
+            5,
+        );
+        let t = board.get(Seq(1)).unwrap().clone();
+        assert!(!awaits_acceptance_of(
+            &t,
+            std::slice::from_ref(&claude),
+            Some(&claude)
+        ));
     }
 }

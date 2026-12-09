@@ -1095,7 +1095,9 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             (Sender::Other, _, Locale::Zh) => format!("↳ 用 {answer} 回复{back}"),
             (Sender::Other, _, Locale::En) => format!("↳ reply with {answer}{back}"),
         }),
-        Kind::Answer => answered_in_your_name(event, me, locale),
+        Kind::Answer => answered_in_your_name(event, me, locale)
+            .or_else(|| acceptance_footer(event, me, locale)),
+        Kind::Status => acceptance_footer(event, me, locale),
         Kind::Chat if platform_thread_reply(event) => {
             let from = platform(event).unwrap_or_default();
             Some(match (event.from.as_guest().is_some(), locale) {
@@ -1149,6 +1151,62 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// `meta` key on an `answer` the daemon writes while its thread awaits
+/// acceptance ([`senate_core::WaitsOn::Acceptance`]): the acceptance
+/// owner's address. A log fact about when the answer was given, read only
+/// to word the footer for that owner; archiving stays checked by the server.
+pub const ACCEPTANCE_META: &str = "awaiting_acceptance_by";
+
+/// Whom an `answer` or `status` in a thread hands delivered work to for
+/// acceptance: the answer's [`ACCEPTANCE_META`], or a status marked
+/// `awaiting_acceptance` that names its `next_owner`.
+pub fn acceptance_owner(event: &Event) -> Option<Address> {
+    event.thread?;
+    match event.kind {
+        Kind::Answer => event
+            .meta
+            .get(ACCEPTANCE_META)?
+            .as_str()?
+            .parse::<Address>()
+            .ok(),
+        Kind::Status => {
+            let status = senate_core::StatusPayload::of(event)?;
+            (status.awaiting_acceptance && status.state != senate_core::StatusState::Archived)
+                .then_some(status.next_owner)
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+/// The footer under delivered work that waits on the reader's acceptance:
+/// archive it to accept, or reply in the thread to reopen it. Never an
+/// `answer` from the opener: that would mark its own thread answered.
+fn acceptance_footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
+    let owner = acceptance_owner(event)?;
+    let mine = owner == me.me
+        || (owner == Address::Chair
+            && me
+                .me
+                .as_senator()
+                .is_some_and(|s| me.chairs.get(&event.committee) == Some(s)));
+    if !mine {
+        return None;
+    }
+    let root = event.thread?;
+    Some(match locale {
+        Locale::Zh => format!(
+            "↳ 这份交付在等你验收：确认无误就用 mcp__senate__status(thread={root}, state=\"archived\") 归档；\
+             有问题就用 mcp__senate__ask(thread={root}, …) 在 thread 里追问，这会重新打开它"
+        ),
+        Locale::En => format!(
+            "↳ this delivery awaits your acceptance: accept it with \
+             mcp__senate__status(thread={root}, state=\"archived\"), or follow up in the thread \
+             with mcp__senate__ask(thread={root}, …) to reopen it"
+        ),
+    })
 }
 
 fn conference_footer(event: &Event, locale: Locale) -> Option<String> {
@@ -1728,6 +1786,56 @@ mod tests {
             .into_event(Seq(10), Utc::now());
         assert!(render_event(&fix, &alice(), EN).contains("overrides the answer at seq 9"));
         assert!(render_event(&fix, &alice(), ZH).contains("推翻了 seq 9 的回答"));
+    }
+
+    #[test]
+    fn delivered_work_tells_its_acceptance_owner_how_to_accept_or_reopen() {
+        let answer = NewEvent::new(committee(), Kind::Answer, bob(), "Done: tests pass.")
+            .in_thread(Seq(12))
+            .to(alice().me)
+            .with_meta(ACCEPTANCE_META, serde_json::json!("senator::claude"))
+            .into_event(Seq(20), Utc::now());
+        let en = render_event(&answer, &alice(), EN);
+        assert!(
+            en.contains("↳ this delivery awaits your acceptance")
+                && en.contains("mcp__senate__status(thread=12, state=\"archived\")")
+                && en.contains("mcp__senate__ask(thread=12, …)"),
+            "{en}"
+        );
+        let zh = render_event(&answer, &alice(), ZH);
+        assert!(
+            zh.contains("在等你验收")
+                && zh.contains("mcp__senate__status(thread=12, state=\"archived\")"),
+            "{zh}"
+        );
+        // Someone else reading it, or a plain answer, gets no such line.
+        assert!(!render_event(&answer, &reader("senator::pm"), EN).contains("acceptance"));
+        let plain = NewEvent::new(committee(), Kind::Answer, bob(), "Done.")
+            .in_thread(Seq(12))
+            .to(alice().me)
+            .into_event(Seq(21), Utc::now());
+        assert!(!render_event(&plain, &alice(), EN).contains("acceptance"));
+
+        // A status handing the work to its next owner says the same.
+        let mut status = senate_core::StatusPayload::new(senate_core::StatusState::Active);
+        status.awaiting_acceptance = true;
+        status.next_owner = Some(alice().me);
+        let card = NewEvent::new(committee(), Kind::Status, bob(), "")
+            .in_thread(Seq(12))
+            .with_meta(meta::STATUS, status.value())
+            .into_event(Seq(22), Utc::now());
+        assert!(render_event(&card, &alice(), EN).contains("awaits your acceptance"));
+        // The chair accepts what is handed to `chair`.
+        let mut status = senate_core::StatusPayload::new(senate_core::StatusState::Active);
+        status.awaiting_acceptance = true;
+        status.next_owner = Some(Address::Chair);
+        let to_chair = NewEvent::new(committee(), Kind::Status, bob(), "")
+            .in_thread(Seq(12))
+            .with_meta(meta::STATUS, status.value())
+            .into_event(Seq(23), Utc::now());
+        assert!(!render_event(&to_chair, &alice(), EN).contains("acceptance"));
+        let chair = alice().with_chair(committee(), "claude".parse().unwrap());
+        assert!(render_event(&to_chair, &chair, EN).contains("awaits your acceptance"));
     }
 
     #[test]

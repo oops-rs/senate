@@ -243,6 +243,7 @@ impl Shared {
         notes
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_ask(
         &self,
         selector: &SessionSelector,
@@ -251,6 +252,7 @@ impl Shared {
         refs: Option<Refs>,
         id: Option<EventId>,
         request: bool,
+        thread: Option<Seq>,
     ) -> Result<Posted, IpcError> {
         let session = self.resolve(selector)?;
         let committee = self.bound(&session)?;
@@ -280,9 +282,18 @@ impl Shared {
         } else {
             Kind::Question
         };
+        // A follow-up goes in its thread's root: it reopens an answered
+        // thread, where an `answer` from its opener would settle it.
+        let root = match thread {
+            Some(seq) => Some(self.task_root(&committee, seq).await?.seq),
+            None => None,
+        };
         let mut event = NewEvent::new(committee, kind, me, body)
             .with_to(to)
             .with_refs(refs);
+        if let Some(root) = root {
+            event = event.in_thread(root);
+        }
         if let Some(id) = id {
             event = event.with_id(id);
         }
@@ -523,9 +534,24 @@ impl Shared {
             ),
             (false, from) => (from, None),
         };
+        // Delivered work handed over for acceptance says so to its owner
+        // ([`format::ACCEPTANCE_META`]).
+        let acceptance = match session.as_ref().filter(|_| !acting.as_person && !companion) {
+            Some(s) => {
+                self.awaiting_acceptance_by(&committee, thread, &s.agent, &to)
+                    .await
+            }
+            None => None,
+        };
         let mut event = NewEvent::new(committee, Kind::Answer, from, body)
             .with_to(to)
             .in_thread(thread);
+        if let Some(owner) = acceptance {
+            event = event.with_meta(
+                format::ACCEPTANCE_META,
+                serde_json::json!(owner.to_string()),
+            );
+        }
         if acting.as_person {
             event = event.with_meta(meta::SEEN, serde_json::json!(seen_in(&seen, thread).0));
         }
@@ -554,6 +580,34 @@ impl Shared {
             posted.unseen_escalation = self.mark_after_speaking(&posted, &[thread], &seen).await?;
         }
         Ok(posted)
+    }
+
+    /// The acceptance owner among `to` when `agent`'s thread `root` waits
+    /// on acceptance ([`senate_core::WaitsOn::Acceptance`]). Best effort:
+    /// an answer is not held up, or refused, for want of it.
+    async fn awaiting_acceptance_by(
+        &self,
+        committee: &CommitteeId,
+        root: Seq,
+        agent: &SenatorName,
+        to: &[Address],
+    ) -> Option<Address> {
+        let page = tokio::time::timeout(
+            RECIPIENT_NOTE_TIMEOUT,
+            self.api.threads(committee, Some(agent)),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let thread = page.threads.into_iter().find(|t| t.root == root)?;
+        match thread.waits()? {
+            senate_core::WaitsOn::Acceptance { owner }
+                if owner == Address::Chair || to.contains(&owner) =>
+            {
+                Some(owner)
+            }
+            _ => None,
+        }
     }
 
     /// The agent whose escalation to this bridge's person is in force on

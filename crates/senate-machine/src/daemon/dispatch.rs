@@ -424,7 +424,10 @@ impl Shared {
                 refs,
                 id,
                 request,
-            } => wrap(on_heap(|| self.on_ask(&session, to, body, refs, id, request)).await),
+                thread,
+            } => wrap(
+                on_heap(|| self.on_ask(&session, to, body, refs, id, request, thread)).await,
+            ),
             Request::Answer {
                 session,
                 thread,

@@ -1693,6 +1693,9 @@ pub enum Request {
         /// It always goes to the person first.
         #[serde(default, skip_serializing_if = "is_false")]
         request: bool,
+        /// Any seq of a thread to follow up in, instead of opening one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<Seq>,
     },
     Answer {
         session: SessionSelector,
@@ -4223,6 +4226,7 @@ mod tests {
             refs: None,
             id: Some(id.clone()),
             request: false,
+            thread: None,
         };
         let json = serde_json::to_value(&ask).unwrap();
         assert_eq!(json["id"], id.to_string());
