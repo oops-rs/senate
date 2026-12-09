@@ -94,7 +94,7 @@ private struct InputBarView: View {
     static let fontSize: CGFloat = 14
     static let verticalInset: CGFloat = 3
     static let minEditor = ComposerTextView.height(lines: 1, fontSize: fontSize, verticalInset: verticalInset)
-    static let maxEditor = ComposerTextView.height(lines: 5, fontSize: fontSize, verticalInset: verticalInset)
+    static let maxEditor = ComposerTextView.height(lines: 6, fontSize: fontSize, verticalInset: verticalInset)
     static let cornerRadius = UnifiedBottomBar.cardRadius
 
     private var key: DraftKey { store.draftKey(target) }

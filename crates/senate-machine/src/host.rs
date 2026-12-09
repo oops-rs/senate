@@ -93,6 +93,8 @@ pub(crate) const IO_CHUNK: usize = 8192;
 pub(crate) const ATTACHED: u8 = 2;
 /// The viewer uses its main screen and sends its size before the snapshot.
 pub(crate) const ATTACHED_NATIVE: u8 = 3;
+/// Native viewer with focus-based write-lock handoff (`FOCUS` frames).
+pub(crate) const ATTACHED_SHARED: u8 = 4;
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) const ATTACHED_PLAIN: u8 = 1;
 pub(crate) const BUSY: u8 = 0;
@@ -100,6 +102,12 @@ pub(crate) const RESIZE: u8 = 1;
 pub(crate) const KEYS: u8 = 2;
 /// What the viewer's terminal says about its colours, as JSON.
 pub(crate) const COLORS: u8 = 3;
+/// Focus change from a viewer: 1 byte (`1` = focused / acquire write lock,
+/// `0` = unfocused / release write lock).
+pub(crate) const FOCUS: u8 = 4;
+/// DECSET 1004: ask the viewer's terminal to report focus-in (`CSI I`) and
+/// focus-out (`CSI O`) so unfocused attachments yield the write lock.
+const ENABLE_FOCUS_REPORTING: &[u8] = b"\x1b[?1004h";
 
 pub(in crate::host) struct PtyWriter {
     kind: PtyWriterKind,
@@ -2181,98 +2189,203 @@ async fn accept(listener: &UnixListener) -> UnixStream {
     }
 }
 
+#[derive(Default)]
+struct WriterLockState {
+    next_id: u64,
+    active: Option<u64>,
+    active_focused: bool,
+    clients: usize,
+}
+
+/// Coordinates the single writer lock across attached terminals.
+///
+/// An actively focused terminal holds exclusive write ownership; once it
+/// reports focus-out (`FOCUS 0`), another terminal may attach or take over on
+/// focus-in / keystroke while the unfocused viewer stays connected read-only.
+#[derive(Default)]
+struct WriterLock(Mutex<WriterLockState>);
+
+impl WriterLock {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WriterLockState> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn try_admit(&self) -> Option<u64> {
+        let mut state = self.lock();
+        if state.active.is_some() && state.active_focused {
+            return None;
+        }
+        state.next_id += 1;
+        let id = state.next_id;
+        state.active = Some(id);
+        state.active_focused = true;
+        state.clients += 1;
+        Some(id)
+    }
+
+    fn is_writer(&self, id: u64) -> bool {
+        self.lock().active == Some(id)
+    }
+
+    /// Updates focus for `id`. Returns `true` if `id` newly became the active
+    /// writer (so the caller should re-apply its terminal size).
+    fn on_focus(&self, id: u64, focused: bool) -> bool {
+        let mut state = self.lock();
+        if focused {
+            let was_writer = state.active == Some(id);
+            state.active = Some(id);
+            state.active_focused = true;
+            !was_writer
+        } else {
+            if state.active == Some(id) {
+                state.active_focused = false;
+            }
+            false
+        }
+    }
+
+    /// Ensures `id` may write keystrokes. A standby client takes over when the
+    /// previous writer is unfocused or gone. Returns `(allowed, became_writer)`.
+    fn ensure_writer(&self, id: u64) -> (bool, bool) {
+        let mut state = self.lock();
+        if state.active == Some(id) {
+            state.active_focused = true;
+            return (true, false);
+        }
+        if state.active.is_none() || !state.active_focused {
+            state.active = Some(id);
+            state.active_focused = true;
+            return (true, true);
+        }
+        (false, false)
+    }
+
+    /// Releases `id` on disconnect. Returns `true` when no attached clients remain.
+    fn release(&self, id: u64) -> bool {
+        let mut state = self.lock();
+        state.clients = state.clients.saturating_sub(1);
+        if state.active == Some(id) {
+            state.active = None;
+            state.active_focused = false;
+        }
+        state.clients == 0
+    }
+}
+
 async fn serve(
     listener: &UnixListener,
     tty: &Tty,
     viewer: &Mutex<Viewer>,
     admission: &Admission,
 ) -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use futures::stream::FuturesUnordered;
+
+    let writer_lock = WriterLock::default();
+    let mut relays = FuturesUnordered::new();
+
     loop {
-        let mut stream = accept(listener).await;
-        let Some(ticket) = admission.viewer(&mut stream, true).await else {
-            continue;
-        };
-        let trace = ticket
-            .attempt_id
-            .map(|id| diagnostics::Trace::new(&admission.paths, id, "host"));
-        if let Some(trace) = trace {
-            trace.event("viewer_admitted", serde_json::Value::Null);
-        }
-        {
-            let mut viewer = Viewer::lock(viewer);
-            viewer.activity.attached = true;
-            viewer.record();
-        }
-        tty.attached.store(true, Ordering::Release);
-        {
-            let relay = relay(stream, tty, viewer, trace);
-            tokio::pin!(relay);
-            loop {
-                tokio::select! {
-                    biased;
-                    result = &mut relay => {
-                        let reason = match &result {
-                            Ok(()) => "viewer_closed",
-                            Err(error) => diagnostics::category(error),
-                        };
-                        if let Some(trace) = trace {
-                            trace.event("detach", serde_json::json!({"reason": reason}));
+        tokio::select! {
+            biased;
+            Some(id) = relays.next(), if !relays.is_empty() => {
+                if writer_lock.release(id) {
+                    tty.attached.store(false, Ordering::Release);
+                    {
+                        let mut write = tty.write.lock().await;
+                        let report = tty.emulation().detach();
+                        if !report.is_empty() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                write.write_all(&report),
+                            )
+                            .await;
                         }
-                        break;
                     }
-                    mut other = accept(listener) => {
-                        let Some(ticket) = admission.viewer(&mut other, true).await else {
-                            continue;
-                        };
-                        let replied = tokio::time::timeout(
-                            Duration::from_millis(50),
-                            other.write_all(&[BUSY]),
-                        )
-                        .await
-                        .is_ok_and(|result| result.is_ok());
-                        if let Some(id) = ticket.attempt_id {
-                            diagnostics::Trace::new(&admission.paths, id, "host").event("reply", serde_json::json!({
-                                "reply": "BUSY", "outcome": "busy", "sent": replied,
-                            }));
-                        }
-                        // The one who asked can now see which terminal has it.
-                        tty.find.notify_one();
-                    }
+                    // The viewer held the size; what watchers asked for applies again.
+                    tty.screen.refit();
+                    let mut viewer = Viewer::lock(viewer);
+                    viewer.activity.attached = false;
+                    viewer.activity.detached_at = observed_at();
+                    viewer.activity.tty = None;
+                    viewer.record();
                 }
             }
-        }
-        tty.attached.store(false, Ordering::Release);
-        {
-            let mut write = tty.write.lock().await;
-            let report = tty.emulation().detach();
-            if !report.is_empty() {
-                let _ = tokio::time::timeout(Duration::from_millis(250), write.write_all(&report))
-                    .await;
+            mut stream = accept(listener) => {
+                let Some(ticket) = admission.viewer(&mut stream, true).await else {
+                    continue;
+                };
+                let Some(id) = writer_lock.try_admit() else {
+                    let replied = tokio::time::timeout(
+                        Duration::from_millis(50),
+                        stream.write_all(&[BUSY]),
+                    )
+                    .await
+                    .is_ok_and(|result| result.is_ok());
+                    if let Some(id) = ticket.attempt_id {
+                        diagnostics::Trace::new(&admission.paths, id, "host").event("reply", serde_json::json!({
+                            "reply": "BUSY", "outcome": "busy", "sent": replied,
+                        }));
+                    }
+                    // The one who asked can now see which terminal has it.
+                    tty.find.notify_one();
+                    continue;
+                };
+                let trace: Option<diagnostics::Trace<'_>> = ticket
+                    .attempt_id
+                    .map(|attempt_id| diagnostics::Trace::new(&admission.paths, attempt_id, "host"));
+                if let Some(trace) = trace {
+                    trace.event("viewer_admitted", serde_json::Value::Null);
+                }
+                {
+                    let mut viewer = Viewer::lock(viewer);
+                    viewer.activity.attached = true;
+                    viewer.record();
+                }
+                tty.attached.store(true, Ordering::Release);
+                let lock_ref = &writer_lock;
+                relays.push(async move {
+                    let result = relay_shared(id, stream, tty, viewer, lock_ref, trace).await;
+                    let reason = match &result {
+                        Ok(()) => "viewer_closed",
+                        Err(error) => diagnostics::category(error),
+                    };
+                    if let Some(trace) = trace {
+                        trace.event("detach", serde_json::json!({"reason": reason}));
+                    }
+                    id
+                });
             }
         }
-        // The viewer held the size; what watchers asked for applies again.
-        tty.screen.refit();
-        let mut viewer = Viewer::lock(viewer);
-        viewer.activity.attached = false;
-        viewer.activity.detached_at = observed_at();
-        viewer.activity.tty = None;
-        viewer.record();
     }
 }
 
+#[cfg(test)]
 async fn relay(
-    mut stream: UnixStream,
+    stream: UnixStream,
     tty: &Tty,
     viewer: &Mutex<Viewer>,
     trace: Option<diagnostics::Trace<'_>>,
 ) -> anyhow::Result<()> {
+    let lock = WriterLock::default();
+    let id = lock.try_admit().expect("fresh lock admits first client");
+    relay_shared(id, stream, tty, viewer, &lock, trace).await
+}
+
+async fn relay_shared(
+    id: u64,
+    mut stream: UnixStream,
+    tty: &Tty,
+    viewer: &Mutex<Viewer>,
+    writer_lock: &WriterLock,
+    trace: Option<diagnostics::Trace<'_>>,
+) -> anyhow::Result<()> {
     use diagnostics::Failure;
     stream
-        .write_u8(ATTACHED_NATIVE)
+        .write_u8(ATTACHED_SHARED)
         .await
         .context(Failure("attach_reply_write_failed"))?;
     if let Some(trace) = trace {
-        trace.event("reply", serde_json::json!({"reply": "ATTACHED_NATIVE"}));
+        trace.event("reply", serde_json::json!({"reply": "ATTACHED_SHARED"}));
     }
     let (rows, cols) = tokio::time::timeout(Duration::from_secs(3), async {
         ensure!(
@@ -2297,8 +2410,11 @@ async fn relay(
     if let Some(trace) = trace {
         trace.event("initial_resize_received", serde_json::Value::Null);
     }
+    let mut last_size = (rows, cols);
     let (mut output, initial_screen) = tokio::time::timeout(Duration::from_secs(3), async {
-        tty.resize(rows, cols).await?;
+        if writer_lock.is_writer(id) {
+            tty.resize(rows, cols).await?;
+        }
         // Subscribe alongside the snapshot and the modes, between complete
         // output batches and their virtual replies.
         let (mirror, output, modes, keyboard) = {
@@ -2312,7 +2428,8 @@ async fn relay(
         let initial_screen = async {
             stream.write_all(&modes).await?;
             stream.write_all(&mirror.attach_snapshot()).await?;
-            stream.write_all(&keyboard).await
+            stream.write_all(&keyboard).await?;
+            stream.write_all(ENABLE_FOCUS_REPORTING).await
         }
         .await;
         Ok::<_, anyhow::Error>((output, initial_screen))
@@ -2356,7 +2473,10 @@ async fn relay(
             match tag[0] {
                 RESIZE => {
                     let (rows, cols) = attachment_size(&mut input).await?;
-                    tty.resize(rows, cols).await?;
+                    last_size = (rows, cols);
+                    if writer_lock.is_writer(id) {
+                        tty.resize(rows, cols).await?;
+                    }
                 }
                 COLORS => {
                     // The viewer's terminal describing itself: no one typed.
@@ -2365,22 +2485,36 @@ async fn relay(
                     input.read_exact(&mut keys[..n]).await?;
                     let colors: Colors = serde_json::from_slice(&keys[..n])
                         .context("unreadable terminal colours")?;
-                    {
-                        let mut viewer = Viewer::lock(viewer);
-                        viewer.activity.tty = colors.tty.clone();
-                        viewer.dirty = true;
-                    }
-                    let mut write = tty.write.lock().await;
-                    let report = tty.emulation().viewer(colors);
-                    if !report.is_empty() {
-                        write.write_all(&report).await?;
+                    if writer_lock.is_writer(id) {
+                        {
+                            let mut viewer = Viewer::lock(viewer);
+                            viewer.activity.tty = colors.tty.clone();
+                            viewer.dirty = true;
+                        }
+                        let mut write = tty.write.lock().await;
+                        let report = tty.emulation().viewer(colors);
+                        if !report.is_empty() {
+                            write.write_all(&report).await?;
+                        }
                     }
                 }
                 KEYS => {
                     let n = usize::from(input.read_u16().await?);
                     ensure!(n <= keys.len(), "oversized terminal input");
                     input.read_exact(&mut keys[..n]).await?;
-                    forward_keys(tty, viewer, &cursor, &mut classify, &keys[..n]).await?;
+                    let (allowed, became_writer) = writer_lock.ensure_writer(id);
+                    if became_writer {
+                        tty.resize(last_size.0, last_size.1).await?;
+                    }
+                    if allowed {
+                        forward_keys(tty, viewer, &cursor, &mut classify, &keys[..n]).await?;
+                    }
+                }
+                FOCUS => {
+                    let focused = input.read_u8().await? != 0;
+                    if writer_lock.on_focus(id, focused) {
+                        tty.resize(last_size.0, last_size.1).await?;
+                    }
                 }
                 _ => bail!("unknown terminal input frame"),
             }
@@ -2446,7 +2580,8 @@ async fn relay(
                     tokio::time::timeout(Duration::from_secs(3), async {
                         screen.write_all(&modes).await?;
                         screen.write_all(&snapshot).await?;
-                        screen.write_all(&keyboard).await
+                        screen.write_all(&keyboard).await?;
+                        screen.write_all(ENABLE_FOCUS_REPORTING).await
                     })
                     .await??;
                 }
@@ -2832,7 +2967,7 @@ mod tests {
     }
 
     async fn begin_viewer(viewer: &mut UnixStream, rows: u8, cols: u8) {
-        assert_eq!(viewer.read_u8().await.unwrap(), ATTACHED_NATIVE);
+        assert_eq!(viewer.read_u8().await.unwrap(), ATTACHED_SHARED);
         viewer.write_all(&[RESIZE, 0, rows, 0, cols]).await.unwrap();
     }
 
@@ -3164,7 +3299,7 @@ mod relay_tests {
         let (server, mut client) = test_pair().await;
 
         let client_task = async {
-            assert_eq!(client.read_u8().await.unwrap(), ATTACHED_NATIVE);
+            assert_eq!(client.read_u8().await.unwrap(), ATTACHED_SHARED);
             let mut init = Vec::new();
             init.push(RESIZE);
             init.extend_from_slice(&30u16.to_be_bytes());
@@ -3384,5 +3519,38 @@ mod relay_tests {
         assert_eq!(strip_scheme_reports(b"\x1b[?997;2n"), b"");
         assert_eq!(strip_scheme_reports(b"a\x1b[?997;1nb\x1b[?997;2nc"), b"abc");
         assert_eq!(strip_scheme_reports(b"\x1b[Ahello"), b"\x1b[Ahello");
+    }
+
+    #[test]
+    fn writer_lock_hands_off_when_unfocused_and_rejects_while_focused() {
+        let lock = WriterLock::default();
+        let app = lock.try_admit().expect("first client admitted");
+        assert!(lock.is_writer(app));
+        // While app is focused, a second client is refused (BUSY).
+        assert!(lock.try_admit().is_none());
+
+        // App loses focus -> releases write lock; terminal can now attach.
+        assert!(!lock.on_focus(app, false));
+        let term = lock
+            .try_admit()
+            .expect("terminal admitted after app unfocused");
+        assert!(lock.is_writer(term));
+        assert!(!lock.is_writer(app));
+
+        // While terminal is focused, standby app's stray keys are dropped.
+        assert_eq!(lock.ensure_writer(app), (false, false));
+
+        // Terminal loses focus -> app regains focus and takes over cleanly.
+        assert!(!lock.on_focus(term, false));
+        assert!(lock.on_focus(app, true));
+        assert!(lock.is_writer(app));
+        assert!(!lock.is_writer(term));
+
+        // App disconnects -> terminal is still connected so not the last client.
+        assert!(!lock.release(app));
+        // Typing in terminal reacquires write lock.
+        assert_eq!(lock.ensure_writer(term), (true, true));
+        // Terminal disconnects -> last client.
+        assert!(lock.release(term));
     }
 }

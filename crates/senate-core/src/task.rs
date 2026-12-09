@@ -1381,6 +1381,7 @@ impl TaskBoard {
                     && thread.answered_by.as_ref() != Some(&event.from) =>
             {
                 thread.reopened = true;
+                thread.awaiting_acceptance = false;
             }
             _ => {}
         }
@@ -2780,6 +2781,27 @@ mod tests {
         let sum = board.get(Seq(1)).unwrap();
         assert!(!sum.awaiting_acceptance);
         assert_eq!(sum.waits(), None);
+
+        // Follow-up from the requester reopens the thread and clears
+        // awaiting_acceptance so it returns to agents instead of staying stuck.
+        let mut board2 = TaskBoard::default();
+        board2.observe(&root);
+        board2.observe(&ans);
+        board2.observe(&st_ev);
+        assert!(board2.get(Seq(1)).unwrap().awaiting_acceptance);
+        let followup = NewEvent::new(
+            CommitteeId::new("refund-v2").unwrap(),
+            Kind::Note,
+            addr("senator::alice"),
+            "please also update the changelog",
+        )
+        .in_thread(Seq(1))
+        .into_event(Seq(4), Utc::now());
+        board2.observe(&followup);
+        let reopened = board2.get(Seq(1)).unwrap();
+        assert!(!reopened.awaiting_acceptance);
+        assert!(reopened.reopened);
+        assert_eq!(reopened.waits(), Some(WaitsOn::Agents));
 
         // Legacy StatusPayload without W3 fields still deserializes cleanly.
         let legacy: StatusPayload =

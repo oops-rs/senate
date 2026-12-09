@@ -306,13 +306,14 @@ pub(super) fn todo(name: &str, args: &Value) -> Option<Event> {
     let entries = match name {
         "TodoWrite" => args["todos"].as_array()?,
         "update_plan" => args["plan"].as_array()?,
+        "update_steps" => args["steps"].as_array()?,
         _ => return None,
     };
     let items = entries
         .iter()
         .filter_map(|entry| {
             Some(TimelineTodo {
-                text: string(entry, &["content", "step", "text"])?,
+                text: string(entry, &["content", "step", "title", "text"])?,
                 status: string(entry, &["status"])?,
             })
         })

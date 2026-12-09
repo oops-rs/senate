@@ -422,7 +422,7 @@ struct ComposerTextView: NSViewRepresentable {
         scrollView.hasVerticalScroller = false
         scrollView.autohidesScrollers = true
 
-        let textView = ComposerNSTextView()
+        let textView = ComposerNSTextView.makeTextKit1()
         textView.delegate = context.coordinator
         textView.drawsBackground = false
         textView.isRichText = false
@@ -451,6 +451,10 @@ struct ComposerTextView: NSViewRepresentable {
             guard let textView, let coordinator else { return }
             coordinator.recomputeHeight(for: textView)
         }
+        textView.onMarkedTextChange = { [weak textView, weak coordinator = context.coordinator] in
+            guard let textView, let coordinator else { return }
+            coordinator.markedTextDidChange(in: textView)
+        }
         textView.registerForDraggedTypes([.fileURL, .tiff, .png])
 
         scrollView.documentView = textView
@@ -470,6 +474,9 @@ struct ComposerTextView: NSViewRepresentable {
         textView.onPasteImages = acceptsAttachments ? onPasteImages : nil
         textView.onDragHover = acceptsAttachments ? onDragHover : nil
         scrollView.hasVerticalScroller = height >= maximumHeight
+        if height < maximumHeight, scrollView.contentView.bounds.origin.y != 0 {
+            textView.scroll(.zero)
+        }
         textView.onNew = onNew
 
         let coordinator = context.coordinator
@@ -488,6 +495,8 @@ struct ComposerTextView: NSViewRepresentable {
             coordinator.isUpdatingFromSwiftUI = true
             textView.string = text
             coordinator.isUpdatingFromSwiftUI = false
+            coordinator.recomputeHeight(for: textView)
+        } else {
             coordinator.recomputeHeight(for: textView)
         }
         if coordinator.focusToken != focusToken {
@@ -582,9 +591,24 @@ struct ComposerTextView: NSViewRepresentable {
             }
         }
 
+        func markedTextDidChange(in textView: NSTextView) {
+            guard !isUpdatingFromSwiftUI else { return }
+            let marked = textView.hasMarkedText()
+            if parent.isComposing != marked {
+                DispatchQueue.main.async {
+                    self.parent.isComposing = marked
+                }
+            }
+            recomputeHeight(for: textView)
+        }
+
         func recomputeHeight(for textView: NSTextView) {
             if textView.string.isEmpty && !textView.hasMarkedText() {
                 let target = parent.minimumHeight
+                if let scrollView = textView.enclosingScrollView,
+                   scrollView.contentView.bounds.origin.y != 0 {
+                    textView.scroll(.zero)
+                }
                 if abs(parent.height - target) > 0.5 {
                     DispatchQueue.main.async {
                         self.parent.height = target
@@ -594,7 +618,8 @@ struct ComposerTextView: NSViewRepresentable {
             }
             guard let layoutManager = textView.layoutManager,
                   let textContainer = textView.textContainer else { return }
-            let availableWidth = textView.bounds.width - textView.textContainerInset.width * 2
+            let hostWidth = textView.enclosingScrollView?.contentSize.width ?? textView.bounds.width
+            let availableWidth = max(hostWidth, textView.bounds.width) - textView.textContainerInset.width * 2
             guard availableWidth > 1 else { return }
             if abs(textContainer.containerSize.width - availableWidth) > 0.5 {
                 textContainer.containerSize = NSSize(width: availableWidth, height: .greatestFiniteMagnitude)
@@ -603,6 +628,11 @@ struct ComposerTextView: NSViewRepresentable {
             let used = layoutManager.usedRect(for: textContainer).height
             let inset = textView.textContainerInset.height * 2
             let target = min(parent.maximumHeight, max(parent.minimumHeight, ceil(used + inset)))
+            if target < parent.maximumHeight,
+               let scrollView = textView.enclosingScrollView,
+               scrollView.contentView.bounds.origin.y != 0 {
+                textView.scroll(.zero)
+            }
             if abs(parent.height - target) > 0.5 {
                 DispatchQueue.main.async {
                     self.parent.height = target
@@ -613,6 +643,18 @@ struct ComposerTextView: NSViewRepresentable {
 }
 
 final class ComposerNSTextView: NSTextView {
+    /// Builds a TextKit 1 text view upfront so measuring `layoutManager.usedRect`
+    /// never forces a mid-lifecycle TextKit 2 -> TextKit 1 fallback while typing.
+    static func makeTextKit1() -> ComposerNSTextView {
+        let storage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        storage.addLayoutManager(layoutManager)
+        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        layoutManager.addTextContainer(container)
+        return ComposerNSTextView(frame: .zero, textContainer: container)
+    }
+
     var hadMarkedTextAtKeyDown = false
     var autofocus = false
     var onNew: (() -> Void)?
@@ -664,7 +706,18 @@ final class ComposerNSTextView: NSTextView {
     var onPasteImages: (([NSImage]) -> Void)?
     var onDragHover: ((Bool) -> Void)?
     var onWidthChange: (() -> Void)?
+    var onMarkedTextChange: (() -> Void)?
     private var lastMeasuredWidth: CGFloat = 0
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onMarkedTextChange?()
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onMarkedTextChange?()
+    }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)

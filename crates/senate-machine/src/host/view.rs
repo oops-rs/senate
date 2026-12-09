@@ -3968,7 +3968,8 @@ mod tests {
             "expected timeline content to reflow past 100 cols, got {longest_body_line}"
         );
 
-        // Activity changes only the header once the body has content.
+        // Toggling working updates only the header and the reserved bottom
+        // status row — the body rows above it never shift or flicker.
         let idle = v.compose(24, 160);
         timeline_state(&v.tiles[0].timeline).apply_update(TimelineUpdate {
             items: Vec::new(),
@@ -3977,7 +3978,27 @@ mod tests {
         });
         let working = v.compose(24, 160);
         assert!(working.next_header_tick.is_some());
-        assert_eq!(idle.regions[1..], working.regions[1..]);
+        let without_status = |regions: &[((u16, u16), String)]| {
+            regions
+                .iter()
+                .filter(|((row, col), _)| !(*row == 22 && *col == 0))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            without_status(&idle.regions[1..]),
+            without_status(&working.regions[1..])
+        );
+        let status_line = working
+            .regions
+            .iter()
+            .find(|((row, col), _)| *row == 22 && *col == 0)
+            .map(|(_, s)| s.as_str())
+            .unwrap_or("");
+        assert!(
+            status_line.contains("Working…"),
+            "expected reserved bottom status row to show working indicator, got {status_line:?}"
+        );
 
         // Press `t` to switch to raw PTY mirror.
         let mut key_t = b"t".to_vec();

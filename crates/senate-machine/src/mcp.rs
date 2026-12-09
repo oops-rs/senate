@@ -708,7 +708,8 @@ pub struct StatusParams {
     /// Next handoff/verification owner (`senator::<name>` or handle).
     #[serde(default)]
     pub next_owner: Option<String>,
-    /// True while delivered work awaits explicit acceptance/archive.
+    /// Only set true when delivered work explicitly requires the requester's
+    /// sign-off/acceptance before closing; leave false for routine answers.
     #[serde(default)]
     pub awaiting_acceptance: bool,
     /// Take back your own escalation to a person, going back to `state`.

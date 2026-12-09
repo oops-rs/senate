@@ -30,7 +30,10 @@ use super::emulation::{Colors, Scheme};
 use super::keyboard;
 #[cfg(unix)]
 use super::paste::Pastes;
-use super::{ATTACHED, ATTACHED_NATIVE, ATTACHED_PLAIN, BUSY, COLORS, IO_CHUNK, KEYS, RESIZE};
+use super::{
+    ATTACHED, ATTACHED_NATIVE, ATTACHED_PLAIN, ATTACHED_SHARED, BUSY, COLORS, FOCUS, IO_CHUNK,
+    KEYS, RESIZE,
+};
 use crate::paths::Paths;
 use serde_json::{Value, json};
 
@@ -624,6 +627,7 @@ where
             anyhow::Error::new(error).context(Failure(reason))
         })?;
     let name = match reply {
+        ATTACHED_SHARED => "ATTACHED_SHARED",
         ATTACHED_NATIVE => "ATTACHED_NATIVE",
         ATTACHED => "ATTACHED",
         ATTACHED_PLAIN => "ATTACHED_PLAIN",
@@ -634,10 +638,11 @@ where
         "reply",
         json!({"reply": name, "elapsed_ms": started.elapsed().as_millis()}),
     );
-    let (takes_colors, native) = match reply {
-        ATTACHED_NATIVE => (true, true),
-        ATTACHED => (true, false),
-        ATTACHED_PLAIN => (false, false),
+    let (takes_colors, native, focus_handoff) = match reply {
+        ATTACHED_SHARED => (true, true, true),
+        ATTACHED_NATIVE => (true, true, false),
+        ATTACHED => (true, false, false),
+        ATTACHED_PLAIN => (false, false, false),
         BUSY => return Err(Busy.into()),
         _ => return Err(Failure("unexpected_startup_reply").into()),
     };
@@ -698,7 +703,16 @@ where
         }
         let mut input = [0u8; IO_CHUNK];
         let mut pastes = Pastes::default();
-        let (bytes, detaching) = pastes.feed(&typed, drops.as_deref()).await;
+        let mut focus = FocusFilter::default();
+        let (typed_clean, focus_events) = if focus_handoff {
+            focus.feed(&typed)
+        } else {
+            (typed, Vec::new())
+        };
+        for focused in focus_events {
+            send_focus(&mut keys, focused).await?;
+        }
+        let (bytes, detaching) = pastes.feed(&typed_clean, drops.as_deref()).await;
         send_keys(&mut keys, &bytes).await?;
         if detaching {
             return Ok("detach_key");
@@ -706,8 +720,18 @@ where
         loop {
             let n = tokio::select! {
                 n = terminal.read(&mut input) => n?,
-                _ = tokio::time::sleep(Duration::from_millis(35)), if pastes.waiting_for_key() => {
-                    send_keys(&mut keys, &pastes.flush_key()).await?;
+                _ = tokio::time::sleep(Duration::from_millis(35)), if pastes.waiting_for_key() || focus.has_pending() => {
+                    if focus.has_pending() {
+                        let flushed = focus.flush();
+                        let (bytes, detaching) = pastes.feed(&flushed, drops.as_deref()).await;
+                        send_keys(&mut keys, &bytes).await?;
+                        if detaching {
+                            return Ok("detach_key");
+                        }
+                    }
+                    if pastes.waiting_for_key() {
+                        send_keys(&mut keys, &pastes.flush_key()).await?;
+                    }
                     continue;
                 }
                 () = terminal.resized() => {
@@ -718,7 +742,19 @@ where
             if n == 0 {
                 return Ok("tty_closed");
             }
-            let (bytes, detaching) = pastes.feed(&input[..n], drops.as_deref()).await;
+            let raw = if focus_handoff {
+                let (clean, events) = focus.feed(&input[..n]);
+                for focused in events {
+                    send_focus(&mut keys, focused).await?;
+                    if focused {
+                        terminal.size(&mut keys).await?;
+                    }
+                }
+                clean
+            } else {
+                input[..n].to_vec()
+            };
+            let (bytes, detaching) = pastes.feed(&raw, drops.as_deref()).await;
             send_keys(&mut keys, &bytes).await?;
             if detaching {
                 return Ok("detach_key");
@@ -813,6 +849,53 @@ fn reset_display(native: bool, probe: &TerminalProbe) -> Vec<u8> {
     }
     reset.extend_from_slice(keyboard::RESET_MODIFY_OTHER_KEYS);
     reset
+}
+
+async fn send_focus<W: AsyncWrite + Unpin>(keys: &mut W, focused: bool) -> anyhow::Result<()> {
+    keys.write_all(&[FOCUS, u8::from(focused)]).await?;
+    Ok(())
+}
+
+/// Strips DECSET 1004 focus reports (`CSI I` = focus-in, `CSI O` = focus-out)
+/// from terminal input, preserving partial prefixes across reads.
+#[derive(Default)]
+struct FocusFilter {
+    pending: Vec<u8>,
+}
+
+impl FocusFilter {
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn flush(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> (Vec<u8>, Vec<bool>) {
+        let mut data = std::mem::take(&mut self.pending);
+        data.extend_from_slice(chunk);
+        let mut out = Vec::with_capacity(data.len());
+        let mut events = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] == 0x1b {
+                let rem = &data[i..];
+                if rem.len() == 1 || (rem.len() == 2 && rem[1] == b'[') {
+                    self.pending.extend_from_slice(rem);
+                    break;
+                }
+                if rem.len() >= 3 && rem[1] == b'[' && (rem[2] == b'I' || rem[2] == b'O') {
+                    events.push(rem[2] == b'I');
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(data[i]);
+            i += 1;
+        }
+        (out, events)
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1010,5 +1093,26 @@ mod tests {
             host_close_action(Duration::from_secs(5), false, true),
             HostCloseAction::Fail
         );
+    }
+
+    #[test]
+    fn focus_filter_extracts_inline_and_split_csi_focus_reports() {
+        let mut f = FocusFilter::default();
+        assert_eq!(
+            f.feed(b"a\x1b[Ob\x1b[Ic"),
+            (b"abc".to_vec(), vec![false, true])
+        );
+        assert!(!f.has_pending());
+
+        // Split across reads: ESC then [O
+        assert_eq!(f.feed(b"hi\x1b"), (b"hi".to_vec(), vec![]));
+        assert!(f.has_pending());
+        assert_eq!(f.feed(b"[O!"), (b"!".to_vec(), vec![false]));
+        assert!(!f.has_pending());
+
+        // Lone ESC flushes cleanly without losing the key.
+        assert_eq!(f.feed(b"\x1b"), (vec![], vec![]));
+        assert_eq!(f.flush(), b"\x1b".to_vec());
+        assert!(!f.has_pending());
     }
 }

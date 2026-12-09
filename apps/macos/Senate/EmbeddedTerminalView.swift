@@ -108,6 +108,44 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
     private(set) var viewGeneration = 0
     @ObservationIgnored private var terminalView: LocalProcessTerminalView?
     @ObservationIgnored private var activeLabel: String?
+    @ObservationIgnored private var paneActive = false
+    @ObservationIgnored nonisolated(unsafe) private var focusObservers: [NSObjectProtocol] = []
+
+    deinit {
+        for observer in focusObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func installFocusObservers() {
+        guard focusObservers.isEmpty else { return }
+        let names: [NSNotification.Name] = [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didResignActiveNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+        ]
+        focusObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncTerminalFocus()
+                }
+            }
+        }
+    }
+
+    private func removeFocusObservers() {
+        for observer in focusObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        focusObservers.removeAll()
+    }
+
+    private func syncTerminalFocus() {
+        guard let view = terminalView, state == .running else { return }
+        let focused = paneActive && NSApp.isActive && (view.window?.isKeyWindow ?? false)
+        view.getTerminal().setTerminalFocus(focused)
+    }
 
     func makeOrReuseTerminalView() -> LocalProcessTerminalView {
         if let terminalView { return terminalView }
@@ -122,6 +160,7 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
         view.allowMouseReporting = true
         view.processDelegate = self
         terminalView = view
+        installFocusObservers()
         return view
     }
 
@@ -165,19 +204,25 @@ final class EmbeddedTerminalController: NSObject, LocalProcessTerminalViewDelega
     }
 
     func setFocused(_ focused: Bool) {
-        guard let view = terminalView, let window = view.window else { return }
-        if focused {
-            if window.firstResponder !== view {
-                window.makeFirstResponder(view)
+        paneActive = focused
+        guard let view = terminalView else { return }
+        if let window = view.window {
+            if focused {
+                if window.firstResponder !== view {
+                    window.makeFirstResponder(view)
+                }
+            } else if window.firstResponder === view {
+                window.makeFirstResponder(nil)
             }
-        } else if window.firstResponder === view {
-            window.makeFirstResponder(nil)
         }
+        syncTerminalFocus()
     }
 
     func terminate() {
         let wasRunning = state == .running
+        paneActive = false
         activeLabel = nil
+        removeFocusObservers()
         let view = terminalView
         view?.processDelegate = nil
         terminalView = nil
@@ -285,6 +330,17 @@ private struct EmbeddedTerminalRepresentable: NSViewRepresentable {
             context.coordinator.wasActive = isActive
             Task { @MainActor in
                 controller.setFocused(isActive)
+            }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: LocalProcessTerminalView, coordinator: Coordinator) {
+        if coordinator.wasActive {
+            coordinator.wasActive = false
+            Task { @MainActor in
+                // Release the host write lock when the terminal pane is hidden
+                // (e.g. switching back to Chat mode) while keeping the PTY alive.
+                nsView.getTerminal().setTerminalFocus(false)
             }
         }
     }

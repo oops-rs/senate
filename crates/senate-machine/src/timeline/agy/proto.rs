@@ -302,6 +302,9 @@ fn tool(idx: i64, status: i64, meta: &Fields<'_>, step: &Fields<'_>) -> Result<K
     }
 
     let path = || parse::string(&args, &["Path"]).unwrap_or_default();
+    if let Some(super::super::Event::Item(kind)) = parse::todo(name, &args) {
+        return Ok(kind);
+    }
     let detail = match name {
         "run_command" => {
             // GenericStepResult.payload (6) is Any. Its type_url (1) guards

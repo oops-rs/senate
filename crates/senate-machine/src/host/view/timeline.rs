@@ -400,7 +400,16 @@ pub(super) fn paint_timeline(
     if area.rows == 0 || area.cols == 0 {
         return;
     }
-    let viewport = usize::from(area.rows);
+    // Reserve the bottom row for the live working indicator (when at least 2
+    // rows are available) so toggling working state never shifts or flickers
+    // the conversation lines above it.
+    let has_status_slot = area.rows >= 2;
+    let content_rows = if has_status_slot {
+        area.rows - 1
+    } else {
+        area.rows
+    };
+    let viewport = usize::from(content_rows);
     timeline.last_viewport_rows = viewport;
     let scroll = timeline.scroll_from_bottom;
     let lines = timeline.lines(area.cols, dim, locale, widths);
@@ -411,12 +420,27 @@ pub(super) fn paint_timeline(
     let start = end.saturating_sub(viewport);
 
     let reset = if dim { "\x1b[0;2m" } else { "\x1b[0m" };
-    for row in 0..area.rows {
+    for row in 0..content_rows {
         let out = frame.region(area.row + row, area.col);
         out.push_str(reset);
         erase(out, area.cols);
         if let Some(line) = lines.get(start + usize::from(row)) {
             out.push_str(line);
+        }
+        out.push_str("\x1b[0m");
+    }
+    if has_status_slot {
+        let out = frame.region(area.row + content_rows, area.col);
+        out.push_str(reset);
+        erase(out, area.cols);
+        if timeline.working {
+            let label = locale.pick("  ● 工作中…", "  ● Working…");
+            let style = if dim { "\x1b[0;2m" } else { "\x1b[0;36m" };
+            out.push_str(&clip_ansi(
+                &format!("{style}{label}\x1b[0m"),
+                usize::from(area.cols),
+                widths,
+            ));
         }
         out.push_str("\x1b[0m");
     }
