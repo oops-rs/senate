@@ -14,6 +14,9 @@ struct QuickJumpItem: Identifiable, Equatable {
     let place: CoreStore.Place
     /// The committee to unfold in the sidebar when it opens (a session's).
     var committee: String?
+    /// Runtime & status for session rows so they show the real `SessionMark`.
+    var runtime: String?
+    var sessionStatus: SessionStatus?
 }
 
 /// Quick Jump's list and its fuzzy filter.
@@ -42,9 +45,10 @@ enum QuickJump {
         out += sessions.map { s in
             QuickJumpItem(
                 id: "session:\(s.sessionId)", kind: .session, title: s.shortDisplayName,
-                subtitle: [s.committee, s.runtime, s.statusLabel].compactMap { $0 }.joined(separator: " · "),
+                subtitle: [s.committee, s.runtime, s.statusLabel].compactMap { $0 }.joined(separator: " › "),
                 symbol: s.hosted != nil ? "apple.terminal" : "text.bubble",
-                place: .session(s.sessionId), committee: s.committee ?? ""
+                place: .session(s.sessionId), committee: s.committee ?? "",
+                runtime: s.runtime, sessionStatus: s.status
             )
         }
         var committees: [String] = []
@@ -65,7 +69,7 @@ enum QuickJump {
         for (key, title, committee, state) in waiting + listed where seen.insert(key).inserted {
             out.append(QuickJumpItem(
                 id: "thread:\(key)", kind: .thread, title: Mentions.shared.plain(title, committee: committee),
-                subtitle: [committee, state].filter { !$0.isEmpty }.joined(separator: " · "),
+                subtitle: [committee, state].filter { !$0.isEmpty }.joined(separator: " › "),
                 symbol: "bubble.left.and.bubble.right", place: .thread(key)
             ))
         }
@@ -119,7 +123,7 @@ enum QuickJump {
             if ti == previous + 1 { points += 5 }
             if ti == 0 {
                 points += 8
-            } else if " :-_/.·[@".contains(t[ti - 1]) {
+            } else if " :-_/.·[@›".contains(t[ti - 1]) {
                 points += 6
             }
             score += points
@@ -130,15 +134,46 @@ enum QuickJump {
         // A shorter text matched as well is the closer one.
         return score * 100 - min(t.count, 99)
     }
+
+    /// Character offsets in `text` matched by `query`, for bolding hits like
+    /// Xcode's Open Quickly.
+    nonisolated static func matchedOffsets(_ query: String, in text: String) -> Set<Int> {
+        let q = Array(query.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil))
+            .filter { !$0.isWhitespace }
+        guard !q.isEmpty else { return [] }
+        let chars = Array(text)
+        var hits = Set<Int>()
+        var qi = 0
+        for (i, ch) in chars.enumerated() where qi < q.count {
+            let folded = String(ch).folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            if folded.first == q[qi] {
+                hits.insert(i)
+                qi += 1
+            }
+        }
+        return qi == q.count ? hits : []
+    }
 }
 
-/// The Quick Jump palette (⌘K): type to filter Secretary, committees,
-/// sessions and threads; ↑ ↓ move, Return opens, Escape closes.
+/// The Quick Jump palette (⌘K), modeled on Xcode's Open Quickly:
+/// Liquid Glass floating panel, two-line rows with matched-character
+/// highlighting, native keyboard navigation (↑ ↓ Return Esc).
 struct QuickJumpView: View {
+    private enum Row: Identifiable, Equatable {
+        case item(QuickJumpItem)
+        case ask(String)
+
+        var id: String {
+            switch self {
+            case let .item(item): item.id
+            case .ask: "__ask_secretary__"
+            }
+        }
+    }
+
     let store: CoreStore
     @State private var query = ""
-    @State private var selected = 0
-    @State private var monitor: Any?
+    @State private var selectedID: String?
     @FocusState private var focused: Bool
 
     private var askText: String? {
@@ -148,168 +183,241 @@ struct QuickJumpView: View {
 
     private var canAsk: Bool { store.state.online }
 
+    private func rows() -> [Row] {
+        let filtered = QuickJump.filter(QuickJump.items(store), query: query)
+        var out = filtered.map(Row.item)
+        if let askText, canAsk {
+            out.append(.ask(askText))
+        }
+        return out
+    }
+
     var body: some View {
-        let items = QuickJump.items(store)
-        let results = QuickJump.filter(items, query: query)
+        let currentRows = rows()
+        let activeID = resolvedSelectedID(in: currentRows)
+
         VStack(spacing: 0) {
-            HStack(spacing: Theme.Space.s) {
+            HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 16))
-                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 TextField(L("quickjump.placeholder"), text: $query)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 17))
+                    .font(.system(size: 19))
                     .focused($focused)
-                    .onSubmit { choose(results) }
+                    .onSubmit { choose(activeID, in: currentRows) }
                     .accessibilityIdentifier("quick-jump-field")
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        focused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("inbox.filter.clear"))
+                }
             }
-            .padding(.horizontal, Theme.Space.l)
-            .frame(height: 48)
+            .padding(.horizontal, 18)
+            .frame(height: 54)
+
             Divider()
-            if results.isEmpty && askText == nil {
+
+            if currentRows.isEmpty {
                 Text(verbatim: L("quickjump.empty"))
                     .font(Theme.Fonts.row)
-                    .foregroundStyle(Theme.onSurfaceVariant)
-                    .frame(maxWidth: .infinity, minHeight: 80)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 84)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 1) {
-                            ForEach(Array(results.enumerated()), id: \.element.id) { i, item in
-                                QuickJumpRow(item: item, selected: i == selected)
-                                    .id(i)
+                        LazyVStack(spacing: 2) {
+                            ForEach(currentRows) { row in
+                                let isSelected = row.id == activeID
+                                rowView(row, selected: isSelected)
+                                    .id(row.id)
                                     .contentShape(Rectangle())
-                                    .onTapGesture { open(item) }
-                                    .onHover { if $0 { selected = i } }
-                            }
-                            if let askText {
-                                Button { ask(askText) } label: {
-                                    QuickJumpRow(
-                                        title: L("quickjump.ask_secretary", askText),
-                                        subtitle: "", symbol: "sparkle", selected: results.count == selected
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(!canAsk)
-                                .id(results.count)
-                                .onHover { if $0 && canAsk { selected = results.count } }
-                                .accessibilityIdentifier("quick-jump-ask-secretary")
+                                    .onTapGesture { activate(row) }
+                                    .onHover { if $0 { selectedID = row.id } }
                             }
                         }
-                        .padding(Theme.Space.xs)
+                        .padding(8)
                     }
-                    .frame(maxHeight: 340)
-                    .onChange(of: selected) { _, i in proxy.scrollTo(i) }
+                    .frame(maxHeight: 380)
+                    .onChange(of: activeID) { _, id in
+                        if let id { proxy.scrollTo(id) }
+                    }
                 }
             }
-            Divider()
-            Text(verbatim: L("quickjump.hint"))
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(Theme.onSurfaceVariant)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Theme.Space.l)
-                .frame(height: 28)
         }
-        .frame(width: 580)
+        .frame(width: 620)
         .fixedSize(horizontal: false, vertical: true)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 28, y: 12)
-        .onChange(of: query) { selected = 0 }
+        .onChange(of: query) {
+            selectedID = rows().first?.id
+        }
+        .onKeyPress(.upArrow) {
+            move(-1, in: rows())
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            move(1, in: rows())
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            store.quickJumpShown = false
+            return .handled
+        }
         .onAppear {
             focused = true
-            // ↑ ↓ and Escape before the text field takes them (its editor
-            // would move the caret instead).
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                let code = event.keyCode
-                return MainActor.assumeIsolated { key(code) } ? nil : event
-            }
-        }
-        .onDisappear {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
+            selectedID = rows().first?.id
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("quickjump.title"))
         .accessibilityAddTraits(.isModal)
     }
 
-    /// Handled: ↑, ↓ and Escape (Return is the field's submit).
-    private func key(_ code: UInt16) -> Bool {
-        let count = QuickJump.filter(QuickJump.items(store), query: query).count + (askText != nil && canAsk ? 1 : 0)
-        switch code {
-        case 126: // ↑
-            if count > 0 { selected = (selected - 1 + count) % count }
-            return true
-        case 125: // ↓
-            if count > 0 { selected = (selected + 1) % count }
-            return true
-        case 53: // Escape
+    @ViewBuilder
+    private func rowView(_ row: Row, selected: Bool) -> some View {
+        switch row {
+        case let .item(item):
+            QuickJumpRow(item: item, query: query, selected: selected)
+        case let .ask(text):
+            QuickJumpAskRow(text: text, selected: selected)
+                .accessibilityIdentifier("quick-jump-ask-secretary")
+        }
+    }
+
+    private func resolvedSelectedID(in rows: [Row]) -> String? {
+        if let selectedID, rows.contains(where: { $0.id == selectedID }) {
+            return selectedID
+        }
+        return rows.first?.id
+    }
+
+    private func move(_ delta: Int, in rows: [Row]) {
+        guard !rows.isEmpty else { return }
+        let current = resolvedSelectedID(in: rows)
+            .flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
+        let next = (current + delta + rows.count) % rows.count
+        selectedID = rows[next].id
+    }
+
+    private func choose(_ id: String?, in rows: [Row]) {
+        guard let id, let row = rows.first(where: { $0.id == id }) else { return }
+        activate(row)
+    }
+
+    private func activate(_ row: Row) {
+        switch row {
+        case let .item(item):
             store.quickJumpShown = false
-            return true
-        default:
-            return false
+            if let committee = item.committee { store.folded.remove(committee) }
+            store.select(item.place)
+        case let .ask(text):
+            store.summonSecretary(text: text)
         }
-    }
-
-    private func choose(_ results: [QuickJumpItem]) {
-        if selected == results.count, let askText, canAsk {
-            ask(askText)
-            return
-        }
-        guard results.indices.contains(selected) else { return }
-        open(results[selected])
-    }
-
-    private func ask(_ text: String) {
-        // Into the bottom editor, to send when ready.
-        store.summonSecretary(text: text)
-    }
-
-    private func open(_ item: QuickJumpItem) {
-        store.quickJumpShown = false
-        if let committee = item.committee { store.folded.remove(committee) }
-        store.select(item.place)
     }
 }
 
+/// Xcode Open Quickly–style two-line row: crisp leading icon, matched-character
+/// bolded title on line 1, quiet breadcrumb subtitle on line 2.
 private struct QuickJumpRow: View {
-    let title: String
-    let subtitle: String
-    let symbol: String
+    let item: QuickJumpItem
+    let query: String
     let selected: Bool
 
-    init(title: String, subtitle: String, symbol: String, selected: Bool) {
-        self.title = title
-        self.subtitle = subtitle
-        self.symbol = symbol
-        self.selected = selected
-    }
-
-    init(item: QuickJumpItem, selected: Bool) {
-        self.init(title: item.title, subtitle: item.subtitle, symbol: item.symbol, selected: selected)
-    }
-
     var body: some View {
-        HStack(spacing: Theme.Space.s) {
-            Image(systemName: symbol)
-                .font(.system(size: 13))
-                .foregroundStyle(selected ? Theme.onPrimary : Theme.onSurfaceVariant)
-                .frame(width: 20)
+        HStack(spacing: 12) {
+            leadingIcon
+                .frame(width: 26, height: 26)
                 .accessibilityHidden(true)
-            Text(verbatim: title)
-                .font(Theme.Fonts.row.weight(.medium))
-                .foregroundStyle(selected ? Theme.onPrimary : Theme.onSurface)
-                .lineLimit(1)
-            Text(verbatim: subtitle)
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(selected ? Theme.onPrimary.opacity(0.8) : Theme.onSurfaceVariant)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(highlightedTitle)
+                    .font(.system(size: 14))
+                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .lineLimit(1)
+                if !item.subtitle.isEmpty {
+                    Text(verbatim: item.subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(selected ? Color.white.opacity(0.82) : Color.secondary)
+                        .lineLimit(1)
+                }
+            }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, Theme.Space.s)
-        .frame(height: 30)
-        .background(selected ? Theme.primary : .clear, in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            selected ? Color.accentColor : .clear,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    @ViewBuilder private var leadingIcon: some View {
+        if let runtime = item.runtime, let status = item.sessionStatus {
+            SessionMark(runtime: runtime, status: status, size: 22)
+                .environment(\.backgroundProminence, selected ? .increased : .standard)
+        } else {
+            Image(systemName: item.symbol)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(selected ? Color.white : Color.secondary)
+        }
+    }
+
+    private var highlightedTitle: AttributedString {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        let hits = QuickJump.matchedOffsets(trimmed, in: item.title)
+        guard !hits.isEmpty else {
+            var attr = AttributedString(item.title)
+            attr.font = .system(size: 14, weight: .medium)
+            return attr
+        }
+        var out = AttributedString()
+        for (i, ch) in item.title.enumerated() {
+            var piece = AttributedString(String(ch))
+            piece.font = .system(size: 14, weight: hits.contains(i) ? .bold : .regular)
+            out.append(piece)
+        }
+        return out
+    }
+}
+
+private struct QuickJumpAskRow: View {
+    let text: String
+    let selected: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(selected ? Color.white : Color.accentColor)
+                .frame(width: 26, height: 26)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: L("quickjump.ask_secretary", text))
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .lineLimit(1)
+                Text(verbatim: L("sidebar.secretary"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(selected ? Color.white.opacity(0.82) : Color.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            selected ? Color.accentColor : .clear,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
