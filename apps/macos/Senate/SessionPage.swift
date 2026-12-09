@@ -283,7 +283,10 @@ private struct SessionPageContent: View {
     /// The conversation and what waits in it; the window's bottom editor
     /// says things to the session.
     private var conversation: some View {
-        VStack(spacing: 0) {
+        let liveWork = store.timeline?.sessionId == session.sessionId && store.timeline?.working == true
+        let isWorking = session.status == .working
+            || (liveWork && (session.status == .idle || session.status == .unread))
+        return VStack(spacing: 0) {
             SessionConversation(
                 store: store,
                 session: session,
@@ -299,6 +302,25 @@ private struct SessionPageContent: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             }
+            // Reserved fixed-height status slot right above the composer so
+            // users see working state without looking up to the title bar,
+            // and the timeline never shifts or flickers when turns start/end.
+            HStack(spacing: 6) {
+                if isWorking {
+                    WorkingRing()
+                        .frame(width: 12, height: 12)
+                    WorkingVerbText(seed: session.sessionId)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.onSurfaceVariant)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(height: 28)
+            .frame(maxWidth: UnifiedBottomBar.maxWidth)
+            .padding(.horizontal, UnifiedBottomBar.margin(width: contentWidth) + 6)
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .combine)
+            .accessibilityHidden(!isWorking)
             if let hosted = session.hosted, hosted.promptSince != nil {
                 // Edge to edge and curve for curve with the input card below.
                 PromptBlock(store: store, session: hosted, tinted: true)

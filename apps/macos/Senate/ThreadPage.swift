@@ -447,6 +447,10 @@ struct ComposerTextView: NSViewRepresentable {
         textView.onPasteFiles = acceptsAttachments ? onPasteFiles : nil
         textView.onPasteImages = acceptsAttachments ? onPasteImages : nil
         textView.onDragHover = acceptsAttachments ? onDragHover : nil
+        textView.onWidthChange = { [weak textView, weak coordinator = context.coordinator] in
+            guard let textView, let coordinator else { return }
+            coordinator.recomputeHeight(for: textView)
+        }
         textView.registerForDraggedTypes([.fileURL, .tiff, .png])
 
         scrollView.documentView = textView
@@ -579,8 +583,22 @@ struct ComposerTextView: NSViewRepresentable {
         }
 
         func recomputeHeight(for textView: NSTextView) {
+            if textView.string.isEmpty && !textView.hasMarkedText() {
+                let target = parent.minimumHeight
+                if abs(parent.height - target) > 0.5 {
+                    DispatchQueue.main.async {
+                        self.parent.height = target
+                    }
+                }
+                return
+            }
             guard let layoutManager = textView.layoutManager,
                   let textContainer = textView.textContainer else { return }
+            let availableWidth = textView.bounds.width - textView.textContainerInset.width * 2
+            guard availableWidth > 1 else { return }
+            if abs(textContainer.containerSize.width - availableWidth) > 0.5 {
+                textContainer.containerSize = NSSize(width: availableWidth, height: .greatestFiniteMagnitude)
+            }
             layoutManager.ensureLayout(for: textContainer)
             let used = layoutManager.usedRect(for: textContainer).height
             let inset = textView.textContainerInset.height * 2
@@ -645,6 +663,16 @@ final class ComposerNSTextView: NSTextView {
     }
     var onPasteImages: (([NSImage]) -> Void)?
     var onDragHover: ((Bool) -> Void)?
+    var onWidthChange: (() -> Void)?
+    private var lastMeasuredWidth: CGFloat = 0
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if abs(newSize.width - lastMeasuredWidth) > 1 {
+            lastMeasuredWidth = newSize.width
+            onWidthChange?()
+        }
+    }
 
     private func canAcceptDrop(_ sender: any NSDraggingInfo) -> Bool {
         guard onPasteFiles != nil || onPasteImages != nil else { return false }
