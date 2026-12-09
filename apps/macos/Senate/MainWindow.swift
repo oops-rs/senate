@@ -824,25 +824,23 @@ private struct SessionRow: View {
                 .opacity(resting ? 0.7 : 1)
                 .lineLimit(1)
                 .modifier(SidebarArrivalSweep(arrival: arrival))
-            if session.chair {
-                Image(systemName: "crown")
+            Spacer(minLength: Theme.Space.xs)
+            if session.hosted?.hostWarning != nil {
+                Image(systemName: "exclamationmark.triangle")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .help(L("committees.chair"))
+                    .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
             }
             if waits {
                 Image(systemName: "hand.raised.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
             }
-            if session.hosted?.hostWarning != nil {
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundStyle(backgroundProminence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(Theme.attention))
+            if session.chair {
+                Image(systemName: "crown")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .help(L("committees.chair"))
             }
-            Spacer(minLength: Theme.Space.xs)
-            Ago(date: session.lastActivity)
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(.secondary)
         }
         .help(tooltip)
         // One element, read as text as the sidebar's other rows are: its
