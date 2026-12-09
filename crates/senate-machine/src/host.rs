@@ -2860,6 +2860,18 @@ mod tests {
             ["--model=opus", "--effort=high"]
         );
         assert!(both.runtime_args(HostedRuntime::Codex).is_empty());
+        // The daemon folds an agy effort into its model variant before
+        // launch (`resolve_agy`): agy then gets the variant alone, since
+        // `--model=gemini-4-carbon-high --effort=max` makes it run its
+        // default model. With no model, the effort goes to agy's default.
+        assert_eq!(
+            choice(Some("gemini-4-carbon-high"), None).runtime_args(HostedRuntime::Agy),
+            ["--model=gemini-4-carbon-high"]
+        );
+        assert_eq!(
+            choice(None, Some("high")).runtime_args(HostedRuntime::Agy),
+            ["--effort=high"]
+        );
         // Neither set, or set blank: the runtime keeps its own default.
         for none in [choice(None, None), choice(Some("  "), Some(""))] {
             assert!(none.is_default());

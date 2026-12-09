@@ -1422,9 +1422,18 @@ impl Shared {
             // Until its first hook names it, a new agy's session is only
             // the runtime's prefix.
             HostedRuntime::Agy => {
-                if let Some(request) = &requested_model {
+                // A restored session's recorded model needs no lookup
+                // unless an effort is to be folded into it.
+                if let Some(name) = model.model.clone()
+                    && (requested_model.is_some() || model.effort.is_some())
+                {
                     let catalog = super::model_catalog::agy_models(&program, &cwd).await?;
-                    model.model = Some(super::model_catalog::resolve(request, catalog)?);
+                    let effort = model.effort.take();
+                    model.model = Some(super::model_catalog::resolve_agy(
+                        &name,
+                        effort.as_deref(),
+                        catalog,
+                    )?);
                 }
                 resume.unwrap_or_else(|| Runtime::Agy.session_key(""))
             }
