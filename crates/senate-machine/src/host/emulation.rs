@@ -19,10 +19,19 @@
 //! the terminator, `;` included; the host does not keep its text. The host
 //! consumes the report: the viewer's terminal never sees it.
 //!
-//! Until a program sends one, the `OSC 9 ; 4 ; <st> [; <pr>]` progress
-//! indicator (ConEmu, Windows Terminal, Ghostty) is taken as a hint:
-//! `1`/`3` working, `2` error, `0` withdrawn. It still reaches the viewer's
-//! terminal, which may draw it.
+//! Until a program sends one, two other sequences are taken as hints, and
+//! still reach the viewer's terminal, which may draw them:
+//!
+//! - the `OSC 9 ; 4 ; <st> [; <pr>]` progress indicator (ConEmu, Windows
+//!   Terminal, Ghostty): `1`/`3` working, `2` error, `0` withdrawn;
+//! - shell integration marks, `OSC 133 ; C` (a command runs) and
+//!   `OSC 133 ; D [; <exit>]` (it ended: done, or error when nonzero).
+//!
+//! # The clipboard
+//!
+//! A TUI may set the clipboard (`OSC 52 ; <sel> ; <base64>`), but it may
+//! not read it: `OSC 52 ; <sel> ; ?` never reaches the viewer's terminal,
+//! whose answer would type the person's clipboard into the session.
 
 use std::collections::BTreeSet;
 
@@ -42,13 +51,37 @@ pub(super) const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
 pub(super) const END_SYNC: &[u8] = b"\x1b[?2026l";
 /// Longest unfinished sequence kept between two chunks of output.
 const CARRY: usize = 32;
-/// `OSC 7501 ;`: a program's structured status report.
-const STATUS: &[u8] = b"7501;";
-/// `OSC 9 ; 4 ;`: a progress indicator.
-const PROGRESS: &[u8] = b"9;4;";
-/// The longest status or progress report read, terminator included; a
-/// longer one is passed on unread.
+/// The longest of the OSCs below read, terminator included; a longer one
+/// is passed on unread.
 const STATUS_MAX: usize = 512;
+
+/// The OSCs the host reads, besides colour questions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Osc {
+    /// `OSC 7501 ;`: a program's structured status report.
+    Status,
+    /// `OSC 9 ; 4 ;`: a progress indicator.
+    Progress,
+    /// `OSC 133 ;`: a shell integration mark.
+    Shell,
+    /// `OSC 52 ;`: the clipboard.
+    Clipboard,
+}
+
+const READ: [(&[u8], Osc); 4] = [
+    (b"7501;", Osc::Status),
+    (b"9;4;", Osc::Progress),
+    (b"133;", Osc::Shell),
+    (b"52;", Osc::Clipboard),
+];
+
+/// Which of [`READ`] `sequence` starts, and the length of its prefix.
+fn read_osc(sequence: &[u8]) -> Option<(Osc, usize)> {
+    let body = sequence.strip_prefix(b"\x1b]")?;
+    READ.iter()
+        .find(|(prefix, _)| body.starts_with(prefix))
+        .map(|(prefix, osc)| (*osc, prefix.len()))
+}
 /// Primary device attributes of a VT220 with ANSI colour, as common
 /// terminals report them. It claims nothing a viewer's terminal lacks.
 const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[?62;22c";
@@ -338,6 +371,21 @@ impl ProgramStatus {
         Some(Self { state, kind })
     }
 
+    /// The payload of `OSC 133`, after `133;`: only a command's start and
+    /// end say anything of the state.
+    fn shell(payload: &[u8]) -> Option<Self> {
+        let mut fields = payload.split(|b| *b == b';');
+        let state = match fields.next()? {
+            b"C" => Program::Working,
+            b"D" => match fields.next() {
+                None | Some(b"" | b"0") => Program::Done,
+                Some(_) => Program::Error,
+            },
+            _ => return None,
+        };
+        Some(Self { state, kind: None })
+    }
+
     /// The payload of `OSC 9;4`, after `9;4;`: `Some(None)` withdraws.
     fn progress(payload: &[u8]) -> Option<Option<Self>> {
         let state = payload.split(|b| *b == b';').next()?;
@@ -354,8 +402,7 @@ impl ProgramStatus {
 /// How long an unfinished sequence at the end of a chunk may be and still
 /// be kept for the next.
 fn carry_limit(sequence: &[u8]) -> usize {
-    let body = sequence.get(2..).unwrap_or_default();
-    if sequence.get(1) == Some(&b']') && (body.starts_with(STATUS) || body.starts_with(PROGRESS)) {
+    if read_osc(sequence).is_some() {
         STATUS_MAX + 2
     } else {
         CARRY
@@ -385,18 +432,11 @@ impl Emulation {
         self.program.take()
     }
 
-    /// `OSC 7501` or `OSC 9;4` at the start of `data`: `None` when it is
-    /// neither, `Some(None)` when it is unfinished.
-    fn program_status(&mut self, data: &[u8]) -> Option<Option<(usize, bool)>> {
-        let body = data.get(2..)?;
-        let (prefix, structured) = if body.starts_with(STATUS) {
-            (STATUS.len(), true)
-        } else if body.starts_with(PROGRESS) {
-            (PROGRESS.len(), false)
-        } else {
-            return None;
-        };
-        let body = &body[..body.len().min(STATUS_MAX)];
+    /// One of [`READ`] at the start of `data`: `None` when it is none of
+    /// them, `Some(None)` when it is unfinished.
+    fn read(&mut self, data: &[u8]) -> Option<Option<(usize, bool)>> {
+        let (osc, prefix) = read_osc(data)?;
+        let body = &data[2..data.len().min(2 + STATUS_MAX)];
         let unfinished = || (body.len() < STATUS_MAX).then_some(None);
         let Some(len) = body.iter().position(|b| matches!(b, 0x07 | 0x1b)) else {
             return Some(unfinished().unwrap_or(Some((2, false))));
@@ -410,15 +450,23 @@ impl Emulation {
         };
         let payload = &body[prefix..len];
         let length = 2 + len + terminator;
-        if structured {
-            self.structured = true;
-            if let Some(status) = ProgramStatus::parse(payload) {
-                self.program = Some(Some(status));
+        let hint = match osc {
+            Osc::Status => {
+                self.structured = true;
+                if let Some(status) = ProgramStatus::parse(payload) {
+                    self.program = Some(Some(status));
+                }
+                return Some(Some((length, true)));
             }
-            return Some(Some((length, true)));
-        }
+            Osc::Clipboard => {
+                let read = payload.split(|b| *b == b';').nth(1) == Some(b"?");
+                return Some(Some((length, read)));
+            }
+            Osc::Progress => ProgramStatus::progress(payload),
+            Osc::Shell => ProgramStatus::shell(payload).map(Some),
+        };
         if !self.structured
-            && let Some(status) = ProgramStatus::progress(payload)
+            && let Some(status) = hint
         {
             self.program = Some(status);
         }
@@ -584,7 +632,7 @@ impl Emulation {
                 Some((end + 1, false))
             }
             b']' => {
-                if let Some(found) = self.program_status(data) {
+                if let Some(found) = self.read(data) {
                     return found;
                 }
                 // Of the rest, only `OSC 10 ; ?` and `OSC 11 ; ?` matter, so look
@@ -1222,5 +1270,44 @@ mod tests {
         let (_, display) = tui.route(b"\x1b]9;4;1;40\x07");
         assert_eq!(display, b"\x1b]9;4;1;40\x07");
         assert_eq!(tui.take_program(), None, "the structured report wins");
+    }
+
+    #[test]
+    fn shell_integration_marks_are_hints_too() {
+        let mut tui = Emulation::new(Scheme::Light);
+        // Prompt and input marks say nothing; they still reach the viewer.
+        let (_, display) = tui.route(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(display, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(tui.take_program(), None);
+        tui.route(b"\x1b]133;C\x1b\\");
+        assert_eq!(tui.take_program(), status(Program::Working, None));
+        tui.route(b"\x1b]133;D;0\x07");
+        assert_eq!(tui.take_program(), status(Program::Done, None));
+        tui.route(b"\x1b]133;D\x07");
+        assert_eq!(tui.take_program(), status(Program::Done, None));
+        tui.route(b"\x1b]133;D;127;aid=1\x07");
+        assert_eq!(tui.take_program(), status(Program::Error, None));
+        tui.route(b"\x1b]7501;working\x07");
+        tui.take_program();
+        tui.route(b"\x1b]133;D;1\x07");
+        assert_eq!(tui.take_program(), None, "the structured report wins");
+    }
+
+    #[test]
+    fn a_tui_may_set_the_clipboard_but_never_read_it() {
+        let mut tui = Emulation::new(Scheme::Light);
+        for read in [
+            &b"\x1b]52;c;?\x07"[..],
+            b"\x1b]52;;?\x1b\\",
+            b"\x1b]52;p;?\x07",
+        ] {
+            let (answer, display) = tui.route(read);
+            assert!(answer.is_empty() && display.is_empty(), "{read:?}");
+        }
+        // Split across reads, too.
+        assert!(tui.route(b"x\x1b]52;c").1 == b"x");
+        assert!(tui.route(b";?\x07y").1 == b"y");
+        let write = b"\x1b]52;c;aGVsbG8=\x07";
+        assert_eq!(tui.route(write).1, write);
     }
 }

@@ -95,6 +95,7 @@ impl Evidence {
 }
 
 impl History {
+    #[allow(clippy::too_many_arguments)]
     pub fn project(
         self,
         now: i64,
