@@ -662,62 +662,20 @@ private struct CommitteeContext: View {
                     .foregroundStyle(Theme.onSurfaceVariant)
                     .padding(.horizontal, Theme.Space.xs)
             }
-            ForEach(members) { m in
-                let here = m.sessionId.flatMap { store.session($0) }
-                let current = if case let .session(id) = store.place { id == m.sessionId } else { false }
-                InspectorRowButton(selected: current) {
-                    if let here { store.place = .session(here.sessionId) }
-                } label: {
-                    MemberRow(
-                        member: m,
-                        chair: m.senatorId == roster?.chairId,
-                        secretary: here != nil && here?.sessionId == store.secretarySession?.sessionId,
-                        session: here
-                    )
+            ForEach(members) { member in
+                let session = member.sessionId.flatMap { store.session($0) }
+                let current = if case let .session(id) = store.place { id == session?.sessionId } else { false }
+                MemberRow(
+                    member: member,
+                    session: session,
+                    chair: member.senatorId == roster?.chairId,
+                    secretarySessionID: store.secretarySession?.sessionId,
+                    selected: current
+                ) { id in
+                    store.place = .session(id)
                 }
-                .disabled(here == nil)
-                .help("[senator::\(m.senatorId)]")
             }
         }
-    }
-}
-
-/// A member: their mark (their session's, here), name, roles and state.
-private struct MemberRow: View {
-    let member: RosterMember
-    let chair: Bool
-    let secretary: Bool
-    let session: SessionLine?
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if let session {
-                SessionMark(runtime: session.runtime, status: session.status)
-            } else {
-                StatusDot(online: member.active, size: 7)
-                    .frame(width: 20, height: 20)
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: Theme.Space.xs) {
-                    Text(verbatim: member.displayName)
-                        .font(Theme.Fonts.row.weight(.medium))
-                        .foregroundStyle(member.active ? Theme.agent : Theme.onSurfaceVariant)
-                        .lineLimit(1)
-                    if chair { Chip(text: L("committees.chair"), tone: .accent) }
-                    if secretary { Chip(text: L("inspector.role_secretary"), tone: .accent) }
-                }
-                let detail = [member.runtime, session?.statusLabel ?? member.statusTitle ?? member.sessionState]
-                    .compactMap { $0 }.joined(separator: " · ")
-                if !detail.isEmpty {
-                    Text(verbatim: detail)
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(Theme.onSurfaceVariant)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 

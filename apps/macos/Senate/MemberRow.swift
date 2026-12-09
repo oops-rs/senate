@@ -1,0 +1,114 @@
+import SwiftUI
+import SenateCore
+
+/// A committee member, with a session link when the session is on this Mac.
+struct MemberRow: View {
+    let member: RosterMember
+    let session: SessionLine?
+    let chair: Bool
+    let secretarySessionID: String?
+    var selected = false
+    let openSession: (String) -> Void
+    @State private var hovered = false
+
+    private var mention: String { "[senator::\(member.senatorId)]" }
+    private var presence: String { L(member.active ? "a11y.online" : "roster.inactive") }
+
+    private var metadata: String {
+        [session?.statusLabel ?? member.statusTitle ?? member.sessionState, session?.branch]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    var body: some View {
+        Group {
+            if let session {
+                Button {
+                    openSession(session.sessionId)
+                } label: {
+                    row
+                }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 }
+            } else {
+                row
+            }
+        }
+        .help(metadata.isEmpty ? mention : "\(mention) · \(metadata)")
+        .accessibilityCustomContent(Text(verbatim: L("a11y.ids")), Text(verbatim: member.senatorId))
+        .contextMenu {
+            if let session {
+                Button(L("approvals.open_session")) { openSession(session.sessionId) }
+                if let alias = session.hosted?.label, Mentions.isAlias(alias) {
+                    Button(L("copy.senator_alias")) { Mentions.copyText(alias) }
+                }
+            }
+            Button(L("mention.copy", mention)) { Mentions.copyText(mention) }
+        }
+    }
+
+    private var row: some View {
+        let detail = metadata
+        return HStack(spacing: 7) {
+            if let session {
+                SessionMark(runtime: session.runtime, status: session.status)
+            } else {
+                StatusDot(online: member.active, size: 7)
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+            }
+            HStack(spacing: Theme.Space.xs) {
+                Text(verbatim: member.displayName)
+                    .font(Theme.Fonts.row.weight(member.active ? .medium : .regular))
+                    .foregroundStyle(member.active ? Theme.onSurface : Theme.onSurfaceVariant)
+                    .lineLimit(1)
+                if chair {
+                    Image(systemName: "crown")
+                        .foregroundStyle(Theme.attention)
+                        .accessibilityLabel(L("committees.chair"))
+                        .help(L("committees.chair"))
+                }
+                if let session, session.sessionId == secretarySessionID {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(Theme.primary)
+                        .accessibilityLabel(L("inspector.role_secretary"))
+                        .help(L("inspector.role_secretary"))
+                }
+                if session?.status == .needsYou {
+                    Image(systemName: "hand.raised.fill")
+                        .foregroundStyle(Theme.attention)
+                        .accessibilityHidden(true)
+                }
+            }
+            .font(.system(size: 10, weight: .medium))
+            if !detail.isEmpty {
+                Text(verbatim: "· \(detail)")
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .lineLimit(1)
+                    .layoutPriority(-1)
+            }
+            Spacer(minLength: 0)
+            Group {
+                if let session {
+                    Ago(date: session.lastActivity)
+                } else {
+                    Text(verbatim: presence)
+                }
+            }
+            .font(Theme.Fonts.meta)
+            .foregroundStyle(Theme.onSurfaceVariant)
+            .lineLimit(1)
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, Theme.Space.xs)
+        .padding(.vertical, 4)
+        .background(
+            selected ? Theme.selection : hovered ? Theme.containerHigh : .clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+}

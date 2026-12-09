@@ -129,26 +129,28 @@ struct CommitteePage: View {
                     Spacer(minLength: Theme.Space.m)
                     InactiveNote(store: store, hidden: roster.members.count - members.count)
                 }
-                VStack(alignment: .leading, spacing: Theme.Space.s) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(members) { member in
-                        HStack(spacing: 6) {
-                            StatusDot(online: member.active, size: 6)
-                            SenatorName(name: member.displayName, id: member.senatorId)
-                            if member.senatorId == roster.chairId {
-                                Chip(text: L("committees.chair"), tone: .accent)
-                            }
-                            if !member.active {
-                                Chip(text: L("roster.inactive"))
-                            }
+                        if member.senatorId != members.first?.senatorId {
+                            Divider()
+                                .padding(.horizontal, Theme.Space.xs)
+                        }
+                        MemberRow(
+                            member: member,
+                            session: member.sessionId.flatMap { store.session($0) },
+                            chair: member.senatorId == roster.chairId,
+                            secretarySessionID: store.secretarySession?.sessionId
+                        ) { id in
+                            store.place = .session(id)
                         }
                     }
                     if members.isEmpty {
                         Text(verbatim: L("committees.no_members"))
+                            .font(Theme.Fonts.meta)
                             .foregroundStyle(Theme.onSurfaceVariant)
+                            .padding(.horizontal, Theme.Space.xs)
                     }
                 }
-                .font(Theme.Fonts.text)
-                .card()
             }
         }
         .environment(\.mentionCommittee, committeeName)
