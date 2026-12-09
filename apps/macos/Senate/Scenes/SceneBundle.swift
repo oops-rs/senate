@@ -42,7 +42,7 @@ nonisolated struct SceneBundle: Sendable {
         case tooMany
         @Description(raw: #"{L("scenes.problem.no_manifest")}"#)
         case noManifest
-        @Description("{0}")
+        @Description(raw: "{_0.description}")
         case manifest(SceneManifest.Problem)
         @Description(raw: #"{L("scenes.problem.no_entry")}"#)
         case noEntry

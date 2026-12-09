@@ -207,8 +207,9 @@ final class AppUpdater {
     }
 
     /// The release GitHub's `/releases/latest` describes, with its DMG and
-    /// checksums when it has them.
-    nonisolated static func parseRelease(_ data: Data) throws -> Release {
+    /// checksums when it has them. Runs on the MainActor so the macro-generated
+    /// `Decodable` conformance stays compatible with Swift 6.2 default isolation.
+    static func parseRelease(_ data: Data) throws -> Release {
         let json = try JSONDecoder().decode(GitHubRelease.self, from: data)
         var version = json.tag
         if version.first == "v" || version.first == "V" { version.removeFirst() }
@@ -244,7 +245,7 @@ final class AppUpdater {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 404 { return nil }
         guard (200..<300).contains(status) else { throw Failure(L("update.http_status", Int64(status))) }
-        return try parseRelease(data)
+        return try await parseRelease(data)
     }
 
     nonisolated static func download(
