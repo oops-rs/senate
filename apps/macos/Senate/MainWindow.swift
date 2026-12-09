@@ -414,7 +414,8 @@ private struct Sidebar: View {
                 // 1. Inbox (⌘1): merged Inbox + Approvals + Commissions.
                 let inboxCount = store.state.online ? store.count(.inbox) : 0
                 FixedRow(title: CoreStore.Section.inbox.title, count: inboxCount > 0 ? inboxCount : nil) {
-                    FixedSymbol(name: CoreStore.Section.inbox.symbol)
+                    FixedSymbol(name: inboxCount > 0 ? "tray.full" : "tray")
+                        .contentTransition(.symbolEffect(.replace))
                 }
                 .tag(CoreStore.Place.section(.inbox))
                 // 2. Secretary (⌘2): the machine's default secretary.

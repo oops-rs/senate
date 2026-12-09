@@ -130,7 +130,8 @@ struct MenuContent: View {
             store.select(.section(.inbox))
             store.showWindow()
         } label: {
-            Label(CoreStore.Section.inbox.title, systemImage: "tray")
+            let hasInbox = store.state.online && store.count(.inbox) > 0
+            Label(CoreStore.Section.inbox.title, systemImage: hasInbox ? "tray.full" : "tray")
         }
         Button {
             store.select(.secretary)
