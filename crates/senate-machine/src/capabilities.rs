@@ -716,6 +716,49 @@ Convening and adjourning are human-gated: offer them, do not start them unasked.
 - **Away coverage**: Use `secretary_cover` strictly from the away agent's checkpoint; never guess or perform requests.
 ",
     },
+    GuideEntry {
+        topic: "self-check",
+        title: "Senate Setup & Usage Self-Check",
+        description: "Checklist for local AI agents to audit whether the user is running Senate properly (hosted CLI/app vs unmanaged terminal, daemon health, duty, alias, bindings) and report clear fixes.",
+        roles: ALL_ROLES,
+        markdown: "\
+# Senate Setup & Usage Self-Check
+
+Use this checklist whenever the user asks why pushes/notifications are not arriving, whether their Senate setup is healthy, or how to fix common workflow issues. Run `whoami` first (and `senate doctor` / `senate status` via shell when available), then report **what is OK**, **what is misconfigured**, and the **exact one-line fix** in plain language.
+
+## 1. Hosted via `senate` CLI / `Senate.app` vs. Unmanaged Terminal (Most Common Issue)
+- **Why it matters**: While an agent started directly in a normal terminal (`codex`, `claude`, `agy`) can still call Senate MCP tools manually, it runs **outside Senate hosting**:
+  - Group `/status` and presence show it as **online (manual pull)** / **在线（手动拉取）**.
+  - Incoming peer messages and tasks **cannot be pushed automatically** to wake it up — teammates wait until timeout unless the user manually triggers `catch_up`.
+  - Remote approvals, crash auto-resume, and managed worktree lifecycle are unavailable.
+- **How to check**: Check `whoami` (look for hosted vs manual-pull status) and `senate status`.
+- **Fix**: Recommend starting work sessions through **`Senate.app`** or **`senate spawn <claude|codex|agy>`** (and `senate watch` / `senate attach` in terminal). If the user intentionally runs an unmanaged terminal, make sure they know it is manual-pull only.
+
+## 2. Background Daemon (`senated`) & Upgrade Hygiene
+- **Symptom**: `senated` is stopped, hooks report connection issues, or the running `senated` is an older version than the installed `senate` CLI after an upgrade.
+- **How to check**: Run `senate doctor` and `senate status`.
+- **Fix**: Run `senate setup service install --yes` (or restart the service) so `senated` matches the installed CLI version.
+
+## 3. Committee Binding & Working Directory
+- **Symptom**: The session is not bound to the expected committee, or messages land in the wrong place.
+- **How to check**: Check `whoami` and `senate where` in the repository root.
+- **Fix**: In the project directory, run `senate join <committee>` once (as a person) to bind `.senate/committee`, or switch to the bound repo/worktree.
+
+## 4. Seat Identity (`duty` & `alias`)
+- **Missing `duty`**: If `whoami` shows no `duty`, teammates and the Speaker cannot tell what this seat owns. Summarize a short, concrete one-line responsibility from `README.md`/`AGENTS.md`/current context and call `mcp__senate__duty` immediately.
+- **Raw UUID seat name**: Long-lived seats named `<runtime>-<uuid>` are hard to tell apart in group chats. Suggest giving the seat a readable alias via `Senate.app` or `senate senator alias <seat> <name>` (ASCII or UTF-8/Chinese supported).
+
+## 5. Worktree & Git Pitfalls
+- **Untrusted repository**: `spawn(worktree=...)` by an agent requires the repo's absolute path in `[worktrees] trusted_repos` in `senate.toml` (or inherited from a hosted launch).
+- **Git LFS / external filters**: `senate` fails closed on repos with local `filter.*.process/clean/smudge/required` or `include.path` to avoid checking out raw LFS pointer files.
+
+## 6. How to Report Back to the User
+Give a concise, jargon-free audit:
+- **OK**: items that passed (e.g., daemon healthy, committee bound, hosted mode active).
+- **Needs attention**: concrete symptoms caused by each issue (e.g., \"You started Codex directly in Terminal instead of via `senate spawn` / `Senate.app`, so teammates' messages won't wake this session automatically\").
+- **Suggested fix**: exact command or `Senate.app` action for each item.
+",
+    },
 ];
 
 /// Compute the verified capability roles for a session.
