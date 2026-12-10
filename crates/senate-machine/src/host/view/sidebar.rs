@@ -139,7 +139,7 @@ const SETTLE: Duration = Duration::from_millis(700);
 const PEEK: Duration = Duration::from_millis(2500);
 const GOLD: &str = "\x1b[0;38;2;245;158;11m";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Item {
     Header(usize),
     ClosedCommittee,
@@ -152,6 +152,9 @@ pub(super) enum Item {
     /// The latest checkpoint's line of the committee whose header is this
     /// tile's.
     Subtitle(usize),
+    /// What waits on the person, across committees ([`super::brief`]),
+    /// in the sidebar's fixed rows under the secretary.
+    Inbox,
 }
 
 impl Item {
@@ -184,8 +187,9 @@ pub(super) struct Sidebar {
     new_senators: BTreeMap<String, Instant>,
     /// The quiet committees shown, by the person's choice.
     quiet_open: bool,
-    /// Each committee's latest checkpoint line, read in the background.
-    briefs: Arc<Mutex<BTreeMap<String, Headline>>>,
+    /// Each committee's brief, read in the background: its latest
+    /// checkpoint's line under the header, the whole of it in the Brief pane.
+    pub(super) briefs: Arc<Mutex<BTreeMap<String, Brief>>>,
     briefs_at: Option<Instant>,
     briefs_task: Option<JoinHandle<()>>,
 }
@@ -215,27 +219,13 @@ impl Default for Sidebar {
 
 /// How often the sidebar reads its committees' checkpoints again.
 const BRIEFS_EVERY: Duration = Duration::from_secs(30);
-const BRIEF_CONNECT: Duration = Duration::from_secs(3);
-const BRIEF_CALL: Duration = Duration::from_secs(10);
 
 async fn read_brief(source: &TimelineSource, committee: &str) -> anyhow::Result<Brief> {
     let request = crate::ipc::Request::Brief {
         session: crate::ipc::SessionSelector::default(),
         committee: Some(senate_core::CommitteeId::new(committee)?),
     };
-    match source {
-        TimelineSource::Local(paths) => {
-            Ok(crate::ipc::request(&paths.socket(), &request, BRIEF_CONNECT, BRIEF_CALL).await?)
-        }
-        TimelineSource::Remote(client) => {
-            let reply = client.app_call(&request, false, BRIEF_CALL).await?;
-            match (reply.ok, reply.result, reply.error) {
-                (true, Some(value), _) => Ok(serde_json::from_value(value)?),
-                (false, _, Some(err)) => anyhow::bail!("{}", err.message),
-                _ => anyhow::bail!("empty brief reply"),
-            }
-        }
-    }
+    super::brief::call(source, &request).await
 }
 
 impl Sidebar {
@@ -362,7 +352,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Viewer {
     /// The sidebar's rows as painted.
-    fn sidebar_rows(&self) -> Vec<Item> {
+    pub(super) fn sidebar_rows(&self) -> Vec<Item> {
         self.sidebar_rows_with(false)
     }
 
@@ -399,7 +389,10 @@ impl Viewer {
             );
             if subtitle
                 && let Some(&first) = members.first()
-                && briefs.get(name).is_some_and(|h| !h.summary.is_empty())
+                && briefs
+                    .get(name)
+                    .and_then(headline)
+                    .is_some_and(|h| !h.summary.is_empty())
             {
                 rows.push(Item::Subtitle(first));
             }
@@ -493,7 +486,7 @@ impl Viewer {
 
     /// Read the shown committees' briefs again, at most every
     /// [`BRIEFS_EVERY`], one read at a time, for their checkpoint lines.
-    pub(super) fn refresh_briefs(&mut self, now: Instant) {
+    pub(super) fn refresh_briefs(&mut self, now: Instant, cols: u16) {
         let Some(source) = self.timeline_source.clone() else {
             return;
         };
@@ -510,11 +503,19 @@ impl Viewer {
             return;
         }
         self.sidebar.briefs_at = Some(now);
-        let committees: Vec<String> = self
-            .banded_committees()
-            .into_iter()
-            .filter(|(name, _, band)| !name.is_empty() && *band != Band::Quiet)
-            .map(|(name, _, _)| name)
+        // The Brief shown first, read even when its committee is quiet.
+        let shown = self.brief_committee(cols);
+        let committees: Vec<String> = shown
+            .iter()
+            .cloned()
+            .chain(
+                self.banded_committees()
+                    .into_iter()
+                    .filter(|(name, _, band)| {
+                        !name.is_empty() && *band != Band::Quiet && Some(name) != shown.as_ref()
+                    })
+                    .map(|(name, _, _)| name),
+            )
             .collect();
         let briefs = self.sidebar.briefs.clone();
         let changed = self.changed.clone();
@@ -524,14 +525,25 @@ impl Viewer {
                 let Ok(brief) = read_brief(&source, &committee).await else {
                     continue;
                 };
-                let mut briefs = lock(&briefs);
-                match headline(&brief) {
-                    Some(line) => briefs.insert(committee, line),
-                    None => briefs.remove(&committee),
-                };
+                lock(&briefs).insert(committee, brief);
+                changed.notify_one();
             }
-            changed.notify_one();
         }));
+    }
+
+    /// Read the shown Brief now when it has never been read.
+    pub(super) fn want_brief(&mut self, now: Instant, cols: u16) {
+        if let Some(committee) = self.brief_committee(cols)
+            && !lock(&self.sidebar.briefs).contains_key(&committee)
+            && self
+                .sidebar
+                .briefs_task
+                .as_ref()
+                .is_none_or(|task| task.is_finished())
+        {
+            self.sidebar.briefs_at = None;
+            self.refresh_briefs(now, cols);
+        }
     }
 
     pub(super) fn select_session(&mut self, tile: usize) {
@@ -595,6 +607,9 @@ impl Viewer {
     }
 
     fn selected_row(&self, item: Item) -> bool {
+        if self.gov.inbox {
+            return item == Item::Inbox;
+        }
         if let Some(room) = &self.conferences.room {
             return matches!(item, Item::Conference(i) if self.conferences.summaries[i].id == room.id);
         }
@@ -616,6 +631,15 @@ impl Viewer {
     }
 
     pub(super) fn select(&mut self, item: Item) {
+        self.gov.reset_scroll();
+        if item == Item::Inbox {
+            self.gov.inbox = true;
+            self.conferences.room = None;
+            return;
+        }
+        if item.tile().is_some() || matches!(item, Item::Conference(_)) {
+            self.gov.inbox = false;
+        }
         if let Item::Conference(i) = item {
             self.sidebar.closed_committee = None;
             let id = &self.conferences.summaries[i].id;
@@ -668,7 +692,7 @@ impl Viewer {
     }
 
     pub(super) fn reconcile_conference_focus(&mut self) {
-        if self.sidebar.closed_committee.is_some() {
+        if self.sidebar.closed_committee.is_some() || self.gov.inbox {
             return;
         }
         if self.conferences.room.is_some() {
@@ -849,10 +873,14 @@ impl Viewer {
                 let items = if sidebar_focus {
                     self.pinned_item()
                         .into_iter()
+                        .chain([Item::Inbox])
                         .chain(self.sidebar_rows_with(true))
                         .filter(|item| {
                             item.tile().is_some()
-                                || matches!(item, Item::Conference(_) | Item::ClosedCommittee)
+                                || matches!(
+                                    item,
+                                    Item::Conference(_) | Item::ClosedCommittee | Item::Inbox
+                                )
                         })
                         .collect::<Vec<_>>()
                 } else if self.conferences.room.is_some() {
@@ -969,10 +997,7 @@ impl Viewer {
                         out.push_str("\x1b[0m");
                     }
                 }
-                3 => {
-                    out.push_str("\x1b[0m");
-                    erase(out, content_width);
-                }
+                3 => self.paint_inbox_row(out, content_width),
                 _ => match groups.get(usize::from(row - 4)).copied() {
                     Some(item @ Item::Header(i)) => {
                         let committee = &self.tiles[i].session.committee;
@@ -1058,7 +1083,9 @@ impl Viewer {
     }
 
     pub(super) fn click_pane(&mut self, row: u16, col: u16, rows: u16, cols: u16) {
-        if self.conferences.visible(self.sidebar.all).next().is_none()
+        // Clicks arrive while the wheel is captured: a conference or a pane.
+        if (self.conferences.visible(self.sidebar.all).next().is_none()
+            && self.pane(cols).is_none())
             || row >= rows.saturating_sub(1)
         {
             return;
@@ -1072,6 +1099,7 @@ impl Viewer {
         let items = self.sidebar_rows();
         let item = match row {
             2 => self.pinned_item(),
+            3 => Some(Item::Inbox),
             4.. => self
                 .visible_sidebar_rows(&items, rows - 1)
                 .get(usize::from(row - 4))
@@ -1084,6 +1112,44 @@ impl Viewer {
             Some(item) => self.select(item),
             None => {}
         }
+    }
+
+    /// ` Inbox     3`: what waits on the person. The count is shown, in
+    /// amber, only when something does: dark otherwise.
+    fn paint_inbox_row(&self, out: &mut String, width: u16) {
+        let count = self.needs_you().len();
+        let selected = self.selected_row(Item::Inbox);
+        let sidebar_active = self.sidebar.focused && !self.sidebar.peeking();
+        let style = match (selected, sidebar_active) {
+            (true, true) => "\x1b[0;1;7m",
+            (true, false) | (false, true) => "\x1b[0m",
+            (false, false) => "\x1b[0;2m",
+        };
+        out.push_str(style);
+        erase(out, width);
+        let cw = usize::from(width);
+        let lead = if selected && !sidebar_active {
+            "▎"
+        } else {
+            " "
+        };
+        let label = format!("{lead}{}", self.locale.pick("收件箱", "Inbox"));
+        if count == 0 {
+            out.push_str(&fit_with(&label, cw, self.widths));
+        } else {
+            let badge = format!("{count} ");
+            let badge_cols = self.widths.of(&badge);
+            if badge_cols + 2 >= cw {
+                out.push_str(&fit_with(&label, cw, self.widths));
+            } else {
+                out.push_str(&fit_with(&label, cw - badge_cols, self.widths));
+                if !(selected && sidebar_active) {
+                    out.push_str("\x1b[0;33m");
+                }
+                out.push_str(&badge);
+            }
+        }
+        out.push_str("\x1b[0m");
     }
 
     /// `▸ 4 quiet`: the folded committees, dim.
@@ -1106,7 +1172,7 @@ impl Viewer {
         erase(out, width);
         let cw = usize::from(width);
         let briefs = lock(&self.sidebar.briefs);
-        let Some(line) = briefs.get(committee) else {
+        let Some(line) = briefs.get(committee).and_then(headline) else {
             out.push_str("\x1b[0m");
             return;
         };
@@ -1697,7 +1763,9 @@ mod tests {
         assert!(!grid.contains("attached"));
         assert!(!grid.contains("archived"));
         assert!(!grid.contains("peer working"));
-        assert_eq!(*v.tiles[1].fit.as_ref().unwrap().borrow(), Some((28, 43)));
+        // The committee's header shows its Brief, not its tiles.
+        assert!(grid.contains("· Brief"));
+        assert_eq!(*v.tiles[1].fit.as_ref().unwrap().borrow(), None);
         key(&mut v, b"j");
         v.paint(30, 120);
         assert_eq!(v.main_tiles(), [1]);
@@ -1788,7 +1856,7 @@ mod tests {
         assert_eq!(side(0), " Senate                      5 │");
         assert_eq!(side(1), " SECRETARY                     │");
         assert_eq!(side(2), "  ● secretary               ♛  │");
-        assert_eq!(side(3), "                               │");
+        assert_eq!(side(3), " Inbox                         │");
         assert_eq!(side(4), " COMMITTEES                    │");
         assert_eq!(side(5), " ▾ commons-remote-knowledge  1 │");
         assert_eq!(side(6), "   ● commons-knowledge      ♛  │");
@@ -1910,17 +1978,32 @@ mod tests {
             },
         ]);
         v.initial(Some("beta"));
-        lock(&v.sidebar.briefs).insert(
-            "beta".into(),
-            Headline {
-                agent: "b".parse().unwrap(),
-                summary: "wired the bands".into(),
-                seq: Seq(4),
-                ts: Utc::now(),
-                branch: None,
-                stale: true,
-            },
+        let mut brief = Brief::from_events(
+            senate_core::CommitteeId::new("beta").unwrap(),
+            std::iter::empty::<&senate_core::Event>(),
         );
+        brief.checkpoints.push(senate_core::brief::BriefCheckpoint {
+            seq: Seq(4),
+            ts: Utc::now(),
+            agent: "b".parse().unwrap(),
+            body: "wired the bands".into(),
+            refs: None,
+            branch: None,
+            commit: None,
+            pushed: None,
+            trigger: None,
+        });
+        brief
+            .open_questions
+            .push(senate_core::brief::BriefQuestion {
+                seq: Seq(5),
+                ts: Utc::now(),
+                from: "senator::wendell".parse().unwrap(),
+                to: vec![],
+                intended: None,
+                body: "still wired?".into(),
+            });
+        lock(&v.sidebar.briefs).insert("beta".into(), brief);
         let names = |v: &Viewer| {
             v.sidebar_rows()
                 .into_iter()

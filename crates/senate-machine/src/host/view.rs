@@ -62,6 +62,7 @@ use super::terminal::{RESET_DISPLAY, RawTerminal, Signals, split_input};
 use super::watch::{Mirror, SyncFrames, Watch};
 use crate::paths::Paths;
 
+mod brief;
 mod conference;
 mod control;
 mod finder;
@@ -70,6 +71,7 @@ mod header;
 mod secretary;
 mod sidebar;
 mod timeline;
+use brief::Governance;
 use conference::Conferences;
 pub use control::remote_request;
 use control::{Action, Prompt};
@@ -1194,6 +1196,8 @@ struct Viewer {
     mode: Mode,
     render_mode: RenderMode,
     sidebar: Sidebar,
+    /// The Brief and Inbox panes ([`brief`]).
+    gov: Governance,
     conferences: Conferences,
     secretary: Secretary,
     overlay_anchor: OverlayAnchor,
@@ -1232,6 +1236,7 @@ impl Viewer {
             mode,
             render_mode: RenderMode::Chat,
             sidebar: Sidebar::default(),
+            gov: Governance::default(),
             conferences: Conferences::default(),
             secretary: Secretary::default(),
             overlay_anchor: OverlayAnchor::default(),
@@ -1467,6 +1472,10 @@ impl Viewer {
                     dirty = true;
                     break;
                 }
+                if let Some(changed) = self.pane_key(key, rows, cols) {
+                    dirty |= changed;
+                    continue;
+                }
                 if let Key::Scroll(rows) = key {
                     dirty |= self.scroll(Some(rows));
                     continue;
@@ -1522,6 +1531,7 @@ impl Viewer {
         }
         *dirty = true;
         self.notice = None;
+        self.gov.clear_flash();
         if let Some(prompt) = self.prompt.take() {
             // A standalone escape may also be the beginning of an arrow. The
             // terminal input path consumes it immediately while prompting.
@@ -1669,7 +1679,7 @@ impl Viewer {
     fn selected_session_index(&self) -> Option<usize> {
         self.tiles
             .get(self.focus)
-            .filter(|_| self.conferences.room.is_none())
+            .filter(|_| self.conferences.room.is_none() && !self.gov.inbox)
             .filter(|t| self.mode == Mode::One || self.sidebar.includes(&t.session))
             .map(|_| self.focus)
     }
@@ -1747,6 +1757,8 @@ impl Viewer {
     }
 
     fn list(&mut self, sessions: Vec<Session>) {
+        // The Inbox stays selected while sessions come and go.
+        let inbox = self.gov.inbox;
         let focused = self.tiles.get(self.focus).map(|t| t.session.key.clone());
         let committee_focus = self.committee_focus().cloned();
         let mut known: BTreeMap<String, Tile> = std::mem::take(&mut self.tiles)
@@ -1796,6 +1808,7 @@ impl Viewer {
             self.sidebar.header = false;
             self.sidebar.zoom = true;
         }
+        self.gov.inbox = inbox;
     }
 
     fn update_conferences(
@@ -1876,6 +1889,21 @@ impl Viewer {
                     now,
                 );
                 format!("{} · {}", self.read_only_label(), tile.session.title)
+            }
+            Mode::Grid if self.pane(cols).is_some() => {
+                let pane = self.pane(cols).expect("checked above");
+                self.paint_pane(
+                    &mut frame,
+                    Rect {
+                        row: 0,
+                        col: side,
+                        rows: status_row,
+                        cols: width,
+                    },
+                    pane,
+                    cols,
+                );
+                String::new()
             }
             Mode::Grid if members.is_empty() => {
                 let note = if let Some(committee) = &self.sidebar.closed_committee {
@@ -2022,8 +2050,11 @@ impl Viewer {
         self.tiles.get(self.focus).map(|tile| shown(&tile.shown))
     }
 
-    fn captures_wheel(&self) -> bool {
-        if self.secretary.expanded || self.conferences.visible(self.sidebar.all).next().is_some() {
+    fn captures_wheel(&self, cols: u16) -> bool {
+        if self.secretary.expanded
+            || self.conferences.visible(self.sidebar.all).next().is_some()
+            || self.pane(cols).is_some()
+        {
             return true;
         }
         if self.render_mode == RenderMode::Chat {
@@ -2153,7 +2184,7 @@ async fn stay(
             let (rows, cols) = terminal.window()?;
             let frame = viewer.compose_at(rows, cols, Instant::now());
             let mut changes = frame.changes(previous.as_ref(), recover);
-            let capture = viewer.captures_wheel();
+            let capture = viewer.captures_wheel(cols);
             if recover || capture != captures_wheel {
                 let mode = if capture {
                     scroll::MOUSE_ON
@@ -2216,7 +2247,9 @@ async fn stay(
                 if in_flight.is_none() {
                     in_flight = relist.as_mut().map(|r| (r.fetch)());
                 }
-                viewer.refresh_briefs(Instant::now());
+                let cols = terminal.window()?.1;
+                viewer.refresh_briefs(Instant::now(), cols);
+                viewer.refresh_inbox(Instant::now());
                 if conference_refresh.is_none() && let Some(bridge) = viewer.secretary.bridge.clone() {
                     let selected = viewer.conferences.room.as_ref().map(|room| room.id.clone());
                     conference_refresh = Some(refresh_conferences(bridge, selected));
@@ -2256,6 +2289,9 @@ async fn stay(
                 let previous_csi = viewer.unknown_csi;
                 let room_before = viewer.conferences.room.as_ref().map(|room| room.id.clone());
                 let (changed, leave) = viewer.input(&mut pending, rows, cols);
+                if relist.is_some() {
+                    viewer.want_brief(Instant::now(), cols);
+                }
                 if room_before.as_ref() != viewer.conferences.room.as_ref().map(|room| &room.id) {
                     conference_refresh = None;
                     listing.reset_immediately();
@@ -3955,7 +3991,7 @@ mod tests {
             });
         }
         assert_eq!(v.render_mode, RenderMode::Chat);
-        assert!(v.captures_wheel());
+        assert!(v.captures_wheel(80));
         let wide_screen = shows(24, 160, &v.paint(24, 160));
         let wide_text = wide_screen.screen().contents();
         assert!(wide_text.contains("User") && wide_text.contains("Assistant"));
