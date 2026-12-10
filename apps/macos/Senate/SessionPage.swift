@@ -606,22 +606,30 @@ struct SessionMark: View {
     /// Its square; the glyph inside keeps its 14-in-20 proportion.
     var size: CGFloat = 20
     @Environment(\.backgroundProminence) private var backgroundProminence
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let glyph = size * 14 / 20
         let onAccent = backgroundProminence == .increased
-        Group {
-            if status == .working {
+        let isWorking = status == .working
+        ZStack {
+            RuntimeMark(runtime: runtime, tint: onAccent ? .white : status.tint, side: glyph)
+                .opacity(isWorking ? 0 : 1)
+            if isWorking {
                 WorkingRuntimeMark(runtime: runtime, side: glyph)
-            } else {
-                RuntimeMark(runtime: runtime, tint: onAccent ? .white : status.tint, side: glyph)
+                    .transition(.opacity)
             }
         }
-            .opacity(status == .stopped ? 0.4 : status == .paused ? 0.6 : 1)
-            .frame(width: size, height: size)
-            .overlay(alignment: .topTrailing) { badge(onAccent: onAccent).offset(x: 2, y: -1) }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(runtime), \(status.label)")
+        .opacity(status == .stopped ? 0.4 : status == .paused ? 0.6 : 1)
+        .frame(width: size, height: size)
+        .overlay(alignment: .topTrailing) {
+            badge(onAccent: onAccent)
+                .offset(x: 2, y: -1)
+                .transition(.scale(scale: 0.6).combined(with: .opacity))
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.32), value: status)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(runtime), \(status.label)")
     }
 
     @ViewBuilder private func badge(onAccent: Bool) -> some View {
