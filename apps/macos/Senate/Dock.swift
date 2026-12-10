@@ -221,7 +221,7 @@ struct SenateCommands: Commands {
             .keyboardShortcut("j")
             Button(L("inspector.toggle")) { store?.inspectorShown.toggle() }
                 .keyboardShortcut("i", modifiers: [.command, .option])
-                .disabled(store == nil)
+                .disabled(store?.inspectorLayout.tabs.isEmpty ?? true)
             Divider()
         }
         CommandMenu(LFallback("menu.session", "Session")) {

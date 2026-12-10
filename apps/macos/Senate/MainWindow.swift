@@ -71,8 +71,9 @@ struct MainWindow: View {
         // The inspector, at the window's right as Xcode's: what the centre
         // shows in context, and what waits on you (⌥⌘I). On the split view,
         // not inside the detail column: there it stops the column's stack
-        // from showing pages pushed on it.
-        .inspector(isPresented: $store.inspectorShown) {
+        // from showing pages pushed on it. A page with nothing to inspect
+        // folds it away, keeping the person's choice for the next.
+        .inspector(isPresented: $store.inspectorPresented) {
             // What the focused pane shows, split or not.
             InspectorPanel(store: store.activePane)
                 .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
@@ -300,6 +301,7 @@ struct InspectorToolbarItem: ToolbarContent {
                     }
             }
             .help(L("inspector.toggle_help"))
+            .disabled(store.inspectorLayout.tabs.isEmpty)
         }
     }
 }
@@ -346,6 +348,7 @@ private struct Shortcuts: View {
                     .keyboardShortcut("j")
                 Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])
+                    .disabled(store.inspectorLayout.tabs.isEmpty)
             }
             Button(L("sidebar.previous_session")) { store.moveSidebarSession(-1) }
                 .keyboardShortcut(.upArrow, modifiers: [.command, .option])

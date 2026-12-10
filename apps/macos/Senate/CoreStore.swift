@@ -180,11 +180,38 @@ final class CoreStore {
         didSet { defaults.set(inspectorShown, forKey: Self.inspectorKey) }
     }
     private static let inspectorKey = "inspectorShown"
-    /// The inspector's tab; remembered (the key `@AppStorage` used).
-    var inspectorTab: InspectorTab = .context {
-        didSet { defaults.set(inspectorTab.rawValue, forKey: Self.inspectorTabKey) }
+    /// The inspector's tab last picked for each family of subject (Session A
+    /// to Session B stays on *Committee*); remembered.
+    var inspectorTabs: [InspectorFamily: InspectorTab] = [:] {
+        didSet {
+            let raw = Dictionary(uniqueKeysWithValues: inspectorTabs.map { ($0.key.rawValue, $0.value.rawValue) })
+            defaults.set(raw, forKey: Self.inspectorTabsKey)
+        }
     }
-    private static let inspectorTabKey = "inspectorTab"
+    private static let inspectorTabsKey = "inspectorTabs"
+    /// The tabs the inspector offers for what the centre shows.
+    var inspectorLayout: InspectorLayout { InspectorLayout.of(self) }
+    /// The inspector's tab here: the family's pick when offered, else the
+    /// first offered. Setting it is the pick for this family; on a page
+    /// with nothing to inspect it changes nothing.
+    var inspectorTab: InspectorTab {
+        get { inspectorLayout.tab(chosen: inspectorTabs) }
+        set {
+            guard let family = inspectorLayout.family else { return }
+            inspectorTabs[family] = newValue
+        }
+    }
+    /// Whether the inspector shows: the person's choice (`inspectorShown`),
+    /// on a page with something to inspect. A page with no tabs folds it
+    /// away without touching the choice, so the next subject opens it as
+    /// it was; closing it there is not a choice either.
+    var inspectorPresented: Bool {
+        get { inspectorShown && !activePane.inspectorLayout.tabs.isEmpty }
+        set {
+            guard !activePane.inspectorLayout.tabs.isEmpty else { return }
+            inspectorShown = newValue
+        }
+    }
     /// The Inbox's filter and committee: one value for its toolbar and for
     /// the Secretary's app control. Kept across pages.
     var inboxFilter: InboxView.Filter = .all
@@ -258,7 +285,12 @@ final class CoreStore {
         inspectorShown = defaults.object(forKey: Self.inspectorKey) != nil
             ? defaults.bool(forKey: Self.inspectorKey)
             : (NSScreen.main?.visibleFrame.width ?? 0) >= 1440
-        inspectorTab = defaults.string(forKey: Self.inspectorTabKey).flatMap(InspectorTab.init(rawValue:)) ?? .context
+        inspectorTabs = (defaults.dictionary(forKey: Self.inspectorTabsKey) as? [String: String] ?? [:])
+            .reduce(into: [:]) { tabs, pair in
+                if let family = InspectorFamily(rawValue: pair.key), let tab = InspectorTab(rawValue: pair.value) {
+                    tabs[family] = tab
+                }
+            }
         seenCoreError = app.state.lastError
         history.store = self
         links.store = self
