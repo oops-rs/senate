@@ -38,6 +38,11 @@ pub struct DirectoryCommittee {
 pub struct DirectoryMember {
     pub address: Address,
     pub alias: Option<SenatorName>,
+    /// What people call a principal member where it is not its handle
+    /// ([`crate::Principal::display_name`]): shown beside the address,
+    /// which stays how to reach them. An older server says none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub role: DirectoryRole,
     pub duty: Option<String>,
     pub card: Option<Map<String, Value>>,

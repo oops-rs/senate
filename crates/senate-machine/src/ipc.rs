@@ -3233,6 +3233,10 @@ pub struct CatchUpReply {
     /// The Senate's people: every other senator is an agent.
     #[serde(default)]
     pub people: senate_core::People,
+    /// What those people are called where it is not their handle
+    /// ([`crate::format::Reader::person_names`]).
+    #[serde(default, skip_serializing_if = "senate_core::PersonNames::is_empty")]
+    pub person_names: senate_core::PersonNames,
     /// The agents run by the same person as `me`.
     #[serde(default)]
     pub own: Vec<SenatorName>,
@@ -3267,7 +3271,8 @@ impl CatchUpReply {
             self.me.clone(),
             self.people.clone(),
             self.own.iter().cloned().collect(),
-        );
+        )
+        .with_person_names(self.person_names.clone());
         let reader = match &self.user {
             Some(user) => reader.with_user(user.clone()),
             None => reader,

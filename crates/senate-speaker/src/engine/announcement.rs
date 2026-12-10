@@ -253,6 +253,10 @@ impl Engine {
         }
         let brief = self.hub.brief(committee).await?;
         let section = announcement_section(committee, state, &seats, &brief);
+        let section = AnnouncementSection {
+            title: self.seat_names().people(&section.title),
+            markdown: self.seat_names().people(&section.markdown),
+        };
         if entry.last.as_ref() == Some(&section) {
             return Ok(()); // nothing people would see changed
         }

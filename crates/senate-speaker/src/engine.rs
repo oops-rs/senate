@@ -1549,6 +1549,7 @@ impl Engine {
         render::SeatNames {
             aliases: &self.aliases,
             children: &self.children,
+            roster: &self.roster,
         }
     }
 
@@ -2174,7 +2175,10 @@ impl Engine {
             text: render::root_mirror(l, self.seat_names(), event),
             target: group.to_owned(),
             record_as: None,
-            card: Some(render::task_card(l, thread, verdict, None)),
+            card: Some(
+                self.seat_names()
+                    .people_card(&render::task_card(l, thread, verdict, None)),
+            ),
         })
     }
 
@@ -4317,6 +4321,7 @@ impl Engine {
     ) -> Result<Option<Posted>, Stall> {
         self.before_reply(&target).await;
         let reply_to = target.clone();
+        let text = &self.seat_names().people(text);
         let result =
             tokio::time::timeout(POST_TIMEOUT, self.surface.post(target, text, operation_id))
                 .await

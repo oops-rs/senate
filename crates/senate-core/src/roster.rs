@@ -104,6 +104,43 @@ impl People {
     }
 }
 
+/// What people call the Senate's principals, where that differs from the
+/// handle: `weidehong` → `魏德宏` ([`Principal::display_name`];
+/// [`Roster::person_names`]; [`Me::person_names`](crate::api::Me::person_names)
+/// on the wire). A principal with no such name is not listed: its handle is
+/// what it is called.
+///
+/// The handle stays the address. A display name is only ever shown, in chat
+/// in place of the handle and to agents beside it; nothing resolves one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PersonNames(BTreeMap<Name, String>);
+
+impl PersonNames {
+    pub fn new(names: impl IntoIterator<Item = (Name, String)>) -> Self {
+        Self(names.into_iter().collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The display name of the principal with `handle`.
+    pub fn get(&self, handle: &Name) -> Option<&str> {
+        self.0.get(handle).map(String::as_str)
+    }
+
+    /// The display name of `senator`, when it is a principal that has one.
+    pub fn of(&self, senator: &SenatorName) -> Option<&str> {
+        self.get(senator.name())
+    }
+
+    /// Every display name.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.values().map(String::as_str)
+    }
+}
+
 /// What kind of principal a principal is. Only a person confirms decisions
 /// and counts as "a person" wherever a rule says so; a team or a service
 /// authenticates and runs agents like a person does.
@@ -172,6 +209,25 @@ impl Principal {
     ) -> Self {
         self.committees = Some(committees.into_iter().collect());
         self
+    }
+
+    /// What people call this principal, when it is not its handle: the
+    /// first of its [`names`](Self::names). `None` when it has none, when
+    /// that name is its handle (ignoring case), or when the name could not
+    /// stand safely in a line of text: a line break or other control
+    /// character, a bracket (it would read as part of a mention), `│` (a
+    /// pushed body's fence) or ` · ` (a header's separator).
+    pub fn display_name(&self) -> Option<&str> {
+        let name = self.names.first()?.trim();
+        let unsafe_char = |c: char| {
+            crate::worker::is_display_control(c)
+                || matches!(c, '[' | ']' | '│' | '\u{2028}' | '\u{2029}')
+        };
+        (!name.is_empty()
+            && !name.eq_ignore_ascii_case(self.handle.as_str())
+            && !name.chars().any(unsafe_char)
+            && !name.contains(" · "))
+        .then_some(name)
     }
 
     /// The principal as a senator.
@@ -1043,6 +1099,15 @@ impl Roster {
         People::new(self.principals.iter().map(|s| s.handle.clone()))
     }
 
+    /// What the principals are called, where that is not their handle
+    /// ([`Principal::display_name`]).
+    pub fn person_names(&self) -> PersonNames {
+        PersonNames::new(self.principals.iter().filter_map(|p| {
+            p.display_name()
+                .map(|name| (p.handle.clone(), name.to_owned()))
+        }))
+    }
+
     /// The agents seated in this Senate, in the order seated.
     pub fn agents(&self) -> Vec<SenatorName> {
         self.agents.iter().map(|a| a.name.clone()).collect()
@@ -1290,6 +1355,75 @@ mod tests {
 
     fn addr(s: &str) -> Address {
         s.parse().unwrap()
+    }
+
+    fn named(handle: &str, names: &[&str]) -> Principal {
+        Principal {
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..Principal::new(name(handle))
+        }
+    }
+
+    #[test]
+    fn a_principal_is_called_by_its_first_name_when_that_is_not_its_handle() {
+        assert_eq!(
+            named("weidehong", &["魏德宏", "德宏"]).display_name(),
+            Some("魏德宏")
+        );
+        assert_eq!(
+            named("alice", &[" Alice Liddell "]).display_name(),
+            Some("Alice Liddell")
+        );
+        assert_eq!(named("alice", &[]).display_name(), None, "no names");
+        assert_eq!(
+            named("alice", &["ALICE"]).display_name(),
+            None,
+            "the handle itself"
+        );
+        assert_eq!(named("alice", &["  "]).display_name(), None, "blank");
+        // A name that could pass for markup in a line of text is not shown.
+        for unsafe_name in [
+            "[senator::bob]",
+            "Al]ice",
+            "Ali\nce",
+            "Ali\u{202e}ce",
+            "a │ b",
+            "Alice · question",
+        ] {
+            assert_eq!(
+                named("alice", &[unsafe_name]).display_name(),
+                None,
+                "{unsafe_name:?}"
+            );
+        }
+        // A transliterated name keeps its middle dot.
+        assert_eq!(
+            named("mj", &["迈克尔·乔丹"]).display_name(),
+            Some("迈克尔·乔丹")
+        );
+    }
+
+    #[test]
+    fn person_names_lists_the_principals_called_otherwise() {
+        let roster = Roster::new(
+            vec![
+                named("weidehong", &["魏德宏"]),
+                named("alice", &["alice"]),
+                Principal::new(name("bob")),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let names = roster.person_names();
+        assert_eq!(names.get(&name("weidehong")), Some("魏德宏"));
+        assert_eq!(names.of(&senator("weidehong")), Some("魏德宏"));
+        assert_eq!(names.get(&name("alice")), None);
+        assert_eq!(names.get(&name("bob")), None);
+        assert_eq!(names.names().collect::<Vec<_>>(), ["魏德宏"]);
+        assert_eq!(
+            serde_json::to_value(&names).unwrap(),
+            serde_json::json!({ "weidehong": "魏德宏" })
+        );
     }
 
     fn principals(handles: &[&str]) -> Vec<Principal> {

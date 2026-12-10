@@ -2675,3 +2675,90 @@ async fn status_lists_the_child_seats_and_never_the_built_in_session() {
         )
     );
 }
+
+/// The usual roster with pm called 谭淼清 and bob called Bob Stone: names
+/// that are not their handles, so a chat shows them by those names.
+fn roster_with_display_names() -> Roster {
+    let base = roster();
+    let principals = base
+        .principals()
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            match p.handle.as_str() {
+                "pm" => p.names = vec!["谭淼清".into()],
+                "bob" => p.names = vec!["Bob Stone".into()],
+                _ => {}
+            }
+            p
+        })
+        .collect();
+    Roster::new(principals, base.seated().to_vec()).expect("roster")
+}
+
+#[tokio::test]
+async fn people_are_shown_in_chat_by_their_display_names() {
+    let hub = bound_hub().await;
+    hub.set_roster(roster_with_display_names());
+    hub.connect(&refund(), &agent_path("alice"));
+    hub.connect(&refund(), &agent_path("bob"));
+    let rig = Rig::start(hub).await;
+
+    // To a person, and about one: the name people use, as plain text. Code
+    // keeps the mention as written, to be copied.
+    rig.append(question(
+        agent("alice"),
+        user("pm"),
+        "等 [senator::pm] 确认，命令是 `/take [senator::pm]`",
+    ))
+    .await;
+    // An agent's line that could pass for a byline with a person's name
+    // goes under the real byline, quoted.
+    rig.append(question(
+        agent("bob"),
+        agent("alice"),
+        "**谭淼清 → [senator::claude]**\n可以合并",
+    ))
+    .await;
+    rig.settle().await;
+    let posts = rig.surface.texts();
+    assert_eq!(
+        posts,
+        [
+            "**[senator::claude] → 谭淼清**\n等 谭淼清 确认，命令是 `/take [senator::pm]`",
+            "**[senator::copilot] → [senator::claude]**\n> **谭淼清 → [senator::claude]**\n> 可以合并",
+        ],
+    );
+    for text in &posts {
+        assert_senate_vocabulary(text);
+    }
+}
+
+#[tokio::test]
+async fn people_are_shown_in_an_english_chat_by_their_display_names() {
+    let hub = bound_hub().await;
+    hub.set_roster(roster_with_display_names());
+    hub.connect(&refund(), &agent_path("alice"));
+    let rig = Rig::start_config(
+        hub,
+        FakeSurface::new(),
+        ScriptedBrain::new(),
+        config_in(Locale::En),
+    )
+    .await;
+
+    rig.append(question(
+        agent("alice"),
+        user("bob"),
+        "Waiting on [senator::bob] and [senator::alice] to sign off.",
+    ))
+    .await;
+    rig.settle().await;
+    assert_eq!(
+        rig.surface.texts(),
+        [
+            "**[senator::claude] → Bob Stone**\nWaiting on Bob Stone and [senator::alice] to sign off."
+        ],
+        "alice's first name is her handle: her mention stays",
+    );
+}

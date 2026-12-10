@@ -49,6 +49,9 @@ pub fn directory(reply: &DirectoryReply, l: Locale) -> String {
             if let Some(alias) = &m.alias {
                 let _ = write!(out, " ({alias})");
             }
+            if let Some(name) = &m.display_name {
+                let _ = write!(out, " ({})", one_line(name));
+            }
             let _ = write!(out, " · {role} · {presence}");
             if let Some(duty) = &m.duty {
                 let _ = write!(out, " · {}", one_line(duty));
@@ -160,6 +163,7 @@ mod tests {
             hosted: None,
             address: Address::senator(&SenatorName::new(Name::new(name).unwrap()).unwrap()),
             alias: None,
+            display_name: None,
             role,
             duty: None,
             card: None,
@@ -212,6 +216,26 @@ mod tests {
 
         let zh = directory(&reply(Some("chief"), crowd()), Locale::Zh);
         assert!(zh.ends_with("\n  （另有 3 个已离线）"), "{zh}");
+    }
+
+    #[test]
+    fn a_person_is_listed_with_the_name_people_use() {
+        use DirectoryPresence::*;
+        use DirectoryRole::*;
+        let members = || {
+            vec![
+                DirectoryMember {
+                    display_name: Some("魏德宏".into()),
+                    ..member("weidehong", Member, Online)
+                },
+                member("builder", Member, Online),
+            ]
+        };
+        for l in [Locale::En, Locale::Zh] {
+            let out = directory(&reply(None, members()), l);
+            assert!(out.contains("\n  senator::weidehong (魏德宏) · "), "{out}");
+            assert!(out.contains("\n  senator::builder · "), "{out}");
+        }
     }
 
     #[test]

@@ -346,7 +346,12 @@ impl Engine {
             return Ok(());
         }
         let operation = self.op_id(&event.committee, event.seq, &target)?;
-        let name = person.to_string();
+        // Without a native mention, the person's name as text: what people
+        // call them where the roster says.
+        let name = self
+            .seat_names()
+            .person(person)
+            .map_or_else(|| person.to_string(), str::to_owned);
         let platform_id = self
             .roster
             .principal(person)
@@ -356,10 +361,12 @@ impl Engine {
         let to_replied = to.clone();
         let posted = match platform_id {
             Some(id) => match self
-                .call(
-                    self.surface
-                        .post_mentioning(to.clone(), text, &id, &operation),
-                )
+                .call(self.surface.post_mentioning(
+                    to.clone(),
+                    &self.seat_names().people(text),
+                    &id,
+                    &operation,
+                ))
                 .await?
             {
                 super::Outcome::Done(posted) => Some(posted),

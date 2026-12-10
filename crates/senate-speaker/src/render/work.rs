@@ -528,6 +528,7 @@ pub(crate) fn thread_mirror_covering(
     old: &SenatorName,
 ) -> String {
     headed(
+        names,
         &covering_label(l, names, event, old),
         event,
         &body(l, event),

@@ -459,4 +459,22 @@ mod tests {
             "expected SenateMessage(commons, 318)"
         );
     }
+
+    #[test]
+    fn a_persons_display_name_beside_the_sender_leaves_the_sender_as_is() {
+        for (header, kind) in [
+            (
+                "[senate · refund-v2 · seq 120 · 来自 [speaker::weidehong]（魏德宏）（你的用户，经 Speaker 转达） · question]",
+                "question",
+            ),
+            (
+                "[senate · refund-v2 · seq 121 · from [senator::weidehong] (魏德宏) · answer in thread 120]",
+                "answer",
+            ),
+        ] {
+            let header = senate_header(header).expect("a header");
+            assert!(header.from.ends_with("::weidehong]"), "{}", header.from);
+            assert_eq!(header.kind, kind);
+        }
+    }
 }

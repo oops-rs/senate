@@ -170,7 +170,9 @@ impl Engine {
         if self.has_copy(committee, thread.updated, &marker).await? {
             return Ok(()); // this revision already landed
         }
-        let card = render::task_card(l, thread, None, answer);
+        let card = self
+            .seat_names()
+            .people_card(&render::task_card(l, thread, None, answer));
         let operation = self.content_op_id(committee, thread.updated, &marker, &card)?;
         match self
             .call(self.surface.update_card(&message_ref, &card, &operation))
@@ -242,6 +244,10 @@ impl Engine {
             return Ok(());
         };
         let (waiting, today_card) = pinned_cards(state, &seats, zone);
+        let (waiting, today_card) = (
+            self.seat_names().people_card(&waiting),
+            self.seat_names().people_card(&today_card),
+        );
         let group = agents.group.group_id.clone();
         for (target, card) in [
             (waiting_target(&group), waiting),
@@ -361,6 +367,10 @@ impl Engine {
         };
         let head = state.board.head();
         let (waiting, today_card) = pinned_cards(state, &seats, zone);
+        let (waiting, today_card) = (
+            self.seat_names().people_card(&waiting),
+            self.seat_names().people_card(&today_card),
+        );
         let group = agents.group.group_id.clone();
         let copies = self
             .hub
