@@ -198,11 +198,56 @@ struct MenuContent: View {
         }
         .keyboardShortcut("2")
         Button {
+            app.withWindow { $0.summonSecretary() }
+        } label: {
+            Label(LFallback("input.summon", "Ask Secretary"), systemImage: "bubble.left.and.text.bubble.right")
+        }
+        .keyboardShortcut("j")
+        Button {
+            app.withWindow { $0.quickJumpShown = true }
+        } label: {
+            Label(L("quickjump.title"), systemImage: "magnifyingglass")
+        }
+        .keyboardShortcut("k")
+        Button {
             app.show(.section(.history))
         } label: {
             Label(L("tab.history"), systemImage: "clock")
         }
+        let committees = app.state.groups.compactMap(\.committee)
+        if app.state.online, !committees.isEmpty {
+            Menu {
+                ForEach(committees, id: \.self) { committee in
+                    Button(committee) {
+                        app.show(.committee(committee))
+                    }
+                }
+            } label: {
+                Label(L("sidebar.committees"), systemImage: "building.columns")
+            }
+        }
+        if !app.scenes.scenes.isEmpty {
+            Menu {
+                ForEach(app.scenes.scenes) { scene in
+                    Button(scene.displayName) {
+                        app.show(.scene(scene.id))
+                    }
+                }
+                Divider()
+                Button(L("scenes.manage")) {
+                    app.show(.scenes)
+                }
+            } label: {
+                Label(L("scenes.title"), systemImage: "square.grid.2x2")
+            }
+        }
         Divider()
+        Button {
+            if app.state.online { app.refresh() } else { app.reconnect() }
+        } label: {
+            Label(L("toolbar.refresh"), systemImage: "arrow.clockwise")
+        }
+        .keyboardShortcut("r")
         Button {
             NSApplication.shared.activate()
             openWindow(id: LiveLogView.windowID)

@@ -63,6 +63,13 @@ pub(super) fn alias() -> SenatorName {
 /// set: the first of `[companion] claude_bin`, `[codex] bin`, `[agy] bin`
 /// set in `config`, else Claude Code.
 pub(crate) fn first_configured_runtime(config: &str) -> HostedRuntime {
+    first_configured_runtime_with(config, command_on_path)
+}
+
+fn first_configured_runtime_with(
+    config: &str,
+    has_command: impl Fn(&str) -> bool,
+) -> HostedRuntime {
     let table: toml::Table = config.parse().unwrap_or_default();
     let set = |section: &str, key: &str| {
         table
@@ -77,9 +84,50 @@ pub(crate) fn first_configured_runtime(config: &str) -> HostedRuntime {
         HostedRuntime::Codex
     } else if set("agy", "bin") {
         HostedRuntime::Agy
+    } else if has_command("claude") {
+        HostedRuntime::Claude
+    } else if has_command("codex") {
+        HostedRuntime::Codex
+    } else if has_command("agy") {
+        HostedRuntime::Agy
     } else {
         HostedRuntime::Claude
     }
+}
+
+fn command_on_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let candidates = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        format!("{name}.bat"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [name.to_string()];
+
+    std::env::split_paths(&paths).any(|dir| {
+        candidates.iter().any(|candidate| {
+            let full = dir.join(candidate);
+            if !full.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                full.metadata()
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
+    })
 }
 
 /// Where it was found, before anything is done about it.
@@ -359,23 +407,44 @@ mod tests {
 
     #[test]
     fn the_first_configured_runtime_is_taken_in_order() {
-        assert_eq!(first_configured_runtime(""), HostedRuntime::Claude);
+        let none = |_: &str| false;
         assert_eq!(
-            first_configured_runtime("[agy]\nbin = \"/x/agy\"\n[codex]\nbin = \"/x/codex\"\n"),
+            first_configured_runtime_with("", none),
+            HostedRuntime::Claude
+        );
+        assert_eq!(
+            first_configured_runtime_with(
+                "[agy]\nbin = \"/x/agy\"\n[codex]\nbin = \"/x/codex\"\n",
+                none
+            ),
             HostedRuntime::Codex
         );
         assert_eq!(
-            first_configured_runtime("[agy]\nbin = \"/x/agy\"\n"),
+            first_configured_runtime_with("[agy]\nbin = \"/x/agy\"\n", none),
             HostedRuntime::Agy
         );
         assert_eq!(
-            first_configured_runtime(
-                "[companion]\nclaude_bin = \"/x/claude\"\n[codex]\nbin = \"/x/codex\"\n"
+            first_configured_runtime_with(
+                "[companion]\nclaude_bin = \"/x/claude\"\n[codex]\nbin = \"/x/codex\"\n",
+                none
             ),
             HostedRuntime::Claude
         );
         assert_eq!(
-            first_configured_runtime("not toml ["),
+            first_configured_runtime_with("not toml [", none),
+            HostedRuntime::Claude
+        );
+        // When no binary is pinned in senate.toml, fall back to what is on PATH.
+        assert_eq!(
+            first_configured_runtime_with("", |cmd| cmd == "codex"),
+            HostedRuntime::Codex
+        );
+        assert_eq!(
+            first_configured_runtime_with("", |cmd| cmd == "agy"),
+            HostedRuntime::Agy
+        );
+        assert_eq!(
+            first_configured_runtime_with("", |cmd| matches!(cmd, "claude" | "codex")),
             HostedRuntime::Claude
         );
     }

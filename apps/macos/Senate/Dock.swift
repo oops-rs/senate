@@ -185,6 +185,19 @@ struct SenateCommands: Commands {
                 inWindow { $0.focusCommittees() }
             }
             .keyboardShortcut("3", modifiers: .command)
+            Button(L("tab.history")) {
+                inWindow { $0.select(.section(.history)) }
+            }
+            .keyboardShortcut("4", modifiers: .command)
+            Divider()
+            Toggle(L("roster.show_inactive"), isOn: Binding(
+                get: { app.showInactive },
+                set: { app.showInactive = $0 }
+            ))
+            Toggle(L("roster.show_archived"), isOn: Binding(
+                get: { store?.showArchived ?? false },
+                set: { next in inWindow { $0.showArchived = next } }
+            ))
             Divider()
             Button(L("nav.back")) { store?.back() }
                 .keyboardShortcut("[")
