@@ -343,9 +343,9 @@ enum Snapshot {
         host.isReleasedWhenClosed = false
         host.contentView = NSHostingView(rootView:
             Menu {
-                MenuContent(store: store)
+                MenuContent(app: store.app)
             } label: {
-                MenuBarLabel(store: store)
+                MenuBarLabel(app: store.app)
             }
             .menuStyle(.button)
             .menuIndicator(.hidden)

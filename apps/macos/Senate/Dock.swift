@@ -58,14 +58,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.shared = self
     }
 
-    /// Set by `SenateApp` once its store exists; links that came first
+    /// Set by `SenateApp` once its model exists; links that came first
     /// are routed then.
-    var store: CoreStore? {
+    var app: AppModel? {
         didSet {
-            guard let store, !early.isEmpty else { return }
+            guard let app, !early.isEmpty else { return }
             let waiting = early
             early = []
-            for url in waiting { store.links.open(LinkRouter.delivered(url), provenance: .system) }
+            route(waiting, in: app)
         }
     }
     /// `senate://` links delivered before the store was set (a link that
@@ -75,11 +75,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `senate://open/v1/…` links from the system: to the one router.
     /// They carry no proof of a click, so the router bounds activation.
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let store else {
+        guard let app else {
             early.append(contentsOf: urls.prefix(8))
             return
         }
-        for url in urls { store.links.open(LinkRouter.delivered(url), provenance: .system) }
+        route(urls, in: app)
+    }
+
+    /// Links to the front window's router (a new window's, with none open);
+    /// the router brings forward a window already showing where one leads.
+    private func route(_ urls: [URL], in app: AppModel) {
+        if let front = app.front {
+            for url in urls { front.links.open(LinkRouter.delivered(url), provenance: .system) }
+            return
+        }
+        app.withWindow { window in
+            for url in urls { window.links.open(LinkRouter.delivered(url), provenance: .system) }
+        }
     }
 
     /// The system's "open this URL" Apple Event, taken here rather than by
@@ -103,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A click on the Dock icon brings the window back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !hasVisibleWindows { store?.showWindow() }
+        if !hasVisibleWindows { app?.withWindow { _ in } }
         return true
     }
 
@@ -119,9 +131,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// Close, Edit (copy, paste, select all), Window and Help are the system's.
 /// The same shortcuts work menu-bar only, from the window's own buttons.
 struct SenateCommands: Commands {
-    let store: CoreStore
+    let app: AppModel
+    /// The focused main window's store: what these commands act on.
+    @FocusedValue(\.windowStore) private var focused
     /// The session page's Chat | Split | Terminal, the one the page reads.
     @AppStorage(SessionViewMode.key) private var sessionMode: SessionViewMode = .chat
+
+    /// The window acted on: the focused one, else the one last used.
+    private var store: CoreStore? { focused ?? app.front }
+
+    /// Do `body` in the window acted on, brought forward; with none open,
+    /// in a new one.
+    private func inWindow(_ body: @escaping (CoreStore) -> Void) {
+        if let store {
+            body(store)
+            store.showWindow()
+        } else {
+            app.withWindow(body)
+        }
+    }
 
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
@@ -136,55 +164,58 @@ struct SenateCommands: Commands {
                 }
             }
         }
+        // File: New Window (⌘N) opens on the Inbox; New Tab (⌘T) beside
+        // the window acted on, in its tab bar.
+        CommandGroup(replacing: .newItem) {
+            Button(L("window.new")) { app.openNewWindow() }
+                .keyboardShortcut("n")
+            Button(L("window.new_tab")) { app.openNewTab(from: store) }
+                .keyboardShortcut("t")
+        }
         CommandGroup(before: .sidebar) {
             Button(CoreStore.Section.inbox.title) {
-                store.select(.section(.inbox))
-                store.showWindow()
+                inWindow { $0.select(.section(.inbox)) }
             }
             .keyboardShortcut("1", modifiers: .command)
             Button(L("sidebar.secretary")) {
-                store.select(.secretary)
-                store.showWindow()
+                inWindow { $0.select(.secretary) }
             }
             .keyboardShortcut("2", modifiers: .command)
             Button(L("sidebar.committees")) {
-                store.focusCommittees()
-                store.showWindow()
+                inWindow { $0.focusCommittees() }
             }
             .keyboardShortcut("3", modifiers: .command)
             Divider()
-            Button(L("nav.back")) { store.back() }
+            Button(L("nav.back")) { store?.back() }
                 .keyboardShortcut("[")
-                .disabled(!store.canGoBack)
+                .disabled(store?.canGoBack != true)
             Divider()
             Button(L("toolbar.refresh")) {
-                if store.state.online { store.refresh() } else { store.reconnect() }
+                if app.state.online { app.refresh(report: store) } else { app.reconnect(report: store) }
             }
             .keyboardShortcut("r")
             Button(L("sidebar.search")) {
-                store.showWindow()
-                store.searchRequests += 1
+                inWindow { $0.searchRequests += 1 }
             }
             .keyboardShortcut("f")
             Button(L("quickjump.title")) {
-                store.showWindow()
-                store.quickJumpShown.toggle()
+                inWindow { $0.quickJumpShown.toggle() }
             }
             .keyboardShortcut("k")
             Button(LFallback("input.summon", "Ask Secretary")) {
-                store.showWindow()
-                store.summonSecretary()
+                inWindow { $0.summonSecretary() }
             }
             .keyboardShortcut("j")
-            Button(L("inspector.toggle")) { store.inspectorShown.toggle() }
+            Button(L("inspector.toggle")) { store?.inspectorShown.toggle() }
                 .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(store == nil)
             Divider()
         }
         CommandMenu(LFallback("menu.session", "Session")) {
             let active = activeSession
             let hosted = active?.hosted
-            let busy = hosted.map { store.isBusy("session:\($0.label)") } ?? false
-            let online = store.state.online
+            let busy = hosted.map { app.isBusy("session:\($0.label)") } ?? false
+            let online = app.state.online
             // A session with no running terminal shows its conversation.
             let terminal = online && hosted?.running == true
             SessionModeItems(
@@ -194,13 +225,13 @@ struct SenateCommands: Commands {
             Divider()
             if let h = hosted {
                 if h.running {
-                    Button(L("session.stop")) { Task { await store.pause(h) } }
+                    Button(L("session.stop")) { Task { await store?.pause(h) } }
                         .keyboardShortcut(SessionShortcut.stop)
                         .disabled(busy || !online)
-                    Button(L("session.force_stop")) { Task { await store.stop(h) } }
+                    Button(L("session.force_stop")) { Task { await store?.stop(h) } }
                         .disabled(busy || !online)
                 } else {
-                    Button(L("session.resume")) { Task { await store.resumeAny(h) } }
+                    Button(L("session.resume")) { Task { await store?.resumeAny(h) } }
                         .keyboardShortcut(SessionShortcut.resume)
                         .disabled(busy || !online)
                 }
@@ -219,22 +250,20 @@ struct SenateCommands: Commands {
             }
         }
         CommandMenu(L("scenes.title")) {
-            ForEach(store.scenes.scenes) { scene in
+            ForEach(app.scenes.scenes) { scene in
                 Button(scene.displayName) {
-                    store.select(.scene(scene.id))
-                    store.showWindow()
+                    inWindow { $0.select(.scene(scene.id)) }
                 }
             }
-            if !store.scenes.scenes.isEmpty { Divider() }
+            if !app.scenes.scenes.isEmpty { Divider() }
             Button(L("scenes.manage")) {
-                store.select(.scenes)
-                store.showWindow()
+                inWindow { $0.select(.scenes) }
             }
         }
     }
 
     private var activeSession: SessionLine? {
-        guard case let .session(id) = store.place else { return nil }
+        guard let store, case let .session(id) = store.place else { return nil }
         return store.session(id)
     }
 }

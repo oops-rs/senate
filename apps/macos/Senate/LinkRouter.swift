@@ -119,8 +119,7 @@ final class LinkRouter {
         // A thread a link opens without the person's click is shown unread:
         // only their own action moves its read marker.
         if case let .shown(.thread(key)) = outcome { store?.unreadShown = gesture ? nil : key }
-        show(outcome, link: link)
-        bringForward(gesture: gesture)
+        if show(outcome, link: link) { bringForward(gesture: gesture) }
     }
 
     /// A link as the system delivered it. A Debug build registers
@@ -303,14 +302,23 @@ final class LinkRouter {
 
     // MARK: Showing
 
-    private func show(_ outcome: Outcome, link: AppLinkRoute) {
-        guard let store else { return }
+    /// Show where a link leads; false when another window already shows
+    /// it, brought forward instead.
+    @discardableResult
+    private func show(_ outcome: Outcome, link: AppLinkRoute) -> Bool {
+        guard let store else { return true }
         switch outcome {
         case .rejected: break
-        case let .shown(place): store.place = place
+        case let .shown(place):
+            if let other = store.app.window(showing: place), other !== store {
+                other.showWindow()
+                return false
+            }
+            store.place = place
         case .unavailable: store.place = .unavailable
         case let .confirm(other): store.place = .confirmSenate(other, link.canonical)
         }
+        return true
     }
 
     /// The person said yes to another Senate: show it. This app reads the

@@ -129,7 +129,7 @@ struct CommitteeWaiting: Identifiable {
     var id: String { committee }
 }
 
-extension CoreStore {
+extension AppModel {
     /// The hosted terminals with a permission prompt waiting.
     var prompts: [HostedSession] {
         state.sessions.filter { $0.promptSince != nil }
@@ -209,6 +209,45 @@ extension CoreStore {
         return prompts + approvals
     }
 
+    /// The number of items that need attention in each section.
+    func count(_ section: CoreStore.Section) -> Int {
+        switch section {
+        case .inbox: Int(state.inboxFeed.counts.needsMe)
+        case .commissions: state.commissions.filter { $0.bucket != "in_progress" }.count
+        case .conferences: state.conferences.count(where: \.isActive)
+        case .approvals: approvalsCount
+        case .senates, .history: 0
+        }
+    }
+
+    /// Where a waiting item is answered: a prompt on its session's page, a
+    /// thread itself, an approval or an item for the Speaker among the
+    /// approvals.
+    func destination(_ item: Waiting) -> CoreStore.Place {
+        switch item.kind {
+        case let .prompt(session): .session(session.sessionId)
+        case .approval, .docket: .section(.approvals)
+        case let .thread(thread): .thread(thread.key)
+        }
+    }
+}
+
+/// What waits, as every window reads it from the app's model.
+extension CoreStore {
+    var prompts: [HostedSession] { app.prompts }
+    var personThreads: [InboxThread] { app.personThreads }
+    var inboxThreads: [InboxThread] { app.inboxThreads }
+    var deskThreads: [InboxThread] { app.deskThreads }
+    var approvalsCount: Int { app.approvalsCount }
+    var agentThreads: [InboxThread] { app.agentThreads }
+    var docketEntries: [DocketEntry] { app.docketEntries }
+    var waitingCount: Int { app.waitingCount }
+    var waiting: [Waiting] { app.waiting }
+    var waitingByCommittee: [CommitteeWaiting] { app.waitingByCommittee }
+    var permissionsWaiting: [Waiting] { app.permissionsWaiting }
+    func count(_ section: Section) -> Int { app.count(section) }
+    func waitingMenu(now: Date = .now) -> WaitingMenu { app.waitingMenu(now: now) }
+
     /// Open the window on what waits: a prompt on its session's page, a
     /// thread itself, an approval or an item for the Speaker among the
     /// approvals.
@@ -220,13 +259,7 @@ extension CoreStore {
     /// Where a waiting item is answered: a prompt on its session's page, a
     /// thread itself, an approval or an item for the Speaker among the
     /// approvals.
-    func destination(_ item: Waiting) -> Place {
-        switch item.kind {
-        case let .prompt(session): .session(session.sessionId)
-        case .approval, .docket: .section(.approvals)
-        case let .thread(thread): .thread(thread.key)
-        }
-    }
+    func destination(_ item: Waiting) -> Place { app.destination(item) }
 }
 
 /// The menu bar's menu: one line saying how much waits, and the first few
@@ -267,7 +300,7 @@ struct WaitingMenu: Equatable {
     }
 }
 
-extension CoreStore {
+extension AppModel {
     /// What the menu bar's menu shows now.
     func waitingMenu(now: Date = .now) -> WaitingMenu {
         if setupError != nil {

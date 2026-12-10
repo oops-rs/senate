@@ -114,10 +114,10 @@ extension CoreStore {
     /// Read and follow the open session's conversation; let go of one no
     /// longer open. Called whenever the place changes.
     func syncTimeline() {
-        let open = timelineSessionId(for: place)
+        let open = closed ? nil : timelineSessionId(for: place)
         guard timeline?.sessionId != open else { return }
         if let old = timeline {
-            core?.stopTimeline(sessionId: old.sessionId)
+            app.timelines.stop(core: core, sessionId: old.sessionId, owner: self)
             // Still on the window's stack: kept, to come back to as it was
             // (older pages read included), no longer followed meanwhile.
             parked[old.sessionId] = old
@@ -196,7 +196,9 @@ extension CoreStore {
         guard let core else { return }
         let (stream, continuation) = AsyncStream.makeStream(of: TimelineEvent.self)
         do {
-            try core.watchTimeline(sessionId: t.sessionId, after: t.lastSeq ?? 0, listener: TimelineEvents(continuation))
+            // Shared with any other window showing this session.
+            try app.timelines.watch(core: core, sessionId: t.sessionId, after: t.lastSeq ?? 0, owner: self,
+                                    listener: TimelineEvents(continuation))
         } catch {
             t.error = describe(error)
             return

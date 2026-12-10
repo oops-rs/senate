@@ -4,11 +4,11 @@ import SenateCore
 
 @MainActor
 enum PersonApprovalPresenter {
-    static func watch(store: CoreStore) async {
+    static func watch(app: AppModel) async {
         var shown = Set<String>()
         var lastNotice: String?
         while !Task.isCancelled {
-            if let home = store.senateHome, NSApp.modalWindow == nil {
+            if let home = app.senateHome, NSApp.modalWindow == nil {
                 let policy = await Task.detached(priority: .utility) {
                     personSecurityStatus(home: home)
                 }.value

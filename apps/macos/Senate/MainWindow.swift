@@ -329,8 +329,13 @@ private struct Shortcuts: View {
                 }
                 .keyboardShortcut("r")
             }
-            // ⌘K and ⌥⌘I: the View menu's while Senate is in the Dock.
+            // ⌘K and ⌥⌘I: the View menu's while Senate is in the Dock;
+            // so are ⌘N and ⌘T (File).
             if !store.showInDock {
+                Button(L("window.new")) { store.app.openNewWindow() }
+                    .keyboardShortcut("n")
+                Button(L("window.new_tab")) { store.app.openNewTab(from: store) }
+                    .keyboardShortcut("t")
                 Button(L("quickjump.title")) { store.quickJumpShown.toggle() }
                     .keyboardShortcut("k")
                 Button(LFallback("input.summon", "Ask Secretary")) { store.summonSecretary() }
@@ -695,6 +700,10 @@ private struct CommitteeGroup: View {
             .onHover { hovered = $0 }
             .help(group.committee.map { L("committees.open", $0) } ?? "")
             .contextMenu {
+                if let committee = group.committee {
+                    OpenInNewWindowButton(store: store, place: .committee(committee))
+                    Divider()
+                }
                 if let committee = group.committee, let spawn {
                     Button(L("sidebar.new_session_menu")) { spawn(committee) }
                         .disabled(!store.state.online)
@@ -1001,6 +1010,8 @@ private struct SessionMenu: View {
     @AppStorage(SessionViewMode.key) private var mode: SessionViewMode = .chat
 
     var body: some View {
+        OpenInNewWindowButton(store: store, place: .session(session.sessionId))
+        Divider()
         if let h = session.hosted {
             if h.running {
                 ForEach(SessionViewMode.allCases) { m in
@@ -1017,6 +1028,18 @@ private struct SessionMenu: View {
             Divider()
         }
         CopySenator(label: session.hosted?.label, mention: session.mention)
+    }
+}
+
+/// A sidebar row's Open in New Window: a window of its own on the page.
+private struct OpenInNewWindowButton: View {
+    let store: CoreStore
+    let place: CoreStore.Place
+
+    var body: some View {
+        Button(L("window.open_new"), systemImage: "macwindow.badge.plus") {
+            store.app.openNewWindow(place)
+        }
     }
 }
 
