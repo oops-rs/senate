@@ -1259,6 +1259,7 @@ macro_rules! request_selector {
             | Request::DeskItem { .. }
             | Request::DeskDecide { .. }
             | Request::DeskApproveBatch { .. }
+            | Request::RecordDecision { .. }
             | Request::SetSecretarySession { .. }
             | Request::Desk { .. }
             | Request::SetUnsafeMode { .. }

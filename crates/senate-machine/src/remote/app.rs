@@ -124,6 +124,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Seen { .. }
         | Request::Answer { .. }
         | Request::Take { .. }
+        | Request::RecordDecision { .. }
         | Request::Task { .. }
         | Request::ThreadMutate { .. }
         | Request::Say { .. }
@@ -262,6 +263,18 @@ mod tests {
         assert_eq!(required_scope(&batch), Some(AppScope::Speaker));
         assert_eq!(admit(&batch, &all(), false), Err(Refusal::Unverified));
         assert_eq!(admit(&batch, &all(), true), Ok(AppScope::Speaker));
+    }
+
+    #[test]
+    fn recording_a_decision_is_a_control_act_like_saying() {
+        let decide = request(serde_json::json!({
+            "op": "record_decision", "committee": "senate", "summary": "Ship it"
+        }));
+        let say =
+            request(serde_json::json!({"op": "say", "session": {}, "kind": "note", "body": "hi"}));
+        assert_eq!(required_scope(&decide), Some(AppScope::Control));
+        assert_eq!(required_scope(&decide), required_scope(&say));
+        assert_eq!(admit(&decide, &all(), false), Ok(AppScope::Control));
     }
 
     #[test]

@@ -542,6 +542,14 @@ impl Shared {
                 id,
                 committee,
             } => wrap(on_heap(|| self.on_take(&session, thread, id, committee)).await),
+            Request::RecordDecision {
+                committee,
+                thread,
+                summary,
+                id,
+            } => wrap(
+                on_heap(|| self.on_record_decision(committee, thread, summary, id)).await,
+            ),
             Request::Say {
                 session,
                 committee,

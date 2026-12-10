@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use senate_core::{Address, Brief};
+use senate_core::{Address, Brief, CommitteeId, EventId, Locale, Seq};
 use senate_machine::host::view::{Band, Headline, Touch, checkpoint_lines, summary_line};
-use senate_machine::ipc::{Request, SessionSelector};
+use senate_machine::ipc::{Posted, Request, SessionSelector};
 
 use crate::ffi::{AppCore, CoreError};
 use crate::tree::{SessionGroup, SessionStatus};
@@ -193,6 +193,72 @@ pub async fn committee_brief(
         .on_runtime(move |driver| async move { driver.read(&request).await })
         .await?;
     Ok(brief.into())
+}
+
+/// The request that records the person's decision on `committee`, in
+/// `thread` when given: refused when `summary` is empty.
+fn decision_request(
+    committee: CommitteeId,
+    thread: Option<u64>,
+    summary: &str,
+    locale: Locale,
+) -> Result<Request, CoreError> {
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return Err(CoreError::Invalid {
+            message: locale
+                .pick("决定的内容为空", "the decision is empty")
+                .to_string(),
+        });
+    }
+    Ok(Request::RecordDecision {
+        committee,
+        thread: thread.map(Seq),
+        summary: summary.to_string(),
+        // One id per decision: a retry of the same request is the same one.
+        id: Some(EventId::new()),
+    })
+}
+
+/// Record a decision as the person (the human's gavel): a `decision` in
+/// the committee log in their own name, in the thread `thread` belongs to
+/// when given. Agents only propose decisions; this is the person's to do,
+/// and the daemon refuses it from an agent's terminal. The committee's
+/// brief and inboxes follow as state.
+#[uniffi::export]
+pub async fn record_decision(
+    core: Arc<AppCore>,
+    committee: String,
+    thread: Option<u64>,
+    summary: String,
+) -> Result<(), CoreError> {
+    let committee = core.committee_id(&committee)?;
+    let request = decision_request(committee.clone(), thread, &summary, core.locale())?;
+    core.on_runtime(move |driver| async move {
+        let posted = driver.read::<Posted>(&request).await;
+        driver.refresh_committee(&committee).await;
+        driver.changed();
+        driver.publish_now();
+        posted
+    })
+    .await
+    .map(drop)
+}
+
+/// Close (archive) a thread as the person, first recording `decision` in
+/// it when one is given. When the decision is refused the thread stays
+/// open.
+#[uniffi::export]
+pub async fn close_thread_with_decision(
+    core: Arc<AppCore>,
+    committee: String,
+    thread: u64,
+    decision: Option<String>,
+) -> Result<(), CoreError> {
+    if let Some(summary) = decision.filter(|d| !d.trim().is_empty()) {
+        record_decision(Arc::clone(&core), committee.clone(), Some(thread), summary).await?;
+    }
+    core.close(committee, thread).await
 }
 
 #[cfg(test)]

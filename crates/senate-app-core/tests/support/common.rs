@@ -1488,6 +1488,17 @@ fn handle(world: &Mutex<World>, events: &broadcast::Sender<WatchEvent>, request:
                 Reply::err(IpcError::new("not_found", format!("no conference {id}")))
             }
         }
+        // The person's gavel: a decision in their name, refused as the
+        // daemon refuses one when the summary says so.
+        Request::RecordDecision {
+            thread, summary, ..
+        } => {
+            if summary.contains("refuse") {
+                Reply::err(IpcError::bad_request("fake: refused decision"))
+            } else {
+                Reply::ok(&posted(thread.unwrap_or(Seq(200))))
+            }
+        }
         other => Reply::err(IpcError::bad_request(format!("fake: {other:?}"))),
     }
 }

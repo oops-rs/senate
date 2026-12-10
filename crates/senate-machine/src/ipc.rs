@@ -2062,6 +2062,19 @@ pub enum Request {
         id: EventId,
         decision: DeskDecision,
     },
+    /// The person records a decision on a committee, in their own name
+    /// (`senator::<person>`): a `decision` event, in `thread` when given.
+    /// Agents only propose decisions; the daemon refuses this from an
+    /// agent's process tree and the server refuses a decision from an agent.
+    RecordDecision {
+        committee: CommitteeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<Seq>,
+        summary: String,
+        /// The decision's event id; a retry resends the same one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<EventId>,
+    },
     /// Forward and authorize several exact desk requests on one
     /// confirmation by the person. Each item keeps its own id, seal and
     /// destination check, and comes back with its own result.

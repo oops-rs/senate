@@ -12,7 +12,9 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use senate_core::{Address, Locale, SenatorName};
-use senate_machine::ipc::{LocalSessionRow, SessionActivity, SessionDelivery, SessionRow};
+use senate_machine::ipc::{
+    LocalSessionRow, SessionActivity, SessionDelivery, SessionRow, StatusReply,
+};
 use senate_machine::session::Runtime;
 use senate_machine::sessions::sidebar_order_key;
 
@@ -228,12 +230,10 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
     let locale = model.locale;
     let mut lines = Vec::new();
     if let Some(reply) = &model.sessions {
-        lines.extend(
-            reply
-                .rows
-                .iter()
-                .map(|r| (r.sidebar_started_at(), hosted_line(r, waiting, locale))),
-        );
+        lines.extend(reply.rows.iter().map(|r| {
+            let line = hosted_line(r, model.status.as_ref(), waiting, locale);
+            (r.sidebar_started_at(), line)
+        }));
         lines.extend(
             reply
                 .local_rows
@@ -372,7 +372,12 @@ fn attention_status(tier: crate::AttentionTier, status: SessionStatus) -> Sessio
     }
 }
 
-fn hosted_line(r: &SessionRow, waiting: &[Waiting], locale: Locale) -> SessionLine {
+fn hosted_line(
+    r: &SessionRow,
+    daemon: Option<&StatusReply>,
+    waiting: &[Waiting],
+    locale: Locale,
+) -> SessionLine {
     let unread = unread_from(&r.primary, waiting);
     let running = r.is_running();
     let working = r.working && running;
@@ -385,7 +390,7 @@ fn hosted_line(r: &SessionRow, waiting: &[Waiting], locale: Locale) -> SessionLi
         running,
     );
     let st = attention_status(r.attention_tier, st);
-    let hosted = HostedSession::from(r);
+    let hosted = HostedSession::of(r, daemon);
     SessionLine {
         attention_tier: Some(r.attention_tier),
         attention_since: r.attention_since,

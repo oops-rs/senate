@@ -390,6 +390,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         // Person-acting or operator/admin/harness-only requests: always refused.
         Request::Say { .. }
         | Request::Take { .. }
+        | Request::RecordDecision { .. }
         | Request::ChatSend { .. }
         | Request::SetCard { .. }
         | Request::RemoteControl { .. }
@@ -622,6 +623,58 @@ mod tests {
         assert_eq!(dup.kind(), io::ErrorKind::AlreadyExists);
 
         drop(reg);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    /// An agent's process tree cannot record a decision; the person (the
+    /// daemon's own in-process caller here) can.
+    #[tokio::test]
+    async fn an_agent_process_is_refused_the_gavel_and_the_person_is_not() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let front = test_front(dir.path()).await;
+        let shared = front.primary().clone();
+        let bridge = BridgeContext::for_shared(Arc::clone(&shared));
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id().unwrap();
+        let registration = bridge
+            .register(
+                new_session_id(),
+                "local-helper".parse().unwrap(),
+                "ops".parse().unwrap(),
+                dir.path().to_path_buf(),
+                child_pid,
+            )
+            .unwrap();
+
+        let decide = Request::RecordDecision {
+            committee: "ops".parse().unwrap(),
+            thread: Some(Seq(3)),
+            summary: "Ship it".into(),
+            id: None,
+        };
+        assert!(refusal(&decide).is_some());
+        let guidance = approval_guard::person_only(&decide).expect("person-only");
+        let refused = front
+            .refuse_agent_caller(Some(child_pid), guidance)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("senator::local-helper"),
+            "unexpected refusal: {}",
+            refused.message
+        );
+        assert!(
+            front
+                .refuse_agent_caller(Some(std::process::id()), guidance)
+                .await
+                .is_ok()
+        );
+
+        drop(registration);
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
