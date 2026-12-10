@@ -18,7 +18,7 @@ final class ThreadsModel {
     /// The last seq the person saw of each thread (`committee:root`).
     private(set) var seen: [String: UInt64] = [:]
 
-    @ObservationIgnored weak var store: CoreStore?
+    @ObservationIgnored weak var app: AppModel?
     @ObservationIgnored private var watch: UInt64?
     @ObservationIgnored private var cursors: [String: UInt64] = [:]
     @ObservationIgnored private var pending: Set<String> = []
@@ -63,7 +63,7 @@ final class ThreadsModel {
 
     /// Read every committee's first page and follow their activity.
     func start(committees: [String], archived: Bool) async {
-        guard let core = store?.core else { return }
+        guard let core = app?.core else { return }
         if archived != self.archived {
             self.archived = archived
             rows = [:]
@@ -76,7 +76,7 @@ final class ThreadsModel {
     }
 
     func stop() {
-        if let watch { store?.core?.stopActivity(id: watch) }
+        if let watch { app?.core?.stopActivity(id: watch) }
         watch = nil
         reload?.cancel()
     }
@@ -94,7 +94,7 @@ final class ThreadsModel {
     }
 
     private func read(_ committee: String) async {
-        guard let core = store?.core else { return }
+        guard let core = app?.core else { return }
         guard let page = try? await core.committeeThreads(
             committee: committee, includeArchived: archived, limit: Self.page, cursor: nil
         ) else { return }
@@ -133,7 +133,7 @@ final class ThreadsModel {
 
     /// The rest of a committee's threads ("Show all").
     func all(_ committee: String) async -> [CommitteeThread] {
-        guard let core = store?.core else { return [] }
+        guard let core = app?.core else { return [] }
         var out: [CommitteeThread] = []
         var cursor: String?
         repeat {

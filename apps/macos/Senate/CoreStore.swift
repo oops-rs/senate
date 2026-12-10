@@ -4,10 +4,11 @@ import Observation
 import SwiftUI
 import SenateCore
 
-/// The app's one source of truth: the latest `AppState` snapshot from the
-/// Rust core, plus what only the UI knows (the tab, the agent filter, reply
-/// drafts, buttons in flight). Every action goes to the core; its result
-/// comes back as state.
+/// One window's store: what it shows (its page, its stack, the thread or
+/// conversation open, its sidebar and inspector), over the app's shared
+/// `AppModel` (the one core, its latest `AppState`, the actions in
+/// flight). Every action goes to the core; its result comes back as state,
+/// to every window.
 ///
 /// The core is reached only through `AppCoreProtocol`, UniFFI's protocol
 /// for `AppCore`: the app's one door to the daemon (tests pass a fake).
@@ -63,13 +64,12 @@ final class CoreStore {
         case confirmSenate(LinkRouter.SenateSwitch, String)
     }
 
-    private(set) var state: AppState = .placeholder {
-        didSet {
-            if state.lastError != oldValue.lastError { dismissedCoreError = nil }
-        }
-    }
+    /// The app's shared model: the core, its state, what is in flight.
+    @ObservationIgnored let app: AppModel
+    /// The latest snapshot from the core, the same in every window.
+    var state: AppState { app.state }
     /// The core could not start (a bad Senate home); `connect()` retries.
-    private(set) var setupError: String?
+    var setupError: String? { app.setupError }
     private(set) var toast: AppToast?
     private(set) var dismissedCoreError: String?
 
@@ -137,9 +137,9 @@ final class CoreStore {
     var timeline: SessionTimeline?
     /// Notes sent to a session from its composer, by session id, not yet
     /// in its conversation: shown at its foot until the session's own card
-    /// for them (the same committee and seq) arrives. Kept across pages,
-    /// not across a restart.
-    private(set) var sentNotes: [String: [SentLocal]] = [:]
+    /// for them (the same committee and seq) arrives. Kept across pages
+    /// and windows, not across a restart.
+    var sentNotes: [String: [SentLocal]] { app.sentNotes }
     /// Sessions' conversations left for a page pushed above them, by
     /// session id: Back shows them as they were.
     @ObservationIgnored var parked: [String: SessionTimeline] = [:]
@@ -149,13 +149,15 @@ final class CoreStore {
     }
     private static let foldedKey = "foldedCommittees"
     /// Show agents, sessions and committees that are no longer active
-    /// (the roster's own rule, from the core). Off by default; remembered.
-    var showInactive = false {
-        didSet { defaults.set(showInactive, forKey: Self.showInactiveKey) }
+    /// (the roster's own rule, from the core): every window's. Off by
+    /// default; remembered.
+    var showInactive: Bool {
+        get { app.showInactive }
+        set { app.showInactive = newValue }
     }
-    private static let showInactiveKey = "showInactive"
-    /// List the archived committees in the sidebar, dimmed, each with
-    /// Unarchive. Off by default; remembered. The roster leaves them out.
+    /// List the archived committees in this window's sidebar, dimmed, each
+    /// with Unarchive. Off by default; the last choice is a new window's.
+    /// The roster leaves them out.
     var showArchived = false {
         didSet {
             defaults.set(showArchived, forKey: Self.showArchivedKey)
@@ -167,18 +169,13 @@ final class CoreStore {
     private(set) var archived: [String] = []
     /// Show Senate in the Dock (a regular app with a main menu), or keep it
     /// in the menu bar only. On unless turned off; applies at once.
-    var showInDock = true {
-        didSet {
-            defaults.set(showInDock, forKey: Dock.key)
-            if applyDock { Dock.apply(showInDock: showInDock) }
-        }
+    var showInDock: Bool {
+        get { app.showInDock }
+        set { app.showInDock = newValue }
     }
-    /// Whether changing `showInDock` changes the running app (not for the
-    /// tests' stores).
-    @ObservationIgnored private var applyDock = false
-    /// The window's inspector (its right column), shown or not;
-    /// remembered. Unset, it starts open on a screen wide enough for three
-    /// columns.
+    /// The window's inspector (its right column), shown or not; the last
+    /// choice is a new window's. Unset, it starts open on a screen wide
+    /// enough for three columns.
     var inspectorShown = true {
         didSet { defaults.set(inspectorShown, forKey: Self.inspectorKey) }
     }
@@ -203,61 +200,71 @@ final class CoreStore {
     var searchRequests = 0
     /// Asks the sidebar to focus the Committees list (⌘3).
     var committeeFocusRequests = 0
-    /// Keys of rows with an action in flight.
-    private(set) var busy: Set<String> = []
+    /// Keys of rows with an action in flight, in any window.
+    var busy: Set<String> { app.busy }
 
-    @ObservationIgnored private let makeCore: MakeCore
-    @ObservationIgnored private(set) var core: (any AppCoreProtocol)?
-    @ObservationIgnored private var events: Task<Void, Never>?
-    @ObservationIgnored private var openWindow: OpenWindowAction?
-    @ObservationIgnored private(set) var openSettings: OpenSettingsAction?
-    @ObservationIgnored private let notifier = Notifier()
+    /// The core, shared by every window.
+    var core: (any AppCoreProtocol)? { app.core }
+    var openSettings: OpenSettingsAction? { app.openSettings }
     /// History: ended and stopped sessions, and the search.
     let history = HistoryModel()
-    /// The committees' threads, for the sidebar.
-    let threads: ThreadsModel
+    /// The committees' threads, for the sidebar (every window's).
+    var threads: ThreadsModel { app.threads }
     /// A search match to show once its session is open.
     var reveal: Reveal?
     /// The name and picture set in this app.
-    let profile = LocalProfile()
+    var profile: LocalProfile { app.profile }
     /// `senate://open/v1/…` links: the one validator and router.
     let links = LinkRouter()
     /// The installed scenes.
-    let scenes: SceneLibrary
+    var scenes: SceneLibrary { app.scenes }
     /// Each scene's page, kept while it stays installed (by scene id).
     @ObservationIgnored var scenePages: [String: (page: SceneWebPage, list: ObserveList)] = [:]
-    /// The conversation page: one web view, kept, for sessions and threads.
-    @ObservationIgnored lazy var page = ConversationPage(store: self)
+    /// The conversation page: one web view, kept, for sessions and threads
+    /// in this window.
+    var page: ConversationPage {
+        if let madePage { return madePage }
+        let made = ConversationPage(store: self)
+        madePage = made
+        return made
+    }
+    @ObservationIgnored private var madePage: ConversationPage?
     @ObservationIgnored private let defaults: UserDefaults
+    /// The window this store shows in, once it is on screen.
+    @ObservationIgnored private(set) weak var window: NSWindow?
+    @ObservationIgnored private var windowObservers: [any NSObjectProtocol] = []
+    /// The window closed: nothing of it is followed any more.
+    @ObservationIgnored private(set) var closed = false
+    /// The core's last warning as this window last saw it.
+    @ObservationIgnored private var seenCoreError: String?
 
-    init(
-        makeCore: @escaping MakeCore = CoreStore.realCore,
-        defaults: UserDefaults = .standard,
-        notifications: Bool = true,
-        scenes: SceneLibrary? = nil
-    ) {
-        self.makeCore = makeCore
-        self.scenes = scenes ?? CoreStore.defaultScenes()
-        threads = ThreadsModel(defaults: defaults)
-        self.defaults = defaults
-        input = InputBar(defaults: defaults)
-        showInactive = defaults.bool(forKey: Self.showInactiveKey)
+    /// A window's store over the app's model, opened on `place` (else the
+    /// Inbox).
+    init(app: AppModel, place: Place? = nil) {
+        self.app = app
+        defaults = app.defaults
+        input = InputBar(defaults: app.defaults)
         showArchived = defaults.bool(forKey: Self.showArchivedKey)
-        showInDock = Dock.showsInDock(defaults)
-        applyDock = notifications
         folded = Set(defaults.stringArray(forKey: Self.foldedKey) ?? [])
         inspectorShown = defaults.object(forKey: Self.inspectorKey) != nil
             ? defaults.bool(forKey: Self.inspectorKey)
             : (NSScreen.main?.visibleFrame.width ?? 0) >= 1440
         inspectorTab = defaults.string(forKey: Self.inspectorTabKey).flatMap(InspectorTab.init(rawValue:)) ?? .context
+        seenCoreError = app.state.lastError
         history.store = self
-        threads.store = self
         links.store = self
-        if notifications {
-            notifier.handle = { [weak self] action in await self?.perform(action) }
-            notifier.setUp()
-        }
-        connect()
+        app.register(self)
+        if let place { select(place) }
+    }
+
+    /// A store with a model of its own (one window's app: the tests).
+    convenience init(
+        makeCore: @escaping MakeCore = CoreStore.realCore,
+        defaults: UserDefaults = .standard,
+        notifications: Bool = true,
+        scenes: SceneLibrary? = nil
+    ) {
+        self.init(app: AppModel(makeCore: makeCore, defaults: defaults, notifications: notifications, scenes: scenes))
     }
 
     /// Set to `1` for a run that only connects to its daemon
@@ -298,15 +305,6 @@ final class CoreStore {
     /// `~/.senate`.
     nonisolated static let homeKey = "senateHome"
 
-    /// The app's store. As the unit tests' host, the app connects to
-    /// nothing and posts nothing: the tests make their own stores.
-    static func forApp() -> CoreStore {
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            return CoreStore(makeCore: { throw CoreError.Setup(message: "testing") }, notifications: false)
-        }
-        return CoreStore(notifications: !headless)
-    }
-
     /// The real core. The Senate home: `$SENATE_HOME` when set (development
     /// runs), else the one chosen in Settings, else `~/.senate`. The
     /// language is the one the bundle was localized into, so the core's
@@ -318,7 +316,7 @@ final class CoreStore {
     }
 
     /// The Senate home the core uses.
-    var senateHome: String? { core?.senateHome() }
+    var senateHome: String? { app.senateHome }
 
     /// The app itself, not the unit tests' host and not a headless run:
     /// what may install a daemon or look for updates.
@@ -331,70 +329,24 @@ final class CoreStore {
     /// Install and start the daemon from the app's own binaries (or start
     /// an app-managed one again), then reach it.
     func installManagedDaemon(_ managed: ManagedDaemon = .forApp()) async throws {
-        let person = ManagedDaemon.handle(NSUserName())
-        try await Task.detached {
-            try managed.install(path: ManagedDaemon.loginPath(), person: person)
-        }.value
-        reconnect()
+        try await app.installManagedDaemon(managed)
     }
 
-    /// At launch: when the app's binaries changed since it installed its
-    /// daemon (the app was updated), put the new ones in and restart the
-    /// service on them.
-    func syncManagedDaemon(_ managed: ManagedDaemon = .forApp()) async {
-        guard managed.needsSync, managed.manages(homeInUse: senateHome) else { return }
-        do {
-            try await Task.detached { try managed.sync(path: ManagedDaemon.loginPath()) }.value
-            reconnect()
-        } catch {
-            Log.app.error("managed daemon sync: \(error.localizedDescription, privacy: .public)")
-            actionError = error.localizedDescription
-        }
-    }
+    /// Start over with another Senate home (Settings): every window starts
+    /// again on its Inbox, over a new core.
+    func restart() { app.restart() }
 
-    /// Start over with another Senate home (Settings): the old core and its
-    /// connection go, a new one connects.
-    func restart() {
+    /// The core went: this window lets go of what it read of the old one.
+    func restarted() {
         input.reset()
-        events?.cancel()
-        events = nil
         // Scene pages hold the old Senate's grants and storage: closed.
         for id in Array(scenePages.keys) { dropScenePage(id) }
-        core = nil
-        state = .placeholder
         thread = nil
         place = .section(.inbox)
-        connect()
     }
 
     /// Make and start the core. After a setup error, tries again.
-    func connect() {
-        guard core == nil else { return }
-        let (stream, continuation) = AsyncStream.makeStream(of: CoreEvent.self)
-        do {
-            let core = try makeCore()
-            state = core.snapshot()
-            try core.start(listener: CoreEvents(continuation))
-            self.core = core
-            setupError = nil
-        } catch {
-            continuation.finish()
-            setupError = describe(error)
-            Log.app.error("the core could not start: \(self.setupError ?? "", privacy: .public)")
-            return
-        }
-        // The core's callbacks, in the order it made them, on the main actor.
-        events = Task { [weak self] in
-            for await event in stream {
-                guard let self else { return }
-                self.handle(event)
-            }
-        }
-    }
-
-    deinit {
-        events?.cancel()
-    }
+    func connect() { app.connect() }
 
     /// The agents whose inbox the app can read: the active ones, and any
     /// with something waiting, unless inactive ones are shown too.
@@ -565,12 +517,7 @@ final class CoreStore {
         }
     }
 
-    func session(_ id: String) -> SessionLine? {
-        for group in state.groups {
-            if let s = group.sessions.first(where: { $0.sessionId == id }) { return s }
-        }
-        return nil
-    }
+    func session(_ id: String) -> SessionLine? { app.session(id) }
 
     /// The fixed pages at the head of the sidebar.
     var sections: [Section] { [.inbox] }
@@ -690,49 +637,22 @@ final class CoreStore {
         }
     }
 
-    /// The number of items that need attention in each section.
-    func count(_ section: Section) -> Int {
-        switch section {
-        case .inbox: Int(state.inboxFeed.counts.needsMe)
-        case .commissions: state.commissions.filter { $0.bucket != "in_progress" }.count
-        case .conferences: state.conferences.count(where: \.isActive)
-        case .approvals: approvalsCount
-        case .senates, .history: 0
-        }
-    }
-
     // MARK: From the core
 
-    func handle(_ event: CoreEvent) {
-        switch event {
-        case let .state(next): Perf.measure("apply", "\(next.inbox.count) threads") { apply(next) }
-        case let .approval(approval): notifier.approvalRequested(approval)
-        case let .person(note): notifier.forPerson(note)
-        case let .prompt(session): notifier.promptWaiting(session)
-        }
-    }
+    func handle(_ event: CoreEvent) { app.handle(event) }
 
-    private func apply(_ next: AppState) {
-        Mentions.shared.update()
-        // An approval answered anywhere takes its banner down.
-        let still = Set(next.approvals.map(\.id))
-        for gone in state.approvals.map(\.id) where !still.contains(gone) {
-            notifier.withdrawApproval(gone)
+    /// The core said something new (`AppModel.apply`): what this window
+    /// shows follows it.
+    func stateChanged() {
+        if state.lastError != seenCoreError {
+            seenCoreError = state.lastError
+            dismissedCoreError = nil
         }
-        state = next
-        if next.online { Perf.online() }
-        if applyDock { Dock.badge(state.online ? waitingCount : 0) }
         if let filter = agentFilter, !state.agents.contains(where: { $0.path == filter }) {
             agentFilter = nil
         }
         if let timeline, let line = session(timeline.sessionId) {
             timeline.working = line.working || timeline.working && line.status == .working
-        }
-        // The secretary read again when its session comes, goes or changes.
-        let seat = secretaryLine(in: next).map { "\($0.sessionId) \($0.status)" } ?? "none"
-        if state.online, seat != secretarySeat || secretary == nil {
-            secretarySeat = seat
-            Task { await refreshSecretary() }
         }
         if case .secretary = place { syncTimeline() }
         if case let .conference(id) = place {
@@ -743,38 +663,16 @@ final class CoreStore {
     // MARK: The default secretary
 
     /// The machine's default secretary, as last read (nil: not read yet).
-    private(set) var secretary: SecretaryView?
+    var secretary: SecretaryView? { app.secretary }
     /// A first message on its way: the secretary started, then seated.
-    private(set) var secretaryStarting = false
+    var secretaryStarting: Bool { app.secretaryStarting }
     /// Why it could not be started, in the daemon's words.
-    private(set) var secretaryError: String?
-    @ObservationIgnored private var secretarySeat = ""
+    var secretaryError: String? { app.secretaryError }
 
     /// Its session on this machine, when it has one.
-    var secretarySession: SessionLine? { secretaryLine(in: state) }
+    var secretarySession: SessionLine? { app.secretarySession }
 
-    private func secretaryLine(in state: AppState) -> SessionLine? {
-        let committee = secretary?.committee ?? "office"
-        let alias = secretary?.alias ?? "secretary"
-        guard secretary?.state != .elsewhere else { return nil }
-        for group in state.groups {
-            if let line = group.sessions.first(where: { line in
-                line.committee == committee
-                    && (secretary?.senator.map { line.mention.contains($0) } ?? false || line.displayName == alias)
-            }) {
-                return line
-            }
-        }
-        return nil
-    }
-
-    func refreshSecretary() async {
-        guard let core, state.online else { return }
-        if let read = try? await core.defaultSecretary() {
-            secretary = read
-            syncTimeline()
-        }
-    }
+    func refreshSecretary() async { await app.refreshSecretary() }
 
     /// Ask the secretary what the person wrote: start it first when it does
     /// not run (the daemon's ensure, as the person), wait for its session to
@@ -787,17 +685,17 @@ final class CoreStore {
             return
         }
         guard let core else { return }
-        secretaryError = nil
+        app.secretaryError = nil
         if secretary?.state != .running || secretarySession == nil {
-            secretaryStarting = true
+            app.secretaryStarting = true
             defer {
-                secretaryStarting = false
-                syncTimeline()
+                app.secretaryStarting = false
+                app.syncTimelines()
             }
             do {
-                secretary = try await core.ensureSecretary(userVerified: false)
+                app.secretary = try await core.ensureSecretary(userVerified: false)
             } catch {
-                secretaryError = describe(error)
+                app.secretaryError = describe(error)
                 await refreshSecretary()
                 return
             }
@@ -807,7 +705,7 @@ final class CoreStore {
             }
         }
         guard let line = secretarySession else {
-            secretaryError = L("secretary.not_seated")
+            app.secretaryError = L("secretary.not_seated")
             return
         }
         if await run("say:\(line.sessionId)", { core in
@@ -819,7 +717,7 @@ final class CoreStore {
 
     /// Bring back a secretary stopped on purpose.
     func restoreSecretary() async {
-        secretaryError = nil
+        app.secretaryError = nil
         if let hosted = secretarySession?.hosted {
             await restore(hosted)
         } else {
@@ -832,24 +730,17 @@ final class CoreStore {
 
     // MARK: Notifications
 
-    /// What a person did with a notification.
+    /// What a person did with a notification, in this window
+    /// (`AppModel.perform` chooses the window).
     func perform(_ action: NotificationAction) async {
         switch action {
         case let .openThread(committee, root):
             place = .thread("\(committee):\(root)")
             showWindow()
-        case let .reply(committee, root, body):
-            await reply(committee: committee, root: root, body: body, key: "\(committee):\(root)")
-        case let .take(committee, root):
-            await run("\(committee):\(root)") { core in
-                try await core.take(committee: committee, thread: root)
-            }
+        case .reply, .take, .approve:
+            await app.act(action, report: self)
         case .openApprovals:
             show(.approvals)
-        case let .approve(id, allow):
-            await run("approval:\(id)") { core in
-                try await core.approve(id: id, decision: allow ? .allow : .deny, userVerified: false)
-            }
         case let .openSession(sessionId):
             // That exact session's page; if it has gone, the approvals, and why.
             if session(sessionId) != nil {
@@ -872,49 +763,57 @@ final class CoreStore {
     }
 
     /// The hosted session with this id, if a prompt still waits in it.
-    func waitingSession(_ sessionId: String) -> HostedSession? {
-        state.sessions.first { $0.sessionId == sessionId && $0.promptSince != nil }
-    }
+    func waitingSession(_ sessionId: String) -> HostedSession? { app.waitingSession(sessionId) }
 
     /// Ask for notification permission (Settings).
-    func requestNotifications() async -> Bool {
-        await notifier.requestAuthorization()
-    }
+    func requestNotifications() async -> Bool { await app.requestNotifications() }
 
-    func notificationsAuthorized() async -> Bool {
-        await notifier.authorized()
-    }
+    func notificationsAuthorized() async -> Bool { await app.notificationsAuthorized() }
 
     // MARK: Window
 
-    func attach(openWindow: OpenWindowAction, openSettings: OpenSettingsAction) {
-        let first = self.openWindow == nil
-        self.openWindow = openWindow
-        self.openSettings = openSettings
-        guard first else { return }
-        // ⌘, opens Settings from any of the app's windows.
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let command = event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
-            // The comma key by its place too: an input method may type "，" there.
-            guard command, event.charactersIgnoringModifiers == "," || event.keyCode == 43 else { return event }
-            MainActor.assumeIsolated { self?.openSettings?() }
-            return nil
+    /// This store's window is on screen: what it is told when it becomes
+    /// key or closes.
+    func attach(window: NSWindow) {
+        guard self.window !== window, !closed else { return }
+        self.window = window
+        for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+        let center = NotificationCenter.default
+        windowObservers = [
+            center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.app.becameKey(self)
+                }
+            },
+            center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.close() }
+            },
+        ]
+        if window.isKeyWindow { app.becameKey(self) }
+        app.attached(self, to: window)
+    }
+
+    /// The window closed: stop following its conversation, let go of its
+    /// web views, and leave the app's windows.
+    func close() {
+        guard !closed else { return }
+        closed = true
+        for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+        windowObservers = []
+        if let timeline { app.timelines.stop(core: core, sessionId: timeline.sessionId, owner: self) }
+        timeline = nil
+        parked = [:]
+        reveal = nil
+        quickJumpShown = false
+        for id in Array(scenePages.keys) { dropScenePage(id) }
+        if let page = madePage {
+            madePage = nil
+            page.web.stopLoading()
+            page.web.configuration.userContentController.removeAllScriptMessageHandlers()
+            page.web.removeFromSuperview()
         }
-        if let v = ProcessInfo.processInfo.environment[Self.showEnv], !v.isEmpty {
-            show(.inbox)
-        }
-        // The Markdown store, warmed off the main thread. (The page itself
-        // loads when first shown: a web view loaded outside a window does
-        // not draw once it is put in one.)
-        _ = ConversationPage.markdown
-        Perf.tour(self)
-        Perf.sessionTour(self)
-        #if DEBUG
-        if let dir = Snapshot.directory {
-            show(.inbox)
-            Snapshot.run(self, into: dir)
-        }
-        #endif
+        app.unregister(self)
     }
 
     func show(_ section: Section) {
@@ -922,9 +821,12 @@ final class CoreStore {
         showWindow()
     }
 
-    /// Bring the window forward, on whatever it last showed.
+    /// Bring this window forward, on whatever it last showed.
     func showWindow() {
-        openWindow?(id: Self.windowID)
+        if let window {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
         NSApplication.shared.activate()
     }
 
@@ -937,18 +839,9 @@ final class CoreStore {
     // MARK: Actions
 
     /// Try to reach the daemon now rather than after the current wait.
-    func reconnect() {
-        guard let core else {
-            connect()
-            return
-        }
-        do { try core.reconnect() } catch { actionError = describe(error) }
-    }
+    func reconnect() { app.reconnect(report: self) }
 
-    func refresh() {
-        guard let core else { return }
-        do { try core.refresh() } catch { actionError = describe(error) }
-    }
+    func refresh() { app.refresh(report: self) }
 
     /// Read the open thread (which marks it seen). Called when it is
     /// chosen and whenever its row says something new was said.
@@ -971,10 +864,7 @@ final class CoreStore {
 
     /// Toggle local receiver-side opt-in bypass for unverified cross-committee execution requests.
     func setUnsafeIgnoreExecutionAuth(_ enabled: Bool) async -> Bool {
-        guard let core else { return false }
-        return await run("unsafe-mode") { core in
-            _ = try await core.setUnsafeIgnoreExecutionAuth(enabled: enabled, userVerified: false)
-        }
+        await app.setUnsafeIgnoreExecutionAuth(enabled, report: self)
     }
 
     func loadThread(_ row: InboxThread) async {
@@ -1209,13 +1099,13 @@ final class CoreStore {
             body = Attachment.noteBody(text, paths: paths)
             sent = try await core.say(sessionId: id, body: body)
         }), let sent else { return false }
-        sentNotes[id, default: []].append(
+        app.sentNotes[id, default: []].append(
             SentLocal(committee: sent.committee, seq: sent.seq, text: body, at: Date())
         )
         // Not delivered by then: shown as queued.
-        Task { @MainActor [weak self] in
+        Task { @MainActor [weak app] in
             try? await Task.sleep(for: .seconds(21))
-            if let notes = self?.sentNotes[id] { self?.sentNotes[id] = notes }
+            if let notes = app?.sentNotes[id] { app?.sentNotes[id] = notes }
         }
         return true
     }
@@ -1232,7 +1122,7 @@ final class CoreStore {
         let left = notes.filter { !carried.contains("\($0.committee)#\($0.seq)") }
         if left.count != notes.count {
             // Not during the view update that asked: on the next turn.
-            Task { @MainActor in self.sentNotes[sessionId] = left.isEmpty ? nil : left }
+            Task { @MainActor in self.app.sentNotes[sessionId] = left.isEmpty ? nil : left }
         }
         return left
     }
@@ -1306,7 +1196,7 @@ final class CoreStore {
         }
     }
 
-    func isBusy(_ key: String) -> Bool { busy.contains(key) }
+    func isBusy(_ key: String) -> Bool { app.isBusy(key) }
 
     @discardableResult
     /// Read the archived committees (while "Show archived" is on).
@@ -1333,20 +1223,10 @@ final class CoreStore {
         return ok
     }
 
+    /// Run an action on the core, its error shown in this window.
     @discardableResult
     func run(_ key: String, _ op: (any AppCoreProtocol) async throws -> Void) async -> Bool {
-        guard let core else { return false }
-        busy.insert(key)
-        defer { busy.remove(key) }
-        do {
-            try await op(core)
-            actionError = nil
-            return true
-        } catch {
-            actionError = describe(error)
-            Log.app.notice("\(key, privacy: .public): \(self.actionError ?? "", privacy: .public)")
-            return false
-        }
+        await app.run(key, report: self, op)
     }
 }
 

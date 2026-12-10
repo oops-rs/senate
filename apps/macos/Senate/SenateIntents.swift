@@ -10,10 +10,7 @@ struct OpenSenateInboxIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        if let store = AppDelegate.shared?.store {
-            store.select(.section(.inbox))
-            store.showWindow()
-        }
+        AppDelegate.shared?.app?.show(.section(.inbox))
         return .result()
     }
 }
@@ -25,10 +22,7 @@ struct OpenSenateSecretaryIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        if let store = AppDelegate.shared?.store {
-            store.select(.secretary)
-            store.showWindow()
-        }
+        AppDelegate.shared?.app?.show(.secretary)
         return .result()
     }
 }
@@ -40,10 +34,7 @@ struct OpenSenateQuickJumpIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        if let store = AppDelegate.shared?.store {
-            store.showWindow()
-            store.quickJumpShown = true
-        }
+        AppDelegate.shared?.app?.withWindow { $0.quickJumpShown = true }
         return .result()
     }
 }
@@ -58,10 +49,10 @@ struct OpenSenateSessionIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        if let store = AppDelegate.shared?.store {
+        if let app = AppDelegate.shared?.app {
             let query = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if !query.isEmpty,
-               let match = store.state.groups
+               let match = app.state.groups
                    .flatMap(\.sessions)
                    .first(where: {
                        $0.displayName.localizedCaseInsensitiveContains(query)
@@ -69,9 +60,10 @@ struct OpenSenateSessionIntent: AppIntent {
                            || ($0.committee?.localizedCaseInsensitiveContains(query) ?? false)
                    })
             {
-                store.select(.session(match.sessionId))
+                app.show(.session(match.sessionId))
+            } else {
+                app.withWindow { _ in }
             }
-            store.showWindow()
         }
         return .result()
     }

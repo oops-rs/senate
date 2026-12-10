@@ -7,7 +7,7 @@ import SenateCore
 /// Settings (⌘,, or the sidebar's account row), one pane: the Dock, launch at login,
 /// notifications, the Senate home and the logs.
 struct SettingsView: View {
-    let store: CoreStore
+    let app: AppModel
     @State private var login = LoginItem()
     @State private var notificationsAllowed: Bool?
     @AppStorage(Notifier.Kind.thread.defaultsKey) private var notifyThreads = true
@@ -27,7 +27,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle(isOn: Bindable(store).showInDock) {
+                Toggle(isOn: Bindable(app).showInDock) {
                     Text(verbatim: L("settings.show_in_dock"))
                     Text(verbatim: L("settings.show_in_dock_help"))
                 }
@@ -54,7 +54,7 @@ struct SettingsView: View {
                         Spacer()
                         Button(L("settings.notify_allow")) {
                             Task {
-                                if await store.requestNotifications() {
+                                if await app.requestNotifications() {
                                     notificationsAllowed = true
                                 } else {
                                     Self.openNotificationSettings()
@@ -71,15 +71,15 @@ struct SettingsView: View {
                     get: { requireApprovalTouch },
                     set: { value in Task { await updateApprovalTouch(value) } }
                 ))
-                .disabled(store.senateHome == nil || updatingSecurity)
+                .disabled(app.senateHome == nil || updatingSecurity)
                 Toggle(isOn: Binding(
-                    get: { store.state.unsafeIgnoreExecutionAuth },
-                    set: { value in Task { _ = await store.setUnsafeIgnoreExecutionAuth(value) } }
+                    get: { app.state.unsafeIgnoreExecutionAuth },
+                    set: { value in Task { _ = await app.setUnsafeIgnoreExecutionAuth(value) } }
                 )) {
                     Text(verbatim: L("settings.unsafe_ignore_auth"))
                     Text(verbatim: L("settings.unsafe_ignore_auth_help"))
                 }
-                .disabled(!store.state.online || store.isBusy("unsafe-mode"))
+                .disabled(!app.state.online || app.isBusy("unsafe-mode"))
                 if let securityNotice {
                     Text(verbatim: securityNotice).font(.callout).foregroundStyle(.secondary)
                 }
@@ -88,7 +88,7 @@ struct SettingsView: View {
             }
             Section {
                 LabeledContent(L("settings.home_in_use")) {
-                    Text(verbatim: store.senateHome ?? "—")
+                    Text(verbatim: app.senateHome ?? "—")
                         .textSelection(.enabled)
                         .foregroundStyle(.secondary)
                 }
@@ -151,9 +151,9 @@ struct SettingsView: View {
         .tint(Theme.primary)
         .frame(width: 520)
         .fixedSize(horizontal: false, vertical: true)
-        .task { notificationsAllowed = await store.notificationsAuthorized() }
-        .task(id: store.senateHome) {
-            if let home = store.senateHome {
+        .task { notificationsAllowed = await app.notificationsAuthorized() }
+        .task(id: app.senateHome) {
+            if let home = app.senateHome {
                 let security = await Task.detached { personSecurityStatus(home: home) }.value
                 requireApprovalTouch = security.approvalTouchRequired
                 securityNotice = security.notice
@@ -170,13 +170,13 @@ struct SettingsView: View {
     private var homeLocked: Bool {
         ManagedDaemon.homeLocked(
             appManaged: managed.isAppManaged,
-            manages: managed.manages(homeInUse: store.senateHome)
+            manages: managed.manages(homeInUse: app.senateHome)
         )
     }
 
     @MainActor
     private func updateApprovalTouch(_ required: Bool) async {
-        guard let home = store.senateHome, !updatingSecurity else { return }
+        guard let home = app.senateHome, !updatingSecurity else { return }
         updatingSecurity = true
         defer { updatingSecurity = false }
         if !required {
@@ -206,7 +206,7 @@ struct SettingsView: View {
 
     private func apply() {
         home = draft.trimmingCharacters(in: .whitespaces)
-        store.restart()
+        app.restart()
     }
 
     private func choose() {

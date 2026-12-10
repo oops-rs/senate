@@ -7,12 +7,12 @@ import SwiftUI
 struct LiveLogView: View {
     static let windowID = "live-log"
 
-    let store: CoreStore
+    let app: AppModel
     @State private var tail = LogTail()
     @State private var follow = true
 
     private var path: String? {
-        store.senateHome.flatMap { $0.isEmpty ? nil : LogTail.path(home: $0) }
+        app.senateHome.flatMap { $0.isEmpty ? nil : LogTail.path(home: $0) }
     }
 
     var body: some View {

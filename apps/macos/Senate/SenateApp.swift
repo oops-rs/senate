@@ -3,14 +3,16 @@ import SwiftUI
 import SenateCore
 
 /// The Senate menu-bar app: a status item with the number waiting on you
-/// and a menu of just those items, and one window with everything else
-/// (the threads, the approvals, the sessions, the docket of a Senate your
-/// agent presides over, the Senates served, Settings).
-/// Everything shown comes from the Rust core (`CoreStore`).
+/// and a menu of just those items, and windows with everything else (the
+/// threads, the approvals, the sessions, the docket of a Senate your agent
+/// presides over, the Senates served, Settings): as many as the person
+/// opens (⌘N, ⌘T, Open in New Window), each on its own page.
+/// Everything shown comes from the Rust core, through the app's one
+/// `AppModel`; each window has its own `CoreStore`.
 @main
 struct SenateApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var store = CoreStore.forApp()
+    @State private var app = AppModel.forApp()
 
     init() {
         Diagnostics.shared.start()
@@ -22,26 +24,27 @@ struct SenateApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuContent(store: store)
+            MenuContent(app: app)
         } label: {
-            MenuBarLabel(store: store)
+            MenuBarLabel(app: app)
         }
-        // The window waits to be opened from the menu.
-        Window("Senate", id: CoreStore.windowID) {
+        // The windows wait to be opened from the menu (or ⌘N); each opens
+        // on its target (Open in New Window), else the Inbox.
+        WindowGroup("Senate", id: CoreStore.windowID, for: WindowTarget.self) { $target in
             // Native scrollers on lists; the conversation, the terminal and
             // scenes hide their own (the turn scrubber stands in for them).
-            MainWindow(store: store)
+            MainWindowScene(app: app, target: target)
                 .frame(minWidth: 760, minHeight: 460)
         }
         .defaultSize(width: 1120, height: 740)
         .windowToolbarStyle(.unified)
         .defaultLaunchBehavior(.suppressed)
 
-        .commands { SenateCommands(store: store) }
+        .commands { SenateCommands(app: app) }
 
         // The daemon's log, live, opened from Settings.
         Window(L("livelog.title"), id: LiveLogView.windowID) {
-            LiveLogView(store: store)
+            LiveLogView(app: app)
         }
         .defaultSize(width: 820, height: 520)
         .windowToolbarStyle(.unifiedCompact)
@@ -57,8 +60,56 @@ struct SenateApp: App {
         .defaultLaunchBehavior(.suppressed)
 
         Settings {
-            SettingsView(store: store)
-                .onAppear { delegate.store = store }
+            SettingsView(app: app)
+                .onAppear { delegate.app = app }
+        }
+    }
+}
+
+/// One main window: its own store over the app's model, made once per
+/// window, opened on its target. The menu bar's commands act on the
+/// focused one; closing it lets go of what it followed.
+struct MainWindowScene: View {
+    let app: AppModel
+    let target: WindowTarget?
+    /// The window's store, made on the first body (not in `init`, which
+    /// SwiftUI may call for values it throws away: a store follows what it
+    /// shows from the moment it is made).
+    @State private var made = Made()
+
+    final class Made {
+        var store: CoreStore?
+    }
+
+    var body: some View {
+        let store = made.store ?? CoreStore(app: app, place: target?.place)
+        if made.store == nil { made.store = store }
+        return MainWindow(store: store)
+            .focusedSceneValue(\.windowStore, store)
+            .background(WindowReader { store.attach(window: $0) })
+    }
+}
+
+/// Hands its window to `found` once it is in one.
+struct WindowReader: NSViewRepresentable {
+    let found: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.found = found
+        return view
+    }
+
+    func updateNSView(_ view: ReaderView, context: Context) {
+        view.found = found
+    }
+
+    final class ReaderView: NSView {
+        var found: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { found?(window) }
         }
     }
 }
@@ -66,34 +117,34 @@ struct SenateApp: App {
 /// The status item: an icon, and the number waiting on you next to it
 /// (threads, Codex approvals and terminal prompts) when there is any.
 struct MenuBarLabel: View {
-    let store: CoreStore
+    let app: AppModel
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        let count = store.state.online ? store.waitingCount : 0
+        let count = app.state.online ? app.waitingCount : 0
         HStack(spacing: 3) {
             // The chamber mark, one colour (a template, as the menu bar
             // wants); dimmed while the daemon is out of reach.
             Image("SenateGlyph")
                 .renderingMode(.template)
-                .opacity(store.state.online ? 1 : 0.45)
+                .opacity(app.state.online ? 1 : 0.45)
             if count > 0 {
                 Text(verbatim: String(count))
             }
         }
-        .help(store.state.menu.tooltip)
+        .help(app.state.menu.tooltip)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Senate")
-        .accessibilityValue(store.waitingMenu().header)
+        .accessibilityValue(app.waitingMenu().header)
         .task {
-            // The label is the one view alive from launch: hand the store
+            // The label is the one view alive from launch: hand the model
             // the window opener, for notifications and `SENATE_APP_SHOW`,
             // and to the delegate, for a click on the Dock icon.
-            store.attach(openWindow: openWindow, openSettings: openSettings)
-            AppDelegate.shared?.store = store
+            app.attach(openWindow: openWindow, openSettings: openSettings)
+            AppDelegate.shared?.app = app
         }
-        .task { await PersonApprovalPresenter.watch(store: store) }
+        .task { await PersonApprovalPresenter.watch(app: app) }
         .task {
             // Once per launch: keep an app-managed daemon on this app's
             // binaries, then look for a newer Senate.app (when allowed).
@@ -102,7 +153,7 @@ struct MenuBarLabel: View {
                 NSApplication.shared.activate()
                 openWindow(id: AppUpdater.windowID)
             }
-            await store.syncManagedDaemon()
+            await app.syncManagedDaemon()
             await AppUpdater.shared.checkOnLaunch()
         }
     }
@@ -112,38 +163,42 @@ struct MenuBarLabel: View {
 /// churn above 5 never rebuilds an open NSMenu), common navigation entries,
 /// tools, and Quit.
 struct MenuContent: View {
-    let store: CoreStore
+    let app: AppModel
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        WaitingMenuBody(menu: store.waitingMenu(), store: store)
+        WaitingMenuBody(menu: app.waitingMenu(), app: app)
             .equatable()
         Divider()
         Button {
-            store.showWindow()
+            // The front window, on whatever it shows; else a new one.
+            app.withWindow { _ in }
         } label: {
             Label(L("menu.open"), systemImage: "macwindow")
         }
         .keyboardShortcut("o")
         Button {
-            store.select(.section(.inbox))
-            store.showWindow()
+            app.openNewWindow()
         } label: {
-            let hasInbox = store.state.online && store.count(.inbox) > 0
+            Label(L("window.new"), systemImage: "macwindow.badge.plus")
+        }
+        .keyboardShortcut("n")
+        Button {
+            app.show(.section(.inbox))
+        } label: {
+            let hasInbox = app.state.online && app.count(.inbox) > 0
             Label(CoreStore.Section.inbox.title, systemImage: hasInbox ? "tray.full" : "tray")
         }
         .keyboardShortcut("1")
         Button {
-            store.select(.secretary)
-            store.showWindow()
+            app.show(.secretary)
         } label: {
             Label(L("sidebar.secretary"), systemImage: "sparkles")
         }
         .keyboardShortcut("2")
         Button {
-            store.select(.section(.history))
-            store.showWindow()
+            app.show(.section(.history))
         } label: {
             Label(L("tab.history"), systemImage: "clock")
         }
@@ -182,7 +237,7 @@ struct MenuContent: View {
 /// rows have not changed.
 private struct WaitingMenuBody: View, Equatable {
     let menu: WaitingMenu
-    let store: CoreStore
+    let app: AppModel
 
     static func == (lhs: WaitingMenuBody, rhs: WaitingMenuBody) -> Bool {
         lhs.menu == rhs.menu
@@ -192,7 +247,7 @@ private struct WaitingMenuBody: View, Equatable {
         Text(verbatim: menu.header)
         ForEach(menu.rows) { row in
             Button {
-                store.open(row.item)
+                app.show(app.destination(row.item), push: true)
             } label: {
                 Image(systemName: row.symbol)
                 Text(verbatim: row.title)
@@ -201,7 +256,7 @@ private struct WaitingMenuBody: View, Equatable {
         }
         if menu.truncated {
             Button {
-                store.showHome()
+                app.show(.section(.inbox))
             } label: {
                 Label(L("menu.show_all"), systemImage: "tray.full")
             }
