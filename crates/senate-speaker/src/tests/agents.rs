@@ -568,10 +568,9 @@ async fn a_task_card_is_updated_in_place_debounced_and_ends_with_the_answer() {
     rig.settle().await;
     let card = rig.surface.card("网关幂等用哪个 header？").expect("card");
     assert_eq!(card.target, root_in(AGENTS));
-    assert!(
-        card.first.markdown.contains("**分流** 交给 agent"),
-        "{}",
-        card.first.markdown
+    assert_eq!(
+        card.first.markdown, "**提问** claude → copilot",
+        "the badge shows the state; triage for the agent needs no line"
     );
     let posts = rig.surface.posts().len();
 

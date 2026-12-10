@@ -122,6 +122,26 @@ impl SeatNames<'_> {
         out
     }
 
+    /// A seat as plain text on a card, never a raw session id: a person by
+    /// the name the roster gives (else their handle), an agent by its
+    /// alias on `committee` (else its short name, `codex-01a25e6c`).
+    pub(crate) fn plain(&self, committee: &CommitteeId, address: &Address) -> String {
+        match address {
+            Address::Senator(senator) if self.roster.is_person(senator) => {
+                self.person_or_handle(senator.name())
+            }
+            Address::Senator(agent) => self.aliases.display_name(Some(committee), agent),
+            Address::Speaker => "Speaker".to_owned(),
+            other => other.in_text(),
+        }
+    }
+
+    /// A person as plain text: their display name, else their handle.
+    pub(crate) fn person_or_handle(&self, handle: &Name) -> String {
+        self.person(handle)
+            .map_or_else(|| handle.to_string(), str::to_owned)
+    }
+
     /// A card as a chat shows it ([`Self::people`]).
     pub(crate) fn people_card(&self, card: &Card) -> Card {
         Card {
@@ -261,14 +281,6 @@ fn senator(path: &SenatorName) -> String {
 /// A person as a mention: `[senator::alice]`.
 fn person(name: &Name) -> String {
     Address::senior(name).in_text()
-}
-
-/// `（seq 118）` / ` (seq 118)`.
-fn seq_note(l: Locale, seq: Seq) -> String {
-    match l {
-        Locale::Zh => format!("（seq {seq}）"),
-        Locale::En => format!(" (seq {seq})"),
-    }
 }
 
 /// `N events behind`, in words.
@@ -1571,8 +1583,9 @@ fn cut(text: &str, max_chars: usize) -> String {
 
 // ----- triage, task threads, the Agent group ---------------------------------
 
-/// Characters of the latest answer shown on a task card.
-const CARD_ANSWER_CHARS: usize = 200;
+/// Characters of the latest answer shown on a task card: a glance, the
+/// whole answer is in the thread.
+const CARD_ANSWER_CHARS: usize = 100;
 /// Lines on the pinned "waiting on people" card.
 pub(crate) const WAITING_LINES: usize = 10;
 /// Items per section of the pinned "today" card.
@@ -1580,9 +1593,167 @@ const TODAY_ITEMS: usize = 8;
 /// Title characters in one line of a pinned card.
 const PINNED_TITLE_CHARS: usize = 40;
 
-/// The start of an answer, as a card shows it.
+/// The start of an answer, as a card shows it: its first paragraph of
+/// prose as plain text, at most [`CARD_ANSWER_CHARS`]. A card does not
+/// render Markdown, so code fences, table rules and markers are dropped;
+/// a table is read only when the answer has no prose, its cells joined.
 pub(crate) fn excerpt(text: &str) -> String {
-    cut(&one_line(text), CARD_ANSWER_CHARS)
+    let mut prose: Vec<String> = Vec::new();
+    let mut heading = None;
+    let mut table: Vec<String> = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            if !prose.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        if line.is_empty() {
+            if prose.is_empty() {
+                continue;
+            }
+            break;
+        }
+        if line.starts_with('|') {
+            if !prose.is_empty() {
+                break;
+            }
+            let cells: Vec<String> = line
+                .trim_matches('|')
+                .split('|')
+                .map(|cell| inline_plain(cell.trim()))
+                .filter(|cell| !cell.is_empty())
+                .collect();
+            let rule = line
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+            if !rule && !cells.is_empty() {
+                table.push(cells.join(" · "));
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            if !prose.is_empty() {
+                break;
+            }
+            heading.get_or_insert_with(|| plain_line(line));
+            continue;
+        }
+        let shown = plain_line(line);
+        if !shown.is_empty() {
+            prose.push(shown);
+        }
+    }
+    let text = if !prose.is_empty() {
+        prose.join(" ")
+    } else if !table.is_empty() {
+        table.join(" · ")
+    } else {
+        heading.unwrap_or_default()
+    };
+    first_sentence(&one_line(&text), CARD_ANSWER_CHARS)
+}
+
+/// `text` whole when it fits in `max_chars`, else its first sentence when
+/// that does, else cut.
+fn first_sentence(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut chars = text.char_indices().take(max_chars).peekable();
+    while let Some((at, c)) = chars.next() {
+        let ends = match c {
+            '。' | '！' | '？' => true,
+            '.' | '!' | '?' => chars.peek().is_some_and(|(_, next)| next.is_whitespace()),
+            _ => false,
+        };
+        if ends && at > 0 {
+            return text[..at + c.len_utf8()].to_owned();
+        }
+    }
+    cut(text, max_chars)
+}
+
+/// One line of Markdown as plain text: no heading, list or quote marker in
+/// front ([`line_marker`]), no inline markers ([`inline_plain`]).
+fn plain_line(line: &str) -> String {
+    inline_plain(line_marker(line.trim()))
+}
+
+/// `line` after the block markers in front of it: `# `, `- `, `* `, `+ `,
+/// `> `, `1. `, `- [ ] `, any number of them.
+fn line_marker(mut line: &str) -> &str {
+    loop {
+        let before = line;
+        let hashes = line.len() - line.trim_start_matches('#').len();
+        if hashes > 0 && line[hashes..].starts_with(' ') {
+            line = &line[hashes..];
+        }
+        for marker in ["- [ ] ", "- [x] ", "- ", "* ", "+ ", "> "] {
+            if let Some(rest) = line.strip_prefix(marker) {
+                line = rest;
+            }
+        }
+        if line == ">" {
+            line = "";
+        }
+        let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits > 0
+            && let Some(rest) = line[digits..]
+                .strip_prefix(". ")
+                .or_else(|| line[digits..].strip_prefix(") "))
+        {
+            line = rest;
+        }
+        line = line.trim_start();
+        if line == before {
+            return line;
+        }
+    }
+}
+
+/// `text` without inline Markdown: no `**`, `__`, `~~` or backticks, and
+/// a link `[text](url)` as its text.
+fn inline_plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let link = after.find("](").and_then(|close| {
+            let url = &after[close + 2..];
+            url.find(')').map(|end| (close, close + 2 + end + 1))
+        });
+        match link {
+            Some((close, end)) if !after[..close].contains('[') => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[end..];
+            }
+            _ => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "")
+        .trim()
+        .to_owned()
+}
+
+/// A task's title as a card shows it: one line, plain text (a card title
+/// renders no Markdown).
+pub(crate) fn plain_title(title: &str) -> String {
+    plain_line(&one_line(title))
 }
 
 /// `已转给 [senator::claude]（seq 120）`, and when triage parked it on
@@ -2045,11 +2216,15 @@ fn state_label(l: Locale, state: StatusState) -> &'static str {
     }
 }
 
-/// A task's card: who asked whom, the triage line, why it waits, the latest
-/// answer. `verdict` overrides the thread's own when the note is not folded
-/// in yet.
+/// A task's card: who asked whom, one line when it waits on a person, the
+/// latest answer. The card's badge shows its state, so the body does not
+/// repeat it; seats are shown by name ([`SeatNames::plain`]), never by
+/// session id. `verdict` overrides the thread's own when the note is not
+/// folded in yet.
 pub(crate) fn task_card(
     l: Locale,
+    names: SeatNames<'_>,
+    committee: &CommitteeId,
     thread: &ThreadSummary,
     verdict: Option<TriageVerdict>,
     answer: Option<&str>,
@@ -2057,21 +2232,19 @@ pub(crate) fn task_card(
     let mut markdown = String::new();
     let asker = match (&thread.from, &thread.on_behalf_of, l) {
         (Address::Speaker, Some(behalf), Locale::Zh) => {
-            format!("{}（经 Speaker）", behalf.in_text())
+            format!("{}（经 Speaker）", names.plain(committee, behalf))
         }
         (Address::Speaker, Some(behalf), Locale::En) => {
-            format!("{} (via the Speaker)", behalf.in_text())
+            format!("{} (via the Speaker)", names.plain(committee, behalf))
         }
-        (from, _, _) => from.in_text(),
+        (from, _, _) => names.plain(committee, from),
     };
-    let seq = seq_note(l, thread.root);
     if thread.kind == Kind::Note {
         // A work run: the Speaker itself does it, for the asker.
         let _ = write!(
             markdown,
-            "**{}** {asker} → {}{seq}",
+            "**{}** {asker} → Speaker",
             l.pick("代码任务", "Coding task"),
-            Address::Speaker.in_text()
         );
     } else {
         let what = if thread.kind == Kind::Request {
@@ -2079,66 +2252,75 @@ pub(crate) fn task_card(
         } else {
             l.pick("提问", "Question")
         };
-        let _ = write!(
-            markdown,
-            "**{what}** {asker} → {}{seq}",
-            mentions(l, &thread.to)
-        );
+        let to = join(l, thread.to.iter().map(|to| names.plain(committee, to)));
+        let _ = write!(markdown, "**{what}** {asker} → {to}");
     }
-    let _ = write!(
-        markdown,
-        "\n**{}** {}",
-        l.pick("状态", "State"),
-        state_label(l, thread.state)
-    );
-    if let Some(verdict) = verdict.or(thread.triage) {
-        let _ = write!(
-            markdown,
-            "\n**{}** {}",
-            l.pick("分流", "Triage"),
-            verdict_label(l, verdict)
-        );
-    }
-    if let Some(who) = &thread.takeover {
-        let _ = write!(
-            markdown,
-            "\n**{}** {}",
-            l.pick("接手", "Handled by"),
-            person(who)
-        );
-    } else if let Some(who) = &thread.escalated_to
-        && thread.state == StatusState::Suspended
-    {
-        let _ = write!(
-            markdown,
-            "\n**{}** {}",
-            l.pick("等", "Waiting on"),
-            person(who)
-        );
-    }
-    if let Some(reason) = &thread.reason {
-        let _ = write!(
-            markdown,
-            "\n**{}** {}",
-            l.pick("原因", "Reason"),
-            one_line(reason)
-        );
+    if let Some(wait) = waiting_line(l, names, thread, verdict.or(thread.triage)) {
+        let _ = write!(markdown, "\n{wait}");
     }
     if let Some(answer) = answer {
         let _ = write!(
             markdown,
             "\n**{}** {}",
             l.pick("最新回答", "Latest answer"),
-            cut(&one_line(answer), CARD_ANSWER_CHARS)
+            excerpt(answer)
         );
     }
     Card {
-        title: thread.title.clone(),
+        title: plain_title(&thread.title),
         state: thread.state,
         markdown,
         steps: thread.steps.clone(),
         links: thread.links.clone(),
     }
+}
+
+/// The one line a task card gives a thread that needs a person, in plain
+/// words: `⏳ 等待 韦德洪 确认（改动请求需本人批准）` /
+/// `⏳ Waiting on 韦德洪 to confirm (…)`; a person who took it over,
+/// `🙋 韦德洪 已接手`. None when no person is needed: the badge says the rest.
+fn waiting_line(
+    l: Locale,
+    names: SeatNames<'_>,
+    thread: &ThreadSummary,
+    verdict: Option<TriageVerdict>,
+) -> Option<String> {
+    let reason = thread
+        .reason
+        .as_deref()
+        .map(|r| cut(&plain_line(&one_line(r)), PINNED_TITLE_CHARS * 2))
+        .filter(|r| !r.is_empty());
+    let why = |r: &str| match l {
+        Locale::Zh => format!("（{r}）"),
+        Locale::En => format!(" ({r})"),
+    };
+    let why = reason.as_deref().map(why).unwrap_or_default();
+    if let Some(who) = &thread.takeover {
+        let who = names.person_or_handle(who);
+        return Some(match l {
+            Locale::Zh => format!("🙋 {who} 已接手{why}"),
+            Locale::En => format!("🙋 {who} took this over{why}"),
+        });
+    }
+    let suspended = thread.state == StatusState::Suspended;
+    if let Some(who) = thread.escalated_to.as_ref().filter(|_| suspended) {
+        let who = names.person_or_handle(who);
+        return Some(match l {
+            Locale::Zh => format!("⏳ 等待 {who} 确认{why}"),
+            Locale::En => format!("⏳ Waiting on {who} to confirm{why}"),
+        });
+    }
+    // Triage parked it on the person and nobody has answered it yet.
+    let parked = verdict == Some(TriageVerdict::NeedsHuman)
+        && thread.state == StatusState::Processing
+        && !thread.answered;
+    if suspended || parked {
+        return Some(match l {
+            Locale::Zh => format!("⏳ 等待本人处理{why}"),
+            Locale::En => format!("⏳ Waiting on the person{why}"),
+        });
+    }
+    None
 }
 
 /// A status as a thread reply (output level "everything"):
@@ -3666,17 +3848,32 @@ mod tests {
     }
 
     #[test]
-    fn cards_name_people_and_agents_as_mentions() {
+    fn cards_name_people_and_agents_plainly_and_wait_in_one_line() {
         let t = thread();
-        let card = task_card(Locale::Zh, &t, None, Some("用 Idempotency-Key"));
-        assert_eq!(
-            card.markdown,
-            "**提问** [senator::bob]（经 Speaker） → [senator::claude]（seq 118）\n**状态** 等人处理\n**分流** 需要本人\n**等** [senator::alice]\n**原因** needs a product call\n**最新回答** 用 Idempotency-Key"
+        let c = committee();
+        let card = task_card(
+            Locale::Zh,
+            no_names(),
+            &c,
+            &t,
+            None,
+            Some("用 Idempotency-Key"),
         );
-        let card = task_card(Locale::En, &t, Some(TriageVerdict::Agent), None);
         assert_eq!(
             card.markdown,
-            "**Question** [senator::bob] (via the Speaker) → [senator::claude] (seq 118)\n**State** waiting on a person\n**Triage** for the agent\n**Waiting on** [senator::alice]\n**Reason** needs a product call"
+            "**提问** bob（经 Speaker） → claude\n⏳ 等待 alice 确认（needs a product call）\n**最新回答** 用 Idempotency-Key"
+        );
+        let card = task_card(
+            Locale::En,
+            no_names(),
+            &c,
+            &t,
+            Some(TriageVerdict::Agent),
+            None,
+        );
+        assert_eq!(
+            card.markdown,
+            "**Question** bob (via the Speaker) → claude\n⏳ Waiting on alice to confirm (needs a product call)"
         );
         assert_eq!(card.title, "Which header?");
 
@@ -3871,7 +4068,7 @@ mod tests {
                 invite_failed(l, &["alice".into()]),
                 output_level_note(l, OutputLevel::Answers),
                 output_level_set(l, OutputLevel::Status),
-                task_card(l, &t, None, Some("a")).markdown,
+                task_card(l, no_names(), &committee(), &t, None, Some("a")).markdown,
                 waiting_card(l, &[&t]).markdown,
                 activity(l, &question),
             ];
@@ -4016,6 +4213,163 @@ mod tests {
             vec![SeatedAgent::new(path("claude"), name("weidehong"))],
         )
         .expect("roster")
+    }
+
+    /// A request from weidehong to an agent seated by its session id, with
+    /// the alias 架构师 for one of two.
+    fn session_thread(state: StatusState) -> ThreadSummary {
+        ThreadSummary {
+            kind: Kind::Request,
+            from: sen("weidehong"),
+            on_behalf_of: None,
+            to: vec![
+                sen("codex-01a25e6c-bf31-7400-9c84-e68b9d8b0fce"),
+                sen("claude-7f929a79-fbfc-49af-b6ba-1ac205fc75bf"),
+            ],
+            title: "## **Slim** the `task card`".into(),
+            state,
+            escalated_to: None,
+            reason: None,
+            triage: Some(TriageVerdict::Agent),
+            ..thread()
+        }
+    }
+
+    #[test]
+    fn a_task_card_names_seats_never_by_session_id_or_seq() {
+        let roster = named_roster();
+        let mut aliases = senate_core::alias::CommitteeAliases::default();
+        aliases
+            .set(
+                &committee(),
+                path("架构师"),
+                path("claude-7f929a79-fbfc-49af-b6ba-1ac205fc75bf"),
+            )
+            .expect("alias");
+        let names = SeatNames {
+            aliases: &aliases,
+            children: &[],
+            roster: &roster,
+        };
+        let t = session_thread(StatusState::Processing);
+        for (l, header) in [
+            (Locale::Zh, "**请求** 魏德宏 → codex-01a25e6c、架构师"),
+            (Locale::En, "**Request** 魏德宏 → codex-01a25e6c, 架构师"),
+        ] {
+            let card = task_card(l, names, &committee(), &t, None, None);
+            assert_eq!(card.markdown, header);
+            assert!(!card.markdown.contains("seq"), "{}", card.markdown);
+            assert!(
+                !card.markdown.contains("01a25e6c-bf31"),
+                "{}",
+                card.markdown
+            );
+        }
+    }
+
+    #[test]
+    fn a_task_card_waits_in_one_line_and_an_answered_one_says_no_more() {
+        let roster = named_roster();
+        let aliases = senate_core::alias::CommitteeAliases::default();
+        let names = SeatNames {
+            aliases: &aliases,
+            children: &[],
+            roster: &roster,
+        };
+        let c = committee();
+        let waiting = ThreadSummary {
+            escalated_to: Some(name("weidehong")),
+            reason: Some("改动请求需本人批准".into()),
+            triage: Some(TriageVerdict::NeedsHuman),
+            ..session_thread(StatusState::Suspended)
+        };
+        let lines = |l| {
+            task_card(l, names, &c, &waiting, None, None)
+                .markdown
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(Locale::Zh),
+            ["⏳ 等待 魏德宏 确认（改动请求需本人批准）"]
+        );
+        assert_eq!(
+            lines(Locale::En),
+            ["⏳ Waiting on 魏德宏 to confirm (改动请求需本人批准)"]
+        );
+
+        let taken = ThreadSummary {
+            takeover: Some(name("weidehong")),
+            ..waiting.clone()
+        };
+        assert_eq!(
+            task_card(Locale::Zh, names, &c, &taken, None, None)
+                .markdown
+                .lines()
+                .nth(1),
+            Some("🙋 魏德宏 已接手（改动请求需本人批准）")
+        );
+
+        let answered = ThreadSummary {
+            reason: Some("drafted".into()),
+            triage: Some(TriageVerdict::NeedsHuman),
+            answered: true,
+            ..session_thread(StatusState::Active)
+        };
+        for (l, label) in [(Locale::Zh, "最新回答"), (Locale::En, "Latest answer")] {
+            let card = task_card(l, names, &c, &answered, None, Some("Use Idempotency-Key."));
+            let body: Vec<&str> = card.markdown.lines().collect();
+            assert_eq!(body.len(), 2, "{}", card.markdown);
+            assert_eq!(body[1], format!("**{label}** Use Idempotency-Key."));
+            for noise in [
+                "状态", "分流", "原因", "State", "Triage", "Reason", "drafted",
+            ] {
+                assert!(!card.markdown.contains(noise), "{}", card.markdown);
+            }
+            assert_eq!(card.steps, answered.steps, "progress steps stay");
+        }
+    }
+
+    #[test]
+    fn a_task_card_title_and_answer_are_plain_text() {
+        let t = session_thread(StatusState::Active);
+        for l in [Locale::Zh, Locale::En] {
+            let card = task_card(l, no_names(), &committee(), &t, None, None);
+            assert_eq!(card.title, "Slim the task card");
+        }
+        assert_eq!(plain_title("- > **修复** `card` 标题"), "修复 card 标题");
+        assert_eq!(plain_title("1. [文档](https://x.y/z) 更新"), "文档 更新");
+
+        // Prose wins over a table and code; markers go.
+        let answer = "## 结论\n\n| 项 | 值 |\n|---|---|\n| a | 1 |\n\n```rust\nlet x = 1;\n```\n\n**已修复**：`task_card` 不再显示 UUID。\n详情见下方。\n\n- 其余";
+        assert_eq!(
+            excerpt(answer),
+            "已修复：task_card 不再显示 UUID。 详情见下方。"
+        );
+        let answer = "Done.\n\n| a | b |\n|---|---|\n| 1 | 2 |";
+        assert_eq!(excerpt(answer), "Done.");
+        // A table alone: its cells, no pipes or rules.
+        assert_eq!(
+            excerpt("| file | change |\n|:---|---:|\n| render.rs | slim card |"),
+            "file · change · render.rs · slim card"
+        );
+        // A list: its items.
+        assert_eq!(excerpt("- **one**\n- two\n\nmore"), "one two");
+        // Long prose: its first sentence when that fits, else cut.
+        let long = format!("First sentence here. {}", "word ".repeat(40));
+        assert_eq!(excerpt(&long), "First sentence here.");
+        let long = "字".repeat(150);
+        assert_eq!(excerpt(&long).chars().count(), CARD_ANSWER_CHARS + 1);
+        assert!(excerpt(&long).ends_with('…'));
+        // Already an excerpt: unchanged.
+        let once = excerpt(&format!("{}。尾巴", "长".repeat(120)));
+        assert_eq!(excerpt(&once), once);
+        // Only a heading: the heading.
+        assert_eq!(excerpt("# Summary"), "Summary");
+        // A lone `[` or `]` is not a link.
+        assert_eq!(excerpt("a [b] c (d)"), "a [b] c (d)");
     }
 
     #[test]

@@ -1038,13 +1038,7 @@ async fn an_answer_back_in_a_people_group_is_signed_and_the_agent_group_has_the_
         })
         .expect("a task card in the Agent group");
     assert_eq!(card.first.state, StatusState::Processing);
-    assert!(
-        card.first
-            .markdown
-            .contains("[senator::pm]（经 Speaker） → [senator::claude]（seq"),
-        "{}",
-        card.first.markdown
-    );
+    assert_eq!(card.first.markdown, "**提问** pm（经 Speaker） → claude");
 
     rig.append(answer(agent("alice"), relay.seq, user("pm"), "30 天"))
         .await;

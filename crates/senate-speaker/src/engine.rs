@@ -2175,10 +2175,14 @@ impl Engine {
             text: render::root_mirror(l, self.seat_names(), event),
             target: group.to_owned(),
             record_as: None,
-            card: Some(
-                self.seat_names()
-                    .people_card(&render::task_card(l, thread, verdict, None)),
-            ),
+            card: Some(self.seat_names().people_card(&render::task_card(
+                l,
+                self.seat_names(),
+                &event.committee,
+                thread,
+                verdict,
+                None,
+            ))),
         })
     }
 

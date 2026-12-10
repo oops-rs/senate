@@ -345,7 +345,7 @@ async fn a_confirmed_run_opens_a_pr_on_behalf_of_the_asker_and_puts_it_on_the_ca
     assert!(
         card.first
             .markdown
-            .contains("**代码任务** [senator::bob]（经 Speaker）"),
+            .contains("**代码任务** bob（经 Speaker） → Speaker"),
         "{}",
         card.first.markdown
     );

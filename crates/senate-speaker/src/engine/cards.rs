@@ -170,9 +170,10 @@ impl Engine {
         if self.has_copy(committee, thread.updated, &marker).await? {
             return Ok(()); // this revision already landed
         }
-        let card = self
-            .seat_names()
-            .people_card(&render::task_card(l, thread, None, answer));
+        let names = self.seat_names();
+        let card = names.people_card(&render::task_card(
+            l, names, committee, thread, None, answer,
+        ));
         let operation = self.content_op_id(committee, thread.updated, &marker, &card)?;
         match self
             .call(self.surface.update_card(&message_ref, &card, &operation))
