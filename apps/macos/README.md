@@ -254,10 +254,20 @@ Grouped by thread; clicking opens what it is about (a prompt's, its
 session's page); each kind can be
 turned off in Settings.
 
-**Settings** (⌘,, or the menu beside your account row), one pane: show in
-the Dock, open at login (the
-app's own login item), notifications per kind, the Senate home, and the log
-streamed in Terminal.
+**Settings** (⌘,, or the menu beside your account row), in tabs. The
+app's own preferences apply at once: show in the Dock, open at login (the
+app's own login item), notifications per kind, the Senate home, updates and
+the live log. Everything in `senate.toml` is edited there too, saved with
+Save (⌘S) and Revert so a half-typed address never reaches the file:
+General (connection, language, committees, `senate watch`), Sessions
+(lifecycle, branches, worktrees, agent defaults), Profiles (launch
+profiles), Governance (in-person confirmation, trusted terminals, the
+Speaker's desk) and Advanced (risky switches, this Mac's own Senate, and the
+file as text). The core (`config_edit.rs`) checks a save the way the daemon
+reads the file, writes only the keys that changed (comments, seats and
+triggers stay), writes it whole with mode 0600, and refuses a save against a
+file that changed meanwhile; a change the daemon reads only at start offers
+Restart Now when Senate.app manages the service.
 
 ### In the app, and in the CLI
 
@@ -371,7 +381,7 @@ lacks either language.
 The app and the core log under the subsystem `dev.senate.app` (categories
 `app`, `notifications`, `diagnostics`, `core`): Console.app, or
 `/usr/bin/log stream --info --predicate 'subsystem == "dev.senate.app"'`
-(Settings › Advanced opens it; in zsh a bare `log` is a builtin). MetricKit's crash and hang reports are written there
+(Settings › General opens it; in zsh a bare `log` is a builtin). MetricKit's crash and hang reports are written there
 when they arrive; the system's own stay in `~/Library/Logs/DiagnosticReports`.
 Nothing leaves the machine.
 

@@ -1,13 +1,57 @@
 import AppKit
 import ServiceManagement
-import LocalAuthentication
 import SwiftUI
 import SenateCore
 
-/// Settings (⌘,, or the sidebar's account row), one pane: the Dock, launch at login,
-/// notifications, the Senate home and the logs.
+/// Settings (⌘,, or the sidebar's account row): the app's own preferences,
+/// applied at once, and `senate.toml` in tabs, saved with Save
+/// ([`ConfigEditor`]).
 struct SettingsView: View {
     let app: AppModel
+    @State private var editor = ConfigEditor()
+    @AppStorage(SettingsTab.defaultsKey) private var tab = SettingsTab.general
+
+    var body: some View {
+        TabView(selection: $tab) {
+            Tab(L("settings.tab_general"), systemImage: "gearshape", value: SettingsTab.general) {
+                GeneralSettings(app: app, editor: editor)
+            }
+            Tab(L("settings.tab_sessions"), systemImage: "terminal", value: SettingsTab.sessions) {
+                SessionsSettings(app: app, editor: editor)
+            }
+            Tab(L("settings.tab_profiles"), systemImage: "person.2.crop.square.stack", value: SettingsTab.profiles) {
+                ProfilesSettings(app: app, editor: editor)
+            }
+            Tab(L("settings.tab_governance"), systemImage: "shield", value: SettingsTab.governance) {
+                GovernanceSettings(app: app, editor: editor)
+            }
+            Tab(L("settings.tab_advanced"), systemImage: "doc.text", value: SettingsTab.advanced) {
+                AdvancedSettings(app: app, editor: editor)
+            }
+        }
+        .frame(width: 640, height: 540)
+        .tint(Theme.primary)
+        .task(id: app.senateHome) { await editor.load(home: app.senateHome) }
+        .onAppear {
+            // Pick up changes made elsewhere since Settings last showed.
+            if !editor.isDirty && !editor.rawDirty {
+                Task { await editor.load(home: app.senateHome) }
+            }
+        }
+    }
+}
+
+enum SettingsTab: String {
+    case general, sessions, profiles, governance, advanced
+
+    static let defaultsKey = "settings.tab"
+}
+
+/// The app's own preferences (applied at once) and who this Mac is on the
+/// Senate (`senate.toml`, saved with Save).
+struct GeneralSettings: View {
+    let app: AppModel
+    let editor: ConfigEditor
     @State private var login = LoginItem()
     @State private var notificationsAllowed: Bool?
     @AppStorage(Notifier.Kind.thread.defaultsKey) private var notifyThreads = true
@@ -19,9 +63,6 @@ struct SettingsView: View {
     var managed: ManagedDaemon = .forApp()
     var updater: AppUpdater = .shared
     @State private var draft = ""
-    @State private var requireApprovalTouch = false
-    @State private var updatingSecurity = false
-    @State private var securityNotice: String?
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -47,6 +88,12 @@ struct SettingsView: View {
                 Toggle(L("settings.notify_threads"), isOn: $notifyThreads)
                 Toggle(L("settings.notify_approvals"), isOn: $notifyApprovals)
                 Toggle(L("settings.notify_prompts"), isOn: $notifyPrompts)
+                if editor.draft != nil {
+                    Toggle(isOn: editor.binding(\.notifyDesktop, default: true)) {
+                        Text(verbatim: L("config.notify_desktop"))
+                        Text(verbatim: L("config.notify_desktop_help"))
+                    }
+                }
                 if notificationsAllowed == false {
                     HStack {
                         Text(verbatim: L("settings.notify_off"))
@@ -66,25 +113,9 @@ struct SettingsView: View {
             } header: {
                 Text(verbatim: L("settings.notifications"))
             }
-            Section {
-                Toggle(L("settings.touch_id_approvals"), isOn: Binding(
-                    get: { requireApprovalTouch },
-                    set: { value in Task { await updateApprovalTouch(value) } }
-                ))
-                .disabled(app.senateHome == nil || updatingSecurity)
-                Toggle(isOn: Binding(
-                    get: { app.state.unsafeIgnoreExecutionAuth },
-                    set: { value in Task { _ = await app.setUnsafeIgnoreExecutionAuth(value) } }
-                )) {
-                    Text(verbatim: L("settings.unsafe_ignore_auth"))
-                    Text(verbatim: L("settings.unsafe_ignore_auth_help"))
-                }
-                .disabled(!app.state.online || app.isBusy("unsafe-mode"))
-                if let securityNotice {
-                    Text(verbatim: securityNotice).font(.callout).foregroundStyle(.secondary)
-                }
-            } header: {
-                Text(verbatim: L("settings.security"))
+            if editor.draft != nil {
+                ConnectionSection(editor: editor)
+                WatchSection(editor: editor)
             }
             Section {
                 LabeledContent(L("settings.home_in_use")) {
@@ -148,17 +179,8 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .tint(Theme.primary)
-        .frame(width: 520)
-        .fixedSize(horizontal: false, vertical: true)
+        .safeAreaInset(edge: .bottom) { ConfigSaveBar(editor: editor, app: app) }
         .task { notificationsAllowed = await app.notificationsAuthorized() }
-        .task(id: app.senateHome) {
-            if let home = app.senateHome {
-                let security = await Task.detached { personSecurityStatus(home: home) }.value
-                requireApprovalTouch = security.approvalTouchRequired
-                securityNotice = security.notice
-            }
-        }
         .onAppear {
             login.refresh()
             draft = home
@@ -172,30 +194,6 @@ struct SettingsView: View {
             appManaged: managed.isAppManaged,
             manages: managed.manages(homeInUse: app.senateHome)
         )
-    }
-
-    @MainActor
-    private func updateApprovalTouch(_ required: Bool) async {
-        guard let home = app.senateHome, !updatingSecurity else { return }
-        updatingSecurity = true
-        defer { updatingSecurity = false }
-        if !required {
-            let context = LAContext()
-            context.touchIDAuthenticationAllowableReuseDuration = 0
-            guard (try? await context.evaluatePolicy(
-                .deviceOwnerAuthentication,
-                localizedReason: L("settings.touch_id_turn_off_reason")
-            )) == true else { return }
-        }
-        let changed = await Task.detached {
-            setPersonApprovalTouch(home: home, required: required)
-        }.value
-        if changed {
-            requireApprovalTouch = required
-            securityNotice = nil
-        } else {
-            securityNotice = L("settings.security_verify_failed")
-        }
     }
 
     static func openNotificationSettings() {

@@ -41,6 +41,8 @@
 pub mod activity;
 #[cfg(feature = "desktop")]
 pub mod app_link;
+#[cfg(feature = "desktop")]
+pub mod config_edit;
 pub mod ffi;
 #[cfg(feature = "desktop")]
 pub mod history;
