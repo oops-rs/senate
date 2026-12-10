@@ -188,6 +188,7 @@ mod hosts;
 mod intake;
 pub(crate) mod managed_acp;
 mod model_catalog;
+mod nudge;
 mod observe;
 mod observe_tools;
 mod pause;
@@ -646,6 +647,8 @@ pub(crate) struct Shared {
     /// Events already announced to the person (every agent's stream carries
     /// each one): the newest [`ANNOUNCED_CAP`].
     announced_to_person: Mutex<BTreeSet<(CommitteeId, Seq)>>,
+    /// Messages for a local seat the person was nudged about ([`nudge`]).
+    nudged: nudge::Nudged,
     /// Commission notification signals deduplicated across cross-committee origin + destination.
     announced_commissions:
         Mutex<BTreeSet<(CommitteeId, Seq, senate_core::CommissionSignalKind, String)>>,
@@ -1367,6 +1370,7 @@ impl Shared {
             watch: common.watch.clone(),
             notifications: common.notifications.clone(),
             announced_to_person: Mutex::new(BTreeSet::new()),
+            nudged: nudge::Nudged::default(),
             announced_commissions: Mutex::new(BTreeSet::new()),
             thread_roots: Mutex::new(BTreeMap::new()),
             covering: Mutex::new(routing::Covering::new()),

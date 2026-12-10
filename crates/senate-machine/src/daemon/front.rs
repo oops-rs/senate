@@ -281,6 +281,12 @@ impl Front {
         }
     }
 
+    /// How messages reach the calling session's seat ([`ipc::SeatStatus`]).
+    pub(super) fn seat_status(&self, selector: &SessionSelector) -> Option<ipc::SeatStatus> {
+        let (shared, session) = self.locate_with_activity(selector, false)?;
+        Some(shared.seat_status(&session))
+    }
+
     pub(super) async fn whoami(
         &self,
         peer: Option<u32>,

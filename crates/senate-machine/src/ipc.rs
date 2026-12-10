@@ -2938,6 +2938,42 @@ pub struct WhoamiReply {
     pub identity: SessionIdentity,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<crate::capabilities::CapabilitySummary>,
+    /// How what is addressed to the seat reaches it, and what waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatStatus>,
+}
+
+/// How messages reach a session's seat, for the person to see at a glance
+/// (`senate join`, `whoami`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatStatus {
+    /// It runs in a terminal Senate hosts.
+    pub hosted: bool,
+    /// What is routed to it is pushed in with no one at its terminal
+    /// (hosted, or a runtime Senate pushes into directly). Else it takes
+    /// messages only at its hooks or `catch_up`.
+    pub auto_push: bool,
+    /// Messages waiting for it: not yet pushed, or held for its next hook.
+    pub unread: u32,
+}
+
+impl SeatStatus {
+    /// `Status: <committee> · <seat> · auto-push (hosted) · <N> unread`.
+    pub fn line(&self, committee: &CommitteeId, seat: &str, locale: Locale) -> String {
+        let mode = match (self.hosted, self.auto_push, locale) {
+            (true, _, Locale::Zh) => "自动推送（托管）",
+            (true, _, Locale::En) => "auto-push (hosted)",
+            (false, true, Locale::Zh) => "自动推送（非托管）",
+            (false, true, Locale::En) => "auto-push (unmanaged)",
+            (false, false, Locale::Zh) => "手动拉取（非托管）",
+            (false, false, Locale::En) => "manual-pull (unmanaged)",
+        };
+        let n = self.unread;
+        match locale {
+            Locale::Zh => format!("状态：{committee} · {seat} · {mode} · {n} 条未读"),
+            Locale::En => format!("Status: {committee} · {seat} · {mode} · {n} unread"),
+        }
+    }
 }
 
 pub async fn caller_session(socket: &Path) -> Result<Option<CallerSession>, ClientError> {

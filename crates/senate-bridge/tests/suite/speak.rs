@@ -1353,6 +1353,44 @@ async fn the_desktop_is_told_once_per_burst_and_says_who_and_the_first_line() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seat_senate_cannot_push_to_nudges_the_desktop_once_per_message() {
+    let rec = Recording::new();
+    // s1 runs in a terminal Senate does not host, with no inbox: what a
+    // peer sends it waits for its next hook.
+    let h = machine_notifying(&rec, "").await;
+    // A routine progress tick is bookkeeping: never queued, never said.
+    h.server.append(
+        NewEvent::new(committee(), Kind::Status, claude("bob"), "")
+            .in_thread(Seq(1))
+            .with_meta(
+                meta::STATUS,
+                StatusPayload::new(StatusState::Processing).value(),
+            )
+            .to(claude("alice")),
+    );
+    let question = h.server.append(
+        NewEvent::new(committee(), Kind::Question, claude("bob"), "can you check?")
+            .to(claude("alice")),
+    );
+    eventually("the nudge", WAIT, || {
+        (!rec.posted().is_empty()).then_some(())
+    })
+    .await;
+    // Later passes and the session's own hooks say nothing more.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let posted = rec.posted();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].0, "Senate · refund-v2");
+    assert_eq!(
+        posted[0].1,
+        "📩 claude has a new message from copilot (unmanaged session: trigger it in your \
+         terminal, or use senate spawn for auto-push)",
+        "seq {}",
+        question.seq
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_daemon_stays_quiet_while_the_app_is_connected_and_when_it_is_turned_off() {
     // An app client that shows notifications itself.
     let rec = Recording::new();
