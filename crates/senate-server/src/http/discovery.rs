@@ -104,6 +104,10 @@ pub(super) async fn directory(
                 hosted: observed.and_then(|p| p.hosted),
                 address: Address::senator(&senator),
                 alias: aliases.alias_of(&id, &senator).cloned(),
+                display_name: roster
+                    .principal(senator.name())
+                    .and_then(senate_core::Principal::display_name)
+                    .map(str::to_owned),
                 role,
                 duty: page.duties.get(&senator).cloned(),
                 card: card(&state, key),
@@ -115,6 +119,10 @@ pub(super) async fn directory(
                     .alias
                     .as_ref()
                     .is_some_and(|a| contains(a.as_str(), &term))
+                || member
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|n| contains(n, &term))
                 || member.duty.as_deref().is_some_and(|d| contains(d, &term))
                 || card_matches(&member.card, &term)
             {

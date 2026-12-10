@@ -4561,6 +4561,7 @@ mod tests {
             people: senate_core::People::new(
                 ["alice", "bob"].map(|h| senate_core::Name::new(h).unwrap()),
             ),
+            person_names: senate_core::PersonNames::default(),
             own: vec!["claude".parse().unwrap()],
             chair: None,
             user: user.map(|u| u.parse().unwrap()),

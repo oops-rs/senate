@@ -152,8 +152,8 @@ pub use memory::{
 pub use mention::{Found, Mention, MentionParseError};
 pub use roster::{
     Account, AgentOf, DEFAULT_SENATE_NAME, DelegationPresence, ExecutionProxyGrant, Office, People,
-    Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError, SeatedAgent,
-    SenatorKind, SpeakerName, SpeakerSeat,
+    PersonNames, Principal, PrincipalKind, ResolveError, Roster, RosterConfig, RosterError,
+    SeatedAgent, SenatorKind, SpeakerName, SpeakerSeat,
 };
 pub use senate::{KEYWORDS, KeywordError, SenatePath, SenatePathError, check_not_keyword};
 pub use senator::{SenatorName, SenatorNameError};

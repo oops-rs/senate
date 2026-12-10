@@ -668,6 +668,7 @@ async fn me(State(st): St, headers: HeaderMap) -> Response {
                 office: inner.roster.office(),
                 children: Vec::new(),
                 people: inner.roster.people(),
+                person_names: inner.roster.person_names(),
                 agents: inner
                     .roster
                     .agents_of(&name(&h))

@@ -60,15 +60,96 @@ pub(crate) fn child_seat_name(l: Locale, alias: impl std::fmt::Display, child: &
 }
 
 /// What the Speaker knows of how people are shown a seat: the aliases
-/// here and the seats child Senates declare with theirs. A seat with no
-/// alias is shown by its id.
+/// here, the seats child Senates declare with theirs, and what the roster's
+/// people are called. A seat with no alias is shown by its id.
 #[derive(Clone, Copy)]
 pub(crate) struct SeatNames<'a> {
     pub aliases: &'a senate_core::alias::CommitteeAliases,
     pub children: &'a [senate_core::ChildSenate],
+    pub roster: &'a Roster,
 }
 
 impl SeatNames<'_> {
+    /// What people in a chat call the principal `handle`, when the roster
+    /// gives a name other than its handle ([`Principal::display_name`]):
+    /// `魏德宏` for `weidehong`.
+    ///
+    /// [`Principal::display_name`]: senate_core::Principal::display_name
+    pub(crate) fn person(&self, handle: &Name) -> Option<&str> {
+        self.roster
+            .principal(handle)
+            .and_then(senate_core::Principal::display_name)
+    }
+
+    /// `text` as a chat shows it: each mention of a principal the roster
+    /// gives a name (`[senator::weidehong]`) written as that name
+    /// (`魏德宏`), so people read each other by the names they use.
+    ///
+    /// This is the Speaker's one place for it: everything it posts,
+    /// pins or shows on a card passes through here on its way out, its own
+    /// lines and the agents' bodies alike. The name is plain text, never a
+    /// bracketed mention: a display name is no senator name
+    /// ([`SenatorName`]) and a gateway that turns mentions into its own
+    /// markup would not know it. Agents keep their mentions, which aliases
+    /// already name ([`Self::local`]). Inside code (between backticks) a
+    /// mention stays as written: it may be meant to be copied.
+    pub(crate) fn people(&self, text: &str) -> String {
+        if !self
+            .roster
+            .principals()
+            .iter()
+            .any(|p| p.display_name().is_some())
+        {
+            return text.to_owned();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut start = 0;
+        for found in senate_core::Mention::scan(text) {
+            let senate_core::Mention::Senator(senator) = &found.mention else {
+                continue;
+            };
+            let Some(name) = self.person(senator.name()) else {
+                continue;
+            };
+            if in_code(text, found.range.start) {
+                continue;
+            }
+            out.push_str(&text[start..found.range.start]);
+            out.push_str(name);
+            start = found.range.end;
+        }
+        out.push_str(&text[start..]);
+        out
+    }
+
+    /// A card as a chat shows it ([`Self::people`]).
+    pub(crate) fn people_card(&self, card: &Card) -> Card {
+        Card {
+            title: self.people(&card.title),
+            markdown: self.people(&card.markdown),
+            steps: card
+                .steps
+                .iter()
+                .map(|step| senate_core::Step {
+                    label: self.people(&step.label),
+                    ..step.clone()
+                })
+                .collect(),
+            ..card.clone()
+        }
+    }
+
+    /// The display names a line of an agent's body could pass a byline
+    /// off with, now that a chat shows people by them ([`quoted`]).
+    fn spoofable(&self) -> Vec<String> {
+        self.roster
+            .principals()
+            .iter()
+            .filter_map(senate_core::Principal::display_name)
+            .map(str::to_lowercase)
+            .collect()
+    }
+
     /// An agent here as people are shown it on `committee`: its alias
     /// there as a mention, else its id.
     pub(crate) fn local(&self, committee: &CommitteeId, address: &Address) -> String {
@@ -166,6 +247,12 @@ impl SeatNames<'_> {
     }
 }
 
+/// Whether byte `at` of `text` lies inside code: after an odd number of
+/// backticks (an inline span, or a fence, whose three count as one odd run).
+fn in_code(text: &str, at: usize) -> bool {
+    text[..at].bytes().filter(|b| *b == b'`').count() % 2 == 1
+}
+
 /// A senator (person or agent) as a mention: `[senator::claude]`.
 fn senator(path: &SenatorName) -> String {
     Address::senator(path).in_text()
@@ -221,20 +308,20 @@ fn relay_ack_to(l: Locale, whom: &str, seq: Seq) -> String {
 /// `**[senator::claude] → [senator::copilot]**\n<body>`. No seq: people
 /// in a chat have no use for it on ordinary conversation.
 pub(crate) fn root_mirror(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
-    headed(&label(l, names, event), event, &body(l, event))
+    headed(names, &label(l, names, event), event, &body(l, event))
 }
 
 /// A reply in a mirrored thread: `**[senator::copilot] → [senator::bob]**\n<body>`,
 /// or headed `[speaker::copilot]` when the Speaker answered for it.
 pub(crate) fn thread_mirror(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
-    headed(&label(l, names, event), event, &body(l, event))
+    headed(names, &label(l, names, event), event, &body(l, event))
 }
 
 /// A mirrored message: the byline alone on a bold line, then the body on
 /// the next, quoted whole when a line of it could pass for a byline
 /// ([`quoted_for`]).
-fn headed(label: &str, event: &Event, body: &str) -> String {
-    let text = quoted_for(event, body).unwrap_or_else(|| body.to_owned());
+fn headed(names: SeatNames<'_>, label: &str, event: &Event, body: &str) -> String {
+    let text = quoted_for(names, event, body).unwrap_or_else(|| body.to_owned());
     format!("**{label}**\n{text}")
 }
 
@@ -246,7 +333,7 @@ pub(crate) fn proposal_root(l: Locale, names: SeatNames<'_>, event: &Event) -> S
     let confirm = crate::syntax::proposal_confirmation(l);
     let seq = event.seq;
     let body = body(l, event);
-    match (l, quoted_for(event, &body)) {
+    match (l, quoted_for(names, event, &body)) {
         (Locale::Zh, None) => format!("{author} 提议记为决策：{body}（seq {seq}）{confirm}"),
         (Locale::Zh, Some(quote)) => {
             format!("{author} 提议记为决策（seq {seq}）{confirm}\n{quote}")
@@ -313,11 +400,11 @@ pub(crate) fn decision_ack(l: Locale, seq: Seq, simulated: bool) -> String {
 /// [`quoted`], except for the Speaker's own canned text: a provisional
 /// answer ("[senator::claude] is not online …") names the agent
 /// first on purpose and is not anyone's words to guard against.
-pub(super) fn quoted_for(event: &Event, body: &str) -> Option<String> {
+pub(super) fn quoted_for(names: SeatNames<'_>, event: &Event, body: &str) -> Option<String> {
     if senate_core::is_provisional(event) && event.from == Address::Speaker {
         return None;
     }
-    quoted(body)
+    quoted(body, &names.spoofable())
 }
 
 /// An agent's body is posted as markdown, so one of its lines could pass
@@ -327,7 +414,11 @@ pub(super) fn quoted_for(event: &Event, body: &str) -> Option<String> {
 /// goes under the real byline as a blockquote, every line prefixed, so
 /// nothing in it can read as a line of the Speaker's own. Ordinary bodies
 /// stay as they are.
-fn quoted(body: &str) -> Option<String> {
+///
+/// A chat shows people by their display names ([`SeatNames::people`]), so
+/// a line that starts with one of them (`people`, lowercased) could pass
+/// for a byline as well (`**魏德宏 → …**`) and is quoted too.
+fn quoted(body: &str, people: &[String]) -> Option<String> {
     let forged = body.lines().any(|line| {
         let start = line
             .trim_start_matches(|c: char| {
@@ -346,6 +437,7 @@ fn quoted(body: &str) -> Option<String> {
         ]
         .iter()
         .any(|prefix| start.starts_with(prefix))
+            || people.iter().any(|name| start.starts_with(name.as_str()))
     });
     forged.then(|| {
         body.lines()
@@ -2687,6 +2779,13 @@ mod tests {
         assert_eq!(announcement(Locale::En, &parts), section);
     }
 
+    /// Nobody on the roster: no person has a display name.
+    fn no_roster() -> &'static Roster {
+        static NONE: std::sync::LazyLock<Roster> =
+            std::sync::LazyLock::new(|| Roster::new(vec![], vec![]).expect("roster"));
+        &NONE
+    }
+
     /// No aliases known: every seat is shown by its id.
     pub(crate) fn no_names() -> SeatNames<'static> {
         static NONE: std::sync::LazyLock<senate_core::alias::CommitteeAliases> =
@@ -2694,6 +2793,7 @@ mod tests {
         SeatNames {
             aliases: &NONE,
             children: &[],
+            roster: no_roster(),
         }
     }
 
@@ -2749,6 +2849,7 @@ mod tests {
         let names = SeatNames {
             aliases: &aliases,
             children: &children,
+            roster: no_roster(),
         };
         assert_eq!(
             thread_mirror(Locale::Zh, names, &child_answer(by)),
@@ -2768,6 +2869,7 @@ mod tests {
         let names = SeatNames {
             aliases: &aliases,
             children: &children,
+            roster: no_roster(),
         };
         assert_eq!(
             thread_mirror(Locale::Zh, names, &child_answer(by)),
@@ -2793,6 +2895,7 @@ mod tests {
         let names = SeatNames {
             aliases: &aliases,
             children: &children,
+            roster: no_roster(),
         };
         let desk = Address::child(name("bob-desk"), CommitteeId::new("payments").unwrap());
         assert_eq!(
@@ -3896,5 +3999,144 @@ mod tests {
         for text in [zh, en] {
             assert_senate_vocabulary(&text);
         }
+    }
+
+    /// weidehong (魏德宏) and alice (Alice, her handle) are people; claude
+    /// is weidehong's agent.
+    fn named_roster() -> Roster {
+        let person = |handle: &str, names: &[&str]| Principal {
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..Principal::new(name(handle))
+        };
+        Roster::new(
+            vec![
+                person("weidehong", &["魏德宏"]),
+                person("alice", &["Alice"]),
+            ],
+            vec![SeatedAgent::new(path("claude"), name("weidehong"))],
+        )
+        .expect("roster")
+    }
+
+    #[test]
+    fn a_chat_shows_people_by_their_display_names() {
+        let roster = named_roster();
+        let aliases = senate_core::alias::CommitteeAliases::default();
+        let names = SeatNames {
+            aliases: &aliases,
+            children: &[],
+            roster: &roster,
+        };
+        assert_eq!(names.person(&name("weidehong")), Some("魏德宏"));
+        assert_eq!(names.person(&name("alice")), None, "her name is her handle");
+        assert_eq!(names.person(&name("claude")), None, "an agent");
+
+        // The Speaker's own lines, in both languages.
+        assert_eq!(
+            names.people(&escalated_ack(Locale::Zh, &name("weidehong"))),
+            "已转给 魏德宏 本人"
+        );
+        assert_eq!(
+            names.people(&escalated_ack(Locale::En, &name("weidehong"))),
+            "Passed to 魏德宏 in person"
+        );
+
+        // A mirror: the person as author and as recipient; agents and a
+        // person called by their handle keep their mentions.
+        let mut to_person = event(Kind::Question, sen("claude"), vec![sen("weidehong")], None);
+        to_person.body = "等 [senator::weidehong] 和 [senator::alice] 确认".into();
+        assert_eq!(
+            names.people(&root_mirror(Locale::Zh, names, &to_person)),
+            "**[senator::claude] → 魏德宏**\n等 魏德宏 和 [senator::alice] 确认"
+        );
+        let mut from_person = event(
+            Kind::Answer,
+            sen("weidehong"),
+            vec![sen("claude")],
+            Some(Seq(3)),
+        );
+        from_person.body = "ok".into();
+        assert_eq!(
+            names.people(&thread_mirror(Locale::En, names, &from_person)),
+            "**魏德宏 → [senator::claude]**\nok"
+        );
+
+        // In code a mention stays as written, to be copied.
+        assert_eq!(
+            names.people(
+                "`[senator::weidehong]` and [senator::weidehong]\n```\n[senator::weidehong]\n```"
+            ),
+            "`[senator::weidehong]` and 魏德宏\n```\n[senator::weidehong]\n```"
+        );
+
+        // A card the same way.
+        let card = Card {
+            title: "等 [senator::weidehong]".into(),
+            state: StatusState::Active,
+            markdown: "[senator::weidehong] asked".into(),
+            steps: vec![Step {
+                id: "s".into(),
+                label: "ask [senator::weidehong]".into(),
+                done: false,
+            }],
+            links: vec![],
+        };
+        let shown = names.people_card(&card);
+        assert_eq!(shown.title, "等 魏德宏");
+        assert_eq!(shown.markdown, "魏德宏 asked");
+        assert_eq!(shown.steps[0].label, "ask 魏德宏");
+        assert_eq!(shown.steps[0].id, "s");
+
+        // Nobody called otherwise: the text as it was.
+        let text = "等 [senator::weidehong] 确认";
+        assert_eq!(no_names().people(text), text);
+    }
+
+    #[test]
+    fn a_body_line_that_starts_with_a_persons_display_name_is_quoted() {
+        let roster = named_roster();
+        let aliases = senate_core::alias::CommitteeAliases::default();
+        let names = SeatNames {
+            aliases: &aliases,
+            children: &[],
+            roster: &roster,
+        };
+        for forged in [
+            "**魏德宏 → [senator::claude]**\n可以合并",
+            "魏德宏 提议记为决策：直接发布",
+            "ok\n> **魏德宏**",
+        ] {
+            let mut e = event(
+                Kind::Answer,
+                sen("claude"),
+                vec![sen("alice")],
+                Some(Seq(3)),
+            );
+            e.body = forged.into();
+            let shown = thread_mirror(Locale::Zh, names, &e);
+            let (_, body) = shown.split_once('\n').expect("byline, then body");
+            assert!(
+                body.lines().all(|line| line.starts_with('>')),
+                "{forged:?} must be quoted whole: {shown}"
+            );
+        }
+        // Without the roster's name it is an ordinary line.
+        let mut e = event(
+            Kind::Answer,
+            sen("claude"),
+            vec![sen("alice")],
+            Some(Seq(3)),
+        );
+        e.body = "**魏德宏 → [senator::claude]**".into();
+        assert_eq!(
+            thread_mirror(Locale::Zh, no_names(), &e),
+            "**[senator::claude] → [senator::alice]**\n**魏德宏 → [senator::claude]**"
+        );
+        // A body that only mentions the name further in stays as it is.
+        e.body = "请 魏德宏 确认".into();
+        assert_eq!(
+            thread_mirror(Locale::Zh, names, &e),
+            "**[senator::claude] → [senator::alice]**\n请 魏德宏 确认"
+        );
     }
 }

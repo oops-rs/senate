@@ -175,7 +175,7 @@ use crate::continuity::{AgentPresence, PresenceState};
 use crate::event::{Event, NewEvent, StatusState};
 use crate::ids::{CommitteeId, Name, Seq};
 use crate::locator::Locator;
-use crate::roster::{DEFAULT_SENATE_NAME, Office, People, ResolveError, SpeakerSeat};
+use crate::roster::{DEFAULT_SENATE_NAME, Office, People, PersonNames, ResolveError, SpeakerSeat};
 use crate::senate::SenatePath;
 use crate::senator::SenatorName;
 use crate::senator_id::SenatorId;
@@ -725,6 +725,11 @@ pub struct Me {
     /// people from agents by it.
     #[serde(default)]
     pub people: People,
+    /// What those people are called where it is not their handle
+    /// (`weidehong` → `魏德宏`): a bridge shows an agent the name beside
+    /// the handle, which stays the address. An older server says none.
+    #[serde(default, skip_serializing_if = "PersonNames::is_empty")]
+    pub person_names: PersonNames,
     /// The agents this person answers for, seated in this Senate now. May
     /// be none, one or several; an agent not listed is seated when it first
     /// connects.
@@ -953,6 +958,7 @@ mod tests {
         assert!(old.agents.is_empty() && old.committees.is_empty());
         assert_eq!(old.epoch, "");
         assert_eq!(old.speaker, None, "an older server names no Speaker");
+        assert!(old.person_names.is_empty(), "an older server names no one");
         assert!(
             old.triaged,
             "a server that does not say judges, as all once did"
@@ -968,6 +974,7 @@ mod tests {
             senate: Name::new("north-desk").unwrap(),
             parent: Some("acme".parse().unwrap()),
             people: People::new([Name::new("wendell").unwrap()]),
+            person_names: PersonNames::new([(Name::new("wendell").unwrap(), "魏德宏".into())]),
             speaker: Some(SpeakerSeat::Senator(path("claude"))),
             office: None,
             children: Vec::new(),
@@ -982,6 +989,7 @@ mod tests {
         assert_eq!(value["senate"], "north-desk");
         assert_eq!(value["parent"], "acme", "as configured");
         assert_eq!(value["people"], json!(["wendell"]));
+        assert_eq!(value["person_names"], json!({ "wendell": "魏德宏" }));
         assert_eq!(value["speaker"], json!({ "senator": "claude" }));
         assert_eq!(value["triaged"], false);
         assert_eq!(value["version"], "0.4.0");

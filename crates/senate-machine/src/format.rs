@@ -38,8 +38,8 @@ use std::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use senate_core::{
-    Address, CommitteeId, Event, Kind, Locale, Locator, Origin, PROPOSAL_DECISION, People,
-    SenatorName, Seq, TriagePayload, TriageVerdict, meta,
+    Address, CommitteeId, Event, Kind, Locale, Locator, Mention, Origin, PROPOSAL_DECISION, People,
+    PersonNames, SenatorName, Seq, TriagePayload, TriageVerdict, meta,
 };
 
 /// Starts every line of a pushed body.
@@ -507,6 +507,11 @@ pub struct Reader {
     /// Explicit opt-in receiver-side bypass for unverified cross-committee
     /// forwarded requests (never modifies or forges server provenance).
     pub unsafe_ignore_execution_auth: bool,
+    /// What the Senate's people are called where it is not their handle
+    /// (`weidehong` → `魏德宏`): shown beside the handle on the bridge's own
+    /// lines ([`name_people`]), so the agent writes of teammates by the
+    /// names they use and still addresses them by handle.
+    pub person_names: PersonNames,
     aliases: Option<senate_core::alias::KnownAliases>,
 }
 
@@ -519,8 +524,15 @@ impl Reader {
             chairs: BTreeMap::new(),
             user: None,
             unsafe_ignore_execution_auth: false,
+            person_names: PersonNames::default(),
             aliases: None,
         }
+    }
+
+    /// The same reader, knowing what the Senate's people are called.
+    pub fn with_person_names(mut self, names: PersonNames) -> Self {
+        self.person_names = names;
+        self
     }
 
     pub(crate) fn with_aliases(
@@ -1422,7 +1434,54 @@ fn render_block(
         out.push('\n');
         out.push_str(&tools);
     }
-    senate_core::alias::display_event_bylines(&out, me.aliases.as_ref(), &event.committee)
+    let out =
+        senate_core::alias::display_event_bylines(&out, me.aliases.as_ref(), &event.committee);
+    name_people(&out, &me.person_names, locale)
+}
+
+/// The bridge's own lines of `text` with each person who goes by another
+/// name named beside their mention: `[senator::weidehong]（魏德宏）` /
+/// `[senator::weidehong] (魏德宏)`, `[speaker::weidehong]（魏德宏）`.
+///
+/// The mention stays whole and first, so the agent addresses the person by
+/// the handle it shows and a header still reads `from [senator::…]` (see
+/// `timeline::parse`); the name after it is what to call them in prose.
+/// Names on the roster are checked for this
+/// ([`senate_core::Principal::display_name`]): no bracket, fence, header
+/// separator or line break. The fenced body (`│` lines) is the sender's
+/// own and stays as written.
+pub fn name_people(text: &str, names: &PersonNames, locale: Locale) -> String {
+    if names.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.starts_with(FENCE) {
+            out.push_str(line);
+            continue;
+        }
+        let mut start = 0;
+        for found in Mention::scan(line) {
+            let (Mention::Senator(senator) | Mention::SpeakerFor(senator)) = &found.mention else {
+                continue;
+            };
+            let Some(name) = names.of(senator) else {
+                continue;
+            };
+            out.push_str(&line[start..found.range.end]);
+            match locale {
+                Locale::Zh => {
+                    let _ = write!(out, "（{name}）");
+                }
+                Locale::En => {
+                    let _ = write!(out, " ({name})");
+                }
+            }
+            start = found.range.end;
+        }
+        out.push_str(&line[start..]);
+    }
+    out
 }
 
 /// One event as a block, with `body` in place of the event's own body (for
@@ -1745,6 +1804,82 @@ mod tests {
 
     fn pm() -> Address {
         addr("senator::pm")
+    }
+
+    /// pm is called 谭淼清, wendell is called by his handle.
+    fn person_names() -> PersonNames {
+        PersonNames::new([(Name::new("pm").unwrap(), "谭淼清".to_owned())])
+    }
+
+    #[test]
+    fn a_person_is_named_beside_their_handle_on_the_bridges_own_lines() {
+        let me = alice().with_person_names(person_names());
+        let e = NewEvent::new(
+            committee(),
+            Kind::Question,
+            Address::Speaker,
+            "[senator::pm] 说：退款上限是多少天？",
+        )
+        .on_behalf_of(pm())
+        .to(me.me.clone())
+        .into_event(Seq(120), Utc::now());
+
+        let zh = render_event(&e, &me, ZH);
+        let mut lines = zh.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "[senate · refund-v2 · seq 120 · 来自 [speaker::pm]（谭淼清） · question]"
+        );
+        // The body is the sender's own: as written.
+        assert!(
+            zh.contains("\n│ [senator::pm] 说：退款上限是多少天？\n"),
+            "{zh}"
+        );
+        assert!(zh.contains("——会发回给 [senator::pm]（谭淼清）"), "{zh}");
+
+        let en = render_event(&e, &me, EN);
+        assert_eq!(
+            en.lines().next().unwrap(),
+            "[senate · refund-v2 · seq 120 · from [speaker::pm] (谭淼清) · question]"
+        );
+        assert!(
+            en.contains("\n│ [senator::pm] 说：退款上限是多少天？\n"),
+            "{en}"
+        );
+        assert!(
+            en.contains("— it is posted back to [senator::pm] (谭淼清)"),
+            "{en}"
+        );
+
+        // A person called by their handle, an agent, or a reader that knows
+        // no names: nothing beside the mention.
+        let plain = NewEvent::new(committee(), Kind::Answer, addr("senator::wendell"), "ok")
+            .in_thread(Seq(7))
+            .to(me.me.clone())
+            .into_event(Seq(8), Utc::now());
+        assert!(render_event(&plain, &me, EN).starts_with(
+            "[senate · refund-v2 · seq 8 · from [senator::wendell] · answer in thread 7]"
+        ));
+        assert_eq!(
+            render_event(&e, &alice(), ZH),
+            render_event(&e, &alice().with_person_names(PersonNames::default()), ZH)
+        );
+        assert!(!render_event(&e, &alice(), ZH).contains("谭淼清"));
+    }
+
+    #[test]
+    fn name_people_annotates_mentions_outside_the_fence_only() {
+        let names = person_names();
+        let text = "↳ ask [senator::pm] or [senator::claude]\n│ [senator::pm] wrote this";
+        assert_eq!(
+            name_people(text, &names, EN),
+            "↳ ask [senator::pm] (谭淼清) or [senator::claude]\n│ [senator::pm] wrote this"
+        );
+        assert_eq!(
+            name_people(text, &names, ZH),
+            "↳ ask [senator::pm]（谭淼清） or [senator::claude]\n│ [senator::pm] wrote this"
+        );
+        assert_eq!(name_people(text, &PersonNames::default(), EN), text);
     }
 
     fn chat_source() -> Source {

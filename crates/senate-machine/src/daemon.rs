@@ -555,6 +555,9 @@ pub(crate) struct Shared {
     seating: Mutex<Seating>,
     /// The Senate served, as `/v1/me` last said: its path and its people.
     senate: Mutex<Option<(SenatePath, People)>>,
+    /// What those people are called where it is not their handle, as
+    /// `/v1/me` last said: shown to agents beside the handle.
+    person_names: Mutex<senate_core::PersonNames>,
     /// Whether a Speaker judges roots on this Senate, as `/v1/me` last said;
     /// until it has said, as if it does.
     triaged: AtomicBool,
@@ -1309,6 +1312,7 @@ impl Shared {
             convention: config.branch_convention(),
             seating: Mutex::new(seating),
             senate: Mutex::new(None),
+            person_names: Mutex::new(senate_core::PersonNames::default()),
             triaged: AtomicBool::new(true),
             unsafe_ignore_execution_auth: AtomicBool::new(unsafe_ignore_execution_auth),
             speaker: Mutex::new(None),
@@ -1693,6 +1697,7 @@ impl Shared {
         own.extend(self.seated());
         own.insert(agent.clone());
         let mut reader = format::Reader::new(Address::senator(agent), self.people(), own)
+            .with_person_names(self.person_names())
             .with_unsafe_ignore_execution_auth(self.unsafe_ignore_execution_auth());
         if let Ok(user) = SenatorName::new(self.config.person.clone()) {
             reader = reader.with_user(user);
@@ -1726,6 +1731,11 @@ impl Shared {
             .unwrap_or_else(|| People::new([self.config.person.clone()]))
     }
 
+    /// What the Senate's people are called, as `/v1/me` last said.
+    pub(crate) fn person_names(&self) -> senate_core::PersonNames {
+        lock(&self.person_names).clone()
+    }
+
     /// Record whether `/v1/me` said a Speaker judges roots here.
     fn note_triaged(&self, triaged: bool) {
         if self.triaged.swap(triaged, Ordering::Relaxed) != triaged {
@@ -1736,6 +1746,7 @@ impl Shared {
     /// Record the Senate `/v1/me` named: its path and its people.
     pub(crate) fn note_senate(&self, me: &senate_core::api::Me) {
         lock(&self.server_managed).clone_from(&me.managed_senators);
+        lock(&self.person_names).clone_from(&me.person_names);
         let mut people = me.people.clone();
         if people.handles().next().is_none() {
             // An older server names no people: the person is one.

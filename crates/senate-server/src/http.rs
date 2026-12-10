@@ -606,6 +606,7 @@ async fn me(State(state): State<AppState>, person: Person) -> Result<Json<Me>, A
         senate: state.hub.senate_name().clone(),
         parent: state.hub.parent(),
         people: roster.people(),
+        person_names: roster.person_names(),
         speaker: state.hub.desk_seat(),
         // Roots are judged where the built-in session works the desk.
         triaged: state.triaged || office.as_ref().is_some_and(|o| o.triages()),
