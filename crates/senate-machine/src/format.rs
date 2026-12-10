@@ -2957,7 +2957,7 @@ mod tests {
         assert!(
             render_push(peers, &me, 10_000, 0, ZH)
                 .text
-                .contains("没有一条是你的用户写的")
+                .contains("非你的用户所写")
         );
         // A reader that knows no user marks nobody.
         let unknown = render_push(&events, &alice(), 10_000, 0, EN).text;
