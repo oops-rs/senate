@@ -745,17 +745,13 @@ async fn without_cards_the_task_is_a_plain_root_and_there_are_no_pinned_cards() 
     let hub = agents_hub().await;
     hub.connect(&refund(), &agent_path("bob"));
     let rig = Rig::start(hub).await;
-    let asked = rig
-        .append(question(agent("alice"), agent("bob"), "哪个 header？"))
+    rig.append(question(agent("alice"), agent("bob"), "哪个 header？"))
         .await;
     rig.settle().await;
     assert!(rig.surface.cards().is_empty());
     assert_eq!(
         rig.surface.texts(),
-        vec![format!(
-            "[senator::claude] → [senator::copilot] 哪个 header？（seq {}）",
-            asked.seq
-        )]
+        vec!["**[senator::claude] → [senator::copilot]**\n哪个 header？".to_owned()]
     );
     assert_eq!(rig.surface.posts()[0].target, root_in(AGENTS));
 }

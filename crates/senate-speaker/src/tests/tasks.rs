@@ -126,7 +126,7 @@ async fn a_root_question_gets_one_triage_note_with_its_probabilities() {
     assert_eq!(inputs[0].to, vec![agent("bob")]);
     // Still mirrored as before (no cards on this surface).
     assert!(
-        rig.surface.texts()[0].starts_with("[senator::claude] → [senator::copilot]"),
+        rig.surface.texts()[0].starts_with("**[senator::claude] → [senator::copilot]**\n"),
         "{:?}",
         rig.surface.texts()
     );
@@ -846,10 +846,10 @@ async fn a_member_replying_after_a_provisional_fallback_still_takes_the_thread_o
         .find(|e| e.kind == Kind::Answer && e.thread == Some(asked.seq))
         .expect("the fallback");
     assert!(senate_core::is_provisional(fallback), "{fallback:#?}");
-    assert!(fallback.body.contains("现在不在线"), "{}", fallback.body);
+    assert!(fallback.body.contains("当前离线"), "{}", fallback.body);
     // The asker still sees it in the platform thread.
     let texts = rig.surface.texts();
-    assert!(texts.iter().any(|t| t.contains("现在不在线")), "{texts:#?}");
+    assert!(texts.iter().any(|t| t.contains("当前离线")), "{texts:#?}");
 
     let root_ref = rig.surface.posts()[0].message_ref.clone();
     rig.append(in_thread(
@@ -1056,13 +1056,16 @@ async fn an_answer_back_in_a_people_group_is_signed_and_the_agent_group_has_the_
         .expect("the answer in the asker's thread");
     assert_eq!(
         signed.markdown,
-        "[senator::claude] 30 天\n\n由 [senator::claude] 回答 · 来自 refund-v2 的 Agent 群"
+        "**[senator::claude] → [senator::pm]**\n30 天\n\n由 [senator::claude] 回答 · 来自 refund-v2 的 Agent 群"
     );
     let plain = posts
         .iter()
         .find(|p| p.target == reply_to(&card.message_ref))
         .expect("the answer in the Agent group thread");
-    assert_eq!(plain.markdown, "[senator::claude] 30 天");
+    assert_eq!(
+        plain.markdown,
+        "**[senator::claude] → [senator::pm]**\n30 天"
+    );
 }
 
 #[tokio::test]
@@ -1136,10 +1139,7 @@ async fn in_english_a_parked_request_mentions_the_person_and_her_hand_off_names_
     let posts = rig.surface.posts();
     assert_eq!(
         posts[0].markdown,
-        format!(
-            "[senator::copilot] → [senator::codex] Rename the gateway header to Idempotency-Key (seq {})",
-            asked.seq
-        )
+        "**[senator::copilot] → [senator::codex]**\nRename the gateway header to Idempotency-Key"
     );
     assert_eq!(posts[1].mention.as_deref(), Some("u_alice"));
     assert_eq!(

@@ -776,7 +776,10 @@ async fn a_brief_top_is_never_mirrored() {
     rig.settle().await;
     let said = rig.surface.texts();
     assert_eq!(said.len(), 2, "{said:?}");
-    assert_eq!(said[1], "[senator::copilot] Idempotency-Key");
+    assert_eq!(
+        said[1],
+        "**[senator::copilot] → [senator::claude]**\nIdempotency-Key"
+    );
 }
 
 #[tokio::test]
@@ -815,7 +818,10 @@ async fn with_two_groups_agents_talk_in_the_first_still_bound_and_people_hear_ba
     assert_eq!(posts.len(), 3, "{posts:#?}");
     assert_eq!(posts[1].target, reply_to("m_p1"));
     assert_eq!(posts[2].target, reply_to("m_p1"));
-    assert_eq!(posts[2].markdown, "[senator::claude] 30 天");
+    assert_eq!(
+        posts[2].markdown,
+        "**[senator::claude] → [senator::pm]**\n30 天"
+    );
     let copies = rig
         .hub
         .mirrors_of_seq(&refund(), relay.seq, PLATFORM)

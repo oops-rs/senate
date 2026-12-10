@@ -513,7 +513,9 @@ async fn an_absent_agents_question_is_answered_from_its_checkpoint() {
     );
     assert_eq!(
         texts.last().map(String::as_str),
-        Some("[speaker::claude] 接管 据检查点 seq 5 的 PROGRESS.md，用 Idempotency-Key。")
+        Some(
+            "**[speaker::claude] 接管 → [senator::copilot]**\n据检查点 seq 5 的 PROGRESS.md，用 Idempotency-Key。"
+        )
     );
     for text in &texts {
         assert_senate_vocabulary(text);
@@ -611,7 +613,7 @@ async fn an_absent_agent_is_taken_over_from_its_own_checkpoint_never_its_sibling
     assert!(presence_states(&events, "alice").contains(&PresenceState::TakenOver));
     assert_eq!(
         rig.surface.texts().last().map(String::as_str),
-        Some("[speaker::claude] 接管 用 Idempotency-Key。")
+        Some("**[speaker::claude] 接管 → [senator::copilot]**\n用 Idempotency-Key。")
     );
 }
 
@@ -667,7 +669,7 @@ async fn a_disconnected_agent_keeps_the_answer_window() {
     assert!(!answered.meta.contains_key(TAKEOVER_META));
     assert_eq!(
         rig.surface.texts().last().map(String::as_str),
-        Some("[speaker::claude] 记录里没有。")
+        Some("**[speaker::claude] → [senator::copilot]**\n记录里没有。")
     );
 }
 
@@ -772,7 +774,7 @@ async fn a_stale_checkpoint_is_escalated_to_the_other_developers() {
     let root_copy = surface
         .posts()
         .into_iter()
-        .find(|p| p.markdown.contains("幂等键用哪个 header？（seq"))
+        .find(|p| p.markdown.ends_with("幂等键用哪个 header？"))
         .expect("the question's copy")
         .message_ref;
     let mentions: Vec<_> = surface
@@ -1028,7 +1030,7 @@ async fn a_companion_answer_is_labelled() {
     rig.settle().await;
     assert_eq!(
         rig.surface.texts().last().map(String::as_str),
-        Some("[senator::copilot] 伴随 Idempotency-Key")
+        Some("**[senator::copilot] 伴随 → [senator::claude]**\nIdempotency-Key")
     );
     // A forged takeover flag on an agent's own answer is just its answer.
     rig.append(
@@ -1039,7 +1041,7 @@ async fn a_companion_answer_is_labelled() {
     rig.settle().await;
     assert_eq!(
         rig.surface.texts().last().map(String::as_str),
-        Some("[senator::copilot] 再补一句")
+        Some("**[senator::copilot] → [senator::claude]**\n再补一句")
     );
 }
 
@@ -1071,7 +1073,9 @@ async fn in_english_the_takeover_escalation_and_hand_back_read_in_english() {
     );
     assert_eq!(
         texts.last().map(String::as_str),
-        Some("[speaker::claude] takeover Idempotency-Key, per PROGRESS.md.")
+        Some(
+            "**[speaker::claude] takeover → [senator::copilot]**\nIdempotency-Key, per PROGRESS.md."
+        )
     );
 
     // Not covered: escalated, in English.

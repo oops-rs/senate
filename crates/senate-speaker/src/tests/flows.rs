@@ -160,7 +160,10 @@ async fn criterion_1_a_relay_is_acknowledged_and_the_answer_lands_in_the_same_th
     let posts = rig.surface.posts();
     assert_eq!(posts.len(), 2);
     assert_eq!(posts[1].target, reply_to("m_h1"));
-    assert_eq!(posts[1].markdown, "[senator::claude] 收到，已按 30 天处理");
+    assert_eq!(
+        posts[1].markdown,
+        "**[senator::claude] → [senator::pm]**\n收到，已按 30 天处理"
+    );
     assert_eq!(posts[1].thread_ref, posts[0].thread_ref);
     assert_eq!(rig.cursor(&refund()).await, reply.seq);
     assert!(
@@ -197,10 +200,7 @@ async fn criterion_2_agent_to_agent_is_one_thread_and_human_corrections_are_not_
     );
     assert_eq!(
         posts[0].markdown,
-        format!(
-            "[senator::claude] → [senator::copilot] 网关的幂等键用哪个 header？（seq {}）",
-            asked.seq
-        )
+        "**[senator::claude] → [senator::copilot]**\n网关的幂等键用哪个 header？"
     );
     let root_ref = posts[0].message_ref.clone();
 
@@ -215,7 +215,10 @@ async fn criterion_2_agent_to_agent_is_one_thread_and_human_corrections_are_not_
     let posts = rig.surface.posts();
     assert_eq!(posts.len(), 2);
     assert_eq!(posts[1].target, reply_to(&root_ref));
-    assert_eq!(posts[1].markdown, "[senator::copilot] Idempotency-Key");
+    assert_eq!(
+        posts[1].markdown,
+        "**[senator::copilot] → [senator::claude]**\nIdempotency-Key"
+    );
 
     // The gateway records a human reply in that thread as a chat to both
     // agents; it is already in the chat, so the Speaker says nothing.
@@ -535,7 +538,7 @@ async fn a_question_to_an_offline_agent_is_answered_on_its_behalf_at_once() {
     assert_eq!(posts[1].target, reply_to(&posts[0].message_ref));
     assert_eq!(
         posts[1].markdown,
-        "[speaker::claude] 退款上限是 30 天（seq 1）"
+        "**[speaker::claude] → [senator::copilot]**\n退款上限是 30 天（seq 1）"
     );
 
     // Alice comes back and answers herself: that is mirrored too.
@@ -544,7 +547,7 @@ async fn a_question_to_an_offline_agent_is_answered_on_its_behalf_at_once() {
     rig.settle().await;
     assert_eq!(
         rig.surface.texts().last().map(String::as_str),
-        Some("[senator::claude] 对，30 天")
+        Some("**[senator::claude] → [senator::copilot]**\n对，30 天")
     );
     assert_eq!(rig.brain.questions().len(), 1);
 }
@@ -632,7 +635,7 @@ async fn an_unanswered_question_is_answered_on_behalf_after_the_window() {
     assert_eq!(fallback.thread, Some(asked.seq));
     assert_eq!(
         rig.surface.texts().last().map(String::as_str),
-        Some("[speaker::claude] 记录里没有结论（seq 1 只有绑定）。")
+        Some("**[speaker::claude] → [senator::copilot]**\n记录里没有结论（seq 1 只有绑定）。")
     );
 
     // A late real answer is still mirrored.
@@ -641,7 +644,7 @@ async fn an_unanswered_question_is_answered_on_behalf_after_the_window() {
     rig.settle().await;
     assert_eq!(
         rig.surface.texts().last().map(String::as_str),
-        Some("[senator::claude] 30 天")
+        Some("**[senator::claude] → [senator::copilot]**\n30 天")
     );
 }
 
@@ -660,8 +663,8 @@ async fn the_fallback_says_whether_the_agent_has_the_question() {
     tokio::time::advance(Duration::from_secs(61)).await;
     rig.settle().await;
     let text = rig.surface.texts().last().cloned().unwrap_or_default();
-    assert!(text.contains("已经收到这个问题"), "{text}");
-    assert!(!text.contains("不在线"), "{text}");
+    assert!(text.contains("暂未回复，由 Speaker 暂代回复"), "{text}");
+    assert!(!text.contains("离线"), "{text}");
 
     rig.hub.disconnect(&refund(), &agent_path("alice"));
     rig.brain
@@ -676,7 +679,7 @@ async fn the_fallback_says_whether_the_agent_has_the_question() {
     tokio::time::advance(Duration::from_secs(61)).await;
     rig.settle().await;
     let text = rig.surface.texts().last().cloned().unwrap_or_default();
-    assert!(text.contains("现在不在线"), "{text}");
+    assert!(text.contains("当前离线，由 Speaker 暂代回复"), "{text}");
 }
 
 /// Who wrote a copy is its byline, never text in the stored body: an
@@ -706,8 +709,14 @@ async fn mirrors_are_headed_by_the_byline_and_bodies_carry_no_labels() {
 
     let texts = rig.surface.texts();
     assert_eq!(texts.len(), 3, "{texts:?}");
-    assert_eq!(texts[1], "[speaker::copilot] 用 Idempotency-Key（seq 1）");
-    assert_eq!(texts[2], "[senator::copilot] 确认是 Idempotency-Key");
+    assert_eq!(
+        texts[1],
+        "**[speaker::copilot] → [senator::claude]**\n用 Idempotency-Key（seq 1）"
+    );
+    assert_eq!(
+        texts[2],
+        "**[senator::copilot] → [senator::claude]**\n确认是 Idempotency-Key"
+    );
     for text in &texts {
         assert_senate_vocabulary(text);
     }
@@ -840,7 +849,7 @@ async fn a_lagging_subscription_recovers_from_the_log_in_order() {
     for (n, text) in texts.iter().enumerate() {
         assert!(
             text.starts_with(&format!(
-                "[senator::claude] → [senator::copilot] 问题 {}（",
+                "**[senator::claude] → [senator::copilot]**\n问题 {}",
                 n + 1
             )),
             "{text}"
@@ -1503,7 +1512,7 @@ async fn which_agent_and_answers_on_behalf_read_in_english() {
     rig.settle().await;
     assert_eq!(
         rig.surface.texts().last().map(String::as_str),
-        Some("[speaker::copilot] 30 days (seq 1)")
+        Some("**[speaker::copilot] → [senator::claude]**\n30 days (seq 1)")
     );
 }
 
@@ -1995,8 +2004,8 @@ async fn a_child_senates_seat_named_outright_is_that_seat() {
     assert_eq!(
         &replies[1..],
         [
-            "north-dev（north-desk） answer from responder",
-            "south-dev（south-desk） answer from reviewer"
+            "**north-dev（north-desk）**\nanswer from responder",
+            "**south-dev（south-desk）**\nanswer from reviewer"
         ]
     );
 }
