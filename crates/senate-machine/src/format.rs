@@ -1009,11 +1009,11 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
         let (via, note) = execution_auth_words(&auth, locale);
         return Some(match locale {
             Locale::Zh => format!(
-                "↳ 跨委员会请求 #{root} 现已获执行授权（{via}，服务端已验证{note}）。直接在授权范围内执行原请求，无需再次等待用户确认。需要时读取 mcp__senate__thread(seq={root}, committee=\"{}\")，完成后用 {answer} 回复{back}",
+                "↳ 跨委员会请求 #{root} 现已获执行授权（{via}，服务端已验证{note}）。直接在授权范围内执行原请求，无需再次等待用户确认。需要时读取 mcp__senate__thread(seq={root}, committee=\"{}\")，完成后用 {answer} 回复{back}；若联调依赖其他委员会的候选分支/契约，完成后也请回告对端委员会。",
                 event.committee
             ),
             Locale::En => format!(
-                "↳ Cross-committee request #{root} is now authorized ({via}, verified by the server{note}). Proceed directly within scope without waiting for another user confirmation. Read the original request with mcp__senate__thread(seq={root}, committee=\"{}\") if needed, then report with {answer}{back}",
+                "↳ Cross-committee request #{root} is now authorized ({via}, verified by the server{note}). Proceed directly within scope without waiting for another user confirmation. Read the original request with mcp__senate__thread(seq={root}, committee=\"{}\") if needed, then report with {answer}{back}. If integration depended on another committee's candidate branch or contract, notify that peer committee when done.",
                 event.committee
             ),
         });
@@ -1023,10 +1023,10 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             let (via, note) = execution_auth_words(&auth, locale);
             return Some(match locale {
                 Locale::Zh => format!(
-                    "↳ 跨委员会执行请求（{via}，服务端已验证{note}）。直接在授权范围内执行，无需再次等待用户确认。完成后用 {answer} 回复{back}"
+                    "↳ 跨委员会执行请求（{via}，服务端已验证{note}）。直接在授权范围内执行，无需再次等待用户确认。完成后用 {answer} 回复{back}；若联调依赖其他委员会的候选分支/契约，完成后也请回告对端委员会。"
                 ),
                 Locale::En => format!(
-                    "↳ Cross-committee request ({via}, verified by the server{note}). Proceed directly within scope without waiting for another user confirmation, then report with {answer}{back}"
+                    "↳ Cross-committee request ({via}, verified by the server{note}). Proceed directly within scope without waiting for another user confirmation, then report with {answer}{back}. If integration depended on another committee's candidate branch or contract, notify that peer committee when done."
                 ),
             });
         }
