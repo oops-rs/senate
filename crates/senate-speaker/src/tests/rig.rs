@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use ractor::ActorRef;
 use senate_core::{
-    Account, Address, BindingAction, BindingPayload, CommitteeId, Event, Guest, Hub, Kind, Locale,
-    Mirror, Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq, Source,
+    Account, Address, BindingAction, BindingPayload, CommitteeId, DirectReply, Event, Guest, Hub,
+    Kind, Locale, Mirror, Name, NewEvent, Principal, Roster, SeatedAgent, SenatorName, Seq, Source,
     UnboundMention,
 };
 use serde_json::json;
@@ -268,6 +268,9 @@ pub(crate) struct Rig {
     pub(crate) brain: Arc<ScriptedBrain>,
     pub(crate) speaker: ActorRef<SpeakerMsg>,
     pub(crate) unbound: mpsc::Sender<UnboundMention>,
+    /// Where people's direct replies are handed to the Speaker, when it was
+    /// given a channel for them ([`SpeakerArgs::with_direct`]).
+    pub(crate) direct: Option<mpsc::Sender<DirectReply>>,
     pub(crate) join: ractor::concurrency::JoinHandle<()>,
 }
 
@@ -291,8 +294,12 @@ impl Rig {
         config: SpeakerConfig,
     ) -> Self {
         let (unbound, rx) = mpsc::channel(16);
-        let args = SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx);
-        Self::spawn(hub, surface, brain, args, unbound).await
+        let (direct, direct_rx) = mpsc::channel(16);
+        let args = SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx)
+            .with_direct(direct_rx);
+        let mut rig = Self::spawn(hub, surface, brain, args, unbound).await;
+        rig.direct = Some(direct);
+        rig
     }
 
     /// A Speaker on prepared `args` (e.g. the ones a predecessor ran on).
@@ -310,6 +317,7 @@ impl Rig {
             brain,
             speaker,
             unbound,
+            direct: None,
             join,
         };
         rig.settle().await;
@@ -331,6 +339,38 @@ impl Rig {
 
     pub(crate) async fn mention_unbound(&self, mention: UnboundMention) {
         self.unbound.send(mention).await.expect("speaker listens");
+        self.settle().await;
+    }
+
+    /// `handle` (a platform user id, `u_<handle>` for people on the
+    /// roster) replies in their one-to-one chat to the direct post
+    /// `reply_to`, as the gateway hands it over.
+    pub(crate) async fn reply_direct(
+        &self,
+        from: &str,
+        reply_to: &str,
+        text: &str,
+        message_ref: &str,
+    ) {
+        let sender_id = if Name::new(from).is_ok_and(|h| roster().principal(&h).is_some()) {
+            format!("u_{from}")
+        } else {
+            from.to_owned()
+        };
+        let reply = DirectReply {
+            platform: super::surface::PLATFORM.into(),
+            message_ref: message_ref.into(),
+            reply_to: reply_to.into(),
+            sender: sender(from),
+            sender_id,
+            text: text.into(),
+        };
+        self.direct
+            .as_ref()
+            .expect("a speaker with direct replies")
+            .send(reply)
+            .await
+            .expect("speaker listens");
         self.settle().await;
     }
 

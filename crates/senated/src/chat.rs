@@ -82,9 +82,9 @@ use async_trait::async_trait;
 use senate_core::chat_sim::SIM_REF_PREFIX;
 use senate_core::{
     Address, AdoptedGroup, AnnouncementSection, BindingAction, BindingPayload, Card, ChatSurface,
-    CommitteeId, CreatedGroup, Event, EventId, Guest, Hub, HubError, Kind, Mirror, Name, NewEvent,
-    NewGroup, PostTarget, Posted, Roster, Seq, Source, SurfaceError, UnboundMention,
-    is_provisional, meta, thread_participants,
+    CommitteeId, CreatedGroup, DirectReply, Event, EventId, Guest, Hub, HubError, Kind, Mirror,
+    Name, NewEvent, NewGroup, PostTarget, Posted, Roster, Seq, Source, SurfaceError,
+    UnboundMention, is_provisional, meta, thread_participants,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -155,6 +155,11 @@ pub struct Inbound {
     pub addressing: Addressing,
     pub mentions: Vec<PlatformMention>,
     pub text: String,
+    /// Sent in the sender's one-to-one chat with the bot, not in a group:
+    /// `group_id` then names that chat and is never looked up among bound
+    /// groups. Absent (false) from an adapter that predates direct chats.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_direct: bool,
 }
 
 impl Inbound {
@@ -173,6 +178,9 @@ pub enum Delivered {
     Recorded(Box<Event>),
     /// Handed to the Speaker as an [`UnboundMention`].
     Unbound,
+    /// A reply in a one-to-one chat to one of the Speaker's direct posts,
+    /// handed to the Speaker as a [`DirectReply`].
+    Direct,
     /// Nothing: empty text, or chat in an unbound group not addressed to the
     /// Speaker.
     Dropped,
@@ -192,6 +200,9 @@ pub enum GatewayError {
 pub struct ChatMount {
     pub surface: Arc<dyn ChatSurface>,
     pub unbound: mpsc::Receiver<UnboundMention>,
+    /// People's replies to the Speaker's direct posts; `None` where nothing
+    /// delivers them.
+    pub direct: Option<mpsc::Receiver<DirectReply>>,
 }
 
 impl ChatMount {
@@ -199,7 +210,12 @@ impl ChatMount {
     /// the platform's messages into [`UnboundMention`]s.
     pub fn new(surface: Arc<dyn ChatSurface>) -> (Self, mpsc::Sender<UnboundMention>) {
         let (tx, unbound) = mpsc::channel(UNBOUND_CAPACITY);
-        (Self { surface, unbound }, tx)
+        let mount = Self {
+            surface,
+            unbound,
+            direct: None,
+        };
+        (mount, tx)
     }
 }
 
@@ -216,6 +232,8 @@ struct Inner {
     hub: watch::Sender<Option<Arc<dyn Hub>>>,
     unbound_tx: mpsc::Sender<UnboundMention>,
     unbound_rx: Mutex<Option<mpsc::Receiver<UnboundMention>>>,
+    direct_tx: mpsc::Sender<DirectReply>,
+    direct_rx: Mutex<Option<mpsc::Receiver<DirectReply>>>,
     state: Mutex<State>,
     /// A subscription of the delivering side, drained before each message so
     /// a binding the log just committed is never missed.
@@ -299,6 +317,7 @@ impl ChatGateway {
     /// A gateway for the platform `surface` speaks to.
     pub fn new(surface: Arc<dyn ChatSurface>) -> Self {
         let (unbound_tx, unbound_rx) = mpsc::channel(UNBOUND_CAPACITY);
+        let (direct_tx, direct_rx) = mpsc::channel(UNBOUND_CAPACITY);
         let platform = surface.platform().to_owned();
         Self {
             inner: Arc::new(Inner {
@@ -307,6 +326,8 @@ impl ChatGateway {
                 hub: watch::channel(None).0,
                 unbound_tx,
                 unbound_rx: Mutex::new(Some(unbound_rx)),
+                direct_tx,
+                direct_rx: Mutex::new(Some(direct_rx)),
                 state: Mutex::default(),
                 fresh: Mutex::new(None),
                 policy: Mutex::default(),
@@ -333,11 +354,13 @@ impl ChatGateway {
     /// groups. `None` after the first call: one gateway serves one Speaker.
     pub fn mount(&self) -> Option<ChatMount> {
         let unbound = lock(&self.inner.unbound_rx).take()?;
+        let direct = lock(&self.inner.direct_rx).take();
         Some(ChatMount {
             surface: Arc::new(RecordingSurface {
                 inner: self.inner.clone(),
             }),
             unbound,
+            direct,
         })
     }
 
@@ -416,6 +439,12 @@ impl ChatGateway {
         simulated_by: Option<&Name>,
     ) -> Result<Delivered, GatewayError> {
         let hub = self.inner.hub().await?;
+        if inbound.is_direct {
+            // A one-to-one chat is no group: never remembered as one, never
+            // recorded in a committee's log.
+            let roster = hub.roster().await?;
+            return self.inner.route_direct(&roster, inbound).await;
+        }
         let committee = self.remember_inbound(&inbound, simulated_by.is_some());
         if inbound.text.trim().is_empty() {
             return Ok(Delivered::Dropped);
@@ -634,6 +663,36 @@ impl Inner {
             .await
             .map_err(|_| GatewayError::SpeakerGone)?;
         Ok(Delivered::Unbound)
+    }
+
+    /// A message in a one-to-one chat goes to the Speaker only when it
+    /// replies to something (its approval handler finds out whether that
+    /// is one of its direct posts). Free-form direct text is nobody's
+    /// approval and is dropped.
+    async fn route_direct(
+        &self,
+        roster: &Roster,
+        inbound: Inbound,
+    ) -> Result<Delivered, GatewayError> {
+        let Some(reply_to) = inbound.reply_to.filter(|r| !r.trim().is_empty()) else {
+            return Ok(Delivered::Dropped);
+        };
+        if inbound.text.trim().is_empty() {
+            return Ok(Delivered::Dropped);
+        }
+        let reply = DirectReply {
+            platform: self.platform.clone(),
+            message_ref: inbound.message_ref,
+            reply_to,
+            sender: sender_address(roster, &self.platform, &inbound.sender),
+            sender_id: inbound.sender,
+            text: inbound.text,
+        };
+        self.direct_tx
+            .send(reply)
+            .await
+            .map_err(|_| GatewayError::SpeakerGone)?;
+        Ok(Delivered::Direct)
     }
 
     async fn record(
@@ -1054,6 +1113,20 @@ impl ChatSurface for RecordingSurface {
         }
         self.record_live(route.as_ref(), markdown, false, operation_id, &posted);
         self.posted(posted)
+    }
+
+    /// Straight to the platform: a one-to-one chat is no group to heal,
+    /// remember, or simulate.
+    async fn post_direct(
+        &self,
+        user: &str,
+        markdown: &str,
+        operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        self.inner
+            .surface
+            .post_direct(user, markdown, operation_id)
+            .await
     }
 
     async fn post_mentioning(

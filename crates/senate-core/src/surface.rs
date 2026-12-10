@@ -175,6 +175,21 @@ pub trait ChatSurface: Send + Sync + 'static {
         unsupported("card updates")
     }
 
+    /// Post markdown privately to one platform user (`user`, a platform
+    /// user id): a one-to-one chat between the bot and that person, never a
+    /// group. `operation_id` is an idempotency key, as for
+    /// [`post`](Self::post). A surface that cannot reach a person privately
+    /// answers `Unsupported`; the Speaker then posts nothing anywhere else
+    /// (a private prompt never falls back to a group).
+    async fn post_direct(
+        &self,
+        _user: &str,
+        _markdown: &str,
+        _operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        unsupported("direct")
+    }
+
     /// Pin a message in its group.
     async fn pin(&self, _message_ref: &str, _operation_id: &str) -> Result<(), SurfaceError> {
         unsupported("pins")
@@ -323,6 +338,24 @@ pub struct UnboundMention {
     pub text: String,
 }
 
+/// A person's reply, in their one-to-one chat with the bot, to one of the
+/// Speaker's direct posts ([`ChatSurface::post_direct`]). It belongs to no
+/// group: the gateway never looks it up among bound groups, and a direct
+/// message that replies to nothing never reaches the Speaker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectReply {
+    pub platform: String,
+    pub message_ref: String,
+    /// The Speaker's direct post this one replies to.
+    pub reply_to: String,
+    /// `senator::<handle>` for a person on the roster, `guest::<platform>/<id>`
+    /// for anyone else.
+    pub sender: Address,
+    /// The sender's platform user id, to answer them in the same chat.
+    pub sender_id: String,
+    pub text: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +413,10 @@ mod tests {
         assert!(matches!(
             surface.set_announcement("backend", &section, "op4").await,
             Err(SurfaceError::Unsupported(_))
+        ));
+        assert!(matches!(
+            surface.post_direct("u_1", "hi", "op8").await,
+            Err(SurfaceError::Unsupported(what)) if what == "direct"
         ));
         assert!(matches!(
             surface.adopt_group("m-1").await,

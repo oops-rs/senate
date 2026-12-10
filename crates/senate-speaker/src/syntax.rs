@@ -312,6 +312,26 @@ pub(crate) fn is_affirmative(text: &str) -> bool {
         )
 }
 
+/// A plain no: what declines a direct approval. Either language.
+pub(crate) fn is_negative(text: &str) -> bool {
+    matches!(
+        normalize(text).as_str(),
+        "不" | "不要"
+            | "不行"
+            | "不对"
+            | "否"
+            | "取消"
+            | "拒绝"
+            | "no"
+            | "n"
+            | "nope"
+            | "cancel"
+            | "decline"
+            | "reject"
+            | "deny"
+    )
+}
+
 /// One person's agent named in what a person wrote: `alice 的 codex`,
 /// `alice's codex`. Returns the person as written and the agent's name.
 /// A bare name (`codex`, `[senator::codex]`) is one senator, whoever it is:
@@ -608,6 +628,12 @@ mod tests {
             "好吗？",
         ] {
             assert!(!is_affirmative(no), "{no}");
+        }
+        for no in ["不", "取消", "No", "cancel", "decline", "拒绝"] {
+            assert!(is_negative(no), "{no}");
+        }
+        for not_no in ["yes", "好", "no but", "不知道"] {
+            assert!(!is_negative(not_no), "{not_no}");
         }
     }
 

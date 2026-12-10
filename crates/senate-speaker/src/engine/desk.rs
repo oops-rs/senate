@@ -144,8 +144,10 @@ impl Engine {
             | SpeakerMsg::AnnouncementDue { committee, .. } => Some(committee.clone()),
             SpeakerMsg::Thought(thought) => thought.0.committee().cloned(),
             SpeakerMsg::Run(report) => Some(report.0.committee().clone()),
-            SpeakerMsg::Unbound(_) => None,
-            SpeakerMsg::Resync | SpeakerMsg::Settle(_) => return None,
+            SpeakerMsg::Unbound(_) | SpeakerMsg::Direct(_) => None,
+            SpeakerMsg::Resync | SpeakerMsg::ReconcileDirect | SpeakerMsg::Settle(_) => {
+                return None;
+            }
         };
         self.use_config(committee.as_ref());
         committee

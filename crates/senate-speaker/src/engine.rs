@@ -180,6 +180,9 @@ mod agreement;
 pub(crate) mod announcement;
 mod cards;
 mod desk;
+mod direct;
+#[cfg(test)]
+pub(crate) use direct::REGISTRY_PREFIX as DIRECT_REGISTRY_PREFIX;
 mod gone;
 mod memory;
 mod offline;
@@ -1200,6 +1203,9 @@ pub(crate) struct Engine {
     /// The configuration errors the Speaker was last told of (`None`: none
     /// outstanding).
     told_problems: Option<String>,
+    /// Whether the hub keeps direct-approval bindings (`None`: not asked
+    /// yet). Without it, no approval is offered privately.
+    direct_store: Option<bool>,
 }
 
 impl Engine {
@@ -1272,6 +1278,7 @@ impl Engine {
             children: Vec::new(),
             aliases: Default::default(),
             told_problems: None,
+            direct_store: None,
         }
     }
 
@@ -3472,7 +3479,8 @@ impl Engine {
         };
         if confirm {
             let l = self.locale(&chat.committee);
-            let Some(posted) = self.reply_to_chat(chat, &action.restate(l)).await? else {
+            let restated = action.restate(l);
+            let Some(posted) = self.reply_to_chat(chat, &restated).await? else {
                 return Ok(());
             };
             let origin_ref = chat
@@ -3480,7 +3488,7 @@ impl Engine {
                 .as_ref()
                 .map(|m| m.message_ref.clone())
                 .unwrap_or_default();
-            self.pending.push(Pending {
+            let pending = Pending {
                 confirm_ref: posted.message_ref,
                 thread_ref: posted.thread_ref,
                 origin_ref,
@@ -3494,10 +3502,12 @@ impl Engine {
                 execution: None,
                 requester: chat.from.clone(),
                 expires: Instant::now() + self.confirmation_ttl,
-            });
-            return Ok(());
+            };
+            self.pending.push(pending.clone());
+            // The person who asked may also confirm privately.
+            return self.offer_action_confirmation(&pending, &restated).await;
         }
-        let trigger = format!("{}:{}", chat.committee, chat.seq);
+        let trigger = direct::action_trigger(&chat.committee, chat.seq);
         let text = self
             .execute_now(&action, &group, &chat.from, &trigger)
             .await?;
@@ -3738,7 +3748,12 @@ impl Engine {
             return Ok(());
         }
         let text = if is_affirmative(&chat.body) {
-            let trigger = format!("{}:{}", chat.committee, chat.seq);
+            // One trigger per restatement, whoever confirms it and where:
+            // the chat that asked (a direct reply uses the same).
+            let trigger = match &pending.origin {
+                Origin::Bound { committee, seq } => direct::action_trigger(committee, *seq),
+                Origin::Unbound => direct::action_trigger(&chat.committee, chat.seq),
+            };
             self.execute_pending(index, &pending, &trigger).await?
         } else {
             render::cancelled(l)

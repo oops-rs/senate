@@ -159,8 +159,8 @@ pub use senate::{KEYWORDS, KeywordError, SenatePath, SenatePathError, check_not_
 pub use senator::{SenatorName, SenatorNameError};
 pub use senator_id::{SenatorId, SenatorIdParseError};
 pub use surface::{
-    AdoptedGroup, AnnouncementSection, Card, ChatSurface, CreatedGroup, NewGroup, PostTarget,
-    Posted, SurfaceError, UnboundMention,
+    AdoptedGroup, AnnouncementSection, Card, ChatSurface, CreatedGroup, DirectReply, NewGroup,
+    PostTarget, Posted, SurfaceError, UnboundMention,
 };
 pub use task::{
     ArtifactRef, Attention, CommissionBucket, CommissionRoot, CommissionSignal,

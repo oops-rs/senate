@@ -48,7 +48,7 @@ Each frame is one UTF-8 JSON object followed by LF (`\n`). A frame is at most 1 
 ## Handshake
 
 ```json
-{"type":"hello","version":1,"platform":"chat","token":"<gateway credential>","capabilities":["post","post_mentioning","post_card","update_card","pin","create_group","invite","rename_group","set_announcement","adopt_group","release_group","start_reply_progress","update_reply_progress","finish_reply_progress"]}
+{"type":"hello","version":1,"platform":"chat","token":"<gateway credential>","capabilities":["post","post_direct","post_mentioning","post_card","update_card","pin","create_group","invite","rename_group","set_announcement","adopt_group","release_group","start_reply_progress","update_reply_progress","finish_reply_progress"]}
 {"type":"ready","version":1}
 ```
 
@@ -95,8 +95,9 @@ To change the advertised ops, stop the old adapter, restart `senated`, then star
 | `addressing` | `mention`, `reply` or `ambient` | why the platform delivered it: the bot was mentioned, a reply attributed to the bot, or chat that mentions nobody in particular |
 | `mentions` | array of `{"user":string,"name":string}` | who the message mentions, by platform id (`name` may be empty) |
 | `text` | string | the text |
+| `is_direct` | bool (optional, default `false`) | sent in the sender's one-to-one chat with the bot, not in a group (see [Direct messages](#direct-messages)) |
 
-The nullable fields may be left out. Senate turns platform ids into addresses itself.
+The nullable fields may be left out, and so may `is_direct`. Senate turns platform ids into addresses itself.
 
 The adapter sends one `inbound` at a time, in platform order, and waits for its `ack` before sending the next. Calls keep flowing in both directions while an inbound waits, because handling a message can itself call the adapter (a `/bind` adopts the group and posts a confirmation).
 
@@ -158,6 +159,7 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 | op | args | `value` |
 |---|---|---|
 | `post` (required) | `target`, `markdown`, `operation_id` | posted |
+| `post_direct` | `user`, `markdown`, `operation_id` | posted |
 | `post_mentioning` | `target`, `markdown`, `user`, `operation_id` | posted |
 | `post_card` | `target`, `card`, `operation_id` | posted |
 | `update_card` | `message_ref`, `card`, `operation_id` | null |
@@ -174,6 +176,7 @@ Platform user ids (`user`, `users`, `invite`, `not_added`) are the people's acco
 | `finish_reply_progress` | `message_ref`, `text`, `completed: bool`, `operation_id` | null |
 
 - **post**: post `markdown` to `target`.
+- **post_direct**: post `markdown` privately to `user`, in the one-to-one chat between the bot and that person (opening it if the platform needs to). Never into a group. See [Direct messages](#direct-messages).
 - **post_mentioning**: the same as `post`, with a native mention of `user` at the start of the message.
 - **post_card**: post `card` as a message that `update_card` can change in place. The returned `message_ref` is the one later updates receive.
 - **update_card**: replace the whole content of the card posted as `message_ref`. Apply the updates of one card in the order their calls arrive, and handle any revision number the platform needs.
@@ -226,6 +229,22 @@ Senate sends the ops of one `message_ref` in order, one at a time, and waits for
 
 Senate shows progress only for messages people sent on the platform, never for a message a simulated conversation made up, and only while it handles a message in natural language (not for fixed commands).
 
+## Direct messages
+
+The Speaker asks a person privately for an approval that waits on that person alone: a task thread parked on them, or an action they asked for and must confirm. It posts with `post_direct` and reads the person's reply to that post. Group decisions (an agent's proposal, an agreement in discussion) stay in their group and never use it.
+
+```json
+{"type":"call","id":"s11","op":"post_direct","args":{"user":"u-alice","markdown":"Task #12 … needs you in person. Reply \"yes\" to this message …","operation_id":"d41c…"}}
+{"type":"result","id":"s11","value":{"message_ref":"dm-7","thread_ref":null,"duplicate":false}}
+{"type":"inbound","id":"i9","message":{"group_id":"p2p-u-alice","sender":"u-alice","message_ref":"dm-8","reply_to":"dm-7","addressing":"reply","mentions":[],"text":"yes","is_direct":true}}
+{"type":"ack","id":"i9"}
+```
+
+- `post_direct` is optional. An adapter that doesn't advertise it is never sent one: Senate answers it locally as `unsupported` without a frame. Senate does **not** fall back to a group for a private prompt; the item keeps waiting in Senate.app and its thread, where it was already shown.
+- Forward a message from a one-to-one chat with `is_direct: true` and `reply_to` set to the `message_ref` of the bot's direct post it answers. `group_id` is then the adapter's id of that chat; Senate never looks it up among bound groups and never records the message in a committee's log. A direct message that replies to nothing is dropped, so the adapter may leave such messages out.
+- Only forward direct messages that reply to a `post_direct` post. An older `senated` never calls `post_direct`, so an adapter following this rule never sends it an `is_direct` inbound it would misread as group chat.
+- `unavailable` and `rejected` from `post_direct` are not retried and fall back to nothing; the person answers in Senate.app or the thread instead.
+
 ## Errors
 
 ```json
@@ -248,7 +267,7 @@ Every op except `adopt_group`, `release_group` and `group_members` carries an `o
 
 A lost reply, a timeout or a dropped connection leaves the outcome unknown. Senate then sends the same op again with the same `operation_id` and the same args. **The same `operation_id` is always safe to retry**, because the adapter must make a repeat of it the same operation:
 
-- `post`, `post_mentioning`, `post_card`: don't post again. Return the original `message_ref` and `thread_ref` with `duplicate: true`.
+- `post`, `post_direct`, `post_mentioning`, `post_card`: don't post again. Return the original `message_ref` and `thread_ref` with `duplicate: true`.
 - `create_group`: don't create a second group. Return the original `group_id` and `not_added`.
 - `start_reply_progress`: don't open a second progress. A start that a reply or a finish already closed stays closed.
 - `update_card`, `pin`, `invite`, `rename_group`, `set_announcement`, `update_reply_progress`, `finish_reply_progress`: succeed without repeating a visible side effect, or repeat one that is harmless and already idempotent. Re-applying the same card content, pinning a pinned message, inviting members, setting the same name, or setting the same announcement section all count.
@@ -265,6 +284,7 @@ The `version` in `hello` and `ready` changes only when a frame changes. A new op
 | full surface | 1 | ops `post_mentioning`, `post_card`, `update_card`, `pin`, `create_group`, `invite`, `rename_group` |
 | announcements | 1 | op `set_announcement` |
 | reply progress | 1 | ops `start_reply_progress`, `update_reply_progress`, `finish_reply_progress` |
+| direct messages | 1 | op `post_direct`; optional `is_direct` on `inbound` |
 
 ## Acceptance
 

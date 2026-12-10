@@ -26,6 +26,10 @@ struct State {
     reads: usize,
     append_faults: HashMap<String, VecDeque<HubError>>,
     append_attempts: HashMap<String, usize>,
+    registry: BTreeMap<String, serde_json::Value>,
+    /// A registry write whose value's `state` is this lands, then fails: a
+    /// crash right after a durable write, as the writer sees it.
+    halt_after: Option<String>,
 }
 
 /// Each one is a fresh log with its own epoch, as a restarted `memory:`
@@ -246,6 +250,27 @@ impl MemoryHub {
             .unwrap_or_default()
     }
 
+    /// The registry as it stands: what a restarted Speaker finds.
+    pub(crate) fn registry_entries(&self, prefix: &str) -> Vec<(String, serde_json::Value)> {
+        self.lock()
+            .registry
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Replace one registry entry, as a crash would have left it.
+    pub(crate) fn set_registry(&self, key: &str, value: serde_json::Value) {
+        self.lock().registry.insert(key.to_owned(), value);
+    }
+
+    /// The next registry write whose `state` field is `state` is stored and
+    /// then reported as failed, once.
+    pub(crate) fn halt_after_registry_state(&self, state: &str) {
+        self.lock().halt_after = Some(state.to_owned());
+    }
+
     pub(crate) fn forget_mirror(&self, committee: &CommitteeId, seq: Seq) {
         self.lock()
             .mirrors
@@ -399,6 +424,38 @@ impl Hub for MemoryHub {
 
     async fn epoch(&self) -> Result<String, HubError> {
         Ok(self.epoch.clone())
+    }
+
+    async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, HubError> {
+        Ok(self.registry_entries(prefix))
+    }
+
+    async fn put_registry(
+        &self,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<(), HubError> {
+        let mut state = self.lock();
+        let halt = match &value {
+            Some(value) => {
+                let halt = state.halt_after.as_deref().is_some_and(|wanted| {
+                    value.get("state").and_then(serde_json::Value::as_str) == Some(wanted)
+                });
+                state.registry.insert(key.to_owned(), value.clone());
+                halt
+            }
+            None => {
+                state.registry.remove(key);
+                false
+            }
+        };
+        if halt {
+            state.halt_after = None;
+            return Err(HubError::Unavailable(
+                "halted after a registry write".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn put_mirror(&self, mirror: MirrorRef) -> Result<(), HubError> {

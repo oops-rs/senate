@@ -1037,3 +1037,46 @@ async fn a_simulated_ref_this_run_no_longer_holds_never_reaches_the_platform() {
     assert_eq!(rig.adopts().len(), 1, "only the bind's own adopt");
     rig.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_reply_goes_to_the_speaker_and_never_into_a_bound_groups_log() {
+    let rig = rig().await;
+    let mut mount = rig.gateway.mount().expect("mounted once");
+    let mut direct = mount.direct.take().expect("direct replies are handed over");
+    rig.bind("refund").await;
+    let refund = CommitteeId::new("refund").unwrap();
+    let before = rig.hub.len(&refund);
+    let adopts = rig.adopts().len();
+
+    // The one-to-one chat's id is the bound group's on purpose: a direct
+    // message is still no message of that group.
+    let delivered = rig
+        .fake
+        .deliver(Message::direct_reply(GROUP, PERSON, "m_dm1", "dm-1", "yes"))
+        .await
+        .unwrap();
+    assert_eq!(delivered, senated::Delivered::Direct);
+    let reply = direct.try_recv().expect("handed to the Speaker");
+    assert_eq!(reply.reply_to, "dm-1");
+    assert_eq!(reply.sender.to_string(), "senator::wendell");
+    assert_eq!(reply.sender_id, PERSON);
+    assert_eq!(reply.text, "yes");
+    settle().await;
+    assert_eq!(
+        rig.hub.len(&refund),
+        before,
+        "nothing in the committee's log"
+    );
+    assert_eq!(rig.adopts().len(), adopts, "no group to join");
+
+    // Free-form direct text answers nothing: never an approval.
+    let delivered = rig
+        .fake
+        .deliver(Message::direct(GROUP, PERSON, "m_dm2", "yes"))
+        .await
+        .unwrap();
+    assert_eq!(delivered, senated::Delivered::Dropped);
+    assert!(direct.try_recv().is_err());
+    assert_eq!(rig.hub.len(&refund), before);
+    rig.stop().await;
+}

@@ -153,8 +153,32 @@ impl Message {
             reply_to: None,
             addressing: Addressing::Mention,
             mentions: Vec::new(),
+            is_direct: false,
             text: text.to_owned(),
         })
+    }
+
+    /// `sender` writes in their one-to-one chat with the bot (`chat`),
+    /// replying to nothing.
+    pub fn direct(chat: &str, sender: &str, message_ref: &str, text: &str) -> Self {
+        let mut message = Self::mention(chat, sender, message_ref, text);
+        message.0.addressing = Addressing::Reply;
+        message.0.is_direct = true;
+        message
+    }
+
+    /// `sender` replies, in their one-to-one chat with the bot (`chat`), to
+    /// the bot's direct post `reply_to`.
+    pub fn direct_reply(
+        chat: &str,
+        sender: &str,
+        message_ref: &str,
+        reply_to: &str,
+        text: &str,
+    ) -> Self {
+        let mut message = Self::direct(chat, sender, message_ref, text);
+        message.0.reply_to = Some(reply_to.to_owned());
+        message
     }
 
     /// `sender` says something in `group`, mentioning nobody.
