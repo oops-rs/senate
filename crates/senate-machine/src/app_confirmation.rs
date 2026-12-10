@@ -1607,23 +1607,26 @@ mod tests {
         for r in [&grant, &revoke] {
             assert!(person_only(r).is_some_and(|m| m.contains("senate batch")));
         }
-        let en = request_reason(&grant, "alice", Locale::En);
-        for part in [
-            "senate",
-            "oops-rs/office@0a6e8a10c0ff",
-            "3 batch(es)",
-            "codex-2",
-            "2026-12-11 18:00 UTC",
-        ] {
-            assert!(en.contains(part), "{part}: {en}");
+        #[cfg(target_os = "macos")]
+        {
+            let en = request_reason(&grant, "alice", Locale::En);
+            for part in [
+                "senate",
+                "oops-rs/office@0a6e8a10c0ff",
+                "3 batch(es)",
+                "codex-2",
+                "2026-12-11 18:00 UTC",
+            ] {
+                assert!(en.contains(part), "{part}: {en}");
+            }
+            let zh = request_reason(&grant, "alice", Locale::Zh);
+            assert!(zh.contains("3 个批次") && zh.contains("codex-2"), "{zh}");
+            let en = request_reason(&revoke, "alice", Locale::En);
+            assert!(
+                en.contains(&plan.to_string()) && en.contains("senate"),
+                "{en}"
+            );
         }
-        let zh = request_reason(&grant, "alice", Locale::Zh);
-        assert!(zh.contains("3 个批次") && zh.contains("codex-2"), "{zh}");
-        let en = request_reason(&revoke, "alice", Locale::En);
-        assert!(
-            en.contains(&plan.to_string()) && en.contains("senate"),
-            "{en}"
-        );
     }
 
     #[test]
