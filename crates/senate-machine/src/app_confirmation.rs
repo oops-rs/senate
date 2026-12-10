@@ -1,8 +1,6 @@
 //! Per-request confirmation from the signed macOS application.
 
-use senate_core::EventId;
-#[cfg(target_os = "macos")]
-use senate_core::Locale;
+use senate_core::{EventId, Locale};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -771,6 +769,91 @@ pub(crate) fn service_name(home: &std::path::Path) -> String {
 /// compared. Never enabled in official releases.
 pub const SELF_BUILT: bool = cfg!(feature = "self-built");
 
+/// `[security] unsafe_allow_mixed_app` as this process fixed it, once
+/// (startup-only): `None` until fixed.
+static UNSAFE_MIXED_APP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Fix this process's `[security] unsafe_allow_mixed_app`, as the daemon
+/// does from its configuration when it starts. The first value fixed
+/// stays: a later call, or a later change to senate.toml, changes nothing
+/// until the process restarts. Returns the value in force.
+pub fn fix_unsafe_mixed_app(enabled: bool) -> bool {
+    *UNSAFE_MIXED_APP.get_or_init(|| enabled)
+}
+
+/// This process's `unsafe_allow_mixed_app`, fixed from `home`'s senate.toml
+/// on first use (the CLI and the app read it as they first reach the
+/// daemon).
+pub fn unsafe_mixed_app_at(home: &std::path::Path) -> bool {
+    *UNSAFE_MIXED_APP
+        .get_or_init(|| crate::BridgeConfig::unsafe_allow_mixed_app_at(&Paths::new(home).config()))
+}
+
+/// This process's `unsafe_allow_mixed_app`; `false` until it is fixed.
+pub fn unsafe_mixed_app() -> bool {
+    UNSAFE_MIXED_APP.get().copied().unwrap_or(false)
+}
+
+/// The app's notice while this process runs with `unsafe_allow_mixed_app`
+/// (macOS, a build that checks code identity); `None` otherwise.
+pub fn unsafe_mixed_app_status(paths: &Paths) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return (unsafe_mixed_app_at(paths.home()) && code_identity()).then(|| {
+        unsafe_mixed_app_notice(crate::BridgeConfig::locale_at(&paths.config())).to_owned()
+    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = paths;
+        None
+    }
+}
+
+/// What a person reads while `unsafe_allow_mixed_app` is on.
+pub fn unsafe_mixed_app_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "[UNSAFE] 已启用 unsafe_allow_mixed_app：官方与自行构建（self-built）的 senate、senated 与 Senate.app 互相接受，Senate 代码仅以签名标识识别，不再校验 Developer ID 与 CDHash 固定。以你的用户身份运行的任何程序都可签名为 dev.senate.app 充当应用；托管会话中的进程仍被拒绝，Touch ID 与仅限本人的守卫不变。仅用于开发 Senate，完成后请在 senate.toml 中移除并重启 senated 与 Senate.app。",
+        "[UNSAFE] unsafe_allow_mixed_app is enabled: official and self-built senate, senated and Senate.app accept each other, and Senate code is recognized by its signing identifier alone, without Developer ID or CDHash pinning. Any program running as your user can sign itself dev.senate.app and act as the app; processes in hosted sessions are still refused, and Touch ID and the person-only guards are unchanged. Use it only to develop Senate: remove it from senate.toml and restart senated and Senate.app when done.",
+    )
+}
+
+/// The `daemon.build` doctor check: `None` when this build and the
+/// daemon's match and `unsafe_allow_mixed_app` is off on both sides. With
+/// it on in both, a mismatch is accepted and reported as a warning.
+pub fn build_check(
+    daemon_self_built: bool,
+    daemon_mixed: bool,
+    local_mixed: bool,
+    locale: Locale,
+) -> Option<crate::doctor::Check> {
+    use crate::doctor::Check;
+    const ID: &str = "daemon.build";
+    let mismatch = mixed_build_notice(daemon_self_built, locale);
+    if daemon_mixed && local_mixed {
+        let found = match mismatch {
+            Some(notice) => format!("{} {notice}", unsafe_mixed_app_notice(locale)),
+            None => unsafe_mixed_app_notice(locale).to_owned(),
+        };
+        return Some(Check::warn(ID, found, None::<String>));
+    }
+    let restart = locale.pick(
+        "重启 senated 与 Senate.app，使 senate.toml 中的 unsafe_allow_mixed_app 在两端生效",
+        "Restart senated and Senate.app so both read unsafe_allow_mixed_app from senate.toml",
+    );
+    match mismatch {
+        Some(notice) => Some(Check::fail(
+            ID,
+            notice,
+            (daemon_mixed || local_mixed).then_some(restart),
+        )),
+        None if daemon_mixed || local_mixed => Some(Check::warn(
+            ID,
+            unsafe_mixed_app_notice(locale),
+            Some(restart),
+        )),
+        None => None,
+    }
+}
+
 /// What a person reads when the running daemon's build differs from this
 /// one's: official (Developer ID) and `self-built` binaries refuse each
 /// other, so the remedy is one source for all of them.
@@ -970,19 +1053,46 @@ pub mod macos {
     }
 
     pub(crate) fn requirement(identifier: &str) -> Option<CString> {
-        if SELF_BUILT {
+        CString::new(requirement_text(identifier, SELF_BUILT, mixed(), team())?).ok()
+    }
+
+    /// Whether code is known by its signing identifier alone, with no
+    /// CDHash pin: a `self-built` build, or a build with code identity
+    /// under `[security] unsafe_allow_mixed_app`.
+    pub(crate) fn identifier_only() -> bool {
+        SELF_BUILT || mixed()
+    }
+
+    /// `unsafe_allow_mixed_app` as fixed in this process, for a build that
+    /// checks code identity at all: an unsigned build stays without.
+    fn mixed() -> bool {
+        unsafe_mixed_app() && code_identity()
+    }
+
+    /// The code requirement for `identifier`.
+    pub(crate) fn requirement_text(
+        identifier: &str,
+        self_built: bool,
+        mixed: bool,
+        team: Option<&str>,
+    ) -> Option<String> {
+        if mixed {
+            // `unsafe_allow_mixed_app`: any valid signature with the
+            // identifier, Developer ID or self-built (ad hoc included).
+            return Some(format!("identifier \"{identifier}\""));
+        }
+        if self_built {
             // Any valid signature (ad hoc included) with the identifier, but
             // never Apple-anchored code: an official Developer ID build and a
             // self-built one refuse each other.
-            return CString::new(format!(
+            return Some(format!(
                 "identifier \"{identifier}\" and !anchor apple generic"
-            ))
-            .ok();
+            ));
         }
-        let team = team()?;
-        CString::new(format!(
+        let team = team?;
+        Some(format!(
             "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team}\""
-        )).ok()
+        ))
     }
 
     const PIN_NAME: &str = "presence-code.json";
@@ -992,7 +1102,7 @@ pub mod macos {
     /// no CDHash: satisfying the identifier requirement is the match, so a
     /// rebuilt binary is accepted.
     pub(crate) fn pin_matches(actual: Option<[u8; 20]>, pinned: [u8; 20]) -> bool {
-        if SELF_BUILT {
+        if identifier_only() {
             actual.is_some()
         } else {
             actual == Some(pinned)
@@ -1092,6 +1202,7 @@ pub mod macos {
 
     pub(crate) fn accept_change(home: &Path, change: &PinChange) -> anyhow::Result<()> {
         use anyhow::Context as _;
+        unsafe_mixed_app_at(home);
         anyhow::ensure!(
             pending_change(home).as_ref() == Some(change),
             "Trust changed while waiting for authentication"
@@ -1150,7 +1261,8 @@ pub mod macos {
     }
 
     pub(crate) fn trusted_app(home: &Path, audit: &[u32; 8]) -> bool {
-        if SELF_BUILT {
+        unsafe_mixed_app_at(home);
+        if identifier_only() {
             return self_built_app(home, audit);
         }
         let Some((_, expected)) = trusted_code(home).and_then(|pins| pins.app) else {
@@ -1161,11 +1273,11 @@ pub mod macos {
         })
     }
 
-    /// The `self-built` app check. Without a Developer ID or a CDHash pin,
-    /// the app is any live process of this user, outside every hosted
-    /// session, whose valid signature carries the identifier
-    /// `dev.senate.app`. No pin record is needed, so a rebuilt app is
-    /// accepted.
+    /// The `self-built` (and `unsafe_allow_mixed_app`) app check. Without a
+    /// Developer ID or a CDHash pin, the app is any live process of this
+    /// user, outside every hosted session, whose valid signature carries
+    /// the identifier `dev.senate.app`. No pin record is needed, so a
+    /// rebuilt app is accepted.
     fn self_built_app(home: &Path, audit: &[u32; 8]) -> bool {
         audit[1] == rustix::process::geteuid().as_raw()
             && audit[5] > 1
@@ -1206,6 +1318,9 @@ pub mod macos {
         );
         if let Some(notice) = change_notice(home, l) {
             return Check::fail(ID, notice, Some(fix));
+        }
+        if unsafe_mixed_app_at(home) && mixed() {
+            return Check::warn(ID, unsafe_mixed_app_notice(l), None::<String>);
         }
         if SELF_BUILT {
             return Check::info(
@@ -1301,7 +1416,8 @@ pub mod macos {
 
     pub fn app_copies_doctor(home: &Path, l: Locale) -> Option<crate::doctor::Check> {
         use std::os::unix::ffi::OsStringExt as _;
-        if SELF_BUILT {
+        unsafe_mixed_app_at(home);
+        if identifier_only() {
             // No CDHash is pinned, so no copy is "unpinned".
             return None;
         }
@@ -1424,6 +1540,7 @@ pub mod macos {
 
     pub fn install_pins(home: &Path, app: Option<&Path>, daemon: &Path) -> anyhow::Result<()> {
         use anyhow::Context as _;
+        unsafe_mixed_app_at(home);
 
         if !code_identity() {
             anyhow::ensure!(app.is_none(), "This build has no configured signing team");
@@ -1470,6 +1587,7 @@ pub mod macos {
     }
 
     pub(crate) fn listen(paths: &Paths, queue: Arc<Queue>) -> Option<Listener> {
+        unsafe_mixed_app_at(paths.home());
         let name = CString::new(service_name(paths.home())).ok()?;
         let requirement = requirement("dev.senate.app")?;
         let context = Box::new(Context {
@@ -1579,9 +1697,15 @@ pub mod macos {
         require_pin: bool,
     ) -> Result<Vec<u8>, CallFailure> {
         let name = CString::new(service).map_err(|_| CallFailure::Local)?;
+        unsafe_mixed_app_at(home);
         let mut requirement = requirement("dev.senate.daemon").ok_or(CallFailure::NoTeam)?;
-        // A self-built daemon has no CDHash pin: its identifier is its identity.
-        let pin = if SELF_BUILT { None } else { trusted_code(home) };
+        // A self-built daemon (or any, under `unsafe_allow_mixed_app`) has
+        // no CDHash pin: its identifier is its identity.
+        let pin = if identifier_only() {
+            None
+        } else {
+            trusted_code(home)
+        };
         if let Some(pin) = pin {
             requirement = CString::new(format!(
                 "{} and cdhash H\"{}\"",
@@ -1589,7 +1713,7 @@ pub mod macos {
                 hex::encode(pin.daemon)
             ))
             .map_err(|_| CallFailure::Local)?;
-        } else if require_pin && !SELF_BUILT {
+        } else if require_pin && !identifier_only() {
             return Err(CallFailure::NoPin);
         }
         let mut size = 0;
@@ -1678,6 +1802,77 @@ pub mod macos {
         assert!(approvals_require_touch(dir.path()));
         assert_eq!(accepted(dir.path()), Some(approved));
         Ok(())
+    }
+
+    /// The requirement text for each mode: strict official pins the team,
+    /// strict self-built refuses Apple-anchored code, and only
+    /// `unsafe_allow_mixed_app` drops the anchor condition. Every mode
+    /// names the identifier.
+    #[cfg(test)]
+    #[test]
+    fn mixed_requirement_drops_only_the_anchor_condition() {
+        let official =
+            requirement_text("dev.senate.app", false, false, Some("ABCDE12345")).unwrap();
+        assert!(
+            official.starts_with("anchor apple generic and identifier \"dev.senate.app\"")
+                && official.contains("subject.OU] = \"ABCDE12345\""),
+            "{official}"
+        );
+        assert_eq!(requirement_text("dev.senate.app", false, false, None), None);
+        assert_eq!(
+            requirement_text("dev.senate.app", true, false, None).unwrap(),
+            "identifier \"dev.senate.app\" and !anchor apple generic"
+        );
+        for (self_built, team) in [(false, Some("ABCDE12345")), (true, None), (false, None)] {
+            assert_eq!(
+                requirement_text("dev.senate.daemon", self_built, true, team).unwrap(),
+                "identifier \"dev.senate.daemon\""
+            );
+        }
+    }
+
+    /// Under `unsafe_allow_mixed_app` an Apple-anchored (official) signature
+    /// and an ad hoc (self-built) one both satisfy their identifier, while
+    /// the strict self-built requirement refuses the official one and
+    /// another identifier is refused either way.
+    #[cfg(test)]
+    #[test]
+    fn mixed_requirement_accepts_official_and_ad_hoc_code_by_identifier_only() {
+        let rule = |text: String| CString::new(text).unwrap();
+        let terminal = Path::new("/System/Applications/Utilities/Terminal.app");
+        let mixed = rule(requirement_text("com.apple.Terminal", false, true, None).unwrap());
+        assert!(
+            hash_path(terminal, &mixed).is_some(),
+            "official code accepted"
+        );
+        let strict = rule(requirement_text("com.apple.Terminal", true, false, None).unwrap());
+        assert_eq!(
+            hash_path(terminal, &strict),
+            None,
+            "strict self-built refuses it"
+        );
+        let app = rule(requirement_text("dev.senate.app", false, true, None).unwrap());
+        assert_eq!(
+            hash_path(terminal, &app),
+            None,
+            "another identifier is refused"
+        );
+
+        let (identifier, _) = signing_of(std::process::id());
+        if !identifier.is_empty() {
+            // The test binary is linker-signed ad hoc, as a self-built one is.
+            let exe = std::env::current_exe().unwrap();
+            let own = rule(requirement_text(&identifier, false, true, None).unwrap());
+            assert!(hash_path(&exe, &own).is_some(), "ad hoc code accepted");
+            assert_eq!(hash_path(&exe, &app), None, "another identifier is refused");
+            let official =
+                rule(requirement_text(&identifier, false, false, Some("ABCDE12345")).unwrap());
+            assert_eq!(
+                hash_path(&exe, &official),
+                None,
+                "strict official refuses ad hoc"
+            );
+        }
     }
 
     /// A self-built build knows code by its signing identifier alone, ad hoc
@@ -1805,6 +2000,45 @@ mod tests {
         assert!(zh.contains("官方") && zh.contains("self-built"), "{zh}");
         assert!(daemon_identity_notice(Locale::En).contains("Do not mix"));
         assert!(daemon_identity_notice(Locale::Zh).contains("不要混用"));
+    }
+
+    /// `daemon.build`: a mismatch fails unless both this process and the
+    /// daemon run with `unsafe_allow_mixed_app`, which turns it into an
+    /// `[UNSAFE]` warning; the setting on is always reported.
+    #[test]
+    fn the_doctor_build_check_reports_unsafe_mixed_mode() {
+        use crate::doctor::Status;
+        assert!(build_check(SELF_BUILT, false, false, Locale::En).is_none());
+
+        let refused = build_check(!SELF_BUILT, false, false, Locale::En).unwrap();
+        assert_eq!(refused.status, Status::Fail);
+        assert!(refused.found.contains("refuse each other"), "{refused:?}");
+        assert!(refused.fix.is_none());
+
+        for (daemon, local) in [(true, false), (false, true)] {
+            let half = build_check(!SELF_BUILT, daemon, local, Locale::En).unwrap();
+            assert_eq!(half.status, Status::Fail, "{half:?}");
+            assert!(half.fix.unwrap().contains("Restart senated"));
+        }
+
+        let mixed = build_check(!SELF_BUILT, true, true, Locale::En).unwrap();
+        assert_eq!(mixed.status, Status::Warn);
+        assert!(
+            mixed
+                .found
+                .starts_with("[UNSAFE] unsafe_allow_mixed_app is enabled"),
+            "{mixed:?}"
+        );
+        assert!(mixed.found.contains("refuse each other"), "{mixed:?}");
+
+        let same = build_check(SELF_BUILT, true, true, Locale::Zh).unwrap();
+        assert_eq!(same.status, Status::Warn);
+        assert!(
+            same.found
+                .starts_with("[UNSAFE] 已启用 unsafe_allow_mixed_app"),
+            "{same:?}"
+        );
+        assert!(unsafe_mixed_app_notice(Locale::En).contains("hosted sessions are still refused"));
     }
 
     /// The daemon says which kind it is, and an older daemon that does not

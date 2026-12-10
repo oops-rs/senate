@@ -62,3 +62,45 @@ self-built daemon.
 
 To upgrade, rebuild, re-sign `senated`, and run
 `senate setup service install --yes` again. No new pin is needed.
+
+## Mixing official and self-built binaries (`unsafe_allow_mixed_app`)
+
+To try a self-built `senated` or `senate` with the installed official
+`Senate.app` (or the reverse) without rebuilding the app each time, opt in
+explicitly in `senate.toml`:
+
+```toml
+[security]
+unsafe_allow_mixed_app = true
+```
+
+Then restart `senated` and `Senate.app`. Each process reads the setting once
+when it starts. Agents cannot change it over IPC, and the app's settings
+editor neither shows it nor changes it.
+
+With the setting on, a build that checks code identity (official or
+`self-built`) recognizes Senate code by its signing identifier alone:
+`dev.senate.app` or `dev.senate.daemon`, with any valid signature,
+Developer ID or ad hoc. It compares no CDHash pin. The other boundaries
+stay the same:
+
+- The app must be a live process of your user (`pid > 1`) and outside every
+  hosted session.
+- Touch ID, the SSH refusals, the person-author check and dispatch
+  authorization are unchanged.
+
+A plain build with neither a Developer ID nor `--features self-built` checks
+no code identity, and the setting does not change that. Build the local side
+with `--features self-built`, and sign `senated` as `dev.senate.daemon`, as
+shown above.
+
+The setting stays visible while it is on. `senated` logs an `[UNSAFE]`
+warning at startup. `senate setup doctor` reports `daemon.build` as an
+`[UNSAFE]` warning instead of failing on the official/self-built mismatch,
+and the app shows the same notice. If only one side has restarted with the
+setting, `daemon.build` still fails and says to restart.
+
+What you give up: on an official install, any program running as your
+user can sign itself `dev.senate.app` and act as the app, as in a
+`self-built` install. Agents in hosted sessions are still refused. Turn the
+setting off when you are done.

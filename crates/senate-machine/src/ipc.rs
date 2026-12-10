@@ -3963,6 +3963,9 @@ pub struct StatusReply {
     /// Whether the daemon was built with the `self-built` feature.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub self_built: bool,
+    /// Whether the daemon started with `[security] unsafe_allow_mixed_app`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsafe_allow_mixed_app: bool,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub managed_worktrees: std::collections::BTreeMap<String, WorktreeInfo>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

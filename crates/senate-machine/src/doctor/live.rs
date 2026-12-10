@@ -37,6 +37,9 @@ pub struct Live {
     pub version: String,
     /// Why senate.toml could not be read, if it could not.
     pub config: Result<(), String>,
+    /// `[security] unsafe_allow_mixed_app` in senate.toml, as this `senate`
+    /// reads it.
+    pub unsafe_allow_mixed_app: bool,
     /// The daemon's status, or why it could not be asked.
     pub daemon: Result<StatusReply, String>,
     /// The hosted sessions; `None` with the daemon down.
@@ -174,6 +177,7 @@ pub async fn gather(paths: &Paths) -> Live {
             .unwrap_or_default(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         config: Ok(()),
+        unsafe_allow_mixed_app: BridgeConfig::unsafe_allow_mixed_app_at(&paths.config()),
         daemon,
         sessions,
         served: None,
@@ -397,10 +401,14 @@ pub fn live(live: &Live, l: Locale) -> Vec<Check> {
                 ),
             ));
             if cfg!(target_os = "macos")
-                && let Some(notice) =
-                    crate::app_confirmation::mixed_build_notice(status.self_built, l)
+                && let Some(check) = crate::app_confirmation::build_check(
+                    status.self_built,
+                    status.unsafe_allow_mixed_app,
+                    live.unsafe_allow_mixed_app,
+                    l,
+                )
             {
-                checks.push(Check::fail("daemon.build", notice, None::<String>));
+                checks.push(check);
             }
             if let Some(notice) = &status.person_guard_advisory {
                 checks.push(Check::warn("daemon.person_guard", notice, None::<String>));

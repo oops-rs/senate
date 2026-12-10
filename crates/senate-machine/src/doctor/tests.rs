@@ -650,6 +650,7 @@ fn healthy() -> Live {
         agy_host_splits: Vec::new(),
         version: "0.4.0".into(),
         config: Ok(()),
+        unsafe_allow_mixed_app: false,
         daemon: Ok(status_reply("0.4.0")),
         sessions: Some(SessionsReply {
             rows: vec![
@@ -1131,4 +1132,33 @@ fn windows_service_checks_read_utf16_task_xml_and_check_binary_and_status() {
     let running = by_id(&checks, "service.running");
     assert_eq!(running.status, Status::Fail);
     assert!(running.found.contains("Last Result: 1"), "{running:?}");
+}
+
+/// With `unsafe_allow_mixed_app` on in senate.toml and in the running
+/// daemon, an official/self-built mismatch is an `[UNSAFE]` warning, not a
+/// failure; off, it still fails.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_warns_instead_of_failing_a_mixed_build_under_unsafe_allow_mixed_app() {
+    let mut machine = healthy();
+    machine.daemon.as_mut().unwrap().self_built = !crate::app_confirmation::SELF_BUILT;
+    let checks = live(&machine, EN);
+    assert_eq!(by_id(&checks, "daemon.build").status, Status::Fail);
+
+    machine.unsafe_allow_mixed_app = true;
+    machine.daemon.as_mut().unwrap().unsafe_allow_mixed_app = true;
+    let checks = live(&machine, EN);
+    let build = by_id(&checks, "daemon.build");
+    assert_eq!(build.status, Status::Warn, "{build:?}");
+    assert!(
+        build
+            .found
+            .starts_with("[UNSAFE] unsafe_allow_mixed_app is enabled"),
+        "{build:?}"
+    );
+    assert!(
+        checks
+            .iter()
+            .all(|c| c.status != Status::Fail || c.id != "daemon.build")
+    );
 }

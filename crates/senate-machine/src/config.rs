@@ -395,11 +395,24 @@ pub struct SecurityConfig {
     /// alongside the built-in signed terminals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_terminals: Vec<TrustedTerminal>,
+    /// UNSAFE, macOS, for developing Senate: let official (Developer ID)
+    /// and `self-built` binaries talk to each other, so a locally built
+    /// `senated` or `senate` can be tried with the installed `Senate.app`
+    /// (or the reverse). Senate code is then recognized by its signing
+    /// identifier alone (`dev.senate.app`, `dev.senate.daemon`), signed by
+    /// anyone, with no CDHash pin. The other checks stay: same user, never a
+    /// process inside a hosted session, Touch ID, the SSH refusals and the
+    /// person-only guards. Read once when each process starts; never
+    /// changed over agent IPC. Off unless set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsafe_allow_mixed_app: bool,
 }
 
 impl SecurityConfig {
     pub fn is_empty(&self) -> bool {
-        self.user_presence_auth.is_none() && self.trusted_terminals.is_empty()
+        self.user_presence_auth.is_none()
+            && self.trusted_terminals.is_empty()
+            && !self.unsafe_allow_mixed_app
     }
 
     /// Effective `user_presence_auth` setting on the current OS (`true` on
@@ -1211,6 +1224,20 @@ impl BridgeConfig {
             .unwrap_or_default()
     }
 
+    /// `[security] unsafe_allow_mixed_app` from `path`: `false` when unset,
+    /// unreadable or invalid.
+    pub fn unsafe_allow_mixed_app_at(path: &Path) -> bool {
+        #[derive(Deserialize)]
+        struct OnlySecurity {
+            #[serde(default)]
+            security: SecurityConfig,
+        }
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<OnlySecurity>(&text).ok())
+            .is_some_and(|f| f.security.unsafe_allow_mixed_app)
+    }
+
     /// Effective `user_presence_auth` from `path` (defaults to `true` on macOS,
     /// `false` on Linux and Windows when unset or unreadable).
     pub fn user_presence_auth_at(path: &Path) -> bool {
@@ -1948,6 +1975,46 @@ note = "Use for diagnosis."
         assert!(!BridgeConfig::user_presence_auth_at(&file));
         std::fs::write(&file, "[security]\nuser_presence_auth = true\n").unwrap();
         assert!(BridgeConfig::user_presence_auth_at(&file));
+    }
+
+    #[test]
+    fn security_unsafe_allow_mixed_app_is_off_unless_set() {
+        let base = "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n";
+        let default_cfg: BridgeConfig = toml::from_str(base).unwrap();
+        assert!(!default_cfg.security.unsafe_allow_mixed_app);
+        assert!(default_cfg.security.is_empty());
+        let text = toml::to_string(&default_cfg).unwrap();
+        assert!(!text.contains("unsafe_allow_mixed_app"), "{text}");
+
+        let off: BridgeConfig = toml::from_str(&format!(
+            "{base}[security]\nunsafe_allow_mixed_app = false\n"
+        ))
+        .unwrap();
+        assert!(!off.security.unsafe_allow_mixed_app);
+        assert!(
+            !toml::to_string(&off)
+                .unwrap()
+                .contains("unsafe_allow_mixed_app")
+        );
+
+        let on: BridgeConfig = toml::from_str(&format!(
+            "{base}[security]\nunsafe_allow_mixed_app = true\n"
+        ))
+        .unwrap();
+        assert!(on.security.unsafe_allow_mixed_app);
+        assert!(!on.security.is_empty());
+        let text = toml::to_string(&on).unwrap();
+        assert!(text.contains("unsafe_allow_mixed_app = true"), "{text}");
+        let back: BridgeConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.security, on.security);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("senate.toml");
+        assert!(!BridgeConfig::unsafe_allow_mixed_app_at(&file));
+        std::fs::write(&file, "[security]\nunsafe_allow_mixed_app = true\n").unwrap();
+        assert!(BridgeConfig::unsafe_allow_mixed_app_at(&file));
+        std::fs::write(&file, "[security]\nunsafe_allow_mixed_app = \"yes\"\n").unwrap();
+        assert!(!BridgeConfig::unsafe_allow_mixed_app_at(&file));
     }
 
     #[test]

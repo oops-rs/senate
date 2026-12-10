@@ -1039,6 +1039,12 @@ async fn start_bridge(
         timing,
         desktop,
     } = options;
+    // Startup-only: fixed once for this process, before any code check.
+    if crate::app_confirmation::fix_unsafe_mixed_app(config.security.unsafe_allow_mixed_app) {
+        tracing::warn!(
+            "[UNSAFE] [security] unsafe_allow_mixed_app is enabled: official and self-built senate, senated and Senate.app accept each other; Senate code is recognized by its signing identifier alone, without Developer ID or CDHash pinning. Processes in hosted sessions are still refused."
+        );
+    }
     config
         .managed
         .validate_machine(&config.person)

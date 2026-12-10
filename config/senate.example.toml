@@ -145,6 +145,12 @@ person = "alice"
 # [security]
 # user_presence_auth = false
 # trusted_terminals = [{ identifier = "com.vandyke.SecureCRT" }, { identifier = "com.example.Terminal", team = "TEAMID1234" }]
+# UNSAFE, macOS, for developing Senate only: let official and self-built
+# senate / senated / Senate.app accept each other (code is then known by its
+# signing identifier alone, with no Developer ID or CDHash pin). Hosted
+# sessions, Touch ID and the person-only guards are unchanged. Restart
+# senated and Senate.app after changing it. See docs/self-built.md.
+# unsafe_allow_mixed_app = true
 
 # Optional: a machine under a parent. With [local], this machine hosts its
 # own Senate (`senated --machine`, on loopback, its log under

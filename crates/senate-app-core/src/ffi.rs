@@ -1976,11 +1976,14 @@ pub struct PersonSecurityStatus {
 #[cfg(feature = "desktop")]
 #[uniffi::export]
 pub fn person_security_status(home: String) -> PersonSecurityStatus {
+    let paths = Paths::new(home);
     let (approval_touch_required, notice) =
-        senate_machine::app_confirmation::security_status(&Paths::new(home));
+        senate_machine::app_confirmation::security_status(&paths);
     PersonSecurityStatus {
         approval_touch_required,
-        notice,
+        // A blocking notice first; otherwise the standing mixed-mode warning.
+        notice: notice
+            .or_else(|| senate_machine::app_confirmation::unsafe_mixed_app_status(&paths)),
     }
 }
 
