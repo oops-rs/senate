@@ -153,6 +153,74 @@ impl std::fmt::Debug for HookEnv {
     }
 }
 
+/// Whether a hook JSON payload (or its Codex rollout transcript) belongs to an
+/// internal subagent (such as Codex's `guardian` / child subagent or Claude
+/// Code's subagent) that must never register as an interactive Senate senator.
+fn is_subagent_hook(raw: &Value, runtime: Runtime, transcript_path: Option<&str>) -> bool {
+    let nonempty_str = |key: &str| {
+        raw.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    if nonempty_str("agent_id") || nonempty_str("parent_session_id") {
+        return true;
+    }
+    for flag in ["subagent", "is_subagent"] {
+        if let Some(v) = raw.get(flag)
+            && !v.is_null()
+            && v != &Value::Bool(false)
+        {
+            return true;
+        }
+    }
+    if let Some(source) = raw.get("source")
+        && is_subagent_source(source)
+    {
+        return true;
+    }
+    if runtime == Runtime::Codex
+        && let Some(path) = transcript_path
+        && codex_rollout_is_subagent(Path::new(path))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_subagent_source(source: &Value) -> bool {
+    match source {
+        Value::String(s) => {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("subagent") || lower == "guardian"
+        }
+        Value::Object(map) => map.contains_key("subagent"),
+        _ => false,
+    }
+}
+
+/// Peek the first line of a Codex rollout JSONL (`session_meta`) and check
+/// whether `payload.source` marks it as a subagent (e.g. `{"subagent":{"other":"guardian"}}`).
+fn codex_rollout_is_subagent(path: &Path) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file.take(8192));
+    let mut first = String::new();
+    if reader.read_line(&mut first).is_err() || first.trim().is_empty() {
+        return false;
+    }
+    let Ok(meta) = serde_json::from_str::<Value>(&first) else {
+        return false;
+    };
+    if meta.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return false;
+    }
+    meta.get("payload")
+        .and_then(|p| p.get("source"))
+        .is_some_and(is_subagent_source)
+}
+
 /// Codex hook input looks like Claude Code's; what tells them apart is the
 /// transcript, a Codex rollout file (`…/sessions/…/rollout-<ts>-<thread>.jsonl`).
 pub fn detect_runtime(input: &HookInput) -> Runtime {
@@ -269,7 +337,13 @@ async fn turn_end(
         let input = serde_json::from_str::<AgyHookInput>(stdin).ok()?;
         session::agy_session_key(&input.conversation_id)?
     } else {
-        serde_json::from_str::<HookInput>(stdin).ok()?.session_id?
+        let raw: Value = serde_json::from_str(stdin).ok()?;
+        let input: HookInput = serde_json::from_value(raw.clone()).ok()?;
+        let detected = runtime.unwrap_or_else(|| detect_runtime(&input));
+        if is_subagent_hook(&raw, detected, input.transcript_path.as_deref()) {
+            return None;
+        }
+        input.session_id?
     };
     let reply: ipc::WaitingReply = ipc::request(
         daemon_socket,
@@ -390,7 +464,7 @@ pub async fn prepare(
             signal,
         });
     }
-    let input: HookInput = if runtime == Some(Runtime::Agy) {
+    let (input, raw_hook): (HookInput, Option<Value>) = if runtime == Some(Runtime::Agy) {
         // Antigravity's Stop ends an invocation, not the conversation.
         if kind == HookKind::SessionEnd {
             return None;
@@ -403,11 +477,18 @@ pub async fn prepare(
             // runs where the session works.
             input.cwd = session::ancestor_cwd(git_timeout).await;
         }
-        input
+        (input, None)
     } else {
-        serde_json::from_str(stdin).ok()?
+        let raw: Value = serde_json::from_str(stdin).ok()?;
+        let input: HookInput = serde_json::from_value(raw.clone()).ok()?;
+        (input, Some(raw))
     };
     let runtime = runtime.unwrap_or_else(|| detect_runtime(&input));
+    if let Some(raw) = &raw_hook
+        && is_subagent_hook(raw, runtime, input.transcript_path.as_deref())
+    {
+        return None;
+    }
     // A Codex hook runs in the app-server, whose environment may carry a
     // Claude Code session's variables (a daemon started from inside one):
     // none of them describe this session.
@@ -610,5 +691,86 @@ mod tests {
         )
         .await;
         assert_eq!(out, None);
+    }
+
+    #[tokio::test]
+    async fn subagent_hooks_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("bridge.sock");
+
+        // Codex rollout with session_meta.payload.source.subagent (e.g. guardian).
+        let rollout = dir.path().join("rollout-2026-12-10-01a25fb4.jsonl");
+        std::fs::write(
+            &rollout,
+            r#"{"type":"session_meta","payload":{"id":"01a25fb4","source":{"subagent":{"other":"guardian"}}}}"#,
+        )
+        .unwrap();
+        let codex_stdin = serde_json::json!({
+            "session_id": "01a25fb4",
+            "cwd": dir.path(),
+            "transcript_path": rollout.display().to_string(),
+            "hook_event_name": "SessionStart",
+        })
+        .to_string();
+        assert!(
+            prepare(
+                HookKind::SessionStart,
+                &sock,
+                &codex_stdin,
+                &HookEnv::default(),
+                Some(Runtime::Codex),
+                Duration::from_secs(1),
+            )
+            .await
+            .is_none()
+        );
+
+        // Hook payload carrying agent_id or subagent source is also ignored.
+        let claude_sub = serde_json::json!({
+            "session_id": "sub-1",
+            "cwd": dir.path(),
+            "agent_id": "a123",
+            "hook_event_name": "SessionStart",
+        })
+        .to_string();
+        assert!(
+            prepare(
+                HookKind::SessionStart,
+                &sock,
+                &claude_sub,
+                &HookEnv::default(),
+                Some(Runtime::Claude),
+                Duration::from_secs(1),
+            )
+            .await
+            .is_none()
+        );
+
+        // Normal Codex rollout without subagent source still registers.
+        let normal = dir.path().join("rollout-2026-12-10-normal.jsonl");
+        std::fs::write(
+            &normal,
+            r#"{"type":"session_meta","payload":{"id":"normal-1","source":"cli"}}"#,
+        )
+        .unwrap();
+        let normal_stdin = serde_json::json!({
+            "session_id": "normal-1",
+            "cwd": dir.path(),
+            "transcript_path": normal.display().to_string(),
+            "hook_event_name": "SessionStart",
+        })
+        .to_string();
+        assert!(
+            prepare(
+                HookKind::SessionStart,
+                &sock,
+                &normal_stdin,
+                &HookEnv::default(),
+                Some(Runtime::Codex),
+                Duration::from_secs(1),
+            )
+            .await
+            .is_some()
+        );
     }
 }

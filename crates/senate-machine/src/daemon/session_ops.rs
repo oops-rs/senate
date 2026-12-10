@@ -919,11 +919,21 @@ impl Shared {
             && unanswered.is_empty()
             && let Some(session) = &session
         {
+            let hosted = self
+                .store
+                .session_host(session_id)
+                .map_err(internal)?
+                .is_some();
             let mut working = lock(&self.working_sessions);
             if working.get(session_id).copied() == turn {
-                self.store
-                    .observe_hook(session, Hook::Stopped, stopped_at)
-                    .map_err(internal)?;
+                // Only raise a DoneUnread completion for hosted sessions or
+                // unmanaged sessions that actually have a transcript; an
+                // empty ephemeral session should not leave a phantom blue dot.
+                if hosted || session.transcript_path.is_some() {
+                    self.store
+                        .observe_hook(session, Hook::Stopped, stopped_at)
+                        .map_err(internal)?;
+                }
                 working.remove(session_id);
                 let watch = self.watch.clone();
                 tokio::spawn(async move {
