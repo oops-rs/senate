@@ -1080,9 +1080,11 @@ extension CoreStore {
         return out
     }
 
-    /// The `@` word the cursor is in: `@` at the start of the text or after
-    /// whitespace, the cursor after it and inside the same word. A selection
-    /// (not a caret) has none.
+    /// The `@` word the cursor is in: `@` at the start of the text, after
+    /// whitespace, or right after a non-ASCII character (`请@架构师`, as
+    /// Chinese is typed with no space), the cursor after it and inside the
+    /// same word. Never inside an address (`a@b`). A selection (not a caret)
+    /// has none.
     nonisolated static func mentionToken(in text: String, selection: NSRange?) -> MentionToken? {
         if let selection, selection.length > 0 { return nil }
         let string = text as NSString
@@ -1090,13 +1092,13 @@ extension CoreStore {
         func space(_ index: Int) -> Bool {
             UnicodeScalar(string.character(at: index)).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
         }
-        var start = cursor
-        while start > 0, !space(start - 1) { start -= 1 }
-        guard start < cursor, string.character(at: start) == 0x40 else { return nil }
+        var word = cursor
+        while word > 0, !space(word - 1) { word -= 1 }
+        guard let start = (word..<cursor).last(where: { string.character(at: $0) == 0x40 }) else { return nil }
+        guard start == word || string.character(at: start - 1) >= 0x80 else { return nil }
         var end = cursor
         while end < string.length, !space(end) { end += 1 }
         let query = string.substring(with: NSRange(location: start + 1, length: cursor - start - 1))
-        guard !query.contains("@") else { return nil }
         return MentionToken(range: NSRange(location: start, length: end - start), query: query)
     }
 

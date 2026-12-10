@@ -250,6 +250,25 @@ mod tests {
     }
 
     #[test]
+    fn a_unicode_name_is_mentioned_and_found_in_text() {
+        for s in [
+            "[senator::架构师]",
+            "[speaker::小秘]",
+            "[senate::senator::前端-1]",
+        ] {
+            let m: Mention = s.parse().unwrap();
+            assert_eq!(m.to_string(), s);
+        }
+        let text = "问 [senator::架构师] 和 [senator::前端-1]，不是 [senator::架 构]";
+        let found: Vec<String> = Mention::scan(text)
+            .into_iter()
+            .map(|f| text[f.range].to_string())
+            .collect();
+        assert_eq!(found, ["[senator::架构师]", "[senator::前端-1]"]);
+        assert!("[senator::架构师:x]".parse::<Mention>().is_err());
+    }
+
+    #[test]
     fn rejects_other_forms() {
         for s in [
             "senator::wendell",

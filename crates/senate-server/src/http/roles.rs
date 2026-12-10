@@ -10,7 +10,7 @@ use senate_core::api::{
 };
 use senate_core::{
     Address, Appended, CommitteeId, DocketPage, Hub, Kind, Locator, Name, NewEvent, PickPayload,
-    ResolveError, Roster, SenatePath, SenatorName, check_not_keyword, meta,
+    ResolveError, Roster, SenatePath, SenatorName, meta,
 };
 use serde::Deserialize;
 
@@ -512,10 +512,7 @@ pub(super) async fn children(
 
 fn child_name(path: Result<Path<String>, PathRejection>) -> Result<Name, ApiFailure> {
     let Path(raw) = path.map_err(|e| ApiFailure::bad_request(e.body_text()))?;
-    let name = Name::new(&raw).map_err(|e| ApiFailure::bad_request(e.to_string()))?;
-    check_not_keyword(name.as_str(), "a Senate")
-        .map_err(|e| ApiFailure::bad_request(e.to_string()))?;
-    Ok(name)
+    senate_core::senate::senate_name(&raw).map_err(|e| ApiFailure::bad_request(e.to_string()))
 }
 
 pub(super) async fn get_child(

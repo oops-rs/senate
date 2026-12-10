@@ -394,3 +394,44 @@ fn watch_cursor_avoids_replaying_50_mib_on_append() {
         replay.offset
     );
 }
+
+#[test]
+fn a_delivery_from_a_unicode_alias_keeps_its_sender() {
+    let text = concat!(
+        "[senate] 下面的消息来自 Senate 委员会 senate 的日志。\n\n",
+        "[senate · senate · seq 9 · 来自 senate::架构师 · request]\n",
+        "│ 请看 [senator::前端-1] 的改动\n",
+        "[senate · senate · seq 10 · from [senator::架构师] · answer in thread 9]\n",
+        "│ 好\n",
+    );
+    let items: Vec<_> = parse::user_text(text)
+        .into_iter()
+        .map(|event| match event {
+            Event::Item(TimelineKind::SenateMessage {
+                seq,
+                from,
+                kind,
+                text,
+                ..
+            }) => (seq, from, kind, text),
+            _ => panic!("not a Senate message"),
+        })
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (
+                Some(9),
+                Some("senate::架构师".into()),
+                Some("request".into()),
+                "请看 [senator::前端-1] 的改动".into()
+            ),
+            (
+                Some(10),
+                Some("[senator::架构师]".into()),
+                Some("answer".into()),
+                "好".into()
+            ),
+        ]
+    );
+}

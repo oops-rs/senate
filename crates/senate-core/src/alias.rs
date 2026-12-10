@@ -661,6 +661,34 @@ mod tests {
     }
 
     #[test]
+    fn a_unicode_alias_resolves_and_displays_like_any_other() {
+        let primary = "claude-bff528a7-9e17-4dbd-a831-abe023295d10";
+        let t = table(&[
+            ("senate", "架构师", primary),
+            ("nous", "前端-1", "claude-b"),
+        ]);
+        let q: AliasName = "senate::架构师".parse().unwrap();
+        assert_eq!(q.alias, n("架构师"));
+        assert_eq!(t.resolve(&q, None), AliasMatch::One(n(primary)));
+        assert_eq!(
+            t.resolve_bare(&n("前端-1"), None),
+            AliasMatch::One(n("claude-b"))
+        );
+        assert_eq!(serde_json::to_value(&q).unwrap(), "senate::架构师");
+        assert!("架构::师".parse::<AliasName>().is_err());
+        let known = KnownAliases::Scoped(t);
+        assert_eq!(
+            display_mentions(&format!("ask [senator::{primary}]"), Some(&known), None),
+            "ask 架构师"
+        );
+        let text = format!("[senate · from [senator::{primary}]]\n│ [senator::{primary}]");
+        assert_eq!(
+            display_event_bylines(&text, Some(&known), &c("senate")),
+            format!("[senate · from 架构师]\n│ [senator::{primary}]")
+        );
+    }
+
+    #[test]
     fn the_flat_view_leaves_out_aliases_of_several_agents() {
         let t = table(&[
             ("nous", "main", "claude-a"),

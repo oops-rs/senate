@@ -98,13 +98,15 @@ fn valid_guest_id(id: &str) -> bool {
 
 impl Guest {
     pub fn new(platform: &str, id: &str) -> Result<Self, GuestError> {
-        let platform = Name::new(platform).map_err(|e| match e {
-            IdError::InvalidSlug { value, .. } => GuestError::Platform(IdError::InvalidSlug {
-                kind: "guest platform",
-                value,
-            }),
-            other => GuestError::Platform(other),
-        })?;
+        let platform = Name::new(platform)
+            .ok()
+            .filter(Name::is_slug)
+            .ok_or_else(|| {
+                GuestError::Platform(IdError::InvalidSlug {
+                    kind: "guest platform",
+                    value: platform.to_string(),
+                })
+            })?;
         if !valid_guest_id(id) {
             return Err(GuestError::InvalidId(id.to_string()));
         }
@@ -293,11 +295,9 @@ fn parse_child(s: &str) -> Option<Address> {
     if senate.contains('/') {
         return None;
     }
-    let senate = crate::ids::Name::new(senate).ok()?;
+    let senate = crate::senate::senate_name(senate).ok()?;
     let committee = crate::ids::CommitteeId::new(committee).ok()?;
-    if crate::senate::check_not_keyword(senate.as_str(), "a Senate").is_err()
-        || crate::senate::check_not_keyword(committee.as_str(), "a committee").is_err()
-    {
+    if crate::senate::check_not_keyword(committee.as_str(), "a committee").is_err() {
         return None;
     }
     Some(Address::Child { senate, committee })
@@ -349,6 +349,24 @@ mod tests {
 
     fn addr(s: &str) -> Address {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_child_senate_and_a_guest_platform_stay_slugs() {
+        assert!(matches!(
+            "north-desk::ledger::speaker".parse::<Address>(),
+            Ok(Address::Child { .. })
+        ));
+        assert!(!matches!(
+            "架构::ledger::speaker".parse::<Address>(),
+            Ok(Address::Child { .. })
+        ));
+        assert!(Guest::new("飞书", "u_1").is_err());
+        assert!(Guest::new("lark", "u_1").is_ok());
+        assert_eq!(
+            "senator::架构师".parse::<Address>().unwrap(),
+            Address::Senator("架构师".parse().unwrap())
+        );
     }
 
     #[test]

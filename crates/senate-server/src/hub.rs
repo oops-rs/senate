@@ -600,6 +600,14 @@ impl ServerHub {
                 "senator name {alias} is already in use or reserved"
             )));
         }
+        // An agent shown as `魏德宏` would pass for the person: no alias is
+        // any principal's handle or any name people call them, ignoring
+        // case and surrounding space.
+        if roster.resolve(alias.as_str()).is_some() {
+            return Err(HubError::Rejected(format!(
+                "{alias} is what a person in this Senate is called; choose another alias"
+            )));
+        }
         let mut next = aliases.clone();
         next.set(&committee, alias.clone(), primary.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;

@@ -142,7 +142,7 @@ struct SpawnSessionSheet: View {
                 profile: profile.isEmpty ? nil : profile,
                 runtime: profile.isEmpty ? runtime : nil,
                 cwd: cwd,
-                alias: alias.trimmingCharacters(in: .whitespaces).isEmpty ? nil : alias,
+                alias: alias.trimmingCharacters(in: .whitespaces).isEmpty ? nil : alias.trimmingCharacters(in: .whitespaces),
                 prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : prompt
             )
             starting = false

@@ -98,6 +98,7 @@ impl SenatePath {
             return Err(SenatePathError::TooDeep(joined.join("/")));
         }
         for name in &names {
+            check_slug(name)?;
             check_not_keyword(name.as_str(), "a Senate")?;
         }
         Ok(Self {
@@ -212,10 +213,24 @@ impl<'de> Deserialize<'de> for SenatePath {
     }
 }
 
+/// A Senate's name is a directory and a URL segment: a slug, though a
+/// senator's name need not be one.
+fn check_slug(name: &Name) -> Result<(), IdError> {
+    if name.is_slug() {
+        Ok(())
+    } else {
+        Err(IdError::InvalidSlug {
+            kind: "Senate name",
+            value: name.to_string(),
+        })
+    }
+}
+
 /// A Senate's name as configuration gives it: a slug that is not an
 /// address keyword.
 pub fn senate_name(s: &str) -> Result<Name, SenatePathError> {
     let name = Name::new(s)?;
+    check_slug(&name)?;
     check_not_keyword(name.as_str(), "a Senate")?;
     Ok(name)
 }
@@ -276,5 +291,13 @@ mod tests {
         assert!(senate_name("north-desk").is_ok());
         let err = check_not_keyword("speaker", "a committee").unwrap_err();
         assert!(err.to_string().contains("a committee"), "{err}");
+    }
+
+    #[test]
+    fn a_senate_name_stays_a_slug_where_a_senator_name_need_not() {
+        assert!(Name::new("架构").is_ok());
+        assert!(senate_name("架构").is_err());
+        assert!("/acme/架构".parse::<SenatePath>().is_err());
+        assert!(path("/acme").child(Name::new("架构").unwrap()).is_err());
     }
 }

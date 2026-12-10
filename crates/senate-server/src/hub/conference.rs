@@ -175,8 +175,7 @@ fn extract_mentions(
         let Some(raw) = token.strip_prefix('@') else {
             continue;
         };
-        let cleaned =
-            raw.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+        let cleaned = raw.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
         if cleaned.is_empty() {
             continue;
         }

@@ -349,6 +349,9 @@ import SenateCore
         #expect(CoreStore.mentionToken(in: "@lead ", selection: nil) == nil, "the word is over")
         #expect(CoreStore.mentionToken(in: "@lead", selection: NSRange(location: 1, length: 3)) == nil, "a selection")
         #expect(CoreStore.mentionToken(in: "我 @秘", selection: nil)?.query == "秘")
+        #expect(CoreStore.mentionToken(in: "请@架构", selection: nil)
+                == MentionToken(range: NSRange(location: 1, length: 3), query: "架构"), "Chinese is typed with no space")
+        #expect(CoreStore.mentionToken(in: "@a@b", selection: nil) == nil, "an address")
 
         let (store, lead, ledger) = storeWithRoster()
         store.select(.session(lead.sessionId))
@@ -372,6 +375,12 @@ import SenateCore
         #expect(names("pay") == ["ledger"], "by committee")
         #expect(names("cod") == ["builder"], "by runtime")
         #expect(names("zzz").isEmpty)
+        let architect = MentionCandidate(
+            target: .newTask(.senator(committee: "senate", alias: "架构师", senator: "senator::claude-1")),
+            name: "架构师", committee: "senate", role: .senator, keywords: ["senate", "claude"])
+        #expect(CoreStore.filterMentions([architect], query: "架构").map(\.name) == ["架构师"])
+        #expect(CoreStore.filterMentions([architect], query: "构师").map(\.name) == ["架构师"])
+        #expect(CoreStore.senatorName("[senator::架构师]") == "架构师")
 
         // No match, no list.
         store.setDraftText("@zzz", for: .session(lead.sessionId))

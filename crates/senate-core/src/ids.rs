@@ -10,6 +10,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub enum IdError {
     #[error("{kind} must be 1-63 chars of [a-z0-9-], starting with a letter or digit: {value:?}")]
     InvalidSlug { kind: &'static str, value: String },
+    #[error(
+        "{kind} must be 1-63 bytes of [a-z0-9-] or letters of a script without case (such as 架构师), starting with a letter or digit: {value:?}"
+    )]
+    InvalidName { kind: &'static str, value: String },
     #[error("event id must be a ULID: {0:?}")]
     InvalidEventId(String),
 }
@@ -17,15 +21,60 @@ pub enum IdError {
 fn valid_slug(s: &str) -> bool {
     let bytes = s.as_bytes();
     !bytes.is_empty()
-        && bytes.len() <= 63
+        && bytes.len() <= MAX_LEN
         && bytes[0].is_ascii_alphanumeric()
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+/// The longest id or name, in bytes. A CJK letter takes three.
+const MAX_LEN: usize = 63;
+
+/// A name: a slug, or a word in a script without case (`架构师`, `前端-1`).
+///
+/// ASCII is exactly the slug set, so every ASCII name is lowercase as
+/// before. Beyond ASCII only letters with no case are taken: CJK, kana,
+/// Hangul, Thai, Arabic, Devanagari and the like. That leaves out
+/// whitespace, punctuation, symbols, every delimiter of an address or a
+/// mention (`[ ] : / @ * \ " ' # ? & · │`), zero-width and control
+/// characters, combining marks on their own, non-ASCII digits, and the
+/// cased scripts (Latin with accents, Greek, Cyrillic, fullwidth Latin)
+/// whose letters pass for ASCII ones (`wеndell` with a Cyrillic `е`). No
+/// two names differ only by case, and none starts with `-`, so a name is
+/// never read as a command-line flag or a path step.
+fn valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    !s.is_empty()
+        && s.len() <= MAX_LEN
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || uncased_letter(c))
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || uncased_letter(c))
+}
+
+/// A non-ASCII letter of a script without case, and not one of the
+/// Hangul fillers, letters that draw nothing.
+fn uncased_letter(c: char) -> bool {
+    !c.is_ascii()
+        && c.is_alphabetic()
+        && !c.is_uppercase()
+        && !c.is_lowercase()
+        && !matches!(
+            c,
+            '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{3164}' | '\u{FFA0}'
+        )
+}
+
 macro_rules! slug_id {
     ($(#[$meta:meta])* $name:ident, $kind:literal) => {
+        validated_id!($(#[$meta])* $name, $kind, valid_slug, InvalidSlug);
+    };
+}
+
+macro_rules! validated_id {
+    ($(#[$meta:meta])* $name:ident, $kind:literal, $valid:ident, $error:ident) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
@@ -33,10 +82,10 @@ macro_rules! slug_id {
         impl $name {
             pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
                 let value = value.into();
-                if valid_slug(&value) {
+                if $valid(&value) {
                     Ok(Self(value))
                 } else {
-                    Err(IdError::InvalidSlug { kind: $kind, value })
+                    Err(IdError::$error { kind: $kind, value })
                 }
             }
 
@@ -85,12 +134,24 @@ slug_id!(
     "committee id"
 );
 
-slug_id!(
+validated_id!(
     /// One segment of a [`SenatorName`](crate::SenatorName): a person's
-    /// handle (`wendell`) or an agent's name under its presider (`claude`).
+    /// handle (`wendell`), an agent's name (`claude`) or an alias
+    /// (`架构师`). A Senate's name is a `Name` too, but one in a
+    /// [`SenatePath`](crate::SenatePath) must also be a slug
+    /// ([`Name::is_slug`]): it is a directory and a URL segment.
     Name,
-    "senator name"
+    "senator name",
+    valid_name,
+    InvalidName
 );
+
+impl Name {
+    /// Whether this name is also a slug: `[a-z0-9-]`, as a committee id is.
+    pub fn is_slug(&self) -> bool {
+        valid_slug(self.as_str())
+    }
+}
 
 /// Position in one committee's log. Assigned by the committee's single
 /// writer, so it is a total order within that committee and starts at 1.
@@ -201,6 +262,72 @@ mod tests {
         assert!(Name::new("wendell").is_ok());
         assert!(Name::new("a/b").is_err());
         assert!(Name::new("a:b").is_err());
+    }
+
+    #[test]
+    fn a_name_may_be_a_word_in_a_script_without_case() {
+        for s in [
+            "架构师",
+            "前端-1",
+            "小秘",
+            "1号",
+            "ハル",
+            "개발자",
+            "w-架构",
+        ] {
+            let name = Name::new(s).unwrap();
+            assert!(!name.is_slug(), "{s:?}");
+        }
+        assert!(Name::new("wendell").unwrap().is_slug());
+        // 21 CJK letters are 63 bytes; one more is too long.
+        assert!(Name::new("架".repeat(21)).is_ok());
+        assert!(Name::new("架".repeat(22)).is_err());
+        for s in [
+            // Case, and the cased scripts whose letters pass for ASCII.
+            "Foo",
+            "架构师A",
+            "wеndell",
+            "café",
+            "Ａdmin",
+            "ａdmin",
+            "δ",
+            // A flag or a path step.
+            "-架构",
+            "_架构",
+            ".架构",
+            "架构/x",
+            "..",
+            // Delimiters of an address, a mention or a URL.
+            "架构:师",
+            "[架构]",
+            "架构]",
+            "@架构",
+            "架构*",
+            "架构\\x",
+            "架\"构",
+            "架'构",
+            "架#构",
+            "架?构",
+            "架&构",
+            "架·构",
+            "架│构",
+            "架 构",
+            "架_构",
+            "架%构",
+            // Characters that draw nothing or are not letters.
+            "架\u{200B}构",
+            "架\u{200D}构",
+            "\u{3164}",
+            "架\u{FEFF}",
+            "架\u{0301}",
+            "架\n",
+            "１号",
+            "架\u{0661}",
+        ] {
+            assert!(Name::new(s).is_err(), "{s:?}");
+        }
+        // Committee ids stay slugs.
+        assert!(CommitteeId::new("架构").is_err());
     }
 
     #[test]

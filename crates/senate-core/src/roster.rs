@@ -1211,7 +1211,7 @@ impl Roster {
     pub fn resolve(&self, name: &str) -> Option<&Principal> {
         let lower = name.trim().trim_start_matches('@').to_lowercase();
         self.principals.iter().find(|s| {
-            s.handle.as_str() == lower || s.names.iter().any(|n| n.to_lowercase() == lower)
+            s.handle.as_str() == lower || s.names.iter().any(|n| n.trim().to_lowercase() == lower)
         })
     }
 
