@@ -1913,6 +1913,18 @@ impl Hub for ServerHub {
         self.store.put_mirror(mirror).await.map_err(log_error)
     }
 
+    async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, HubError> {
+        self.store.registry(prefix).await.map_err(log_error)
+    }
+
+    async fn put_registry(
+        &self,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<(), HubError> {
+        self.store.put_registry(key, value).await.map_err(log_error)
+    }
+
     async fn mirrors_of_seq(
         &self,
         committee: &CommitteeId,

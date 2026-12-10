@@ -21,6 +21,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::address::Address;
@@ -182,6 +183,24 @@ pub trait Hub: Send + Sync + 'static {
     /// them.
     async fn aliases(&self) -> Result<crate::alias::CommitteeAliases, HubError> {
         Ok(Default::default())
+    }
+
+    /// Durable records kept beside the log under keys starting with
+    /// `prefix`: facts that must survive a restart but are nobody's event
+    /// (the Speaker's direct-approval bindings, say). The default keeps
+    /// nothing and says so: a caller that needs durability fails closed.
+    async fn registry(&self, prefix: &str) -> Result<Vec<(String, Value)>, HubError> {
+        let _ = prefix;
+        Err(HubError::Unavailable("this hub keeps no registry".into()))
+    }
+
+    /// Set (`Some`) or remove (`None`) one [`registry`](Self::registry)
+    /// entry, durably, before returning. The default refuses.
+    async fn put_registry(&self, key: &str, value: Option<Value>) -> Result<(), HubError> {
+        let _ = value;
+        Err(HubError::Unavailable(format!(
+            "this hub keeps no registry; cannot set {key}"
+        )))
     }
 
     /// This Senate's path from the root, when the hub knows it. The

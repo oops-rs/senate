@@ -492,6 +492,7 @@ impl ChatGateway {
                 Addressing::Mention
             },
             mentions: Vec::new(),
+            is_direct: false,
             text: request.text,
         };
         let seq = match self.deliver_marked(inbound, Some(&request.by)).await? {
@@ -499,7 +500,7 @@ impl ChatGateway {
                 lock(&self.inner.state).sims.observe(&event);
                 Some(event.seq)
             }
-            Delivered::Unbound | Delivered::Dropped => None,
+            Delivered::Unbound | Delivered::Direct | Delivered::Dropped => None,
         };
         Ok(SimulatedChat {
             conversation,

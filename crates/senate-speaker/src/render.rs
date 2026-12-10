@@ -22,6 +22,8 @@ mod work;
 pub(crate) use work::*;
 mod route;
 pub(crate) use route::*;
+mod direct;
+pub(crate) use direct::*;
 
 /// Bodies longer than this are cut on the chat surface; the log keeps them
 /// whole.

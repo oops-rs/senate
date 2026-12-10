@@ -137,6 +137,17 @@ impl InboundHandler {
     }
 
     pub(super) async fn deliver(&self, message: Inbound) -> Result<()> {
+        if message.is_direct {
+            // A one-to-one chat binds nothing and is no group: straight to
+            // the gateway, which hands a reply to the Speaker.
+            if message.message_ref.trim().is_empty() || message.sender.trim().is_empty() {
+                return Err(RejectedInput("empty direct message_ref or sender").into());
+            }
+            if self.builtin {
+                self.gateway.deliver(message).await?;
+            }
+            return Ok(());
+        }
         if message.group_id.trim().is_empty() {
             return Err(RejectedInput("empty inbound group_id").into());
         }

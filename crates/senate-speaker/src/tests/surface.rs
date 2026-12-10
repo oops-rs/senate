@@ -29,6 +29,15 @@ pub(crate) struct Post {
     pub(crate) mention: Option<String>,
 }
 
+/// A private post to one platform user, as the surface received it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirectPost {
+    pub(crate) user: String,
+    pub(crate) markdown: String,
+    pub(crate) operation_id: String,
+    pub(crate) message_ref: String,
+}
+
 /// A card as posted, and as it stands after its updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CardPost {
@@ -171,6 +180,15 @@ struct State {
     /// Calls on a message, in the order they reached the surface:
     /// `start`, `update`, `finish`, and `reply` for a post replying to it.
     timeline: Vec<(String, String)>,
+    /// Whether `post_direct` works (off by default, like a plain gateway).
+    direct: bool,
+    /// Every `post_direct` call, answered or not.
+    direct_attempts: usize,
+    direct_faults: VecDeque<SurfaceError>,
+    /// Every distinct direct post (replays excluded).
+    directs: Vec<DirectPost>,
+    /// operation id → (user, markdown, the answer).
+    direct_operations: HashMap<String, (String, String, Posted)>,
 }
 
 #[derive(Default)]
@@ -317,6 +335,25 @@ impl FakeSurface {
         Ok(())
     }
 
+    /// Let `post_direct` reach people (or not).
+    pub(crate) fn set_direct(&self, on: bool) {
+        self.lock().direct = on;
+    }
+
+    /// Every distinct direct post, in order.
+    pub(crate) fn directs(&self) -> Vec<DirectPost> {
+        self.lock().directs.clone()
+    }
+
+    /// Every `post_direct` call, the unsupported and failed ones too.
+    pub(crate) fn direct_attempts(&self) -> usize {
+        self.lock().direct_attempts
+    }
+
+    pub(crate) fn fail_next_direct(&self, error: SurfaceError) {
+        self.lock().direct_faults.push_back(error);
+    }
+
     pub(crate) fn fail_next(&self, error: SurfaceError) {
         self.lock().faults.push_back(Fault::Fail(error));
     }
@@ -426,6 +463,54 @@ impl ChatSurface for FakeSurface {
         operation_id: &str,
     ) -> Result<Posted, SurfaceError> {
         self.post_inner(target, markdown, operation_id, None).await
+    }
+
+    async fn post_direct(
+        &self,
+        user: &str,
+        markdown: &str,
+        operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        let mut state = self.lock();
+        state.direct_attempts += 1;
+        if !state.direct {
+            return unsupported("direct");
+        }
+        if let Some(error) = state.direct_faults.pop_front() {
+            return Err(error);
+        }
+        if let Some((first_user, first_markdown, first)) =
+            state.direct_operations.get(operation_id).cloned()
+        {
+            if first_user != user || first_markdown != markdown {
+                state.conflicts += 1;
+                return Err(SurfaceError::Rejected(format!(
+                    "operation_conflict: {operation_id}"
+                )));
+            }
+            state.duplicates += 1;
+            return Ok(Posted {
+                duplicate: true,
+                ..first
+            });
+        }
+        state.next += 1;
+        let posted = Posted {
+            message_ref: format!("dm-{}", state.next),
+            thread_ref: None,
+            duplicate: false,
+        };
+        state.direct_operations.insert(
+            operation_id.to_owned(),
+            (user.to_owned(), markdown.to_owned(), posted.clone()),
+        );
+        state.directs.push(DirectPost {
+            user: user.to_owned(),
+            markdown: markdown.to_owned(),
+            operation_id: operation_id.to_owned(),
+            message_ref: posted.message_ref.clone(),
+        });
+        Ok(posted)
     }
 
     async fn post_mentioning(

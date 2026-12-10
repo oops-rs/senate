@@ -27,8 +27,9 @@ use super::transport::{self, RemoteSurface};
 use crate::{Assembly, ChatGateway, SenatedConfig};
 
 const TOKEN: &str = "conformance-token";
-const EVERY_OP: [&str; 15] = [
+const EVERY_OP: [&str; 16] = [
     "post",
+    "post_direct",
     "post_mentioning",
     "post_card",
     "update_card",
@@ -88,7 +89,7 @@ async fn fake_adapter(path: &Path, capabilities: &[&str], calls: Calls) {
             None => {
                 serial += 1;
                 let value = match op.as_str() {
-                    "post" | "post_mentioning" | "post_card" => json!({
+                    "post" | "post_mentioning" | "post_card" | "post_direct" => json!({
                         "message_ref": format!("m-{serial}"),
                         "thread_ref": null,
                         "duplicate": false,
@@ -250,6 +251,27 @@ async fn an_adapter_with_every_op_serves_every_surface_method() {
             json!({"target":{"kind":"new_root","group_id":"g-agents"},"markdown":"hello","operation_id":"op-post"})
         )
     );
+
+    // A private post: through the surface the Speaker gets, idempotent on
+    // its operation id like any post.
+    let direct = surface
+        .post_direct("u-alice", "only you", "op-direct")
+        .await
+        .unwrap();
+    assert!(!direct.duplicate);
+    assert_eq!(
+        served.last(),
+        (
+            "post_direct".into(),
+            json!({"user":"u-alice","markdown":"only you","operation_id":"op-direct"})
+        )
+    );
+    let replayed = surface
+        .post_direct("u-alice", "only you", "op-direct")
+        .await
+        .unwrap();
+    assert!(replayed.duplicate);
+    assert_eq!(replayed.message_ref, direct.message_ref);
 
     let mentioned = surface
         .post_mentioning(reply.clone(), "your turn", "u-alice", "op-mention")
@@ -493,6 +515,10 @@ async fn an_adapter_from_before_the_new_ops_keeps_working() {
             .map(drop),
     );
     unsupported(surface.post_card(root, &card(), "b").await.map(drop));
+    assert!(matches!(
+        surface.post_direct("u-alice", "private", "l").await,
+        Err(SurfaceError::Unsupported(what)) if what == "post_direct"
+    ));
     unsupported(surface.update_card("m-1", &card(), "c").await);
     unsupported(surface.pin("m-1", "d").await);
     let group = NewGroup {

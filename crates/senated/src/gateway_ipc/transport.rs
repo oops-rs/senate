@@ -224,6 +224,23 @@ impl ChatSurface for RemoteSurface {
         Ok(reply.into())
     }
 
+    /// Short-circuits to `Unsupported("post_direct")` without a frame when
+    /// the adapter did not advertise `post_direct` (see [`Self::call`]).
+    async fn post_direct(
+        &self,
+        user: &str,
+        markdown: &str,
+        operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        let reply: PostedReply = self
+            .call(
+                "post_direct",
+                json!({"user":user,"markdown":markdown,"operation_id":operation_id}),
+            )
+            .await?;
+        Ok(reply.into())
+    }
+
     async fn post_card(
         &self,
         target: PostTarget,

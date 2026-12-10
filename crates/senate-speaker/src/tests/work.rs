@@ -1089,3 +1089,71 @@ async fn in_english_a_reassignment_and_its_hand_back_read_in_english() {
         assert_senate_vocabulary(text);
     }
 }
+
+// ----- a work order confirmed privately -----------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn a_work_order_is_confirmed_privately_by_the_person_who_asked_and_runs_once() {
+    let runner = FakeRunner::new();
+    let forge = FakeForge::new();
+    let hub = work_hub().await;
+    let surface = FakeSurface::with(Caps::ADOPTED);
+    surface.set_direct(true);
+    let brain = ScriptedBrain::new();
+    let (unbound, rx) = mpsc::channel(16);
+    let (direct, direct_rx) = mpsc::channel(16);
+    let args = SpeakerArgs::new(
+        hub.clone(),
+        surface.clone(),
+        brain.clone(),
+        work_config(),
+        rx,
+    )
+    .with_work(
+        Arc::new(runner.clone()),
+        Some(Arc::new(forge.clone()) as Arc<dyn senate_work::Forge>),
+    )
+    .with_direct(direct_rx);
+    let mut rig = Rig::spawn(hub, surface, brain, args, unbound).await;
+    rig.direct = Some(direct);
+
+    let (chat, _) = ask(&rig, "bob", "/work alice 把重试路径做完", "m_w1").await;
+    let dms = rig.surface.directs();
+    assert_eq!(dms.len(), 1, "{dms:#?}");
+    assert_eq!(dms[0].user, "u_bob");
+    assert!(
+        dms[0].markdown.contains("做：把重试路径做完"),
+        "{}",
+        dms[0].markdown
+    );
+    let bindings = rig
+        .hub
+        .registry_entries(crate::engine::DIRECT_REGISTRY_PREFIX);
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].1["action_kind"], "work_confirm");
+    assert!(runner.calls().is_empty());
+
+    rig.reply_direct("bob", &dms[0].message_ref, "好", "dm_b1")
+        .await;
+    after_debounce(&rig).await;
+    let events = rig.hub.events(&refund());
+    let root = root_of(&events);
+    assert_eq!(root.on_behalf_of, Some(user("bob")));
+    assert_eq!(runner.calls().len(), 1);
+    let bindings = rig
+        .hub
+        .registry_entries(crate::engine::DIRECT_REGISTRY_PREFIX);
+    assert_eq!(bindings[0].1["state"], "committed");
+
+    // The yes in the group afterwards starts nothing more.
+    confirm(&rig, "bob", &chat, "m_w2").await;
+    after_debounce(&rig).await;
+    assert_eq!(runner.calls().len(), 1);
+    let roots = rig
+        .hub
+        .events(&refund())
+        .into_iter()
+        .filter(senate_core::is_work_root)
+        .count();
+    assert_eq!(roots, 1);
+}

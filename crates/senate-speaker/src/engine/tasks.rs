@@ -270,13 +270,23 @@ impl Engine {
         let level = state.output_level();
         let agents = state.agents_group().map(|g| g.group.group_id.clone());
         if let (Some(person), None) = (&status.escalated_to, &status.takeover) {
+            let from_agent = self.roster.is_agent_address(&event.from);
             if event.from == Address::Speaker {
                 let text = render::needs_human(l, status.reason.as_deref().unwrap_or_default());
                 self.post_mention(event, root, person, &text).await?;
-            } else if self.roster.is_agent_address(&event.from) {
+            } else if from_agent {
                 let text = render::escalated(l, &event.from, status.reason.as_deref());
                 self.post_mention(event, root, person, &text).await?;
                 self.ack_escalation(event, root, person).await?;
+            }
+            if (event.from == Address::Speaker || from_agent)
+                && status.state == StatusState::Suspended
+            {
+                // Parked on this one person: also theirs to approve
+                // privately. Never a fallback into a group.
+                let reason = status.reason.as_deref().unwrap_or_default();
+                self.offer_task_approval(event, root, person, reason)
+                    .await?;
             }
             return Ok(());
         }
@@ -604,52 +614,79 @@ impl Engine {
             return Ok(());
         };
         let agent = Address::senator(agent);
-        let root_seq = thread.root.to_string();
-        let verdict = ruled(
-            TriageVerdict::Agent,
-            RULE_APPROVED,
-            render::approved_reason(l, &agent),
+        let (task, processing) = self.approval_events(
+            &root,
+            &chat.from,
+            &agent,
+            Some(chat.seq),
+            chat.source.clone(),
         );
-        let mut task = NewEvent::new(
-            chat.committee.clone(),
-            root.kind.clone(),
-            chat.from.clone(),
-            root.body.clone(),
-        )
-        .with_id(derived_event_id(&[
-            "approve",
-            chat.committee.as_str(),
-            &root_seq,
-        ]))
-        .to(agent.clone())
-        .in_thread(thread.root)
-        .with_meta(meta::RELAYED_FROM, json!(chat.seq.0))
-        .with_meta(meta::TRIAGE, verdict.value());
-        if let Some(source) = &chat.source {
-            task = task.with_source(source.clone());
-        }
-        if let Some(refs) = root.refs.clone() {
-            task = task.with_refs(refs);
-        }
         self.append(task).await?;
-        let mut status = StatusPayload::new(StatusState::Processing);
-        status.reason = Some(render::approved_reason(l, &agent));
-        let processing = NewEvent::new(
-            chat.committee.clone(),
-            Kind::Status,
-            Address::Speaker,
-            render::approved_reason(l, &agent),
-        )
-        .with_id(derived_event_id(&[
-            "approve-status",
-            chat.committee.as_str(),
-            &root_seq,
-        ]))
-        .in_thread(thread.root)
-        .with_meta(meta::STATUS, status.value());
         self.append(processing).await?;
         self.reply_to_chat(chat, &render::handed_off(l, &agent))
             .await
             .map(drop)
     }
+
+    /// What a person's approval of the task thread `root` appends: the root
+    /// re-addressed as `by`'s own task to `agent`, and the thread
+    /// `processing` again. Their ids are the thread's ([`approve_id`]),
+    /// whoever approves and wherever (a hand-off in the thread, a direct
+    /// reply), so one approval is stored once.
+    pub(super) fn approval_events(
+        &self,
+        root: &Event,
+        by: &Address,
+        agent: &Address,
+        relayed_from: Option<Seq>,
+        source: Option<senate_core::Source>,
+    ) -> (NewEvent, NewEvent) {
+        let l = self.locale(&root.committee);
+        let root_seq = root.seq.to_string();
+        let verdict = ruled(
+            TriageVerdict::Agent,
+            RULE_APPROVED,
+            render::approved_reason(l, agent),
+        );
+        let mut task = NewEvent::new(
+            root.committee.clone(),
+            root.kind.clone(),
+            by.clone(),
+            root.body.clone(),
+        )
+        .with_id(approve_id(&root.committee, root.seq))
+        .to(agent.clone())
+        .in_thread(root.seq)
+        .with_meta(meta::TRIAGE, verdict.value());
+        if let Some(seq) = relayed_from {
+            task = task.with_meta(meta::RELAYED_FROM, json!(seq.0));
+        }
+        if let Some(source) = source {
+            task = task.with_source(source);
+        }
+        if let Some(refs) = root.refs.clone() {
+            task = task.with_refs(refs);
+        }
+        let mut status = StatusPayload::new(StatusState::Processing);
+        status.reason = Some(render::approved_reason(l, agent));
+        let processing = NewEvent::new(
+            root.committee.clone(),
+            Kind::Status,
+            Address::Speaker,
+            render::approved_reason(l, agent),
+        )
+        .with_id(derived_event_id(&[
+            "approve-status",
+            root.committee.as_str(),
+            &root_seq,
+        ]))
+        .in_thread(root.seq)
+        .with_meta(meta::STATUS, status.value());
+        (task, processing)
+    }
+}
+
+/// The id of a person's approval of task thread `root`: one per thread.
+pub(super) fn approve_id(committee: &CommitteeId, root: Seq) -> senate_core::EventId {
+    derived_event_id(&["approve", committee.as_str(), &root.to_string()])
 }

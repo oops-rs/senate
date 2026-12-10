@@ -29,11 +29,24 @@ where
     F: Fn(Inbound) -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    attach_as(hello(), surface, resume, handler).await
+}
+
+async fn attach_as<F, Fut>(
+    hello: Value,
+    surface: Arc<RemoteSurface>,
+    resume: impl Future<Output = Result<()>> + Send + 'static,
+    handler: F,
+) -> (Reader, OwnedWriteHalf, tokio::task::JoinHandle<Result<()>>)
+where
+    F: Fn(Inbound) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
     let (server, adapter) = UnixStream::pair().unwrap();
     let task = tokio::spawn(session(server, "gateway-token", surface, resume, handler));
     let (read, mut write) = adapter.into_split();
     let mut read = BufReader::new(read);
-    send(&mut write, hello()).await.unwrap();
+    send(&mut write, hello).await.unwrap();
     assert_eq!(next(&mut read).await, json!({"type":"ready","version":1}));
     (read, write, task)
 }
@@ -393,4 +406,100 @@ async fn parked_groups_are_written_down_beside_the_attachment() {
     );
     drop((read, write));
     let _ = session.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_adapter_without_post_direct_is_never_sent_one() {
+    let surface = RemoteSurface::new("chat".into());
+    let (mut read, mut write, session) =
+        attach(surface.clone(), async { Ok(()) }, |_| async { Ok(()) }).await;
+    let refused = surface.post_direct("u_alice", "private", "dm-1").await;
+    assert!(
+        matches!(&refused, Err(SurfaceError::Unsupported(what)) if what == "post_direct"),
+        "{refused:?}"
+    );
+    // The next frame on the wire is the next advertised call: no
+    // post_direct went out before it.
+    let posting = tokio::spawn({
+        let surface = surface.clone();
+        async move {
+            surface
+                .post(
+                    PostTarget::NewRoot {
+                        group_id: "g".into(),
+                    },
+                    "public",
+                    "op-1",
+                )
+                .await
+        }
+    });
+    let frame = next(&mut read).await;
+    assert_eq!(frame["op"], "post");
+    send(&mut write, json!({"type":"result","id":frame["id"],"value":{"message_ref":"m-1","thread_ref":null,"duplicate":false}})).await.unwrap();
+    posting.await.unwrap().unwrap();
+    drop((read, write));
+    assert!(session.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn an_adapter_with_post_direct_carries_its_operation_id_and_replays_as_duplicates() {
+    let surface = RemoteSurface::new("chat".into());
+    let hello = json!({"type":"hello","version":1,"platform":"chat","token":"gateway-token","capabilities":["post","post_direct"]});
+    let (mut read, mut write, session) =
+        attach_as(hello, surface.clone(), async { Ok(()) }, |_| async {
+            Ok(())
+        })
+        .await;
+    for duplicate in [false, true] {
+        let call = tokio::spawn({
+            let surface = surface.clone();
+            async move { surface.post_direct("u_alice", "private", "dm-op").await }
+        });
+        let frame = next(&mut read).await;
+        assert_eq!(frame["op"], "post_direct");
+        assert_eq!(
+            frame["args"],
+            json!({"user":"u_alice","markdown":"private","operation_id":"dm-op"})
+        );
+        send(&mut write, json!({"type":"result","id":frame["id"],"value":{"message_ref":"dm-1","thread_ref":null,"duplicate":duplicate}})).await.unwrap();
+        let posted = call.await.unwrap().unwrap();
+        assert_eq!(posted.message_ref, "dm-1");
+        assert_eq!(posted.duplicate, duplicate);
+    }
+    drop((read, write));
+    assert!(session.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_direct_inbound_is_marked_and_an_old_one_is_not() {
+    let (seen, mut got) = mpsc::unbounded_channel();
+    let (mut read, mut write, session) = attach(
+        RemoteSurface::new("chat".into()),
+        async { Ok(()) },
+        move |message| {
+            let seen = seen.clone();
+            async move {
+                seen.send((message.message_ref, message.is_direct, message.reply_to))
+                    .unwrap();
+                Ok(())
+            }
+        },
+    )
+    .await;
+    send(&mut write, json!({
+        "type":"inbound","id":"i1","message":{"group_id":"g","sender":"u","message_ref":"m-old","addressing":"mention","mentions":[],"text":"hi"}
+    })).await.unwrap();
+    assert_eq!(next(&mut read).await, json!({"type":"ack","id":"i1"}));
+    send(&mut write, json!({
+        "type":"inbound","id":"i2","message":{"group_id":"p2p-u","sender":"u","message_ref":"m-dm","reply_to":"dm-1","addressing":"reply","mentions":[],"text":"yes","is_direct":true}
+    })).await.unwrap();
+    assert_eq!(next(&mut read).await, json!({"type":"ack","id":"i2"}));
+    assert_eq!(got.recv().await.unwrap(), ("m-old".into(), false, None));
+    assert_eq!(
+        got.recv().await.unwrap(),
+        ("m-dm".into(), true, Some("dm-1".into()))
+    );
+    drop((read, write));
+    assert!(session.await.unwrap().is_err());
 }

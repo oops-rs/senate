@@ -428,13 +428,13 @@ impl Assembly {
         let mut all: Vec<Arc<dyn Component>> = Vec::new();
         if session.is_some() {
             let speaker_config = secretary.effective(None).speaker.clone();
-            let (surface, unbound) = match chats.pop() {
-                Some(mount) => (mount.surface, mount.unbound),
+            let (surface, unbound, direct) = match chats.pop() {
+                Some(mount) => (mount.surface, mount.unbound, mount.direct),
                 None => {
                     // Nothing will ever be mentioned in an unbound group.
                     let (_, unbound) = mpsc::channel(1);
                     let surface: Arc<dyn ChatSurface> = Arc::new(NoChat);
-                    (surface, unbound)
+                    (surface, unbound, None)
                 }
             };
             if brain.is_some() && external_tools.is_some() {
@@ -454,6 +454,9 @@ impl Assembly {
             });
             let mut args = SpeakerArgs::new(hub.clone(), surface, brain, speaker_config, unbound)
                 .with_secretary(secretary.clone());
+            if let Some(direct) = direct {
+                args = args.with_direct(direct);
+            }
             if let Some((runner, forge)) = hands.or_else(|| config.work.as_ref().map(|w| w.hands()))
             {
                 args = args.with_work(runner, forge);

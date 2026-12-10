@@ -17,7 +17,9 @@
 use std::sync::Arc;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort, SpawnErr};
-use senate_core::{ChatSurface, CommitteeId, Event, Hub, SenatorName, Seq, UnboundMention};
+use senate_core::{
+    ChatSurface, CommitteeId, DirectReply, Event, Hub, SenatorName, Seq, UnboundMention,
+};
 use senate_work::{Forge, Runner};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -52,6 +54,9 @@ pub struct SpeakerArgs {
     /// [`SpeakerArgs::with_secretary`] gives the files'.
     pub secretary: Arc<SecretaryConfigs>,
     unbound: Arc<Mutex<mpsc::Receiver<UnboundMention>>>,
+    /// People's replies to the Speaker's direct posts
+    /// ([`SpeakerArgs::with_direct`]); `None`: none ever arrive.
+    direct: Option<Arc<Mutex<mpsc::Receiver<DirectReply>>>>,
 }
 
 impl SpeakerArgs {
@@ -72,7 +77,17 @@ impl SpeakerArgs {
             forge: None,
             secretary,
             unbound: Arc::new(Mutex::new(unbound)),
+            direct: None,
         }
+    }
+
+    /// Hand the Speaker people's replies to its direct posts: what makes a
+    /// single person's approval answerable in a one-to-one chat. Without
+    /// it, the Speaker still posts direct prompts where the surface can,
+    /// and they are answered in Senate.app or the thread.
+    pub fn with_direct(mut self, direct: mpsc::Receiver<DirectReply>) -> Self {
+        self.direct = Some(Arc::new(Mutex::new(direct)));
+        self
     }
 
     /// Run on `secretary`'s configuration (its files, re-read as they
@@ -116,6 +131,11 @@ pub enum SpeakerMsg {
     Retry(CommitteeId),
     /// The Speaker was mentioned in a group bound to no committee.
     Unbound(Box<UnboundMention>),
+    /// A person replied to one of the Speaker's direct posts.
+    Direct(Box<DirectReply>),
+    /// Finish what a restart interrupted among direct approvals (sent once
+    /// at start, after the first catch-up).
+    ReconcileDirect,
     /// A directed question's answer window closed.
     FallbackDue {
         committee: CommitteeId,
@@ -207,13 +227,19 @@ impl Actor for Speaker {
             }
         };
         let unbound = args.unbound.clone();
+        let direct = args.direct.clone();
         let engine = Engine::new(args, epoch, roster, myself.clone());
         let mut pumps = AbortOnDrop::default();
         pumps.push(tokio::spawn(pump_log(log, myself.clone())));
         pumps.push(tokio::spawn(pump_unbound(unbound, myself.clone())));
-        myself
-            .send_message(SpeakerMsg::Resync)
-            .map_err(|_| "the speaker's mailbox closed during start")?;
+        if let Some(direct) = direct {
+            pumps.push(tokio::spawn(pump_direct(direct, myself.clone())));
+        }
+        for message in [SpeakerMsg::Resync, SpeakerMsg::ReconcileDirect] {
+            myself
+                .send_message(message)
+                .map_err(|_| "the speaker's mailbox closed during start")?;
+        }
         Ok(SpeakerState {
             engine,
             settles: Vec::new(),
@@ -246,6 +272,8 @@ impl Actor for Speaker {
             SpeakerMsg::Resync => engine.resync_all().await,
             SpeakerMsg::Retry(committee) => engine.retry(&committee).await,
             SpeakerMsg::Unbound(mention) => engine.on_unbound(*mention).await,
+            SpeakerMsg::Direct(reply) => engine.on_direct(*reply).await,
+            SpeakerMsg::ReconcileDirect => engine.reconcile_direct().await,
             SpeakerMsg::FallbackDue {
                 committee,
                 root,
@@ -314,6 +342,21 @@ async fn pump_unbound(
     while let Some(mention) = unbound.recv().await {
         if speaker
             .send_message(SpeakerMsg::Unbound(Box::new(mention)))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+async fn pump_direct(
+    direct: Arc<Mutex<mpsc::Receiver<DirectReply>>>,
+    speaker: ActorRef<SpeakerMsg>,
+) {
+    let mut direct = direct.lock().await;
+    while let Some(reply) = direct.recv().await {
+        if speaker
+            .send_message(SpeakerMsg::Direct(Box::new(reply)))
             .is_err()
         {
             return;
