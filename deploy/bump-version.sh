@@ -3,17 +3,16 @@
 # place agrees.
 #
 #   deploy/bump-version.sh 0.14.0     write 0.14.0 in every place, then
-#                                     refresh both lock files
+#                                     refresh the lock file
 #   deploy/bump-version.sh --check    say the version; fail if a place differs
 #
 # Options:
-#   --no-lock      do not refresh the lock files
+#   --no-lock      do not refresh the lock file
 #   --root <dir>   work on <dir> instead of this repository
 #
 # The places (docs/release.md says what comes after):
 #   Cargo.toml                the workspace version, and the version of each
 #                             workspace crate in [workspace.dependencies]
-#   shim/senate/Cargo.toml    the package version, and senate-bridge's
 #   apps/macos/project.yml    MARKETING_VERSION
 #   README.md                 the Version column of the crate table
 #
@@ -47,10 +46,9 @@ done
 die() { echo "bump-version.sh: $*" >&2; exit 1; }
 
 workspace="$root/Cargo.toml"
-shim="$root/shim/senate/Cargo.toml"
 app="$root/apps/macos/project.yml"
 readme="$root/README.md"
-for file in "$workspace" "$shim" "$app" "$readme"; do
+for file in "$workspace" "$app" "$readme"; do
   [ -f "$file" ] || die "$file is missing"
 done
 
@@ -64,8 +62,6 @@ current="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$workspace" | sed -n 1p)"
 places() {
   grep -n -H -E '^version = "' "$workspace" | sed -n 1p
   grep -n -H -E '^senate[a-z0-9-]* = \{ path = "crates/[^"]*", version = "' "$workspace"
-  grep -n -H -E '^version = "' "$shim" | sed -n 1p
-  grep -n -H -E '^senate-bridge = \{ path = ' "$shim"
   grep -n -H -E '^ *MARKETING_VERSION: ' "$app"
   grep -n -H -E '^\| \[`senate[a-z0-9-]*`\]\(crates/[a-z0-9-]*\) \| `' "$readme"
 }
@@ -107,9 +103,6 @@ rewrite() {
 rewrite "$workspace" \
   -e "s/^version = \"$old_re\"\$/version = \"$new\"/" \
   -e "/^senate[a-z0-9-]* = { path = \"crates\\//s/version = \"$old_re\"/version = \"$new\"/"
-rewrite "$shim" \
-  -e "s/^version = \"$old_re\"\$/version = \"$new\"/" \
-  -e "/^senate-bridge = { path = /s/version = \"$old_re\"/version = \"$new\"/"
 rewrite "$app" \
   -e "s/^\\( *MARKETING_VERSION: \\)\"$old_re\"/\\1\"$new\"/"
 rewrite "$readme" \
@@ -122,7 +115,6 @@ echo "bump-version.sh: $current -> $new in $(places | wc -l | tr -d ' ') places"
 
 if [ "$lock" = 1 ]; then
   (cd "$root" && cargo update -w)
-  (cd "$root/shim/senate" && cargo update -p senate-bridge -p senate-core)
-  echo "bump-version.sh: both lock files refreshed"
+  echo "bump-version.sh: the lock file refreshed"
 fi
 echo "bump-version.sh: nothing is committed. Next: docs/release.md, from \"Commit\"."

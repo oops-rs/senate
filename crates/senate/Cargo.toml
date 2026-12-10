@@ -1,0 +1,76 @@
+[package]
+name = "senate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The `senate` command: reach your coding agents through Senate. Install, status, inbox, take, sessions, and the MCP server and hooks Claude Code, Codex and agy run."
+readme = "README.md"
+keywords = ["agents", "cli", "senate"]
+categories = ["command-line-utilities"]
+
+# The one `senate` binary of the repository. The command itself is
+# senate-bridge's library (`senate_bridge::cli`); the daemon is `senated`.
+[[bin]]
+name = "senate"
+path = "src/main.rs"
+
+[features]
+default = ["observe-cli"]
+observe-cli = ["senate-bridge/observe-cli"]
+# Developer ID and CDHash pinning bypassed for source builds
+# (see senate-machine's `self-built`). Never in official releases.
+self-built = ["senate-bridge/self-built"]
+# Stand-in caller proofs for a client's tests against a fake daemon.
+fake-proofs = ["senate-bridge/fake-proofs"]
+
+[dependencies]
+senate-bridge = { workspace = true }
+
+# A native Codex session end to end; also its own fake `codex` (no libtest).
+[[test]]
+name = "native_codex"
+harness = false
+
+[dev-dependencies]
+# The integration tests drive the command and read its library's state,
+# read state.db, speak MCP and drive PTYs themselves.
+senate-machine = { workspace = true }
+senate-core = { workspace = true }
+senate-acp = { workspace = true }
+senate-a2a = { workspace = true }
+senate-observe.workspace = true
+senate-observe-protocol.workspace = true
+rusqlite = { workspace = true }
+rmcp = { workspace = true }
+uuid = { workspace = true }
+vt100 = { workspace = true }
+senate-remote-admin.workspace = true
+senate-server.workspace = true
+senate-log.workspace = true
+axum = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util", "test-util"] }
+tokio-stream = { workspace = true }
+futures = { workspace = true }
+reqwest = { workspace = true }
+dirs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }
+tempfile = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64 = "0.22"
+flate2 = { workspace = true }
+tar = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+pty-process = { workspace = true }
+rustix = { workspace = true }
+
+[lints]
+workspace = true

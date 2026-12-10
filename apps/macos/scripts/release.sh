@@ -104,7 +104,7 @@ else
   unset SENATE_PERSON_TEAM_ID
 fi
 cargo build --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "$repo/target" \
-  -p senate-bridge -p senated --bin senate --bin senated
+  -p senate -p senated --bin senate --bin senated
 cp "$repo/target/release/senate" "$out/senate"
 cp "$repo/target/release/senated" "$out/senated"
 # Signed as the CLI archive's are (dev.senate.cli, dev.senate.daemon), with

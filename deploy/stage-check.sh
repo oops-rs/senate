@@ -46,7 +46,7 @@ old="${2:-}"
 [[ -x "$senate" && -x "$senated" && -x "$app_exe" ]] || die "$rel must hold senate, senated and Senate.app"
 [[ -z "$old" || -x "$old" ]] || die "not an executable: $old"
 repo="$(cd "$(dirname "$0")/.." && pwd -P)"
-schema="$repo/crates/senate-bridge/tests/fixtures/state-v0.12.3.sql"
+schema="$repo/crates/senate/tests/fixtures/state-v0.12.3.sql"
 [[ -r "$schema" ]] || die "missing $schema"
 command -v sqlite3 >/dev/null || die "sqlite3 is needed"
 

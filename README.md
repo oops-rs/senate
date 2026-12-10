@@ -124,7 +124,8 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 | [`senate-remote-admin`](crates/senate-remote-admin) | `0.29.0` | Root-owned administrator helper for remote machine authorization (experimental). |
 | [`senate-ipc`](crates/senate-ipc) | `0.29.0` | Developer-machine foundation: file paths, the local IPC transport (Unix socket / named pipe), and the HTTP/SSE client of a Senate server. |
 | [`senate-machine`](crates/senate-machine) | `0.29.0` | Developer workstation bridge daemon, local IPC protocol, hosted terminals, MCP server, and hooks. |
-| [`senate-bridge`](crates/senate-bridge) | `0.29.0` | The `senate` CLI. |
+| [`senate-bridge`](crates/senate-bridge) | `0.29.0` | The library behind the `senate` CLI. |
+| [`senate`](crates/senate) | `0.29.0` | The `senate` CLI: the one `senate` binary (`cargo install senate`). |
 | [`senated`](crates/senated) | `0.29.0` | Universal daemon executable (`--config`, `--machine`) and extensible assembly library (`Assembly`). |
 | [`senate-observe-protocol`](crates/senate-observe-protocol) | `0.29.0` | Observe v1 wire types, JSON Schema, and the `senate://` link grammar. |
 | [`senate-observe`](crates/senate-observe) | `0.29.0` | The read-only Observe service: grants, projection, resumable event stream, record and replay. |

@@ -45,7 +45,7 @@ cargo install senate senated
 #   senated  (daemon: your machine's, or a team server)
 ```
 
-`senate setup service install` copies the `senated` it finds next to `senate` (and that `senate`) into `~/.senate/bin` and runs the copy, so install both the same way. An upgrade overwrites the installed binaries in place, which macOS refuses to start a service from (`OS_REASON_CODESIGNING`). The copy is untouched, so the service keeps running the old version until you run `senate setup service install --yes` again. `senate setup doctor` says when the copy is behind. (`senate-bridge` installs the same `senate` binary as the `senate` package; install one of them, not both.)
+`senate setup service install` copies the `senated` it finds next to `senate` (and that `senate`) into `~/.senate/bin` and runs the copy, so install both the same way. An upgrade overwrites the installed binaries in place, which macOS refuses to start a service from (`OS_REASON_CODESIGNING`). The copy is untouched, so the service keeps running the old version until you run `senate setup service install --yes` again. `senate setup doctor` says when the copy is behind. (The `senate` binary comes only from the `senate` package; `senate-bridge` is its library.)
 
 ### Shell Completion
 
@@ -65,7 +65,7 @@ senate setup completions fish | source
 ### Build from Source (Contributors)
 
 ```sh
-cargo build --release -p senated -p senate-bridge
+cargo build --release -p senated -p senate
 # Generated binaries:
 #   target/release/senated
 #   target/release/senate
@@ -335,17 +335,17 @@ cargo test --locked --workspace
 SENATE_TEST_DATABASE_URL="postgres://senate:senate@127.0.0.1:5432/senate" cargo test -p senate-log
 ```
 
-`senate-bridge` and `senate-e2e` each build their integration tests as one binary, `suite`. A file under `tests/suite/` is a module of it, so a test's name starts with its file's name:
+`senate` and `senate-e2e` each build their integration tests as one binary, `suite`. A file under `tests/suite/` is a module of it, so a test's name starts with its file's name:
 
 ```sh
-# One file's tests (crates/senate-bridge/tests/suite/hosted.rs)
-cargo test -p senate-bridge --test suite hosted::
+# One file's tests (crates/senate/tests/suite/hosted.rs)
+cargo test -p senate --test suite hosted::
 
 # One test, by its full name
-cargo test -p senate-bridge --test suite -- --exact hosted::a_finished_test_leaves_no_host_or_tui_behind
+cargo test -p senate --test suite -- --exact hosted::a_finished_test_leaves_no_host_or_tui_behind
 ```
 
-The filter matches any part of a name, so `cli::` also runs `desk_cli::`. `crates/senate-bridge/tests/upgrade.rs` is a binary of its own (`--test upgrade`), because it sets an environment variable for its whole process.
+The filter matches any part of a name, so `cli::` also runs `desk_cli::`. `crates/senate/tests/upgrade.rs` is a binary of its own (`--test upgrade`), because it sets an environment variable for its whole process.
 
 ## Schedules and incoming webhooks
 

@@ -3284,7 +3284,7 @@ pub fn history(w: &mut World, n: usize) {
         (
             "Flaky watch test",
             "the flaky watch test",
-            "cargo test -p senate-bridge watch -- --nocapture",
+            "cargo test -p senate watch -- --nocapture",
         ),
         (
             "Release notes for 0.11",

@@ -1,4 +1,4 @@
-//! The release version is written in four files (docs/release.md). They
+//! The release version is written in three files (docs/release.md). They
 //! agree in this repository, and `deploy/bump-version.sh` moves all of
 //! them together and nothing else.
 
@@ -8,12 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// The files that state the version, from the repository root.
-const PLACES: [&str; 4] = [
-    "Cargo.toml",
-    "shim/senate/Cargo.toml",
-    "apps/macos/project.yml",
-    "README.md",
-];
+const PLACES: [&str; 3] = ["Cargo.toml", "apps/macos/project.yml", "README.md"];
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

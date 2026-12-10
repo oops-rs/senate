@@ -53,14 +53,14 @@ without touching the project. The conversation page and
 
 ## A live check
 
-`crates/senate-bridge/tests/suite/remote_machines.rs` has `ios_fixture`, an
+`crates/senate/tests/suite/remote_machines.rs` has `ios_fixture`, an
 isolated daemon with its listener on loopback, a hosted session and a
 pairing offer it approves itself (an offer lasts two minutes, so launch the
 app as soon as the code appears):
 
 ```sh
 mkdir -p /tmp/fixture
-SENATE_IOS_FIXTURE_DIR=/tmp/fixture cargo test -p senate-bridge --test suite \
+SENATE_IOS_FIXTURE_DIR=/tmp/fixture cargo test -p senate --test suite \
   remote_machines::ios_fixture -- --ignored --exact &
 # when /tmp/fixture/code exists:
 SIMCTL_CHILD_SENATE_PAIR_CODE="$(cat /tmp/fixture/code)" SIMCTL_CHILD_SENATE_PAIR_AUTO=1 \

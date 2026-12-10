@@ -1,12 +1,12 @@
-//! The bridge's integration tests, built as one test binary. Each file in
+//! The `senate` command's integration tests, built as one test binary. Each file in
 //! this directory is a module of it, and the support code in `../support`
 //! is compiled once and shared (`crate::common`, `crate::agy`).
 //!
 //! One file's tests, then one test:
 //!
 //! ```sh
-//! cargo test -p senate-bridge --test suite hosted::
-//! cargo test -p senate-bridge --test suite -- --exact hosted::a_finished_test_leaves_no_host_or_tui_behind
+//! cargo test -p senate --test suite hosted::
+//! cargo test -p senate --test suite -- --exact hosted::a_finished_test_leaves_no_host_or_tui_behind
 //! ```
 //!
 //! Every test here shares one process with the others. A test that changes

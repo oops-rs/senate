@@ -9,7 +9,7 @@ never talks to the daemon you use. What it starts is recorded by pid and
 ## The headline numbers
 
 ```sh
-cargo build --profile perf -p senated -p senate-bridge --bins
+cargo build --profile perf -p senated -p senate --bins
 scripts/perf/bench.py setup            # 30 committees, 20 hosted sessions, 40 past ones, 3000 events
 scripts/perf/bench.py run --json before.json
 scripts/perf/bench.py stop --remove
@@ -73,7 +73,7 @@ first. `--all` prints every plan.
 
 ```sh
 scripts/perf/stack_depth.py                      # the optimised daemon
-RUST_MIN_STACK=1048576 cargo test -p senate-bridge --test suite hosted::   # the debug build, half the usual stack
+RUST_MIN_STACK=1048576 cargo test -p senate --test suite hosted::   # the debug build, half the usual stack
 ```
 
 The first starts the daemon with smaller and smaller thread stacks and asks
