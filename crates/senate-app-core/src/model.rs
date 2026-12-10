@@ -954,6 +954,7 @@ mod tests {
 
     fn status(streams: &[(&str, &str)]) -> StatusReply {
         StatusReply {
+            self_built: false,
             managed_senators: vec![],
             managed_worktrees: Default::default(),
             descriptors: None,

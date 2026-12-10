@@ -370,6 +370,33 @@ fn coalition(pid: i32, version: Option<u32>) -> std::io::Result<u64> {
     Ok(ids[0])
 }
 
+/// Whether the sender of `audit` runs in a hosted session's resource
+/// coalition: this daemon's own, or one this boot's scope recorded. Fails
+/// closed: an unreadable coalition or record counts as hosted. A
+/// `self-built` app has no CDHash pin, so this keeps agents in hosted
+/// sessions from passing as it.
+pub(crate) fn hosted_peer(home: &Path, audit: &[u32; 8]) -> bool {
+    let Ok(pid) = i32::try_from(audit[5]) else {
+        return true;
+    };
+    let Ok(peer) = coalition(pid, Some(audit[7])) else {
+        return true;
+    };
+    let own = i32::try_from(std::process::id())
+        .ok()
+        .and_then(|pid| coalition(pid, None).ok());
+    if own.is_none_or(|own| own == peer) {
+        return true;
+    }
+    let Ok(bytes) = std::fs::read(home.join("host-coalitions.json")) else {
+        return true;
+    };
+    let Ok((boot, hosted)) = serde_json::from_slice::<(String, HashSet<u64>)>(&bytes) else {
+        return true;
+    };
+    boot_id().map_or(true, |current| current != boot) || hosted.contains(&peer)
+}
+
 pub(crate) fn boot_id() -> std::io::Result<String> {
     let mut bytes = [0_u8; 64];
     let mut len = bytes.len();
@@ -622,7 +649,7 @@ impl ProofFailure {
                 "the daemon's proof service {service} was not found: the signed daemon is not running as the launchd service for this home"
             ),
             Self::Call(CallFailure::Requirement | CallFailure::NoPin) => {
-                "the running daemon's code did not satisfy this build's signing requirement and the installed daemon pin; reinstall the service from your terminal"
+                "the running daemon's code did not satisfy this build's signing requirement and the installed daemon pin; do not mix official and self-built senate, senated and Senate.app, and reinstall the service from your terminal"
                     .to_owned()
             }
             Self::Call(CallFailure::TimedOut) | Self::TimedOut => {

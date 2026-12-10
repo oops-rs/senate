@@ -126,6 +126,9 @@ fn a_launch_agent_without_interactive_scheduling_needs_reinstall() {
 
 #[test]
 fn a_stale_stopped_service_that_misses_a_program_fails() {
+    if crate::testenv::code_identity() {
+        return; // the plist names Mach services after the canonical temp home
+    }
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let old = home.join("old");
@@ -511,6 +514,7 @@ fn wsl_needs_systemd_linger_and_no_windows_path() {
 fn status_reply(version: &str) -> StatusReply {
     serde_json::from_value(json!({
         "pid": 42,
+        "self_built": crate::app_confirmation::SELF_BUILT,
         "version": version,
         "person": "alice",
         "locale": "en",

@@ -396,6 +396,12 @@ pub fn live(live: &Live, l: Locale) -> Vec<Check> {
                     format!("running (pid {}, {})", status.pid, status.version),
                 ),
             ));
+            if cfg!(target_os = "macos")
+                && let Some(notice) =
+                    crate::app_confirmation::mixed_build_notice(status.self_built, l)
+            {
+                checks.push(Check::fail("daemon.build", notice, None::<String>));
+            }
             if let Some(notice) = &status.person_guard_advisory {
                 checks.push(Check::warn("daemon.person_guard", notice, None::<String>));
             }

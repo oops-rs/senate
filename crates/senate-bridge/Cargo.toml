@@ -15,6 +15,9 @@ name = "senate"
 path = "src/main.rs"
 
 [features]
+# Developer ID and CDHash pinning bypassed for source builds
+# (see senate-machine's `self-built`). Never in official releases.
+self-built = ["senate-machine/self-built"]
 default = ["observe-cli"]
 observe-cli = ["dep:axum", "dep:senate-observe-client", "senate-observe/replay"]
 # Stand-in caller proofs for a client's tests against a fake daemon

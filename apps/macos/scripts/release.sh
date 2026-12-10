@@ -36,6 +36,8 @@ done
 
 say() { printf '\nrelease.sh: %s\n' "$*"; }
 die() { printf '\nrelease.sh: %s\n' "$*" >&2; exit 1; }
+# A release is never self-built (docs/self-built.md).
+[[ -z "${SENATE_SELF_BUILT:-}" ]] || die "SENATE_SELF_BUILT is set: a release never uses the self-built feature"
 
 version="$(sed -n 's/^ *MARKETING_VERSION: *"\(.*\)"/\1/p' project.yml)"
 out="build/release"

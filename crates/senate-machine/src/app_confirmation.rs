@@ -764,6 +764,53 @@ pub(crate) fn service_name(home: &std::path::Path) -> String {
     )
 }
 
+/// Whether this binary was built with the `self-built` feature: for people
+/// building Senate from source without its Developer ID certificate. Code
+/// identity is then the signing identifier alone (`dev.senate.app`,
+/// `dev.senate.daemon`; ad-hoc signatures qualify) and no CDHash pin is
+/// compared. Never enabled in official releases.
+pub const SELF_BUILT: bool = cfg!(feature = "self-built");
+
+/// What a person reads when the running daemon's build differs from this
+/// one's: official (Developer ID) and `self-built` binaries refuse each
+/// other, so the remedy is one source for all of them.
+pub fn mixed_build_notice(daemon_self_built: bool, locale: Locale) -> Option<String> {
+    let kind = |self_built: bool| {
+        if self_built {
+            locale.pick("自行构建（self-built）", "self-built")
+        } else {
+            locale.pick("官方", "official")
+        }
+    };
+    (daemon_self_built != SELF_BUILT).then(|| {
+        let (ours, theirs) = (kind(SELF_BUILT), kind(daemon_self_built));
+        locale.pick(
+            format!(
+                "此构建为{ours}版本，但运行中的 senated 为{theirs}版本。官方与自行构建的程序互相拒绝：请全部使用官方发布的 senate、senated 与 Senate.app，或全部以 --features self-built 构建（Senate.app 使用 SENATE_SELF_BUILT=1）。"
+            ),
+            format!(
+                "This build is {ours} but the running senated is {theirs}. Official and self-built binaries refuse each other: install senate, senated and Senate.app all from the official release, or build all three with --features self-built (SENATE_SELF_BUILT=1 for Senate.app)."
+            ),
+        )
+    })
+}
+
+/// What a person reads when the daemon's code did not satisfy this build's
+/// requirement: a mixed official/self-built install, or a stale pin.
+pub fn daemon_identity_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "运行中的 senated 的代码签名与此构建不符。不要混用官方与自行构建（self-built）的程序；若它们来源一致，请运行 senate setup service install --yes 重新安装服务。",
+        "The running senated's code signature does not match this build. Do not mix official and self-built binaries; if they all come from one source, reinstall the service with senate setup service install --yes.",
+    )
+}
+
+/// Whether this build checks code identity at all: a Developer ID team, or
+/// the `self-built` identifier-only stand-in.
+#[cfg(target_os = "macos")]
+pub(crate) fn code_identity() -> bool {
+    SELF_BUILT || team().is_some()
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn team() -> Option<&'static str> {
     option_env!("SENATE_PERSON_TEAM_ID").filter(|team| {
@@ -800,13 +847,15 @@ pub fn set_approval_touch(paths: &Paths, required: bool) -> bool {
 
 pub fn security_status(paths: &Paths) -> (bool, Option<String>) {
     #[cfg(target_os = "macos")]
-    return (
-        macos::approvals_require_touch(paths.home()),
-        macos::change_notice(
-            paths.home(),
-            crate::BridgeConfig::locale_at(&paths.config()),
-        ),
-    );
+    return {
+        let locale = crate::BridgeConfig::locale_at(&paths.config());
+        (
+            macos::approvals_require_touch(paths.home()),
+            macos::change_notice(paths.home(), locale).or_else(|| {
+                daemon_refused(paths).then(|| daemon_identity_notice(locale).to_owned())
+            }),
+        )
+    };
     #[cfg(not(target_os = "macos"))]
     {
         let _ = paths;
@@ -825,6 +874,25 @@ fn call(paths: &Paths, command: AppCommand) -> Option<AppReply> {
         &serde_json::to_vec(&message).ok()?,
         &message.home,
         true,
+    )
+}
+
+/// Whether the daemon's service answered but its code did not satisfy this
+/// build's requirement: the sign of a mixed official/self-built install.
+#[cfg(target_os = "macos")]
+fn daemon_refused(paths: &Paths) -> bool {
+    let Ok(home) = paths.home().canonicalize() else {
+        return false;
+    };
+    let Ok(message) = serde_json::to_vec(&AppMessage {
+        home: home.clone(),
+        command: AppCommand::Poll,
+    }) else {
+        return false;
+    };
+    matches!(
+        macos::exchange(&service_name(&home), &message, &home, false),
+        Err(macos::CallFailure::Requirement)
     )
 }
 
@@ -902,6 +970,15 @@ pub mod macos {
     }
 
     pub(crate) fn requirement(identifier: &str) -> Option<CString> {
+        if SELF_BUILT {
+            // Any valid signature (ad hoc included) with the identifier, but
+            // never Apple-anchored code: an official Developer ID build and a
+            // self-built one refuse each other.
+            return CString::new(format!(
+                "identifier \"{identifier}\" and !anchor apple generic"
+            ))
+            .ok();
+        }
         let team = team()?;
         CString::new(format!(
             "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team}\""
@@ -909,6 +986,18 @@ pub mod macos {
     }
 
     const PIN_NAME: &str = "presence-code.json";
+
+    /// Whether running or on-disk code that satisfied its requirement (with
+    /// CDHash `actual`) matches the pinned CDHash. A `self-built` build pins
+    /// no CDHash: satisfying the identifier requirement is the match, so a
+    /// rebuilt binary is accepted.
+    pub(crate) fn pin_matches(actual: Option<[u8; 20]>, pinned: [u8; 20]) -> bool {
+        if SELF_BUILT {
+            actual.is_some()
+        } else {
+            actual == Some(pinned)
+        }
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub(crate) struct InstalledCode {
@@ -1015,14 +1104,17 @@ pub mod macos {
         let daemon_rule =
             requirement("dev.senate.daemon").context("missing daemon signing requirement")?;
         anyhow::ensure!(
-            guest_hash(None, std::process::id(), &daemon_rule) == Some(code.daemon),
+            pin_matches(
+                guest_hash(None, std::process::id(), &daemon_rule),
+                code.daemon
+            ),
             "The daemon does not match the new pin. Reinstall the service."
         );
         if let Some((path, hash)) = &code.app {
             let app_rule =
                 requirement("dev.senate.app").context("missing app signing requirement")?;
             anyhow::ensure!(
-                hash_path(path, &app_rule) == Some(*hash),
+                pin_matches(hash_path(path, &app_rule), *hash),
                 "The app does not match the new code pin"
             );
         }
@@ -1058,12 +1150,28 @@ pub mod macos {
     }
 
     pub(crate) fn trusted_app(home: &Path, audit: &[u32; 8]) -> bool {
+        if SELF_BUILT {
+            return self_built_app(home, audit);
+        }
         let Some((_, expected)) = trusted_code(home).and_then(|pins| pins.app) else {
             return false;
         };
         requirement("dev.senate.app").is_some_and(|requirement| {
             guest_hash(Some(audit), audit[5], &requirement) == Some(expected)
         })
+    }
+
+    /// The `self-built` app check. Without a Developer ID or a CDHash pin,
+    /// the app is any live process of this user, outside every hosted
+    /// session, whose valid signature carries the identifier
+    /// `dev.senate.app`. No pin record is needed, so a rebuilt app is
+    /// accepted.
+    fn self_built_app(home: &Path, audit: &[u32; 8]) -> bool {
+        audit[1] == rustix::process::geteuid().as_raw()
+            && audit[5] > 1
+            && !crate::mac_scope::hosted_peer(home, audit)
+            && requirement("dev.senate.app")
+                .is_some_and(|rule| guest_hash(Some(audit), audit[5], &rule).is_some())
     }
 
     pub(crate) fn signing_team(pid: u32) -> Option<String> {
@@ -1098,6 +1206,15 @@ pub mod macos {
         );
         if let Some(notice) = change_notice(home, l) {
             return Check::fail(ID, notice, Some(fix));
+        }
+        if SELF_BUILT {
+            return Check::info(
+                ID,
+                l.pick(
+                    "self-built 构建：已绕过 Developer ID 与 CDHash 代码固定；应用以签名标识 dev.senate.app 识别，托管会话中的进程仍被拒绝",
+                    "Self-built: Developer ID and CDHash pinning are bypassed; the app is recognized by its signing identifier dev.senate.app, and processes in hosted sessions are still refused",
+                ),
+            );
         }
         let Some((path, expected)) = trusted_code(home).and_then(|pins| pins.app) else {
             return Check::warn(
@@ -1184,6 +1301,10 @@ pub mod macos {
 
     pub fn app_copies_doctor(home: &Path, l: Locale) -> Option<crate::doctor::Check> {
         use std::os::unix::ffi::OsStringExt as _;
+        if SELF_BUILT {
+            // No CDHash is pinned, so no copy is "unpinned".
+            return None;
+        }
         let (pinned, expected) = trusted_code(home)?.app?;
         let rule = requirement("dev.senate.app")?;
         let result = std::process::Command::new("/usr/bin/mdfind")
@@ -1226,8 +1347,9 @@ pub mod macos {
         let Some(pins) = trusted_code(home) else {
             return false;
         };
-        requirement("dev.senate.daemon")
-            .is_some_and(|requirement| guest_hash(None, pid, &requirement) == Some(pins.daemon))
+        requirement("dev.senate.daemon").is_some_and(|requirement| {
+            pin_matches(guest_hash(None, pid, &requirement), pins.daemon)
+        })
     }
 
     pub(super) async fn authenticate_helper(home: &Path, reason: &str) -> bool {
@@ -1258,8 +1380,10 @@ pub mod macos {
             let Some(candidate) = installed(home) else {
                 return false;
             };
-            guest_hash(None, std::process::id(), &rule) == Some(candidate.daemon)
-                && guest_hash(None, pid, &rule) == Some(candidate.daemon)
+            pin_matches(
+                guest_hash(None, std::process::id(), &rule),
+                candidate.daemon,
+            ) && pin_matches(guest_hash(None, pid, &rule), candidate.daemon)
         }) {
             return false;
         }
@@ -1301,14 +1425,22 @@ pub mod macos {
     pub fn install_pins(home: &Path, app: Option<&Path>, daemon: &Path) -> anyhow::Result<()> {
         use anyhow::Context as _;
 
-        if team().is_none() {
+        if !code_identity() {
             anyhow::ensure!(app.is_none(), "This build has no configured signing team");
             return Ok(());
         }
         let daemon_rule =
             requirement("dev.senate.daemon").context("Invalid daemon signing requirement")?;
-        let daemon = hash_path(daemon, &daemon_rule)
-            .context("senated does not have the required code identity")?;
+        let daemon = hash_path(daemon, &daemon_rule).with_context(|| {
+            if SELF_BUILT {
+                format!(
+                    "senated does not have the required code identity. A self-built senated must be signed with its identifier: codesign --force --sign - --identifier dev.senate.daemon {}",
+                    daemon.display()
+                )
+            } else {
+                "senated does not have the required code identity".to_owned()
+            }
+        })?;
         let app = app
             .map(|path| -> anyhow::Result<_> {
                 let path = path
@@ -1316,8 +1448,13 @@ pub mod macos {
                     .context("locating the installed Senate app")?;
                 let app_rule =
                     requirement("dev.senate.app").context("Invalid app signing requirement")?;
-                let hash = hash_path(&path, &app_rule)
-                    .context("The installed Senate app does not have the required code identity")?;
+                let hash = hash_path(&path, &app_rule).with_context(|| {
+                    if SELF_BUILT {
+                        "The Senate app does not have the required code identity. A self-built Senate.app must be signed (ad hoc is enough) with the identifier dev.senate.app"
+                    } else {
+                        "The installed Senate app does not have the required code identity"
+                    }
+                })?;
                 Ok((path, hash))
             })
             .transpose()?;
@@ -1443,14 +1580,16 @@ pub mod macos {
     ) -> Result<Vec<u8>, CallFailure> {
         let name = CString::new(service).map_err(|_| CallFailure::Local)?;
         let mut requirement = requirement("dev.senate.daemon").ok_or(CallFailure::NoTeam)?;
-        if let Some(pin) = trusted_code(home) {
+        // A self-built daemon has no CDHash pin: its identifier is its identity.
+        let pin = if SELF_BUILT { None } else { trusted_code(home) };
+        if let Some(pin) = pin {
             requirement = CString::new(format!(
                 "{} and cdhash H\"{}\"",
                 requirement.to_str().map_err(|_| CallFailure::Local)?,
                 hex::encode(pin.daemon)
             ))
             .map_err(|_| CallFailure::Local)?;
-        } else if require_pin {
+        } else if require_pin && !SELF_BUILT {
             return Err(CallFailure::NoPin);
         }
         let mut size = 0;
@@ -1540,6 +1679,83 @@ pub mod macos {
         assert_eq!(accepted(dir.path()), Some(approved));
         Ok(())
     }
+
+    /// A self-built build knows code by its signing identifier alone, ad hoc
+    /// signatures included, and refuses Apple-anchored (official) code; an
+    /// official build keeps its team requirement and CDHash pins.
+    #[cfg(test)]
+    #[test]
+    fn self_built_identity_is_the_identifier_and_refuses_official_code() {
+        let terminal = Path::new("/System/Applications/Utilities/Terminal.app");
+        if SELF_BUILT {
+            let rule = requirement("com.apple.Terminal").expect("an identifier requirement");
+            assert!(
+                rule.to_str().unwrap().contains("!anchor apple generic"),
+                "{rule:?}"
+            );
+            assert_eq!(
+                hash_path(terminal, &rule),
+                None,
+                "Apple-anchored code is refused"
+            );
+            let (identifier, _) = signing_of(std::process::id());
+            if !identifier.is_empty() {
+                let exe = std::env::current_exe().unwrap();
+                let own = requirement(&identifier).unwrap();
+                assert!(
+                    hash_path(&exe, &own).is_some(),
+                    "ad hoc code with its identifier"
+                );
+                let app = requirement("dev.senate.app").unwrap();
+                assert_eq!(hash_path(&exe, &app), None, "another identifier is refused");
+            }
+            assert!(
+                pin_matches(Some([1; 20]), [2; 20]),
+                "a rebuilt binary is accepted"
+            );
+        } else {
+            assert!(!pin_matches(Some([1; 20]), [2; 20]));
+            assert!(pin_matches(Some([2; 20]), [2; 20]));
+            if team().is_none() {
+                assert!(requirement("dev.senate.app").is_none());
+            }
+        }
+        assert!(
+            !pin_matches(None, [2; 20]),
+            "code that fails its requirement never matches"
+        );
+    }
+
+    /// The self-built app check fails closed: a token it cannot place
+    /// outside every hosted session is not the app.
+    #[cfg(test)]
+    #[test]
+    fn self_built_app_check_fails_closed_on_an_unplaceable_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut audit = [0_u32; 8];
+        audit[1] = rustix::process::geteuid().as_raw();
+        audit[5] = std::process::id();
+        assert!(crate::mac_scope::hosted_peer(dir.path(), &audit));
+        assert!(!trusted_app(dir.path(), &audit));
+        assert!(!self_built_app(dir.path(), &audit));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn pin_doctor_reports_self_built_instead_of_missing_pins() {
+        use crate::doctor::Status;
+        let dir = tempfile::tempdir().unwrap();
+        let check = pin_doctor(dir.path(), Locale::En);
+        if SELF_BUILT {
+            assert_eq!(check.status, Status::Info, "{check:?}");
+            assert!(check.found.contains("Self-built"), "{check:?}");
+            let zh = pin_doctor(dir.path(), Locale::Zh);
+            assert!(zh.found.contains("self-built"), "{zh:?}");
+            assert!(app_copies_doctor(dir.path(), Locale::En).is_none());
+        } else {
+            assert_eq!(check.status, Status::Warn, "{check:?}");
+        }
+    }
 }
 
 /// Whether a bridge request may wait on local authorization.
@@ -1566,6 +1782,49 @@ mod tests {
     use super::*;
     use crate::ipc::Request;
     use senate_observe::{AdminRequest, LinePolicy};
+
+    /// Official and self-built builds refuse each other, and the person is
+    /// told so in both languages, whichever side is which.
+    #[test]
+    fn a_mixed_official_and_self_built_install_is_named() {
+        assert_eq!(mixed_build_notice(SELF_BUILT, Locale::En), None);
+        let en = mixed_build_notice(!SELF_BUILT, Locale::En).expect("a mismatch is refused");
+        assert!(
+            en.contains("official")
+                && en.contains("self-built")
+                && en.contains("refuse each other"),
+            "{en}"
+        );
+        let (ours, theirs) = if SELF_BUILT {
+            ("is self-built", "senated is official")
+        } else {
+            ("is official", "senated is self-built")
+        };
+        assert!(en.contains(ours) && en.contains(theirs), "{en}");
+        let zh = mixed_build_notice(!SELF_BUILT, Locale::Zh).unwrap();
+        assert!(zh.contains("官方") && zh.contains("self-built"), "{zh}");
+        assert!(daemon_identity_notice(Locale::En).contains("Do not mix"));
+        assert!(daemon_identity_notice(Locale::Zh).contains("不要混用"));
+    }
+
+    /// The daemon says which kind it is, and an older daemon that does not
+    /// say is official.
+    #[test]
+    fn the_daemon_reports_its_build_kind() {
+        let pong: crate::ipc::Pong = serde_json::from_value(serde_json::json!({
+            "protocol": 1, "pid": 1, "person": "alice", "locale": "en", "version": "0.1.0"
+        }))
+        .unwrap();
+        assert!(!pong.self_built);
+        let mut value = serde_json::to_value(&pong).unwrap();
+        assert!(value.get("self_built").is_none());
+        value["self_built"] = true.into();
+        assert!(
+            serde_json::from_value::<crate::ipc::Pong>(value)
+                .unwrap()
+                .self_built
+        );
+    }
 
     /// A grant is the person's own act on Touch ID, never an agent's or a
     /// remote one's, and the prompt names its trusted scope; revoking only
