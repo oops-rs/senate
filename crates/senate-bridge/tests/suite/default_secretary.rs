@@ -695,7 +695,7 @@ async fn an_agent_cannot_start_the_default_secretary() {
         std::fs::read_to_string(project.join(".guard")).ok()
     })
     .await;
-    assert!(out.contains("exit 1"), "{out}");
+    assert!(out.contains("exit 5"), "{out}");
     assert!(
         out.contains("inside the process tree of")
             && out.contains("Only the person starts the default secretary"),
@@ -706,7 +706,7 @@ async fn an_agent_cannot_start_the_default_secretary() {
     })
     .await;
     assert!(
-        schedule.contains("exit 1") && schedule.contains("inside the process tree of"),
+        schedule.contains("exit 5") && schedule.contains("inside the process tree of"),
         "{schedule}"
     );
     let observe = common::eventually("the hosted observe command came back", TIMEOUT, || {
@@ -714,7 +714,7 @@ async fn an_agent_cannot_start_the_default_secretary() {
     })
     .await;
     assert!(
-        observe.contains("exit 1")
+        observe.contains("exit 5")
             && observe.contains("inside the process tree of")
             && observe.contains("Manage Observe grants"),
         "{observe}"
@@ -917,7 +917,7 @@ async fn the_person_names_a_chair_and_an_agent_cannot_in_their_name() {
         std::fs::read_to_string(agent_dir.join(".guard")).ok()
     })
     .await;
-    assert!(out.contains("exit 1"), "{out}");
+    assert!(out.contains("exit 5"), "{out}");
     assert!(
         out.contains("inside the process tree of") && out.contains("senate senator chair"),
         "{out}"
@@ -1031,7 +1031,7 @@ async fn the_desk_names_and_unseats_with_its_own_tools() {
         std::fs::read_to_string(agent_dir.join(".guard")).ok()
     })
     .await;
-    assert!(out.contains("exit 1"), "{out}");
+    assert!(out.contains("exit 5"), "{out}");
     assert!(
         out.contains("inside the process tree of") && out.contains("speaker(action=\"alias\")"),
         "{out}"
@@ -1121,7 +1121,7 @@ async fn a_committee_is_archived_by_the_speaker_once_its_sessions_stop() {
     })
     .await;
     assert!(
-        out.contains("exit 1") && out.contains("the Speaker's own act"),
+        out.contains("exit 5") && out.contains("the Speaker's own act"),
         "{out}"
     );
     let still: Vec<CommitteeId> = call(&h, &Request::ArchivedCommittees).await;

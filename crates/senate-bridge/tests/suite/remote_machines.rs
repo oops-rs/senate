@@ -404,6 +404,10 @@ async fn terminal(client: &Harness, args: &[&str], attach: bool) {
         until(&mut output, b"got:remote keys \x1b[1;5:2A").await;
         input.write_all(b"\x1d").await.unwrap();
     } else {
+        // Watch opens in Chat view on the session's tile (no sidebar at 80
+        // columns); `t` shows its terminal.
+        until(&mut output, b"refund-v2::chair").await;
+        input.write_all(b"t").await.unwrap();
         until(&mut output, b"terminal fixture").await;
         input.write_all(b"q").await.unwrap();
     }

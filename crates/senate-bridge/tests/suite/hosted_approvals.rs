@@ -140,7 +140,8 @@ impl Terminal {
                 let mut viewer = senate_bridge::host::open_fixture_viewer(&self.socket, true)
                     .await
                     .unwrap();
-                if viewer.read_u8().await.unwrap() == 3 {
+                // ATTACHED_SHARED
+                if viewer.read_u8().await.unwrap() == 4 {
                     viewer.write_all(b"\x01\0\x18\0\x50").await.unwrap();
                     return viewer;
                 }
@@ -2063,22 +2064,25 @@ async fn watch_surfaces_the_daemons_refusal_without_deciding_the_focused_approva
         .env("SENATE_HOME", h.paths.home())
         .kill_on_drop(true);
     let (pty, pts) = pty_process::open().unwrap();
-    pty.resize(pty_process::Size::new(30, 120)).unwrap();
+    pty.resize(pty_process::Size::new(30, 160)).unwrap();
     let mut watch = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
-    super::hosted::wait_for_screen(&mut output, 30, 120, |screen| {
-        screen.contains("!") && screen.contains("[?]help")
+    // Watch opens on the committee's Brief, the session flagged `!`;
+    // `j` selects it and `a` opens its approval.
+    super::hosted::wait_for_screen(&mut output, 30, 160, |screen| {
+        screen.contains("refund-v2 · Brief") && screen.contains("! codex")
     })
     .await;
     input.write_all(b"ja").await.unwrap();
-    super::hosted::wait_for_screen(&mut output, 30, 120, |screen| {
+    super::hosted::wait_for_screen(&mut output, 30, 160, |screen| {
         screen.contains("cargo fmt") && screen.contains("1 allow once")
     })
     .await;
     input.write_all(b"d").await.unwrap();
     // This fixture runs the daemon inside the test process. Watch is
-    // its child, so the daemon must refuse the operator-only decision.
-    super::hosted::wait_for_screen(&mut output, 30, 120, |screen| {
+    // its child, so the daemon must refuse the operator-only decision. The
+    // notice starts right of the sidebar: 160 columns fit all of it.
+    super::hosted::wait_for_screen(&mut output, 30, 160, |screen| {
         screen.contains("process tree of the Senate daemon")
             && screen.contains("a person's decision")
     })
@@ -2343,7 +2347,7 @@ async fn session_approve_is_refused_inside_a_hosted_sessions_process_tree() {
         std::fs::read_to_string(project.join(".guard")).ok()
     })
     .await;
-    assert!(out.contains("exit 1"), "{out}");
+    assert!(out.contains("exit 5"), "{out}");
     assert!(
         out.contains(&format!(
             "inside the process tree of {}",

@@ -1218,7 +1218,8 @@ async fn a_person_looks_at_a_terminal_or_takes_it_over_from_their_own() {
     let (mut output, mut input, mut looking) =
         in_a_terminal(&h, &["terminal", "attach", "--read-only", &name]);
     painted(&mut output, &mut input, "by hand").await;
-    input.write_all(b"not typed\r").await.unwrap();
+    // No `t`: that key switches the view to Chat.
+    input.write_all(b"ignored keys\r").await.unwrap();
     eventually("the owner to have the keyboard back", WAIT, || {
         std::fs::read_to_string(host_dir(&h, &id).join("viewer.json"))
             .is_ok_and(|viewer| viewer.contains("\"attached\":false"))
@@ -1230,7 +1231,7 @@ async fn a_person_looks_at_a_terminal_or_takes_it_over_from_their_own() {
         .unwrap();
     let shown = wait_for(&h, Some("owner"), &id, "still mine\nstill mine").await;
     assert!(
-        !shown.lines.join("\n").contains("not typed"),
+        !shown.lines.join("\n").contains("ignored keys"),
         "{:?}",
         shown.lines
     );
