@@ -39,6 +39,7 @@ pub(super) struct ChairOrder {
     pub(super) profile: Option<SpawnProfile>,
     pub(super) alias: Option<SenatorName>,
     pub(super) prompt: Option<String>,
+    pub(super) model: HostedModel,
 }
 
 impl Shared {
@@ -133,7 +134,7 @@ impl Shared {
             chair: true,
             secretary: false,
             prompt: chair.prompt,
-            model: HostedModel::default(),
+            model: chair.model,
         };
         let spawned = self
             .on_spawn_attempt(selector, input, &attempt)

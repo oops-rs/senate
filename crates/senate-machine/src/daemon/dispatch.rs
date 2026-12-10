@@ -45,6 +45,7 @@ impl Shared {
                 profile,
                 alias,
                 prompt,
+                model,
             } => self.sessions_changed(wrap(
                 on_heap(|| self.on_desk_open_committee(
                     &session,
@@ -55,6 +56,7 @@ impl Shared {
                         profile,
                         alias,
                         prompt,
+                        model,
                     },
                 )).await,
             )),

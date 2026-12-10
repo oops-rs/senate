@@ -2330,6 +2330,7 @@ mod tests {
                 profile: None,
                 alias: None,
                 prompt: None,
+                model: Default::default(),
             },
             Request::SpeakerAlias {
                 session: person.clone(),

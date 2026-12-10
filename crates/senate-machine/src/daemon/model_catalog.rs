@@ -112,21 +112,37 @@ pub(super) fn resolve(request: &str, mut catalog: Vec<String>) -> Result<String,
     Ok(best.clone())
 }
 
+/// What [`resolve_agy`] launches: the model variant, the effort it runs
+/// at, and what was fitted to get there.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct AgyChoice {
+    pub(super) model: String,
+    pub(super) effort: Option<String>,
+    pub(super) warning: Option<String>,
+}
+
 /// agy lists one model per effort (`gemini-4-carbon-high`) and takes
 /// `--effort` only when it names the same variant as `--model`, or with a
 /// family (`gemini-4-carbon`). Any other pair it refuses, and an
 /// interactive agy then runs on its default model instead. So an effort
 /// is folded into the model here: the variant of the requested model's
-/// family with that effort, or an error naming the efforts it offers.
+/// family with that effort; failing that, the variant with the nearest
+/// effort the family offers ([`crate::host::nearest_effort`]); for a
+/// model with no effort variants, the model alone, the effort dropped.
+/// Each fallback names itself in `warning`.
 pub(super) fn resolve_agy(
     request: &str,
     effort: Option<&str>,
     catalog: Vec<String>,
-) -> Result<String, IpcError> {
+) -> Result<AgyChoice, IpcError> {
     let Some(effort) = effort else {
-        return resolve(request, catalog);
+        return Ok(AgyChoice {
+            model: resolve(request, catalog)?,
+            effort: None,
+            warning: None,
+        });
     };
-    let efforts = crate::ipc::HostedRuntime::Agy.efforts();
+    let efforts = crate::host::EFFORT_LEVELS;
     let offered = |family: &str| -> Vec<&str> {
         efforts
             .iter()
@@ -156,17 +172,29 @@ pub(super) fn resolve_agy(
     let family = family.as_str();
     let offered = offered(family);
     if offered.contains(&effort) {
-        Ok(format!("{family}-{effort}"))
-    } else if offered.is_empty() {
-        Err(IpcError::bad_request(format!(
-            "agy model {model:?} takes no effort; drop the effort {effort:?}"
-        )))
-    } else {
-        Err(IpcError::bad_request(format!(
-            "agy has no {family:?} model with effort {effort:?}; it offers: {}",
-            offered.join(", ")
-        )))
+        return Ok(AgyChoice {
+            model: format!("{family}-{effort}"),
+            effort: Some(effort.to_owned()),
+            warning: None,
+        });
     }
+    Ok(match crate::host::nearest_effort(effort, &offered) {
+        Some(applied) => AgyChoice {
+            model: format!("{family}-{applied}"),
+            effort: Some(applied.to_owned()),
+            warning: Some(format!(
+                "agy {family} has no effort {effort:?}; using {applied:?} (offers: {})",
+                offered.join(", ")
+            )),
+        },
+        None => AgyChoice {
+            warning: Some(format!(
+                "agy {model} takes no effort; dropped {effort:?}, it runs at its own default"
+            )),
+            model,
+            effort: None,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -189,47 +217,80 @@ mod tests {
                 catalog.iter().map(|s| s.to_string()).collect(),
             )
         };
+        let model = |name, effort| choose(name, effort).unwrap().model;
         // No effort: the model as resolved, unchanged.
         assert_eq!(
             choose("gemini-4-carbon-high", None).unwrap(),
-            "gemini-4-carbon-high"
+            AgyChoice {
+                model: "gemini-4-carbon-high".into(),
+                effort: None,
+                warning: None
+            }
         );
         // The effort the variant already names, or a family with an effort.
         assert_eq!(
             choose("gemini-4-carbon-high", Some("high")).unwrap(),
-            "gemini-4-carbon-high"
+            AgyChoice {
+                model: "gemini-4-carbon-high".into(),
+                effort: Some("high".into()),
+                warning: None
+            }
         );
-        assert_eq!(
-            choose("gemini-4-carbon", Some("low")).unwrap(),
-            "gemini-4-carbon-low"
-        );
+        assert_eq!(model("gemini-4-carbon", Some("low")), "gemini-4-carbon-low");
         // A short name with an effort names the family, not one variant.
-        assert_eq!(
-            choose("carbon", Some("high")).unwrap(),
-            "gemini-4-carbon-high"
-        );
-        assert_eq!(
-            choose("neon", Some("xhigh")).unwrap(),
-            "gemini-4-neon-xhigh"
-        );
+        assert_eq!(model("carbon", Some("high")), "gemini-4-carbon-high");
+        assert_eq!(model("neon", Some("xhigh")), "gemini-4-neon-xhigh");
         // An effort overriding a profile's variant picks the sibling.
         assert_eq!(
-            choose("gemini-4-carbon-high", Some("low")).unwrap(),
+            model("gemini-4-carbon-high", Some("low")),
             "gemini-4-carbon-low"
         );
-        // carbon-high with max: agy would quietly run gemini-4-neon-medium.
-        let missing = choose("gemini-4-carbon-high", Some("max"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            missing.contains("\"gemini-4-carbon\"") && missing.contains("low, high"),
-            "{missing}"
-        );
-        let none = choose("gemini-pro-orchestrator", Some("high"))
-            .unwrap_err()
-            .to_string();
-        assert!(none.contains("takes no effort"), "{none}");
         assert!(choose("gemini-4-argon", Some("high")).is_err());
+    }
+
+    #[test]
+    fn agy_effort_a_family_lacks_falls_back_to_the_nearest_with_a_warning() {
+        let catalog = [
+            "gemini-4-neon-medium",
+            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-high",
+            "gemini-pro-orchestrator",
+        ];
+        let choose = |name, effort| {
+            resolve_agy(
+                name,
+                effort,
+                catalog.iter().map(|s| s.to_string()).collect(),
+            )
+            .unwrap()
+        };
+        // carbon-high with max: agy would quietly run gemini-4-neon-medium
+        // if asked; Senate runs carbon's highest variant and says so.
+        let max = choose("gemini-4-carbon-high", Some("max"));
+        assert_eq!(max.model, "gemini-4-carbon-high");
+        assert_eq!(max.effort.as_deref(), Some("high"));
+        let warning = max.warning.unwrap();
+        assert!(
+            warning.contains("gemini-4-carbon")
+                && warning.contains("\"max\"")
+                && warning.contains("using \"high\"")
+                && warning.contains("low, high"),
+            "{warning}"
+        );
+        // Between two variants: the next one up, never less than asked.
+        let medium = choose("carbon", Some("medium"));
+        assert_eq!(medium.model, "gemini-4-carbon-high");
+        assert_eq!(medium.effort.as_deref(), Some("high"));
+        let high = choose("neon", Some("high"));
+        assert_eq!(high.model, "gemini-4-neon-xhigh");
+        // Below the lowest: the lowest.
+        assert_eq!(choose("neon", Some("low")).model, "gemini-4-neon-medium");
+        // A model with no effort variants runs as named, the effort dropped.
+        let none = choose("gemini-pro-orchestrator", Some("high"));
+        assert_eq!(none.model, "gemini-pro-orchestrator");
+        assert_eq!(none.effort, None);
+        assert!(none.warning.unwrap().contains("takes no effort"));
     }
 
     #[test]

@@ -1435,6 +1435,59 @@ pub async fn run(
     result
 }
 
+/// Every reasoning level a runtime may name, lowest first.
+pub const EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Codex's standard speed: the tier every model runs.
+pub const STANDARD_SPEED: &str = "default";
+
+/// The offered effort nearest `requested`: the lowest offered at or above
+/// it, else the highest offered (Orca's rule: never quietly think less
+/// than asked when more is on offer). `None` when nothing offered is a
+/// level, or `requested` is none.
+pub fn nearest_effort<'a>(requested: &str, offered: &[&'a str]) -> Option<&'a str> {
+    let rank = |level: &str| EFFORT_LEVELS.iter().position(|l| *l == level);
+    let wanted = rank(requested)?;
+    let mut ranked: Vec<(usize, &str)> = offered
+        .iter()
+        .filter_map(|level| Some((rank(level)?, *level)))
+        .collect();
+    ranked.sort();
+    ranked
+        .iter()
+        .find(|(r, _)| *r >= wanted)
+        .or(ranked.last())
+        .map(|(_, level)| *level)
+}
+
+/// `effort`, if `offered` has it; else the nearest offered, or none when
+/// nothing is offered, with a warning for the change.
+fn fit_effort(
+    who: &str,
+    effort: &str,
+    offered: &[&str],
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    if offered.contains(&effort) {
+        return Some(effort.to_owned());
+    }
+    match nearest_effort(effort, offered) {
+        Some(applied) => {
+            warnings.push(format!(
+                "{who} has no effort {effort:?}; using {applied:?} (offers: {})",
+                offered.join(", ")
+            ));
+            Some(applied.to_owned())
+        }
+        None => {
+            warnings.push(format!(
+                "{who} takes no effort; dropped {effort:?}, it runs at its own default"
+            ));
+            None
+        }
+    }
+}
+
 impl HostedRuntime {
     /// Reasoning efforts offered by the hosted CLI. Codex uses the
     /// intersection of its installed app-server's model/list catalog.
@@ -1503,6 +1556,91 @@ impl HostedModel {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// What a launch refuses outright: what [`Self::check`] refuses of an
+    /// ACP command, and an effort that is no reasoning level at all (a
+    /// typo, not a level some runtime lacks). A level the runtime does not
+    /// offer, or a speed it does not take, is fitted ([`Self::fit`]).
+    pub fn check_launch(&self, runtime: HostedRuntime) -> Result<(), String> {
+        Self {
+            effort: None,
+            speed: None,
+            ..self.clone()
+        }
+        .check(runtime)?;
+        match &self.effort {
+            Some(effort) if !EFFORT_LEVELS.contains(&effort.as_str()) => {
+                let offered = match runtime.efforts() {
+                    [] => EFFORT_LEVELS,
+                    offered => offered,
+                };
+                Err(format!(
+                    "unknown effort {effort:?}; {} takes: {}",
+                    crate::session::Runtime::from(runtime).as_str(),
+                    offered.join(", ")
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Fit the choice to what `runtime` takes, instead of refusing it: an
+    /// effort it does not offer becomes the nearest one it does
+    /// ([`nearest_effort`]), an effort for a runtime that takes none and a
+    /// speed for any runtime but Codex are dropped. One warning per change,
+    /// naming what was asked and what runs.
+    pub fn fit(&mut self, runtime: HostedRuntime) -> Vec<String> {
+        let name = crate::session::Runtime::from(runtime).as_str();
+        let mut warnings = Vec::new();
+        if let Some(effort) = self.effort.take() {
+            self.effort = fit_effort(name, &effort, runtime.efforts(), &mut warnings);
+        }
+        if runtime != HostedRuntime::Codex
+            && let Some(speed) = self.speed.take()
+        {
+            warnings.push(format!(
+                "{name} takes no speed; dropped {speed:?} (only codex has speeds)"
+            ));
+        }
+        warnings
+    }
+
+    /// Fit a Codex choice to what its model lists in Codex's `model/list`
+    /// catalog; a list the catalog leaves out is taken as unknown, and the
+    /// choice passes for Codex to judge. A speed the model does not list
+    /// runs at standard speed (`default`), as Codex's own clients fall back.
+    pub fn fit_codex(
+        &mut self,
+        model: &str,
+        efforts: Option<&[String]>,
+        tiers: Option<&[String]>,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let (Some(effort), Some(offered)) = (&self.effort, efforts) {
+            let offered: Vec<&str> = offered.iter().map(String::as_str).collect();
+            self.effort = fit_effort(&format!("codex {model}"), effort, &offered, &mut warnings);
+        }
+        if let (Some(speed), Some(tiers)) = (&self.speed, tiers)
+            && speed != STANDARD_SPEED
+        {
+            let wire = crate::delivery::codex::AppServer::service_tier(self).unwrap_or(speed);
+            if !tiers.iter().any(|tier| tier == wire || tier == speed) {
+                let offered = std::iter::once(STANDARD_SPEED)
+                    .chain(tiers.iter().map(|tier| match tier.as_str() {
+                        "priority" => "fast",
+                        other => other,
+                    }))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                warnings.push(format!(
+                    "codex {model} has no speed {speed:?}; running at standard speed \
+                     ({STANDARD_SPEED:?}; offers: {offered})"
+                ));
+                self.speed = Some(STANDARD_SPEED.into());
+            }
+        }
+        warnings
     }
 
     /// `self`, with what `other` sets in its place.
@@ -2975,6 +3113,135 @@ mod tests {
         choice(Some("opus"), None)
             .check(HostedRuntime::Claude)
             .unwrap();
+    }
+
+    #[test]
+    fn nearest_effort_prefers_the_next_level_up_then_the_highest() {
+        let claude = HostedRuntime::Claude.efforts();
+        let codex = HostedRuntime::Codex.efforts();
+        assert_eq!(nearest_effort("high", claude), Some("high"));
+        // Below the lowest offered: the lowest.
+        assert_eq!(nearest_effort("minimal", claude), Some("low"));
+        assert_eq!(nearest_effort("none", codex), Some("low"));
+        // Above the highest offered: the highest.
+        assert_eq!(nearest_effort("max", codex), Some("xhigh"));
+        // Between two: the one above, never less thought than asked.
+        assert_eq!(nearest_effort("medium", &["low", "high"]), Some("high"));
+        assert_eq!(nearest_effort("high", &[]), None);
+        assert_eq!(nearest_effort("bogus", claude), None);
+    }
+
+    #[test]
+    fn a_launch_fits_effort_and_speed_to_the_runtime_with_warnings() {
+        let full = |effort: &str, speed: &str| {
+            HostedModel::new(Some("m".into()), Some(effort.into()), Some(speed.into()))
+        };
+        // Claude: its own effort stays, a speed is dropped, not refused.
+        let mut claude = full("high", "fast");
+        let warnings = claude.fit(HostedRuntime::Claude);
+        assert_eq!(claude.effort.as_deref(), Some("high"));
+        assert_eq!(claude.speed, None);
+        assert_eq!(
+            warnings,
+            ["claude takes no speed; dropped \"fast\" (only codex has speeds)"]
+        );
+        // agy: the same for a speed; minimal clamps up to low.
+        let mut agy = full("minimal", "ultrafast");
+        let warnings = agy.fit(HostedRuntime::Agy);
+        assert_eq!(agy.effort.as_deref(), Some("low"));
+        assert_eq!(agy.speed, None);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("\"minimal\"") && warnings[0].contains("using \"low\""),
+            "{warnings:?}"
+        );
+        // Codex: max clamps to its ceiling, xhigh; its speed stays.
+        let mut codex = full("max", "fast");
+        let warnings = codex.fit(HostedRuntime::Codex);
+        assert_eq!(codex.effort.as_deref(), Some("xhigh"));
+        assert_eq!(codex.speed.as_deref(), Some("fast"));
+        assert_eq!(
+            warnings,
+            ["codex has no effort \"max\"; using \"xhigh\" (offers: low, medium, high, xhigh)"]
+        );
+        // ACP sets its own effort: dropped.
+        let mut acp = HostedModel::new(None, Some("high".into()), None);
+        let warnings = acp.fit(HostedRuntime::Acp);
+        assert_eq!(acp.effort, None);
+        assert!(
+            warnings[0].starts_with("acp takes no effort"),
+            "{warnings:?}"
+        );
+        // What each runtime takes as asked is left alone, without a word.
+        let mut fine = full("xhigh", "flex");
+        assert!(fine.fit(HostedRuntime::Codex).is_empty());
+        assert_eq!(fine, full("xhigh", "flex"));
+    }
+
+    #[test]
+    fn a_launch_refuses_only_what_is_no_effort_at_all() {
+        // A level some runtime lacks, or a speed, is fitted later.
+        for runtime in [
+            HostedRuntime::Claude,
+            HostedRuntime::Codex,
+            HostedRuntime::Agy,
+        ] {
+            for effort in EFFORT_LEVELS {
+                choice(None, Some(effort)).check_launch(runtime).unwrap();
+            }
+            HostedModel::new(None, None, Some("fast".into()))
+                .check_launch(runtime)
+                .unwrap();
+        }
+        HostedModel::new(None, Some("high".into()), None)
+            .check_launch(HostedRuntime::Acp)
+            .unwrap();
+        // A typo is refused, naming what the runtime takes.
+        let error = choice(None, Some("extreme"))
+            .check_launch(HostedRuntime::Codex)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "unknown effort \"extreme\"; codex takes: low, medium, high, xhigh"
+        );
+        // An ACP launch's own rules still hold.
+        let mut acp_on_claude = choice(None, None);
+        acp_on_claude.acp.agent = Some("gemini".into());
+        assert!(acp_on_claude.check_launch(HostedRuntime::Claude).is_err());
+    }
+
+    #[test]
+    fn a_codex_launch_fits_its_models_catalog() {
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let efforts = list(&["low", "medium", "high"]);
+        let tiers = list(&["priority"]);
+        let fit = |effort: &str, speed: &str| {
+            let mut choice = HostedModel::new(None, Some(effort.into()), Some(speed.into()));
+            let warnings = choice.fit_codex("gpt-6-sol", Some(&efforts), Some(&tiers));
+            (choice, warnings)
+        };
+        // Listed: as asked. `fast` is the catalog's `priority`.
+        let (choice, warnings) = fit("high", "fast");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            (choice.effort.as_deref(), choice.speed.as_deref()),
+            (Some("high"), Some("fast"))
+        );
+        assert!(fit("medium", "default").1.is_empty());
+        // Unlisted: the model's nearest effort, and standard speed.
+        let (choice, warnings) = fit("xhigh", "ultrafast");
+        assert_eq!(choice.effort.as_deref(), Some("high"));
+        assert_eq!(choice.speed.as_deref(), Some(STANDARD_SPEED));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[1].contains("no speed \"ultrafast\"")
+                && warnings[1].contains("offers: default, fast"),
+            "{warnings:?}"
+        );
+        // A list the catalog leaves out is Codex's to judge.
+        let mut unknown = HostedModel::new(None, Some("xhigh".into()), Some("warp".into()));
+        assert!(unknown.fit_codex("gpt-6-sol", None, None).is_empty());
+        assert_eq!(unknown.speed.as_deref(), Some("warp"));
     }
 
     #[test]

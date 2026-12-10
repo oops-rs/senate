@@ -555,6 +555,18 @@ pub struct SpawnReply {
     pub resolved_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_warning: Option<String>,
+    /// The effort that runs, when it is not the one asked: the nearest the
+    /// runtime or model offers ([`crate::host::nearest_effort`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_effort: Option<String>,
+    /// The speed that runs, when it is not the one asked (Codex's standard
+    /// `default` for a tier its model does not list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_speed: Option<String>,
+    /// What was fitted rather than refused, one line each: an effort the
+    /// runtime lacks, a speed it does not take. The session runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub senator: SenatorName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -1858,6 +1870,9 @@ pub enum Request {
         alias: Option<SenatorName>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
+        /// The chair's model, effort and speed; over the profile's.
+        #[serde(flatten)]
+        model: HostedModel,
     },
     /// Archive or unarchive a committee (`senate committees archive`): the
     /// Speaker in person; refused from inside a coding session's process

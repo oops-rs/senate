@@ -334,36 +334,7 @@ impl Shared {
                 .ok_or_else(|| IpcError::bad_request("specify a runtime or launch profile"));
         };
         let profiles = self.launch_profiles()?;
-        let profile = profiles.get(&name).ok_or_else(|| {
-            IpcError::bad_request(format!(
-                "unknown launch profile {name:?}; see senate profiles"
-            ))
-        })?;
-        if let Some(runtime) = [runtime, asserted_runtime]
-            .into_iter()
-            .flatten()
-            .find(|runtime| *runtime != profile.runtime)
-        {
-            return Err(IpcError::bad_request(format!(
-                "runtime {} conflicts with launch profile {name:?}, which uses {}",
-                Runtime::from(runtime).as_str(),
-                Runtime::from(profile.runtime).as_str()
-            )));
-        }
-        let alias = match alias {
-            Some(alias) => alias,
-            None => name.parse().map_err(|error| {
-                IpcError::bad_request(format!(
-                    "launch profile {name:?} cannot be used as a default alias: {error}; supply an alias"
-                ))
-            })?,
-        };
-        let model = HostedModel::new(model.model, model.effort, model.speed).with_acp(model.acp);
-        Ok((
-            profile.runtime,
-            Some(alias),
-            profile.model.overridden_by(&model),
-        ))
+        settings_from_profile(&profiles, name, asserted_runtime, runtime, alias, model)
     }
 
     pub(super) async fn on_hosted_spawn(
@@ -393,9 +364,10 @@ impl Shared {
             prompt,
             model,
         } = order;
-        // Nothing starts for an effort the runtime would not take.
+        // Nothing starts for an effort that is no level at all; a level or
+        // speed the runtime lacks is fitted at launch, with a warning.
         let model = HostedModel::new(model.model, model.effort, model.speed).with_acp(model.acp);
-        model.check(runtime).map_err(IpcError::bad_request)?;
+        model.check_launch(runtime).map_err(IpcError::bad_request)?;
         let prompt = prompt.filter(|p| !p.trim().is_empty());
         let duty = duty
             .map(|d| senate_core::duty::normalize(&d))
@@ -629,7 +601,7 @@ impl Shared {
         target
             .model
             .overridden_by(&model)
-            .check(target.runtime)
+            .check_launch(target.runtime)
             .map_err(IpcError::bad_request)?;
         auth.check_target(&target.committee, false)?;
         self.check_restore_seat(&target.committee, &target.session.agent)
@@ -1061,9 +1033,88 @@ impl Shared {
     }
 }
 
+/// A launch from profile `name`: its runtime (which `runtime` and the
+/// profile selection's `asserted_runtime` may only repeat), an alias from
+/// its name, and its model, effort and speed under what `model` sets.
+fn settings_from_profile(
+    profiles: &BTreeMap<String, crate::config::LaunchProfile>,
+    name: String,
+    asserted_runtime: Option<HostedRuntime>,
+    runtime: Option<HostedRuntime>,
+    alias: Option<SenatorName>,
+    model: HostedModel,
+) -> Result<(HostedRuntime, Option<SenatorName>, HostedModel), IpcError> {
+    let profile = profiles.get(&name).ok_or_else(|| {
+        IpcError::bad_request(format!(
+            "unknown launch profile {name:?}; see senate profiles"
+        ))
+    })?;
+    if let Some(runtime) = [runtime, asserted_runtime]
+        .into_iter()
+        .flatten()
+        .find(|runtime| *runtime != profile.runtime)
+    {
+        return Err(IpcError::bad_request(format!(
+            "runtime {} conflicts with launch profile {name:?}, which uses {}",
+            Runtime::from(runtime).as_str(),
+            Runtime::from(profile.runtime).as_str()
+        )));
+    }
+    let alias = match alias {
+        Some(alias) => alias,
+        None => name.parse().map_err(|error| {
+            IpcError::bad_request(format!(
+                "launch profile {name:?} cannot be used as a default alias: {error}; supply an alias"
+            ))
+        })?,
+    };
+    let model = HostedModel::new(model.model, model.effort, model.speed).with_acp(model.acp);
+    Ok((
+        profile.runtime,
+        Some(alias),
+        profile.model.overridden_by(&model),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_is_the_base_and_explicit_settings_override_it() {
+        let config: crate::config::BridgeConfig = toml::from_str(
+            "person = \"alice\"\n[local]\n[profiles.review]\nruntime = \"codex\"\n\
+             model = \"astra\"\neffort = \"high\"\nspeed = \"fast\"\nnote = \"Review\"\n",
+        )
+        .unwrap();
+        let settings = |runtime, model| {
+            settings_from_profile(
+                &config.profiles,
+                "review".into(),
+                None,
+                runtime,
+                None,
+                model,
+            )
+        };
+        // The profile alone.
+        let (runtime, alias, model) = settings(None, HostedModel::default()).unwrap();
+        assert_eq!(runtime, HostedRuntime::Codex);
+        assert_eq!(alias.unwrap().as_str(), "review");
+        assert_eq!(model.label(), "astra/high (fast)");
+        // An effort beside it overrides the profile's, and only that.
+        let (_, _, model) =
+            settings(None, HostedModel::new(None, Some("xhigh".into()), None)).unwrap();
+        assert_eq!(model.label(), "astra/xhigh (fast)");
+        let (_, _, model) = settings(
+            Some(HostedRuntime::Codex),
+            HostedModel::new(Some("sol".into()), None, Some(" ".into())),
+        )
+        .unwrap();
+        assert_eq!(model.label(), "sol/high (fast)");
+        // The runtime is still the profile's.
+        assert!(settings(Some(HostedRuntime::Claude), HostedModel::default()).is_err());
+    }
 
     fn authority(a2a_allowed: Option<&[&str]>, locale: Locale) -> HostAuthority {
         let a2a = a2a_allowed.is_some();
