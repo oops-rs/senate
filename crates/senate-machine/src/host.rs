@@ -1223,11 +1223,21 @@ pub async fn run(
         .as_ref()
         .map(|grant| (grant.ws_url.as_str(), grant.token.as_str()));
 
+    let launch = LaunchContext {
+        runtime,
+        cwd,
+        session,
+        id,
+        dir: &dir,
+        codex_override,
+        scheme,
+    };
+
     #[cfg(unix)]
     let (mut child, mut pty_read, pty_write, pid_raw) = {
         let (pty, pts) = pty_process::open()?;
         pty.resize(Size::new(rows, cols))?;
-        let child = runtime_command(runtime, cwd, session, id, &dir, codex_override, scheme)?
+        let child = runtime_command(&launch)?
             .spawn(pts)
             .context("start coding TUI on its PTY")?;
         let pid_raw = child.id().context("the coding TUI has no process ID")?;
@@ -1251,16 +1261,7 @@ pub async fn run(
             }
             _ => session.program.to_path_buf(),
         };
-        let cmd = configure_runtime_command(
-            conpty::Command::new(&program),
-            runtime,
-            cwd,
-            session,
-            id,
-            &dir,
-            codex_override,
-            scheme,
-        )?;
+        let cmd = configure_runtime_command(conpty::Command::new(&program), &launch)?;
         let job_name = crate::win_scope::host_job_name(paths.home(), &id.to_string());
         let (pty_read, pty_write, child) = conpty::spawn(&cmd, rows, cols, Some(&job_name))
             .context("start coding TUI on its ConPTY")?;
@@ -1763,17 +1764,26 @@ impl HostCommand for conpty::Command {
 
 const CODEX_WS_TOKEN_ENV: &str = "SENATE_CODEX_WS_TOKEN";
 
-#[allow(clippy::too_many_arguments)]
-fn configure_runtime_command<C: HostCommand>(
-    cmd: C,
+struct LaunchContext<'a> {
     runtime: HostedRuntime,
-    cwd: &Path,
-    session: &SessionCommand<'_>,
-    id: &EventId,
-    dir: &Path,
-    codex_override: Option<(&str, &str)>,
+    cwd: &'a Path,
+    session: &'a SessionCommand<'a>,
+    id: &'a EventId,
+    dir: &'a Path,
+    codex_override: Option<(&'a str, &'a str)>,
     scheme: Scheme,
-) -> anyhow::Result<C> {
+}
+
+fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) -> anyhow::Result<C> {
+    let LaunchContext {
+        runtime,
+        cwd,
+        session,
+        id,
+        dir,
+        codex_override,
+        scheme,
+    } = *ctx;
     let command = match runtime {
         HostedRuntime::Codex => {
             let (remote, token) = match codex_override {
@@ -1938,25 +1948,8 @@ fn ensure_utf8_locale<C: HostCommand>(mut command: C) -> C {
 }
 
 #[cfg(unix)]
-fn runtime_command(
-    runtime: HostedRuntime,
-    cwd: &Path,
-    session: &SessionCommand<'_>,
-    id: &EventId,
-    dir: &Path,
-    codex_override: Option<(&str, &str)>,
-    scheme: Scheme,
-) -> anyhow::Result<pty_process::Command> {
-    let command = configure_runtime_command(
-        pty_process::Command::new(session.program),
-        runtime,
-        cwd,
-        session,
-        id,
-        dir,
-        codex_override,
-        scheme,
-    )?;
+fn runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<pty_process::Command> {
+    let command = configure_runtime_command(pty_process::Command::new(ctx.session.program), ctx)?;
     Ok(command.kill_on_drop(true))
 }
 
@@ -3724,13 +3717,15 @@ mod relay_tests {
         // Unix PTY path (socket remote, no bearer token override)
         let unix_cmd = configure_runtime_command(
             RecordedCommand::default(),
-            HostedRuntime::Codex,
-            &dir,
-            &session,
-            &id,
-            temp.path(),
-            None,
-            Scheme::Dark,
+            &LaunchContext {
+                runtime: HostedRuntime::Codex,
+                cwd: &dir,
+                session: &session,
+                id: &id,
+                dir: temp.path(),
+                codex_override: None,
+                scheme: Scheme::Dark,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -3756,13 +3751,15 @@ mod relay_tests {
         let win_raw = Path::new(r"\\?\C:\Users\alice\.senate");
         let win_cmd = configure_runtime_command(
             RecordedCommand::default(),
-            HostedRuntime::Codex,
-            win_raw,
-            &session,
-            &id,
-            temp.path(),
-            Some(("ws://127.0.0.1:45700", "ws-secret")),
-            Scheme::Light,
+            &LaunchContext {
+                runtime: HostedRuntime::Codex,
+                cwd: win_raw,
+                session: &session,
+                id: &id,
+                dir: temp.path(),
+                codex_override: Some(("ws://127.0.0.1:45700", "ws-secret")),
+                scheme: Scheme::Light,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -3815,15 +3812,18 @@ mod relay_tests {
             prompt_quiet: Duration::from_secs(1),
             test_owner: None,
         };
+        let id = EventId::new();
         let cmd = configure_runtime_command(
             RecordedCommand::default(),
-            HostedRuntime::Codex,
-            &link,
-            &session,
-            &EventId::new(),
-            temp.path(),
-            None,
-            Scheme::Dark,
+            &LaunchContext {
+                runtime: HostedRuntime::Codex,
+                cwd: &link,
+                session: &session,
+                id: &id,
+                dir: temp.path(),
+                codex_override: None,
+                scheme: Scheme::Dark,
+            },
         )
         .unwrap();
         let cd_pos = cmd.args.iter().position(|a| a == "--cd").unwrap();
