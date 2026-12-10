@@ -372,6 +372,27 @@
   function render(row) {
     const r = el("div", "row k-" + row.kind);
     r.dataset.id = key(row);
+    const senderTone = (name) => {
+      const s = String(name || "").trim().toLowerCase();
+      let h = 2166136261;
+      for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+      return String((h >>> 0) % 8);
+    };
+    const senderInitial = (name) => {
+      const s = String(name || "").trim();
+      if (!s) return "?";
+      const ch = Array.from(s)[0] || "?";
+      return /[a-z]/.test(ch) ? ch.toUpperCase() : ch;
+    };
+    const senderBadge = (name) => {
+      const tone = senderTone(name);
+      const wrap = el("span", "sender");
+      wrap.dataset.tone = tone;
+      wrap.appendChild(el("span", "avatar", senderInitial(name)));
+      wrap.appendChild(el("span", "by", name));
+      return wrap;
+    };
+
     switch (row.kind) {
       case "user": {
         const bubble = el("div", "typed");
@@ -395,15 +416,17 @@
         r.appendChild(body(row.md));
         break;
       case "event": {
-        // A thread's event: others' under who said it, yours in a bubble.
+        // A thread's event: others' under a distinct sender line, yours in a bubble.
         if (row.mine) r.classList.add("mine");
         const head = el("div", "event-head");
-        if (!row.mine) head.appendChild(el("span", "by", row.by));
-        head.appendChild(el("span", "meta", row.kindLabel + " · " + row.when));
+        const headRow = el("div", "event-head-row");
+        if (!row.mine) headRow.appendChild(senderBadge(row.by));
+        headRow.appendChild(el("span", "meta", row.kindLabel + " · " + row.when));
         if (row.executionAuthBadge) {
           const cls = row.executionAuthMode === "direct" ? "auth-badge direct" : "auth-badge proxy";
-          head.appendChild(el("span", cls, row.executionAuthBadge));
+          headRow.appendChild(el("span", cls, row.executionAuthBadge));
         }
+        head.appendChild(headRow);
         // Words the Speaker's office carried: how they came, under who.
         if (row.via) head.appendChild(el("div", "via", row.via));
         const content = el("div", "event-body");
@@ -412,20 +435,20 @@
         break;
       }
       case "status": {
-        // A task status: who, what it is doing now, when; its checklist
-        // and links under it, when it gives them.
+        // A task status: sender on its own header line, activity below.
         const s = row.status;
-        const line = el("div", "status-line");
-        line.appendChild(el("span", "by", row.by));
-        line.appendChild(el("span", "what", s.line));
-        line.appendChild(el("span", "meta", row.when));
+        const head = el("div", "status-head");
+        head.appendChild(senderBadge(row.by));
+        head.appendChild(el("span", "meta", row.when));
         r.classList.add("st-" + s.state);
-        r.appendChild(line);
+        r.appendChild(head);
+        const bodyWrap = el("div", "status-body");
+        bodyWrap.appendChild(el("div", "what", s.line));
         // Why, in full (an escalation's reason): Markdown, as a message.
         if (row.md) {
           const why = el("div", "status-reason");
           why.appendChild(body(row.md));
-          r.appendChild(why);
+          bodyWrap.appendChild(why);
         }
         if (s.steps.length) {
           const list = el("ul", "status-steps");
@@ -435,7 +458,7 @@
             li.appendChild(el("span", "", st.label));
             list.appendChild(li);
           }
-          r.appendChild(list);
+          bodyWrap.appendChild(list);
         }
         if (s.links.length) {
           const links = el("div", "status-links");
@@ -444,22 +467,23 @@
             a.setAttribute("href", l.url);
             links.appendChild(a);
           }
-          r.appendChild(links);
+          bodyWrap.appendChild(links);
         }
         if (s.phase || s.awaitingAcceptance || s.nextOwner) {
           const metaRow = el("div", "status-meta");
           if (s.awaitingAcceptance) metaRow.appendChild(el("span", "status-pill acceptance", "pending acceptance"));
           if (s.phase) metaRow.appendChild(el("span", "status-pill phase", s.phase));
           if (s.nextOwner) metaRow.appendChild(el("span", "status-owner", "next: " + s.nextOwner));
-          r.appendChild(metaRow);
+          bodyWrap.appendChild(metaRow);
         }
         if (s.artifacts && s.artifacts.length) {
           const arts = el("div", "status-artifacts");
           for (const a of s.artifacts) {
             arts.appendChild(el("span", "status-artifact", a.label + ": " + a.value));
           }
-          r.appendChild(arts);
+          bodyWrap.appendChild(arts);
         }
+        r.appendChild(bodyWrap);
         break;
       }
       case "group": {

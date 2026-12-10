@@ -454,8 +454,9 @@ extension ConversationPageTests {
                 links: [{ label: "PR", url: "https://example.test/pr/1" }] } } ] });
             return true
             """)
-        let line = await page.evaluate("return document.querySelector('.k-status .status-line').textContent") as? String ?? ""
-        #expect(line.contains("announceseats") && line.contains("working on it — Cover the uplink reconnect cycle"))
+        let head = await page.evaluate("return document.querySelector('.k-status .status-head').textContent") as? String ?? ""
+        let what = await page.evaluate("return document.querySelector('.k-status .status-body .what').textContent") as? String ?? ""
+        #expect(head.contains("announceseats") && what.contains("working on it — Cover the uplink reconnect cycle"))
         let done = await page.evaluate("return document.querySelectorAll('.k-status .status-steps li.done').length") as? Int
         #expect(done == 1)
         let link = await page.evaluate("return document.querySelector('.k-status .status-links a').getAttribute('href')") as? String
@@ -654,7 +655,7 @@ extension ConversationPageTests {
         _ = await page.evaluate("await window.senate.renderAll(); return true")
         let via = await page.evaluate("return document.querySelector('.k-event .event-head .via').textContent") as? String ?? ""
         #expect(via.contains("forwarded from commons #109"), "\(via)")
-        let what = await page.evaluate("return document.querySelector('.k-status .status-line .what').textContent") as? String ?? ""
+        let what = await page.evaluate("return document.querySelector('.k-status .status-body .what').textContent") as? String ?? ""
         #expect(what == "waiting on wendell", "the chip stays one line: \(what)")
         let report = await page.evaluate("""
             const r = document.querySelector('.k-status .status-reason');

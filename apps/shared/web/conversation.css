@@ -105,13 +105,41 @@ main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; }
   white-space: pre-wrap; pointer-events: none; -webkit-user-select: none; user-select: none; }
 /* Table cells wrap at words, whatever the style. */
 .md th, .md td { overflow-wrap: normal; word-break: normal; }
-/* A thread's events: others' under who said it, yours in a bubble. */
+/* A thread's events: others' under a distinct sender line, yours in a bubble. */
+.sender { display: inline-flex; align-items: center; gap: 7px; margin-right: 8px; --tone: var(--accent); }
+.sender[data-tone="0"] { --tone: #3b82f6; }
+.sender[data-tone="1"] { --tone: #8b5cf6; }
+.sender[data-tone="2"] { --tone: #14b8a6; }
+.sender[data-tone="3"] { --tone: #f59e0b; }
+.sender[data-tone="4"] { --tone: #ec4899; }
+.sender[data-tone="5"] { --tone: #10b981; }
+.sender[data-tone="6"] { --tone: #6366f1; }
+.sender[data-tone="7"] { --tone: #f97316; }
+@media (prefers-color-scheme: dark) {
+  .sender[data-tone="0"] { --tone: #60a5fa; }
+  .sender[data-tone="1"] { --tone: #a78bfa; }
+  .sender[data-tone="2"] { --tone: #2dd4bf; }
+  .sender[data-tone="3"] { --tone: #fbbf24; }
+  .sender[data-tone="4"] { --tone: #f472b6; }
+  .sender[data-tone="5"] { --tone: #34d399; }
+  .sender[data-tone="6"] { --tone: #818cf8; }
+  .sender[data-tone="7"] { --tone: #fb923c; }
+}
+.sender .avatar { width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  font: 600 11px/1 -apple-system, sans-serif; color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 18%, transparent);
+  border: 0.5px solid color-mix(in srgb, var(--tone) 34%, transparent);
+  flex: none; -webkit-user-select: none; user-select: none; }
+.sender .by { color: var(--tone); font-weight: 600; font-size: 13px; }
 .k-event .event-head { font: 12px -apple-system, sans-serif; color: var(--dim); margin-bottom: 4px; }
-/* A task status: one quiet activity line, its checklist and links under it. */
+.k-event .event-head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 0; }
+.k-event:not(.mine) .event-body { padding-left: 27px; }
+.k-event:not(.mine) .event-head .via { padding-left: 27px; }
+/* A task status: sender on its own header line, activity cleanly below. */
 .k-status { font: 12.5px -apple-system, sans-serif; color: var(--dim); }
-.k-status .status-line { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-.k-status .by { color: var(--fg); font-weight: 600; }
-.k-status .what { color: var(--fg); }
+.k-status .status-head { display: flex; align-items: center; gap: 2px; margin-bottom: 3px; font-size: 12px; }
+.k-status .status-body { padding-left: 27px; }
+.k-status .what { color: var(--fg); line-height: 1.5; }
 .k-status.st-suspended .what { color: var(--attention); }
 .k-status .status-reason { color: var(--fg); margin: 4px 0 0 0; border-left: 2px solid var(--attention); padding-left: 10px; }
 .k-event .event-head .via { font-size: 11.5px; margin-top: 2px; }
@@ -131,7 +159,6 @@ main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; }
 .k-status .status-owner { color: var(--dim); }
 .k-status .status-artifacts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .k-status .status-artifact { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--container); color: var(--dim); }
-.k-event .event-head .by { color: var(--fg); font-weight: 600; font-size: 13px; margin-right: 8px; }
 .k-event.mine { display: flex; flex-direction: column; align-items: flex-end; }
 .k-event.mine .event-body { background: var(--container); border-radius: 18px; padding: 10px 16px; margin-left: 96px; max-width: calc(100% - 96px); box-sizing: border-box; }
 .k-event.mine .event-head { margin: 4px 8px 0 0; }
