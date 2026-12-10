@@ -565,9 +565,13 @@ struct SessionMark: View {
             RuntimeMark(runtime: runtime, tint: onAccent ? .white : status.tint, side: glyph)
                 .opacity(isWorking && !symbol ? 0 : 1)
                 .symbolEffect(.pulse, isActive: isWorking && symbol && !reduceMotion)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: status)
             if isWorking && !symbol {
+                // Keep the NSViewRepresentable out of SwiftUI's animation
+                // transaction; otherwise NSToolbarItem / NSHostingView animates
+                // its initial frame from (0, 0) into place (left-to-right slide).
                 WorkingRuntimeMark(runtime: runtime, side: glyph)
-                    .transition(.opacity)
+                    .transaction { $0.animation = nil }
             }
         }
         .opacity(status == .stopped ? 0.4 : status == .paused ? 0.6 : 1)
@@ -576,8 +580,8 @@ struct SessionMark: View {
             badge(onAccent: onAccent)
                 .offset(x: 2, y: -1)
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: status)
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.32), value: status)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(RuntimeMark.label(runtime)), \(status.label)")
     }
