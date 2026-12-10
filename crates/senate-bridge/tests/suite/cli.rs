@@ -186,6 +186,94 @@ fn hooks_exit_zero_and_skip_git_without_a_daemon() {
 }
 
 #[tokio::test]
+async fn codex_hooks_exit_quietly_when_the_daemon_refuses_session_authority() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = senate_bridge::Paths::new(dir.path());
+    let listener = tokio::net::UnixListener::bind(paths.socket()).unwrap();
+    for (sub, event, op) in [
+        ("session-start", "SessionStart", "session_hook"),
+        ("user-prompt-submit", "UserPromptSubmit", "session_hook"),
+        ("stop", "Stop", "waiting"),
+        ("session-end", "SessionEnd", "session_end"),
+    ] {
+        let mut cmd = bridge(dir.path(), paths.home());
+        cmd.args(["hook", sub, "--runtime", "codex"]);
+        let input = hook_input("codex-thread", dir.path(), event);
+        let child = tokio::task::spawn_blocking(move || run_with_stdin(cmd, &input));
+        let (socket, _) = tokio::time::timeout(WAIT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut socket = tokio::io::BufReader::new(socket);
+        let mut line = String::new();
+        tokio::time::timeout(WAIT, socket.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["op"], op);
+        socket
+            .write_all(b"{\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"This window lost its Senate connection.\"}}\n")
+            .await
+            .unwrap();
+        let output = child.await.unwrap();
+        assert!(
+            output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
+            "{sub}: {output:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_session_end_exits_when_hook_preparation_stalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = senate_bridge::Paths::new(dir.path());
+    let listener = tokio::net::UnixListener::bind(paths.socket()).unwrap();
+    let senate = dir.path().join(".senate");
+    std::fs::create_dir(&senate).unwrap();
+    // git fact preparation reads this file using Tokio's blocking pool.
+    // A pipe with no writer holds that read past the CLI timeout.
+    assert!(
+        Command::new("mkfifo")
+            .arg(senate.join("committee"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut cmd = tokio::process::Command::from(bridge(dir.path(), paths.home()));
+    let mut child = cmd
+        .args(["hook", "session-end", "--runtime", "codex"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    {
+        use tokio::io::AsyncWriteExt as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(hook_input("codex-thread", dir.path(), "SessionEnd").as_bytes())
+            .await
+            .unwrap();
+    }
+    let output = tokio::time::timeout(WAIT, async {
+        let (_socket, _) = listener.accept().await.unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("SessionEnd exited with the preparation task still blocked");
+    assert!(
+        output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_hook_timeout_leaves_a_bounded_local_trace_without_a_daemon_reply() {
     use senate_bridge::hook::STDIN_BUDGET;
     use tokio::io::AsyncBufReadExt as _;

@@ -34,9 +34,9 @@
 //! # Outcomes
 //!
 //! - Started or steered → `Injected`.
-//! - The thread is not loaded (its TUI is gone) → `Unavailable` with
-//!   `unreachable`: the session is marked stale and its items wait until
-//!   the thread is resumed (it runs SessionStart again), then are pushed.
+//! - The queried app-server does not have the thread loaded → `Unavailable`
+//!   with `unreachable`. The session is marked stale until its next hook or
+//!   a request from its verified native owner proves it is still active.
 //! - No app-server, a protocol error, `systemError`, a timeout →
 //!   `Unavailable`, not unreachable: the ladder's next rung holds the batch
 //!   for the session and the daemon retries with backoff; each hook of the
@@ -223,7 +223,7 @@ pub enum CodexError {
         code: i64,
         message: String,
     },
-    #[error("Codex thread {0} is not loaded in the app-server (its TUI is gone)")]
+    #[error("Codex thread {0} is not loaded in the app-server")]
     NotLoaded(String),
     #[error("Codex thread {0} is in systemError")]
     SystemError(String),

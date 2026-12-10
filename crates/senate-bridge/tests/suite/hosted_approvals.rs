@@ -2502,9 +2502,7 @@ while IFS= read -r line; do :; done
         WAIT,
     )
     .await;
-    assert!(
-        matches!(other, Err(ipc::ClientError::Remote(e)) if e.message.contains("no verified authority"))
-    );
+    assert!(matches!(other, Err(ipc::ClientError::Remote(e)) if e.code == ipc::codes::BAD_REQUEST));
     std::fs::write(project.join(".initialize"), format!("{}\n{}\n", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"test"}}}), json!({"jsonrpc":"2.0","method":"notifications/initialized"}))).unwrap();
     for (stage, id) in [("member", 2), ("chair", 3), ("desk", 4)] {
         let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"whoami","arguments":{}}});

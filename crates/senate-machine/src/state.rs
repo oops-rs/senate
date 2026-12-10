@@ -2773,6 +2773,31 @@ impl Store {
         Ok(changed)
     }
 
+    /// Restore a local Codex registration after a failed delivery. The caller
+    /// has checked the process against the kernel. Fence the write against a
+    /// concurrent end, rebind, or handover to a hosted backend.
+    pub(crate) fn revive_native_codex(
+        &self,
+        session: &Session,
+        owner: &crate::kernel_process::BoundProcess,
+    ) -> Result<bool, StoreError> {
+        let owner =
+            serde_json::to_string(owner).map_err(|error| StoreError::Corrupt(error.to_string()))?;
+        Ok(self.conn().execute(
+            "UPDATE sessions SET state='live', last_seen=?4
+             WHERE session_id=?1 AND incarnation=?2 AND state IN ('live', 'stale')
+               AND runtime='codex' AND host_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM hosted_codex_backends WHERE session_id=?1)
+               AND EXISTS (SELECT 1 FROM native_process_claims WHERE session_id=?1 AND owner=?3)",
+            params![
+                session.session_id,
+                session.incarnation.cast_signed(),
+                owner,
+                now_ms()
+            ],
+        )? == 1)
+    }
+
     /// Mark a session stale or ended and hand its hook-held items back to
     /// routing. Returns whether the state changed.
     pub fn set_session_state(&self, id: &str, state: SessionState) -> Result<bool, StoreError> {
