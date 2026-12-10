@@ -68,15 +68,28 @@ struct Attachment: Identifiable, Equatable {
 
     /// The image paths a note names (one a line, bare or quoted as above).
     nonisolated static func imagePaths(in text: String) -> [String] {
-        let images: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "tif"]
-        return text.split(whereSeparator: \.isNewline).compactMap { line in
-            var s = line.trimmingCharacters(in: .whitespaces)
-            if s.count >= 2, s.hasPrefix("'"), s.hasSuffix("'") {
-                s = String(s.dropFirst().dropLast()).replacingOccurrences(of: "'\\''", with: "'")
-            }
-            guard s.hasPrefix("/"), images.contains((s as NSString).pathExtension.lowercased()) else { return nil }
-            return s
+        text.split(whereSeparator: \.isNewline).compactMap { unwrapImagePath(String($0)) }
+    }
+
+    /// Removes standalone image-path lines whose unwrapped path is in `stripped`
+    /// (so user bubbles show the rendered image without raw drop paths).
+    nonisolated static func stripImagePaths(in text: String, stripped: Set<String>) -> String {
+        guard !stripped.isEmpty else { return text }
+        let kept = text.components(separatedBy: .newlines).filter { line in
+            guard let path = unwrapImagePath(line) else { return true }
+            return !stripped.contains(path)
         }
+        return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private nonisolated static func unwrapImagePath(_ line: String) -> String? {
+        let images: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "tif"]
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if s.count >= 2, s.hasPrefix("'"), s.hasSuffix("'") {
+            s = String(s.dropFirst().dropLast()).replacingOccurrences(of: "'\\''", with: "'")
+        }
+        guard s.hasPrefix("/"), images.contains((s as NSString).pathExtension.lowercased()) else { return nil }
+        return s
     }
 }
 

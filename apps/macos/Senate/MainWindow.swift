@@ -675,7 +675,7 @@ private struct CommitteeGroup: View {
         DisclosureGroup(isExpanded: expanded) {
             ForEach(group.sessions) { session in
                 SessionRow(session: session, committee: group.committee, arrival: arrivals[.session(session.sessionId)],
-                           subtitle: session.title ?? brief?.checkpoint(for: session.mention)?.summary)
+                           subtitle: sessionSubtitle(for: session, brief: brief))
                     .id(CoreStore.Place.session(session.sessionId))
                     .tag(CoreStore.Place.session(session.sessionId))
                     .contextMenu { SessionMenu(store: store, session: session) }
@@ -720,6 +720,26 @@ private struct CommitteeGroup: View {
                 if open { store.folded.remove(group.id) } else { store.folded.insert(group.id) }
             }
         )
+    }
+
+    private func sessionSubtitle(for session: SessionLine, brief: CommitteeBrief?) -> String? {
+        if let duty = store.duty(of: Mentions.id(session.mention), in: group.committee) {
+            return duty
+        }
+        if let summary = brief?.checkpoint(for: session.mention)?.summary
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty
+        {
+            return summary
+        }
+        if let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty,
+           !title.hasPrefix("You are a senator in Senate"),
+           title.caseInsensitiveCompare("resume") != .orderedSame
+        {
+            return title
+        }
+        return nil
     }
 }
 

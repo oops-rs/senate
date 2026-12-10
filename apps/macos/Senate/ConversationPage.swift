@@ -240,20 +240,21 @@ final class ConversationPage: NSObject {
             guard let store, let t = store.timeline, t.sessionId == id else { return ([], [:]) }
             let rows = t.loading ? [] : t.rows
             // Notes sent from the composer and not delivered yet, at the
-            // foot, until the session's own card for each arrives.
-            let me = store.state.person.map { "[senator::\($0)]" }
+            // foot, rendered as pending user bubbles until they land.
             let sent = t.loading ? [] : store.unconfirmed(id, in: t.items)
             let pending = sent.enumerated().map { i, note in
                 let queued = note.queued(now: Clock.shared.now)
                 return Row(id: UInt64.max - UInt64(sent.count - i), value: "\(note.committee)#\(note.seq)#\(queued)") { [unowned self] in
-                    [
-                        "id": UInt64.max - UInt64(sent.count - i), "kind": "senate", "thinking": [String](),
+                    let extracted = extractImages(from: Mentions.shared.plain(note.text, committee: note.committee))
+                    var payload: [String: Any] = [
+                        "id": String(UInt64.max - UInt64(sent.count - i)),
+                        "kind": "user",
+                        "thinking": [String](),
+                        "text": extracted.text,
                         "pending": queued ? L("session.note_queued") : L("session.note_sending"),
-                        "senate": ["from": me.map { Mentions.shared.plain($0, committee: note.committee) } ?? "",
-                                   "kindLabel": L("session.note_kind"), "committee": note.committee,
-                                   "images": thumbnails(note.text)] as [String: Any],
-                        "md": markdown("p/\(id)/\(note.committee)/\(note.seq)", Mentions.shared.plain(note.text, committee: note.committee)),
                     ]
+                    if !extracted.images.isEmpty { payload["images"] = extracted.images }
+                    return payload
                 }
             }
             return (rows.map { row in Row(id: row.id, value: row) { [unowned self] in encode(row, session: id, committee: t.committee) } } + pending,
@@ -461,9 +462,11 @@ final class ConversationPage: NSObject {
         var out: [String: Any] = ["id": row.id, "thinking": row.thinking]
         switch row.kind {
         case let .user(text):
+            let extracted = extractImages(from: text)
             out["id"] = String(row.id)
             out["kind"] = "user"
-            out["text"] = text
+            out["text"] = extracted.text
+            if !extracted.images.isEmpty { out["images"] = extracted.images }
         case let .assistant(text):
             out["kind"] = "assistant"
             out["md"] = markdown("s/\(session)/\(row.id)", names(text))
@@ -484,9 +487,11 @@ final class ConversationPage: NSObject {
             out["todo"] = items.map { ["text": $0.text, "status": $0.status] }
         case let .notice(level, text): out["kind"] = "notice"; out["text"] = text; out["level"] = level
         case let .senate(m) where m.isFromPerson(store?.state.person):
+            let extracted = extractImages(from: names(m.text))
             out["id"] = String(row.id)
             out["kind"] = "user"
-            out["text"] = names(m.text)
+            out["text"] = extracted.text
+            if !extracted.images.isEmpty { out["images"] = extracted.images }
         case let .senate(m):
             out["kind"] = "senate"
             // Its body as Markdown, as every other message: the same
@@ -511,6 +516,20 @@ final class ConversationPage: NSObject {
     /// session (by this app, or in its drops): the page's URLs for them.
     private func thumbnails(_ text: String) -> [String] {
         Attachment.imagePaths(in: text).compactMap { Thumbnails.url(for: $0, home: store?.senateHome) }
+    }
+
+    /// Resolves local drop image paths to thumbnail URLs and removes those
+    /// raw paths from user bubble text so users see clean pictures instead.
+    private func extractImages(from text: String) -> (text: String, images: [String]) {
+        var urls: [String] = []
+        var stripped: Set<String> = []
+        for path in Attachment.imagePaths(in: text) {
+            if let url = Thumbnails.url(for: path, home: store?.senateHome) {
+                urls.append(url)
+                stripped.insert(path)
+            }
+        }
+        return (Attachment.stripImagePaths(in: text, stripped: stripped), urls)
     }
 
     private func encode(_ event: ThreadEvent, committee: String, root: UInt64) -> [String: Any] {

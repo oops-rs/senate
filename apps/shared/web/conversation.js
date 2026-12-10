@@ -373,7 +373,23 @@
     const r = el("div", "row k-" + row.kind);
     r.dataset.id = key(row);
     switch (row.kind) {
-      case "user": r.appendChild(el("div", "typed", row.text)); break;
+      case "user": {
+        const bubble = el("div", "typed");
+        if (row.pending) bubble.classList.add("pending");
+        if (row.text) bubble.appendChild(el("div", "user-text", row.text));
+        if (row.images && row.images.length) {
+          const strip = el("div", "user-images");
+          for (const src of row.images) {
+            const img = document.createElement("img");
+            img.src = src; img.alt = ""; img.loading = "lazy";
+            strip.appendChild(img);
+          }
+          bubble.appendChild(strip);
+        }
+        if (row.pending) bubble.appendChild(el("div", "pending-mark", row.pending));
+        r.appendChild(bubble);
+        break;
+      }
       case "assistant":
         r.appendChild(thinkingArea(row));
         r.appendChild(body(row.md));

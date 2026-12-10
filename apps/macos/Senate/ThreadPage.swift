@@ -973,35 +973,117 @@ struct AttachmentChips: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.xs) {
                 ForEach(attachments) { a in
-                    HStack(spacing: 6) {
-                        Group {
-                            if let t = a.thumbnail {
-                                Image(nsImage: t).resizable().scaledToFill()
-                            } else {
-                                Image(systemName: "doc").foregroundStyle(Theme.onSurfaceVariant)
+                    if let thumbnail = a.thumbnail {
+                        ImageAttachmentTile(attachment: a, thumbnail: thumbnail) {
+                            attachments.removeAll { $0.id == a.id }
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc")
+                                .foregroundStyle(Theme.onSurfaceVariant)
+                                .frame(width: 28, height: 28)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                            Text(verbatim: a.name)
+                                .font(Theme.Fonts.meta)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 160, alignment: .leading)
+                            Button { attachments.removeAll { $0.id == a.id } } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.onSurfaceVariant)
                             }
+                            .buttonStyle(.plain)
+                            .help(L("composer.remove_attachment", a.name))
+                            .accessibilityLabel(L("composer.remove_attachment", a.name))
                         }
-                        .frame(width: 28, height: 28)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                        Text(verbatim: a.name)
-                            .font(Theme.Fonts.meta)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 160, alignment: .leading)
-                        Button { attachments.removeAll { $0.id == a.id } } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.onSurfaceVariant)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L("composer.remove_attachment", a.name))
-                        .accessibilityLabel(L("composer.remove_attachment", a.name))
+                        .padding(.leading, 4)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 4)
+                        .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 8))
+                        .accessibilityElement(children: .contain)
                     }
-                    .padding(.leading, 4)
-                    .padding(.trailing, 6)
-                    .padding(.vertical, 4)
-                    .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: 8))
-                    .accessibilityElement(children: .contain)
                 }
             }
+            .padding(.top, 4)
         }
+    }
+}
+
+/// Taller image-only attachment tile (no filename label) with hover/click preview popover.
+private struct ImageAttachmentTile: View {
+    let attachment: Attachment
+    let thumbnail: NSImage
+    let remove: () -> Void
+
+    @State private var previewing = false
+    @State private var hovered = false
+    @State private var hoverTask: Task<Void, Never>?
+
+    private static let tileHeight: CGFloat = 64
+
+    private var tileWidth: CGFloat {
+        let size = thumbnail.size
+        guard size.height > 0 else { return Self.tileHeight }
+        let ratio = size.width / size.height
+        return min(max(Self.tileHeight * ratio, Self.tileHeight), 120)
+    }
+
+    private var fullImage: NSImage {
+        NSImage(data: attachment.data) ?? thumbnail
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Button {
+                hoverTask?.cancel()
+                previewing.toggle()
+            } label: {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: tileWidth, height: Self.tileHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Theme.outline.opacity(hovered ? 0.9 : 0.45), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(attachment.name)
+
+            Button(action: remove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, Color.black.opacity(0.65))
+            }
+            .buttonStyle(.plain)
+            .padding(4)
+            .opacity(hovered ? 1 : 0.85)
+            .help(L("composer.remove_attachment", attachment.name))
+            .accessibilityLabel(L("composer.remove_attachment", attachment.name))
+        }
+        .onHover { inside in
+            hovered = inside
+            hoverTask?.cancel()
+            if inside {
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(260))
+                    guard !Task.isCancelled, hovered else { return }
+                    previewing = true
+                }
+            } else {
+                previewing = false
+            }
+        }
+        .onDisappear { hoverTask?.cancel() }
+        .popover(isPresented: $previewing, arrowEdge: .top) {
+            Image(nsImage: fullImage)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: 480, maxHeight: 360)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(8)
+        }
+        .accessibilityElement(children: .contain)
     }
 }

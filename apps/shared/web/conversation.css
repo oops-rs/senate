@@ -17,6 +17,12 @@ main { max-width: 700px; margin: 0 auto; padding: 8px 24px 24px; }
 .typed { font: 13.5px/1.7 var(--content-font, ui-monospace, monospace); white-space: pre-wrap; }
 .k-user { display: flex; justify-content: flex-end; }
 .k-user > .typed { background: var(--container); border-radius: 18px; padding: 10px 16px; margin-left: 96px; }
+.k-user > .typed.pending { opacity: .68; }
+.k-user .user-images { display: flex; gap: 8px; flex-wrap: wrap; }
+.k-user .user-text + .user-images { margin-top: 8px; }
+.k-user .user-images img { max-height: 140px; max-width: 240px; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent); object-fit: cover; }
+.k-user .pending-mark { color: var(--dim); font: 11px -apple-system, sans-serif; font-style: italic; margin-top: 4px; text-align: right; }
 /* A block not rendered yet holds its estimated place. */
 .blk.ph { border-radius: 6px; background: linear-gradient(var(--container), var(--container)) no-repeat 0 4px / 100% calc(100% - 8px); opacity: .35; }
 /* Code panels (the page adds the head: language and copy). */
