@@ -730,6 +730,12 @@ pub struct DocketEntry {
     pub why: String,
     /// The agents to choose from or that are away, as mentions.
     pub agents: Vec<String>,
+    /// Destination committee when this is a cross-committee crossing (`meta::INTENDED`).
+    #[uniffi(default = None)]
+    pub target_committee: Option<String>,
+    /// Destination seat (as a mention) when this is a cross-committee crossing.
+    #[uniffi(default = None)]
+    pub target_senator: Option<String>,
     pub since: SystemTime,
 }
 
@@ -1467,6 +1473,12 @@ fn docket_entry(
         awaiting: awaiting.to_string(),
         why,
         agents,
+        target_committee: item
+            .intended
+            .as_ref()
+            .and_then(|i| i.committee())
+            .map(ToString::to_string),
+        target_senator: item.intended.as_ref().map(|i| i.address().in_text()),
         since: e.ts.into(),
     }
 }
@@ -1689,6 +1701,8 @@ pub(crate) mod inbox_fixtures {
                     awaiting: "addressed".to_string(),
                     why: "needs Speaker".to_string(),
                     agents: Vec::new(),
+                    target_committee: None,
+                    target_senator: None,
                     since: ts(secs),
                 }],
                 seats: Vec::new(),

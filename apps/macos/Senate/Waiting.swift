@@ -341,11 +341,20 @@ struct NeedsYouScope: Equatable {
     /// The shown session, whose own prompt belongs to it.
     var sessionId: String?
 
-    /// Whether an item waits in this scope: on its committee, asked by its
-    /// senator, or at its session's prompt.
+    /// Whether an item waits in this scope: on its committee (or targeted
+    /// to it across committees), asked by or addressed to its senator, or at
+    /// its session's prompt.
     func contains(_ item: Waiting) -> Bool {
-        if let committee, item.committee == committee { return true }
-        if let senator, item.asker == senator { return true }
+        if let committee {
+            if item.committee == committee { return true }
+            if case let .docket(entry) = item.kind, entry.targetCommittee == committee { return true }
+        }
+        if let senator {
+            if item.asker == senator { return true }
+            if case let .docket(entry) = item.kind {
+                if entry.targetSenator == senator || entry.agents.contains(senator) { return true }
+            }
+        }
         if let sessionId, case let .prompt(session) = item.kind, session.sessionId == sessionId { return true }
         return false
     }

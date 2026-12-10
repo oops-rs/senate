@@ -580,16 +580,16 @@ extension SessionStatus {
 
 /// A quiet ring that turns while a session works.
 private struct WorkingRing: View {
-    @State private var turning = false
-
     var body: some View {
-        Circle()
-            .trim(from: 0, to: 0.72)
-            .stroke(Theme.primary, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-            .frame(width: 9, height: 9)
-            .rotationEffect(.degrees(turning ? 360 : 0))
-            .animation(.linear(duration: 1.1).repeatForever(autoreverses: false), value: turning)
-            .onAppear { turning = true }
+        TimelineView(.animation) { context in
+            let angle = (context.date.timeIntervalSinceReferenceDate / 1.1)
+                .truncatingRemainder(dividingBy: 1) * 360
+            Circle()
+                .trim(from: 0, to: 0.72)
+                .stroke(Theme.primary, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                .frame(width: 9, height: 9)
+                .rotationEffect(.degrees(angle))
+        }
     }
 }
 

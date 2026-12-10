@@ -325,6 +325,10 @@ private struct EmbeddedTerminalRepresentable: NSViewRepresentable {
         controller.makeOrReuseTerminalView()
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: LocalProcessTerminalView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func updateNSView(_ nsView: LocalProcessTerminalView, context: Context) {
         if isActive != context.coordinator.wasActive {
             context.coordinator.wasActive = isActive

@@ -154,6 +154,8 @@ enum InspectorSubject {
             if let colon = key.lastIndex(of: ":"), let root = UInt64(key[key.index(after: colon)...]) {
                 return .thread(committee: String(key[..<colon]), root: root)
             }
+        case let .desk(entry):
+            return .thread(committee: entry.committee, root: entry.rootSeq ?? entry.seq)
         case let .conference(id):
             return .conference(id)
         default:

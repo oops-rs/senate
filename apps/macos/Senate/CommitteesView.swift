@@ -32,7 +32,15 @@ struct CommitteePage: View {
                 return a
             }
         } ?? []
-        let waiting = store.waitingByCommittee.first { $0.committee == name }?.items ?? []
+        let directWaiting = store.waitingByCommittee.first { $0.committee == name }?.items ?? []
+        let directIds = Set(directWaiting.map(\.id))
+        let incomingDesk = committeeName.map { c in
+            store.docketEntries
+                .filter { $0.targetCommittee == c }
+                .map { Waiting(kind: .docket($0)) }
+                .filter { !directIds.contains($0.id) }
+        } ?? []
+        let waiting = (directWaiting + incomingDesk).sorted { $0.since < $1.since }
         let needsYouKeys = Set(waiting.compactMap { item -> String? in
             if case let .thread(t) = item.kind { return t.key }
             return nil
