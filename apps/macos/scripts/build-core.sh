@@ -52,6 +52,16 @@ if [[ $profile == release ]]; then
   cargo_profile=(--release)
 fi
 
+# SENATE_SELF_BUILT=1 (environment or xcodebuild setting) builds the core
+# with the `self-built` feature, for an app built from source without the
+# Developer ID certificate: it pairs only with a self-built senate and
+# senated (docs/self-built.md). Never set for releases.
+features=()
+if [[ "${SENATE_SELF_BUILT:-}" == 1 ]]; then
+  echo "build-core.sh: SENATE_SELF_BUILT=1: building with --features self-built"
+  features=(--features self-built)
+fi
+
 read -r -a archs <<< "${ARCHS:-arm64 x86_64}"
 libs=()
 for arch in "${archs[@]}"; do
@@ -62,7 +72,8 @@ for arch in "${archs[@]}"; do
   esac
   echo "build-core.sh: cargo build -p $crate ($profile, $triple)"
   cargo build --manifest-path "$root/Cargo.toml" -p "$crate" --lib \
-    --target-dir "$target_dir" --target "$triple" ${cargo_profile[@]+"${cargo_profile[@]}"}
+    --target-dir "$target_dir" --target "$triple" ${cargo_profile[@]+"${cargo_profile[@]}"} \
+    ${features[@]+"${features[@]}"}
   libs+=("$target_dir/$triple/$profile/$lib")
 done
 

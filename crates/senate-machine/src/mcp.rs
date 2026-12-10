@@ -5095,6 +5095,9 @@ mod tests {
     /// the shim must resend under the same event id.
     #[tokio::test]
     async fn a_timed_out_ask_is_resent_with_the_same_id() {
+        if crate::testenv::code_identity() {
+            return; // callers are proved through the launchd service here
+        }
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let dir = tempfile::tempdir().unwrap();
@@ -5183,6 +5186,9 @@ mod tests {
     /// changes), rather than an `answer` that would settle its own thread.
     #[tokio::test]
     async fn ask_with_a_thread_follows_up_in_it() {
+        if crate::testenv::code_identity() {
+            return; // callers are proved through the launchd service here
+        }
         let dir = tempfile::tempdir().unwrap();
         let (path, seen) = recording_daemon(
             dir.path(),
@@ -5229,6 +5235,9 @@ mod tests {
     /// answer is written while it awaits its owner's acceptance.
     #[tokio::test]
     async fn an_answer_handed_over_for_acceptance_marks_the_thread_first() {
+        if crate::testenv::code_identity() {
+            return; // callers are proved through the launchd service here
+        }
         let dir = tempfile::tempdir().unwrap();
         let (path, seen) = recording_daemon(
             dir.path(),
@@ -6084,6 +6093,9 @@ mod tests {
 
     #[tokio::test]
     async fn join_nudges_a_seat_without_a_duty_to_set_one() {
+        if crate::testenv::code_identity() {
+            return; // callers are proved through the launchd service here
+        }
         for locale in Locale::ALL {
             let (_dir, socket, seen) = join_daemon(None);
             let mut mcp = SenateMcp::new(
@@ -6127,6 +6139,9 @@ mod tests {
 
     #[tokio::test]
     async fn join_with_a_duty_sets_it_on_the_seat() {
+        if crate::testenv::code_identity() {
+            return; // callers are proved through the launchd service here
+        }
         let (_dir, socket, seen) = join_daemon(None);
         let mcp = SenateMcp::new(
             socket,

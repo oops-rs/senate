@@ -1028,6 +1028,11 @@ async fn start_bridge(
 ) -> anyhow::Result<DaemonHandle> {
     #[cfg(not(target_os = "macos"))]
     let _ = observe_consent;
+    if crate::app_confirmation::SELF_BUILT {
+        tracing::warn!(
+            "built with the self-built feature: Developer ID and CDHash pinning are bypassed; Senate code is recognized by its signing identifier alone"
+        );
+    }
     let DaemonOptions {
         paths,
         mut config,
@@ -1125,13 +1130,14 @@ async fn start_bridge(
     );
     tracing::debug!(transport = %codex.transport, "Codex sessions are pushed through the app-server");
     #[cfg(target_os = "macos")]
-    let scope = crate::app_confirmation::team().and_then(|_| {
+    let scope = crate::app_confirmation::code_identity().then(|| {
         crate::mac_scope::Scope::start(paths.home(), &config.security)
             .map_err(|error| {
                 tracing::warn!(%error, "macOS person requests and protected hosting are unavailable");
             })
             .ok()
-    });
+    })
+    .flatten();
     #[cfg(windows)]
     let win_scope = crate::win_scope::Scope::start(paths.home());
     let fixture = debug_scope_fixture(paths.home(), fixture_bootstrap);

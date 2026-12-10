@@ -369,6 +369,7 @@ impl Shared {
         }
         let person_guard_advisory = (!guard_parts.is_empty()).then(|| guard_parts.join(" "));
         Ok(StatusReply {
+            self_built: crate::app_confirmation::SELF_BUILT,
             managed_senators: self
                 .managed_health
                 .snapshot()

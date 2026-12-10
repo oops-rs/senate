@@ -3367,6 +3367,9 @@ pub struct Pong {
     pub person: Name,
     pub locale: Locale,
     pub version: String,
+    /// Whether the daemon was built with the `self-built` feature.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_built: bool,
 }
 
 /// What a hook is answered with for a session Senate serves. The hook of
@@ -3957,6 +3960,9 @@ impl AutoResumeOutcome {
 pub struct StatusReply {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_senators: Vec<senate_core::managed::Status>,
+    /// Whether the daemon was built with the `self-built` feature.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_built: bool,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub managed_worktrees: std::collections::BTreeMap<String, WorktreeInfo>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

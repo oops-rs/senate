@@ -143,6 +143,17 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether this build proves callers and registers its services through
+/// launchd, as a team-signed or `self-built` macOS build does. Tests whose
+/// fixtures stand in for an unsigned daemon do not apply to such a build.
+#[cfg(test)]
+pub(crate) fn code_identity() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::app_confirmation::code_identity();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

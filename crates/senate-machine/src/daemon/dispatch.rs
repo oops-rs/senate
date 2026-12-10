@@ -28,6 +28,7 @@ impl Shared {
                 person: self.config.person.clone(),
                 locale: self.locale,
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                self_built: crate::app_confirmation::SELF_BUILT,
             }),
             Request::Aliases => {
                 let result = self.api.aliases().await.map_err(server_error);

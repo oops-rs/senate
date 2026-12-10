@@ -211,7 +211,7 @@ pub fn launchd_plist(spec: &Spec, senated: &Path) -> String {
     );
     let _ = writeln!(out, "  <key>Label</key>\n  <string>{LABEL}</string>");
     #[cfg(target_os = "macos")]
-    if crate::app_confirmation::team().is_some() {
+    if crate::app_confirmation::code_identity() {
         let service = crate::app_confirmation::service_name(&spec.senate_home);
         let scope = crate::mac_scope::service(&spec.senate_home);
         let _ = writeln!(
@@ -1966,7 +1966,15 @@ mod tests {
     #[test]
     fn the_launchd_plist_for_the_default_home() {
         let s = spec(Platform::Macos, "/Users/alice", "/Users/alice/.senate");
-        let plist = launchd_plist(&s, Path::new("/Users/alice/.cargo/bin/senated"));
+        let mut plist = launchd_plist(&s, Path::new("/Users/alice/.cargo/bin/senated"));
+        if crate::testenv::code_identity() {
+            // A build with code identity also registers its Mach services.
+            let start = plist
+                .find("  <key>MachServices</key>\n")
+                .expect("Mach services");
+            let len = plist[start..].find("  </dict>\n").unwrap() + "  </dict>\n".len();
+            plist.replace_range(start..start + len, "");
+        }
         assert_eq!(
             plist,
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -2378,6 +2386,9 @@ mod tests {
 
     #[test]
     fn install_writes_under_the_given_home_and_runs_the_steps_through_the_seam() {
+        if crate::testenv::code_identity() {
+            return; // the plist names Mach services after the canonical temp home
+        }
         for platform in [Platform::Macos, Platform::Linux] {
             let dir = tempfile::tempdir().unwrap();
             let s = temp_spec(platform, dir.path());

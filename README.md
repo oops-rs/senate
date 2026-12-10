@@ -61,6 +61,8 @@ cargo install senate senated
 
 Upgrade prebuilt installs anytime with `senate update`. For shell completions, building from source, team server setup, and WSL 2, see [Setup & Deployment](docs/setup.md).
 
+On macOS, a build from source without Senate's Developer ID certificate needs `--features self-built` for Touch ID, app confirmation and `senate setup service install`. See [Building from source on macOS](docs/self-built.md).
+
 ## Quick Start (Solo on One Machine)
 
 No central server or database required:
