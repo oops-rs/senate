@@ -1096,7 +1096,14 @@ impl BridgeConfig {
                 });
             }
         };
-        let config: Self = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        Self::parse_unchecked(path, &text)
+    }
+
+    /// [`BridgeConfig::load_unchecked`] of `text`, the file's contents;
+    /// `path` names it in errors. For an editor, to check a file before it
+    /// is written.
+    pub fn parse_unchecked(path: &Path, text: &str) -> Result<Self, ConfigError> {
+        let config: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
         })?;
