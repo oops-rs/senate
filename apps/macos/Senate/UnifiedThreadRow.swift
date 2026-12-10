@@ -32,7 +32,16 @@ struct UnifiedThreadRow: View {
             item.summary ?? item.originLabel,
             item.phase,
             owner,
-        ].compactMap { $0 }.joined(separator: " · ")
+            Self.artifactsLine(item.artifacts),
+            item.linkedDownstream.map { "↳ \($0.committee) #\($0.root) \($0.phase ?? $0.stateLabel)" },
+        ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// The first artifact and how many more: `commit 1a2b3c4 +2`.
+    static func artifactsLine(_ artifacts: [ArtifactItem]) -> String? {
+        guard let first = artifacts.first else { return nil }
+        let more = artifacts.count > 1 ? " +\(artifacts.count - 1)" : ""
+        return "\(first.label) \(first.value)\(more)"
     }
 
     private func open() {

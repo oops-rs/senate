@@ -372,6 +372,13 @@ private struct SessionFacts: View {
             Fact(label: L("inspector.role")) {
                 Text(verbatim: L(s.chair ? "inspector.role_chair" : "inspector.role_member"))
             }
+            if let duty = store.duty(of: Mentions.id(s.mention), in: s.committee) {
+                Fact(label: L("ledger.duty")) {
+                    Text(verbatim: duty)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
             if !s.chair, let roster, let chairId = roster.chairId {
                 ChairFact(store: store, roster: roster, chairId: chairId)
             }
@@ -401,6 +408,9 @@ private struct SessionFacts: View {
             Fact(label: L("inspector.last_activity")) {
                 TimedMention(date: s.lastActivity) { L("session.active_ago", $0) }
             }
+        }
+        if let committee = s.committee {
+            SessionStanding(store: store, session: s, committee: committee)
         }
         InspectorGroup(title: L("inspector.workspace")) {
             Fact(label: L("inspector.runtime")) {
@@ -432,6 +442,140 @@ private struct SessionFacts: View {
                         .foregroundStyle(Theme.attention)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+        }
+    }
+}
+
+/// Where the session's senator stands on its committee: their latest
+/// checkpoint, the threads they own or are handed next, and the decisions
+/// in force there (or, before any, what agents noted, marked unconfirmed).
+/// Each group is left out when it has nothing.
+private struct SessionStanding: View {
+    let store: CoreStore
+    let session: SessionLine
+    let committee: String
+
+    var body: some View {
+        let brief = CommitteeBriefs.shared.brief(committee)
+        let checkpoint = brief?.checkpoint(for: session.mention)
+        let work = store.work(of: session.mention, in: committee)
+        let confirmed = !(brief?.decisions.isEmpty ?? true)
+        let decisions = (confirmed ? brief?.decisions : brief?.decisionNotes) ?? []
+        // A stack, not a group: its task runs even when nothing is shown yet.
+        VStack(alignment: .leading, spacing: 12) {
+            if let checkpoint {
+                InspectorGroup(title: L("inspector.checkpoint")) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(LedgerText.attributed(checkpoint.summary, committee: committee))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.primary)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        HStack(spacing: 6) {
+                            if checkpoint.stale {
+                                Label(L("brief.stale"), systemImage: "clock.arrow.circlepath")
+                                    .foregroundStyle(Theme.attention)
+                                    .help(L("brief.stale_help"))
+                            }
+                            Ago(date: checkpoint.at)
+                            if let branch = checkpoint.branch, !branch.isEmpty {
+                                Label(branch, systemImage: "arrow.triangle.branch")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 0)
+                            Button {
+                                store.openThread(committee: committee, root: checkpoint.seq)
+                            } label: {
+                                Text(verbatim: "#\(checkpoint.seq)")
+                                    .foregroundStyle(Theme.primary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(L("ledger.open_checkpoint", Int64(checkpoint.seq)))
+                        }
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, Theme.Space.xs)
+                }
+            }
+            if !work.isEmpty {
+                InspectorGroup(title: L("inspector.working_on"), count: work.count) {
+                    ForEach(work.prefix(InspectorThreads.shown)) { item in
+                        InspectorWorkRow(store: store, item: item, committee: committee)
+                    }
+                }
+            }
+            if !decisions.isEmpty {
+                InspectorDecisions(decisions: decisions, confirmed: confirmed, committee: committee)
+            }
+        }
+        .task(id: committee) {
+            await CommitteeBriefs.shared.load([committee], core: store.core)
+            await store.threads.loadIfNeeded(committee)
+        }
+    }
+}
+
+/// A thread someone works on, in the inspector: its title, then its phase
+/// and who has it next.
+private struct InspectorWorkRow: View {
+    let store: CoreStore
+    let item: WorkLedger.Item
+    let committee: String
+
+    var body: some View {
+        let (root, title, meta): (UInt64, String, String) = switch item.source {
+        case let .inbox(row):
+            (row.root, row.title, ["#\(row.root)", row.phase ?? row.stateLabel,
+                                   row.nextOwner.map { "→ " + Mentions.shared.plain($0, committee: committee) }]
+                .compactMap { $0 }.joined(separator: " · "))
+        case let .listed(t):
+            (t.root, t.title, "#\(t.root) · " + ThreadStateMark.label(t.state, waiting: t.waitsOn != nil))
+        }
+        InspectorRowButton {
+            store.openThread(committee: committee, root: root)
+        } label: {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: Mentions.shared.plain(title, committee: committee))
+                    .font(Theme.Fonts.row)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Text(verbatim: meta)
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+/// The decisions in force on a committee, newest first; before any is
+/// recorded, what agents noted as decided, marked unconfirmed.
+private struct InspectorDecisions: View {
+    let decisions: [BriefLine]
+    let confirmed: Bool
+    let committee: String
+
+    var body: some View {
+        InspectorGroup(title: L("inspector.decisions_in_force"), count: confirmed ? decisions.count : nil) {
+            if !confirmed {
+                UnconfirmedTag()
+                    .font(.system(size: 10.5))
+                    .padding(.horizontal, Theme.Space.xs)
+            }
+            ForEach(decisions.prefix(3), id: \.seq) { line in
+                Text(LedgerText.attributed(line.text, committee: committee))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.primary)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .help(LedgerText.plain(line.by, committee: committee))
+                    .padding(.horizontal, Theme.Space.xs)
+                    .padding(.vertical, 1)
             }
         }
     }
@@ -480,7 +624,15 @@ private struct CommitteeFacts: View {
         .padding(.horizontal, Theme.Space.xs)
         if let roster, let chairId = roster.chairId {
             ChairFact(store: store, roster: roster, chairId: chairId)
+            if let duty = store.duty(of: chairId, in: committee) {
+                Fact(label: L("ledger.duty")) {
+                    Text(verbatim: duty)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
         }
+        CommitteeStanding(store: store, committee: committee)
         let dirs = Array(Set((store.state.groups.first { $0.committee == committee }?.sessions ?? []).map(\.dir))).sorted()
         if !dirs.isEmpty {
             InspectorGroup(title: L("inspector.workspace")) {
@@ -498,6 +650,73 @@ private struct CommitteeFacts: View {
                     }
                     .padding(.horizontal, Theme.Space.xs)
                     .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+}
+
+/// How a committee stands, in counts: what waits on you, the work in
+/// flight, the questions open, the decisions in force; then the active
+/// conferences it sits in. A count of nothing is not drawn.
+private struct CommitteeStanding: View {
+    let store: CoreStore
+    let committee: String
+
+    var body: some View {
+        let brief = CommitteeBriefs.shared.brief(committee)
+        let waiting = (store.waitingByCommittee.first { $0.committee == committee }?.items.count ?? 0)
+            + store.prompts.filter { $0.committee == committee }.count
+        let inFlight = Set(store.state.inbox.filter { $0.committee == committee && $0.state != "archived" }.map(\.key))
+            .union(store.threads.threads(committee).filter { $0.state != "archived" }.map { "\($0.committee):\($0.root)" })
+            .count
+        let questions = brief?.openQuestions.count ?? 0
+        let decisions = brief?.decisions.count ?? 0
+        let notes = decisions == 0 ? brief?.decisionNotes.count ?? 0 : 0
+        let conferences = store.state.conferences.filter { c in
+            c.isActive && c.seats.contains { $0.committee == committee }
+        }
+        if waiting + inFlight + questions + decisions + notes > 0 || !conferences.isEmpty {
+            InspectorGroup(title: L("inspector.standing")) {
+                if waiting > 0 {
+                    Fact(label: L("ledger.needs_you")) {
+                        Text(verbatim: "\(waiting)").monospacedDigit().foregroundStyle(Theme.attention)
+                    }
+                }
+                if inFlight > 0 {
+                    Fact(label: L("ledger.work"), actionable: true) {
+                        FactLink(help: L("sidebar.threads_all")) {
+                            store.place = .threads(committee)
+                        } value: {
+                            Text(verbatim: "\(inFlight)").monospacedDigit()
+                        }
+                    }
+                }
+                if questions > 0 {
+                    Fact(label: L("brief.open_questions")) {
+                        Text(verbatim: "\(questions)").monospacedDigit()
+                    }
+                }
+                if decisions > 0 {
+                    Fact(label: L("brief.decisions")) {
+                        Text(verbatim: "\(decisions)").monospacedDigit()
+                    }
+                } else if notes > 0 {
+                    Fact(label: L("brief.decisions")) {
+                        Text(verbatim: L("ledger.noted_count", Int64(notes)))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(conferences, id: \.id) { conference in
+                    Fact(label: LFallback("summary.conference_title", "Conference"), actionable: true) {
+                        FactLink(help: conference.topic) {
+                            store.place = .conference(conference.id)
+                        } value: {
+                            Text(verbatim: conference.topic)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
             }
         }
@@ -529,7 +748,7 @@ private struct ThreadFacts: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 // How it stands, in plain secondary text: no pills.
-                let standing = [phase, row?.stateLabel, row?.kindLabel]
+                let standing = [row?.stateLabel ?? listed.map { ThreadStateMark.label($0.state, waiting: $0.waitsOn != nil) }, row?.kindLabel]
                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                 if awaiting || !standing.isEmpty {
                     HStack(spacing: 4) {
@@ -560,6 +779,19 @@ private struct ThreadFacts: View {
                         store.place = .committee(committee)
                     } value: {
                         Text(verbatim: committee).foregroundStyle(Theme.committee)
+                    }
+                }
+                if let phase, !phase.isEmpty {
+                    Fact(label: L("inspector.phase")) {
+                        Text(verbatim: phase)
+                            .fontWeight(.medium)
+                            .textSelection(.enabled)
+                    }
+                }
+                if awaiting {
+                    Fact(label: L("inspector.acceptance")) {
+                        Text(verbatim: L("thread.pending_acceptance"))
+                            .foregroundStyle(Theme.attention)
                     }
                 }
                 if let row {
@@ -620,6 +852,29 @@ private struct ThreadFacts: View {
                     Fact(label: LFallback("summary.from", "From")) {
                         Text(verbatim: ThreadParties.line(listed))
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Fact(label: L("inspector.status")) {
+                        Text(verbatim: ThreadStateMark.label(listed.state, waiting: listed.waitsOn != nil))
+                    }
+                    if let owner = listed.owner {
+                        Fact(label: LFallback("summary.owner", "Owner")) {
+                            MentionText(owner)
+                        }
+                    }
+                    if let waitsOn = listed.waitsOn {
+                        Fact(label: L("inspector.waits_on")) {
+                            MentionText(waitsOn)
+                        }
+                    }
+                    if let escalated = listed.escalatedTo {
+                        Fact(label: LFallback("summary.escalated_to", "Escalated")) {
+                            MentionText(escalated)
+                        }
+                    }
+                    if let at = listed.lastAt {
+                        Fact(label: LFallback("summary.last_activity", "Last activity")) {
+                            Ago(date: at)
+                        }
                     }
                 }
             }

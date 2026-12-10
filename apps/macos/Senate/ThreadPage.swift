@@ -43,13 +43,8 @@ private struct ThreadPageContent: View {
         // Read again when something new is said in it.
         .task(id: "\(row.key)@\(row.updated)") { await store.loadThread(row) }
         .toolbar { toolbar }
-        .confirmationDialog(
-            L("inbox.close_title", Mentions.shared.plain(row.title, committee: row.committee)),
-            isPresented: $confirmClose
-        ) {
-            Button(L("inbox.close_confirm"), role: .destructive) { Task { await store.close(row) } }
-        } message: {
-            Text(verbatim: L("inbox.close_message", row.committee))
+        .sheet(isPresented: $confirmClose) {
+            CloseThreadSheet(store: store, row: row, view: store.threadView(for: row))
         }
     }
 
@@ -91,6 +86,100 @@ private struct ThreadPageContent: View {
             }
             .menuIndicator(.hidden)
         }
+    }
+}
+
+/// Closing a thread, confirmed: what closing does, and room to write the
+/// decision it settles. The note starts from what the thread says of
+/// itself (its title, phase, artifacts) and can be copied as it is.
+/// Closing records the close; the note goes to the clipboard to be posted
+/// as a decision, until the core records both in one step.
+struct CloseThreadSheet: View {
+    let store: CoreStore
+    let row: InboxThread
+    let view: ThreadView?
+    @State private var note: String
+    @Environment(\.dismiss) private var dismiss
+
+    init(store: CoreStore, row: InboxThread, view: ThreadView?) {
+        self.store = store
+        self.row = row
+        self.view = view
+        _note = State(initialValue: Self.draft(row: row, view: view))
+    }
+
+    /// `Decided: <title>`, then its phase and artifacts, one to a line.
+    static func draft(row: InboxThread, view: ThreadView?) -> String {
+        let title = Mentions.shared.plain(row.title, committee: row.committee)
+        var lines = [L("close.note_decided", title)]
+        if let phase = row.phase ?? view?.phase, !phase.isEmpty {
+            lines.append("\(L("inspector.phase")): \(phase)")
+        }
+        let artifacts = row.artifacts.isEmpty ? view?.artifacts ?? [] : row.artifacts
+        lines += artifacts.map { "\($0.label): \($0.value)" }
+        lines.append("#\(row.root)")
+        return lines.joined(separator: "\n")
+    }
+
+    var body: some View {
+        let busy = store.isBusy(row.key)
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text(verbatim: L("inbox.close_title", Mentions.shared.plain(row.title, committee: row.committee)))
+                    .font(.headline)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: L("inbox.close_message", row.committee))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(verbatim: L("close.note_title"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: L("close.note_optional"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: Theme.Space.s)
+                    CopyButton(text: trimmed, label: L("close.note_copy"))
+                        .buttonStyle(.borderless)
+                        .disabled(trimmed.isEmpty)
+                }
+                TextEditor(text: $note)
+                    .font(.system(size: 13))
+                    .scrollContentBackground(.hidden)
+                    .padding(6)
+                    .frame(minHeight: 96, maxHeight: 180)
+                    .background(Theme.bright, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Theme.outline, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityLabel(L("close.note_title"))
+                Text(verbatim: L("close.note_footnote"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button(L("close.cancel")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(L("inbox.close_confirm"), role: .destructive) {
+                    if !trimmed.isEmpty { Mentions.copyText(trimmed) }
+                    dismiss()
+                    Task { await store.close(row) }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(busy || !store.state.online)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
     }
 }
 
