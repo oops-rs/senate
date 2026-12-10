@@ -780,7 +780,8 @@ impl Front {
         if report.runtime == Runtime::Agy && report.host.is_some() {
             return self.verify_agy_host_hook(peer, report).await;
         }
-        let peer = peer.ok_or_else(|| IpcError::bad_request("cannot identify the hook caller"))?;
+        let no_owner = || self.no_session_authority(codes::BAD_REQUEST);
+        let peer = peer.ok_or_else(no_owner)?;
         // In-process clients already share the daemon's authority.
         if peer == std::process::id() {
             return Ok(());
@@ -795,7 +796,7 @@ impl Front {
             .as_ref()
             .is_some_and(|session| session.runtime != report.runtime)
         {
-            return Err(hook_owner_mismatch());
+            return Err(no_owner());
         }
         if report.runtime == Runtime::Agy
             && self
@@ -805,7 +806,7 @@ impl Front {
                 .map_err(internal)?
                 .is_some()
         {
-            return Err(hook_owner_mismatch());
+            return Err(no_owner());
         }
         let recorded_owner = stored
             .and_then(|session| session.claude_pid)
@@ -817,7 +818,7 @@ impl Front {
                     .ok()
                     .is_none_or(|process| process.identity != owner)
             {
-                return Err(hook_owner_mismatch());
+                return Err(no_owner());
             }
             report.claude_pid = report
                 .claude_pid
@@ -830,10 +831,9 @@ impl Front {
             .acquire()
             .await
             .expect("process check budget is never closed");
-        let ancestors = kernel_process::ancestors(peer, DEPTH)
-            .map_err(|_| IpcError::bad_request("cannot verify the hook caller's ancestry"))?;
+        let ancestors = kernel_process::ancestors(peer, DEPTH).map_err(|_| no_owner())?;
         if recorded_owner.is_some_and(|owner| !ancestors.contains(&owner)) {
-            return Err(hook_owner_mismatch());
+            return Err(no_owner());
         }
         report.claude_pid = report
             .claude_pid
@@ -1795,10 +1795,6 @@ fn refusal(message: &str) -> IpcError {
     IpcError::new(codes::NOT_A_PERSON, message)
 }
 
-fn hook_owner_mismatch() -> IpcError {
-    IpcError::bad_request("the hook caller cannot refresh that session's process binding")
-}
-
 #[cfg(test)]
 mod tests {
     /// The OS errors for a process of another user, and for running out
@@ -1994,6 +1990,119 @@ mod tests {
             front.verify_selector_owner(me, &orca),
         ] {
             assert!(refused.is_err(), "{refused:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verified_codex_owner_recovers_stale_session_after_reconnect_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let process = || {
+            tokio::process::Command::new("/bin/sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let codex = process();
+        let other = process();
+        let pid = codex.id().unwrap();
+        let other_pid = other.id().unwrap();
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+        let store = &front.primary().store;
+        for (id, pid) in [("codex-thread", pid), ("other-thread", other_pid)] {
+            let session = store
+                .upsert_session(&crate::state::SessionUpsert {
+                    session_id: id.into(),
+                    cwd: dir.path().into(),
+                    git_root: None,
+                    branch: None,
+                    inferred_committee: None,
+                    socket: None,
+                    token: None,
+                    claude_pid: None,
+                    transcript_path: None,
+                    ancestor_pids: Vec::new(),
+                    runtime: Runtime::Codex,
+                    agent: agent::session_name(Runtime::Codex, id),
+                    agent_source: AgentSource::Session,
+                })
+                .unwrap();
+            let identity = kernel_process::inspect(pid).unwrap().identity;
+            let owner = kernel_process::BoundProcess::capture(identity).unwrap();
+            store.claim_native_process(id, &owner, false).unwrap();
+            if id == "codex-thread" {
+                assert!(store.record_transport(&session, false).unwrap());
+            }
+        }
+        store
+            .reset_for_epoch("http://127.0.0.1:1", "new-epoch")
+            .unwrap();
+        drop(front);
+
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+        let store = &front.primary().store;
+        let selector = SessionSelector {
+            session_id: Some("codex-thread".into()),
+            claude_pid: Some(pid),
+        };
+        let state = || store.session("codex-thread").unwrap().unwrap();
+        let stale = state();
+        assert_eq!(stale.state, SessionState::Stale);
+        for peer in [None, Some(other_pid)] {
+            assert!(front.verify_selector_owner(peer, &selector).is_err());
+        }
+        assert_eq!(state(), stale);
+        assert_eq!(
+            front.verify_selector_owner(Some(pid), &selector).unwrap(),
+            "codex-thread"
+        );
+        let live = state();
+        assert!(live.is_live());
+        assert_eq!(live.incarnation, stale.incarnation);
+        assert_eq!(live.socket_ok, stale.socket_ok);
+        assert!(
+            front
+                .verify_selector_owner(Some(other_pid), &selector)
+                .is_err()
+        );
+        store
+            .set_session_state("codex-thread", SessionState::Ended)
+            .unwrap();
+        assert!(front.verify_selector_owner(Some(pid), &selector).is_err());
+        let owner = store
+            .verified_native_owner("codex-thread")
+            .unwrap()
+            .unwrap();
+        assert!(!store.revive_native_codex(&stale, &owner).unwrap());
+        assert_eq!(state().state, SessionState::Ended);
+    }
+
+    #[tokio::test]
+    async fn unverified_session_errors_guide_the_caller_in_both_locales() {
+        let selector = SessionSelector {
+            session_id: Some("missing".into()),
+            claude_pid: None,
+        };
+        for (locale, text) in [
+            (
+                Locale::En,
+                "This window lost its Senate connection. Reopen Codex or Claude, resume the conversation, and try again.",
+            ),
+            (
+                Locale::Zh,
+                "当前窗口的 Senate 连接已失效。请重新打开 Codex 或 Claude，恢复原会话后重试。",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let front = test_front(dir.path(), Some(false), locale).await;
+            for error in [
+                front.verify_selector_owner(None, &selector).unwrap_err(),
+                front.verify_bound_selector(None, &selector).unwrap_err(),
+                front.whoami(None, &selector).await.unwrap_err(),
+            ] {
+                assert_eq!(error.message, text);
+            }
         }
     }
 

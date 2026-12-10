@@ -103,6 +103,7 @@ pub(super) enum DebugCmd {
 }
 
 pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
+    let began = std::time::Instant::now();
     let stdin = match read_stdin(hook::STDIN_BUDGET) {
         Ok(Some(stdin)) => stdin,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -117,10 +118,10 @@ pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
     let Ok(rt) = runtime(false) else {
         return;
     };
-    let env = if runtime_override == Some(Runtime::Agy) {
-        HookEnv::default()
-    } else {
+    let env = if runtime_override.is_none_or(|runtime| runtime == Runtime::Claude) {
         HookEnv::from_process()
+    } else {
+        HookEnv::default()
     };
     let hosted_claude_start = kind == HookKind::SessionStart
         && match runtime_override {
@@ -137,13 +138,18 @@ pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
         // connect, gathering git facts, and writing its brief back.
         timeouts.request = Duration::from_secs(8);
     }
+    // Reserve time to exit before the runtime's installed hook timeout,
+    // including stdin. Codex gives SessionEnd at most three seconds.
+    let budget = if kind == HookKind::SessionEnd {
+        Duration::from_millis(2_500)
+    } else if hosted_claude_start {
+        Duration::from_millis(9_500)
+    } else {
+        Duration::from_secs(5)
+    };
     let out = rt.block_on(async {
         tokio::time::timeout(
-            if hosted_claude_start {
-                Duration::from_millis(9_500)
-            } else {
-                Duration::from_secs(4)
-            },
+            budget.saturating_sub(began.elapsed()),
             hook::run_as(
                 kind,
                 &paths.socket(),
@@ -157,6 +163,9 @@ pub(super) fn run_hook(kind: HookKind, runtime_override: Option<Runtime>) {
         .ok()
         .flatten()
     });
+    // A timed-out IPC proof can still be unwinding a blocking OS call.
+    // This one-shot command must exit without waiting for it.
+    rt.shutdown_background();
     if let Some(line) = out {
         let mut stdout = std::io::stdout().lock();
         // A closed stdout means Claude stopped listening; exit 0 regardless.

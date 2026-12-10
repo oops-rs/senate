@@ -129,7 +129,7 @@ async fn sessions_from_0_12_3_fail_closed_and_rollback_can_open_the_home() {
     for session in ["old-native", "old-hosted"] {
         let (text, error) = mcp_call(&root, &home, session, "inbox");
         assert!(
-            error && text.contains("no verified authority"),
+            error && text.contains("resume the conversation, and try again"),
             "{session}: {text}"
         );
     }
@@ -137,7 +137,10 @@ async fn sessions_from_0_12_3_fail_closed_and_rollback_can_open_the_home() {
     // A session that appears after this daemon started is also refused without proof.
     insert_session(&db, "new-unbound", Some(std::process::id()), None, &cwd);
     let (text, error) = mcp_call(&root, &home, "new-unbound", "inbox");
-    assert!(error && text.contains("no verified authority"), "{text}");
+    assert!(
+        error && text.contains("resume the conversation, and try again"),
+        "{text}"
+    );
 
     h.stop().await;
 

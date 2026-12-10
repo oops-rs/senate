@@ -150,19 +150,15 @@ impl Front {
         Ok(crate::host::actor_owner(&paths, &host))
     }
 
-    /// The live session `selector` names, when the caller may act for it:
-    /// `peer` proved its process with a session proof, and the session's
-    /// bound process contains it.
+    /// Resolve a selector only for a peer verified to belong to its owner.
     pub(super) fn verify_selector_owner(
         &self,
         peer: Option<u32>,
         selector: &SessionSelector,
     ) -> Result<String, IpcError> {
-        let no_owner =
-            || IpcError::bad_request("The caller has no verified authority for that session");
         let (_, session) = self
             .locate_with_activity(selector, false)
-            .ok_or_else(no_owner)?;
+            .ok_or_else(|| self.no_session_authority(codes::BAD_REQUEST))?;
         self.verify_session_instance(peer, &session)?;
         Ok(session.session_id)
     }
@@ -172,25 +168,17 @@ impl Front {
         peer: Option<u32>,
         selector: &SessionSelector,
     ) -> Result<String, IpcError> {
-        let (_, session) = self.locate_with_activity(selector, false).ok_or_else(|| {
-            IpcError::new(
-                codes::NO_SESSION,
-                self.primary()
-                    .locale
-                    .pick("未找到已注册的调用会话。", "No registered calling session."),
-            )
-        })?;
-        if self.owns_session(&session, peer)? {
-            Ok(session.session_id)
-        } else {
-            Err(self.no_session_authority())
-        }
+        let (_, session) = self
+            .locate_with_activity(selector, false)
+            .ok_or_else(|| self.no_session_authority(codes::NO_SESSION))?;
+        self.verify_session_instance(peer, &session)?;
+        Ok(session.session_id)
     }
 
-    fn no_session_authority(&self) -> IpcError {
-        IpcError::bad_request(self.primary().locale.pick(
-            "调用进程无权使用此会话。",
-            "The caller has no verified authority for that session",
+    pub(super) fn no_session_authority(&self, code: &'static str) -> IpcError {
+        IpcError::new(code, self.primary().locale.pick(
+            "当前窗口的 Senate 连接已失效。请重新打开 Codex 或 Claude，恢复原会话后重试。",
+            "This window lost its Senate connection. Reopen Codex or Claude, resume the conversation, and try again.",
         ))
     }
 
@@ -202,33 +190,52 @@ impl Front {
         if self.owns_session(session, peer)? {
             Ok(())
         } else {
-            Err(self.no_session_authority())
+            Err(self.no_session_authority(codes::BAD_REQUEST))
         }
     }
 
     fn owns_session(&self, session: &Session, peer: Option<u32>) -> Result<bool, IpcError> {
+        let Some(peer) = peer else { return Ok(false) };
+        if session.state == SessionState::Stale && session.runtime == Runtime::Codex {
+            let shared = self.primary();
+            // The delivery route can report a thread unloaded while its
+            // native owner still runs. Only that same process instance can
+            // recover the local registration, including after daemon restart.
+            if let Some(owner) = shared
+                .store
+                .verified_native_owner(&session.session_id)
+                .map_err(internal)?
+                && owner.contains(peer, 64)
+                && shared
+                    .store
+                    .revive_native_codex(session, &owner)
+                    .map_err(internal)?
+            {
+                shared.publish(WatchEvent::Sessions);
+                shared.committees_changed.notify_one();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if !session.is_live() {
             return Ok(false);
         }
         if Shared::is_companion(session) {
-            return Ok(peer.is_some_and(|pid| {
-                self.senates.iter().any(|s| {
-                    lock(&s.companion).as_ref().is_some_and(|running| {
-                        running.session_id == session.session_id
-                            && running
-                                .owner
-                                .as_ref()
-                                .is_some_and(|owner| owner.contains(pid, 64))
-                    })
+            return Ok(self.senates.iter().any(|s| {
+                lock(&s.companion).as_ref().is_some_and(|running| {
+                    running.session_id == session.session_id
+                        && running
+                            .owner
+                            .as_ref()
+                            .is_some_and(|owner| owner.contains(peer, 64))
                 })
             }));
         }
         if Shared::is_managed_acp(session) {
-            return Ok(peer.is_some_and(|pid| {
-                self.senates
-                    .iter()
-                    .any(|s| s.managed_acp.owns(&session.session_id, pid))
-            }));
+            return Ok(self
+                .senates
+                .iter()
+                .any(|s| s.managed_acp.owns(&session.session_id, peer)));
         }
         let owner = match self.hosted_actor(&session.session_id, session.runtime)? {
             Some(owner) => Some(owner),
@@ -238,7 +245,7 @@ impl Front {
                 .verified_native_owner(&session.session_id)
                 .map_err(internal)?,
         };
-        Ok(owner.is_some_and(|owner| peer.is_some_and(|pid| owner.contains(pid, 64))))
+        Ok(owner.is_some_and(|owner| owner.contains(peer, 64)))
     }
 
     pub(super) fn caller_session(
@@ -292,14 +299,9 @@ impl Front {
         peer: Option<u32>,
         selector: &SessionSelector,
     ) -> Result<ipc::SessionIdentity, IpcError> {
-        let (shared, session) = self.locate_with_activity(selector, false).ok_or_else(|| {
-            IpcError::new(
-                codes::NO_SESSION,
-                self.primary()
-                    .locale
-                    .pick("未找到已注册的调用会话。", "No registered calling session."),
-            )
-        })?;
+        let (shared, session) = self
+            .locate_with_activity(selector, false)
+            .ok_or_else(|| self.no_session_authority(codes::NO_SESSION))?;
         self.verify_session_instance(peer, &session)?;
         let caller = Self::caller_info(&session);
         let me = shared.verified_me().await?;
@@ -426,8 +428,7 @@ impl Front {
         native: bool,
     ) -> Result<(), IpcError> {
         use crate::state::ClaimDecision;
-        let no_owner =
-            || IpcError::bad_request("The native session's process could not be verified");
+        let no_owner = || self.no_session_authority(codes::BAD_REQUEST);
         let peer = peer.ok_or_else(no_owner)?;
         let shared = self.primary();
         let stored = shared.store.session(&report.session_id).map_err(internal)?;

@@ -471,7 +471,10 @@ fn scenario() {
         println!("native_codex: read-only MCP (inbox) from the session's tree: served");
         // …and refused to a process outside it that names the same thread.
         let (text, error) = mcp_from_outside(h.dir.path(), h.paths.home(), "inbox");
-        assert!(error && text.contains("no verified authority"), "{text}");
+        assert!(
+            error && text.contains("resume the conversation, and try again"),
+            "{text}"
+        );
         println!("native_codex: the same tool from outside the tree: refused ({text})");
 
         // A question for the session reaches its thread, once.
