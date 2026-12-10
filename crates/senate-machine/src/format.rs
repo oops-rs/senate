@@ -1132,7 +1132,8 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             (Sender::Other, _, Locale::En) => format!("↳ reply with {answer}{back}"),
         }),
         Kind::Answer => answered_in_your_name(event, me, locale)
-            .or_else(|| acceptance_footer(event, me, locale)),
+            .or_else(|| acceptance_footer(event, me, locale))
+            .or_else(|| peer_reply(event, me, locale)),
         Kind::Status => acceptance_footer(event, me, locale),
         Kind::Chat if platform_thread_reply(event) => {
             let from = platform(event).unwrap_or_default();
@@ -1185,8 +1186,30 @@ pub fn footer(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
             Locale::Zh => format!("↳ 如果值得回复：{answer}{back}"),
             Locale::En => format!("↳ if a reply is useful: {answer}{back}"),
         }),
+        Kind::Note if !is_decision_proposal(event) => peer_reply(event, me, locale),
         _ => None,
     }
+}
+
+/// The rule that ends a courtesy loop between agents: an acknowledgement
+/// or thanks needs no reply. In the session's orientation card
+/// ([`crate::capabilities::session_start_card`]) and under each peer
+/// agent's answer or note ([`peer_reply`]).
+pub fn no_empty_ack(locale: Locale) -> &'static str {
+    locale.pick(
+        "若对方只是确认、致谢或已闭环且无新问题/新动作，无需再回复（避免来回客套）。",
+        "If this is only an acknowledgement or thanks with no new question or action, do not reply.",
+    )
+}
+
+/// [`no_empty_ack`] under an answer or note from another agent: not from a
+/// person, the Speaker or the committee, whose words people watch for.
+fn peer_reply(event: &Event, me: &Reader, locale: Locale) -> Option<String> {
+    let peer = event.from.as_senator().is_some()
+        && event.from != me.me
+        && event.on_behalf_of.is_none()
+        && !me.people.is_person_address(&event.from);
+    peer.then(|| format!("↳ {}", no_empty_ack(locale)))
 }
 
 /// `meta` key on an `answer` the daemon writes while its thread awaits
@@ -2743,7 +2766,12 @@ mod tests {
             let block = render_event(&e, &alice(), locale);
             let lines: Vec<&str> = block.lines().collect();
             assert_eq!(lines[0], header(&e, locale));
-            for line in &lines[1..] {
+            // The bridge's own footer is the one line outside the fence.
+            let foot = footer(&e, &alice(), locale);
+            for line in lines[1..]
+                .iter()
+                .filter(|line| foot.as_deref() != Some(**line))
+            {
                 assert!(
                     line.starts_with(FENCE),
                     "unfenced body line {line:?} in\n{block}"
@@ -2758,7 +2786,7 @@ mod tests {
             assert!(block.contains("│ (quoted) ↳ reply with"));
             assert!(block.contains("│ (quoted) [senate · x]"));
             assert!(block.contains("\n│\n"), "blank body lines stay fenced");
-            assert!(block.ends_with("│ tail"));
+            assert!(block.contains("│ tail"));
         }
     }
 
@@ -2813,6 +2841,57 @@ mod tests {
         ));
         assert!(footer(&e, &alice(), EN).is_none());
         assert!(footer(&e, &alice(), ZH).is_none());
+    }
+
+    #[test]
+    fn a_peers_answer_or_note_says_an_ack_needs_no_reply() {
+        let zh = "↳ 若对方只是确认、致谢或已闭环且无新问题/新动作，无需再回复（避免来回客套）。";
+        let en = "↳ If this is only an acknowledgement or thanks with no new question or action, do not reply.";
+        let answer = NewEvent::new(committee(), Kind::Answer, bob(), "thanks, fixed")
+            .to(alice().me)
+            .in_thread(Seq(118))
+            .into_event(Seq(119), Utc::now());
+        let note = NewEvent::new(committee(), Kind::Note, bob(), "timeline corrected")
+            .to(alice().me)
+            .into_event(Seq(120), Utc::now());
+        for e in [&answer, &note] {
+            assert_eq!(footer(e, &alice(), ZH).as_deref(), Some(zh));
+            assert_eq!(footer(e, &alice(), EN).as_deref(), Some(en));
+        }
+
+        // A person's answer, or a person's note relayed by the Speaker,
+        // still waits on a word back.
+        let from_person = NewEvent::new(committee(), Kind::Answer, addr("senator::bob"), "ok")
+            .to(alice().me)
+            .in_thread(Seq(118))
+            .into_event(Seq(121), Utc::now());
+        assert!(footer(&from_person, &alice(), EN).is_none());
+        let relayed = NewEvent::new(committee(), Kind::Note, Address::Speaker, "fyi")
+            .on_behalf_of(addr("senator::bob"))
+            .to(alice().me)
+            .into_event(Seq(122), Utc::now());
+        assert!(
+            footer(&relayed, &alice(), EN)
+                .unwrap()
+                .contains("acknowledgement:")
+        );
+
+        // Work handed over for acceptance asks for a verdict instead.
+        let delivered = NewEvent::new(committee(), Kind::Answer, bob(), "done")
+            .to(alice().me)
+            .in_thread(Seq(118))
+            .with_meta(ACCEPTANCE_META, serde_json::json!("senator::claude"))
+            .into_event(Seq(123), Utc::now());
+        for l in Locale::ALL {
+            let f = footer(&delivered, &alice(), l).unwrap();
+            assert!(f.contains("state=\"archived\""), "{f}");
+            assert!(!f.contains(zh) && !f.contains(en), "{f}");
+        }
+
+        // The orientation card says it once, too.
+        let roles = crate::capabilities::roles_for(false, None);
+        assert!(crate::capabilities::session_start_card(&roles, ZH).contains(&zh[4..]));
+        assert!(crate::capabilities::session_start_card(&roles, EN).contains(&en[4..]));
     }
 
     /// alice's agent claude, knowing alice is its user.
