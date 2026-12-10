@@ -112,19 +112,18 @@ fn command_on_path(name: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| {
         candidates.iter().any(|candidate| {
             let full = dir.join(candidate);
-            if !full.is_file() {
-                return false;
-            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                full.metadata()
-                    .map(|m| m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
+                full.is_file()
+                    && full
+                        .metadata()
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
             }
             #[cfg(not(unix))]
             {
-                true
+                full.is_file()
             }
         })
     })
