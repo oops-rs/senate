@@ -719,11 +719,124 @@ pub(super) fn run_join(
             output.print(&line);
         }
     }
-    if let (Some(duty), Some(session), Some(committee)) = (duty, session, committee) {
+    if let (Some(duty), Some(session), Some(committee)) = (duty, session, committee.clone()) {
         let line = rt.block_on(set_duty(&paths, session, committee, duty, settings.locale))?;
         println!("{line}");
     }
+    // Last, so it is the line the person's eye lands on.
+    if let Some(committee) = &committee {
+        let here = session_from_env();
+        let seat = here.map(|session| {
+            rt.block_on(daemon_call::<ipc::WhoamiReply>(
+                &paths,
+                &Request::Whoami { session },
+            ))
+            .inspect_err(|error| tracing::debug!(%error, "reading the seat's status"))
+            .ok()
+        });
+        if let Some(line) = join_status_line(committee, seat.as_ref(), settings.locale) {
+            println!("{line}");
+        }
+    }
     Ok(())
+}
+
+/// The one line `senate join` ends with: the committee, the calling
+/// session's seat, whether messages are pushed into it or wait for it to
+/// pull, and how many wait. `seat`: `None` with no calling session,
+/// `Some(None)` when the daemon could not say (nothing is printed then).
+fn join_status_line(
+    committee: &CommitteeId,
+    seat: Option<&Option<ipc::WhoamiReply>>,
+    locale: Locale,
+) -> Option<String> {
+    match seat {
+        None => Some(match locale {
+            Locale::Zh => format!(
+                "状态：{committee} · 这里还没有会话 · 用 senate spawn 启动可自动推送（托管）"
+            ),
+            Locale::En => format!(
+                "Status: {committee} · no session here yet · senate spawn starts one with \
+                 auto-push (hosted)"
+            ),
+        }),
+        Some(reply) => {
+            let reply = reply.as_ref()?;
+            let status = reply.seat?;
+            let name = reply.identity.alias.as_ref().map_or_else(
+                || senate_core::alias::short_name(&reply.identity.caller.senator),
+                ToString::to_string,
+            );
+            Some(status.line(committee, &name, locale))
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn senate_join_ends_with_the_seats_status_line() {
+    let c = CommitteeId::new("refund-v2").unwrap();
+    let reply = |alias: Option<&str>, seat| ipc::WhoamiReply {
+        identity: ipc::SessionIdentity {
+            caller: ipc::CallerSession {
+                session_id: "s-1".into(),
+                senator: "codex-01a2447a-946a-7253-89ad-577bad407dad"
+                    .parse()
+                    .unwrap(),
+                committee: Some(c.clone()),
+            },
+            alias: alias.map(|a| a.parse().unwrap()),
+            duty: None,
+            member: true,
+            chairs: Vec::new(),
+            desk: None,
+        },
+        capabilities: Vec::new(),
+        seat,
+    };
+    let unmanaged = ipc::SeatStatus {
+        hosted: false,
+        auto_push: false,
+        unread: 2,
+    };
+    let hosted = ipc::SeatStatus {
+        hosted: true,
+        auto_push: true,
+        unread: 0,
+    };
+    assert_eq!(
+        join_status_line(&c, Some(&Some(reply(None, Some(unmanaged)))), Locale::En).unwrap(),
+        "Status: refund-v2 · codex-01a2447a · manual-pull (unmanaged) · 2 unread"
+    );
+    assert_eq!(
+        join_status_line(
+            &c,
+            Some(&Some(reply(Some("reviewer"), Some(hosted)))),
+            Locale::En
+        )
+        .unwrap(),
+        "Status: refund-v2 · reviewer · auto-push (hosted) · 0 unread"
+    );
+    assert_eq!(
+        join_status_line(
+            &c,
+            Some(&Some(reply(Some("reviewer"), Some(unmanaged)))),
+            Locale::Zh
+        )
+        .unwrap(),
+        "状态：refund-v2 · reviewer · 手动拉取（非托管） · 2 条未读"
+    );
+    assert!(
+        join_status_line(&c, None, Locale::En)
+            .unwrap()
+            .starts_with("Status: refund-v2 · no session here yet")
+    );
+    // An older daemon, or one that could not say: nothing rather than a guess.
+    assert_eq!(join_status_line(&c, Some(&None), Locale::En), None);
+    assert_eq!(
+        join_status_line(&c, Some(&Some(reply(None, None))), Locale::En),
+        None
+    );
 }
 
 #[cfg(test)]

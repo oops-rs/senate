@@ -1083,6 +1083,7 @@ async fn serve_connection(
                                 crate::ipc::WhoamiReply {
                                     identity,
                                     capabilities,
+                                    seat: shared.seat_status(&session),
                                 }
                             });
                         (wrap(reply), false)

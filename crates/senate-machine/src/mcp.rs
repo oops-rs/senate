@@ -5766,6 +5766,7 @@ mod tests {
                             desk: None,
                         },
                         capabilities: Vec::new(),
+                        seat: None,
                     }),
                     Request::Duty { .. } => ipc::Reply::ok(&serde_json::json!({
                         "committee": "payments",
@@ -5906,6 +5907,7 @@ mod tests {
                     let reply = ipc::Reply::ok(&ipc::WhoamiReply {
                         identity,
                         capabilities,
+                        seat: None,
                     });
                     let mut out = serde_json::to_vec(&reply).unwrap();
                     out.push(b'\n');

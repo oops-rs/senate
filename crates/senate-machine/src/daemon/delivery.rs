@@ -459,6 +459,13 @@ impl Shared {
                     count = held.len(),
                     "held for the session's next hook"
                 );
+                self.nudge_unmanaged(
+                    session,
+                    items
+                        .iter()
+                        .filter(|i| held.contains(&i.key()))
+                        .map(|i| &i.event),
+                );
             }
             return Ok(false);
         }
@@ -581,6 +588,7 @@ impl Shared {
                 if held.is_empty() {
                     return Ok(false);
                 }
+                self.nudge_unmanaged(session, &batch.events);
                 self.observe_routes(
                     &held,
                     senate_observe_protocol::RoutePhase::HeldForHook,
@@ -630,6 +638,7 @@ impl Shared {
                 {
                     return Ok(true);
                 }
+                self.nudge_unmanaged(session, &batch.events);
                 if unreachable {
                     tracing::warn!(session = sid, %reason, "session unreachable; marking stale");
                     if !self.store.record_transport(session, false)? {

@@ -556,11 +556,26 @@ impl Shared {
     }
 
     /// Check one session with something not known seen. Returns when to
-    /// look at it again.
+    /// look at it again: what the check itself waits on, or a person's
+    /// nudge ([`super::nudge`]) coming due.
     async fn check_session(
         &self,
         session: &Session,
         rows: Vec<Tracked>,
+    ) -> anyhow::Result<Option<Instant>> {
+        let mut nudge_at = None;
+        let next = self.check_session_for(session, rows, &mut nudge_at).await?;
+        Ok(match (next, nudge_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
+    }
+
+    async fn check_session_for(
+        &self,
+        session: &Session,
+        rows: Vec<Tracked>,
+        nudge_at: &mut Option<Instant>,
     ) -> anyhow::Result<Option<Instant>> {
         let sid = session.session_id.as_str();
         let timing = self.timing.check;
@@ -600,6 +615,9 @@ impl Shared {
         if crate::host::unbound_context(&paths, &host).is_some() {
             return Ok(None);
         }
+        // Hosted, and none of this seen yet: the person hears of what a
+        // peer waits on before the wakes and the stuck note run out.
+        *nudge_at = self.nudge_unconsumed(session, &all());
 
         // What a wake is due for. A push comes first wherever one can be
         // made: held items wait for its retries, and an item a runtime
