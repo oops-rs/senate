@@ -1011,6 +1011,42 @@ impl Shared {
         Ok(posted)
     }
 
+    /// The person records a decision (the human's gavel): a `decision`
+    /// event on `committee` in their own name, in the thread `thread`
+    /// belongs to when given. Only the person writes one: the caller was
+    /// checked to be no agent, [`Self::post`] checks the origin of a write
+    /// in the person's name, and the server refuses a decision from an
+    /// agent.
+    pub(super) async fn on_record_decision(
+        &self,
+        committee: CommitteeId,
+        thread: Option<Seq>,
+        summary: String,
+        id: Option<EventId>,
+    ) -> Result<Posted, IpcError> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err(IpcError::bad_request(
+                self.locale
+                    .pick("决定的内容为空", "the decision's summary is empty"),
+            ));
+        }
+        let mut event = NewEvent::new(
+            committee.clone(),
+            Kind::Decision,
+            self.person(),
+            summary.to_owned(),
+        );
+        if let Some(seq) = thread {
+            let root = self.task_root(&committee, seq).await?;
+            event = event.in_thread(root.seq);
+        }
+        if let Some(id) = id {
+            event = event.with_id(id);
+        }
+        self.post(event).await
+    }
+
     /// Each senator named in `to`, written on `committee`, must be one: a
     /// person, a seated agent or an alias (resolved to the agent it stands
     /// for). Otherwise the message would wait for someone who does not
@@ -1201,5 +1237,162 @@ impl Shared {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use futures::FutureExt as _;
+
+    /// A daemon whose server keeps `log` and records what is appended.
+    fn decision_fixture(home: &Path, log: Vec<Event>) -> (Arc<Shared>, Arc<Mutex<Vec<NewEvent>>>) {
+        let codex = CodexAppServerAdapter {
+            transport: CodexConfig::default().transport().unwrap(),
+            routes: Default::default(),
+            lookup: None,
+            timeout: CODEX_PUSH_TIMEOUT,
+        };
+        let timing = Timing::default();
+        let (watch, _) = broadcast::channel(WATCH_CAPACITY);
+        let relay = Arc::new(Relay::new(
+            codex.transport.clone(),
+            (timing.backoff_base, timing.backoff_max),
+            watch.clone(),
+        ));
+        let appended = Arc::new(Mutex::new(Vec::<NewEvent>::new()));
+        let seen = Arc::clone(&appended);
+        let local: client::LocalTransport = Arc::new(move |request| {
+            let log = log.clone();
+            let seen = Arc::clone(&seen);
+            async move {
+                let body = if request.method() == reqwest::Method::POST {
+                    let bytes = request.body().and_then(|b| b.as_bytes()).unwrap();
+                    let event: NewEvent = serde_json::from_slice(bytes).unwrap();
+                    let stored = event.clone().into_event(Seq(9), chrono::Utc::now());
+                    seen.lock().unwrap().push(event);
+                    serde_json::to_string(&api::AppendResponse {
+                        event: stored,
+                        duplicate: false,
+                    })
+                    .unwrap()
+                } else {
+                    let after: u64 = request
+                        .url()
+                        .query_pairs()
+                        .find(|(k, _)| k == "after")
+                        .map(|(_, v)| v.parse().unwrap())
+                        .unwrap();
+                    let events: Vec<_> = log.iter().filter(|e| e.seq.0 == after + 1).collect();
+                    serde_json::json!({"events": events, "has_more": false}).to_string()
+                };
+                Ok(axum::http::Response::new(body).into())
+            }
+            .boxed()
+        });
+        let shared = Shared::open(
+            BridgeConfig::new("http://fixture.invalid", "", "alice".parse().unwrap()),
+            &home.join("state.db"),
+            0,
+            &Common {
+                scope_fixture: false,
+                local: Some(local),
+                owned_codex_backends: false,
+                #[cfg(target_os = "macos")]
+                protected_hosting: false,
+                observe: None,
+                host_binary: PathBuf::new(),
+                timing,
+                codex,
+                relay,
+                watch,
+                notifications: None,
+                companion_config: CompanionConfig::default(),
+                home: home.to_path_buf(),
+                codex_sessions: Default::default(),
+            },
+            false,
+        )
+        .unwrap();
+        (shared, appended)
+    }
+
+    #[tokio::test]
+    async fn the_person_records_a_decision_in_their_own_name_in_the_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let committee = CommitteeId::new("senate").unwrap();
+        let agent: Address = "senator::claude-1".parse().unwrap();
+        let ts = chrono::Utc::now();
+        let root = NewEvent::new(committee.clone(), Kind::Request, agent.clone(), "ship it?")
+            .into_event(Seq(3), ts);
+        let reply = NewEvent::new(committee.clone(), Kind::Answer, agent, "ready")
+            .in_thread(Seq(3))
+            .into_event(Seq(5), ts);
+        let (shared, appended) = decision_fixture(home.path(), vec![root, reply]);
+
+        // Named by any seq in the thread, it lands on the root.
+        let id = EventId::new();
+        let posted = shared
+            .on_record_decision(
+                committee.clone(),
+                Some(Seq(5)),
+                "  Ship v0.17 on Friday  ".into(),
+                Some(id.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(posted.thread, Some(Seq(3)));
+        // Without a thread, it stands on its own.
+        shared
+            .on_record_decision(committee.clone(), None, "Freeze the IPC".into(), None)
+            .await
+            .unwrap();
+
+        let appended = appended.lock().unwrap().clone();
+        assert_eq!(appended.len(), 2);
+        let alice: Address = "senator::alice".parse().unwrap();
+        for event in &appended {
+            assert_eq!(event.kind, Kind::Decision);
+            assert_eq!(event.from, alice);
+            assert_eq!(event.committee, committee);
+        }
+        assert_eq!(appended[0].thread, Some(Seq(3)));
+        assert_eq!(appended[0].body, "Ship v0.17 on Friday");
+        assert_eq!(appended[0].id, id);
+        assert_eq!(appended[1].thread, None);
+        assert_eq!(appended[1].body, "Freeze the IPC");
+    }
+
+    #[tokio::test]
+    async fn a_decision_is_refused_when_empty_or_written_from_a_session() {
+        let home = tempfile::tempdir().unwrap();
+        let committee = CommitteeId::new("senate").unwrap();
+        let (shared, appended) = decision_fixture(home.path(), Vec::new());
+
+        let empty = shared
+            .on_record_decision(committee.clone(), None, "   ".into(), None)
+            .await
+            .unwrap_err();
+        assert!(empty.message.contains("empty"), "{}", empty.message);
+
+        // A write in the person's name from an agent's session is refused
+        // before it reaches the server; from the person's terminal or the
+        // app it stands.
+        for (origin, allowed) in [
+            ("session", false),
+            ("unverified", false),
+            ("person-terminal", true),
+            ("app", true),
+        ] {
+            let result = approval_guard::VERIFIED_ORIGIN
+                .scope(
+                    origin,
+                    shared.on_record_decision(committee.clone(), None, "Decide".into(), None),
+                )
+                .await;
+            assert_eq!(result.is_ok(), allowed, "{origin}: {result:?}");
+        }
+        assert_eq!(appended.lock().unwrap().len(), 2);
     }
 }

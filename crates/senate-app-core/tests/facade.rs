@@ -1346,3 +1346,183 @@ async fn app_links_read_the_installation_and_resolve_history_ids_without_acting(
     }
     drop(daemon);
 }
+
+/// The human's gavel: a decision recorded as the person, alone or as a
+/// thread is closed; a refused decision leaves the thread open.
+#[tokio::test]
+async fn the_person_records_decisions_and_closes_threads_with_one() {
+    use senate_app_core::working_set::{close_thread_with_decision, record_decision};
+
+    let (dir, socket, world) = setup();
+    let daemon = FakeDaemon::start(&socket, world.clone());
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    core.start(Arc::new(Listener::default())).unwrap();
+    let decisions = |world: &Mutex<common::World>| -> Vec<Request> {
+        world
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| matches!(r, Request::RecordDecision { .. } | Request::Task { .. }))
+            .cloned()
+            .collect()
+    };
+
+    // Empty: refused here, nothing sent.
+    let empty = record_decision(core.clone(), "refund-v2".into(), None, "  ".into()).await;
+    assert!(matches!(empty, Err(CoreError::Invalid { .. })), "{empty:?}");
+    assert!(decisions(&world).is_empty());
+
+    record_decision(
+        core.clone(),
+        "refund-v2".into(),
+        Some(118),
+        "  Refunds over $500 need approval ".into(),
+    )
+    .await
+    .unwrap();
+    match decisions(&world).as_slice() {
+        [
+            Request::RecordDecision {
+                committee,
+                thread,
+                summary,
+                id,
+            },
+        ] => {
+            assert_eq!(committee.as_str(), "refund-v2");
+            assert_eq!(*thread, Some(Seq(118)));
+            assert_eq!(summary, "Refunds over $500 need approval");
+            assert!(id.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A refused decision leaves the thread open.
+    world.lock().unwrap().requests.clear();
+    let refused = close_thread_with_decision(
+        core.clone(),
+        "refund-v2".into(),
+        131,
+        Some("refuse this".into()),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(CoreError::Failed { .. })),
+        "{refused:?}"
+    );
+    let sent = decisions(&world);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(sent[0], Request::RecordDecision { .. }));
+
+    // Recorded in the thread, then closed.
+    world.lock().unwrap().requests.clear();
+    close_thread_with_decision(
+        core.clone(),
+        "refund-v2".into(),
+        131,
+        Some("Use staging".into()),
+    )
+    .await
+    .unwrap();
+    let sent = decisions(&world);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [
+                Request::RecordDecision {
+                    thread: Some(Seq(131)),
+                    ..
+                },
+                Request::Task {
+                    thread: Seq(131),
+                    as_person: true,
+                    ..
+                },
+            ]
+        ),
+        "{sent:?}"
+    );
+
+    // Without a decision (or a blank one) it only closes.
+    for decision in [None, Some(" ".to_string())] {
+        world.lock().unwrap().requests.clear();
+        close_thread_with_decision(core.clone(), "refund-v2".into(), 118, decision)
+            .await
+            .unwrap();
+        let sent = decisions(&world);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Request::Task {
+                    thread: Seq(118),
+                    ..
+                }]
+            ),
+            "{sent:?}"
+        );
+    }
+    drop(daemon);
+}
+
+/// A thread's checklist, a paused session's auto-resume outcome and what
+/// holds a session up reach the app.
+#[tokio::test]
+async fn step_counts_auto_resume_notes_and_status_details_reach_the_app() {
+    use senate_machine::ipc::{AutoResume, AutoResumeOutcome};
+
+    let (dir, socket, world) = setup();
+    {
+        let mut w = world.lock().unwrap();
+        w.sessions = common::hosted_sessions();
+        // `reviewer` is paused, and the last start could not bring it back.
+        w.sessions.rows[1].paused = true;
+        let at = chrono::Utc::now();
+        w.status.auto_resume = vec![
+            AutoResume {
+                agent: "reviewer".parse().unwrap(),
+                paused_at: at,
+                at,
+                outcome: AutoResumeOutcome::DirMissing,
+                detail: Some("/Users/alice/dev/gone".into()),
+                dropped: Vec::new(),
+            },
+            // Resumed: nothing to say, even were it paused again.
+            AutoResume {
+                agent: "claude".parse().unwrap(),
+                paused_at: at,
+                at,
+                outcome: AutoResumeOutcome::Resumed,
+                detail: None,
+                dropped: Vec::new(),
+            },
+        ];
+        let step = |id: &str, done| senate_core::Step {
+            id: id.into(),
+            label: id.into(),
+            done,
+        };
+        w.threads[0].steps = vec![step("read", true), step("fix", true), step("test", false)];
+    }
+    let daemon = FakeDaemon::start(&socket, world);
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    let s = until(&listener, "sessions, status and inbox read", |s| {
+        s.sessions.len() == 2 && s.inbox.len() == 2 && s.sessions[1].auto_resume_note.is_some()
+    })
+    .await;
+
+    let lead = &s.sessions[0];
+    assert_eq!(lead.status_detail.as_deref(), Some("permission"));
+    assert_eq!(lead.auto_resume_note, None);
+    let reviewer = &s.sessions[1];
+    assert_eq!(reviewer.auto_resume_note.as_deref(), Some("dir_missing"));
+    assert_eq!(reviewer.status_detail, None);
+
+    let t118 = s.inbox.iter().find(|t| t.root == 118).unwrap();
+    assert_eq!((t118.steps_done, t118.steps_total), (2, 3));
+    let t131 = s.inbox.iter().find(|t| t.root == 131).unwrap();
+    assert_eq!((t131.steps_done, t131.steps_total), (0, 0));
+    drop(daemon);
+}

@@ -16,7 +16,7 @@ use senate_core::{
     ThreadSummary,
 };
 use senate_machine::approvals::Approval;
-use senate_machine::ipc::{SenateDocket, SessionRow, StatusReply, StreamState};
+use senate_machine::ipc::{SenateDocket, SessionActivity, SessionRow, StatusReply, StreamState};
 use senate_machine::session::Runtime;
 use serde::Serialize;
 
@@ -278,11 +278,62 @@ pub struct HostedSession {
     /// where it was.
     pub paused: bool,
     pub host_warning: Option<String>,
+    /// Why the last daemon start did not bring this paused session back
+    /// (`resume_on_start`): `dir_missing`, `disabled`, `already_attempted`,
+    /// `interrupted` or `failed:<summary>`. `None` when it was resumed, is
+    /// not paused, or was not tried.
+    #[uniffi(default = None)]
+    pub auto_resume_note: Option<String>,
+    /// What holds it up, more precisely than its attention tier:
+    /// `permission` (a runtime's permission prompt Senate can answer),
+    /// `choice` (a choice seen waiting on its screen) or `not_responding`
+    /// (messages for it are not getting through).
+    #[uniffi(default = None)]
+    pub status_detail: Option<String>,
+}
+
+impl HostedSession {
+    /// The session `r`, with what the daemon's `status` says of it.
+    pub(crate) fn of(r: &SessionRow, status: Option<&StatusReply>) -> Self {
+        Self {
+            auto_resume_note: auto_resume_note(r, status),
+            ..Self::from(r)
+        }
+    }
+}
+
+/// Why the last start's auto-resume left `r` paused, when it did.
+fn auto_resume_note(r: &SessionRow, status: Option<&StatusReply>) -> Option<String> {
+    use senate_machine::ipc::AutoResumeOutcome as O;
+    if !r.paused {
+        return None;
+    }
+    status?
+        .auto_resume
+        .iter()
+        .rfind(|a| a.agent == r.primary)
+        .filter(|a| !matches!(a.outcome, O::Resumed | O::AlreadyRunning))
+        .map(senate_machine::ipc::AutoResume::reason)
+}
+
+/// [`HostedSession::status_detail`] from the facts on the row.
+fn status_detail(r: &SessionRow) -> Option<String> {
+    let detail = match &r.prompt {
+        Some(p) if p.screen => "choice",
+        Some(_) => "permission",
+        None if r.delivery.stuck || r.delivery.activity == Some(SessionActivity::NotResponding) => {
+            "not_responding"
+        }
+        None => return None,
+    };
+    Some(detail.to_owned())
 }
 
 impl From<&SessionRow> for HostedSession {
     fn from(r: &SessionRow) -> Self {
         Self {
+            auto_resume_note: None,
+            status_detail: status_detail(r),
             attention_tier: Some(r.attention_tier),
             attention_since: r.attention_since,
             label: r.label(),
@@ -527,6 +578,11 @@ pub struct CommissionThread {
     pub next_owner: Option<String>,
     pub awaiting_acceptance: bool,
     pub linked_downstream: Option<LinkedDownstreamView>,
+    /// The task card's checklist: steps done of all, `0` of `0` without one.
+    #[uniffi(default = 0)]
+    pub steps_done: u32,
+    #[uniffi(default = 0)]
+    pub steps_total: u32,
 }
 
 /// An open thread waiting on the person. Addresses are bracketed mentions;
@@ -592,6 +648,11 @@ pub struct InboxThread {
     pub next_owner: Option<String>,
     pub awaiting_acceptance: bool,
     pub linked_downstream: Option<LinkedDownstreamView>,
+    /// The task card's checklist: steps done of all, `0` of `0` without one.
+    #[uniffi(default = 0)]
+    pub steps_done: u32,
+    #[uniffi(default = 0)]
+    pub steps_total: u32,
 }
 
 /// A Codex app-server approval request the daemon relays.
@@ -734,7 +795,7 @@ impl AppState {
                 .sessions
                 .iter()
                 .flat_map(|s| &s.rows)
-                .map(HostedSession::from)
+                .map(|r| HostedSession::of(r, model.status.as_ref()))
                 .collect()
         } else {
             Vec::new()
@@ -1187,7 +1248,18 @@ pub(crate) fn commission_thread(c: &CommissionEntry, locale: Locale) -> Commissi
         next_owner: t.next_owner.as_ref().map(Address::in_text),
         awaiting_acceptance: t.awaiting_acceptance,
         linked_downstream: linked_downstream_view(t.linked_downstream.as_ref(), locale),
+        steps_done: step_counts(t).0,
+        steps_total: step_counts(t).1,
     }
+}
+
+/// A thread's checklist as steps done and steps in all.
+pub(crate) fn step_counts(t: &ThreadSummary) -> (u32, u32) {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    (
+        count(t.steps.iter().filter(|s| s.done).count()),
+        count(t.steps.len()),
+    )
 }
 
 pub(crate) fn inbox_thread(w: &Waiting, locale: Locale) -> InboxThread {
@@ -1252,6 +1324,8 @@ pub(crate) fn inbox_thread(w: &Waiting, locale: Locale) -> InboxThread {
         next_owner: t.next_owner.as_ref().map(Address::in_text),
         awaiting_acceptance: t.awaiting_acceptance,
         linked_downstream: linked_downstream_view(t.linked_downstream.as_ref(), locale),
+        steps_done: step_counts(t).0,
+        steps_total: step_counts(t).1,
     }
 }
 
@@ -1529,6 +1603,8 @@ pub(crate) mod inbox_fixtures {
             prompt_answerable: true,
             paused: false,
             host_warning: None,
+            auto_resume_note: None,
+            status_detail: Some("permission".to_string()),
         }
     }
 
@@ -1589,6 +1665,8 @@ pub(crate) mod inbox_fixtures {
             next_owner: None,
             awaiting_acceptance: false,
             linked_downstream: None,
+            steps_done: 0,
+            steps_total: 0,
         }
     }
 
@@ -1643,6 +1721,8 @@ pub(crate) mod inbox_fixtures {
             next_owner: None,
             awaiting_acceptance: bucket == "pending_acceptance",
             linked_downstream: None,
+            steps_done: 0,
+            steps_total: 0,
         }
     }
 }

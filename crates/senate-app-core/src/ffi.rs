@@ -1349,7 +1349,7 @@ impl AppCore {
 }
 
 impl AppCore {
-    fn locale(&self) -> Locale {
+    pub(crate) fn locale(&self) -> Locale {
         *self.locale.lock().unwrap_or_else(|e| e.into_inner())
     }
 

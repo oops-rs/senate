@@ -157,7 +157,11 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 PersonWrite
             }
         }
-        Request::Take { .. } | Request::MemoryEdit { .. } | Request::Say { .. } => PersonWrite,
+        // The person's own word, in their own name: never a session's.
+        Request::Take { .. }
+        | Request::MemoryEdit { .. }
+        | Request::Say { .. }
+        | Request::RecordDecision { .. } => PersonWrite,
 
         Request::VerifyHostOperator
         | Request::OpenCommittee { .. }
@@ -574,6 +578,10 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
                 "Only the human Speaker can open or dissolve a joint mandate.",
             )
         }
+        Request::RecordDecision { .. } => locale.pick(
+            "决定由本人记录：请用 propose_decision 提议，或请本人在自己的终端或 Senate app 中记录",
+            "Only the person records a decision: propose one with `propose_decision`, or ask the person to record it from their own terminal or the Senate app",
+        ),
         Request::ArchiveCommittee { .. } => {
             "Archiving a committee is the Speaker's own act: use your Senate MCP tools or ask the person to run `senate committees archive` from their own terminal"
         }
@@ -1844,6 +1852,49 @@ mod tests {
                 })
                 .await;
         }
+    }
+
+    /// The human's gavel: recording a decision is the person's own write,
+    /// guarded like `say` and `take` (refused from an agent's process tree,
+    /// never served on a session's authority), and not a Speaker-level act
+    /// that waits on a confirmation.
+    #[test]
+    fn recording_a_decision_is_person_only() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "op": "record_decision", "committee": "senate", "thread": 7, "summary": "Ship it"
+        }))
+        .unwrap();
+        assert!(matches!(
+            &request,
+            Request::RecordDecision { thread: Some(senate_core::Seq(7)), summary, .. } if summary == "Ship it"
+        ));
+        assert_eq!(request_effect(&request), RequestEffect::PersonWrite);
+        assert!(request_effect(&request).requires_operator());
+        assert!(!crate::app_confirmation::required(&request));
+        // No session selector: nothing a session could lend it.
+        assert_eq!(session_selector(&request), None);
+        assert!(!requires_role_proof(&request));
+        // An agent is refused, told to propose instead.
+        for locale in [Locale::En, Locale::Zh] {
+            let guidance = person_only_in(&request, locale).expect("person-only");
+            assert!(guidance.contains("propose_decision"), "{guidance}");
+            assert_eq!(agent_refusal_guidance(&request, locale), guidance);
+        }
+        // Behind SSH it stands with `say`: not one of the moved operator
+        // writes.
+        assert!(!refused_behind_ssh(&request));
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            ipc::proof_kind(&request),
+            Some((crate::mac_scope::ProofKind::Operator, true))
+        );
+        // Same tier as the person's other thread writes.
+        let say: Request = serde_json::from_value(serde_json::json!({
+            "op": "say", "session": {}, "kind": "note", "body": "hi"
+        }))
+        .unwrap();
+        assert_eq!(request_effect(&request), request_effect(&say));
+        assert_eq!(person_only(&say).is_some(), person_only(&request).is_some());
     }
 
     #[test]
