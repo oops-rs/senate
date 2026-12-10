@@ -767,6 +767,7 @@ async fn streams_follow_sessions_and_configured_committees() {
             hosted_unbound: Default::default(),
             host_health: Default::default(),
             hosted_viewer_unavailable: Default::default(),
+            hosted_codex_unavailable: Default::default(),
             delivery: Default::default(),
             dropped_hooks: None,
             queue: status.queue,

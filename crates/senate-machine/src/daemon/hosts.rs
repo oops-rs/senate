@@ -941,7 +941,9 @@ impl Shared {
                 .map_err(|e| IpcError::bad_request(e.to_string()))?;
             session.cwd = tree.path.clone();
         }
-        self.refuse_running_host(&Paths::new(&self.home), &session.session_id)?;
+        let paths = Paths::new(&self.home);
+        self.recover_dead_codex_host(&session).await?;
+        self.refuse_running_host(&paths, &session.session_id)?;
         if !session.cwd.is_dir() {
             if session.runtime == Runtime::Agy
                 && let Some(root) = session.git_root.as_ref().filter(|p| p.is_dir())
@@ -995,6 +997,71 @@ impl Shared {
             )
         })
         .await
+    }
+
+    /// Reap a terminal from an earlier release that did not watch its lease.
+    /// A full or unresponsive listener is inconclusive. Recover only when
+    /// the dedicated socket has no listener, and use the host's verified stop IPC.
+    pub(super) async fn recover_dead_codex_host(&self, session: &Session) -> Result<(), IpcError> {
+        let sid = &session.session_id;
+        let Some(id) = self.store.codex_backend(sid).map_err(internal)? else {
+            return Ok(());
+        };
+        let paths = Paths::new(&self.home);
+        if host::running(&paths, &id).map_err(IpcError::internal)? {
+            if host::awaiting_publication(&paths, &id)
+                || self.store.session_host(sid).map_err(internal)?.as_ref() != Some(&id)
+                || !host::codex_backend::listener_gone(&paths, &id).await
+            {
+                return Ok(());
+            }
+            let committee = session.committee().cloned().ok_or_else(|| {
+                IpcError::bad_request("The hosted Codex session has no recorded committee")
+            })?;
+            let note = NewEvent::new(
+                committee,
+                Kind::Note,
+                self.person(),
+                self.locale.pick(
+                    format!("{} 的专用 Codex 后端已退出，Senate 正在关闭失去连接的终端。", session.agent),
+                    format!("The dedicated Codex backend for {} exited. Senate is closing its disconnected terminal.", session.agent),
+                ),
+            );
+            let _audit = self.track_stop_notice(note.id.clone(), &session.agent);
+            let notice_id = note.id.clone();
+            let stopped = async {
+                let stop = host::control::begin_stop(&paths, &id, true, note, None, false).await?;
+                host::control::wait_stopped(stop).await
+            }
+            .await;
+            if let Err(error) = stopped
+                && host::running(&paths, &id).map_err(IpcError::internal)?
+            {
+                return Err(error);
+            }
+            self.store
+                .publish_stop_notice(&notice_id, None)
+                .map_err(internal)?;
+            self.host_notices_ready.notify_one();
+        }
+        // A push holding the old session must finish before its route is removed.
+        let _binding = self.session_bindings.write().await;
+        self.store.mark_host_gone(sid, &id).map_err(internal)?;
+        self.store.clear_codex_backend(sid, &id).map_err(internal)
+    }
+
+    pub(super) fn prune_stopped_codex_backends(&self) -> Result<(), StoreError> {
+        let Ok(_binding) = self.session_bindings.try_write() else {
+            return Ok(());
+        };
+        let paths = Paths::new(&self.home);
+        for (session, host) in self.store.codex_backends()? {
+            if !host::running(&paths, &host)? {
+                self.store.mark_host_gone(&session, &host)?;
+                self.store.clear_codex_backend(&session, &host)?;
+            }
+        }
+        Ok(())
     }
 
     fn refuse_running_host(&self, paths: &Paths, session_id: &str) -> Result<(), IpcError> {

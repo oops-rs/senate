@@ -779,8 +779,8 @@ impl DaemonIdentity {
                 return false;
             }
         }
-        // Advisory on unsigned macOS and unprovisioned Linux. The installed
-        // path is stable across replacement of the managed executable.
+        // Compare the executable paths captured from the kernel. A service
+        // upgrade can atomically replace the file at the installed path.
         candidate.executable == self.executable && candidate.process.live()
     }
 }
@@ -1374,6 +1374,15 @@ pub async fn run(
             Ok(())
         }),
         _ = terminate.recv() => child.stop_group().await,
+        _ = async {
+            match &mut backend_lease {
+                Some(lease) => { let _ = lease.read_u8().await; }
+                None => std::future::pending().await,
+            }
+        } => {
+            tracing::warn!(%id, "the dedicated Codex backend exited; stopping its terminal");
+            child.stop_group().await
+        }
         _ = vanished(&dir) => {
             tracing::warn!(dir = %dir.display(), "the host's directory is gone; stopping its TUI");
             child.stop_group().await
@@ -1987,6 +1996,7 @@ pub(crate) struct HostStatus {
     pub(crate) hosted: BTreeMap<String, Option<String>>,
     pub(crate) unbound: BTreeMap<String, String>,
     pub(crate) viewer_unavailable: BTreeSet<String>,
+    pub(crate) codex_unavailable: BTreeSet<String>,
     pub(crate) health: BTreeMap<String, ipc::HostHealth>,
 }
 
@@ -2012,6 +2022,13 @@ pub(crate) fn status(
             }
             if !awaiting_publication(paths, &id) && viewer_activity(paths, &id).is_none() {
                 status.viewer_unavailable.insert(session.session_id.clone());
+            }
+            // Read-only status can open a database from before dedicated backends.
+            if session.runtime == crate::session::Runtime::Codex
+                && matches!(store.codex_backend(&session.session_id), Ok(Some(backend)) if backend == id)
+                && codex_backend::unavailable(paths, &id)
+            {
+                status.codex_unavailable.insert(session.session_id.clone());
             }
         }
     }

@@ -226,6 +226,7 @@ pub fn launchd_plist(spec: &Spec, senated: &Path) -> String {
         xml(&text(senated))
     );
     out.push_str("  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n");
+    out.push_str("  <key>AbandonProcessGroup</key>\n  <true/>\n");
     for key in ["SoftResourceLimits", "HardResourceLimits"] {
         let limit = crate::fd::SERVICE_LIMIT;
         let _ = writeln!(
@@ -1984,6 +1985,8 @@ mod tests {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
+  <true/>
+  <key>AbandonProcessGroup</key>
   <true/>
   <key>SoftResourceLimits</key>
   <dict>

@@ -207,6 +207,13 @@ impl Shared {
             }
         };
         let paths = Paths::new(&self.home);
+        if let Err(error) = self.recover_dead_codex_host(&target.session).await {
+            return Some(record(
+                AutoResumeOutcome::Failed,
+                Some(summary(&error.message)),
+                Vec::new(),
+            ));
+        }
         if let Ok(Some(host)) = self.store.session_host(&target.session.session_id)
             && crate::host::running(&paths, &host).unwrap_or(false)
         {

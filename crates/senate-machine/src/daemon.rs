@@ -2135,6 +2135,9 @@ impl Shared {
         if let Err(e) = self.checked_live_sessions() {
             tracing::warn!("session sweep failed: {e}");
         }
+        if let Err(error) = self.prune_stopped_codex_backends() {
+            tracing::warn!(%error, "pruning stopped dedicated Codex backends");
+        }
         let paths = Paths::new(&self.home);
         if let Err(e) = self.store.prune_delivery(RETENTION) {
             tracing::warn!("pruning state failed: {e}");

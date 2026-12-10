@@ -3915,6 +3915,9 @@ pub struct StatusReply {
     /// Running hosts without a readable viewer activity record.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub hosted_viewer_unavailable: std::collections::BTreeSet<String>,
+    /// Running terminals whose dedicated Codex backend has disappeared.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub hosted_codex_unavailable: std::collections::BTreeSet<String>,
     /// By session id, for the live sessions with a message held for them
     /// or handed to them and not yet in their own record.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
