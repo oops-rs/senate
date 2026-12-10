@@ -265,6 +265,23 @@ final class CoreStore {
         return made
     }
     @ObservationIgnored private var madePage: ConversationPage?
+    /// The thread opened over this pane's page, as Messages opens a reply
+    /// thread over the conversation: nil when none. Each pane (a split
+    /// pane has a store of its own) has its own.
+    private(set) var focusedThread: FocusedThread?
+    /// The focused thread as last read, and a failure to read it.
+    private(set) var focusedThreadView: ThreadView?
+    private(set) var focusedThreadError: String?
+    /// The focused thread's own web page: the timeline's stays where it is
+    /// (and where the reader was in it) under the overlay. Made the first
+    /// time a thread is focused.
+    var focusPage: ConversationPage {
+        if let madeFocusPage { return madeFocusPage }
+        let made = ConversationPage(store: self)
+        madeFocusPage = made
+        return made
+    }
+    @ObservationIgnored private var madeFocusPage: ConversationPage?
     @ObservationIgnored private let defaults: UserDefaults
     /// The window this store shows in, once it is on screen.
     @ObservationIgnored private(set) weak var window: NSWindow?
@@ -383,6 +400,7 @@ final class CoreStore {
         // Scene pages hold the old Senate's grants and storage: closed.
         for id in Array(scenePages.keys) { dropScenePage(id) }
         thread = nil
+        closeThreadFocus()
         place = .section(.inbox)
     }
 
@@ -518,6 +536,8 @@ final class CoreStore {
             Task { await loadConference(id) }
         }
         if old != place {
+            // A thread focused over the page left belongs to that page.
+            closeThreadFocus()
             input.pageChanged()
             syncTimeline()
         }
@@ -563,8 +583,22 @@ final class CoreStore {
     /// was read of it.
     func row(_ key: String) -> InboxThread? {
         if let row = state.inbox.first(where: { $0.key == key }) { return row }
-        guard let thread, "\(thread.committee):\(thread.root)" == key else { return nil }
-        return InboxThread(read: thread)
+        guard let read = readThread(key) else { return nil }
+        return InboxThread(read: read)
+    }
+
+    /// A thread as last read here, by its key: the open thread's page, else
+    /// the thread focused over this pane.
+    func readThread(_ key: String) -> ThreadView? {
+        for view in [thread, focusedThreadView] {
+            if let view, "\(view.committee):\(view.root)" == key { return view }
+        }
+        return nil
+    }
+
+    /// A thread as last read here, by its committee and root.
+    func readThread(committee: String, root: UInt64) -> ThreadView? {
+        readThread("\(committee):\(root)")
     }
 
     /// Open a thread by its committee and root, whether or not it waits on
@@ -593,6 +627,33 @@ final class CoreStore {
     /// lives in its own top row.
     var secretaryCommittee: String {
         secretary?.committee ?? secretarySession?.committee ?? "office"
+    }
+
+    /// The Secretary seats besides the default one: the other sessions on
+    /// the Secretary's committee (more secretaries, A2A seats). Empty for
+    /// the one personal Secretary, which keeps its single row.
+    var additionalSecretaries: [SessionLine] {
+        Self.additionalSecretaries(
+            groups: state.groups,
+            committee: secretaryCommittee,
+            primary: secretarySession?.sessionId,
+            showInactive: showInactive
+        )
+    }
+
+    /// The sessions on `committee` other than `primary`, by name: inactive
+    /// ones only with Show inactive, unless something waits on the person.
+    nonisolated static func additionalSecretaries(
+        groups: [SessionGroup], committee: String, primary: String?, showInactive: Bool
+    ) -> [SessionLine] {
+        var seen = Set<String>()
+        return groups.lazy.flatMap(\.sessions)
+            .filter { s in
+                s.committee == committee && s.sessionId != primary
+                    && (showInactive || s.active || s.status == .needsYou)
+                    && seen.insert(s.sessionId).inserted
+            }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
     /// The sidebar's committees, with temporary delegates filed under their
@@ -874,12 +935,14 @@ final class CoreStore {
         reveal = nil
         quickJumpShown = false
         for id in Array(scenePages.keys) { dropScenePage(id) }
-        if let page = madePage {
-            madePage = nil
+        closeThreadFocus()
+        for page in [madePage, madeFocusPage].compactMap({ $0 }) {
             page.web.stopLoading()
             page.web.configuration.userContentController.removeAllScriptMessageHandlers()
             page.web.removeFromSuperview()
         }
+        madePage = nil
+        madeFocusPage = nil
         app.unregister(self)
     }
 
@@ -962,10 +1025,65 @@ final class CoreStore {
 
     /// The thread shown for `row`: the one read for it, if that is it.
     func threadView(for row: InboxThread) -> ThreadView? {
-        guard let thread, thread.committee == row.committee, thread.root == row.root else {
-            return nil
+        readThread(committee: row.committee, root: row.root)
+    }
+
+    // MARK: Thread focus
+
+    /// Open a thread over this pane's page, iMessage-style: the page stays
+    /// (scrolled where it was) behind a frosted backdrop, nothing is pushed
+    /// on the stack, and the inspector follows the thread until it closes.
+    func openThreadFocus(committee: String, seq: UInt64) {
+        let next = FocusedThread(committee: committee, seq: seq)
+        guard focusedThread != next else { return }
+        focusedThread = next
+        focusedThreadError = nil
+        if let view = focusedThreadView, view.committee != committee || view.root != seq {
+            focusedThreadView = nil
         }
-        return thread
+        Task { await loadFocusedThread() }
+    }
+
+    /// Back to the page under the focused thread, as it was.
+    func closeThreadFocus() {
+        guard focusedThread != nil || focusedThreadView != nil || focusedThreadError != nil else { return }
+        focusedThread = nil
+        focusedThreadView = nil
+        focusedThreadError = nil
+    }
+
+    /// Leave the overlay for the focused thread's own page.
+    func expandThreadFocus() {
+        guard let focus = focusedThread else { return }
+        closeThreadFocus()
+        openThread(committee: focus.committee, root: focus.seq)
+    }
+
+    /// Read the focused thread (the person opened it: it is marked read).
+    func loadFocusedThread() async {
+        guard let core, let focus = focusedThread else { return }
+        do {
+            let view = try await core.thread(committee: focus.committee, thread: focus.seq)
+            guard focusedThread == focus else { return }
+            focusedThreadView = view
+            focusedThreadError = nil
+            threads.remember(view)
+            threads.markSeen(focus.key)
+        } catch {
+            guard focusedThread == focus else { return }
+            focusedThreadError = describe(error)
+        }
+    }
+
+    /// Reply in the focused thread with what is written to it.
+    func sendFocusedReply() async {
+        guard let focus = focusedThread else { return }
+        let key = draftKey(.thread(committee: focus.committee, root: focus.seq))
+        let body = input.draft(key).text
+        if await reply(committee: focus.committee, root: focus.seq, body: body, key: focus.key) {
+            input.clearSent(key, text: body)
+            await loadFocusedThread()
+        }
     }
 
     func sendReply(_ thread: InboxThread) async {

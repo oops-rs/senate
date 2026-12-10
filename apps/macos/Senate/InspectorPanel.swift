@@ -87,6 +87,7 @@ enum InspectorTab: String, CaseIterable, Identifiable {
         guard self == .context, let family else { return title }
         return switch family {
         case .session: L("inspector.tab_session")
+        case .a2a: L("inspector.tab_a2a")
         case .thread: L("inspector.tab_thread")
         case .committee: L("inspector.tab_committee")
         case .conference: L("inspector.tab_conference")
@@ -108,6 +109,8 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 /// the next opens on (Session A to Session B stays on *Committee*).
 enum InspectorFamily: String, CaseIterable {
     case session, thread, committee, conference, history
+    /// An A2A seat: its own ⓘ (`A2A`), apart from a session's.
+    case a2a
     /// A global page (the Inbox, Approvals): only *Needs You*.
     case global
 }
@@ -137,7 +140,7 @@ struct InspectorLayout: Equatable {
         switch subject {
         case let .session(s):
             return InspectorLayout(
-                family: .session,
+                family: s.isA2A ? .a2a : .session,
                 tabs: s.committee == nil ? [.context, .needsYou] : [.context, .committee, .needsYou]
             )
         case .thread:
@@ -263,6 +266,12 @@ enum InspectorSubject {
     }
 
     @MainActor static func of(_ store: CoreStore) -> InspectorSubject {
+        // A thread focused over the page is what the person is reading:
+        // the inspector follows it, and goes back to the page's subject
+        // when it closes.
+        if let focus = store.focusedThread {
+            return .thread(committee: focus.committee, root: focus.seq)
+        }
         switch store.place {
         case let .session(id):
             if let s = store.session(id) { return .session(s) }
@@ -302,6 +311,8 @@ private struct InspectorContext: View {
                     detail: L("inspector.nothing_selected_detail")
                 )
             }
+        case let .session(s) where s.isA2A:
+            A2AFacts(store: store, session: s)
         case let .session(s):
             // Only the session: its committee is the *Committee* tab's.
             SessionFacts(store: store, session: s)
@@ -575,6 +586,92 @@ private struct SessionFacts: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+}
+
+/// An A2A seat: who it is and its duty, how it stands, how many threads it
+/// has open; then its agent card (endpoint, skills, the committees it may
+/// work in), shown as not reported until the core carries them.
+private struct A2AFacts: View {
+    let store: CoreStore
+    let session: SessionLine
+
+    var body: some View {
+        let s = session
+        let committee = s.committee
+        let threads = committee.map { A2A.threads(for: s, in: store.threads.threads($0)) } ?? []
+        let active = threads.filter { $0.state != "archived" }.count
+        InspectorGroup(title: L("inspector.a2a_seat"), showsDivider: false) {
+            Fact(label: L("inspector.alias")) {
+                HStack(spacing: 4) {
+                    Image(systemName: A2A.symbol)
+                        .foregroundStyle(Theme.primary)
+                        .accessibilityHidden(true)
+                    Text(verbatim: s.displayName)
+                        .fontWeight(.medium)
+                        .textSelection(.enabled)
+                }
+            }
+            Fact(label: L("inspector.senator_id")) {
+                Text(verbatim: Mentions.id(s.mention))
+                    .font(.system(size: 11, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(Mentions.id(s.mention))
+            }
+            if let committee {
+                Fact(label: LFallback("summary.committee", "Committee"), actionable: true) {
+                    FactLink(help: L("committees.open", committee)) {
+                        store.place = .committee(committee)
+                    } value: {
+                        Text(verbatim: committee).foregroundStyle(Theme.committee)
+                    }
+                }
+            }
+            Fact(label: L("ledger.duty")) {
+                if let duty = store.duty(of: Mentions.id(s.mention), in: committee) {
+                    Text(verbatim: duty)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                } else {
+                    Text(verbatim: L("inspector.a2a_not_reported")).foregroundStyle(.tertiary)
+                }
+            }
+            Fact(label: L("inspector.status")) {
+                Text(verbatim: s.statusLabel)
+            }
+            Fact(label: L("inspector.a2a_active_threads")) {
+                Text(verbatim: String(active)).monospacedDigit()
+            }
+            Fact(label: L("inspector.last_activity")) {
+                TimedMention(date: s.lastActivity) { L("session.active_ago", $0) }
+            }
+        }
+        InspectorGroup(title: L("inspector.a2a_card")) {
+            // Placeholders until senate-app-core reports the seat's card.
+            ForEach(A2ACardField.allCases, id: \.self) { field in
+                Fact(label: field.label) {
+                    Text(verbatim: L("inspector.a2a_not_reported")).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        if let committee {
+            SessionStanding(store: store, session: s, committee: committee)
+        }
+    }
+}
+
+/// What an A2A seat's agent card says, once the core reports it.
+enum A2ACardField: CaseIterable {
+    case url, skills, allowedCommittees
+
+    var label: String {
+        switch self {
+        case .url: L("inspector.a2a_url")
+        case .skills: L("inspector.a2a_skills")
+        case .allowedCommittees: L("inspector.a2a_committees")
         }
     }
 }

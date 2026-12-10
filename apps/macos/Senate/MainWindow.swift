@@ -431,6 +431,11 @@ private struct Sidebar: View {
         .onChange(of: store.committeeFocusRequests) { listFocused = true }
     }
 
+    /// The Secretary seats besides the default one (none while offline).
+    private var secretaries: [SessionLine] {
+        store.state.online ? store.additionalSecretaries : []
+    }
+
     private var list: some View {
         List(selection: place) {
             Section {
@@ -441,9 +446,27 @@ private struct Sidebar: View {
                         .contentTransition(.symbolEffect(.replace))
                 }
                 .tag(CoreStore.Place.section(.inbox))
-                // 2. Secretary (⌘2): the machine's default secretary.
-                SecretaryRow(store: store)
-                    .tag(CoreStore.Place.secretary)
+                // 2. Secretary (⌘2): the machine's default secretary, alone
+                // while it is the only one.
+                if secretaries.isEmpty {
+                    SecretaryRow(store: store)
+                        .tag(CoreStore.Place.secretary)
+                }
+            }
+            // More Secretary seats (more secretaries, A2A seats on the
+            // Secretary's committee): a section of their own, the default
+            // one first. Each opens its own session page.
+            if !secretaries.isEmpty {
+                Section {
+                    SecretaryRow(store: store)
+                        .tag(CoreStore.Place.secretary)
+                    ForEach(secretaries, id: \.sessionId) { line in
+                        SecretarySeatRow(store: store, session: line)
+                            .tag(CoreStore.Place.session(line.sessionId))
+                    }
+                } header: {
+                    Text(verbatim: L("sidebar.secretaries"))
+                }
             }
             // Offline, nothing is known: say nothing rather than "no sessions".
             if store.state.online {
@@ -1400,6 +1423,30 @@ private struct SecretaryRow: View {
                 FixedSymbol(name: "person.crop.circle")
             }
         }
+    }
+}
+
+/// A Secretary seat besides the default one, in the sidebar's Secretaries
+/// section: its name, its runtime mark carrying its state (A2A's own), and
+/// what waits there.
+private struct SecretarySeatRow: View {
+    let store: CoreStore
+    let session: SessionLine
+
+    var body: some View {
+        let s = session
+        let attention = s.status == .needsYou || s.status == .notResponding
+        FixedRow(
+            title: s.shortDisplayName,
+            count: s.unread > 0 ? Int(s.unread) : nil,
+            value: [s.isA2A ? RuntimeMark.label(s.runtime) : nil, s.statusLabel]
+                .compactMap { $0 }.joined(separator: ", ")
+        ) {
+            SessionMark(runtime: s.runtime, status: s.status)
+        }
+        .foregroundStyle(attention ? Theme.attention : .primary)
+        .help(s.isA2A ? "\(s.displayName) · \(RuntimeMark.label(s.runtime))" : s.displayName)
+        .accessibilityIdentifier("secretary-seat-\(s.sessionId)")
     }
 }
 

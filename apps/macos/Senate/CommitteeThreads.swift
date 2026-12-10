@@ -17,6 +17,9 @@ final class ThreadsModel {
     private(set) var more: Set<String> = []
     /// The last seq the person saw of each thread (`committee:root`).
     private(set) var seen: [String: UInt64] = [:]
+    /// Threads read whole for their reply pills because no first page
+    /// listed them, by `committee:root`; read again when they move.
+    private(set) var peeked: [String: ThreadSummary] = [:]
 
     @ObservationIgnored weak var app: AppModel?
     @ObservationIgnored private var watch: UInt64?
@@ -24,6 +27,11 @@ final class ThreadsModel {
     @ObservationIgnored private var pending: Set<String> = []
     @ObservationIgnored private var reload: Task<Void, Never>?
     @ObservationIgnored private var archived = false
+    @ObservationIgnored private var peeking: Set<String> = []
+    /// Threads whose whole read failed: not asked for again.
+    @ObservationIgnored private var unreadable: Set<String> = []
+    /// At most so many threads read whole per request, one at a time.
+    static let peekBatch = 16
     @ObservationIgnored private let defaults: UserDefaults
     private static let seenKey = "seenThreads"
     /// Shown under a committee before "Show all".
@@ -49,6 +57,54 @@ final class ThreadsModel {
     func unread(_ t: CommitteeThread) -> Bool {
         guard let last = seen[Self.key(t)] else { return false }
         return t.lastSeq > last
+    }
+
+    /// Something was said in the thread `key` (as of `lastSeq`) since the
+    /// person last opened it.
+    func unread(_ key: String, lastSeq: UInt64) -> Bool {
+        guard let last = seen[key] else { return false }
+        return lastSeq > last
+    }
+
+    /// What a thread's reply pill says of it: from its committee's first
+    /// page when listed there, else from a whole read (`peek`), else nil.
+    func summary(committee: String, root: UInt64) -> ThreadSummary? {
+        if let listed = rows[committee]?.first(where: { $0.root == root }) { return ThreadSummary(listed) }
+        return peeked["\(committee):\(root)"]
+    }
+
+    /// A thread read here (opened, focused): its pill says what it says.
+    func remember(_ view: ThreadView) {
+        let summary = ThreadSummary(view)
+        let key = "\(view.committee):\(view.root)"
+        guard rows[view.committee]?.contains(where: { $0.root == view.root }) != true,
+              peeked[key] != summary else { return }
+        peeked[key] = summary
+    }
+
+    /// Read whole, a few at a time, the threads named here that no page
+    /// lists and that were not read yet: their pills' reply counts.
+    func peek(_ threads: [(committee: String, root: UInt64)]) {
+        let wanted = threads.filter { t in
+            let key = "\(t.committee):\(t.root)"
+            return summary(committee: t.committee, root: t.root) == nil && !peeking.contains(key)
+                && !unreadable.contains(key)
+        }
+        readWhole(Array(wanted.prefix(Self.peekBatch)))
+    }
+
+    private func readWhole(_ threads: [(committee: String, root: UInt64)]) {
+        guard !threads.isEmpty, let core = app?.core else { return }
+        for t in threads { peeking.insert("\(t.committee):\(t.root)") }
+        Task { [weak self] in
+            for t in threads {
+                let view = try? await core.threadPeek(committee: t.committee, thread: t.root)
+                guard let self else { return }
+                let key = "\(t.committee):\(t.root)"
+                self.peeking.remove(key)
+                if let view { self.peeked[key] = ThreadSummary(view) } else { self.unreadable.insert(key) }
+            }
+        }
     }
 
     /// Opened: what it says now is seen.
@@ -120,6 +176,13 @@ final class ThreadsModel {
             pending.formUnion(rows.keys)
         }
         pending.formUnion(batch.events.map(\.committee).filter { rows[$0] != nil })
+        // Threads read whole for their pills that moved: read again.
+        let moved = Set(batch.events.compactMap { e in e.thread.map { "\(e.committee):\($0)" } })
+            .filter { peeked[$0] != nil && !peeking.contains($0) }
+        readWhole(moved.compactMap { key -> (committee: String, root: UInt64)? in
+            guard let colon = key.lastIndex(of: ":"), let root = UInt64(key[key.index(after: colon)...]) else { return nil }
+            return (committee: String(key[..<colon]), root: root)
+        })
         guard !pending.isEmpty, reload == nil else { return }
         reload = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
@@ -148,6 +211,36 @@ final class ThreadsModel {
 
     private func save() {
         defaults.set(seen.mapValues { NSNumber(value: $0) }, forKey: Self.seenKey)
+    }
+}
+
+/// What a thread's reply pill says: how many replies, how it stands, when
+/// it last moved.
+struct ThreadSummary: Equatable {
+    var replies: Int
+    var state: String
+    var lastSeq: UInt64
+    var lastAt: Date?
+
+    init(replies: Int, state: String, lastSeq: UInt64, lastAt: Date?) {
+        self.replies = replies
+        self.state = state
+        self.lastSeq = lastSeq
+        self.lastAt = lastAt
+    }
+
+    /// As its committee lists it: every message but the root is a reply.
+    init(_ t: CommitteeThread) {
+        self.init(replies: Int(max(t.messageCount ?? 1, 1) - 1), state: t.state, lastSeq: t.lastSeq, lastAt: t.lastAt)
+    }
+
+    /// As read whole: its messages (not its status updates) after the root.
+    init(_ view: ThreadView) {
+        let messages = view.events.filter { $0.status == nil && $0.seq != view.root }
+        self.init(
+            replies: messages.count, state: view.state ?? "active",
+            lastSeq: view.events.last?.seq ?? view.root, lastAt: view.events.last?.at
+        )
     }
 }
 

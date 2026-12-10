@@ -206,13 +206,16 @@ struct SplitDetail<Main: View>: View {
         // One tree split or not: the main pane (its stack, its terminal)
         // is never made again when a pane opens or closes.
         SplitPaneLayout(side: split?.side, fraction: fraction) {
+            // Each pane's focused thread over that pane alone.
             main
+                .overlay { ThreadFocusLayer(store: store) }
                 .environment(\.paneFocused, split == nil || !store.splitFocused)
                 .background {
                     PaneClickReader { if store.split != nil { store.splitFocused = false } }
                 }
             if let split {
                 SplitPaneView(pane: split)
+                    .overlay { ThreadFocusLayer(store: split.store) }
                     .environment(\.paneFocused, store.splitFocused)
                     .background { PaneClickReader { store.splitFocused = true } }
                     .id(ObjectIdentifier(split))
@@ -518,7 +521,7 @@ struct SplitPaneHeader: View {
             }
             .opacity(focused ? 1 : 0.65)
             Spacer(minLength: Theme.Space.s)
-            if let h = s.hosted {
+            if let h = s.hosted, !s.isA2A {
                 SessionModePicker(mode: $mode, enabled: store.state.online && h.running)
                     .controlSize(.small)
             }

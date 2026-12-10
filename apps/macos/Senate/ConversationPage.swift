@@ -208,8 +208,10 @@ final class ConversationPage: NSObject {
                     _ = (t.rows, t.turns, t.loading, t.hasOlder, t.loadingOlder, t.available)
                 }
                 _ = store.sentNotes[id]
+                // The reply pills' counts.
+                _ = (store.threads.revisions, store.threads.peeked, store.threads.seen)
             case .thread:
-                _ = (store.thread, store.threadError)
+                _ = (store.thread, store.threadError, store.focusedThreadView)
             case .conference:
                 _ = (store.conference, store.conferenceError)
             #if DEBUG
@@ -257,10 +259,16 @@ final class ConversationPage: NSObject {
                     return payload
                 }
             }
-            return (rows.map { row in Row(id: row.id, value: row) { [unowned self] in encode(row, session: id, committee: t.committee) } } + pending,
+            let pills = threadPills(rows)
+            return (rows.map { row in
+                let pill = pills[row.id]
+                return Row(id: row.id, value: PilledRow(row: row, pill: pill)) { [unowned self] in
+                    encode(row, session: id, committee: t.committee, pill: pill)
+                }
+            } + pending,
                     ["hasOlder": t.hasOlder, "loadingOlder": t.loadingOlder])
         case let .thread(committee, root):
-            guard let view = store?.thread, view.committee == committee, view.root == root else { return ([], [:]) }
+            guard let view = store?.readThread(committee: committee, root: root) else { return ([], [:]) }
             let events = view.events.suffix(shownEvents)
             return (events.map { event in Row(id: event.seq, value: event) { [unowned self] in encode(event, committee: committee, root: root) } },
                     ["hasOlder": view.events.count > shownEvents, "loadingOlder": false])
@@ -272,7 +280,13 @@ final class ConversationPage: NSObject {
         #if DEBUG
         case let .fixtureRows(name):
             let rows = Self.fixtureRows[name] ?? []
-            return (rows.map { row in Row(id: row.id, value: row) { [unowned self] in encode(row, session: "fixture", committee: nil) } },
+            let pills = threadPills(rows)
+            return (rows.map { row in
+                let pill = pills[row.id]
+                return Row(id: row.id, value: PilledRow(row: row, pill: pill)) { [unowned self] in
+                    encode(row, session: "fixture", committee: nil, pill: pill)
+                }
+            },
                     ["hasOlder": false, "loadingOlder": false])
         case let .fixtureThread(name):
             guard let view = Self.fixtureThreads[name] else { return ([], [:]) }
@@ -353,7 +367,7 @@ final class ConversationPage: NSObject {
                 Mentions.shared.plain($0, committee: timeline.committee)
             }
         case let .thread(committee, root):
-            guard let view = store?.thread, view.committee == committee, view.root == root else { return [] }
+            guard let view = store?.readThread(committee: committee, root: root) else { return [] }
             return TurnMarker.thread(view.events) { Mentions.shared.plain($0, committee: committee) }
         default:
             return []
@@ -364,7 +378,7 @@ final class ConversationPage: NSObject {
         guard ready, self.source == source, turns.markers.contains(where: { $0.id == id }) else { return }
         switch source {
         case let .thread(committee, root):
-            if let view = store?.thread, view.committee == committee, view.root == root,
+            if let view = store?.readThread(committee: committee, root: root),
                let index = view.events.firstIndex(where: { $0.seq == id })
             {
                 let needed = view.events.count - index
@@ -457,9 +471,10 @@ final class ConversationPage: NSObject {
         return Self.encode(key: key, Self.markdown.update(key: key, text: text))
     }
 
-    private func encode(_ row: ConversationRow, session: String, committee: String?) -> [String: Any] {
+    private func encode(_ row: ConversationRow, session: String, committee: String?, pill: ThreadPill? = nil) -> [String: Any] {
         let names = { (text: String) in Mentions.shared.plain(text, committee: committee) }
         var out: [String: Any] = ["id": row.id, "thinking": row.thinking]
+        if let pill { out["pill"] = pill.encoded }
         switch row.kind {
         case let .user(text):
             let extracted = extractImages(from: text)
@@ -487,6 +502,7 @@ final class ConversationPage: NSObject {
             out["todo"] = items.map { ["text": $0.text, "status": $0.status] }
         case let .notice(level, text): out["kind"] = "notice"; out["text"] = text; out["level"] = level
         case let .senate(m) where m.isFromPerson(store?.state.person):
+            if let c = m.committee, let th = m.thread { cards.insert("\(c)#\(th)") }
             let extracted = extractImages(from: names(m.text))
             out["id"] = String(row.id)
             out["kind"] = "user"
@@ -510,6 +526,33 @@ final class ConversationPage: NSObject {
             out["senate"] = s
         }
         return out
+    }
+
+    /// How many of the latest rows may have their threads read whole.
+    private static let pillReadRows = 80
+
+    /// The reply pill under each Senate message that belongs to a thread,
+    /// by row id; threads no page lists are read whole, a few at a time.
+    private func threadPills(_ rows: [ConversationRow]) -> [UInt64: ThreadPill] {
+        guard let store else { return [:] }
+        var pills: [UInt64: ThreadPill] = [:]
+        var unknown: [(committee: String, root: UInt64)] = []
+        // Only cards near the foot are read whole for their counts; older
+        // ones say "View thread" until their committee's page lists them.
+        let recent = Set(rows.suffix(Self.pillReadRows).map(\.id))
+        for row in rows {
+            guard case let .senate(m) = row.kind, let committee = m.committee, let root = m.thread else { continue }
+            let summary = store.threads.summary(committee: committee, root: root)
+            if summary == nil, recent.contains(row.id) { unknown.append((committee: committee, root: root)) }
+            pills[row.id] = ThreadPill(committee: committee, root: root, summary: summary,
+                                       unread: summary.map { store.threads.unread("\(committee):\(root)", lastSeq: $0.lastSeq) } ?? false)
+        }
+        if !unknown.isEmpty {
+            // The newest first: those are the ones in view at the foot.
+            let threads = store.threads
+            Task { @MainActor in threads.peek(unknown.reversed()) }
+        }
+        return pills
     }
 
     /// Small pictures of the images a note names that were sent to a
@@ -594,7 +637,7 @@ final class ConversationPage: NSObject {
             }
         case let .thread(committee, root):
             prefix = "t/\(committee)/\(root)/"
-            ids = (store?.thread?.events ?? []).suffix(3).map(\.seq)
+            ids = (store?.readThread(committee: committee, root: root)?.events ?? []).suffix(3).map(\.seq)
         case let .conference(id):
             prefix = "t/\(id)/0/"
             ids = (store?.conference?.events ?? []).suffix(3).map(\.seq)
@@ -748,7 +791,8 @@ final class ConversationPage: NSObject {
 
     /// At most so many of each action in a second.
     private static let rates: [String: Int] = [
-        "ready": 4, "older": 4, "render": 400, "expand": 30, "link": 4, "copy": 10, "thread": 4, "found": 60,
+        "ready": 4, "older": 4, "render": 400, "expand": 30, "link": 4, "copy": 10, "thread": 4, "openThreadFocus": 4,
+        "found": 60,
         "activeTurn": 240,
     ]
     private var counted: [String: (start: ContinuousClock.Instant, count: Int)] = [:]
@@ -779,7 +823,7 @@ final class ConversationPage: NSObject {
                 guard let t = store?.timeline, t.sessionId == id, t.hasOlder else { return }
                 Task { await store?.loadOlder() }
             case let .thread(committee, root):
-                guard let view = store?.thread, view.committee == committee, view.root == root,
+                guard let view = store?.readThread(committee: committee, root: root),
                       view.events.count > shownEvents else { return }
                 shownEvents += Self.eventPage
                 push()
@@ -812,6 +856,12 @@ final class ConversationPage: NSObject {
                   let thread = (body["thread"] as? NSNumber)?.uint64Value,
                   cards.contains("\(committee)#\(thread)") else { return }
             store?.openThread(committee: committee, root: thread)
+        case "openThreadFocus":
+            // A reply pill: the thread over the conversation, nothing pushed.
+            guard let committee = body["committee"] as? String,
+                  let thread = (body["thread"] as? NSNumber)?.uint64Value,
+                  cards.contains("\(committee)#\(thread)") else { return }
+            store?.openThreadFocus(committee: committee, seq: thread)
         case "found":
             guard find.visible, let count = (body["count"] as? NSNumber)?.intValue,
                   let index = (body["index"] as? NSNumber)?.intValue,
@@ -1139,12 +1189,15 @@ final class PageTurns {
 struct ConversationPane: View {
     let store: CoreStore
     let source: ConversationSource
+    /// The web page to show it in: the store's own, unless another is given
+    /// (the focused thread's, over the timeline).
+    var page: ConversationPage?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Split, only the focused pane's page answers ⌘F and ⌘G.
     @Environment(\.paneFocused) private var paneFocused
 
     var body: some View {
-        let page = store.page
+        let page = page ?? store.page
         ConversationView(page: page, source: source)
             .overlay {
                 if page.turns.source == source, page.turns.markers.count >= 2 {

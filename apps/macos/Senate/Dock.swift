@@ -229,18 +229,21 @@ struct SenateCommands: Commands {
             let hosted = active?.hosted
             let busy = hosted.map { app.isBusy("session:\($0.label)") } ?? false
             let online = app.state.online
-            // A session with no running terminal shows its conversation.
-            let terminal = online && hosted?.running == true
+            // A session with no running terminal shows its conversation;
+            // an A2A seat has none at all: no Chat | Terminal.
+            let terminal = online && active?.terminalAvailable == true
             // The focused pane's: a split pane has its own.
             let split = store?.splitFocused == true ? store?.split : nil
-            SessionModeItems(
-                mode: Binding(
-                    get: { terminal ? split?.mode ?? sessionMode : .chat },
-                    set: { if let split { split.mode = $0 } else { sessionMode = $0 } }
-                ),
-                enabled: terminal
-            )
-            Divider()
+            if active?.isA2A != true {
+                SessionModeItems(
+                    mode: Binding(
+                        get: { terminal ? split?.mode ?? sessionMode : .chat },
+                        set: { if let split { split.mode = $0 } else { sessionMode = $0 } }
+                    ),
+                    enabled: terminal
+                )
+                Divider()
+            }
             if let h = hosted {
                 if h.running {
                     Button(L("session.stop")) { Task { await store?.activePane.pause(h) } }

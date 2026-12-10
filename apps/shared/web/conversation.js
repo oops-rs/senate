@@ -557,7 +557,42 @@
         break;
       }
     }
+    // A message that belongs to a Senate thread: its replies, a pill
+    // under it (as Messages shows a reply thread). The app opens the
+    // thread over the conversation when it is clicked.
+    if (row.pill) { r.classList.add("has-pill"); r.appendChild(threadPill(row.pill)); }
     return r;
+  }
+
+  // A row kept in place (its Markdown diffed): its pill as it is now.
+  function syncPill(r, pill) {
+    const was = r.querySelector(":scope > .thread-pill");
+    if (pill) {
+      const next = threadPill(pill);
+      if (was) was.replaceWith(next); else r.appendChild(next);
+    } else if (was) was.remove();
+    r.classList.toggle("has-pill", !!pill);
+  }
+
+  // `pill`: { committee, thread, label, count (-1 when not known here),
+  // state, unread, title }. Nothing but text from it reaches the page.
+  function threadPill(p) {
+    const b = el("button", "thread-pill");
+    b.type = "button";
+    b.dataset.committee = p.committee; b.dataset.thread = String(p.thread);
+    if (p.count === 0) b.classList.add("empty");
+    if (p.count < 0) b.classList.add("unknown");
+    if (p.unread) b.classList.add("unread");
+    if (p.state) b.dataset.state = p.state;
+    if (p.title) b.title = p.title;
+    const glyph = el("span", "glyph");
+    glyph.setAttribute("aria-hidden", "true");
+    b.appendChild(glyph);
+    b.appendChild(el("span", "label", p.label));
+    const chevron = el("span", "chevron", "\u203A");
+    chevron.setAttribute("aria-hidden", "true");
+    b.appendChild(chevron);
+    return b;
   }
 
   const main = () => document.getElementById("rows");
@@ -642,6 +677,7 @@
     if (old && doc && old.contains(doc.el)) {
       if (row.kind === "assistant") old.querySelector(":scope > .thinking-area").replaceWith(thinkingArea(row));
       if (row.kind === "event") old.querySelector(".event-head .meta").textContent = row.kindLabel + " · " + row.when;
+      syncPill(old, row.pill);
       applyDiff(doc, row.md);
       return;
     }
@@ -745,6 +781,12 @@
       flashCopied(copy);
       return;
     }
+    const pill = e.target.closest("button.thread-pill");
+    if (pill) {
+      e.preventDefault();
+      post({ action: "openThreadFocus", committee: pill.dataset.committee, thread: Number(pill.dataset.thread) });
+      return;
+    }
     const t = e.target.closest("[data-toggle]");
     if (t && !window.getSelection().toString()) { toggle(t.dataset.toggle); return; }
     const s = e.target.closest(".senate[data-thread]");
@@ -766,7 +808,7 @@
   // MARK: Copy: plain text only, as it reads
 
   // What is not text: left out of a copy.
-  const CHROME = ".code-head, .thinking-toggle, .tool-head .kind, .tool-head .ok, .tool-head .fail, .tool-head .run, #older, #working, .debug, .ph";
+  const CHROME = ".code-head, .thread-pill, .thinking-toggle, .tool-head .kind, .tool-head .ok, .tool-head .fail, .tool-head .run, #older, #working, .debug, .ph";
   const BLOCK = new Set(["P", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "PRE", "TABLE", "UL", "OL", "HR", "DIV"]);
 
   // The text of a fragment: paragraphs apart, list items with their

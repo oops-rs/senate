@@ -46,7 +46,7 @@ enum QuickJump {
             QuickJumpItem(
                 id: "session:\(s.sessionId)", kind: .session, title: s.shortDisplayName,
                 subtitle: [s.committee, s.runtime, s.statusLabel].compactMap { $0 }.joined(separator: " › "),
-                symbol: s.hosted != nil ? "apple.terminal" : "text.bubble",
+                symbol: s.isA2A ? A2A.symbol : s.hosted != nil ? "apple.terminal" : "text.bubble",
                 place: .session(s.sessionId), committee: s.committee ?? "",
                 runtime: s.runtime, sessionStatus: s.status
             )

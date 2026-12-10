@@ -175,8 +175,9 @@ private struct SessionPageContent: View {
     /// The page's width: the prompt above the input card takes its margins.
     @State private var contentWidth: CGFloat = 0
 
-    /// The session has a terminal to show: hosted, and running.
-    private var terminalAvailable: Bool { session.hosted?.running == true }
+    /// The session has a terminal to show: hosted, running, and not an A2A
+    /// seat (which has none: chat only).
+    private var terminalAvailable: Bool { session.terminalAvailable }
 
     /// The mode chosen: the pane's own, else the one remembered.
     private var chosenMode: SessionViewMode {
@@ -275,11 +276,18 @@ private struct SessionPageContent: View {
         let isWorking = session.status == .working
             || (liveWork && (session.status == .idle || session.status == .unread))
         return VStack(spacing: 0) {
-            SessionConversation(
-                store: store,
-                session: session,
-                onOpenTerminal: terminalAvailable ? { chosenMode = .terminal } : nil
-            )
+            Group {
+                if session.isA2A {
+                    // Its threads, each opening over the page.
+                    A2AThreadTimeline(store: store, session: session)
+                } else {
+                    SessionConversation(
+                        store: store,
+                        session: session,
+                        onOpenTerminal: terminalAvailable ? { chosenMode = .terminal } : nil
+                    )
+                }
+            }
             .overlay(alignment: .bottom) {
                 LinearGradient(
                     colors: [Theme.surface.opacity(0), Theme.surface],
@@ -350,7 +358,9 @@ private struct SessionKeys: View {
 
     var body: some View {
         ZStack {
-            SessionModeItems(mode: $mode, enabled: store.state.online && terminalAvailable)
+            if !session.isA2A {
+                SessionModeItems(mode: $mode, enabled: store.state.online && terminalAvailable)
+            }
             if let h = session.hosted, store.state.online, !store.isBusy("session:\(h.label)") {
                 if h.running {
                     Button(L("session.stop")) { Task { await store.pause(h) } }
@@ -549,10 +559,13 @@ struct SessionMark: View {
         let glyph = size * 14 / 20
         let onAccent = backgroundProminence == .increased
         let isWorking = status == .working
+        // A symbol mark (A2A) has no frame to travel round: it pulses.
+        let symbol = RuntimeMark.symbol(runtime) != nil
         ZStack {
             RuntimeMark(runtime: runtime, tint: onAccent ? .white : status.tint, side: glyph)
-                .opacity(isWorking ? 0 : 1)
-            if isWorking {
+                .opacity(isWorking && !symbol ? 0 : 1)
+                .symbolEffect(.pulse, isActive: isWorking && symbol && !reduceMotion)
+            if isWorking && !symbol {
                 WorkingRuntimeMark(runtime: runtime, side: glyph)
                     .transition(.opacity)
             }
@@ -566,7 +579,7 @@ struct SessionMark: View {
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.32), value: status)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(runtime), \(status.label)")
+        .accessibilityLabel("\(RuntimeMark.label(runtime)), \(status.label)")
     }
 
     @ViewBuilder private func badge(onAccent: Bool) -> some View {
@@ -601,14 +614,34 @@ struct RuntimeMark: View {
     var side: CGFloat = 14
 
     var body: some View {
-        Image(Self.asset(runtime))
-            .renderingMode(.template)
-            .resizable()
-            .interpolation(.high)
-            .frame(width: side, height: side)
-            .foregroundStyle(tint)
-            .help(runtime)
-            .accessibilityLabel(runtime)
+        Group {
+            if let symbol = Self.symbol(runtime) {
+                Image(systemName: symbol)
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.semibold)
+                    .padding(side * 0.04)
+            } else {
+                Image(Self.asset(runtime))
+                    .renderingMode(.template)
+                    .resizable()
+                    .interpolation(.high)
+            }
+        }
+        .frame(width: side, height: side)
+        .foregroundStyle(tint)
+        .help(Self.label(runtime))
+        .accessibilityLabel(Self.label(runtime))
+    }
+
+    /// A runtime drawn as an SF Symbol rather than an asset: an A2A agent.
+    static func symbol(_ runtime: String) -> String? {
+        A2A.isA2A(runtime: runtime) ? A2A.symbol : nil
+    }
+
+    /// The runtime's name as shown: `A2A` for an A2A agent, else as it is.
+    static func label(_ runtime: String) -> String {
+        A2A.isA2A(runtime: runtime) ? L("runtime.a2a") : runtime
     }
 
     static func asset(_ runtime: String) -> String {
@@ -735,9 +768,10 @@ struct SessionToolbar: ToolbarContent {
         }
         .sharedBackgroundVisibility(.hidden)
         ToolbarSpacer(.flexible)
-        if let h = s.hosted {
+        if let h = s.hosted, !s.isA2A {
             // Chat | Terminal, a segmented control on its own: the ⌃⌘1–2
-            // keys are the Session menu's and the page's.
+            // keys are the Session menu's and the page's. An A2A seat has
+            // no terminal: chat only, no switch.
             ToolbarItem(placement: .primaryAction) {
                 SessionModePicker(mode: $mode, enabled: store.state.online && h.running)
             }

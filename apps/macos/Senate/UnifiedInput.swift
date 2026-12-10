@@ -861,6 +861,10 @@ extension CoreStore {
         switch target {
         case let .session(id):
             if secretarySession?.sessionId == id { return L("secretary.placeholder") }
+            if let s = session(id), s.isA2A {
+                // What is said to an A2A seat starts a thread with it.
+                return L("a2a.new_thread_placeholder", s.shortDisplayName)
+            }
             return L("session.say_placeholder", session(id)?.shortDisplayName ?? id)
         case .secretaryIntro:
             return L("secretary.placeholder")
