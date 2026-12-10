@@ -89,9 +89,9 @@ struct ThreadFocusOverlay: View {
 
     var body: some View {
         ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .overlay(Color.black.opacity(0.06))
+            // Soft translucent tint over the blurred original content:
+            // clicking outside the thread dismisses back to where you were.
+            Theme.surface.opacity(0.48)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { store.closeThreadFocus() }
@@ -99,10 +99,10 @@ struct ThreadFocusOverlay: View {
                 .accessibilityLabel(L("thread_focus.close"))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { store.closeThreadFocus() }
-            card
+            focusedColumn
                 .frame(maxWidth: Self.maxWidth, maxHeight: .infinity)
                 .padding(.horizontal, Theme.Space.xl)
-                .padding(.vertical, Theme.Space.l)
+                .padding(.vertical, Theme.Space.m)
         }
         .background {
             // Esc, wherever the keyboard is in this pane.
@@ -133,19 +133,15 @@ struct ThreadFocusOverlay: View {
         return "\(listed)/\(waiting)"
     }
 
-    private var card: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return VStack(spacing: 0) {
+    private var focusedColumn: some View {
+        let headerShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return VStack(spacing: Theme.Space.s) {
             ThreadFocusHeader(store: store, focus: focus, onArchive: { confirmClose = true })
-            Divider()
+                .background(.regularMaterial, in: headerShape)
+                .overlay { headerShape.strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5).allowsHitTesting(false) }
+                .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .bottom) {
-                    LinearGradient(colors: [Theme.surface.opacity(0), Theme.surface], startPoint: .top, endPoint: .bottom)
-                        .frame(height: Theme.Space.l)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
             MessageComposer(
                 text: draft,
                 label: L("thread_focus.composer_label"),
@@ -158,10 +154,6 @@ struct ThreadFocusOverlay: View {
                 Task { await store.sendFocusedReply() }
             }
         }
-        .background(Theme.surface, in: shape)
-        .clipShape(shape)
-        .overlay { shape.strokeBorder(Theme.outline, lineWidth: 0.5).allowsHitTesting(false) }
-        .shadow(color: .black.opacity(0.16), radius: 28, y: 10)
     }
 
     @ViewBuilder private var content: some View {

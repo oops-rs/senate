@@ -64,7 +64,7 @@ struct CommitteeThreadRow: View {
         let key = "\(t.committee):\(t.root)"
         let busy = store.isBusy(key)
         HStack(spacing: Theme.Space.s) {
-            Button { store.openThread(committee: t.committee, root: t.root) } label: {
+            Button { store.openThreadFocus(committee: t.committee, seq: t.root) } label: {
                 HStack(spacing: Theme.Space.s) {
                     ThreadStateMark(state: t.state, waiting: t.waitsOn != nil || t.escalatedTo != nil)
                         .frame(width: 20)

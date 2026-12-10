@@ -646,8 +646,7 @@ private struct NeedsYouLedgerRow: View {
                     symbol: "arrowshape.turn.up.left",
                     label: L("inbox.reply")
                 ) {
-                    store.openThread(committee: t.committee, root: t.root)
-                    store.input.requestFocus()
+                    store.openThreadFocus(committee: t.committee, seq: t.root)
                 }
                 .help(L("ledger.reply_help"))
                 .disabled(store.isBusy(t.key) || !store.state.online)
@@ -778,7 +777,7 @@ private struct WorkRow: View {
         let meta = ["#\(row.root)", row.phase ?? row.stateLabel, handoff.isEmpty ? nil : handoff]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         HStack(alignment: .top, spacing: Theme.Space.s) {
-            Button { store.openThread(committee: c, root: row.root) } label: {
+            Button { store.openThreadFocus(committee: c, seq: row.root) } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(verbatim: Mentions.shared.plain(row.title, committee: c))

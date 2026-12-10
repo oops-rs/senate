@@ -851,13 +851,9 @@ final class ConversationPage: NSObject {
             guard let text = body["text"] as? String, text.utf8.count < 4_000_000 else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
-        case "thread":
-            guard let committee = body["committee"] as? String,
-                  let thread = (body["thread"] as? NSNumber)?.uint64Value,
-                  cards.contains("\(committee)#\(thread)") else { return }
-            store?.openThread(committee: committee, root: thread)
-        case "openThreadFocus":
-            // A reply pill: the thread over the conversation, nothing pushed.
+        case "thread", "openThreadFocus":
+            // Clicking either the thread card or its reply pill opens the
+            // iMessage-style Thread Focus overlay over the current content.
             guard let committee = body["committee"] as? String,
                   let thread = (body["thread"] as? NSNumber)?.uint64Value,
                   cards.contains("\(committee)#\(thread)") else { return }

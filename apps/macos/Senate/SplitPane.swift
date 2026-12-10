@@ -208,6 +208,8 @@ struct SplitDetail<Main: View>: View {
         SplitPaneLayout(side: split?.side, fraction: fraction) {
             // Each pane's focused thread over that pane alone.
             main
+                .blur(radius: store.focusedThread != nil ? 14 : 0)
+                .animation(.easeOut(duration: 0.2), value: store.focusedThread != nil)
                 .overlay { ThreadFocusLayer(store: store) }
                 .environment(\.paneFocused, split == nil || !store.splitFocused)
                 .background {
@@ -215,6 +217,8 @@ struct SplitDetail<Main: View>: View {
                 }
             if let split {
                 SplitPaneView(pane: split)
+                    .blur(radius: split.store.focusedThread != nil ? 14 : 0)
+                    .animation(.easeOut(duration: 0.2), value: split.store.focusedThread != nil)
                     .overlay { ThreadFocusLayer(store: split.store) }
                     .environment(\.paneFocused, store.splitFocused)
                     .background { PaneClickReader { store.splitFocused = true } }
