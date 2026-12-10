@@ -4620,30 +4620,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show Chat, Split, or Terminal"
+            "value": "Show Chat or Terminal"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "显示对话、分屏或终端"
-          }
-        }
-      }
-    },
-    "session.mode_split": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Split"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "分屏"
+            "value": "显示对话或终端"
           }
         }
       }
@@ -4909,13 +4892,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Divider between Chat and Terminal"
+            "value": "Divider between split panes"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "对话与终端之间的分隔条"
+            "value": "分屏之间的分隔条"
           }
         }
       }
@@ -9655,7 +9638,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Open in Split View"
+            "value": "Open in Split Pane"
           }
         },
         "zh-Hans": {
@@ -15409,6 +15392,74 @@
           "stringUnit": {
             "state": "translated",
             "value": "agent 名称，例如 claude"
+          }
+        }
+      }
+    },
+    "split.close": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close Split Pane"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭分屏"
+          }
+        }
+      }
+    },
+    "split.drop_leading": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Split Left · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在左侧分屏打开 · %@"
+          }
+        }
+      }
+    },
+    "split.drop_trailing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Split Right · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在右侧分屏打开 · %@"
+          }
+        }
+      }
+    },
+    "split.drop_replace": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Here · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在此处打开 · %@"
           }
         }
       }

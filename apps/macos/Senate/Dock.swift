@@ -127,14 +127,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// The main menu, while Senate is in the Dock. About with Senate's own
 /// credits and Check for Updates…; the View menu's sections, Refresh and Find; the Session menu's
-/// view modes (⌃⌘1–3), Stop (⌘.), Resume (⇧⌘R) and copies. Settings…, Quit,
+/// view modes (⌃⌘1–2), Stop (⌘.), Resume (⇧⌘R) and copies. Settings…, Quit,
 /// Close, Edit (copy, paste, select all), Window and Help are the system's.
 /// The same shortcuts work menu-bar only, from the window's own buttons.
 struct SenateCommands: Commands {
     let app: AppModel
     /// The focused main window's store: what these commands act on.
     @FocusedValue(\.windowStore) private var focused
-    /// The session page's Chat | Split | Terminal, the one the page reads.
+    /// The session page's Chat | Terminal, the one the page reads.
     @AppStorage(SessionViewMode.key) private var sessionMode: SessionViewMode = .chat
 
     /// The window acted on: the focused one, else the one last used.
@@ -231,20 +231,25 @@ struct SenateCommands: Commands {
             let online = app.state.online
             // A session with no running terminal shows its conversation.
             let terminal = online && hosted?.running == true
+            // The focused pane's: a split pane has its own.
+            let split = store?.splitFocused == true ? store?.split : nil
             SessionModeItems(
-                mode: Binding(get: { terminal ? sessionMode : .chat }, set: { sessionMode = $0 }),
+                mode: Binding(
+                    get: { terminal ? split?.mode ?? sessionMode : .chat },
+                    set: { if let split { split.mode = $0 } else { sessionMode = $0 } }
+                ),
                 enabled: terminal
             )
             Divider()
             if let h = hosted {
                 if h.running {
-                    Button(L("session.stop")) { Task { await store?.pause(h) } }
+                    Button(L("session.stop")) { Task { await store?.activePane.pause(h) } }
                         .keyboardShortcut(SessionShortcut.stop)
                         .disabled(busy || !online)
-                    Button(L("session.force_stop")) { Task { await store?.stop(h) } }
+                    Button(L("session.force_stop")) { Task { await store?.activePane.stop(h) } }
                         .disabled(busy || !online)
                 } else {
-                    Button(L("session.resume")) { Task { await store?.resumeAny(h) } }
+                    Button(L("session.resume")) { Task { await store?.activePane.resumeAny(h) } }
                         .keyboardShortcut(SessionShortcut.resume)
                         .disabled(busy || !online)
                 }
@@ -275,8 +280,9 @@ struct SenateCommands: Commands {
         }
     }
 
+    /// The session in the focused pane, split or not.
     private var activeSession: SessionLine? {
-        guard let store, case let .session(id) = store.place else { return nil }
-        return store.session(id)
+        guard let pane = store?.activePane, case let .session(id) = pane.place else { return nil }
+        return pane.session(id)
     }
 }

@@ -193,6 +193,15 @@ final class CoreStore {
     var inboxItemType: InboxView.ItemType = .all
     /// The Quick Jump palette (⌘K) is open.
     var quickJumpShown = false
+    /// A second session beside the window's main pane (`SplitPane`): its
+    /// own store over the same app model. Nil while the window is unsplit.
+    var split: SplitPane?
+    /// The split pane, not the main one, has the window's focus: what the
+    /// Session menu, the inspector and the keyboard follow.
+    var splitFocused = false
+    /// The window whose split pane this store is: what it opens beyond its
+    /// one session goes there (`splitForward`).
+    @ObservationIgnored weak var splitHost: CoreStore?
     /// The window's one bottom editor: its target, every target's draft,
     /// and the tasks it started.
     let input: InputBar
@@ -447,6 +456,7 @@ final class CoreStore {
     }
 
     private func placeChanged(from old: Place) {
+        if let host = splitHost, splitForward(from: old, to: host) { return }
         if case let .item(id) = place {
             // A waiting item is not a page: it opens where it is answered,
             // and is not kept on the stack.
@@ -479,6 +489,30 @@ final class CoreStore {
             input.pageChanged()
             syncTimeline()
         }
+    }
+
+    /// A split pane shows one session at a time: another session (a link
+    /// to it) takes its place with nothing stacked; any other page goes to
+    /// the window's main pane, and the split pane stays on its session.
+    /// True when the page went to `host`.
+    private func splitForward(from old: Place, to host: CoreStore) -> Bool {
+        if case .session = place {
+            if !path.isEmpty {
+                navigating = true
+                root = place
+                path = []
+                navigating = false
+            }
+            return false
+        }
+        let target = place
+        navigating = true
+        path = []
+        root = old
+        navigating = false
+        if case .session = old { show(old) }
+        host.place = target
+        return true
     }
 
     /// The open thread, while it is in the inbox.
@@ -799,6 +833,7 @@ final class CoreStore {
     func close() {
         guard !closed else { return }
         closed = true
+        closeSplit()
         for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
         windowObservers = []
         if let timeline { app.timelines.stop(core: core, sessionId: timeline.sessionId, owner: self) }
@@ -1028,9 +1063,7 @@ final class CoreStore {
 
     /// Open a hosted session's built-in terminal inside Senate.
     func attach(_ session: HostedSession) {
-        let current = UserDefaults.standard.string(forKey: SessionViewMode.key)
-            .flatMap(SessionViewMode.init(rawValue:)) ?? .chat
-        if current == .chat {
+        if SessionViewMode.stored() == .chat {
             UserDefaults.standard.set(SessionViewMode.terminal.rawValue, forKey: SessionViewMode.key)
         }
         select(.session(session.sessionId))

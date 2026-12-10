@@ -42,10 +42,13 @@ struct MainWindow: View {
                 }
         } detail: {
             // One stack for every page: a link inside a page pushes, the
-            // sidebar starts it again, and the system draws Back.
-            NavigationStack(path: $store.path) {
-                framed(store.root)
-                    .navigationDestination(for: CoreStore.Place.self) { framed($0) }
+            // sidebar starts it again, and the system draws Back. Beside it,
+            // a second senator dragged from the sidebar (a split pane).
+            SplitDetail(store: store) {
+                NavigationStack(path: $store.path) {
+                    framed(store.root)
+                        .navigationDestination(for: CoreStore.Place.self) { framed($0) }
+                }
             }
             // Wide enough that nothing in it wraps into a tall column.
             .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
@@ -70,7 +73,8 @@ struct MainWindow: View {
         // not inside the detail column: there it stops the column's stack
         // from showing pages pushed on it.
         .inspector(isPresented: $store.inspectorShown) {
-            InspectorPanel(store: store)
+            // What the focused pane shows, split or not.
+            InspectorPanel(store: store.activePane)
                 .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
                 .toolbar {
                     ToolbarSpacer(.flexible)
@@ -684,6 +688,11 @@ private struct CommitteeGroup: View {
                     .id(CoreStore.Place.session(session.sessionId))
                     .tag(CoreStore.Place.session(session.sessionId))
                     .contextMenu { SessionMenu(store: store, session: session) }
+                    // Dragged onto the content: open beside the main pane.
+                    .draggable(SessionDragPayload(
+                        sessionId: session.sessionId,
+                        name: session.shortDisplayName(in: group.committee)
+                    ))
             }
         } label: {
             CommitteeHeaderLabel(
@@ -1031,6 +1040,9 @@ private struct SessionMenu: View {
 
     var body: some View {
         OpenInNewWindowButton(store: store, place: .session(session.sessionId))
+        Button(L("session.open_split"), systemImage: "rectangle.split.2x1") {
+            store.openSplit(session.sessionId)
+        }
         Divider()
         if let h = session.hosted {
             if h.running {

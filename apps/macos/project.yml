@@ -115,6 +115,13 @@ targets:
             CFBundleURLSchemes:
               - $(SENATE_URL_SCHEME)
         NSHumanReadableCopyright: MIT
+        # A session dragged from the sidebar onto the window's content opens
+        # in a split pane (SplitPane.swift). Only Senate reads it.
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: dev.senate.app.session
+            UTTypeDescription: Senate Session
+            UTTypeConformsTo:
+              - public.data
     # Built-in scenes (docs/scenes.md): scripts/release.sh checks and stages
     # the archives and names the folder; any other build carries none. Runs
     # before Xcode signs the app.

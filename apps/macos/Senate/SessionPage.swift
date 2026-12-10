@@ -8,6 +8,10 @@ import SwiftUI
 struct SessionPage: View {
     @Bindable var store: CoreStore
     let session: SessionLine
+    /// The split pane it is shown in, beside the window's main pane; nil
+    /// for the window's own page. A pane has its own Chat | Terminal and
+    /// a compact header in place of the window's toolbar.
+    var pane: SplitPane?
 
     /// Short display name with any leading `committee::` qualifier stripped
     /// (e.g. `commons::main` -> `main`), keeping `displayName` when `committee == nil`.
@@ -16,26 +20,41 @@ struct SessionPage: View {
     }
 
     var body: some View {
-        SessionPageContent(store: store, session: session)
+        SessionPageContent(store: store, session: session, pane: pane)
             .id(session.sessionId)
     }
 }
 
-/// How a hosted session's page shows it: its conversation, the
-/// conversation and its terminal side by side, or the terminal alone.
-/// Remembered across sessions and launches; a session with no running
-/// terminal shows its conversation.
+/// How a hosted session's page shows it: its conversation (timeline and
+/// composer), or its terminal, each full-bleed. Remembered across sessions
+/// and launches; a session with no running terminal shows its
+/// conversation. Two sessions side by side are a split pane
+/// (`SplitPane`), not a mode.
 enum SessionViewMode: String, CaseIterable, Identifiable {
-    case chat, split, terminal
+    case chat, terminal
 
     static let key = "sessionViewMode"
+
+    /// By its stored name. `split` (the same session's chat and terminal
+    /// side by side, gone) reads as Chat, so an upgrade keeps working.
+    init?(rawValue: String) {
+        switch rawValue {
+        case "chat", "split": self = .chat
+        case "terminal": self = .terminal
+        default: return nil
+        }
+    }
+
+    /// The mode remembered in `defaults`, Chat when none (or unknown).
+    static func stored(in defaults: UserDefaults = .standard) -> SessionViewMode {
+        defaults.string(forKey: key).flatMap(SessionViewMode.init(rawValue:)) ?? .chat
+    }
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .chat: L("session.mode_chat")
-        case .split: L("session.mode_split")
         case .terminal: L("session.mode_terminal")
         }
     }
@@ -43,20 +62,18 @@ enum SessionViewMode: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .chat: "bubble.left.and.bubble.right"
-        case .split: "rectangle.split.2x1"
         case .terminal: "apple.terminal"
         }
     }
 
-    var showsTerminal: Bool { self != .chat }
+    var showsTerminal: Bool { self == .terminal }
 
-    /// ⌃⌘1 Chat, ⌃⌘2 Split, ⌃⌘3 Terminal: the Session menu's and the
-    /// page's view menu's.
+    /// ⌃⌘1 Chat, ⌃⌘2 Terminal: the Session menu's and the page's view
+    /// menu's.
     var shortcut: KeyboardShortcut {
         switch self {
         case .chat: KeyboardShortcut("1", modifiers: [.control, .command])
-        case .split: KeyboardShortcut("2", modifiers: [.control, .command])
-        case .terminal: KeyboardShortcut("3", modifiers: [.control, .command])
+        case .terminal: KeyboardShortcut("2", modifiers: [.control, .command])
         }
     }
 }
@@ -70,7 +87,7 @@ enum SessionShortcut {
     static let copyAlias = KeyboardShortcut("c", modifiers: [.command, .shift])
 }
 
-/// Chat, Split and Terminal as menu items, the one shown checked, each
+/// Chat and Terminal as menu items, the one shown checked, each
 /// with its key: in the Session menu and the page's view menu.
 struct SessionModeItems: View {
     @Binding var mode: SessionViewMode
@@ -119,8 +136,9 @@ struct WorkingVerbText: View {
     }
 }
 
-/// Chat | Split | Terminal as a native segmented control, for the session
-/// page's toolbar. Its keys (⌃⌘1–3) are on `SessionModeItems`.
+/// Chat | Terminal as a native segmented control, for the session page's
+/// toolbar and a split pane's header. Its keys (⌃⌘1–2) are on
+/// `SessionModeItems`.
 struct SessionModePicker: View {
     @Binding var mode: SessionViewMode
     let enabled: Bool
@@ -143,42 +161,15 @@ struct SessionModePicker: View {
     }
 }
 
-/// Where the panes of a session's page go: full width for one, side by side
-/// (inset and apart, each framed) for both.
-struct SessionPaneLayout: Equatable {
-    var chat: CGRect
-    var terminal: CGRect
-
-    static let gap: CGFloat = Theme.Space.s
-    static let minFraction = 0.25
-    static let maxFraction = 0.75
-
-    init(mode: SessionViewMode, size: CGSize, fraction: Double) {
-        let full = CGRect(origin: .zero, size: size)
-        guard mode == .split else {
-            chat = full
-            terminal = full
-            return
-        }
-        let gap = Self.gap
-        let height = max(size.height - 2 * gap, 0)
-        let shared = max(size.width - 3 * gap, 0)
-        let f = min(max(fraction, Self.minFraction), Self.maxFraction)
-        let left = (shared * f).rounded()
-        chat = CGRect(x: gap, y: gap, width: left, height: height)
-        terminal = CGRect(x: 2 * gap + left, y: gap, width: shared - left, height: height)
-    }
-}
-
 private struct SessionPageContent: View {
     @Bindable var store: CoreStore
     let session: SessionLine
+    let pane: SplitPane?
 
     @AppStorage(SessionViewMode.key) private var storedMode: SessionViewMode = .chat
-    /// The conversation's share of the width in Split.
-    @AppStorage("sessionSplitFraction") private var splitFraction = 0.5
-    /// The share while the divider is dragged, written when it is let go.
-    @State private var dragFraction: Double?
+    /// Whether this page's pane has the window's focus (always, unsplit):
+    /// only that pane's terminal takes the keyboard.
+    @Environment(\.paneFocused) private var paneFocused
     @State private var terminalActivated = false
     @State private var terminalController = EmbeddedTerminalController()
     /// The page's width: the prompt above the input card takes its margins.
@@ -187,83 +178,75 @@ private struct SessionPageContent: View {
     /// The session has a terminal to show: hosted, and running.
     private var terminalAvailable: Bool { session.hosted?.running == true }
 
+    /// The mode chosen: the pane's own, else the one remembered.
+    private var chosenMode: SessionViewMode {
+        get { pane?.mode ?? storedMode }
+        nonmutating set {
+            if let pane { pane.mode = newValue } else { storedMode = newValue }
+        }
+    }
+
     /// What the page shows: the mode chosen, while there is a terminal.
-    private var mode: SessionViewMode { terminalAvailable ? storedMode : .chat }
+    private var mode: SessionViewMode { terminalAvailable ? chosenMode : .chat }
 
     private var modeBinding: Binding<SessionViewMode> {
-        Binding(get: { mode }, set: { storedMode = $0 })
+        Binding(get: { mode }, set: { chosenMode = $0 })
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            GeometryReader { geometry in
-                let fraction = dragFraction ?? splitFraction
-                let layout = SessionPaneLayout(mode: mode, size: geometry.size, fraction: fraction)
-                // One tree for every mode: the panes move and resize, and
-                // the terminal's view is never made again by a switch.
-                ZStack(alignment: .topLeading) {
-                    conversation
-                        .background(Theme.surface)
-                        .paneCard(mode == .split)
-                        .frame(width: layout.chat.width, height: layout.chat.height)
-                        .offset(x: layout.chat.minX, y: layout.chat.minY)
-                        .opacity(mode == .terminal ? 0 : 1)
-                        .allowsHitTesting(mode != .terminal)
-                        .accessibilityHidden(mode == .terminal)
+        // One tree for both modes, each full-bleed: the terminal's view is
+        // never made again by a switch.
+        ZStack(alignment: .topLeading) {
+            conversation
+                .background(Theme.surface)
+                .opacity(mode == .terminal ? 0 : 1)
+                .allowsHitTesting(mode != .terminal)
+                .accessibilityHidden(mode == .terminal)
 
-                    if let hosted = session.hosted, terminalActivated {
-                        EmbeddedTerminalView(
-                            controller: terminalController,
-                            isActive: mode.showsTerminal,
-                            onShowConversation: { storedMode = .chat },
-                            onReconnect: { terminalController.reconnect(core: store.core, label: hosted.label) }
-                        )
-                        .paneCard(mode == .split)
-                        .frame(width: layout.terminal.width, height: layout.terminal.height)
-                        .offset(x: layout.terminal.minX, y: layout.terminal.minY)
-                        .opacity(mode.showsTerminal ? 1 : 0)
-                        .allowsHitTesting(mode.showsTerminal)
-                        .accessibilityHidden(!mode.showsTerminal)
-                    }
-
-                    if mode == .split {
-                        SplitHandle(width: geometry.size.width, fraction: fraction) { next, done in
-                            if done {
-                                splitFraction = next
-                                dragFraction = nil
-                            } else {
-                                dragFraction = next
-                            }
-                        }
-                        .frame(width: SessionPaneLayout.gap, height: layout.chat.height)
-                        .offset(x: layout.chat.maxX, y: layout.chat.minY)
-                    }
-                }
-                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            if let hosted = session.hosted, terminalActivated {
+                EmbeddedTerminalView(
+                    controller: terminalController,
+                    isActive: mode.showsTerminal,
+                    onShowConversation: { chosenMode = .chat },
+                    onReconnect: { terminalController.reconnect(core: store.core, label: hosted.label) }
+                )
+                .opacity(mode.showsTerminal ? 1 : 0)
+                .allowsHitTesting(mode.showsTerminal)
+                .accessibilityHidden(!mode.showsTerminal)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if mode == .terminal, store.place == .session(session.sessionId) {
                 UnifiedBottomBar(store: store)
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let pane {
+                SplitPaneHeader(store: store, session: session, pane: pane, mode: modeBinding)
+            }
+        }
         .environment(\.mentionCommittee, session.committee)
         // The Session menu's keys while Senate is in the Dock; these
-        // buttons' in the menu bar only.
+        // buttons' in the menu bar only. The window's page has them: a
+        // split pane's go through the Session menu to the focused pane.
         .background {
-            if !store.showInDock {
+            if !store.showInDock, pane == nil {
                 SessionKeys(store: store, session: session, mode: modeBinding, terminalAvailable: terminalAvailable)
             }
         }
         .toolbar {
-            SessionToolbar(
-                store: store,
-                session: session,
-                mode: modeBinding
-            )
+            if pane == nil {
+                SessionToolbar(
+                    store: store,
+                    session: session,
+                    mode: modeBinding
+                )
+            }
         }
         .onAppear { follow(mode) }
         .onChange(of: mode) { _, next in follow(next) }
+        .onChange(of: paneFocused) { follow(mode) }
         // The terminal alone is a browse page for the bottom editor: ⌘J
         // summons it, Esc gives the keyboard back to the terminal.
         .onChange(of: mode, initial: true) { _, next in
@@ -295,7 +278,7 @@ private struct SessionPageContent: View {
             SessionConversation(
                 store: store,
                 session: session,
-                onOpenTerminal: terminalAvailable ? { storedMode = .terminal } : nil
+                onOpenTerminal: terminalAvailable ? { chosenMode = .terminal } : nil
             )
             .overlay(alignment: .bottom) {
                 LinearGradient(
@@ -345,12 +328,12 @@ private struct SessionPageContent: View {
 
     /// Start the terminal the first time a mode shows it (it then stays
     /// attached while the page is open), and give it the keyboard while it
-    /// shows.
+    /// shows in the focused pane.
     private func follow(_ mode: SessionViewMode) {
         if mode.showsTerminal, let hosted = session.hosted {
             terminalActivated = true
             terminalController.ensureStarted(core: store.core, label: hosted.label)
-            terminalController.setFocused(true)
+            terminalController.setFocused(paneFocused)
         } else {
             terminalController.setFocused(false)
         }
@@ -385,52 +368,6 @@ private struct SessionKeys: View {
         .opacity(0)
         .frame(width: 0, height: 0)
         .accessibilityHidden(true)
-    }
-}
-
-/// The handle between Split's panes: drag it to share the width.
-private struct SplitHandle: View {
-    let width: CGFloat
-    let fraction: Double
-    let changed: (Double, Bool) -> Void
-    @State private var start: Double?
-    @State private var hovered = false
-
-    var body: some View {
-        Capsule()
-            .fill(hovered || start != nil ? Theme.onSurfaceVariant.opacity(0.5) : Theme.outline)
-            .frame(width: 3, height: 36)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onHover { hovered = $0 }
-            .pointerStyle(.columnResize)
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { drag in
-                        let from = start ?? fraction
-                        if start == nil { start = from }
-                        changed(clamp(from + drag.translation.width / max(width, 1)), false)
-                    }
-                    .onEnded { drag in
-                        let from = start ?? fraction
-                        start = nil
-                        changed(clamp(from + drag.translation.width / max(width, 1)), true)
-                    }
-            )
-            .accessibilityElement()
-            .accessibilityLabel(L("session.split_handle"))
-            .accessibilityValue(Text(verbatim: "\(Int((fraction * 100).rounded()))%"))
-            .accessibilityAdjustableAction { direction in
-                switch direction {
-                case .increment: changed(clamp(fraction + 0.05), true)
-                case .decrement: changed(clamp(fraction - 0.05), true)
-                @unknown default: break
-                }
-            }
-    }
-
-    private func clamp(_ f: Double) -> Double {
-        min(max(f, SessionPaneLayout.minFraction), SessionPaneLayout.maxFraction)
     }
 }
 
@@ -743,7 +680,7 @@ struct Nothing: View {
 }
 
 /// Compact session toolbar: mark, short name and inline chips on the
-/// leading edge; on the trailing edge the Chat | Split | Terminal segmented
+/// leading edge; on the trailing edge the Chat | Terminal segmented
 /// control on its own, then lifecycle actions and the ⋯ menu. The menus
 /// show the session's keys.
 struct SessionToolbar: ToolbarContent {
@@ -799,8 +736,8 @@ struct SessionToolbar: ToolbarContent {
         .sharedBackgroundVisibility(.hidden)
         ToolbarSpacer(.flexible)
         if let h = s.hosted {
-            // Chat | Split | Terminal, a segmented control on its own: the
-            // ⌃⌘1–3 keys are the Session menu's and the page's.
+            // Chat | Terminal, a segmented control on its own: the ⌃⌘1–2
+            // keys are the Session menu's and the page's.
             ToolbarItem(placement: .primaryAction) {
                 SessionModePicker(mode: $mode, enabled: store.state.online && h.running)
             }

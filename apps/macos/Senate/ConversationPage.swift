@@ -1140,6 +1140,8 @@ struct ConversationPane: View {
     let store: CoreStore
     let source: ConversationSource
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Split, only the focused pane's page answers ⌘F and ⌘G.
+    @Environment(\.paneFocused) private var paneFocused
 
     var body: some View {
         let page = store.page
@@ -1157,14 +1159,16 @@ struct ConversationPane: View {
             }
             .background {
                 // ⌘F, ⌘G and ⇧⌘G wherever the focus is on the page.
-                Group {
-                    Button("") { page.showFind() }.keyboardShortcut("f")
-                    Button("") { page.search(page.find.query, forward: true, again: true) }.keyboardShortcut("g")
-                    Button("") { page.search(page.find.query, forward: false, again: true) }
-                        .keyboardShortcut("g", modifiers: [.command, .shift])
+                if paneFocused {
+                    Group {
+                        Button("") { page.showFind() }.keyboardShortcut("f")
+                        Button("") { page.search(page.find.query, forward: true, again: true) }.keyboardShortcut("g")
+                        Button("") { page.search(page.find.query, forward: false, again: true) }
+                            .keyboardShortcut("g", modifiers: [.command, .shift])
+                    }
+                    .opacity(0)
+                    .accessibilityHidden(true)
                 }
-                .opacity(0)
-                .accessibilityHidden(true)
             }
     }
 }
