@@ -26,10 +26,11 @@ fake=$!
 trap 'kill $fake 2>/dev/null; rm -rf "$home"' EXIT
 for _ in $(seq 50); do [[ -S "$home/bridge.sock" ]] && break; sleep 0.1; done
 
+mkdir -p build
 # TEST_RUNNER_ variables reach the test process without the prefix.
 TEST_RUNNER_SENATE_UI_HOME="$home" xcodebuild test \
   -project Senate.xcodeproj -scheme Senate -destination 'platform=macOS' \
-  -derivedDataPath build -resultBundlePath "build/tests-$(date +%s).xcresult" \
+  -resultBundlePath "build/tests-$(date +%s).xcresult" \
   -skipPackagePluginValidation -skipMacroValidation \
   ${only[@]+"${only[@]}"} 2>&1 \
   | grep -E "^(Test Suite|Test Case|.*error:|\*\* TEST|✔|✘|◇|􀢄|Testing|.*passed|.*failed)" || true

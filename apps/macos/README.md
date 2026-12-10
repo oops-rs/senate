@@ -30,9 +30,10 @@ aarch64-apple-darwin x86_64-apple-darwin`). From `apps/macos/`:
 ```sh
 xcodegen generate                # Senate.xcodeproj from project.yml
 xcodebuild -project Senate.xcodeproj -scheme Senate -configuration Debug \
-    -derivedDataPath build -skipPackagePluginValidation -skipMacroValidation \
+    -skipPackagePluginValidation -skipMacroValidation \
     CODE_SIGNING_ALLOWED=NO build
-open build/Build/Products/Debug/Senate.app
+BUILT_PRODUCTS_DIR=$(xcodebuild -project Senate.xcodeproj -scheme Senate -configuration Debug -showBuildSettings | awk -F' = ' '/BUILT_PRODUCTS_DIR/{print $2; exit}')
+open "$BUILT_PRODUCTS_DIR/Senate.app"
 scripts/ui-test.sh               # unit tests, then the UI smoke run (--unit-only: just the first)
 scripts/release.sh               # signed, notarized Senate.app and DMG (see Release)
 ```
@@ -56,7 +57,7 @@ scratch directory, and the socket path must be short:
 ```sh
 mkdir -p /tmp/sh && chmod 700 /tmp/sh
 SENATE_HOME=/tmp/sh cargo run -p senate-app-core --example fake_daemon &
-SENATE_HOME=/tmp/sh SENATE_APP_SHOW=1 build/Build/Products/Debug/Senate.app/Contents/MacOS/Senate
+SENATE_HOME=/tmp/sh SENATE_APP_SHOW=1 "$BUILT_PRODUCTS_DIR/Senate.app/Contents/MacOS/Senate"
 ```
 
 | Variable | Effect |

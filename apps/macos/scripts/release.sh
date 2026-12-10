@@ -140,7 +140,7 @@ scene_count="$(find "$scenes_stage" -name '*.senatescene' | wc -l | tr -d ' ')"
 say "$scene_count built-in scene(s) from $scenes_src"
 
 xcodebuild -project Senate.xcodeproj -scheme Senate -configuration Release \
-  -derivedDataPath build -archivePath "$archive" -destination 'platform=macOS,arch=arm64' \
+  -archivePath "$archive" -destination 'platform=macOS,arch=arm64' \
   -skipPackagePluginValidation -skipMacroValidation archive ARCHS=arm64 \
   CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$identity" ${team_flags[@]+"${team_flags[@]}"} \
   SENATE_BUNDLED_SCENES_STAGE="$scenes_stage" \
