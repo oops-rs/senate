@@ -2234,6 +2234,30 @@ impl Store {
             .transpose()
     }
 
+    pub(crate) fn codex_backends(&self) -> Result<Vec<(String, EventId)>, StoreError> {
+        let conn = self.conn();
+        let mut query = conn.prepare("SELECT session_id, host_id FROM hosted_codex_backends")?;
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?
+            .map(|row| {
+                let (session, host) = row?;
+                Ok((session, parse_host_id(&host)?))
+            })
+            .collect()
+    }
+
+    pub(crate) fn clear_codex_backend(
+        &self,
+        session: &str,
+        host: &EventId,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM hosted_codex_backends WHERE session_id = ?1 AND host_id = ?2",
+            params![session, host.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn session_for_host(&self, id: &EventId) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn()
@@ -4205,7 +4229,39 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
         store.upsert_session(&session).unwrap();
-        assert_eq!(store.codex_backend(&session.session_id).unwrap(), Some(id));
+        assert_eq!(
+            store.codex_backend(&session.session_id).unwrap(),
+            Some(id.clone())
+        );
+
+        let replacement = EventId::new();
+        store
+            .register_hosted_session(
+                &session,
+                &replacement,
+                &committee,
+                None,
+                &Default::default(),
+                true,
+                Default::default(),
+            )
+            .unwrap();
+        store.clear_codex_backend(&session.session_id, &id).unwrap();
+        assert_eq!(
+            store.codex_backends().unwrap(),
+            vec![(session.session_id.clone(), replacement.clone())]
+        );
+        store
+            .mark_host_gone(&session.session_id, &replacement)
+            .unwrap();
+        store
+            .clear_codex_backend(&session.session_id, &replacement)
+            .unwrap();
+        assert_eq!(store.codex_backend(&session.session_id).unwrap(), None);
+        assert_eq!(
+            store.session_host(&session.session_id).unwrap(),
+            Some(replacement)
+        );
 
         let replacement = EventId::new();
         store

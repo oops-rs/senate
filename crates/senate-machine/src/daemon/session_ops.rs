@@ -389,6 +389,7 @@ impl Shared {
             hosted: host_status.hosted,
             hosted_unbound: host_status.unbound,
             hosted_viewer_unavailable: host_status.viewer_unavailable,
+            hosted_codex_unavailable: host_status.codex_unavailable,
             delivery: self
                 .standings()
                 .into_iter()

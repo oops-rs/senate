@@ -98,6 +98,7 @@ pub struct StatusView {
     pub hosted_unbound: std::collections::BTreeMap<String, String>,
     pub host_health: std::collections::BTreeMap<String, crate::ipc::HostHealth>,
     pub hosted_viewer_unavailable: std::collections::BTreeSet<String>,
+    pub hosted_codex_unavailable: std::collections::BTreeSet<String>,
     /// By session id: what waits for it unseen ([`crate::ipc::SessionDelivery`]).
     pub delivery: std::collections::BTreeMap<String, crate::ipc::SessionDelivery>,
     pub dropped_hooks: Option<HookDropStatus>,
@@ -177,6 +178,7 @@ impl StatusView {
             hosted_unbound: reply.hosted_unbound,
             host_health: reply.host_health,
             hosted_viewer_unavailable: reply.hosted_viewer_unavailable,
+            hosted_codex_unavailable: reply.hosted_codex_unavailable,
             delivery: reply.delivery,
             dropped_hooks: reply.dropped_hooks,
             queue: reply.queue,
@@ -341,6 +343,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
         hosted_unbound: Default::default(),
         host_health: Default::default(),
         hosted_viewer_unavailable: Default::default(),
+        hosted_codex_unavailable: Default::default(),
         delivery: Default::default(),
         dropped_hooks: None,
         queue: QueueCounts::default(),
@@ -362,6 +365,7 @@ fn offline(paths: &Paths) -> anyhow::Result<StatusView> {
     view.hosted_unbound = host_status.unbound;
     view.host_health = host_status.health;
     view.hosted_viewer_unavailable = host_status.viewer_unavailable;
+    view.hosted_codex_unavailable = host_status.codex_unavailable;
     let configured: Vec<_> = config.map(|c| c.committees).unwrap_or_default();
     view.committees = store
         .cursors()?
@@ -619,6 +623,12 @@ fn advisories(view: &StatusView) -> Vec<String> {
     }
     for session in &view.sessions {
         let seat = &session.agent;
+        if view.hosted_codex_unavailable.contains(&session.session_id) {
+            lines.push(l.pick(
+                format!("托管席位 {seat} 的专用 Codex 后端已失去连接。请运行 senate session resume {seat} 恢复会话。"),
+                format!("Hosted seat {seat} lost its dedicated Codex backend. Run senate session resume {seat} to restore it."),
+            ));
+        }
         if let Some(at) = view
             .dropped_hooks
             .as_ref()
@@ -1194,6 +1204,7 @@ mod tests {
             hosted_unbound: Default::default(),
             host_health: Default::default(),
             hosted_viewer_unavailable: Default::default(),
+            hosted_codex_unavailable: Default::default(),
             delivery: Default::default(),
             dropped_hooks: None,
             queue: QueueCounts::default(),
@@ -1585,6 +1596,24 @@ mod tests {
             tty.contains("at hooks · 2 waiting 6m, not getting through"),
             "{tty}"
         );
+    }
+
+    #[test]
+    fn status_names_the_hosted_codex_seat_that_needs_to_resume() {
+        let now = Utc::now();
+        let mut view = view(Locale::En);
+        view.sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "session_id": "lost-codex", "agent": "tester", "agent_source": "session",
+                "runtime": "codex", "cwd": "/work", "state": "live", "started_at": now,
+                "last_seen": now,
+            }))
+            .unwrap(),
+        );
+        let resume = "Run senate session resume tester to restore it.";
+        assert!(!render(&view, now).contains(resume));
+        view.hosted_codex_unavailable.insert("lost-codex".into());
+        assert!(render(&view, now).contains(resume));
     }
 
     #[test]

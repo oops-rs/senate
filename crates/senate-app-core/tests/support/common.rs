@@ -95,6 +95,7 @@ pub fn status(sessions: Vec<Session>) -> StatusReply {
         hosted_unbound: Default::default(),
         host_health: Default::default(),
         hosted_viewer_unavailable: Default::default(),
+        hosted_codex_unavailable: Default::default(),
         delivery: Default::default(),
         dropped_hooks: None,
         queue: QueueCounts::default(),

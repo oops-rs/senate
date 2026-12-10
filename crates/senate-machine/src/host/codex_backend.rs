@@ -16,6 +16,9 @@ use crate::delivery::codex::Transport;
 use crate::kernel_process::{self, BoundProcess};
 use crate::local::{Listener, Stream};
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod upgrade_tests;
+
 const READY: Duration = Duration::from_secs(8);
 const HOST_LEASE: Duration = Duration::from_secs(90);
 
@@ -49,6 +52,21 @@ pub(super) async fn read_lease_endpoint(lease: &mut Stream) -> Result<LeaseEndpo
 
 pub(crate) fn socket(paths: &Paths, id: &EventId) -> PathBuf {
     directory(paths, id).join("rpc")
+}
+
+pub(crate) async fn listener_gone(paths: &Paths, id: &EventId) -> bool {
+    use std::io::ErrorKind;
+
+    matches!(
+        tokio::time::timeout(Duration::from_millis(300), Stream::connect(socket(paths, id))).await,
+        Ok(Err(error)) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+    )
+}
+
+/// A status snapshot should avoid probing every running RPC listener.
+pub(crate) fn unavailable(paths: &Paths, id: &EventId) -> bool {
+    matches!(socket(paths, id).try_exists(), Ok(false))
+        || owner(paths, id).is_some_and(|process| !process.live())
 }
 
 fn directory(paths: &Paths, id: &EventId) -> PathBuf {
@@ -249,6 +267,10 @@ impl StdinPublicationClosed {
 
 pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) -> Result<()> {
     let daemon = super::DaemonIdentity::capture(crate::kernel_process::parent_id())?;
+    // The terminal lease owns this supervisor after publication. Both it
+    // and the app-server must be outside the launching daemon's group.
+    #[cfg(unix)]
+    rustix::process::setsid().context("detach the dedicated Codex backend")?;
     let executable = std::env::current_exe()?.canonicalize()?;
     let dir = directory(paths, id);
     ensure!(
