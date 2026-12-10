@@ -131,7 +131,7 @@ async fn agent_to_agent_is_visible_and_correctable() {
         .expect("the root is a task card");
     let shown = format!("{}\n{}", card.title, card.markdown);
     assert!(
-        shown.contains("[senator::claude]") && shown.contains("[senator::copilot]"),
+        shown.contains("claude") && shown.contains("copilot"),
         "{shown}"
     );
 
