@@ -140,6 +140,8 @@ struct ThreadFocusOverlay: View {
                 .background(.regularMaterial, in: headerShape)
                 .overlay { headerShape.strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5).allowsHitTesting(false) }
                 .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+                .frame(maxWidth: Theme.composerWidth)
+                .padding(.horizontal, Theme.Space.s)
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             MessageComposer(
