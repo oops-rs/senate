@@ -65,20 +65,32 @@ impl Badge {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where a tile's header row stands and what it reflects.
+pub(super) struct HeaderLine {
+    pub(super) position: (u16, u16),
+    pub(super) cols: u16,
+    pub(super) focused: bool,
+    pub(super) dim: bool,
+    pub(super) timeline_working: bool,
+    pub(super) scrolled: usize,
+}
+
 pub(super) fn paint(
     frame: &mut Frame,
     tile: &Tile,
-    position: (u16, u16),
-    cols: u16,
-    focused: bool,
-    dim: bool,
+    line: HeaderLine,
     locale: Locale,
     widths: Widths,
-    timeline_working: bool,
-    scrolled: usize,
     now: Instant,
 ) {
+    let HeaderLine {
+        position,
+        cols,
+        focused,
+        dim,
+        timeline_working,
+        scrolled,
+    } = line;
     let badge = Badge::for_tile(
         tile,
         timeline_working,

@@ -101,12 +101,14 @@ impl Shared {
         let history = self.store.attention_history(session).map_err(internal)?;
         let result = history.project(
             chrono::Utc::now().timestamp_millis(),
-            host.map_or_else(|| session.is_live(), |h| h.running),
-            prompt,
-            host.and_then(|h| h.program),
-            host.and_then(|h| h.input_at),
-            host.and_then(|h| h.output_at),
-            host.and_then(|h| h.viewed_at),
+            crate::host::evidence::Signals {
+                running: host.map_or_else(|| session.is_live(), |h| h.running),
+                prompt,
+                program: host.and_then(|h| h.program),
+                input: host.and_then(|h| h.input_at),
+                output: host.and_then(|h| h.output_at),
+                view: host.and_then(|h| h.viewed_at),
+            },
         );
         if let Evidence::Completed(at) = result.0
             && history.completed_at.is_none_or(|previous| previous < at)

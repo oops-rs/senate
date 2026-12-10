@@ -191,17 +191,23 @@ async fn stop_child(child: &mut Child) -> Result<(), IpcError> {
     }
 }
 
+/// What a hosted session is launched as: its runtime, committee and
+/// alias, where it runs, with which model, and the host limit it counts
+/// against.
+pub(super) struct HostLaunch<'a> {
+    pub(super) runtime: HostedRuntime,
+    pub(super) committee: CommitteeId,
+    pub(super) alias: Option<SenatorName>,
+    pub(super) cwd: PathBuf,
+    pub(super) project: crate::state::HostedProject<'a>,
+    pub(super) model: HostedModel,
+    pub(super) limit: Option<usize>,
+}
+
 impl Shared {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_spawn_with<Fut>(
         &self,
-        runtime: HostedRuntime,
-        committee: CommitteeId,
-        alias: Option<SenatorName>,
-        cwd: PathBuf,
-        project: crate::state::HostedProject<'_>,
-        model: HostedModel,
-        limit: Option<usize>,
+        launch: HostLaunch<'_>,
         attempt: Option<&mut SpawnAttempt>,
         audit: impl Fn(LaunchAudit, SpawnReply, HostedRuntime) -> Fut + Send + Sync,
     ) -> Result<HostedLaunch, IpcError>
@@ -214,17 +220,12 @@ impl Shared {
             .await
             .map_err(|_| IpcError::new(codes::SERVER, "could not confirm the committee in time"))?
             .map_err(server_error)?;
-        if !me.committees.contains(&committee) {
+        if !me.committees.contains(&launch.committee) {
             return Err(IpcError::bad_request(
-                super::host_policy::unknown_committee(&committee, self.locale),
+                super::host_policy::unknown_committee(&launch.committee, self.locale),
             ));
         }
-        on_heap(|| {
-            self.launch_host(
-                runtime, committee, alias, cwd, project, None, model, limit, attempt, audit,
-            )
-        })
-        .await
+        on_heap(|| self.launch_host(launch, None, attempt, audit)).await
     }
 
     /// The local session `name` stands for: its primary ID, or an alias
@@ -976,13 +977,17 @@ impl Shared {
             && !claude_has_transcript(&session)?;
         on_heap(|| {
             self.launch_host(
-                target.runtime,
-                target.committee,
-                None,
-                session.cwd,
-                crate::state::HostedProject {
-                    trusted_common: None,
-                    worktree: managed.as_ref(),
+                HostLaunch {
+                    runtime: target.runtime,
+                    committee: target.committee,
+                    alias: None,
+                    cwd: session.cwd,
+                    project: crate::state::HostedProject {
+                        trusted_common: None,
+                        worktree: managed.as_ref(),
+                    },
+                    model,
+                    limit,
                 },
                 Some(HostResume {
                     recorded_model: target.model,
@@ -990,8 +995,6 @@ impl Shared {
                     senator: session.agent,
                     start_empty,
                 }),
-                model,
-                limit,
                 None,
                 audit,
             )
@@ -1311,23 +1314,25 @@ impl Shared {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn launch_host<Fut>(
         &self,
-        runtime: HostedRuntime,
-        committee: CommitteeId,
-        alias: Option<SenatorName>,
-        cwd: PathBuf,
-        project: crate::state::HostedProject<'_>,
+        launch: HostLaunch<'_>,
         resume: Option<HostResume>,
-        model: HostedModel,
-        limit: Option<usize>,
         mut attempt: Option<&mut SpawnAttempt>,
         audit: impl Fn(LaunchAudit, SpawnReply, HostedRuntime) -> Fut + Send + Sync,
     ) -> Result<HostedLaunch, IpcError>
     where
         Fut: std::future::Future<Output = Result<(), IpcError>> + Send,
     {
+        let HostLaunch {
+            runtime,
+            committee,
+            alias,
+            cwd,
+            project,
+            model,
+            limit,
+        } = launch;
         if !cwd.is_absolute() {
             return Err(IpcError::bad_request(
                 "the project directory must be absolute",
@@ -1840,8 +1845,7 @@ impl Shared {
                 None => None,
             };
             self.store
-                .register_hosted_session(
-                    &SessionUpsert {
+                .register_hosted_session(&SessionUpsert {
                         session_id: session_id.clone(),
                         cwd,
                         git_root: facts.toplevel,
@@ -1855,14 +1859,7 @@ impl Shared {
                         runtime: session_runtime,
                         agent: reply.senator.clone(),
                         agent_source: AgentSource::Session,
-                    },
-                    &id,
-                    &reply.committee,
-                    cursor.map(|(_, seqs)| seqs),
-                    &recorded_model,
-                    codex_backend.is_some(),
-                    project,
-                )
+                    }, &id, &reply.committee, crate::state::HostedRegistration { cursor: cursor.map(|(_, seqs)| seqs), model: &recorded_model, private_codex: codex_backend.is_some(), project })
                 .map_err(internal)?;
             if !restoring {
                 staged = Some(cursor.is_some());

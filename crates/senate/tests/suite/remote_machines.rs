@@ -65,17 +65,28 @@ fn admin(target: &Harness, args: &[&str], answer: &str) -> String {
     .unwrap()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What a pairing grants the client: an attach or watch grant (else
+/// list-only), how long the code is valid, and extra app-access flags.
+struct PairGrant<'a> {
+    attach: bool,
+    watch: bool,
+    valid_secs: u64,
+    app: &'a [&'a str],
+}
+
 async fn pair(
     target: &Harness,
     client: &Harness,
     person: &Paths,
     alias: &str,
-    attach: bool,
-    watch: bool,
-    valid_secs: u64,
-    app: &[&str],
+    grant: PairGrant<'_>,
 ) -> (Device, String) {
+    let PairGrant {
+        attach,
+        watch,
+        valid_secs,
+        app,
+    } = grant;
     let mut command = senate(person.home());
     command.args([
         "setup",
@@ -224,10 +235,12 @@ async fn app_protocol(target: &Harness, client: &Harness, person: &Paths, sessio
         client,
         person,
         "reader",
-        false,
-        false,
-        60,
-        &["--app-read"],
+        PairGrant {
+            attach: false,
+            watch: false,
+            valid_secs: 60,
+            app: &["--app-read"],
+        },
     )
     .await;
     let reader = Client::open(&client.paths, &name("reader")).unwrap();
@@ -299,7 +312,19 @@ async fn app_protocol(target: &Harness, client: &Harness, person: &Paths, sessio
     assert!(!update.trim().is_empty());
     drop((watch, timeline));
 
-    pair(target, client, person, "phone", false, true, 60, &["--ios"]).await;
+    pair(
+        target,
+        client,
+        person,
+        "phone",
+        PairGrant {
+            attach: false,
+            watch: true,
+            valid_secs: 60,
+            app: &["--ios"],
+        },
+    )
+    .await;
     let phone = Client::open(&client.paths, &name("phone")).unwrap();
     let posted = phone
         .app_call(&say("from the phone"), false, WAIT)
@@ -318,10 +343,12 @@ async fn app_protocol(target: &Harness, client: &Harness, person: &Paths, sessio
         client,
         person,
         "speaker",
-        false,
-        true,
-        60,
-        &["--app-speaker"],
+        PairGrant {
+            attach: false,
+            watch: true,
+            valid_secs: 60,
+            app: &["--app-speaker"],
+        },
     )
     .await;
     let speaker = Client::open(&client.paths, &name("speaker")).unwrap();
@@ -553,7 +580,19 @@ async fn remote_test_child() {
         },
     )
     .await;
-    let (device, used) = pair(&target, &client, &person, "target", false, true, 60, &[]).await;
+    let (device, used) = pair(
+        &target,
+        &client,
+        &person,
+        "target",
+        PairGrant {
+            attach: false,
+            watch: true,
+            valid_secs: 60,
+            app: &[],
+        },
+    )
+    .await;
     let remote = Client::open(&client.paths, &name("target")).unwrap();
     let rows = remote.list().await.unwrap();
     assert_eq!(rows.len(), 1);
@@ -573,7 +612,19 @@ async fn remote_test_child() {
             && hint.contains("senate attach --machine target refund-v2::chair"),
         "{hint}"
     );
-    pair(&target, &client, &person, "metadata", false, false, 60, &[]).await;
+    pair(
+        &target,
+        &client,
+        &person,
+        "metadata",
+        PairGrant {
+            attach: false,
+            watch: false,
+            valid_secs: 60,
+            app: &[],
+        },
+    )
+    .await;
     let metadata = Client::open(&client.paths, &name("metadata")).unwrap();
     assert_eq!(metadata.list().await.unwrap().len(), 1);
     assert!(
@@ -686,10 +737,12 @@ async fn remote_test_child() {
         &client,
         &person,
         "interactive",
-        true,
-        true,
-        60,
-        &[],
+        PairGrant {
+            attach: true,
+            watch: true,
+            valid_secs: 60,
+            app: &[],
+        },
     )
     .await;
     let remote = Client::open(&client.paths, &name("interactive")).unwrap();
@@ -742,10 +795,12 @@ async fn remote_test_child() {
         &client,
         &person,
         "short-lived",
-        false,
-        true,
-        3,
-        &[],
+        PairGrant {
+            attach: false,
+            watch: true,
+            valid_secs: 3,
+            app: &[],
+        },
     )
     .await;
     let short = Client::open(&client.paths, &name("short-lived")).unwrap();

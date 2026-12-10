@@ -12,6 +12,15 @@ pub(super) struct Destination {
     pub(super) address: Address,
 }
 
+/// Where and under whose authority a desk item is forwarded: see
+/// [`Shared::desk_forward`].
+pub(super) struct DeskForward<'a> {
+    pub(super) target: Destination,
+    pub(super) id: &'a EventId,
+    pub(super) auth: Option<senate_core::ExecutionAuthPayload>,
+    pub(super) initiated_by: Option<&'a SenatorName>,
+}
+
 impl Destination {
     pub(super) fn name(&self) -> String {
         format!("{}::{}", self.committee, self.address)
@@ -429,7 +438,17 @@ impl Shared {
                 };
                 let target = self.desk_destination(&item).await?;
                 let (_, _, outcome) = self
-                    .desk_forward(&me, &actor, &item, target, &id, auth, None)
+                    .desk_forward(
+                        &me,
+                        &actor,
+                        &item,
+                        DeskForward {
+                            target,
+                            id: &id,
+                            auth,
+                            initiated_by: None,
+                        },
+                    )
                     .await?;
                 Ok(outcome)
             }
@@ -461,17 +480,19 @@ impl Shared {
     /// with their direct execution authorization when given, and record the
     /// receipt in the asker's thread. `initiated_by` names the secretary that
     /// asked for the person's one-shot confirmation: audit only.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn desk_forward(
         &self,
         me: &Me,
         actor: &SenatorName,
         item: &Event,
-        target: Destination,
-        id: &EventId,
-        auth: Option<senate_core::ExecutionAuthPayload>,
-        initiated_by: Option<&SenatorName>,
+        forward: DeskForward<'_>,
     ) -> Result<(Posted, Posted, DeskOutcome), IpcError> {
+        let DeskForward {
+            target,
+            id,
+            auth,
+            initiated_by,
+        } = forward;
         let committee = item.committee.clone();
         let seq = item.seq;
         let asker = item.on_behalf_of.clone().unwrap_or(item.from.clone());

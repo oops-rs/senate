@@ -307,7 +307,22 @@ impl Shared {
                 body,
                 refs,
                 id,
-            } => wrap(on_heap(|| self.on_send(&session, kind, to, at, body, refs, id)).await),
+            } => wrap(
+                on_heap(|| {
+                    self.on_send(
+                        &session,
+                        super::roles::SendMessage {
+                            kind,
+                            to,
+                            at,
+                            body,
+                            refs,
+                            id,
+                        },
+                    )
+                })
+                .await,
+            ),
             Request::Secretaries {
                 session,
                 action,
@@ -433,7 +448,20 @@ impl Shared {
                 request,
                 thread,
             } => wrap(
-                on_heap(|| self.on_ask(&session, to, body, refs, id, request, thread)).await,
+                on_heap(|| {
+                    self.on_ask(
+                        &session,
+                        super::committee_ops::AskMessage {
+                            to,
+                            body,
+                            refs,
+                            id,
+                            request,
+                            thread,
+                        },
+                    )
+                })
+                .await,
             ),
             Request::Answer {
                 session,
@@ -618,7 +646,21 @@ impl Shared {
                 thread,
                 id,
             } => wrap(
-                on_heap(|| self.on_say(&session, committee, kind, to, at, body, thread, id)).await,
+                on_heap(|| {
+                    self.on_say(
+                        &session,
+                        super::committee_ops::SayMessage {
+                            committee,
+                            kind,
+                            to,
+                            at,
+                            body,
+                            thread,
+                            id,
+                        },
+                    )
+                })
+                .await,
             ),
             Request::ChatSend {
                 session,

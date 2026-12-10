@@ -35,10 +35,12 @@ impl Shared {
                     session_id,
                     permission,
                     socket,
-                    kind,
-                    &summary,
-                    input,
-                    Some(session.cwd.to_string_lossy().into_owned()),
+                    crate::approvals::AcpRequest {
+                        kind,
+                        summary: &summary,
+                        input,
+                        cwd: Some(session.cwd.to_string_lossy().into_owned()),
+                    },
                 );
             }
             AcpPermissionChange::Closed => self.relay.acp_closed(session_id, permission),

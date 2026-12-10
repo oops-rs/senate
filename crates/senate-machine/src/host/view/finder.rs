@@ -496,21 +496,31 @@ pub(super) fn height(lines: usize) -> u16 {
     u16::try_from(list).unwrap_or(u16::MAX).saturating_add(3)
 }
 
+/// The rows the finder lists: ranked matches, every tile's title, and
+/// which tiles are dimmed.
+pub(super) struct FinderRows<'a> {
+    pub(super) found: &'a [(usize, Match)],
+    pub(super) titles: &'a [&'a str],
+    pub(super) dimmed: &'a [bool],
+}
+
 /// Paint the finder over `area`: a rounded box border with header & count,
 /// match rows in reverse rank order, and the prompt under the results. Dim
 /// stopped/paused rows, invert the chosen row, and emphasize matched characters.
 /// Returns where the cursor stands, at the end of the query.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     frame: &mut Frame,
     area: Rect,
     finder: &Finder,
-    found: &[(usize, Match)],
-    titles: &[&str],
-    dimmed: &[bool],
+    rows: FinderRows<'_>,
     locale: senate_core::Locale,
     widths: Widths,
 ) -> Option<(u16, u16)> {
+    let FinderRows {
+        found,
+        titles,
+        dimmed,
+    } = rows;
     let total = usize::from(area.cols);
     if total < 4 || area.rows < 4 {
         return None;

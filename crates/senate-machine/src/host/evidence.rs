@@ -94,18 +94,28 @@ impl Evidence {
     }
 }
 
+/// What is observed of a session now, beside its recorded [`History`]:
+/// whether it runs, and when it last prompted, reported, took input,
+/// wrote output, and was viewed.
+pub struct Signals {
+    pub running: bool,
+    pub prompt: Option<i64>,
+    pub program: Option<(Program, i64)>,
+    pub input: Option<i64>,
+    pub output: Option<i64>,
+    pub view: Option<i64>,
+}
+
 impl History {
-    #[allow(clippy::too_many_arguments)]
-    pub fn project(
-        self,
-        now: i64,
-        running: bool,
-        prompt: Option<i64>,
-        program: Option<(Program, i64)>,
-        input: Option<i64>,
-        output: Option<i64>,
-        view: Option<i64>,
-    ) -> (Evidence, AttentionTier, Option<i64>) {
+    pub fn project(self, now: i64, signals: Signals) -> (Evidence, AttentionTier, Option<i64>) {
+        let Signals {
+            running,
+            prompt,
+            program,
+            input,
+            output,
+            view,
+        } = signals;
         // Once a viewer has resumed interacting and the terminal answered,
         // a stop hook for the previous turn cannot describe the new turn.
         let hook = self.hook.filter(|&(kind, at)| {
@@ -212,11 +222,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            history.project(FRESH + 21, true, None, None, None, Some(20), None),
+            history.project(
+                FRESH + 21,
+                Signals {
+                    running: true,
+                    prompt: None,
+                    program: None,
+                    input: None,
+                    output: Some(20),
+                    view: None
+                }
+            ),
             (Evidence::Unverifiable, AttentionTier::DoneUnread, Some(20))
         );
         assert_eq!(
-            history.project(FRESH + 21, true, None, None, None, Some(20), Some(20)),
+            history.project(
+                FRESH + 21,
+                Signals {
+                    running: true,
+                    prompt: None,
+                    program: None,
+                    input: None,
+                    output: Some(20),
+                    view: Some(20)
+                }
+            ),
             (Evidence::Unverifiable, AttentionTier::Idle, None)
         );
     }

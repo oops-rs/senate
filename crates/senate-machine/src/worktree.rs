@@ -177,18 +177,24 @@ pub(crate) struct Prepared {
     pub worktree: Option<ManagedWorktree>,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Why a spawn's repository may be trusted: the person asked for it, or
+/// the spawner already works in `inherited`, a trusted common directory.
+pub(crate) struct PrepareTrust {
+    pub person: bool,
+    pub inherited: Option<PathBuf>,
+}
+
 pub(crate) fn prepare(
     directory: crate::ipc::SpawnDirectory,
     config: crate::config::WorktreesConfig,
     default_root: PathBuf,
     committee: &CommitteeId,
     convention: Option<&senate_core::BranchNaming>,
-    person: bool,
-    inherited: Option<PathBuf>,
+    trust: PrepareTrust,
     locale: Locale,
 ) -> Result<Prepared> {
     use crate::ipc::SpawnDirectory;
+    let PrepareTrust { person, inherited } = trust;
     let source = match &directory {
         SpawnDirectory::Existing(dir) => dir,
         SpawnDirectory::Worktree { repo, .. } => repo,
@@ -225,9 +231,11 @@ pub(crate) fn prepare(
                 &repo,
                 trusted,
                 &config.root.unwrap_or(default_root),
-                &name,
-                base.as_deref(),
-                branch.as_deref(),
+                WorktreeRequest {
+                    name: &name,
+                    base: base.as_deref(),
+                    branch: branch.as_deref(),
+                },
                 committee,
                 locale,
             )?;
@@ -241,18 +249,24 @@ pub(crate) fn prepare(
     })
 }
 
+/// The worktree a spawn asks for: its name, and optionally the base it
+/// starts from and the branch it checks out.
+pub(crate) struct WorktreeRequest<'a> {
+    pub name: &'a str,
+    pub base: Option<&'a str>,
+    pub branch: Option<&'a str>,
+}
+
 impl ManagedWorktree {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
         repo: &Path,
         trusted: &Path,
         root: &Path,
-        name: &str,
-        base: Option<&str>,
-        branch: Option<&str>,
+        request: WorktreeRequest<'_>,
         committee: &CommitteeId,
         locale: Locale,
     ) -> Result<Self> {
+        let WorktreeRequest { name, base, branch } = request;
         ensure!(valid_name(name), "{}", locale.pick("工作树名称只能使用 ASCII 字母、数字、点、短横线和下划线，且不可含 ..。","Use a worktree name with ASCII letters, digits, dots, hyphens or underscores and no .."));
         let common = common_dir(repo)?;
         ensure!(
@@ -648,8 +662,7 @@ mod tests {
                 home.join("default"),
                 &committee,
                 None,
-                person,
-                inherited,
+                PrepareTrust { person, inherited },
                 Locale::En,
             )
         };
@@ -701,9 +714,11 @@ mod tests {
                 &repo,
                 &common,
                 &root,
-                name,
-                None,
-                None,
+                WorktreeRequest {
+                    name,
+                    base: None,
+                    branch: None,
+                },
                 &committee,
                 Locale::En,
             )
@@ -762,9 +777,11 @@ mod tests {
                 &repo,
                 &common,
                 &root,
-                "one",
-                None,
-                Some("test-branch"),
+                WorktreeRequest {
+                    name: "one",
+                    base: None,
+                    branch: Some("test-branch"),
+                },
                 &committee,
                 Locale::En,
             )

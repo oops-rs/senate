@@ -1,5 +1,26 @@
 use super::*;
 
+/// A question or request an agent asks: see [`Shared::on_ask`].
+pub(super) struct AskMessage {
+    pub(super) to: Vec<Address>,
+    pub(super) body: String,
+    pub(super) refs: Option<Refs>,
+    pub(super) id: Option<EventId>,
+    pub(super) request: bool,
+    pub(super) thread: Option<Seq>,
+}
+
+/// What the person says, as themself: see [`Shared::on_say`].
+pub(super) struct SayMessage {
+    pub(super) committee: Option<CommitteeId>,
+    pub(super) kind: SayKind,
+    pub(super) to: Vec<Address>,
+    pub(super) at: Option<Locator>,
+    pub(super) body: String,
+    pub(super) thread: Option<Seq>,
+    pub(super) id: Option<EventId>,
+}
+
 impl Shared {
     pub(super) fn resolve(&self, selector: &SessionSelector) -> Result<Session, IpcError> {
         self.resolve_with_activity(selector, true)
@@ -246,17 +267,19 @@ impl Shared {
         notes
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_ask(
         &self,
         selector: &SessionSelector,
-        to: Vec<Address>,
-        body: String,
-        refs: Option<Refs>,
-        id: Option<EventId>,
-        request: bool,
-        thread: Option<Seq>,
+        ask: AskMessage,
     ) -> Result<Posted, IpcError> {
+        let AskMessage {
+            to,
+            body,
+            refs,
+            id,
+            request,
+            thread,
+        } = ask;
         let session = self.resolve(selector)?;
         let committee = self.bound(&session)?;
         routing::check_ask_recipients(&to, &self.people(), self.locale)
@@ -945,18 +968,20 @@ impl Shared {
 
     /// The person speaks, as themself: a question, note or request, in a
     /// thread of their choosing or a new one.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_say(
         &self,
         selector: &SessionSelector,
-        committee: Option<CommitteeId>,
-        kind: SayKind,
-        mut to: Vec<Address>,
-        at: Option<Locator>,
-        body: String,
-        thread: Option<Seq>,
-        id: Option<EventId>,
+        say: SayMessage,
     ) -> Result<Posted, IpcError> {
+        let SayMessage {
+            committee,
+            kind,
+            mut to,
+            at,
+            body,
+            thread,
+            id,
+        } = say;
         let (_, mut committee) = self.session_and_committee(selector, committee)?;
         if body.trim().is_empty() {
             return Err(IpcError::bad_request("`body` is empty"));

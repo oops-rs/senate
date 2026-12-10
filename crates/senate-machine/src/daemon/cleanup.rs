@@ -61,6 +61,16 @@ struct Seen {
     chair: Option<SenatorName>,
 }
 
+/// What a thread sweep judges threads by: who is gone, which threads are
+/// followed locally, the people and aliases to show, and the time now.
+struct ThreadSweep<'a> {
+    gone: &'a (dyn Fn(&SenatorName) -> bool + Sync),
+    followed: &'a BTreeSet<EventId>,
+    people: &'a People,
+    aliases: &'a KnownAliases,
+    now: chrono::DateTime<chrono::Utc>,
+}
+
 impl Shared {
     pub(super) async fn on_cleanup_plan(&self, scope: Scope) -> Result<Plan, IpcError> {
         self.cleanup_plan(scope, chrono::Utc::now())
@@ -254,11 +264,13 @@ impl Shared {
                 .cleanup_threads(
                     c,
                     &scope,
-                    &|senator| of(senator) == Standing::Dead,
-                    &local.notices,
-                    &people,
-                    &known,
-                    now,
+                    ThreadSweep {
+                        gone: &|senator| of(senator) == Standing::Dead,
+                        followed: &local.notices,
+                        people: &people,
+                        aliases: &known,
+                        now,
+                    },
                 )
                 .await?;
             committees.push(plan);
@@ -505,17 +517,19 @@ impl Shared {
 
     /// The open threads of `committee` that [`cleanup::thread_cause`]
     /// archives, oldest first.
-    #[allow(clippy::too_many_arguments)]
     async fn cleanup_threads(
         &self,
         committee: &CommitteeId,
         scope: &Scope,
-        gone: &(dyn Fn(&SenatorName) -> bool + Sync),
-        followed: &BTreeSet<EventId>,
-        people: &People,
-        aliases: &KnownAliases,
-        now: chrono::DateTime<chrono::Utc>,
+        sweep: ThreadSweep<'_>,
     ) -> Result<Vec<ThreadPlan>, IpcError> {
+        let ThreadSweep {
+            gone,
+            followed,
+            people,
+            aliases,
+            now,
+        } = sweep;
         let older_than = scope.older_than_secs.map(Duration::from_secs);
         let mut open: Vec<ThreadSummary> = Vec::new();
         let mut before = None;

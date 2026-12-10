@@ -122,9 +122,11 @@ impl CachedLines {
             at,
             tools_expanded,
             cols,
-            dim,
-            locale,
-            widths,
+            ItemLook {
+                dim,
+                locale,
+                widths,
+            },
             &mut self.lines,
             &mut self.blocks,
         );
@@ -449,18 +451,20 @@ pub(super) fn paint_timeline(
 
 /// Draw `items` from `index` on, the items before it drawn already, onto
 /// `out`, recording each block drawn in `blocks`.
-#[allow(clippy::too_many_arguments)]
 fn render_blocks(
     items: &[TimelineItem],
     mut index: usize,
     tools_expanded: bool,
     cols: u16,
-    dim: bool,
-    locale: Locale,
-    widths: Widths,
+    look: ItemLook,
     out: &mut Vec<String>,
     blocks: &mut Vec<Block>,
 ) {
+    let ItemLook {
+        dim,
+        locale,
+        widths,
+    } = look;
     let width = usize::from(cols).max(4);
     let content_width = width.saturating_sub(3).max(2);
     let color = if dim { Color::None } else { Color::Ansi256 };
@@ -509,16 +513,7 @@ fn render_blocks(
                 ));
             }
             for item in group {
-                render_item(
-                    item,
-                    terminal,
-                    width,
-                    content_width,
-                    dim,
-                    locale,
-                    widths,
-                    out,
-                );
+                render_item(item, terminal, width, content_width, look, out);
             }
         }
         blocks.push(Block {
@@ -642,17 +637,28 @@ fn header_line(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// How timeline items are drawn: dimmed or not, in which language, and
+/// with which glyph widths.
+#[derive(Clone, Copy)]
+struct ItemLook {
+    dim: bool,
+    locale: Locale,
+    widths: Widths,
+}
+
 fn render_item(
     item: &TimelineItem,
     terminal: Terminal,
     width: usize,
     content_width: usize,
-    dim: bool,
-    locale: Locale,
-    widths: Widths,
+    look: ItemLook,
     out: &mut Vec<String>,
 ) {
+    let ItemLook {
+        dim,
+        locale,
+        widths,
+    } = look;
     let dim_prefix = if dim { "\x1b[0;2m" } else { "\x1b[0m" };
     match &item.kind {
         TimelineKind::UserMessage { text } => {

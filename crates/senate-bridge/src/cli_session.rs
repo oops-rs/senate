@@ -1928,22 +1928,39 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_session_host(
-    id: EventId,
-    harness: HostedRuntime,
-    cwd: PathBuf,
-    session_id: String,
-    program: PathBuf,
-    resume: bool,
-    codex_remote: Option<String>,
-    codex_lease: Option<PathBuf>,
-    name: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    acp: Option<String>,
-    prompt_quiet_ms: Option<u64>,
-) -> anyhow::Result<()> {
+/// The parsed `senate session-host` command line.
+pub(super) struct SessionHostArgs {
+    pub(super) id: EventId,
+    pub(super) harness: HostedRuntime,
+    pub(super) cwd: PathBuf,
+    pub(super) session_id: String,
+    pub(super) program: PathBuf,
+    pub(super) resume: bool,
+    pub(super) codex_remote: Option<String>,
+    pub(super) codex_lease: Option<PathBuf>,
+    pub(super) name: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+    pub(super) acp: Option<String>,
+    pub(super) prompt_quiet_ms: Option<u64>,
+}
+
+pub(super) fn run_session_host(args: SessionHostArgs) -> anyhow::Result<()> {
+    let SessionHostArgs {
+        id,
+        harness,
+        cwd,
+        session_id,
+        program,
+        resume,
+        codex_remote,
+        codex_lease,
+        name,
+        model,
+        effort,
+        acp,
+        prompt_quiet_ms,
+    } = args;
     let paths = Paths::from_env()?;
     // Codex's speed goes to its app-server from the daemon; the
     // terminal host passes only command-line settings.

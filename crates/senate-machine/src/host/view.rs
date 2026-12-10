@@ -755,21 +755,34 @@ fn paint_note(frame: &mut Frame, area: Rect, note: &str) {
 
 /// Paint one tile: its header, then its Chat or Terminal body.
 /// `behind`: under the finder or the help, so dimmed.
-#[allow(clippy::too_many_arguments)]
+/// What every tile of one frame is painted with.
+#[derive(Clone, Copy)]
+struct TilePaint<'a> {
+    widths: Widths,
+    render_mode: RenderMode,
+    locale: Locale,
+    timeline_source: Option<&'a TimelineSource>,
+    changed: &'a Arc<Notify>,
+    now: Instant,
+}
+
 fn paint_tile(
     frame: &mut Frame,
     tile: &Tile,
     area: Rect,
     focused: bool,
     behind: bool,
-    widths: Widths,
     gutter: bool,
-    render_mode: RenderMode,
-    locale: Locale,
-    timeline_source: Option<&TimelineSource>,
-    changed: &Arc<Notify>,
-    now: Instant,
+    paint: TilePaint<'_>,
 ) -> Option<(u16, u16)> {
+    let TilePaint {
+        widths,
+        render_mode,
+        locale,
+        timeline_source,
+        changed,
+        now,
+    } = paint;
     if area.rows == 0 || area.cols == 0 {
         return None;
     }
@@ -800,14 +813,16 @@ fn paint_tile(
     header::paint(
         frame,
         tile,
-        (header_row, area.col),
-        area.cols,
-        focused,
-        dim,
+        header::HeaderLine {
+            position: (header_row, area.col),
+            cols: area.cols,
+            focused,
+            dim,
+            timeline_working: timeline.status == TimelineStatus::Available && timeline.working,
+            scrolled: if chat { timeline.scroll_from_bottom } else { 0 },
+        },
         locale,
         widths,
-        timeline.status == TimelineStatus::Available && timeline.working,
-        if chat { timeline.scroll_from_bottom } else { 0 },
         now,
     );
     let body = Rect {
@@ -1880,13 +1895,15 @@ impl Viewer {
                     area,
                     true,
                     false,
-                    self.widths,
                     false,
-                    self.render_mode,
-                    self.locale,
-                    self.timeline_source.as_ref(),
-                    &self.changed,
-                    now,
+                    TilePaint {
+                        widths: self.widths,
+                        render_mode: self.render_mode,
+                        locale: self.locale,
+                        timeline_source: self.timeline_source.as_ref(),
+                        changed: &self.changed,
+                        now,
+                    },
                 );
                 format!("{} · {}", self.read_only_label(), tile.session.title)
             }
@@ -1956,13 +1973,15 @@ impl Viewer {
                         area,
                         !sidebar_focused && members[page_start + slot] == self.focus,
                         self.help || self.finder.is_some(),
-                        self.widths,
                         !self.sidebar.zoom,
-                        self.render_mode,
-                        self.locale,
-                        self.timeline_source.as_ref(),
-                        &self.changed,
-                        now,
+                        TilePaint {
+                            widths: self.widths,
+                            render_mode: self.render_mode,
+                            locale: self.locale,
+                            timeline_source: self.timeline_source.as_ref(),
+                            changed: &self.changed,
+                            now,
+                        },
                     );
                 }
                 let used_rows = on_page_u16.div_ceil(across);
@@ -2019,9 +2038,11 @@ impl Viewer {
                 &mut frame,
                 area,
                 open,
-                &self.found(),
-                &titles,
-                &dimmed,
+                finder::FinderRows {
+                    found: &self.found(),
+                    titles: &titles,
+                    dimmed: &dimmed,
+                },
                 self.locale,
                 self.widths,
             );
@@ -3170,13 +3191,15 @@ mod tests {
             },
             false,
             false,
-            Widths::WIDEST,
             true,
-            RenderMode::Terminal,
-            Locale::En,
-            None,
-            &Arc::new(Notify::new()),
-            Instant::now(),
+            TilePaint {
+                widths: Widths::WIDEST,
+                render_mode: RenderMode::Terminal,
+                locale: Locale::En,
+                timeline_source: None,
+                changed: &Arc::new(Notify::new()),
+                now: Instant::now(),
+            },
         );
         let before = "NNNNNNNNN\r\n".repeat(6);
         let terminal = shows(7, 9, &(before + &out.changes(None, false)));
@@ -3219,13 +3242,15 @@ mod tests {
                 area,
                 false,
                 false,
-                widths,
                 true,
-                RenderMode::Terminal,
-                Locale::En,
-                None,
-                &Arc::new(Notify::new()),
-                Instant::now(),
+                TilePaint {
+                    widths,
+                    render_mode: RenderMode::Terminal,
+                    locale: Locale::En,
+                    timeline_source: None,
+                    changed: &Arc::new(Notify::new()),
+                    now: Instant::now(),
+                },
             );
             // The tile asked to be fitted to its body: the session's size.
             assert_eq!(asked(&tile), Some((3, 46)));

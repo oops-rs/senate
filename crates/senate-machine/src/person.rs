@@ -258,6 +258,26 @@ fn directed_line(
     }
 }
 
+/// What [`render_unified_inbox`] shows: the inbox and its companion lists.
+#[derive(Clone, Copy)]
+pub struct UnifiedInbox<'a> {
+    pub reply: &'a InboxReply,
+    pub approvals: &'a [Approval],
+    pub prompts: &'a [SessionRow],
+    pub docket: Option<&'a DocketReply>,
+    pub docket_has_items: bool,
+}
+
+/// How [`render_unified_inbox`] shows it.
+#[derive(Clone, Copy)]
+pub struct InboxView<'a> {
+    pub filter: InboxViewFilter,
+    pub all: bool,
+    pub locale: Locale,
+    pub aliases: Option<&'a senate_core::alias::KnownAliases>,
+    pub verbose: bool,
+}
+
 /// Filter for [`render_unified_inbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InboxViewFilter {
@@ -327,19 +347,21 @@ fn render_approval_line(approval: &Approval, locale: Locale) -> String {
 
 /// Render the unified CLI `senate inbox` view:
 /// Approvals & Prompts → Speaker Desk → Waiting Threads → Commissions (deduplicated).
-#[allow(clippy::too_many_arguments)]
-pub fn render_unified_inbox(
-    reply: &InboxReply,
-    approvals: &[Approval],
-    prompts: &[SessionRow],
-    docket: Option<&DocketReply>,
-    docket_has_items: bool,
-    filter: InboxViewFilter,
-    all: bool,
-    locale: Locale,
-    aliases: Option<&senate_core::alias::KnownAliases>,
-    verbose: bool,
-) -> String {
+pub fn render_unified_inbox(inbox: UnifiedInbox<'_>, view: InboxView<'_>) -> String {
+    let UnifiedInbox {
+        reply,
+        approvals,
+        prompts,
+        docket,
+        docket_has_items,
+    } = inbox;
+    let InboxView {
+        filter,
+        all,
+        locale,
+        aliases,
+        verbose,
+    } = view;
     let display_byline = |by: String| -> String {
         if verbose {
             by
@@ -1331,16 +1353,20 @@ fn unified_inbox_orders_sections_deduplicates_commissions_and_filters_cleanly() 
     }];
 
     let all_view = render_unified_inbox(
-        &reply,
-        &approvals,
-        &[],
-        None,
-        false,
-        InboxViewFilter::All,
-        false,
-        Locale::En,
-        None,
-        true,
+        UnifiedInbox {
+            reply: &reply,
+            approvals: &approvals,
+            prompts: &[],
+            docket: None,
+            docket_has_items: false,
+        },
+        InboxView {
+            filter: InboxViewFilter::All,
+            all: false,
+            locale: Locale::En,
+            aliases: None,
+            verbose: true,
+        },
     );
     let idx_approvals = all_view.find("Approvals & Prompts (2):").unwrap();
     let idx_desk = all_view.find("thread 11 · Approve rollout").unwrap();
@@ -1366,16 +1392,20 @@ fn unified_inbox_orders_sections_deduplicates_commissions_and_filters_cleanly() 
 
     // `--commissions` shows all sponsored commissions (including 10) without Approvals or Waiting.
     let comm_view = render_unified_inbox(
-        &reply,
-        &approvals,
-        &[],
-        None,
-        false,
-        InboxViewFilter::Commissions,
-        false,
-        Locale::En,
-        None,
-        true,
+        UnifiedInbox {
+            reply: &reply,
+            approvals: &approvals,
+            prompts: &[],
+            docket: None,
+            docket_has_items: false,
+        },
+        InboxView {
+            filter: InboxViewFilter::Commissions,
+            all: false,
+            locale: Locale::En,
+            aliases: None,
+            verbose: true,
+        },
     );
     assert!(!comm_view.contains("Approvals & Prompts"), "{comm_view}");
     assert!(
@@ -1387,32 +1417,40 @@ fn unified_inbox_orders_sections_deduplicates_commissions_and_filters_cleanly() 
 
     // `--approvals` shows only Approvals & Prompts + Desk.
     let app_view = render_unified_inbox(
-        &reply,
-        &approvals,
-        &[],
-        None,
-        false,
-        InboxViewFilter::Approvals,
-        false,
-        Locale::En,
-        None,
-        true,
+        UnifiedInbox {
+            reply: &reply,
+            approvals: &approvals,
+            prompts: &[],
+            docket: None,
+            docket_has_items: false,
+        },
+        InboxView {
+            filter: InboxViewFilter::Approvals,
+            all: false,
+            locale: Locale::En,
+            aliases: None,
+            verbose: true,
+        },
     );
     assert!(app_view.contains("Approvals & Prompts (2):"), "{app_view}");
     assert!(!app_view.contains("My Commissions"), "{app_view}");
 
     // `--threads` shows only Waiting Threads (non-desk).
     let threads_view = render_unified_inbox(
-        &reply,
-        &approvals,
-        &[],
-        None,
-        false,
-        InboxViewFilter::Threads,
-        false,
-        Locale::En,
-        None,
-        true,
+        UnifiedInbox {
+            reply: &reply,
+            approvals: &approvals,
+            prompts: &[],
+            docket: None,
+            docket_has_items: false,
+        },
+        InboxView {
+            filter: InboxViewFilter::Threads,
+            all: false,
+            locale: Locale::En,
+            aliases: None,
+            verbose: true,
+        },
     );
     assert!(
         threads_view.contains("thread 10 · Need answer"),

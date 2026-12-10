@@ -112,6 +112,16 @@ impl ChairCache {
     }
 }
 
+/// What an agent writes: see [`Shared::on_send`].
+pub(crate) struct SendMessage {
+    pub(crate) kind: SayKind,
+    pub(crate) to: Vec<Address>,
+    pub(crate) at: Option<Locator>,
+    pub(crate) body: String,
+    pub(crate) refs: Option<Refs>,
+    pub(crate) id: Option<EventId>,
+}
+
 impl Shared {
     // ---- the office --------------------------------------------------------
 
@@ -1770,17 +1780,19 @@ impl Shared {
     /// qualified name. A name on another committee (or in another Senate)
     /// is written on its own committee to the Speaker's desk with
     /// `meta.intended`: the boundary rule.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn on_send(
         &self,
         selector: &SessionSelector,
-        kind: SayKind,
-        mut to: Vec<Address>,
-        at: Option<Locator>,
-        body: String,
-        refs: Option<Refs>,
-        id: Option<EventId>,
+        send: SendMessage,
     ) -> Result<SendReply, IpcError> {
+        let SendMessage {
+            kind,
+            mut to,
+            at,
+            body,
+            refs,
+            id,
+        } = send;
         let session = self.resolve(selector)?;
         let committee = self.bound(&session)?;
         if body.trim().is_empty() {
