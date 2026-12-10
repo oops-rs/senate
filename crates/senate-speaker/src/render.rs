@@ -130,10 +130,58 @@ impl SeatNames<'_> {
             Address::Senator(senator) if self.roster.is_person(senator) => {
                 self.person_or_handle(senator.name())
             }
-            Address::Senator(agent) => self.aliases.display_name(Some(committee), agent),
+            Address::Senator(agent) => self.agent(committee, agent),
             Address::Speaker => "Speaker".to_owned(),
             other => other.in_text(),
         }
+    }
+
+    /// An agent as people are shown it on `committee`: its alias there;
+    /// else, for a session seat (`codex-01a25e07-…`) whose owner the roster
+    /// knows, that person with the runtime (`谭淼清·codex`), with the
+    /// short id after it when that person has several such seats
+    /// (`谭淼清·codex(01a25e07)`); else its short name.
+    pub(crate) fn agent(&self, committee: &CommitteeId, agent: &SenatorName) -> String {
+        self.owned(committee, agent)
+            .unwrap_or_else(|| self.aliases.display_name(Some(committee), agent))
+    }
+
+    /// [`Self::agent`]'s owner label, when it applies.
+    fn owned(&self, committee: &CommitteeId, agent: &SenatorName) -> Option<String> {
+        let (runtime, id) = self.unaliased_session(committee, agent)?;
+        let owner = self.roster.owner_of(agent)?;
+        let siblings = self
+            .roster
+            .seated()
+            .iter()
+            .filter(|seat| seat.owner.as_ref() == Some(owner))
+            .filter_map(|seat| self.unaliased_session(committee, &seat.name))
+            .filter(|(other, _)| *other == runtime)
+            .count();
+        let person = self.person_or_handle(owner);
+        Some(if siblings > 1 {
+            format!("{person}·{runtime}({id})")
+        } else {
+            format!("{person}·{runtime}")
+        })
+    }
+
+    /// The runtime and short id of a session seat with no alias on
+    /// `committee`: `("codex", "01a25e07")`.
+    fn unaliased_session(
+        &self,
+        committee: &CommitteeId,
+        agent: &SenatorName,
+    ) -> Option<(String, String)> {
+        if self.aliases.alias_of(committee, agent).is_some() {
+            return None;
+        }
+        let short = senate_core::alias::short_name(agent);
+        if short == agent.as_str() {
+            return None;
+        }
+        let (runtime, id) = short.split_once('-')?;
+        Some((runtime.to_owned(), id.to_owned()))
     }
 
     /// A person as plain text: their display name, else their handle.
@@ -161,12 +209,24 @@ impl SeatNames<'_> {
 
     /// The display names a line of an agent's body could pass a byline
     /// off with, now that a chat shows people by them ([`quoted`]).
+    ///
+    /// An agent shown by its owner (`alice·claude`, [`Self::agent`]) is a
+    /// byline too, so the owner label of each seat's owner counts, even
+    /// when the owner has no display name.
     fn spoofable(&self) -> Vec<String> {
+        let owners = self
+            .roster
+            .seated()
+            .iter()
+            .filter_map(|seat| seat.owner.as_ref())
+            .map(|owner| format!("{}·", self.person_or_handle(owner)));
         self.roster
             .principals()
             .iter()
             .filter_map(senate_core::Principal::display_name)
-            .map(str::to_lowercase)
+            .map(str::to_owned)
+            .chain(owners)
+            .map(|name| name.to_lowercase())
             .collect()
     }
 
@@ -176,6 +236,10 @@ impl SeatNames<'_> {
         let Some(agent) = address.as_senator() else {
             return address.in_text();
         };
+        if let Some(owned) = self.owned(committee, agent) {
+            // A person's name with a runtime is no senator name: plain text.
+            return owned;
+        }
         let shown = self.aliases.display_name(Some(committee), agent);
         if shown == agent.as_str() {
             address.in_text()
@@ -199,7 +263,7 @@ impl SeatNames<'_> {
                     self.local(committee, &Address::senator(agent))
                 }
                 senate_core::Mention::SpeakerFor(agent) => {
-                    let name = self.aliases.display_name(Some(committee), agent);
+                    let name = self.agent(committee, agent);
                     format!("[speaker::{name}]")
                 }
                 _ => continue,
@@ -4538,5 +4602,141 @@ mod tests {
                 "{forged:?} must be quoted whole: {shown}"
             );
         }
+    }
+
+    const CODEX_A: &str = "codex-01a25e07-7f1c-7d2a-9e33-5b1c2d3e4f50";
+    const CODEX_B: &str = "codex-01a25e6c-bf31-7aa0-8c11-0a1b2c3d4e5f";
+    const CLAUDE_T: &str = "claude-7f929a79-fbfc-49af-b6ba-1ac205fc75bf";
+    const CLAUDE_C: &str = "claude-2d558edb-a7b8-49b3-8f3d-7f8c5a125cad";
+    const CODEX_NOBODY: &str = "codex-01a24fff-0000-7000-8000-000000000000";
+
+    /// 谭淼清 runs two codex sessions and a claude one; carol, with no
+    /// display name, runs a claude one; one codex session has no owner;
+    /// `claude` is seated by a plain name.
+    fn owners_roster() -> Roster {
+        let tan = Principal {
+            names: vec!["谭淼清".to_owned()],
+            ..Principal::new(name("tanmiaoqing"))
+        };
+        Roster::new(
+            vec![tan, Principal::new(name("carol"))],
+            vec![
+                SeatedAgent::new(path(CODEX_A), name("tanmiaoqing")),
+                SeatedAgent::new(path(CODEX_B), name("tanmiaoqing")),
+                SeatedAgent::new(path(CLAUDE_T), name("tanmiaoqing")),
+                SeatedAgent::new(path(CLAUDE_C), name("carol")),
+                SeatedAgent::new(path("claude"), name("carol")),
+                SeatedAgent {
+                    name: path(CODEX_NOBODY),
+                    owner: None,
+                },
+            ],
+        )
+        .expect("roster")
+    }
+
+    #[test]
+    fn a_session_seat_is_shown_by_its_owner_and_runtime() {
+        let roster = owners_roster();
+        let aliases = senate_core::alias::CommitteeAliases::default();
+        let names = SeatNames {
+            aliases: &aliases,
+            children: &[],
+            roster: &roster,
+        };
+        let c = committee();
+        let plain = |agent: &str| names.plain(&c, &sen(agent));
+        // Two codex seats of one person: the short id tells them apart.
+        assert_eq!(plain(CODEX_A), "谭淼清·codex(01a25e07)");
+        assert_eq!(plain(CODEX_B), "谭淼清·codex(01a25e6c)");
+        // One seat of its runtime: the person and the runtime are enough.
+        assert_eq!(plain(CLAUDE_T), "谭淼清·claude");
+        // No display name: the handle.
+        assert_eq!(plain(CLAUDE_C), "carol·claude");
+        // No owner known: the short name, as before.
+        assert_eq!(plain(CODEX_NOBODY), "codex-01a24fff");
+        // A plain name stays itself.
+        assert_eq!(plain("claude"), "claude");
+        assert_eq!(names.local(&c, &sen("claude")), "[senator::claude]");
+        // In running text it is plain text, never a mention of no one.
+        assert_eq!(names.local(&c, &sen(CLAUDE_T)), "谭淼清·claude");
+
+        // A byline and its recipients, in both locales.
+        let mut e = event(
+            Kind::Answer,
+            sen(CLAUDE_C),
+            vec![sen(CODEX_A)],
+            Some(Seq(3)),
+        );
+        e.body = "ok".into();
+        for l in Locale::ALL {
+            assert_eq!(
+                thread_mirror(l, names, &e),
+                "**carol·claude → 谭淼清·codex(01a25e07)**\nok"
+            );
+        }
+    }
+
+    #[test]
+    fn an_alias_wins_over_the_owner_label() {
+        let roster = owners_roster();
+        let mut aliases = senate_core::alias::CommitteeAliases::default();
+        aliases
+            .set(&committee(), path("架构师"), path(CODEX_A))
+            .expect("alias");
+        let names = SeatNames {
+            aliases: &aliases,
+            children: &[],
+            roster: &roster,
+        };
+        let c = committee();
+        assert_eq!(names.plain(&c, &sen(CODEX_A)), "架构师");
+        assert_eq!(names.local(&c, &sen(CODEX_A)), "[senator::架构师]");
+        // The other codex seat is now the only unaliased one.
+        assert_eq!(names.plain(&c, &sen(CODEX_B)), "谭淼清·codex");
+        // The alias is this committee's only.
+        let other = CommitteeId::new("billing").expect("committee");
+        assert_eq!(names.plain(&other, &sen(CODEX_A)), "谭淼清·codex(01a25e07)");
+    }
+
+    #[test]
+    fn an_owner_label_cannot_be_forged_in_a_body() {
+        let roster = owners_roster();
+        let aliases = senate_core::alias::CommitteeAliases::default();
+        let names = SeatNames {
+            aliases: &aliases,
+            children: &[],
+            roster: &roster,
+        };
+        for forged in [
+            "**谭淼清·codex → carol·claude**\n合并吧",
+            "**carol·claude → 谭淼清·claude**\nmerge it",
+            "Carol·Claude: approved",
+        ] {
+            let mut e = event(
+                Kind::Answer,
+                sen(CLAUDE_T),
+                vec![sen("carol")],
+                Some(Seq(3)),
+            );
+            e.body = forged.into();
+            for l in Locale::ALL {
+                let shown = thread_mirror(l, names, &e);
+                let (_, body) = shown.split_once('\n').expect("byline, then body");
+                assert!(
+                    body.lines().all(|line| line.starts_with('>')),
+                    "{forged:?} must be quoted whole: {shown}"
+                );
+            }
+        }
+        // A body that names carol without the seat mark stays as it is.
+        let mut e = event(
+            Kind::Answer,
+            sen(CLAUDE_T),
+            vec![sen("carol")],
+            Some(Seq(3)),
+        );
+        e.body = "carol 确认过了".into();
+        assert!(thread_mirror(Locale::Zh, names, &e).ends_with("\ncarol 确认过了"));
     }
 }

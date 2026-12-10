@@ -788,19 +788,22 @@ pub fn session_start_card(roles: &[CapabilityRole], locale: Locale) -> String {
     let silent_line = silent.join(sep);
     let offer_line = offer.join(sep);
     let topics_line = topics.join(", ");
+    let ack = crate::format::no_empty_ack(locale);
 
     match locale {
         Locale::Zh => format!(
             "[senate · capabilities] 静默协作原则：在合适时直接静默调用以下能力，不要向用户科普 Senate 术语或罗列功能菜单；对需人工确认的能力，仅在遇到实际阻塞/摩擦时给出一句上下文提示，且绝不绕过确认门禁。\n\
              - 静默执行：{silent_line}\n\
              - 遇摩擦时一句话提示（需人工确认）：{offer_line}\n\
-             - 按需指南：读取资源 `senate://guide/<topic>`（{topics_line}）；角色变更后用 `whoami` 刷新能力。"
+             - 按需指南：读取资源 `senate://guide/<topic>`（{topics_line}）；角色变更后用 `whoami` 刷新能力。\n\
+             - 收到同伴的回复或通知：{ack}"
         ),
         Locale::En => format!(
             "[senate · capabilities] Invisible orchestration: use silent capabilities automatically without lecturing the user on Senate terms or dumping menus; for human-gated capabilities, offer at most ONE 1-sentence contextual nudge only at the exact moment of friction, never bypassing consent gates.\n\
              - Silent: {silent_line}\n\
              - Offer on friction (human-gated): {offer_line}\n\
-             - On-demand guides: read `senate://guide/<topic>` ({topics_line}); call `whoami` after role changes."
+             - On-demand guides: read `senate://guide/<topic>` ({topics_line}); call `whoami` after role changes.\n\
+             - A peer's answer or note: {ack}"
         ),
     }
 }

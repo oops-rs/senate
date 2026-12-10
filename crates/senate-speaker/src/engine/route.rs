@@ -279,7 +279,7 @@ impl Engine {
         let l = self.locale(committee);
         let mut seats = Vec::new();
         for agent in agents.into_iter().filter(|a| *a != self.me) {
-            let shown = self.aliases.display_name(Some(committee), &agent);
+            let shown = self.seat_names().agent(committee, &agent);
             seats.push(CommitteeSeat {
                 shown: (shown != agent.as_str()).then_some(shown),
                 duty: page.duties.get(&agent).cloned(),
