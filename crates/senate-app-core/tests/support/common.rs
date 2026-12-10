@@ -295,6 +295,7 @@ pub fn docket() -> DocketReply {
                 items,
                 covered: Default::default(),
                 seats: vec![SeatFacts {
+                    hosted: None,
                     paused: false,
                     agent: reviewer,
                     connected: false,

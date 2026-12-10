@@ -1103,6 +1103,10 @@ impl ServerHub {
                 continue;
             }
             seats.push(SeatFacts {
+                hosted: presence
+                    .iter()
+                    .find(|p| &p.agent == agent)
+                    .and_then(|p| p.hosted),
                 agent: agent.clone(),
                 connected: self.presence.is_connected(committee, agent),
                 presence: presence.iter().find(|p| &p.agent == agent).map(|p| p.state),

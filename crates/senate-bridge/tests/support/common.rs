@@ -1288,6 +1288,7 @@ async fn docket(
             .chair
             .iter()
             .map(|(chair, connected)| senate_core::docket::SeatFacts {
+                hosted: None,
                 paused: false,
                 agent: chair.clone(),
                 connected: *connected,

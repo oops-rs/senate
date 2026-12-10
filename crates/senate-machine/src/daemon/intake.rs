@@ -1203,9 +1203,9 @@ impl Shared {
             self.store.delivered_cursor(agent, committee),
         ) {
             (Ok(s), Ok(c)) => (
-                s.iter()
+                s.into_iter()
                     .filter(|s| &s.agent == agent && s.committee() == Some(committee))
-                    .count(),
+                    .collect::<Vec<_>>(),
                 c,
             ),
             (Err(e), _) | (_, Err(e)) => {
@@ -1214,15 +1214,42 @@ impl Shared {
             }
         };
         let beat = Heartbeat {
+            hosted: self.hosted(&sessions),
             paused: false,
             agent: agent.clone(),
-            sessions: u32::try_from(sessions).unwrap_or(u32::MAX),
+            sessions: u32::try_from(sessions.len()).unwrap_or(u32::MAX),
             cursor,
             left: false,
         };
         if let Err(e) = self.api.heartbeat(committee, &beat).await {
             tracing::debug!(%agent, %committee, "heartbeat failed: {e}");
         }
+    }
+
+    /// Whether anything can wake the agent through `sessions` (its own on
+    /// one committee): `Some(true)` when one of them takes a push (hosted,
+    /// a Codex app-server, managed ACP), `Some(false)` when none does and
+    /// it only sees what waits for it by pulling; `None` with no session or
+    /// when that cannot be read.
+    fn hosted(&self, sessions: &[Session]) -> Option<bool> {
+        if sessions.is_empty() {
+            return None;
+        }
+        let mut pushable = false;
+        for session in sessions {
+            match self.can_push(session) {
+                Ok(true) => {
+                    pushable = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(session = %session.session_id, "reading whether it takes a push: {e}");
+                    return None;
+                }
+            }
+        }
+        Some(pushable)
     }
 
     /// Tell the server `agent` left `committee` here: no session of it is
@@ -1243,6 +1270,7 @@ impl Shared {
             .flatten()
             .is_some_and(|p| &p.committee == committee);
         let beat = Heartbeat {
+            hosted: None,
             paused,
             agent: agent.clone(),
             sessions: 0,
@@ -1669,6 +1697,33 @@ mod tests {
         let pushes = Arc::new(ConferencePushes(Mutex::new(Vec::new())));
         Arc::get_mut(&mut shared).unwrap().ladder = Ladder::new(vec![pushes.clone()]);
         (shared, pushes)
+    }
+
+    /// The heartbeat says whether anything can wake the agent: a session
+    /// no rung can push to is manual pull, one any rung can is hosted.
+    #[test]
+    fn the_heartbeat_says_whether_a_push_can_wake_the_agent() -> anyhow::Result<()> {
+        let agent: SenatorName = "outside".parse().unwrap();
+        let project: CommitteeId = "project".parse().unwrap();
+
+        let home = tempfile::tempdir()?;
+        let shared = conference_fixture(home.path());
+        // A Claude session that reported no inbox socket: nothing to push to.
+        let session =
+            shared
+                .store
+                .upsert_session(&conference_session(home.path(), &agent, &project))?;
+        assert_eq!(shared.hosted(std::slice::from_ref(&session)), Some(false));
+        assert_eq!(shared.hosted(&[]), None, "no session, nothing to say");
+
+        let home = tempfile::tempdir()?;
+        let (shared, _) = pushing_fixture(home.path());
+        let session =
+            shared
+                .store
+                .upsert_session(&conference_session(home.path(), &agent, &project))?;
+        assert_eq!(shared.hosted(&[session]), Some(true));
+        Ok(())
     }
 
     fn seqs(pushes: &ConferencePushes) -> Vec<Vec<u64>> {

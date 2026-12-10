@@ -176,6 +176,7 @@ mod tests {
         presence_event(
             c(),
             &PresencePayload {
+                hosted: None,
                 paused: false,
                 agent: name(agent),
                 state: PresenceState::Online,

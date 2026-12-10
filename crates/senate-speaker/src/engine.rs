@@ -1505,6 +1505,45 @@ impl Engine {
         }
     }
 
+    /// The agents a question or request in `relayed` went to that are
+    /// online only by pulling ([`senate_core::manual_pull`]): nothing can
+    /// wake them, so the asker is told. As people are shown them; none when
+    /// presence cannot be read.
+    async fn manual_pull_names(&self, relayed: &[Event]) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut pages = BTreeMap::new();
+        for event in relayed {
+            if !matches!(event.kind, Kind::Question | Kind::Request) {
+                continue;
+            }
+            for agent in event.to.iter().filter_map(Address::as_senator) {
+                if self.roster.is_person(agent) {
+                    continue;
+                }
+                if !pages.contains_key(&event.committee) {
+                    let page = match self.hub.presence(&event.committee).await {
+                        Ok(page) => page.agents,
+                        Err(error) => {
+                            debug!(committee = %event.committee, %error, "presence unavailable for the relay hint");
+                            Vec::new()
+                        }
+                    };
+                    pages.insert(event.committee.clone(), page);
+                }
+                let pull = pages[&event.committee]
+                    .iter()
+                    .any(|p| p.agent == *agent && senate_core::manual_pull(p.state, p.hosted));
+                let name = self
+                    .seat_names()
+                    .local(&event.committee, &Address::senator(agent));
+                if pull && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
     /// How people are shown a seat, from what the hub said last.
     fn seat_names(&self) -> render::SeatNames<'_> {
         render::SeatNames {
@@ -2323,7 +2362,11 @@ impl Engine {
                     message_ref: mirror.message_ref.clone(),
                     in_thread: true,
                 },
-                text: render::relay_ack_for(l, event, &self.roster, self.seat_names()),
+                text: render::with_manual_pull(
+                    l,
+                    render::relay_ack_for(l, event, &self.roster, self.seat_names()),
+                    &self.manual_pull_names(std::slice::from_ref(event)).await,
+                ),
                 target: group,
                 record_as: Some(mirror.message_ref),
                 card: None,
@@ -3639,7 +3682,11 @@ impl Engine {
                     .has_active_reply_progress(&chat.committee, chat.seq)
                     .await
             {
-                let ack = render::split_relay_ack(l, self.seat_names(), &stored);
+                let ack = render::with_manual_pull(
+                    l,
+                    render::split_relay_ack(l, self.seat_names(), &stored),
+                    &self.manual_pull_names(&stored).await,
+                );
                 self.reply_to_chat(chat, &ack).await?;
             }
         }
@@ -3886,9 +3933,14 @@ impl Engine {
             }
             PendingAction::Relay { event } => {
                 let relayed = self.append_action((**event).clone(), strict).await?;
-                Ok(relayed
-                    .map(|event| render::relay_ack_for(l, &event, &self.roster, self.seat_names()))
-                    .unwrap_or_default())
+                Ok(match relayed {
+                    Some(event) => render::with_manual_pull(
+                        l,
+                        render::relay_ack_for(l, &event, &self.roster, self.seat_names()),
+                        &self.manual_pull_names(std::slice::from_ref(&event)).await,
+                    ),
+                    None => String::new(),
+                })
             }
             PendingAction::Status { committee, all } => Ok(self.status_text(committee, *all).await),
             PendingAction::Memory {

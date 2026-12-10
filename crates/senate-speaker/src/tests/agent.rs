@@ -1177,6 +1177,7 @@ async fn an_unaddressed_question_reaches_a_child_seat_by_duty_in_agent_mode() {
     assert_eq!(
         seats,
         &vec![crate::CommitteeSeat {
+            hosted: None,
             paused: false,
             shown: None,
             target: "carol-desk::responder".into(),

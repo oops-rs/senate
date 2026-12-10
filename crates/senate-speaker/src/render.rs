@@ -740,8 +740,13 @@ pub(crate) fn binding_body(l: Locale, bind: bool, group: &str) -> String {
 /// `refund-dev (carol-desk) online · duty: refund development`.
 pub(crate) fn seat_line(l: Locale, seat: &crate::brain::CommitteeSeat) -> String {
     let presence = match seat.presence {
+        _ if seat.online && seat.hosted == Some(false) => {
+            senate_core::presence_label(PresenceState::Online, false, seat.hosted, l).to_owned()
+        }
         _ if seat.online => l.pick("在线", "online").to_owned(),
-        Some(state) if state != PresenceState::Online => presence_word(l, state, seat.paused, None),
+        Some(state) if state != PresenceState::Online => {
+            presence_word(l, state, seat.paused, None, None)
+        }
         _ => l.pick("离线", "offline").to_owned(),
     };
     let mut line = format!("{} {presence}", seat.people_name());
@@ -803,6 +808,7 @@ pub(crate) fn presence_word(
     l: Locale,
     state: PresenceState,
     paused: bool,
+    hosted: Option<bool>,
     new_owner: Option<&SenatorName>,
 ) -> String {
     match (state, new_owner) {
@@ -816,7 +822,7 @@ pub(crate) fn presence_word(
             Locale::Zh => format!("已交给 {}", senator(owner)),
             Locale::En => format!("handed to {}", senator(owner)),
         },
-        (state, _) => state.label(l).to_owned(),
+        (state, _) => senate_core::presence_label(state, false, hosted, l).to_owned(),
     }
 }
 
@@ -836,7 +842,13 @@ pub(crate) fn presence_line(l: Locale, payload: &PresencePayload) -> String {
     format!(
         "{} {}",
         senator(&payload.agent),
-        presence_word(l, payload.state, payload.paused, payload.new_owner.as_ref())
+        presence_word(
+            l,
+            payload.state,
+            payload.paused,
+            payload.hosted,
+            payload.new_owner.as_ref()
+        )
     )
 }
 
@@ -872,7 +884,7 @@ pub(crate) fn presence_status(
             let _ = write!(
                 line,
                 " {}",
-                presence_word(l, p.state, p.paused, p.new_owner.as_ref())
+                presence_word(l, p.state, p.paused, p.hosted, p.new_owner.as_ref())
             );
             if let Some(lag) = p.lag.filter(|lag| *lag > 0) {
                 let _ = write!(line, " · {}", lag_words(l, lag));
@@ -1499,6 +1511,30 @@ pub(crate) fn relay_ack_for(
             "{ack}. The Speaker judged that this needs {owner} in person and has let {owner} know."
         ),
         _ => ack,
+    }
+}
+
+/// `ack`, then a line for the agents it went to that nothing can wake
+/// ([`senate_core::manual_pull`]): they see it only when their own session
+/// pulls. `ack` alone when there are none.
+pub(crate) fn with_manual_pull(l: Locale, ack: String, agents: &[String]) -> String {
+    if agents.is_empty() {
+        return ack;
+    }
+    let who = join(l, agents.iter().cloned());
+    let hint = match l {
+        Locale::Zh => format!(
+            "{who} 在 Senate 之外运行，无法被自动唤醒：需要在它的会话里手动 catch_up 才会看到（或用 `senate session spawn` 启动，消息就会推给它）。"
+        ),
+        Locale::En => format!(
+            "{who} runs outside Senate, so it cannot be woken: it sees this only when its own \
+             session runs catch_up (or start it with `senate session spawn` to have messages pushed)."
+        ),
+    };
+    if ack.is_empty() {
+        hint
+    } else {
+        format!("{ack}\n{hint}")
     }
 }
 
@@ -2476,6 +2512,7 @@ mod tests {
         duty: Option<&str>,
     ) -> crate::brain::CommitteeSeat {
         crate::brain::CommitteeSeat {
+            hosted: None,
             paused: false,
             target: target.into(),
             shown: shown.map(Into::into),
@@ -3083,6 +3120,7 @@ mod tests {
         );
 
         let presence = AgentPresence {
+            hosted: None,
             paused: false,
             agent: path("claude"),
             state: PresenceState::Absent,
@@ -3134,6 +3172,7 @@ mod tests {
         assert_eq!(age(Locale::Zh, chrono::Duration::days(3)), "3 天");
 
         let reassigned = PresencePayload {
+            hosted: None,
             paused: false,
             agent: path("claude"),
             state: PresenceState::Reassigned,
@@ -3565,6 +3604,126 @@ mod tests {
             for text in texts {
                 assert_senate_vocabulary(&text);
             }
+        }
+    }
+
+    /// An online agent nothing can wake reads `online (manual pull)` in
+    /// `/status`, the Agent group's presence line and the seat list; a
+    /// hosted one, or one whose bridge did not say, plain `online`.
+    #[test]
+    fn an_online_agent_that_only_pulls_says_so() {
+        let online = PresencePayload {
+            hosted: Some(false),
+            paused: false,
+            agent: path("claude"),
+            state: PresenceState::Online,
+            since: Utc::now(),
+            since_seq: Seq(10),
+            previous: Some(PresenceState::Disconnected),
+            last_seen: None,
+            cursor: None,
+            lag: None,
+            new_owner: None,
+        };
+        assert_eq!(
+            presence_line(Locale::Zh, &online),
+            "[senator::claude] 在线（手动拉取）"
+        );
+        assert_eq!(
+            presence_line(Locale::En, &online),
+            "[senator::claude] online (manual pull)"
+        );
+        let status = |hosted| {
+            let p = AgentPresence {
+                hosted,
+                ..AgentPresence::from_payload(&online, Some(Seq(11)))
+            };
+            (
+                presence_status(Locale::Zh, &path("claude"), Some(&p), None),
+                presence_status(Locale::En, &path("claude"), Some(&p), None),
+            )
+        };
+        assert_eq!(
+            status(Some(false)),
+            (
+                "[senator::claude] 在线（手动拉取） · 没有检查点".to_owned(),
+                "[senator::claude] online (manual pull) · no checkpoint".to_owned()
+            )
+        );
+        for hosted in [Some(true), None] {
+            assert_eq!(
+                status(hosted),
+                (
+                    "[senator::claude] 在线 · 没有检查点".to_owned(),
+                    "[senator::claude] online · no checkpoint".to_owned()
+                )
+            );
+        }
+        // Away is away, whatever its bridge said.
+        let gone = PresencePayload {
+            state: PresenceState::Disconnected,
+            ..online.clone()
+        };
+        assert_eq!(
+            presence_line(Locale::En, &gone),
+            "[senator::claude] disconnected"
+        );
+
+        let seat = |hosted| crate::brain::CommitteeSeat {
+            target: "claude".into(),
+            shown: None,
+            duty: None,
+            online: true,
+            presence: Some(PresenceState::Online),
+            paused: false,
+            hosted,
+        };
+        assert_eq!(
+            seat_line(Locale::Zh, &seat(Some(false))),
+            "[senator::claude] 在线（手动拉取）"
+        );
+        assert_eq!(
+            seat_line(Locale::En, &seat(Some(false))),
+            "[senator::claude] online (manual pull)"
+        );
+        assert_eq!(
+            seat_line(Locale::En, &seat(Some(true))),
+            "[senator::claude] online"
+        );
+        assert_eq!(
+            seat_line(Locale::En, &seat(None)),
+            "[senator::claude] online"
+        );
+    }
+
+    #[test]
+    fn the_manual_pull_hint_follows_the_ack_only_when_there_is_one() {
+        let ack = "Passed to [senator::claude] (seq 4)".to_owned();
+        assert_eq!(with_manual_pull(Locale::En, ack.clone(), &[]), ack);
+        let names = [
+            "[senator::claude]".to_owned(),
+            "[senator::codex]".to_owned(),
+        ];
+        let zh = with_manual_pull(Locale::Zh, "已转给 x（seq 4）".into(), &names);
+        assert!(
+            zh.starts_with(
+                "已转给 x（seq 4）\n[senator::claude]、[senator::codex] 在 Senate 之外运行"
+            ),
+            "{zh}"
+        );
+        assert!(
+            zh.contains("catch_up") && zh.contains("senate session spawn"),
+            "{zh}"
+        );
+        let en = with_manual_pull(Locale::En, ack.clone(), &names);
+        assert!(
+            en.starts_with(&format!(
+                "{ack}\n[senator::claude], [senator::codex] runs outside Senate"
+            )),
+            "{en}"
+        );
+        for text in [zh, en] {
+            assert_senate_vocabulary(&text);
         }
     }
 }

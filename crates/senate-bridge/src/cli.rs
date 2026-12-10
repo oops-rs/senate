@@ -200,10 +200,15 @@ enum Cmd {
     /// With --alias, `.senate/agent` is written too: a session started here
     /// is offered that alias. Run inside a coding session, that session
     /// takes the alias on the committee as well.
+    ///
+    /// With --duty, run inside a coding session, that session's seat gets
+    /// its one-line duty right after joining (as `senate senator duty`).
     #[command(after_help = "Examples:
   senate join                    Derive the committee from repository and branch
   senate join refund-v2          Bind this worktree to refund-v2
   senate join --alias reviewer   Also name sessions here (and this one) reviewer
+  senate join refund-v2 --duty 'reviews the server crate'
+                                 Also set this session's duty there
   senate senator alias reviewer --session <id>
                                  Name a session from another terminal")]
     Join {
@@ -214,8 +219,9 @@ enum Cmd {
         /// also given to the calling coding session.
         #[arg(long)]
         alias: Option<String>,
-        /// Moved to `senate senator duty`; kept for one release.
-        #[arg(long, hide = true)]
+        /// This session's one-line duty on the committee, set right after
+        /// joining, e.g. 'reviews the server crate'. Needs a coding session.
+        #[arg(long, value_name = "TEXT")]
         duty: Option<String>,
     },
     /// List, stop or resume this machine's hosted sessions.

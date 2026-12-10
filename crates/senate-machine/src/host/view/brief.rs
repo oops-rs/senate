@@ -379,7 +379,7 @@ pub(super) fn brief_lines(
             _ if seat.paused => ("⏸", DIM),
             _ => ("○", DIM),
         };
-        let state = senate_core::presence_label(seat.state, seat.paused, locale);
+        let state = senate_core::presence_label(seat.state, seat.paused, seat.hosted, locale);
         let duty = seat
             .duty
             .as_deref()
@@ -950,6 +950,7 @@ mod tests {
             trigger: None,
         }];
         brief.presence = vec![AgentPresence {
+            hosted: None,
             agent,
             state: PresenceState::Online,
             since: now,

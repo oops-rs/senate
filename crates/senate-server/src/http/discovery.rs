@@ -101,6 +101,7 @@ pub(super) async fn directory(
                 }
             };
             let member = DirectoryMember {
+                hosted: observed.and_then(|p| p.hosted),
                 address: Address::senator(&senator),
                 alias: aliases.alias_of(&id, &senator).cloned(),
                 role,

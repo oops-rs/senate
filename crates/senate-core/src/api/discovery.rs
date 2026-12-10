@@ -42,6 +42,9 @@ pub struct DirectoryMember {
     pub duty: Option<String>,
     pub card: Option<Map<String, Value>>,
     pub presence: DirectoryPresence,
+    /// Push-capable or manual pull ([`crate::PresencePayload::hosted`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

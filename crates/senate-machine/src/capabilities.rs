@@ -814,6 +814,21 @@ pub fn unbound_session_hint(locale: Locale) -> String {
     }
 }
 
+/// The one line a seat with no duty reads when it joins or starts: look
+/// around and set one now. A duty routes unaddressed questions and names
+/// the seat in the directory.
+pub fn missing_duty_nudge(locale: Locale) -> &'static str {
+    locale.pick(
+        "你的席位还没有职责（duty）：先看一眼工作区（AGENTS.md、README.md、当前上下文），马上用 mcp__senate__duty 设一行简短的职责。",
+        "Your seat has no duty yet: look at your workspace (AGENTS.md, README.md, what you are working on) and set a short one-line duty now with mcp__senate__duty.",
+    )
+}
+
+/// A seat with no duty, or only blanks: it gets [`missing_duty_nudge`].
+pub fn missing_duty(duty: Option<&str>) -> bool {
+    duty.is_none_or(|d| senate_core::duty::normalize(d).is_empty())
+}
+
 /// Full MCP resource URI for a guide topic.
 pub fn guide_uri(topic: &str) -> String {
     format!("{GUIDE_SCHEME}{topic}")

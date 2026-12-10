@@ -1586,6 +1586,23 @@ fn orientation_role(agent: &SenatorName, chair: Option<&SenatorName>, locale: Lo
     )
 }
 
+/// The SessionStart line for a seat `brief` shows with no duty: set one
+/// now ([`crate::capabilities::missing_duty_nudge`]). `None` when it has
+/// one.
+fn duty_nudge(brief: &Brief, agent: &SenatorName, locale: Locale) -> Option<String> {
+    let duty = brief
+        .presence
+        .iter()
+        .find(|p| p.agent == *agent)
+        .and_then(|p| p.duty.as_deref());
+    crate::capabilities::missing_duty(duty).then(|| {
+        format!(
+            "[senate] {}",
+            crate::capabilities::missing_duty_nudge(locale)
+        )
+    })
+}
+
 /// Least room for the brief's Markdown worth injecting.
 const MIN_BRIEF_CHARS: usize = 200;
 

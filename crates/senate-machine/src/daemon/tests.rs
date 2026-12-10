@@ -63,6 +63,44 @@ fn retries_back_off_to_the_cap() {
 }
 
 #[test]
+fn a_seat_without_a_duty_is_nudged_at_session_start() {
+    let f = CommitteeId::new("refund-v2").unwrap();
+    let me: SenatorName = "claude".parse().unwrap();
+    let seat = |duty: Option<&str>| senate_core::AgentPresence {
+        agent: me.clone(),
+        state: senate_core::PresenceState::Online,
+        since: chrono::Utc::now(),
+        since_seq: Seq(1),
+        seq: None,
+        last_seen: None,
+        cursor: None,
+        lag: None,
+        new_owner: None,
+        duty: duty.map(str::to_owned),
+        paused: false,
+        hosted: None,
+    };
+    let mut brief = Brief::from_events(f, &[]);
+    for locale in Locale::ALL {
+        // Not listed yet, or listed with no (or a blank) duty.
+        for presence in [vec![], vec![seat(None)], vec![seat(Some("  "))]] {
+            brief.presence = presence;
+            let nudge = duty_nudge(&brief, &me, locale).expect("nudged");
+            assert!(nudge.starts_with("[senate] "), "{nudge}");
+            assert!(nudge.contains("mcp__senate__duty"), "{nudge}");
+            assert!(nudge.contains("AGENTS.md"), "{nudge}");
+        }
+        brief.presence = vec![seat(Some("reviews the server crate"))];
+        assert_eq!(duty_nudge(&brief, &me, locale), None);
+    }
+    brief.presence = Vec::new();
+    assert_ne!(
+        duty_nudge(&brief, &me, Locale::Zh),
+        duty_nudge(&brief, &me, Locale::En)
+    );
+}
+
+#[test]
 fn the_brief_context_fits_its_bound_or_is_left_out() {
     let f = CommitteeId::new("refund-v2").unwrap();
     let pm: Address = "senator::pm".parse().unwrap();

@@ -387,11 +387,11 @@ fn seat_line(seat: &SeatFacts, locale: Locale) -> String {
     let line = match (seat.presence, locale) {
         (Some(p), Locale::Zh) => format!(
             "{now}，presence：{}",
-            senate_core::presence_label(p, seat.paused, locale)
+            senate_core::presence_label(p, seat.paused, seat.hosted, locale)
         ),
         (Some(p), Locale::En) => format!(
             "{now}, presence: {}",
-            senate_core::presence_label(p, seat.paused, locale)
+            senate_core::presence_label(p, seat.paused, seat.hosted, locale)
         ),
         (None, _) => now,
     };
@@ -615,6 +615,7 @@ mod tests {
         use senate_core::{Address, Awaiting, DocketItem, DocketPage, Kind, NewEvent, Seq};
         let c: senate_core::CommitteeId = "preview-fleet".parse().unwrap();
         let seat = |name: &str| SeatFacts {
+            hosted: None,
             paused: false,
             agent: path(name),
             connected: false,
@@ -708,6 +709,7 @@ mod tests {
         use chrono::{TimeZone, Utc};
         use senate_core::PresenceState;
         let seat = |connected, presence, last_seen| SeatFacts {
+            hosted: None,
             paused: false,
             agent: path("copilot"),
             connected,

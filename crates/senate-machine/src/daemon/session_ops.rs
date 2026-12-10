@@ -969,7 +969,7 @@ impl Shared {
         let mut budget = HOOK_CONTEXT_MAX.saturating_sub(reserved);
         if event == HookEvent::SessionStart {
             let desk = self.desk_role(agent);
-            let line = orientation_with_desk(
+            let mut line = orientation_with_desk(
                 &committee,
                 agent,
                 self.senate_path().as_ref(),
@@ -978,6 +978,10 @@ impl Shared {
                 brief.is_some_and(|b| !b.groups.is_empty()),
                 self.locale,
             );
+            if let Some(nudge) = brief.and_then(|b| duty_nudge(b, agent, self.locale)) {
+                line.push_str("\n\n");
+                line.push_str(&nudge);
+            }
             budget = budget.saturating_sub(format::char_len(&line) + 2);
             parts.push(line);
         }

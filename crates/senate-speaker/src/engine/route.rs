@@ -290,6 +290,11 @@ impl Engine {
                     .find(|p| p.agent == agent)
                     .map(|p| p.state),
                 paused: page.agents.iter().any(|p| p.agent == agent && p.paused),
+                hosted: page
+                    .agents
+                    .iter()
+                    .find(|p| p.agent == agent)
+                    .and_then(|p| p.hosted),
                 target: agent.to_string(),
             });
         }
@@ -306,6 +311,7 @@ impl Engine {
                     (short != seat.senator.as_str()).then_some(short)
                 });
                 seats.push(CommitteeSeat {
+                    hosted: None,
                     target: format!("{}::{}", child.name, seat.senator),
                     shown: shown.map(|name| crate::render::child_seat_name(l, name, &child.name)),
                     duty: seat.duty.clone(),

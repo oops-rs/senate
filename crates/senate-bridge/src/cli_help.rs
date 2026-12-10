@@ -252,6 +252,56 @@ mod tests {
     }
 
     #[test]
+    fn join_takes_a_duty_for_the_calling_session() {
+        use super::super::Cmd;
+        use clap::{CommandFactory as _, Parser as _};
+
+        let join = Cli::try_parse_from([
+            "senate",
+            "join",
+            "refund-v2",
+            "--alias",
+            "reviewer",
+            "--duty",
+            "reviews the server crate",
+        ])
+        .unwrap();
+        let Some(Cmd::Join {
+            committee,
+            alias,
+            duty,
+        }) = join.command
+        else {
+            panic!("not a join");
+        };
+        assert_eq!(committee.unwrap().as_str(), "refund-v2");
+        assert_eq!(alias.as_deref(), Some("reviewer"));
+        assert_eq!(duty.as_deref(), Some("reviews the server crate"));
+
+        let bare = Cli::try_parse_from(["senate", "join"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Some(Cmd::Join {
+                committee: None,
+                alias: None,
+                duty: None
+            })
+        ));
+        assert_eq!(
+            Cli::try_parse_from(["senate", "join", "--duty"])
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidValue
+        );
+        // Shown in `senate join --help`, no longer a hidden legacy flag.
+        let command = Cli::command();
+        let join = command.find_subcommand("join").unwrap();
+        let flag = join.get_arguments().find(|a| a.get_id() == "duty").unwrap();
+        assert!(!flag.is_hide_set());
+    }
+
+    #[test]
     fn the_root_prompt_preserves_commands_and_global_options() {
         use super::super::Cmd;
         use clap::Parser as _;

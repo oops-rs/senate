@@ -762,7 +762,7 @@ impl Brief {
                 out,
                 "- {} {}",
                 Address::senator(&p.agent).in_text(),
-                crate::continuity::presence_label(p.state, p.paused, locale)
+                crate::continuity::presence_label(p.state, p.paused, p.hosted, locale)
             );
             if let Some(owner) = &p.new_owner {
                 let _ = write!(out, " → {}", Address::senator(owner).in_text());
@@ -1218,6 +1218,7 @@ mod tests {
         log.push(presence_event(
             c(),
             &PresencePayload {
+                hosted: None,
                 paused: false,
                 agent: "copilot".parse().unwrap(),
                 state: PresenceState::Disconnected,

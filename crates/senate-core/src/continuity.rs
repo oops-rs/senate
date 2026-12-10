@@ -365,6 +365,13 @@ pub struct PresencePayload {
     /// does not know the flag treats it as any absent agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Whether the agent's live sessions can be woken by a push (a hosted
+    /// terminal, a Codex app-server, a managed ACP seat): `Some(false)` for
+    /// one that runs outside Senate, which sees what waits for it only when
+    /// it pulls (`catch_up`). Its bridge says so with each heartbeat;
+    /// `None` when it did not (an older bridge, a remote seat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<bool>,
 }
 
 impl PresencePayload {
@@ -390,6 +397,7 @@ impl PresencePayload {
             &self.agent,
             self.state,
             self.paused,
+            self.hosted,
             self.new_owner.as_ref(),
             self.lag,
             locale,
@@ -397,10 +405,26 @@ impl PresencePayload {
     }
 }
 
-/// The state in words, `paused` for an absent agent paused on purpose.
-pub fn presence_label(state: PresenceState, paused: bool, locale: Locale) -> &'static str {
+/// Online, but only by pulling: its sessions run outside Senate, so
+/// nothing can wake it ([`PresencePayload::hosted`]). An unknown `hosted`
+/// is not this.
+pub fn manual_pull(state: PresenceState, hosted: Option<bool>) -> bool {
+    state == PresenceState::Online && hosted == Some(false)
+}
+
+/// The state in words, `paused` for an absent agent paused on purpose and
+/// `online (manual pull)` for an online one nothing can wake
+/// ([`manual_pull`]).
+pub fn presence_label(
+    state: PresenceState,
+    paused: bool,
+    hosted: Option<bool>,
+    locale: Locale,
+) -> &'static str {
     if paused && state == PresenceState::Absent {
         locale.pick("已暂停", "paused")
+    } else if manual_pull(state, hosted) {
+        locale.pick("在线（手动拉取）", "online (manual pull)")
     } else {
         state.label(locale)
     }
@@ -410,6 +434,7 @@ fn presence_line(
     agent: &SenatorName,
     state: PresenceState,
     paused: bool,
+    hosted: Option<bool>,
     new_owner: Option<&SenatorName>,
     lag: Option<u64>,
     locale: Locale,
@@ -417,7 +442,7 @@ fn presence_line(
     let mut line = format!(
         "{} {}",
         Address::senator(agent).in_text(),
-        presence_label(state, paused, locale)
+        presence_label(state, paused, hosted, locale)
     );
     if let Some(owner) = new_owner {
         line.push_str(&format!(" → {}", Address::senator(owner).in_text()));
@@ -474,6 +499,9 @@ pub struct AgentPresence {
     /// Paused, not gone; see [`PresencePayload::paused`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Push-capable or manual pull; see [`PresencePayload::hosted`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<bool>,
 }
 
 impl AgentPresence {
@@ -490,6 +518,7 @@ impl AgentPresence {
             new_owner: payload.new_owner.clone(),
             duty: None,
             paused: payload.paused,
+            hosted: payload.hosted,
         }
     }
 
@@ -499,6 +528,7 @@ impl AgentPresence {
             &self.agent,
             self.state,
             self.paused,
+            self.hosted,
             self.new_owner.as_ref(),
             self.lag,
             locale,
@@ -615,6 +645,80 @@ mod tests {
     }
 
     #[test]
+    fn hosted_is_additive_on_the_wire() {
+        let since = Utc::now();
+        let unknown = transition("claude", PresenceState::Online, since);
+        let json = serde_json::to_value(&unknown).unwrap();
+        assert!(json.get("hosted").is_none(), "None is left out: {json}");
+        // An event from before the field reads as unknown.
+        let older: PresencePayload = serde_json::from_value(json).unwrap();
+        assert_eq!(older.hosted, None);
+        for hosted in [Some(false), Some(true)] {
+            let p = PresencePayload {
+                hosted,
+                ..unknown.clone()
+            };
+            let json = serde_json::to_value(&p).unwrap();
+            assert_eq!(json["hosted"], hosted.unwrap());
+            let back: PresencePayload = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(back, p);
+            assert_eq!(AgentPresence::from_payload(&back, None).hosted, hosted);
+            // A reader that does not know the field still reads the rest.
+            #[derive(Deserialize)]
+            struct OlderPresence {
+                state: PresenceState,
+            }
+            let older: OlderPresence = serde_json::from_value(json).unwrap();
+            assert_eq!(older.state, PresenceState::Online);
+        }
+    }
+
+    #[test]
+    fn an_online_agent_that_only_pulls_is_labelled_manual_pull() {
+        let since = Utc::now();
+        let mut p = transition("claude", PresenceState::Online, since);
+        p.lag = None;
+        p.hosted = Some(false);
+        assert_eq!(p.line(Locale::Zh), "[senator::claude] 在线（手动拉取）");
+        assert_eq!(p.line(Locale::En), "[senator::claude] online (manual pull)");
+        assert_eq!(
+            AgentPresence::from_payload(&p, None).line(Locale::En),
+            "[senator::claude] online (manual pull)"
+        );
+        for hosted in [Some(true), None] {
+            p.hosted = hosted;
+            assert_eq!(p.line(Locale::Zh), "[senator::claude] 在线");
+            assert_eq!(p.line(Locale::En), "[senator::claude] online");
+        }
+        // Only an online agent pulls; away or paused reads as before.
+        assert!(manual_pull(PresenceState::Online, Some(false)));
+        for state in [
+            PresenceState::Disconnected,
+            PresenceState::Absent,
+            PresenceState::TakenOver,
+            PresenceState::Reassigned,
+        ] {
+            assert!(!manual_pull(state, Some(false)));
+            assert_eq!(
+                presence_label(state, false, Some(false), Locale::En),
+                state.label(Locale::En)
+            );
+        }
+        assert_eq!(
+            presence_label(PresenceState::Absent, true, Some(false), Locale::Zh),
+            "已暂停"
+        );
+        for locale in Locale::ALL {
+            assert_senate_vocabulary(presence_label(
+                PresenceState::Online,
+                false,
+                Some(false),
+                locale,
+            ));
+        }
+    }
+
+    #[test]
     fn paused_is_additive_on_the_wire() {
         #[derive(Deserialize)]
         struct OlderPresence {
@@ -622,6 +726,7 @@ mod tests {
             state: PresenceState,
         }
         let paused = AgentPresence {
+            hosted: None,
             agent: "claude".parse().unwrap(),
             state: PresenceState::Absent,
             since: Utc::now(),
@@ -764,6 +869,7 @@ mod tests {
             cursor: Some(Seq(26)),
             lag: Some(14),
             new_owner: None,
+            hosted: None,
         }
     }
 

@@ -280,7 +280,7 @@ impl ToolExecutor for Presence {
                 out,
                 "\n- {} · {} · since {} (seq {})",
                 mention(&p.agent),
-                senate_core::presence_label(p.state, p.paused, Locale::En),
+                senate_core::presence_label(p.state, p.paused, p.hosted, Locale::En),
                 p.since.format("%Y-%m-%d %H:%M UTC"),
                 p.since_seq
             );
@@ -288,6 +288,12 @@ impl ToolExecutor for Presence {
                 out.push_str(
                     " · paused on purpose and expected back: what waits for it is delivered \
                      when it is resumed, so it may be answered as paused, to answer when resumed",
+                );
+            }
+            if senate_core::manual_pull(p.state, p.hosted) {
+                out.push_str(
+                    " · runs outside Senate: nothing wakes it, it sees what waits for it only \
+                     when it pulls (catch_up) in its own session",
                 );
             }
             if let (PresenceState::Reassigned, Some(owner)) = (p.state, &p.new_owner) {

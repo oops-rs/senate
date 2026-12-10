@@ -126,7 +126,8 @@ pub use conference::{
 };
 pub use continuity::{
     AgentPresence, CheckpointFiles, CheckpointPayload, CheckpointRecord, CheckpointTrigger,
-    Checkpoints, PresenceBoard, PresencePayload, PresenceState, presence_event, presence_label,
+    Checkpoints, PresenceBoard, PresencePayload, PresenceState, manual_pull, presence_event,
+    presence_label,
 };
 pub use docket::{
     Awaiting, CheckpointFacts, DocketItem, DocketPage, PickPayload, SeatFacts, SpeakerDocket,

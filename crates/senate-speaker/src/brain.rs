@@ -89,6 +89,9 @@ pub struct CommitteeSeat {
     pub presence: Option<senate_core::PresenceState>,
     /// Paused on purpose: away, and expected back.
     pub paused: bool,
+    /// Push-capable or manual pull ([`senate_core::PresencePayload::hosted`]);
+    /// `None` for a child's seat or when its bridge did not say.
+    pub hosted: Option<bool>,
 }
 
 impl CommitteeSeat {

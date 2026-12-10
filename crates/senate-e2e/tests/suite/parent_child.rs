@@ -1186,6 +1186,7 @@ async fn the_parent_reports_a_paused_child_seat() {
         .record_heartbeat(
             &refund(),
             senate_core::api::Heartbeat {
+                hosted: None,
                 agent: path("claude"),
                 sessions: 0,
                 cursor: senate_core::Seq(0),

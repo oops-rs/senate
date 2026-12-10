@@ -767,6 +767,7 @@ impl LogStore for SqliteStore {
                 out.push(HeartbeatRecord {
                     committee: committee.clone(),
                     heartbeat: Heartbeat {
+                        hosted: None,
                         paused: false,
                         agent: agent.clone(),
                         sessions: u32::try_from(sessions)
@@ -805,6 +806,7 @@ impl LogStore for SqliteStore {
             Ok(Some(HeartbeatRecord {
                 committee,
                 heartbeat: Heartbeat {
+                    hosted: None,
                     paused: false,
                     agent: agent.clone(),
                     sessions: u32::try_from(sessions)

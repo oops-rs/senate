@@ -172,6 +172,84 @@ async fn criterion_1_a_relay_is_acknowledged_and_the_answer_lands_in_the_same_th
     }
 }
 
+/// alice's agent online, its bridge saying whether anything can wake it.
+async fn alice_online(hosted: Option<bool>) -> std::sync::Arc<MemoryHub> {
+    let hub = bound_hub().await;
+    hub.connect(&refund(), &agent_path("alice"));
+    let since = chrono::Utc::now();
+    hub.append(senate_core::presence_event(
+        refund(),
+        &senate_core::PresencePayload {
+            hosted,
+            paused: false,
+            agent: agent_path("alice"),
+            state: senate_core::PresenceState::Online,
+            since,
+            since_seq: Seq(1),
+            previous: None,
+            last_seen: Some(since),
+            cursor: None,
+            lag: None,
+            new_owner: None,
+        },
+    ))
+    .await
+    .expect("presence");
+    hub
+}
+
+/// A question relayed to an agent whose session runs outside Senate tells
+/// the asker, in the ack, that it waits for a manual pull; a hosted agent,
+/// or one whose bridge did not say, gets the plain ack.
+#[tokio::test]
+async fn a_relay_to_a_manual_pull_agent_tells_the_asker() {
+    for (hosted, locale) in [
+        (Some(false), Locale::Zh),
+        (Some(false), Locale::En),
+        (Some(true), Locale::Zh),
+        (None, Locale::En),
+    ] {
+        let rig = Rig::start_config(
+            alice_online(hosted).await,
+            FakeSurface::new(),
+            ScriptedBrain::new(),
+            config_in(locale),
+        )
+        .await;
+        rig.brain.interprets(Ok(Intent::Relay {
+            targets: vec!["alice".into()],
+            kind: RelayKind::Question,
+            body: "what is the refund limit?".into(),
+        }));
+        rig.append(mention("pm", "ask alice's agent the refund limit", "m_h1"))
+            .await;
+        rig.settle().await;
+        let relay = last_relay(&rig);
+        assert_eq!(relay.kind, Kind::Question);
+        // The ack is the last post (the presence line came first).
+        let posts = rig.surface.posts();
+        let ack = match locale {
+            Locale::Zh => format!("已转给 [senator::claude]（seq {}）", relay.seq),
+            Locale::En => format!("Passed to [senator::claude] (seq {})", relay.seq),
+        };
+        let expected = match (hosted, locale) {
+            (Some(false), Locale::Zh) => format!(
+                "{ack}\n[senator::claude] 在 Senate 之外运行，无法被自动唤醒：需要在它的会话里手动 catch_up 才会看到（或用 `senate session spawn` 启动，消息就会推给它）。"
+            ),
+            (Some(false), Locale::En) => format!(
+                "{ack}\n[senator::claude] runs outside Senate, so it cannot be woken: it sees \
+                 this only when its own session runs catch_up (or start it with `senate session \
+                 spawn` to have messages pushed)."
+            ),
+            _ => ack,
+        };
+        let last = posts.last().expect("the ack");
+        assert_eq!(last.target, reply_to("m_h1"));
+        assert_eq!(last.markdown, expected, "{hosted:?} {locale:?}");
+        assert_senate_vocabulary(&last.markdown);
+    }
+}
+
 #[tokio::test]
 async fn criterion_2_agent_to_agent_is_one_thread_and_human_corrections_are_not_echoed() {
     let hub = bound_hub().await;

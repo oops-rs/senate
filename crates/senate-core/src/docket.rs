@@ -182,6 +182,9 @@ pub struct SeatFacts {
     /// expected back, and sees what waits for it then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Push-capable or manual pull ([`crate::PresencePayload::hosted`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<bool>,
 }
 
 /// An agent's latest checkpoint, as far as picking needs it.
@@ -624,6 +627,7 @@ mod tests {
             }],
             covered: [(Seq(7), "claude".parse().unwrap())].into_iter().collect(),
             seats: vec![SeatFacts {
+                hosted: None,
                 paused: false,
                 agent: "codex".parse().unwrap(),
                 connected: false,

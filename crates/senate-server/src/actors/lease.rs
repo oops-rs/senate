@@ -89,6 +89,9 @@ struct Agent {
     pausing: bool,
     /// The committed state carries `paused`.
     paused: bool,
+    /// What its bridge last said about waking it
+    /// ([`PresencePayload::hosted`]); stamped on what is written for it.
+    hosted: Option<bool>,
 }
 
 impl Agent {
@@ -106,6 +109,7 @@ impl Agent {
             left: None,
             pausing: false,
             paused: false,
+            hosted: None,
         }
     }
 }
@@ -174,6 +178,7 @@ impl Leases {
                     left: None,
                     pausing: p.paused,
                     paused: p.paused,
+                    hosted: p.hosted,
                 },
             );
         }
@@ -208,6 +213,21 @@ impl Leases {
 
     pub(crate) fn unseat(&mut self, agent: &SenatorName) {
         self.agents.remove(agent);
+    }
+
+    /// What `agent`'s bridge said with its heartbeat about waking it
+    /// ([`PresencePayload::hosted`]): kept for its next transition and the
+    /// live view. A bridge that does not say leaves it unknown.
+    pub(crate) fn report_hosted(
+        &mut self,
+        agent: &SenatorName,
+        hosted: Option<bool>,
+        wall: DateTime<Utc>,
+    ) {
+        self.agents
+            .entry(agent.clone())
+            .or_insert_with(|| Agent::new(wall))
+            .hosted = hosted;
     }
 
     pub(crate) fn join(&mut self, payload: &PresencePayload, seq: Seq) {
@@ -320,6 +340,7 @@ impl Leases {
             cursor: entry.cursor,
             lag: lag(head, entry.cursor),
             new_owner: None,
+            hosted: entry.hosted,
         })
     }
 
@@ -365,6 +386,7 @@ impl Leases {
             cursor: entry.cursor,
             lag: lag(head, entry.cursor),
             new_owner: None,
+            hosted: entry.hosted,
         }
     }
 
@@ -393,6 +415,7 @@ impl Leases {
                     cursor: entry.cursor,
                     lag: lag(head, entry.cursor),
                     new_owner: None,
+                    hosted: entry.hosted,
                 }))
             }
             Some(other) => Err(format!(
@@ -430,6 +453,9 @@ impl Leases {
         entry.new_owner = payload.new_owner.clone();
         entry.restored = false;
         entry.paused = payload.paused;
+        if payload.hosted.is_some() {
+            entry.hosted = payload.hosted;
+        }
     }
 
     /// Every agent with a state, lag measured against `head`.
@@ -449,6 +475,7 @@ impl Leases {
                     lag: lag(head, a.cursor),
                     new_owner: a.new_owner.clone(),
                     duty: None,
+                    hosted: a.hosted,
                 })
             })
             .collect()
@@ -505,6 +532,48 @@ mod tests {
         *seq += 1;
         l.apply(&p, Seq(*seq));
         Some(p.state)
+    }
+
+    /// What a bridge says about waking its agent rides on the live view and
+    /// on every transition written for it, and survives a join.
+    #[test]
+    fn the_reported_hosted_is_stamped_on_the_view_and_transitions() {
+        let c = Clock {
+            start: Instant::now(),
+            wall: Utc::now(),
+        };
+        let mut l = Leases::new(T);
+        let mut seq = 0;
+        l.report_hosted(&alice(), Some(false), c.wall);
+        assert!(l.view(Seq(10)).is_empty(), "no state yet");
+        step(&mut l, &c, 0, Some(0), &mut seq);
+        assert_eq!(l.view(Seq(10))[0].hosted, Some(false));
+        let (now, wall) = c.at(200);
+        let lost = l
+            .decide(&alice(), None, None, now, wall, Seq(10))
+            .expect("disconnected");
+        assert_eq!(lost.state, PresenceState::Disconnected);
+        assert_eq!(lost.hosted, Some(false));
+        l.apply(&lost, Seq(11));
+        // A hosted session comes back; a join without the field keeps it.
+        l.report_hosted(&alice(), Some(true), wall);
+        let (now, wall) = c.at(210);
+        let back = l
+            .decide(&alice(), Some(now), None, now, wall, Seq(12))
+            .expect("online");
+        assert_eq!(
+            (back.state, back.hosted),
+            (PresenceState::Online, Some(true))
+        );
+        l.apply(&back, Seq(13));
+        l.apply(
+            &PresencePayload {
+                hosted: None,
+                ..back.clone()
+            },
+            Seq(14),
+        );
+        assert_eq!(l.view(Seq(14))[0].hosted, Some(true));
     }
 
     #[test]
@@ -656,6 +725,7 @@ mod tests {
         let carol = path("aider");
         let committee = senate_core::CommitteeId::new("f").unwrap();
         let mk = |agent: &SenatorName, state, ago: i64| PresencePayload {
+            hosted: None,
             paused: false,
             agent: agent.clone(),
             state,

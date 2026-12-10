@@ -37,6 +37,9 @@ pub fn directory(reply: &DirectoryReply, l: Locale) -> String {
                 DirectoryRole::Secretary => l.pick("秘书", "secretary"),
             };
             let presence = match m.presence {
+                DirectoryPresence::Online if m.hosted == Some(false) => {
+                    l.pick("在线（手动拉取）", "online (manual pull)")
+                }
                 DirectoryPresence::Online => l.pick("在线", "online"),
                 DirectoryPresence::Idle => l.pick("空闲", "idle"),
                 DirectoryPresence::Disconnected => l.pick("失联", "disconnected"),
@@ -154,6 +157,7 @@ mod tests {
 
     fn member(name: &str, role: DirectoryRole, presence: DirectoryPresence) -> DirectoryMember {
         DirectoryMember {
+            hosted: None,
             address: Address::senator(&SenatorName::new(Name::new(name).unwrap()).unwrap()),
             alias: None,
             role,
@@ -208,6 +212,36 @@ mod tests {
 
         let zh = directory(&reply(Some("chief"), crowd()), Locale::Zh);
         assert!(zh.ends_with("\n  （另有 3 个已离线）"), "{zh}");
+    }
+
+    #[test]
+    fn an_online_seat_that_only_pulls_is_marked_manual_pull() {
+        use DirectoryPresence::*;
+        use DirectoryRole::*;
+        let with = |name: &str, hosted| DirectoryMember {
+            hosted,
+            ..member(name, Member, Online)
+        };
+        let members = || {
+            vec![
+                with("outside", Some(false)),
+                with("hosted", Some(true)),
+                with("older", None),
+            ]
+        };
+        let en = directory(&reply(None, members()), Locale::En);
+        assert!(
+            en.contains("senator::outside · member · online (manual pull)"),
+            "{en}"
+        );
+        assert!(en.contains("senator::hosted · member · online\n"), "{en}");
+        assert!(en.ends_with("senator::older · member · online"), "{en}");
+        let zh = directory(&reply(None, members()), Locale::Zh);
+        assert!(
+            zh.contains("senator::outside · 成员 · 在线（手动拉取）"),
+            "{zh}"
+        );
+        assert!(zh.contains("senator::hosted · 成员 · 在线\n"), "{zh}");
     }
 
     #[test]

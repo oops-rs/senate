@@ -129,7 +129,7 @@ const ANSWER: &str = "Reply in a committee thread (`thread` = root seq, `body` =
 
 const CATCH_UP: &str = "Read missed committee activity since your last catch-up and advance your read cursor (`limit`: default 50, max 500). Messages to you and decisions appear in full; others are shortened.";
 
-const JOIN: &str = "Temporarily bind this session to a `committee` (and optional persistent `senator` alias) when `.senate/committee` or branch binding does not apply. Ends with this session; permanent binding uses `senate join <committee>`.";
+const JOIN: &str = "Temporarily bind this session to a `committee` (and optional persistent `senator` alias, optional one-line `duty` for the seat) when `.senate/committee` or branch binding does not apply. Ends with this session; permanent binding uses `senate join <committee>`.";
 
 const SEARCH: &str = "Search committee log history by case-insensitive substring words (`query`, optional `limit` default 10/max 50, optional `committee`). Check before asking peers what may already be settled.";
 
@@ -229,6 +229,9 @@ pub struct JoinParams {
     pub committee: String,
     /// Optional persistent alias for this session, e.g. `reviewer`. Its primary senator ID stays the same.
     pub senator: Option<String>,
+    /// Optional one-line duty for the seat, set right after joining, e.g. `reviews the server crate`.
+    #[serde(default)]
+    pub duty: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -2129,6 +2132,7 @@ impl SenateMcp {
         let l = self.locale;
         let committee = CommitteeId::new(params.0.committee.trim()).map_err(|e| e.to_string())?;
         let session = self.selector.clone();
+        let duty = params.0.duty;
         let request = match params.0.senator {
             Some(name) => Request::JoinAs {
                 session,
@@ -2176,7 +2180,56 @@ impl SenateMcp {
                 Locale::En => format!(" Note: {w}."),
             });
         }
+        if let Some(line) = self.join_duty(&reply.committee, duty).await {
+            text.push_str(l.pick("", " "));
+            text.push_str(&line);
+        }
         Ok(text)
+    }
+
+    /// After a join: set `duty` on the seat when one was given; otherwise,
+    /// when the seat has none, the nudge to set one
+    /// ([`crate::capabilities::missing_duty_nudge`]). `None` when it has
+    /// one, or when that cannot be read.
+    async fn join_duty(&self, committee: &CommitteeId, duty: Option<String>) -> Option<String> {
+        let l = self.locale;
+        if let Some(duty) = duty.filter(|d| !senate_core::duty::normalize(d).is_empty()) {
+            return Some(
+                match self
+                    .append(Request::Duty {
+                        session: self.selector.clone(),
+                        duty,
+                        senator: None,
+                        committee: Some(committee.clone()),
+                        as_person: false,
+                        id: Some(EventId::new()),
+                    })
+                    .await
+                {
+                    Ok(posted) => match l {
+                        Locale::Zh => format!(
+                            "已在 {} 上设置职责（seq {}）。",
+                            posted.committee, posted.seq
+                        ),
+                        Locale::En => {
+                            format!("Set the duty on {} (seq {}).", posted.committee, posted.seq)
+                        }
+                    },
+                    Err(e) => match l {
+                        Locale::Zh => format!("职责没有设上：{e}"),
+                        Locale::En => format!("The duty was not set: {e}"),
+                    },
+                },
+            );
+        }
+        let me: ipc::WhoamiReply = self
+            .call(&Request::Whoami {
+                session: self.selector.clone(),
+            })
+            .await
+            .ok()?;
+        crate::capabilities::missing_duty(me.identity.duty.as_deref())
+            .then(|| crate::capabilities::missing_duty_nudge(l).to_owned())
     }
 
     #[tool(
@@ -5662,6 +5715,166 @@ mod tests {
                 Some(guide.markdown)
             );
         }
+    }
+
+    /// A fake daemon for `join`: answers join, whoami (with `duty`) and
+    /// duty, and records the ops it was asked for.
+    fn join_daemon(
+        duty: Option<&'static str>,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::sync::Arc<std::sync::Mutex<Vec<Request>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = crate::testenv::short_tempdir().unwrap();
+        let socket = dir.path().join("bridge.sock");
+        let listener = crate::local::Listener::bind(&socket).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    continue;
+                };
+                let request: Request = serde_json::from_str(&line).unwrap();
+                let payments = CommitteeId::new("payments").unwrap();
+                let reply = match &request {
+                    Request::Join { .. } | Request::JoinAs { .. } => ipc::Reply::ok(&JoinReply {
+                        session_id: "s-1".into(),
+                        alias: None,
+                        agent: "claude".parse().unwrap(),
+                        committee: payments.clone(),
+                        previous: None,
+                        warning: None,
+                    }),
+                    Request::Whoami { .. } => ipc::Reply::ok(&ipc::WhoamiReply {
+                        identity: ipc::SessionIdentity {
+                            caller: ipc::CallerSession {
+                                session_id: "s-1".into(),
+                                senator: "claude".parse().unwrap(),
+                                committee: Some(payments.clone()),
+                            },
+                            alias: None,
+                            duty: duty.map(str::to_owned),
+                            member: true,
+                            chairs: Vec::new(),
+                            desk: None,
+                        },
+                        capabilities: Vec::new(),
+                    }),
+                    Request::Duty { .. } => ipc::Reply::ok(&serde_json::json!({
+                        "committee": "payments",
+                        "seq": 42,
+                        "to": [],
+                        "duplicate": false,
+                    })),
+                    other => panic!("unexpected request {other:?}"),
+                };
+                log.lock().unwrap().push(request);
+                let mut out = serde_json::to_vec(&reply).unwrap();
+                out.push(b'\n');
+                let _ = write.write_all(&out).await;
+            }
+        });
+        (dir, socket, seen)
+    }
+
+    fn join_params(duty: Option<&str>) -> Parameters<JoinParams> {
+        Parameters(JoinParams {
+            committee: "payments".into(),
+            senator: None,
+            duty: duty.map(str::to_owned),
+        })
+    }
+
+    #[tokio::test]
+    async fn join_nudges_a_seat_without_a_duty_to_set_one() {
+        for locale in Locale::ALL {
+            let (_dir, socket, seen) = join_daemon(None);
+            let mut mcp = SenateMcp::new(
+                socket,
+                SessionSelector {
+                    session_id: Some("s-1".into()),
+                    claude_pid: None,
+                },
+            );
+            mcp.locale = locale;
+            let text = mcp.join(join_params(None)).await.unwrap();
+            assert!(
+                text.ends_with(crate::capabilities::missing_duty_nudge(locale)),
+                "{text}"
+            );
+            assert!(text.contains("mcp__senate__duty"), "{text}");
+            assert!(
+                text.contains("AGENTS.md") && text.contains("README.md"),
+                "{text}"
+            );
+            assert!(
+                !seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| matches!(r, Request::Duty { .. })),
+                "nothing set without a duty given"
+            );
+        }
+
+        // A seat that has a duty is not nudged.
+        let (_dir, socket, _) = join_daemon(Some("reviews the server crate"));
+        let mcp = SenateMcp::new(socket, SessionSelector::default());
+        let text = mcp.join(join_params(None)).await.unwrap();
+        assert!(!text.contains("mcp__senate__duty"), "{text}");
+        assert!(
+            text.starts_with("This session is now joined to payments"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn join_with_a_duty_sets_it_on_the_seat() {
+        let (_dir, socket, seen) = join_daemon(None);
+        let mcp = SenateMcp::new(
+            socket,
+            SessionSelector {
+                session_id: Some("s-1".into()),
+                claude_pid: None,
+            },
+        );
+        let text = mcp
+            .join(join_params(Some("reviews the server crate")))
+            .await
+            .unwrap();
+        assert!(
+            text.ends_with(" Set the duty on payments (seq 42)."),
+            "{text}"
+        );
+        assert!(!text.contains("mcp__senate__duty"), "{text}");
+        let set = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| matches!(r, Request::Duty { .. }))
+            .cloned();
+        let Some(Request::Duty {
+            duty, committee, ..
+        }) = set
+        else {
+            panic!("no duty request");
+        };
+        assert_eq!(duty, "reviews the server crate");
+        assert_eq!(
+            committee.as_ref().map(CommitteeId::as_str),
+            Some("payments")
+        );
+        // A blank duty is no duty: the nudge instead.
+        let (_dir, socket, _) = join_daemon(None);
+        let mcp = SenateMcp::new(socket, SessionSelector::default());
+        let text = mcp.join(join_params(Some("  "))).await.unwrap();
+        assert!(text.contains("mcp__senate__duty"), "{text}");
     }
 
     #[tokio::test]

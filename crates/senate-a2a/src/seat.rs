@@ -395,6 +395,7 @@ impl Inner {
 
     fn heartbeat(&self, cursor: Seq, left: bool) -> Heartbeat {
         Heartbeat {
+            hosted: None,
             agent: self.senator().clone(),
             sessions: u32::from(!left),
             cursor,

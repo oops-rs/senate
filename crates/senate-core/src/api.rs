@@ -611,6 +611,13 @@ pub struct Heartbeat {
     /// once with `paused` set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Whether any of those sessions can be woken by a push (hosted,
+    /// a Codex app-server, managed ACP); `Some(false)` when all of them run
+    /// outside Senate and only pull. The server stamps it on the agent's
+    /// presence ([`crate::PresencePayload::hosted`]). `None` from an older
+    /// bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<bool>,
 }
 
 /// Upper bound the server applies to a search `limit`.

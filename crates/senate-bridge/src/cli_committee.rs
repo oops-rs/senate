@@ -648,9 +648,6 @@ pub(super) fn run_join(
     let (paths, settings) = settings_here();
     let cwd = std::env::current_dir()?;
     let alias = alias.as_deref().map(binding::parse_pin).transpose()?;
-    if duty.is_some() {
-        cli_legacy::point("join --duty", "senator duty");
-    }
     // The session is found before anything is written, so a duty
     // that cannot be set leaves the worktree as it was. An alias
     // goes to the calling session only when there is one.

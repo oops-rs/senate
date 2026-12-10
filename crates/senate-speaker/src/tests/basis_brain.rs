@@ -1640,6 +1640,7 @@ const DEPLOY_DUTY: &str = "负责回答 退款服务的部署、架构和使用�
 fn seats() -> Vec<crate::CommitteeSeat> {
     vec![
         crate::CommitteeSeat {
+            hosted: None,
             paused: false,
             target: "codex".into(),
             shown: None,
@@ -1648,6 +1649,7 @@ fn seats() -> Vec<crate::CommitteeSeat> {
             presence: None,
         },
         crate::CommitteeSeat {
+            hosted: None,
             paused: false,
             target: "carol-desk::responder".into(),
             shown: Some("refund-dev（carol-desk）".into()),
@@ -1656,6 +1658,7 @@ fn seats() -> Vec<crate::CommitteeSeat> {
             presence: None,
         },
         crate::CommitteeSeat {
+            hosted: None,
             paused: false,
             target: "carol-desk::archivist".into(),
             shown: None,
