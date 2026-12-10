@@ -536,7 +536,7 @@ impl Shared {
         Ok(info.chair)
     }
 
-    async fn chairing(
+    pub(super) async fn chairing(
         &self,
         selector: &SessionSelector,
     ) -> Result<(Session, CommitteeId), IpcError> {

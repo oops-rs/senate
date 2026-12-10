@@ -61,6 +61,7 @@
 //! | `refuse` | `session`, `committee`, `seq`, `reason`, `id?` | [`Posted`] |
 //! | `set_chair` | `session`, `committee?`, `senator` | [`ChairInfo`](senate_core::api::ChairInfo) |
 //! | `chair_docket` | `session` | [`ChairDocketReply`] |
+//! | `chair_ledger` | `session` | [`ChairLedger`](crate::chair_ledger::ChairLedger) |
 //! | `chair_route` | `session`, `seq`, `to`, `id?` | [`Posted`] |
 //! | `chair_cover` | `session`, `thread`, `body`, `agent?`, `id?` | [`Posted`] |
 //! | `chair_escalate` | `session`, `seq`, `reason`, `id?` | [`Posted`] |
@@ -2357,6 +2358,11 @@ pub enum Request {
     },
     /// What awaits the chair of the session's committee.
     ChairDocket {
+        session: SessionSelector,
+    },
+    /// The chair ledger of the session's committee, for its chair only
+    /// ([`crate::chair_ledger`]).
+    ChairLedger {
         session: SessionSelector,
     },
     /// The chair routes an item to one member.

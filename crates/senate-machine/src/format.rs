@@ -287,6 +287,19 @@ fn as_speaker(event: &Event, locale: Locale) -> Option<String> {
 /// [`SPEAKER_META`].
 pub const CHAIR_META: &str = "bridge_as_chair";
 
+/// Set by the daemon (never stored) on a worker's answer it pushes to its
+/// committee's chair while `[chair] ledger_chars` is on and the chair
+/// ledger has something outstanding: the one `↳` line, in the daemon's own
+/// words ([`crate::chair_ledger::ChairLedger::hint`]). Removed from every
+/// event the daemon annotates, so the log cannot supply it.
+pub const LEDGER_HINT_META: &str = "bridge_chair_ledger";
+
+/// The chair ledger's `↳` line, as the daemon set it.
+fn ledger_hint(event: &Event) -> Option<String> {
+    let line = one_line(event.meta.get(LEDGER_HINT_META)?.as_str()?);
+    line.starts_with('↳').then_some(line)
+}
+
 /// ` · for you as chair of `ledger`` for an event addressed to `chair`.
 fn as_chair(event: &Event, locale: Locale) -> Option<String> {
     let committee = one_line(event.meta.get(CHAIR_META)?.as_str()?);
@@ -1561,6 +1574,10 @@ fn render_block(
     if let Some(footer) = footer(event, me, locale) {
         out.push('\n');
         out.push_str(&footer);
+    }
+    if let Some(hint) = ledger_hint(event) {
+        out.push('\n');
+        out.push_str(&hint);
     }
     if let Some(tools) = task_tools(event, me, locale) {
         out.push('\n');

@@ -188,6 +188,7 @@ mod host_policy;
 mod hosted_approvals;
 mod hosts;
 mod intake;
+mod ledger;
 pub(crate) mod managed_acp;
 mod model_catalog;
 mod nudge;

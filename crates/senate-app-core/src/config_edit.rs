@@ -891,6 +891,23 @@ note = "Independent diff review."
         assert_eq!(s.profiles[0].model.as_deref(), Some("sonnet"));
     }
 
+    /// `[chair]` is not a setting here: a structured save keeps it byte
+    /// for byte, and the daemon reads it.
+    #[test]
+    fn a_structured_save_keeps_the_chair_ledger_setting() {
+        let chair = "\n[chair]\nledger_chars = 1200 # the chair ledger\n";
+        let (_dir, home) = home(Some(&format!("{FILE}{chair}")));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.clone().unwrap();
+        s.brief_chars = 4_000;
+        save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        let text = on_disk(&home);
+        assert!(text.contains(chair), "{text}");
+        let config = BridgeConfig::load(&Path::new(&home).join("senate.toml")).unwrap();
+        assert_eq!(config.chair.ledger_chars, 1_200);
+        assert_eq!(config.brief_chars, 4_000);
+    }
+
     #[test]
     fn profiles_and_local_come_and_go() {
         let (_dir, home) = home(Some(FILE));

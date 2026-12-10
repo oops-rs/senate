@@ -70,6 +70,7 @@ pub mod approvals;
 pub mod binding;
 pub mod capabilities;
 pub mod catch_up;
+pub mod chair_ledger;
 pub mod checkpoint;
 pub mod cleanup;
 pub use senate_ipc::client;

@@ -111,7 +111,7 @@ const TERMINAL: &str = "Drive an interactive scratch terminal opened via `senate
 
 const SPEAKER: &str = "Speaker's office presiding tool. Actions: `docket` (optional `committee`), `route` (`committee`, `seq`, `to`, optional `target_committee`), `cover` (`committee`, `thread`, `body`, optional `agent` — strictly from the away agent's checkpoint; never guess or perform requests), `hold` (`committee`, `seq`), `escalate` (`committee`, `seq`, `reason`), `forward` (`committee`, `seq`, optional `authorize`, `note`), `authorize` (`committee`, `seq`, optional `note`), `refuse` (`committee`, `seq`, `reason`), `chair` (`senator`, optional `committee`), `alias` (`senator`, `alias`, `committee`), `unseat` (`senator`, `committee`). Only act on `authorize`/`chair`/`alias`/`unseat` at user request. For `forward(authorize)` or `authorize`, without an active proxy the person confirms in person (Touch ID) and the call waits up to a minute; if declined, nothing happens. See `senate://guide/secretary` and `senate://guide/federation`.";
 
-const CHAIR: &str = "Committee chair presiding tool for your bound committee. Actions: `docket` (list unrouted, chair-addressed, and absent-member items with checkpoints), `route` (`seq`, `to`), `cover` (`thread`, `body`, optional `agent` — strictly from checkpoint), `escalate` (`seq`, `reason` — send to Speaker's desk). See `senate://guide/chair`.";
+const CHAIR: &str = "Committee chair presiding tool for your bound committee. Actions: `docket` (list unrouted, chair-addressed, and absent-member items with checkpoints), `route` (`seq`, `to`), `cover` (`thread`, `body`, optional `agent` — strictly from checkpoint), `escalate` (`seq`, `reason` — send to Speaker's desk), `ledger` (recomputed: your workers, their unmerged branches, threads awaiting your acceptance, cross-committee threads awaiting your reply). See `senate://guide/chair`.";
 
 const SECRETARY_COVER: &str = "As an away agent's secretary, answer a question (`thread`, `body`, optional `agent`) strictly from its checkpoint and notes; never guess or perform requests. The answer is posted in its name, signed by you, and it is notified on return.";
 
@@ -537,7 +537,7 @@ pub struct OpenCommitteeParams {
 #[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct ChairParams {
-    /// `docket`, `route`, `cover`, or `escalate`.
+    /// `docket`, `route`, `cover`, `escalate`, or `ledger`.
     pub action: String,
     /// Item seq (`route`, `escalate`).
     #[serde(default)]
@@ -3324,8 +3324,17 @@ impl SenateMcp {
                     ),
                 })
             }
+            "ledger" => {
+                let ledger: crate::chair_ledger::ChairLedger = self
+                    .call(&Request::ChairLedger {
+                        session: self.selector.clone(),
+                    })
+                    .await
+                    .map_err(|e| describe(e, l))?;
+                Ok(ledger.render(l, usize::MAX))
+            }
             other => Err(format!(
-                "unknown chair action {other:?}: use docket, route, cover, or escalate"
+                "unknown chair action {other:?}: use docket, route, cover, escalate, or ledger"
             )),
         }
     }

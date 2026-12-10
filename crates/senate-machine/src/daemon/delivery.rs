@@ -511,6 +511,7 @@ impl Shared {
             .collect();
         events.sort_by(|a, b| (&a.committee, a.seq).cmp(&(&b.committee, b.seq)));
         self.with_cover_notes(&mut events).await;
+        self.with_ledger_hint(agent, &mut events).await;
         let Some(committee) = events.first().map(|e| e.committee.clone()) else {
             return Ok(false);
         };
@@ -980,6 +981,7 @@ impl Shared {
             Request::SecretaryWork { session, .. } => ("secretary_work", session),
             Request::SetChair { session, .. } => ("set_chair", session),
             Request::ChairDocket { session } => ("chair(docket)", session),
+            Request::ChairLedger { session } => ("chair(ledger)", session),
             Request::Joint(ipc::JointRequest::Propose { session, .. }) => {
                 ("joint(propose)", session)
             }

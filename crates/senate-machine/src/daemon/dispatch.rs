@@ -267,6 +267,7 @@ impl Shared {
                 senator,
             } => wrap(on_heap(|| self.on_set_chair(&session, committee, senator, None)).await),
             Request::ChairDocket { session } => wrap(on_heap(|| self.on_chair_docket(&session)).await),
+            Request::ChairLedger { session } => wrap(on_heap(|| self.on_chair_ledger(&session)).await),
             Request::ChairRoute {
                 session,
                 seq,

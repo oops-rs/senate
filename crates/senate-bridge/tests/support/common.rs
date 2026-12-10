@@ -302,6 +302,9 @@ pub struct Inner {
     pub searches: Vec<(String, String, Option<usize>)>,
     /// `GET .../brief` answers 500 while set.
     pub brief_broken: bool,
+    /// `GET .../threads?include_discussions` served: what only the chair
+    /// ledger asks for.
+    pub discussion_reads: usize,
     /// `GET .../batch-context` answers 503 while set.
     pub batch_context_broken: bool,
     /// How many `GET .../batch-context` were asked.
@@ -1200,7 +1203,8 @@ async fn threads(
     if let Err(r) = auth(&st, &headers) {
         return r;
     }
-    let inner = st.inner.lock().unwrap();
+    let mut inner = st.inner.lock().unwrap();
+    inner.discussion_reads += usize::from(q.include_discussions);
     let mut board = if q.include_discussions {
         senate_core::TaskBoard::with_discussions(inner.roster.people())
     } else {
@@ -1597,6 +1601,7 @@ impl FakeServer {
                 epoch: "epoch-1".into(),
                 searches: Vec::new(),
                 brief_broken: false,
+                discussion_reads: 0,
                 batch_context_broken: false,
                 batch_contexts: 0,
                 secretaries: Default::default(),
