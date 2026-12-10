@@ -168,7 +168,8 @@ private struct InboxList: View {
             row(item.payload, busy: busy)
                 .frame(maxWidth: 840, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
-                .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
+                .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
         }
         .listStyle(.plain)
