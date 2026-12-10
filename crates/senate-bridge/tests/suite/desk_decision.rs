@@ -359,6 +359,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             profile: None,
             alias: None,
             prompt: None,
+            model: Default::default(),
         },
         Request::SpeakerAlias {
             session: person.clone(),

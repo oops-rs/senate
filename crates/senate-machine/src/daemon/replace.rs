@@ -249,7 +249,9 @@ impl Shared {
         let old = session.agent.clone();
         let committee = target.committee.clone();
         let model = target.model.overridden_by(&model);
-        model.check(target.runtime).map_err(IpcError::bad_request)?;
+        model
+            .check_launch(target.runtime)
+            .map_err(IpcError::bad_request)?;
         let alias = tokio::time::timeout(STEP_TIMEOUT, self.api.aliases())
             .await
             .map_err(|_| IpcError::new(codes::SERVER, "could not read the aliases in time"))?

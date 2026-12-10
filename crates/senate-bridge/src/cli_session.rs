@@ -1332,6 +1332,10 @@ fn launch(request: &Request, output: Output, attach: bool) -> anyhow::Result<()>
     if let Some(warning) = &reply.model_warning {
         eprintln!("{warning}");
     }
+    // What was fitted to the runtime rather than refused.
+    for warning in &reply.warnings {
+        eprintln!("{warning}");
+    }
     let locale = Paths::from_env()
         .map(|p| BridgeConfig::locale_at(&p.config()))
         .unwrap_or_default();

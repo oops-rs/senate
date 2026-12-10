@@ -1347,11 +1347,17 @@ impl Shared {
         }
         let paths = Paths::new(self.home.canonicalize().map_err(IpcError::internal)?);
         let requested_model = model.model.clone();
+        // A record was fitted when it last ran: only a new setting is
+        // fitted to Codex's catalog again.
+        let requested_settings = model.effort.is_some() || model.speed.is_some();
         let mut model = resume
             .as_ref()
             .map(|r| r.recorded_model.overridden_by(&model))
             .unwrap_or(model);
         model.verification_warning = None;
+        // What was asked, before it is fitted to what the runtime takes.
+        let (asked_effort, asked_speed) = (model.effort.clone(), model.speed.clone());
+        let mut fallbacks = model.fit(runtime);
         let (resume, seat, start_empty) = match resume {
             Some(resume) => (
                 Some(resume.session_id),
@@ -1484,6 +1490,8 @@ impl Shared {
         // Keep the creating connection until the terminal has acquired its backend.
         let mut app_server = None;
         let restoring = resume.is_some();
+        // agy runs its effort as part of its model's name.
+        let mut folded_effort = None;
         let mut session_id = match runtime {
             HostedRuntime::Claude => resume.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             // Until its first hook names it, a new agy's session is only
@@ -1496,11 +1504,11 @@ impl Shared {
                 {
                     let catalog = super::model_catalog::agy_models(&program, &cwd).await?;
                     let effort = model.effort.take();
-                    model.model = Some(super::model_catalog::resolve_agy(
-                        &name,
-                        effort.as_deref(),
-                        catalog,
-                    )?);
+                    let choice =
+                        super::model_catalog::resolve_agy(&name, effort.as_deref(), catalog)?;
+                    model.model = Some(choice.model);
+                    folded_effort = choice.effort;
+                    fallbacks.extend(choice.warning);
                 }
                 resume.unwrap_or_else(|| Runtime::Agy.session_key(""))
             }
@@ -1522,12 +1530,29 @@ impl Shared {
                 )
                 .await
                 .map_err(IpcError::internal)?;
-                if let Some(request) = &requested_model {
-                    let catalog = tokio::time::timeout(CODEX_PUSH_TIMEOUT, server.model_ids())
+                if requested_model.is_some() || requested_settings {
+                    let catalog = tokio::time::timeout(CODEX_PUSH_TIMEOUT, server.models())
                         .await
                         .map_err(|_| IpcError::internal("Codex model/list timed out"))?
                         .map_err(IpcError::internal)?;
-                    model.model = Some(super::model_catalog::resolve(request, catalog)?);
+                    if let Some(request) = &requested_model {
+                        let ids = catalog.iter().map(|row| row.id.clone()).collect();
+                        model.model = Some(super::model_catalog::resolve(request, ids)?);
+                    }
+                    // The effort and speed fit the model that runs: the
+                    // one named, else Codex's default.
+                    let row = match &model.model {
+                        Some(id) => catalog.iter().find(|row| &row.id == id),
+                        None => catalog.iter().find(|row| row.is_default),
+                    };
+                    if let Some(row) = row {
+                        let (efforts, tiers) = (row.efforts.clone(), row.tiers.clone());
+                        fallbacks.extend(model.fit_codex(
+                            &row.id,
+                            efforts.as_deref(),
+                            tiers.as_deref(),
+                        ));
+                    }
                 }
                 let id = if let Some(id) = resume {
                     if codex_backend.is_some() {
@@ -1657,6 +1682,14 @@ impl Shared {
                     .as_ref()
                     .is_some_and(|request| request != id)
             }),
+            resolved_effort: folded_effort
+                .or_else(|| model.effort.clone())
+                .filter(|applied| asked_effort.as_ref().is_some_and(|asked| asked != applied)),
+            resolved_speed: model
+                .speed
+                .clone()
+                .filter(|applied| asked_speed.as_ref().is_some_and(|asked| asked != applied)),
+            warnings: fallbacks,
             senator: seat.unwrap_or_else(|| agent::session_name(session_runtime, &session_id)),
             session_id: session_id.clone(),
             committee: committee.clone(),

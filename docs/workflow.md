@@ -333,6 +333,17 @@ senate spawn codex --speed fast
 
 `model`, `effort`, and `speed` are optional. `speed` is Codex's service tier (`fast`, `ultrafast`, `flex`, or `default`; only Codex accepts `speed`). Explicit `--model`, `--effort`, and `--speed` override profile values, and `session resume` / `session replace` preserve the recorded values unless overridden. If `--alias` is omitted, Senate uses the profile name.
 
+MCP `spawn` (actions `spawn` and `restore`) and `open_committee` take the same `model`, `effort`, and `speed` fields, with or without a `profile`: given beside one, they override its values.
+
+A profile in `senate.toml` is checked strictly. A launch is fitted instead of refused: an effort the runtime or model does not offer runs at the nearest one it does (the next level up, else its highest; Orca's rule), a runtime without efforts (ACP) drops it, and a speed is dropped outside Codex or becomes `default` when the Codex model's `model/list` entry does not list it. The spawn reply carries `resolved_effort` / `resolved_speed` when what runs differs from what was asked, and one line per change in `warnings`; the session record keeps what ran. Only an effort that is no level at all (a typo) is refused.
+
+| Runtime | Efforts | Effort fallback | Speed |
+| --- | --- | --- | --- |
+| claude | low, medium, high, xhigh, max | `none`/`minimal` → `low` | dropped, with a warning |
+| codex | the model's `supportedReasoningEfforts` (else low…xhigh) | nearest offered; `max` → `xhigh` | the model's `serviceTiers`; unlisted → `default` |
+| agy | the model family's `<family>-<effort>` variants | nearest variant; a model with no variants drops the effort | dropped, with a warning |
+| acp | the agent's own | dropped, with a warning | dropped, with a warning |
+
 ## Personal Activity Statistics & Observe
 
 ```sh

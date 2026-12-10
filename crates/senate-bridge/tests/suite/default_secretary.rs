@@ -508,6 +508,7 @@ fn open(session: ipc::SessionSelector, committee: &str, cwd: &std::path::Path) -
         profile: None,
         alias: Some(path("main")),
         prompt: Some("Fix the refund rounding bug; report to the secretary.".into()),
+        model: Default::default(),
     }
 }
 

@@ -461,19 +461,16 @@ impl AppServer {
         Ok(!page.data.is_empty() || page.next_cursor.is_some())
     }
 
-    pub(crate) async fn model_ids(&mut self) -> Result<Vec<String>, CodexError> {
-        #[derive(Deserialize)]
-        struct Model {
-            id: String,
-        }
+    /// Codex's `model/list` catalog, hidden models included.
+    pub(crate) async fn models(&mut self) -> Result<Vec<CodexModel>, CodexError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Page {
-            data: Vec<Model>,
+            data: Vec<Value>,
             next_cursor: Option<String>,
         }
 
-        let mut ids = Vec::new();
+        let mut models = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut cursor = None;
         loop {
@@ -486,9 +483,13 @@ impl AppServer {
                 .await?;
             let page: Page = serde_json::from_value(result)
                 .map_err(|e| CodexError::Protocol(format!("model/list: {e}")))?;
-            ids.extend(page.data.into_iter().map(|model| model.id));
+            for row in &page.data {
+                models.push(CodexModel::from_row(row).ok_or_else(|| {
+                    CodexError::Protocol(format!("model/list: a model without an id: {row}"))
+                })?);
+            }
             let Some(next) = page.next_cursor else {
-                return Ok(ids);
+                return Ok(models);
             };
             if !seen.insert(next.clone()) {
                 return Err(CodexError::Protocol(
@@ -535,7 +536,7 @@ impl AppServer {
     /// model catalog lists for Fast (the app-server still maps a `fast` it
     /// receives, as a legacy value). Any other speed (`ultrafast`, `flex`,
     /// `default`) is sent as given, for Codex to judge.
-    fn service_tier(choice: &crate::ipc::HostedModel) -> Option<&str> {
+    pub(crate) fn service_tier(choice: &crate::ipc::HostedModel) -> Option<&str> {
         choice.speed.as_deref().map(|speed| match speed {
             "fast" => "priority",
             other => other,
@@ -935,9 +936,103 @@ impl DeliveryAdapter for CodexAppServerAdapter {
     }
 }
 
+/// One row of Codex's `model/list`: what Senate fits a launch to. A list
+/// the row leaves out is `None`, unknown, and judged by Codex itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodexModel {
+    pub(crate) id: String,
+    pub(crate) is_default: bool,
+    /// `supportedReasoningEfforts[].reasoningEffort`.
+    pub(crate) efforts: Option<Vec<String>>,
+    /// Service tier ids beyond standard: `serviceTiers[].id`, or an older
+    /// catalog's bare `additionalSpeedTiers`.
+    pub(crate) tiers: Option<Vec<String>>,
+}
+
+impl CodexModel {
+    pub(crate) fn from_row(row: &Value) -> Option<Self> {
+        let id = row.get("id").or_else(|| row.get("model"))?.as_str()?;
+        let strings = |list: &Value, key: Option<&str>| -> Vec<String> {
+            list.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| match key {
+                    Some(key) => item.get(key)?.as_str(),
+                    None => item.as_str(),
+                })
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let efforts = row
+            .get("supportedReasoningEfforts")
+            .filter(|list| list.as_array().is_some_and(|list| !list.is_empty()))
+            .map(|list| strings(list, Some("reasoningEffort")))
+            .filter(|efforts| !efforts.is_empty());
+        let tiers = match (row.get("serviceTiers"), row.get("additionalSpeedTiers")) {
+            (Some(modern), _) if modern.as_array().is_some_and(|l| !l.is_empty()) => {
+                Some(strings(modern, Some("id")))
+            }
+            (_, Some(older)) if older.as_array().is_some_and(|l| !l.is_empty()) => {
+                Some(strings(older, None))
+            }
+            // Listed, and empty: standard speed alone.
+            (modern, older)
+                if modern.is_some_and(Value::is_array) || older.is_some_and(Value::is_array) =>
+            {
+                Some(Vec::new())
+            }
+            _ => None,
+        };
+        Some(Self {
+            id: id.to_owned(),
+            is_default: row.get("isDefault").and_then(Value::as_bool) == Some(true),
+            efforts,
+            tiers,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_list_row_gives_its_efforts_and_speed_tiers() {
+        let row = json!({
+            "id": "gpt-6-sol",
+            "isDefault": true,
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low", "description": "Fast"},
+                {"reasoningEffort": "high"}
+            ],
+            "serviceTiers": [{"id": "priority", "name": "Fast"}]
+        });
+        assert_eq!(
+            CodexModel::from_row(&row).unwrap(),
+            CodexModel {
+                id: "gpt-6-sol".into(),
+                is_default: true,
+                efforts: Some(vec!["low".into(), "high".into()]),
+                tiers: Some(vec!["priority".into()]),
+            }
+        );
+        // An older catalog's bare tier ids; an empty list is standard alone.
+        let older = json!({"id": "a", "serviceTiers": [], "additionalSpeedTiers": ["fast"]});
+        assert_eq!(
+            CodexModel::from_row(&older).unwrap().tiers,
+            Some(vec!["fast".into()])
+        );
+        let standard = json!({"id": "b", "serviceTiers": []});
+        assert_eq!(CodexModel::from_row(&standard).unwrap().tiers, Some(vec![]));
+        // Lists left out are unknown, not empty.
+        let bare = CodexModel::from_row(&json!({"id": "c"})).unwrap();
+        assert_eq!(
+            (bare.efforts, bare.tiers, bare.is_default),
+            (None, None, false)
+        );
+        assert!(CodexModel::from_row(&json!({"name": "no id"})).is_none());
+    }
 
     /// npm's `codex.cmd` starts the platform package's `codex.exe`: that
     /// is the program. Any other path is kept as it is.

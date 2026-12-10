@@ -1497,41 +1497,36 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
     };
     assert_eq!(listed(&fixture.h).await, "opus/high");
 
-    // An effort Claude Code does not take, or a speed (Codex's alone), is
-    // refused before anything starts, even with no slot left.
-    for (model, expected) in [
-        (
-            choice(None, Some("minimal")),
-            "claude does not take the effort \"minimal\"; use one of: low, medium, high, xhigh, max",
-        ),
-        (
-            HostedModel::new(None, None, Some("fast".into())),
-            "claude does not take a speed (\"fast\"); only codex does",
-        ),
-    ] {
-        let refused = ipc::request::<SpawnReply>(
-            &fixture.h.socket(),
-            &Request::Spawn {
-                attempt_id: None,
-                session: Default::default(),
-                runtime: Some(HostedRuntime::Claude),
-                profile: None,
-                committee: committee(),
-                alias: None,
-                duty: None,
-                cwd: fixture.project.clone().into(),
-                chair: false,
-                secretary: false,
-                prompt: None,
-                model,
-            },
-            TIMEOUT,
-            TIMEOUT,
-        )
-        .await
-        .unwrap_err();
-        assert!(refused.to_string().contains(expected), "{refused}");
-    }
+    // An effort that is no level at all is refused before anything
+    // starts, even with no slot left. A level Claude lacks, or a speed, is
+    // fitted at launch instead (below).
+    let refused = ipc::request::<SpawnReply>(
+        &fixture.h.socket(),
+        &Request::Spawn {
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Claude),
+            profile: None,
+            committee: committee(),
+            alias: None,
+            duty: None,
+            cwd: fixture.project.clone().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: choice(None, Some("extreme")),
+        },
+        TIMEOUT,
+        TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("unknown effort \"extreme\"; claude takes: low, medium, high, xhigh, max"),
+        "{refused}"
+    );
     assert_eq!(fixture.h.store().all_sessions().unwrap().len(), 1);
 
     let mut restore = async |model: HostedModel| {
@@ -1545,7 +1540,7 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
             },
         )
         .await;
-        let restored: SpawnReply = call(
+        let mut restored: SpawnReply = call(
             &fixture.h,
             &Request::Restore {
                 session: Default::default(),
@@ -1554,22 +1549,50 @@ async fn a_chosen_model_and_effort_reach_the_tui_and_are_kept_for_restore() {
             },
         )
         .await;
+        let fitted = (
+            restored.resolved_effort.take(),
+            std::mem::take(&mut restored.warnings),
+        );
         assert_eq!(restored, fixture.seat);
         fixture.terminal = call(&fixture.h, &HostedClaude::attach_request()).await;
-        hosted_fixture_argv(&fixture.terminal, &fixture.project, TIMEOUT).await
+        let args = hosted_fixture_argv(&fixture.terminal, &fixture.project, TIMEOUT).await;
+        (args, fitted)
     };
     // Restored as it was: the record brings back the same model and effort.
-    let args = restore(HostedModel::default()).await;
+    let (args, fitted) = restore(HostedModel::default()).await;
     assert!(args.contains(&"--model=opus".to_owned()), "{args:?}");
     assert!(args.contains(&"--effort=high".to_owned()), "{args:?}");
+    assert_eq!(fitted, (None, vec![]));
     // What a restore changes is used, and becomes the record.
-    let args = restore(choice(None, Some("low"))).await;
+    let (args, _) = restore(choice(None, Some("low"))).await;
     assert!(args.contains(&"--model=opus".to_owned()), "{args:?}");
     assert!(args.contains(&"--effort=low".to_owned()), "{args:?}");
-    let args = restore(HostedModel::default()).await;
+    let (args, _) = restore(HostedModel::default()).await;
     assert!(args.contains(&"--effort=low".to_owned()), "{args:?}");
     assert!(!args.contains(&"--effort=high".to_owned()), "{args:?}");
     assert_eq!(listed(&fixture.h).await, "opus/low");
+    // An effort Claude lacks runs at the nearest it has, and a speed
+    // (Codex's alone) is dropped: the session starts, and says so.
+    let (args, (effort, warnings)) = restore(HostedModel::new(
+        None,
+        Some("minimal".into()),
+        Some("fast".into()),
+    ))
+    .await;
+    assert!(args.contains(&"--effort=low".to_owned()), "{args:?}");
+    assert!(!args.iter().any(|arg| arg.contains("fast")), "{args:?}");
+    assert_eq!(effort.as_deref(), Some("low"));
+    assert_eq!(
+        warnings,
+        [
+            "claude has no effort \"minimal\"; using \"low\" (offers: low, medium, high, xhigh, max)",
+            "claude takes no speed; dropped \"fast\" (only codex has speeds)",
+        ]
+    );
+    // What ran is the record: nothing left to fit next time.
+    assert_eq!(listed(&fixture.h).await, "opus/low");
+    let (_, fitted) = restore(HostedModel::default()).await;
+    assert_eq!(fitted, (None, vec![]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4594,13 +4617,13 @@ note = "Use for review."
         &[
             &["spawn", "agy"][..],
             &spawn,
-            &["--model", "flash", "--effort", "minimal"],
+            &["--model", "flash", "--effort", "extreme"],
         ]
         .concat(),
     )
     .await;
     assert!(
-        !ok && text.contains("agy does not take the effort"),
+        !ok && text.contains("unknown effort \"extreme\"; agy takes:"),
         "{text}"
     );
     let (ok, text) = senate(
@@ -5092,7 +5115,8 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     h.config.committees.push(committee());
     start(&mut h).await;
 
-    // agy takes Claude Code's efforts, and nothing else.
+    // An effort that is no level at all is refused; one agy lacks would
+    // be fitted to the nearest it has.
     let refused = ipc::request::<SpawnReply>(
         &h.socket(),
         &Request::Spawn {
@@ -5107,7 +5131,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
             chair: false,
             secretary: false,
             prompt: None,
-            model: HostedModel::new(None, Some("minimal".into()), None),
+            model: HostedModel::new(None, Some("extreme".into()), None),
         },
         TIMEOUT,
         TIMEOUT,
@@ -5115,9 +5139,9 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     .await
     .unwrap_err();
     assert!(
-        refused.to_string().contains(
-            "agy does not take the effort \"minimal\"; use one of: low, medium, high, xhigh, max"
-        ),
+        refused
+            .to_string()
+            .contains("unknown effort \"extreme\"; agy takes: low, medium, high, xhigh, max"),
         "{refused}"
     );
 

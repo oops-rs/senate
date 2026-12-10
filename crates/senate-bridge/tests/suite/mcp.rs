@@ -303,9 +303,10 @@ async fn chair_discovers_and_spawns_a_profile_with_existing_role_checks() {
         .find(|v| v["properties"].get("runtime").is_some())
         .unwrap();
     assert!(schema["properties"].get("profile").is_some(), "{schema}");
-    assert!(schema["properties"].get("model").is_none(), "{schema}");
-    assert!(schema["properties"].get("effort").is_none(), "{schema}");
-    assert!(schema["properties"].get("speed").is_none(), "{schema}");
+    // A profile, or a runtime with its own model, effort and speed.
+    assert!(schema["properties"].get("model").is_some(), "{schema}");
+    assert!(schema["properties"].get("effort").is_some(), "{schema}");
+    assert!(schema["properties"].get("speed").is_some(), "{schema}");
     assert!(
         tools["tools"]
             .as_array()
