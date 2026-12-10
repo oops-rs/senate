@@ -725,6 +725,7 @@ async fn append(
     }
     check_memory(&roster, sender, &event)?;
     check_duty(&state, &roster, sender, &event).await?;
+    check_batch_plan(&state, &roster, sender, &event).await?;
     check_checkpoint(&roster, &event)?;
     check_companion(&roster, &event)?;
     check_status(&state, &roster, &event).await?;
@@ -1135,6 +1136,137 @@ async fn check_duty(
         event.from,
         Address::senator(&payload.senator)
     )))
+}
+
+/// Person-scoped batch authorization ([`senate_core::batch_plan`]).
+///
+/// - A plan ([`meta::BATCH_PLAN`]) and its revocation
+///   ([`meta::BATCH_PLAN_REVOKE`]) are a person's own `note`, written as
+///   themselves in the plan's thread: never an agent's, a team's, a
+///   secretary's or the Speaker's office's. A plan names its author as
+///   `authorized_by`, carries its own note's id, and names both seats by
+///   their primary names as seated now (an alias is no seat).
+/// - A dispatch ([`meta::BATCH_DISPATCH`]) is a claim, not a grant: a root
+///   `request` with the id derived from (plan, batch, action), so a retry
+///   is stored once. Only the Speaker's scope check grants it.
+async fn check_batch_plan(
+    state: &AppState,
+    roster: &Roster,
+    sender: Sender,
+    event: &NewEvent,
+) -> Result<(), ApiFailure> {
+    use senate_core::{BatchDispatch, BatchPlan, BatchPlanRevocation};
+    let plan = event.meta.get(meta::BATCH_PLAN);
+    let revoke = event.meta.get(meta::BATCH_PLAN_REVOKE);
+    if plan.is_some() || revoke.is_some() {
+        let person = match (sender, event.from.as_senator()) {
+            (Sender::Senator, Some(from))
+                if event.on_behalf_of.is_none()
+                    && roster
+                        .principal(from.name())
+                        .is_some_and(|p| p.kind.is_person()) =>
+            {
+                from.name()
+            }
+            _ => {
+                return Err(ApiFailure::forbidden(format!(
+                    "only a person, writing as themselves, grants or revokes a batch plan (refused from {})",
+                    event.from
+                )));
+            }
+        };
+        let Some(root) = event.thread.filter(|_| event.kind == Kind::Note) else {
+            return Err(ApiFailure::bad_request(
+                "a batch plan or its revocation is a note in the plan's thread",
+            ));
+        };
+        if let Some(raw) = plan {
+            let plan: BatchPlan = serde_json::from_value(raw.clone()).map_err(|e| {
+                ApiFailure::bad_request(format!(
+                    "meta.{} is not a batch plan: {e}",
+                    meta::BATCH_PLAN
+                ))
+            })?;
+            plan.check().map_err(ApiFailure::bad_request)?;
+            let refused = |why: String| {
+                Err(ApiFailure::bad_request(format!(
+                    "meta.{}: {why}",
+                    meta::BATCH_PLAN
+                )))
+            };
+            if &plan.authorized_by != person {
+                return Err(ApiFailure::forbidden(format!(
+                    "meta.{}: authorized_by must name the person writing it ({person})",
+                    meta::BATCH_PLAN
+                )));
+            }
+            if plan.plan_id != event.id {
+                return refused("plan_id must be the note's own id".into());
+            }
+            if plan.committee != event.committee || plan.parent_root != root {
+                return refused("committee and parent_root must be the note's own".into());
+            }
+            if plan.expires_at <= chrono::Utc::now() {
+                return refused("expires_at is already past".into());
+            }
+            for (field, seat) in [
+                ("authorized_caller", &plan.authorized_caller),
+                ("execution_seat", &plan.execution_seat),
+            ] {
+                if !roster.is_agent(seat) {
+                    return refused(format!(
+                        "{field} must be a seated agent's primary name, not an alias or a person: {}",
+                        Address::senator(seat)
+                    ));
+                }
+            }
+            if state.hub.get(&event.committee, root).await?.is_none() {
+                return refused(format!("thread {root} does not exist"));
+            }
+        }
+        if let Some(raw) = revoke {
+            let revoke: BatchPlanRevocation = serde_json::from_value(raw.clone()).map_err(|e| {
+                ApiFailure::bad_request(format!(
+                    "meta.{} is not a batch plan revocation: {e}",
+                    meta::BATCH_PLAN_REVOKE
+                ))
+            })?;
+            if &revoke.revoked_by != person {
+                return Err(ApiFailure::forbidden(format!(
+                    "meta.{}: revoked_by must name the person writing it ({person})",
+                    meta::BATCH_PLAN_REVOKE
+                )));
+            }
+        }
+    }
+    if event.meta.contains_key(meta::BATCH_DISPATCH) {
+        let dispatch = BatchDispatch::of_new(event).ok_or_else(|| {
+            ApiFailure::bad_request(format!(
+                "meta.{} is not a batch dispatch",
+                meta::BATCH_DISPATCH
+            ))
+        })?;
+        dispatch.check().map_err(ApiFailure::bad_request)?;
+        if sender != Sender::Senator || event.on_behalf_of.is_some() {
+            return Err(ApiFailure::forbidden(
+                "a batch dispatch is sent by its calling seat itself",
+            ));
+        }
+        if event.kind != Kind::Request || event.thread.is_some() {
+            return Err(ApiFailure::bad_request(format!(
+                "meta.{} goes on a root request, never on a reply in a thread",
+                meta::BATCH_DISPATCH
+            )));
+        }
+        if event.id != dispatch.event_id() {
+            return Err(ApiFailure::bad_request(format!(
+                "meta.{}: the request's id must be the one derived from (plan, batch, action): {}",
+                meta::BATCH_DISPATCH,
+                dispatch.event_id()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// [`meta::COMPANION`] labels an agent's answer as its companion session's;

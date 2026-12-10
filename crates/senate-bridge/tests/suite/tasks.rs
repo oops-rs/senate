@@ -477,3 +477,157 @@ async fn an_askers_archive_closes_the_thread_for_everyone() {
     assert_eq!(h.store().owner(&committee(), mine.seq).unwrap(), None);
     h.stop().await;
 }
+
+// ----- batch dispatches under a person's plan -----------------------------------
+
+const BATCH_SHA: &str = "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff";
+
+fn batch_dispatch(plan: &senate_core::EventId) -> NewEvent {
+    let d = senate_core::BatchDispatch {
+        plan_id: plan.clone(),
+        parent_root: Seq(1),
+        batch_id: "case-1".into(),
+        action: senate_core::BatchAction::Test,
+        repo: "oops-rs/office".into(),
+        base_sha: BATCH_SHA.into(),
+    };
+    let mut e = NewEvent::new(committee(), Kind::Request, claude("bob"), "run case-1")
+        .to(claude("alice"))
+        .with_meta(meta::BATCH_DISPATCH, d.value());
+    e.id = d.event_id();
+    e
+}
+
+fn batch_verdict(root: Seq, v: TriageVerdict, rule: &str) -> NewEvent {
+    let triage = TriagePayload {
+        verdict: v,
+        p_needs_human: 0.0,
+        p_agent: 0.0,
+        p_unsure: 0.0,
+        rule: Some(rule.into()),
+        reason: Some("scope check".into()),
+    };
+    NewEvent::new(committee(), Kind::Note, Address::Speaker, "")
+        .in_thread(root)
+        .with_meta(meta::TRIAGE, triage.value())
+}
+
+/// A dispatch is never pushed on the triage timeout: only a grant releases
+/// it, and the push says what the grant covers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_dispatch_waits_for_its_grant_past_the_timeout() {
+    let mut h = Harness::new().await;
+    let inbox = joined(&mut h, gated(Duration::from_millis(200))).await;
+    h.server.append(note(person("alice"), "evaluation"));
+    let r = h
+        .server
+        .append(batch_dispatch(&senate_core::EventId::new()));
+    // What comes after it is not held behind it.
+    h.server
+        .append(question(claude("bob"), claude("alice"), "用哪个 header？"));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let msgs = inbox.messages();
+    assert!(
+        msgs.iter().all(|m| !m.contains("run case-1")),
+        "no unsure push for a dispatch: {msgs:?}"
+    );
+    assert!(msgs.iter().any(|m| m.contains("用哪个 header")), "{msgs:?}");
+
+    h.server.append(batch_verdict(
+        r.seq,
+        TriageVerdict::Agent,
+        senate_core::RULE_BATCH_PLAN,
+    ));
+    let msgs = inbox.wait_messages(2).await;
+    let pushed = msgs
+        .iter()
+        .find(|m| m.contains("run case-1"))
+        .expect("pushed");
+    assert!(pushed.contains("只限批次 case-1、动作 test"), "{pushed}");
+    assert!(pushed.contains("已授权≠已开始/已完成"), "{pushed}");
+    h.stop().await;
+}
+
+/// Where nothing judges, a dispatch is never pushed: no grant will come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_dispatch_is_held_where_nothing_judges() {
+    let mut h = Harness::new().await;
+    h.server.state.inner.lock().unwrap().triaged = false;
+    let inbox = joined(&mut h, gated(Duration::from_millis(200))).await;
+    h.server.append(note(person("alice"), "evaluation"));
+    let r = h
+        .server
+        .append(batch_dispatch(&senate_core::EventId::new()));
+    eventually("the dispatch is cancelled", WAIT, || {
+        let item = h.item(r.seq.0)?;
+        (item.status == ItemStatus::Cancelled).then_some(())
+    })
+    .await;
+    // An ordinary question after it still goes: nothing else is held.
+    h.server
+        .append(question(claude("bob"), claude("alice"), "用哪个 header？"));
+    let msgs = inbox.wait_messages(1).await;
+    assert!(msgs[0].contains("用哪个 header"), "{}", msgs[0]);
+    assert!(!msgs.iter().any(|m| m.contains("run case-1")), "{msgs:?}");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_batch_dispatch_is_never_pushed() {
+    let mut h = Harness::new().await;
+    let inbox = joined(&mut h, gated(Duration::from_secs(30))).await;
+    h.server.append(note(person("alice"), "evaluation"));
+    let r = h
+        .server
+        .append(batch_dispatch(&senate_core::EventId::new()));
+    h.server.append(batch_verdict(
+        r.seq,
+        TriageVerdict::NeedsHuman,
+        senate_core::RULE_BATCH_REFUSED,
+    ));
+    eventually("the dispatch is cancelled", WAIT, || {
+        let item = h.item(r.seq.0)?;
+        (item.status == ItemStatus::Cancelled).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(inbox.messages().is_empty());
+    h.stop().await;
+}
+
+/// A person's revocation cancels the plan's dispatches still waiting, so a
+/// grant judged before it cannot release them afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_cancels_waiting_dispatches() {
+    let mut h = Harness::new().await;
+    let inbox = joined(&mut h, gated(Duration::from_secs(30))).await;
+    h.server.append(note(person("alice"), "evaluation"));
+    let plan = senate_core::EventId::new();
+    let r = h.server.append(batch_dispatch(&plan));
+    h.server.append(
+        NewEvent::new(committee(), Kind::Note, person("alice"), "revoke")
+            .in_thread(Seq(1))
+            .with_meta(
+                meta::BATCH_PLAN_REVOKE,
+                senate_core::BatchPlanRevocation {
+                    plan_id: plan,
+                    revoked_by: name("alice"),
+                    reason: None,
+                }
+                .value(),
+            ),
+    );
+    eventually("the dispatch is cancelled", WAIT, || {
+        let item = h.item(r.seq.0)?;
+        (item.status == ItemStatus::Cancelled).then_some(())
+    })
+    .await;
+    h.server.append(batch_verdict(
+        r.seq,
+        TriageVerdict::Agent,
+        senate_core::RULE_BATCH_PLAN,
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(inbox.messages().is_empty(), "{:?}", inbox.messages());
+    h.stop().await;
+}

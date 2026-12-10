@@ -866,6 +866,34 @@ impl Shared {
             }
             changed = true;
         }
+        if let Some(revoke) = senate_core::BatchPlanRevocation::verified(event, &self.people()) {
+            // A person ended a plan: its dispatches not yet pushed never are,
+            // whatever verdict they had.
+            for item in self.store.waiting_for(agent)? {
+                if item.event.committee == event.committee
+                    && senate_core::BatchDispatch::of(&item.event)
+                        .is_some_and(|d| d.plan_id == revoke.plan_id)
+                {
+                    let cancelled = self.store.cancel(
+                        Some(agent),
+                        &item.event.committee,
+                        item.event.seq,
+                        true,
+                        "plan revoked",
+                    )?;
+                    if !cancelled.is_empty() {
+                        tracing::info!(
+                            %agent,
+                            committee = %event.committee,
+                            root = %item.event.seq,
+                            plan = %revoke.plan_id,
+                            "a person revoked the batch plan; its dispatch is not pushed"
+                        );
+                    }
+                }
+            }
+            changed = true;
+        }
         if let Some(root) = event.thread
             && (answered_for_me_in_takeover(event, agent)
                 || answered_for_me_by_a_secretary(event, agent, &self.companion_config.name))
@@ -920,6 +948,43 @@ impl Shared {
     ) -> Result<Route<'a>, StoreError> {
         let event = &item.event;
         let target = self.recipient(&item.agent, event, cands)?;
+        // A batch dispatch goes only on a grant: the Speaker's scope check
+        // (or a person's own say). Never on a timeout: it waits unrouted, so
+        // nothing behind it waits with it. Where nothing triages no grant
+        // will come, and a refusal or any other verdict parks it.
+        if senate_core::is_dispatch(event) && event.thread.is_none() {
+            let verdict = self.store.verdict(&event.committee, event.seq)?;
+            match verdict {
+                Some(TriageVerdict::Agent) => {}
+                None if self.triaged.load(Ordering::Relaxed) => {
+                    return Ok(Route::Wait {
+                        until: Instant::now() + self.timing.triage_wait,
+                        to: None,
+                    });
+                }
+                _ => {
+                    let why = if verdict.is_some() {
+                        "parked"
+                    } else {
+                        "no scope check"
+                    };
+                    self.store.cancel(
+                        Some(&item.agent),
+                        &event.committee,
+                        event.seq,
+                        false,
+                        why,
+                    )?;
+                    tracing::info!(
+                        committee = %event.committee,
+                        seq = %event.seq,
+                        why,
+                        "batch dispatch without a grant; not pushed"
+                    );
+                    return Ok(Route::Nowhere);
+                }
+            }
+        }
         // A question covered for an away principal is not triaged: the
         // principal's own copy is, when it returns.
         if needs_triage(event, &self.people())

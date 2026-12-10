@@ -197,6 +197,11 @@ impl EventId {
     /// A deterministic id: the ULID whose time part is `ts_ms` and whose
     /// random part is a stable hash of `key`. Two writers that derive an id
     /// from the same facts get the same id, so the log stores the event once.
+    /// The time part, in milliseconds since the epoch.
+    pub fn timestamp_ms(&self) -> u64 {
+        self.0.timestamp_ms()
+    }
+
     pub fn derived(ts_ms: u64, key: &str) -> Self {
         // FNV-1a, twice with different offsets: stable across builds and
         // platforms, unlike `std`'s hasher.
