@@ -156,6 +156,43 @@ pub(super) fn paint(
     out.push_str("\x1b[0m");
 }
 
+/// The title row of a pane that is no session's: the Brief (`senate ·
+/// Brief`) or the Inbox. Marked and bold like a focused tile's header, and
+/// `right` dim at the right edge.
+pub(super) fn paint_pane(
+    frame: &mut Frame,
+    position: (u16, u16),
+    cols: u16,
+    title: &str,
+    right: &str,
+    focused: bool,
+    widths: Widths,
+) {
+    let total = usize::from(cols);
+    let right_cols = widths.of(right);
+    let right = if right_cols + 4 < total { right } else { "" };
+    let left_cols = total - if right.is_empty() { 0 } else { right_cols + 1 };
+    let out = frame.region(position.0, position.1);
+    out.push_str("\x1b[0m");
+    erase(out, cols);
+    out.push_str(if focused { "\x1b[1;36m" } else { DIM });
+    let mark = if focused { "▶ " } else { "  " };
+    let mark_cols = widths.of(mark).min(left_cols);
+    out.push_str(&fit_with(mark, mark_cols, widths));
+    out.push_str(if focused { "\x1b[0;1m" } else { "\x1b[0m" });
+    out.push_str(&fit_with(
+        &truncate_ellipsis(title, left_cols - mark_cols, widths),
+        left_cols - mark_cols,
+        widths,
+    ));
+    if !right.is_empty() {
+        out.push_str(DIM);
+        out.push(' ');
+        out.push_str(right);
+    }
+    out.push_str("\x1b[0m");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

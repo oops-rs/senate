@@ -1,3 +1,4 @@
+use super::brief::Pane;
 use super::*;
 
 impl Viewer {
@@ -28,6 +29,26 @@ impl Viewer {
             return match self.render_mode {
                 RenderMode::Chat => l.pick("Ctrl-] 离开 · t 终端", "Ctrl-] leave · t terminal"),
                 RenderMode::Terminal => l.pick("Ctrl-] 离开 · t 对话", "Ctrl-] leave · t chat"),
+            };
+        }
+        if let Some(pane) = self.pane(cols) {
+            return match (pane, self.sidebar_focused(cols)) {
+                (Pane::Brief(_), true) => l.pick(
+                    "↑↓ 选择 · ⏎ 展开/折叠 · → 会话 · PgUp/PgDn 滚动 · Tab 简报 · ? 帮助",
+                    "↑↓ move · ⏎ toggle group · → sessions · PgUp/PgDn scroll · Tab brief · ? help",
+                ),
+                (Pane::Brief(_), false) => l.pick(
+                    "↑↓ 滚动 · PgUp/PgDn 翻页 · ⏎ 会话 · Tab 侧栏 · ? 帮助",
+                    "↑↓ scroll · PgUp/PgDn page · ⏎ sessions · Tab sidebar · ? help",
+                ),
+                (Pane::Inbox, true) => l.pick(
+                    "↑↓ 选择 · ⏎ 进入收件箱 · a 验收 · Tab 收件箱 · ? 帮助",
+                    "↑↓ move · ⏎ open inbox · a accept · Tab inbox · ? help",
+                ),
+                (Pane::Inbox, false) => l.pick(
+                    "↑↓ 选择 · ⏎ 跳转 · a 验收 · Tab 侧栏 · ? 帮助",
+                    "↑↓ select · ⏎ jump · a accept · Tab sidebar · ? help",
+                ),
             };
         }
         if self.sidebar_focused(cols) {
@@ -104,6 +125,8 @@ impl Viewer {
                 Some(prompt.text(self.locale))
             } else if let Some(note) = &self.notice {
                 Some(note.clone())
+            } else if let Some(flash) = self.gov.flash() {
+                Some(flash)
             } else {
                 self.attach_failure.map(|(id, category)| {
                     self.locale.pick(
@@ -268,7 +291,15 @@ mod tests {
                 assert!(last_char.has_contents() && last_char.dim() && !last_char.inverse());
             };
             check(&viewer, "↑↓ 选择 · ⏎ 展开/折叠", "↑↓ move · ⏎ toggle group");
+            // The committee's header shows its Brief; Enter there goes on
+            // to its session.
             input(&mut viewer, b"\t", COLS);
+            check(
+                &viewer,
+                "↑↓ 滚动 · PgUp/PgDn 翻页 · ⏎ 会话",
+                "↑↓ scroll · PgUp/PgDn page · ⏎ sessions",
+            );
+            input(&mut viewer, b"\r", COLS);
             check(
                 &viewer,
                 "↑↓ 滚动 · e 工具 · i 发消息",
