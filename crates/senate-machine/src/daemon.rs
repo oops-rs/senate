@@ -477,6 +477,58 @@ struct AgyHostObservation {
     at: Instant,
 }
 
+/// The last hook of each session Senate does not serve
+/// ([`Shared::serves_hook`]), so that a `join` from one can register it as
+/// its hook would have. In memory only: nothing about such a session is
+/// recorded until it asks.
+#[derive(Default)]
+struct UnmanagedHooks(VecDeque<UnmanagedHook>);
+
+struct UnmanagedHook {
+    report: HookReport,
+    native: bool,
+}
+
+impl UnmanagedHooks {
+    const LIMIT: usize = 128;
+
+    fn remember(&mut self, report: HookReport, native: bool) {
+        self.forget(&report.session_id);
+        if self.0.len() >= Self::LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back(UnmanagedHook { report, native });
+    }
+
+    fn forget(&mut self, session_id: &str) {
+        self.0.retain(|hook| hook.report.session_id != session_id);
+    }
+
+    /// The hook of the session `selector` names, as [`Shared::resolve`]
+    /// reads one: its ID, else the latest Claude session of that pid.
+    fn take(&mut self, selector: &SessionSelector) -> Option<UnmanagedHook> {
+        let by_id = |hook: &UnmanagedHook| {
+            selector
+                .session_id
+                .as_ref()
+                .is_some_and(|id| &hook.report.session_id == id)
+        };
+        let by_pid = |hook: &UnmanagedHook| {
+            selector.claude_pid.is_some_and(|pid| {
+                hook.report.runtime == Runtime::Claude
+                    && (hook.report.claude_pid == Some(pid)
+                        || hook.report.ancestor_pids.contains(&pid))
+            })
+        };
+        let at = self
+            .0
+            .iter()
+            .rposition(by_id)
+            .or_else(|| self.0.iter().rposition(by_pid))?;
+        self.0.remove(at)
+    }
+}
+
 #[derive(Default)]
 struct HookDrops {
     count: u64,
@@ -607,6 +659,7 @@ pub(crate) struct Shared {
     hosted_approvals: hosted_approvals::Monitor,
     terminal_use: terminal_use::Monitor,
     hook_drops: Mutex<HookDrops>,
+    unmanaged_hooks: Mutex<UnmanagedHooks>,
     codex_transport: crate::delivery::codex::Transport,
     codex_routes: crate::delivery::codex::Routes,
     owned_codex_backends: bool,
@@ -1360,6 +1413,7 @@ impl Shared {
             hosted_approvals: hosted_approvals::Monitor::default(),
             terminal_use: terminal_use::Monitor::default(),
             hook_drops: Mutex::new(HookDrops::default()),
+            unmanaged_hooks: Mutex::default(),
             codex_transport: common.codex.transport.clone(),
             codex_routes: common.codex.routes.clone(),
             owned_codex_backends: common.owned_codex_backends,

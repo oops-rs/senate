@@ -22,7 +22,7 @@ On macOS, the daemon hosts interactive terminals. To check the loaded job, run
 
 ## What it does
 
-- **Sessions and delivery**: Claude Code, Codex and Antigravity CLI (agy) sessions in a worktree join its committee; messages for an agent are pushed into its session, or held for its next hook.
+- **Sessions and delivery**: Claude Code, Codex and Antigravity CLI (agy) sessions that Senate hosts, or that ask to join, sit on a committee; messages for an agent are pushed into its session, or held for its next hook.
 - **MCP tools and hooks** the coding agents call: ask, answer, status, checkpoint, join, duty, and the chair's and Speaker's tools for a session that holds those seats.
 - **Roster**. `senate committee` shows every committee, its chair and live state, its active member count, and the number of pending threads in your inbox. `senate status --all` and `senate session list --all` include inactive entries. Use `senate senator alias <alias> --session <id>` to name an owned session.
 - **Terminal use**. `senate terminal open -- <command>` runs a program in a scratch terminal with the calling shell's own rights (the daemon starts nothing), and `senate terminal screen|type|key|wait|resize|close|list`, or the `terminal` MCP tool, read and drive it. A scratch terminal belongs to the session that opened it and closes with it. No agent types into another session; a committee's chair may read a hosted senator's screen. See the repository README.

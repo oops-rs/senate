@@ -51,6 +51,8 @@ For supervision trees, monotonic log sequencing, presence leases, and parent/chi
 
 Run `senate setup` to configure the machine and its detected runtimes. For harness registration alone, `senate setup install --yes` installs the MCP server and lifecycle hooks.
 
+The hooks are installed for the whole machine, so they run in every `claude`, `codex`, and `agy` session. Senate serves the sessions it hosts (`senate spawn`) and the sessions that ask to join: in any other session the hooks print nothing and record nothing, and the session does not appear in Senate. A session you started yourself joins by calling `join` with a committee; from then on its hooks work like a hosted session's. To register every session whose worktree has `.senate/committee` instead, set `auto_register_unmanaged = true` under `[hooks]` in `senate.toml`.
+
 ### Standard Deliberation Tools
 
 - `ask`: Query a senator or committee chair with structured questions.
@@ -62,7 +64,7 @@ Run `senate setup` to configure the machine and its detected runtimes. For harne
 - `post`: Record intermediate discoveries and status updates to the log.
 - `propose_decision`: Submit a formal proposal for human confirmation.
 - `checkpoint`: Record git commit hashes and branch progress.
-- `join`: Switch or bind the current session to a committee.
+- `join`: Switch or bind the current session to a committee. From a session Senate does not host, it also registers the session.
 - `card`: Replace the bound seat card or the committee card if you chair it.
 - `secretary_work`: Read and claim shared work items across a secretary team.
 - `receipt`: Verify log publication status and how far a message got to each recipient on this machine (`queued`, `injected`, `seen`, `acted`).
@@ -93,7 +95,7 @@ Presiding tools are consolidated: one tool per office, with the operation in `ac
 | `config/hooks.json` | A named hook `senate`: `SessionStart`, `PreInvocation`, and `Stop` run `senate hook … --runtime agy` |
 | `antigravity-cli/settings.json` | `mcp(senate/*)` in `permissions.allow`, so Senate's own tools run without asking |
 
-An `agy` session joins as `[senator::agy-<conversation-id>]` and receives its brief and queued messages at its hooks. A non-hosted idle `agy` session takes messages at its next prompt (`at hooks` in `senate status`); a hosted `agy` session is woken automatically when idle (see [Whether a Message Got Through](workflow.md#whether-a-message-got-through)).
+A hosted or joined `agy` session speaks as `[senator::agy-<conversation-id>]` and receives its brief and queued messages at its hooks. A non-hosted idle `agy` session takes messages at its next prompt (`at hooks` in `senate status`); a hosted `agy` session is woken automatically when idle (see [Whether a Message Got Through](workflow.md#whether-a-message-got-through)).
 
 ```sh
 senate spawn agy --alias triage --prompt 'Triage the failing tests'

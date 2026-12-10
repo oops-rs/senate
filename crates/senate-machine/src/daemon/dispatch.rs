@@ -793,7 +793,17 @@ async fn serve_connection(
                     person_peer
                 };
                 let origin = if signed_app { "app" } else { "person-terminal" };
-                let identity_refusal = if fixture {
+                let join_refusal = match &decoded {
+                    Ok(Request::Join { session, .. } | Request::JoinAs { session, .. }) => {
+                        Box::pin(shared.register_for_join(session_peer, session, fixture))
+                            .await
+                            .err()
+                    }
+                    _ => None,
+                };
+                let identity_refusal = if join_refusal.is_some() {
+                    join_refusal
+                } else if fixture {
                     None
                 } else {
                     decoded.as_mut().ok().and_then(|request| {
@@ -1052,7 +1062,9 @@ async fn serve_connection(
                             .bind_hook_process_claims(session_peer, &mut report)
                             .await
                             .and_then(|()| {
-                                if fixture {
+                                // A session Senate does not serve claims no
+                                // process: its hook is answered with nothing.
+                                if fixture || !shared.primary().serves_hook(&report)? {
                                     Ok(())
                                 } else {
                                     shared.record_hook_owner(session_peer, &report, native)

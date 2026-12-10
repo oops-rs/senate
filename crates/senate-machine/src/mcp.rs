@@ -129,7 +129,7 @@ const ANSWER: &str = "Reply in a committee thread (`thread` = root seq, `body` =
 
 const CATCH_UP: &str = "Read missed committee activity since your last catch-up and advance your read cursor (`limit`: default 50, max 500). Messages to you and decisions appear in full; others are shortened.";
 
-const JOIN: &str = "Temporarily bind this session to a `committee` (and optional persistent `senator` alias, optional one-line `duty` for the seat) when `.senate/committee` or branch binding does not apply. Ends with this session; permanent binding uses `senate join <committee>`.";
+const JOIN: &str = "Bind this session to a `committee` (and optional persistent `senator` alias, optional one-line `duty` for the seat) when `.senate/committee` or branch binding does not apply. A session Senate does not host is unknown to Senate until it calls this: `join` registers it. Ends with this session; permanent binding uses `senate join <committee>`.";
 
 const SEARCH: &str = "Search committee log history by case-insensitive substring words (`query`, optional `limit` default 10/max 50, optional `committee`). Check before asking peers what may already be settled.";
 

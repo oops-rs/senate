@@ -839,7 +839,9 @@ note = "Independent diff review."
 
     #[test]
     fn a_structured_save_changes_only_what_changed() {
-        let (_dir, home) = home(Some(FILE));
+        // `[hooks]` is not a setting here: a save leaves it as written.
+        let hooks = "\n[hooks]\nauto_register_unmanaged = true # every terminal session\n";
+        let (_dir, home) = home(Some(&format!("{FILE}{hooks}")));
         let doc = load_bridge_config(home.clone()).unwrap();
         let mut s = doc.settings.clone().unwrap();
         s.server_url = "https://other.example.com".into();
@@ -872,6 +874,7 @@ note = "Independent diff review."
             "# An external agent on the Speaker's desk.\n[[a2a_secretaries]]\nname = \"orca\"\nurl = \"https://orca.example/\"\nheaders = { authorization = \"env:ORCA_TOKEN\" } # never the token itself\ncommittees = [\"refund-v2\"]\nallowed_committees = [\"ios-*\", \"refund-v2\"]\n"
         ));
         assert!(text.contains("cron = \"0 3 * * *\""));
+        assert!(text.contains(hooks));
         // Defaults nobody changed stay out of the file.
         assert!(!text.contains("resume_on_start"));
         assert!(!text.contains("brief_chars"));

@@ -610,6 +610,8 @@ token = "tok-carol"
         config.locale = self.locale;
         // Tests restart daemons with sessions paused on purpose.
         config.resume_on_start = false;
+        // A laptop's sessions are stood up with bare hooks.
+        config.hooks.auto_register_unmanaged = true;
         if who == "bob" {
             config.agents.claude = path(BOB_CLAUDE);
         }
@@ -1236,7 +1238,8 @@ impl Desk {
         std::fs::write(
             paths.senate_toml(),
             format!(
-                "person = \"{who}\"\nlocale = \"{locale}\"\n{body}\n[codex]\nlisten = \"unix://{}\"\n",
+                "person = \"{who}\"\nlocale = \"{locale}\"\n{body}\n[codex]\nlisten = \"unix://{}\"\n\n\
+                 [hooks]\nauto_register_unmanaged = true\n",
                 home.join("codex.sock").display()
             ),
         )
