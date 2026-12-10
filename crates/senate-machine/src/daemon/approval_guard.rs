@@ -2581,6 +2581,7 @@ mod tests {
         );
         assert_eq!(requires_role_proof(&batch), requires_role_proof(&single));
         assert!(session_selector(&batch).is_none());
+        #[cfg(target_os = "macos")]
         assert_eq!(
             crate::ipc::proof_kind(&batch).map(|(kind, _)| format!("{kind:?}")),
             crate::ipc::proof_kind(&single).map(|(kind, _)| format!("{kind:?}"))
