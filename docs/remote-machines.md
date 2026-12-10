@@ -23,7 +23,7 @@ Obtain the helper's published SHA-256 from the trusted release channel before in
 - The installer stages a root-owned mode-`0440` sudoers rule setting `timestamp_timeout=0` for the installed helper path, validates it with `visudo -cf` before moving it into `/etc/sudoers.d`, and checks the final `visudo -c` output.
 - Never run the user-installed `senate` executable as root. `senate setup doctor` reports the installed hash and store permissions (and compares automatically when built with `SENATE_REMOTE_ADMIN_SHA256`).
 
-For a release, run `deploy/build-remote-admin.sh <artifact-directory>` to produce the helper and `senate-remote-admin.sha256` for that platform. When publishing Rust crates, publish `senate-remote-admin` before `senate-machine` (cargo orders it).
+For a release, run `scripts/deploy/build-remote-admin.sh <artifact-directory>` to produce the helper and `senate-remote-admin.sha256` for that platform. When publishing Rust crates, publish `senate-remote-admin` before `senate-machine` (cargo orders it).
 
 ## Enabling, Pairing, and Using Remote Sessions
 

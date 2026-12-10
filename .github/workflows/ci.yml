@@ -34,7 +34,7 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Check workspace version consistency
-        run: deploy/bump-version.sh --check
+        run: scripts/deploy/bump-version.sh --check
 
   test:
     name: Build & Test (${{ matrix.name }})

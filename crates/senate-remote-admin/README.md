@@ -8,7 +8,7 @@ as the helper.
 Build the release artifact with a matching Senate checkout:
 
 ```sh
-./deploy/build-remote-admin.sh <artifact-directory>
+scripts/deploy/build-remote-admin.sh <artifact-directory>
 ```
 
 Install the verified artifact using the staging procedure in the

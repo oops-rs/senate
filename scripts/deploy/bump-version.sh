@@ -2,9 +2,9 @@
 # Sets the release version everywhere it is written, or checks that every
 # place agrees.
 #
-#   deploy/bump-version.sh 0.14.0     write 0.14.0 in every place, then
+#   scripts/deploy/bump-version.sh 0.14.0     write 0.14.0 in every place, then
 #                                     refresh the lock file
-#   deploy/bump-version.sh --check    say the version; fail if a place differs
+#   scripts/deploy/bump-version.sh --check    say the version; fail if a place differs
 #
 # Options:
 #   --no-lock      do not refresh the lock file
@@ -20,7 +20,7 @@
 # publishes: those are done by hand, on the owner's word.
 set -eu
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "$(dirname "$0")/../.." && pwd)"
 check=0
 lock=1
 new=""
@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
       root="$(cd "$2" && pwd)"
       shift
       ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     -*) echo "bump-version.sh: unknown option $1" >&2; exit 2 ;;
     *)
       [ -z "$new" ] || { echo "bump-version.sh: one version, not \"$new\" and \"$1\"" >&2; exit 2; }
@@ -83,7 +83,7 @@ if [ "$check" = 1 ]; then
   exit 0
 fi
 
-[ -n "$new" ] || { sed -n '2,21p' "$0" >&2; exit 2; }
+[ -n "$new" ] || { sed -n '2,20p' "$0" >&2; exit 2; }
 echo "$new" | grep -q -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
   || die "\"$new\" is not a version like 0.14.0"
 [ "$new" != "$current" ] || die "the version is already $current"

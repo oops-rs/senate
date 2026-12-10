@@ -2,7 +2,7 @@
 //!
 //! The Postgres run needs `SENATE_TEST_DATABASE_URL` (for example
 //! `postgres://senate:senate@127.0.0.1:5432/senate`, from
-//! `deploy/docker-compose.yml`) and skips cleanly without it. Each Postgres
+//! `scripts/deploy/docker-compose.yml`) and skips cleanly without it. Each Postgres
 //! test runs in a fresh schema, dropped afterwards, so tests run in parallel
 //! and assert exact results.
 

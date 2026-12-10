@@ -1,6 +1,6 @@
 # Postgres for senated.
 #
-#   docker compose -f deploy/docker-compose.yml up -d --wait
+#   docker compose -f scripts/deploy/docker-compose.yml up -d --wait
 #   database_url = "postgres://senate:senate@127.0.0.1:5432/senate"
 #
 # Plain Postgres 16 plus the `vector` extension, so a later embedding index

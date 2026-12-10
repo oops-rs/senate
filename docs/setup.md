@@ -194,7 +194,7 @@ Host a central deliberation server for your organization:
    curl -H "Authorization: Bearer dev-alice-token" http://127.0.0.1:7878/v1/me
    ```
 
-For production deployments with persistent storage, point `database_url` to PostgreSQL (`database_url = "postgres://senate:senate@127.0.0.1:5432/senate"`). A turnkey setup is available in [deploy/docker-compose.yml](../deploy/docker-compose.yml).
+For production deployments with persistent storage, point `database_url` to PostgreSQL (`database_url = "postgres://senate:senate@127.0.0.1:5432/senate"`). A turnkey setup is available in [scripts/deploy/docker-compose.yml](../scripts/deploy/docker-compose.yml).
 
 ## Windows (WSL 2)
 

@@ -32,7 +32,7 @@ pub(super) enum ServiceCmd {
     Restart,
     /// Record the daemon and app code pins in the Senate home, as install
     /// does, without touching any service: for a staged home
-    /// (deploy/stage-check.sh).
+    /// (scripts/deploy/stage-check.sh).
     #[command(hide = true)]
     Pin {
         #[arg(long, value_name = "PATH")]

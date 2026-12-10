@@ -1,5 +1,5 @@
 //! The release version is written in three files (docs/release.md). They
-//! agree in this repository, and `deploy/bump-version.sh` moves all of
+//! agree in this repository, and `scripts/deploy/bump-version.sh` moves all of
 //! them together and nothing else.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -19,7 +19,7 @@ fn repo() -> PathBuf {
 
 fn bump(root: &Path, args: &[&str]) -> Output {
     Command::new("sh")
-        .arg(repo().join("deploy/bump-version.sh"))
+        .arg(repo().join("scripts/deploy/bump-version.sh"))
         .arg("--root")
         .arg(root)
         .args(args)

@@ -2,7 +2,7 @@
 
 A release is the Rust crates on crates.io, a `vX.Y.Z` tag, and the macOS app
 built from the same commit. One script does the part that is only editing:
-`deploy/bump-version.sh`. Everything that leaves the machine (push, tag,
+`scripts/deploy/bump-version.sh`. Everything that leaves the machine (push, tag,
 publish) is done by hand, on the owner's word, and the script does none of it.
 
 ## 1. Before
@@ -19,7 +19,7 @@ cargo test --workspace --no-fail-fast -- --test-threads=4
 ## 2. Version
 
 ```sh
-deploy/bump-version.sh 0.14.0
+scripts/deploy/bump-version.sh 0.14.0
 ```
 
 It writes the version in every place that states it and refreshes the lock
@@ -32,7 +32,7 @@ file:
 | `README.md` | the Version column of the crate table |
 | `Cargo.lock` | `cargo update -w` |
 
-`deploy/bump-version.sh --check` says the version and fails when a place
+`scripts/deploy/bump-version.sh --check` says the version and fails when a place
 states another one; the test `release_version` runs it with the workspace
 tests, so a place left behind fails the gate. `--no-lock` leaves the lock
 files alone. A place that is not in the table above is not known to the
@@ -136,7 +136,7 @@ their own terminal, against the signed binaries and Senate.app
 `scripts/release.sh` left in `apps/macos/build/release/`:
 
 ```sh
-deploy/stage-check.sh apps/macos/build/release ~/.senate/bin/senate
+scripts/deploy/stage-check.sh apps/macos/build/release ~/.senate/bin/senate
 ```
 
 It starts the signed daemon as a disposable service with its own home beside

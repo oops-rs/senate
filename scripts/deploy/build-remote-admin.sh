@@ -8,7 +8,7 @@ if [ "$#" -ne 1 ]; then
 fi
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
-repo=$(cd "$(dirname "$0")/.." && pwd)
+repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"
 build=${CARGO_TARGET_DIR:-target}
 cargo build --locked --release --target-dir "$build" -p senate-remote-admin --bin senate-remote-admin
