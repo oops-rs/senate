@@ -296,6 +296,14 @@ mod tests {
                 active: true,
                 hosted: None,
                 readable: true,
+                is_secretary: false,
+                duty: None,
+                a2a_url: None,
+                a2a_status: None,
+                a2a_error: None,
+                a2a_skills: Vec::new(),
+                allowed_committees: Vec::new(),
+                a2a_on_desk: false,
             }],
         }
     }

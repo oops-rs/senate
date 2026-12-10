@@ -654,6 +654,7 @@ fn healthy() -> Live {
             ],
             local_rows: Vec::new(),
             orphans: Vec::new(),
+            a2a_secretaries: Vec::new(),
         }),
         served: Some(Probe {
             url: "http://127.0.0.1:1".into(),
@@ -828,6 +829,7 @@ fn every_live_problem_is_named_with_its_fix() {
         rows: vec![session("claude", true, true)],
         local_rows: Vec::new(),
         orphans: vec![EventId::new()],
+        a2a_secretaries: Vec::new(),
     });
     l.parent = Some(Probe {
         url: "https://team".into(),

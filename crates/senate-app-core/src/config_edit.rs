@@ -771,6 +771,14 @@ committee = "refund-v2"
 command = "gemini"
 args = ["--acp"]
 
+# An external agent on the Speaker's desk.
+[[a2a_secretaries]]
+name = "orca"
+url = "https://orca.example/"
+headers = { authorization = "env:ORCA_TOKEN" } # never the token itself
+committees = ["refund-v2"]
+allowed_committees = ["ios-*", "refund-v2"]
+
 [[schedules]]
 name = "nightly"
 committee = "refund-v2"
@@ -858,6 +866,11 @@ note = "Independent diff review."
         assert!(text.starts_with("# My machine.\n"));
         assert!(text.contains("server_url = \"https://other.example.com\" # the team's"));
         assert!(text.contains("# Seats the daemon runs itself.\n[[acp_senators]]"));
+        // An A2A secretary is not a setting: a structured save leaves its
+        // table, comments and `env:` header exactly as written.
+        assert!(text.contains(
+            "# An external agent on the Speaker's desk.\n[[a2a_secretaries]]\nname = \"orca\"\nurl = \"https://orca.example/\"\nheaders = { authorization = \"env:ORCA_TOKEN\" } # never the token itself\ncommittees = [\"refund-v2\"]\nallowed_committees = [\"ios-*\", \"refund-v2\"]\n"
+        ));
         assert!(text.contains("cron = \"0 3 * * *\""));
         // Defaults nobody changed stay out of the file.
         assert!(!text.contains("resume_on_start"));

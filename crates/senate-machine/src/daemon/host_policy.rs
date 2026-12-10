@@ -20,6 +20,9 @@ pub(super) struct HostAuthority {
     /// The archived committees: refused by name, with how to unarchive.
     archived: Vec<CommitteeId>,
     desk: Option<SenatorName>,
+    /// An external A2A secretary's `allowed_committees` (empty: every
+    /// committee). `None` for every other caller.
+    a2a_allowed: Option<Vec<String>>,
     locale: Locale,
 }
 
@@ -50,6 +53,30 @@ impl HostAuthority {
         committee: &CommitteeId,
         appoint_role: bool,
     ) -> Result<(), IpcError> {
+        if let Some(allowed) = &self.a2a_allowed {
+            let actor = self.actor();
+            if appoint_role {
+                return Err(IpcError::new(
+                    codes::NOT_PRESIDING,
+                    self.locale.pick(
+                        format!("A2A 秘书 {actor} 不能任命主席或办公桌秘书。"),
+                        format!(
+                            "A2A secretary {actor} may not appoint a chair or a desk secretary."
+                        ),
+                    ),
+                ));
+            }
+            if !crate::a2a_secretary::committee_allowed(allowed, committee) {
+                let patterns = allowed.join(", ");
+                return Err(IpcError::new(
+                    codes::NOT_PRESIDING,
+                    self.locale.pick(
+                        format!("A2A 秘书 {actor} 只能在其 allowed_committees（{patterns}）内启动、恢复或停止托管会话；委员会 `{committee}` 不在其中。"),
+                        format!("A2A secretary {actor} may start, restore, or stop a hosted senator only in its allowed_committees ({patterns}); committee `{committee}` is not among them."),
+                    ),
+                ));
+            }
+        }
         if (appoint_role && !self.may_appoint)
             || self
                 .committee_scope
@@ -176,6 +203,31 @@ impl Shared {
                 committee_scope: None,
                 may_appoint: speaker,
                 desk,
+                a2a_allowed: None,
+                committees: me.committees,
+                archived: me.archived,
+                locale: self.locale,
+            });
+        }
+        // An external A2A secretary: no session of its own to resolve. Its
+        // caller's origin was proven as an operator's before this was
+        // dispatched (`approval_guard::request_effect`); here, that it is
+        // declared on this machine and that a person put it on the desk.
+        if crate::a2a_secretary::is_claimed(selector) {
+            let declared = super::a2a_secretaries::authorized(
+                &self.config.a2a_secretaries,
+                me.office.as_ref(),
+                selector,
+                self.locale,
+            )?;
+            return Ok(HostAuthority {
+                caller_session: Some(declared.session_id()),
+                sender: Address::Speaker,
+                acted_by: Some(declared.name.clone()),
+                committee_scope: None,
+                may_appoint: false,
+                desk,
+                a2a_allowed: Some(declared.allowed_committees.clone()),
                 committees: me.committees,
                 archived: me.archived,
                 locale: self.locale,
@@ -202,6 +254,7 @@ impl Shared {
                 committee_scope: None,
                 may_appoint: true,
                 desk,
+                a2a_allowed: None,
                 committees: me.committees,
                 archived: me.archived,
                 locale: self.locale,
@@ -221,6 +274,7 @@ impl Shared {
             committee_scope: Some(committee.clone()),
             may_appoint: false,
             desk,
+            a2a_allowed: None,
             committees: me.committees,
             archived: me.archived,
             locale: self.locale,
@@ -1004,5 +1058,83 @@ impl Shared {
                 ),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn authority(a2a_allowed: Option<&[&str]>, locale: Locale) -> HostAuthority {
+        let a2a = a2a_allowed.is_some();
+        HostAuthority {
+            caller_session: a2a.then(|| "a2a:secretary-orca".to_owned()),
+            sender: Address::Speaker,
+            acted_by: Some("orca".parse().unwrap()),
+            committee_scope: None,
+            // A hosted desk worker may appoint; an A2A secretary never.
+            may_appoint: !a2a,
+            committees: ["ios-bugfix", "ios-release", "infra", "billing"]
+                .map(|c| c.parse().unwrap())
+                .to_vec(),
+            archived: vec!["ios-legacy".parse().unwrap()],
+            desk: Some("alice".parse().unwrap()),
+            a2a_allowed: a2a_allowed.map(|p| p.iter().map(ToString::to_string).collect()),
+            locale,
+        }
+    }
+
+    fn check(auth: &HostAuthority, committee: &str, appoint: bool) -> Result<(), IpcError> {
+        auth.check_target(&committee.parse().unwrap(), appoint)
+    }
+
+    #[test]
+    fn an_a2a_secretary_is_held_to_its_allowed_committees() {
+        let auth = authority(Some(&["ios-*", "infra"]), Locale::En);
+        assert_eq!(check(&auth, "ios-bugfix", false), Ok(()));
+        assert_eq!(check(&auth, "ios-release", false), Ok(()));
+        assert_eq!(check(&auth, "infra", false), Ok(()));
+
+        let refused = check(&auth, "billing", false).unwrap_err();
+        assert_eq!(refused.code, codes::NOT_PRESIDING);
+        assert!(
+            refused
+                .message
+                .contains("allowed_committees (ios-*, infra)")
+                && refused.message.contains("`billing`")
+                && refused.message.contains("senator::orca"),
+            "{refused:?}"
+        );
+        let zh = check(&authority(Some(&["ios-*"]), Locale::Zh), "billing", false).unwrap_err();
+        assert_eq!(zh.code, codes::NOT_PRESIDING);
+        assert!(zh.message.contains("allowed_committees（ios-*）"), "{zh:?}");
+
+        // The allowlist narrows; it never opens what any caller is refused.
+        assert!(
+            check(&auth, "ios-legacy", false)
+                .unwrap_err()
+                .message
+                .contains("archive")
+        );
+        assert!(
+            check(&auth, "ios-unknown", false)
+                .unwrap_err()
+                .message
+                .contains("unknown committee")
+        );
+    }
+
+    #[test]
+    fn an_a2a_secretary_never_appoints_and_an_empty_allowlist_is_unrestricted() {
+        let unrestricted = authority(Some(&[]), Locale::En);
+        assert_eq!(check(&unrestricted, "billing", false), Ok(()));
+        for auth in [&unrestricted, &authority(Some(&["billing"]), Locale::En)] {
+            let refused = check(auth, "billing", true).unwrap_err();
+            assert_eq!(refused.code, codes::NOT_PRESIDING);
+            assert!(refused.message.contains("may not appoint"), "{refused:?}");
+        }
+        // Every other caller is untouched by the allowlist.
+        let desk_worker = authority(None, Locale::En);
+        assert_eq!(check(&desk_worker, "billing", true), Ok(()));
     }
 }

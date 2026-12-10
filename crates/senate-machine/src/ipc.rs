@@ -653,6 +653,102 @@ pub struct SessionsReply {
     /// prune` stops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphans: Vec<EventId>,
+    /// The external A2A secretaries this machine is configured with
+    /// (`[[a2a_secretaries]]`): no terminal, so none is a [`SessionRow`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub a2a_secretaries: Vec<A2aSecretaryRow>,
+}
+
+/// The daemon's connection to an external A2A secretary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2aConnection {
+    /// The first connection has not been made yet.
+    Starting,
+    Connected,
+    /// It was lost, or a retry is under way.
+    Reconnecting,
+    /// The last attempt failed ([`A2aSecretaryRow::error`]); another follows
+    /// after a backoff.
+    Failed,
+}
+
+impl A2aConnection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Connected => "connected",
+            Self::Reconnecting => "reconnecting",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// From the managed seat's health; `None`: nothing was reported yet.
+    pub fn of(status: Option<&senate_core::managed::Status>) -> Self {
+        use senate_core::managed::State;
+        match status {
+            None => Self::Starting,
+            Some(status) => match status.state {
+                State::Online => Self::Connected,
+                State::Error => Self::Failed,
+                State::Reconnecting if status.restarts == 0 && status.last_error.is_none() => {
+                    Self::Starting
+                }
+                State::Reconnecting => Self::Reconnecting,
+            },
+        }
+    }
+}
+
+/// What an external agent's Agent Card says of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct A2aCard {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Its skills, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+}
+
+/// One configured external A2A secretary and the daemon's live view of it.
+/// Never its headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A2aSecretaryRow {
+    /// The senator it sits as.
+    pub name: SenatorName,
+    /// The virtual session id it is named by (`a2a:secretary-<name>`).
+    pub session_id: String,
+    pub url: String,
+    /// The committees it sits on, `office` first.
+    pub committees: Vec<CommitteeId>,
+    /// Where it may start, restore and stop hosted senators; empty: every
+    /// committee.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_committees: Vec<String>,
+    pub connection: A2aConnection,
+    /// Why the last attempt failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// How many times its connection was restarted.
+    #[serde(default)]
+    pub restarts: u64,
+    /// The turns it is working on now.
+    #[serde(default)]
+    pub active_turns: u32,
+    /// When the current connection was made; `None` while not connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<DateTime<Utc>>,
+    /// A person put it on the Speaker's desk: without that it sits and
+    /// answers but may not start, restore or stop anything.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on_desk: bool,
+    /// The configured duty, else the Agent Card's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duty: Option<String>,
+    /// Its Agent Card, once one was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<A2aCard>,
 }
 
 /// Daemon attention order, highest priority first.

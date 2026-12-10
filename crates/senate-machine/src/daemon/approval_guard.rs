@@ -180,6 +180,20 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::RemoveAlias { .. }
         | Request::SetCommitteeSeat { .. } => Operator,
 
+        // An external A2A secretary (`[[a2a_secretaries]]`) has no local
+        // process a session proof could bind, so its virtual session id
+        // carries no authority of its own: the caller must prove the same
+        // operator origin a person's own spawn, restore or stop does. A
+        // hosted session naming it is refused like any agent acting as the
+        // person. What it may then do is the handler's to scope.
+        Request::Spawn { session, .. }
+        | Request::Restore { session, .. }
+        | Request::Stop { session, .. }
+            if crate::a2a_secretary::is_claimed(session) =>
+        {
+            Operator
+        }
+
         // A role holder's act within its role: a chair spawning, restoring
         // or stopping its committee's members; the Speaker's office (its
         // agent or a secretary) working the desk. The session's verified
@@ -659,9 +673,12 @@ pub(crate) fn operator_only(request: &Request) -> bool {
         | Request::Attach { .. } => true,
         Request::Restore { session, .. }
         | Request::Spawn { session, .. }
-        | Request::Stop { session, .. }
-        | Request::SecretaryWork { session, .. }
-        | Request::Docket { session, .. } => session == &SessionSelector::default(),
+        | Request::Stop { session, .. } => {
+            session == &SessionSelector::default() || crate::a2a_secretary::is_claimed(session)
+        }
+        Request::SecretaryWork { session, .. } | Request::Docket { session, .. } => {
+            session == &SessionSelector::default()
+        }
         _ => false,
     }
 }
@@ -1895,6 +1912,89 @@ mod tests {
         .unwrap();
         assert_eq!(request_effect(&request), request_effect(&say));
         assert_eq!(person_only(&say).is_some(), person_only(&request).is_some());
+    }
+
+    #[test]
+    fn an_a2a_secretary_claim_needs_operator_origin_and_covers_only_host_actions() {
+        let orca = crate::a2a_secretary::selector(&"orca".parse().unwrap());
+        let hosted = SessionSelector {
+            session_id: Some("hosted".into()),
+            claude_pid: None,
+        };
+        let host_actions = |session: &SessionSelector| {
+            let spawn = |chair: bool| Request::Spawn {
+                attempt_id: None,
+                session: session.clone(),
+                runtime: Some(ipc::HostedRuntime::Claude),
+                profile: None,
+                committee: "ios-bugfix".parse().unwrap(),
+                chair,
+                secretary: false,
+                alias: None,
+                duty: None,
+                cwd: PathBuf::from("/tmp").into(),
+                prompt: None,
+                model: ipc::HostedModel::default(),
+            };
+            [
+                spawn(false),
+                spawn(true),
+                Request::Restore {
+                    session: session.clone(),
+                    senator: "ios-bugfix::docs".parse().unwrap(),
+                    model: ipc::HostedModel::default(),
+                },
+                Request::Stop {
+                    session: session.clone(),
+                    senator: "ios-bugfix::docs".parse().unwrap(),
+                    cleanup_worktree: true,
+                    force: false,
+                },
+            ]
+        };
+        // The claim is no session proof: its caller proves an operator's
+        // origin, as for the person's own spawn, restore and stop.
+        for request in host_actions(&orca) {
+            assert_eq!(request_effect(&request), RequestEffect::Operator);
+            assert!(operator_only(&request));
+            assert!(person_only(&request).is_some());
+        }
+        // A hosted role holder is still proven by its own process.
+        for request in host_actions(&hosted) {
+            assert_eq!(request_effect(&request), RequestEffect::SessionOrRead);
+            assert!(!operator_only(&request));
+            assert!(requires_role_proof(&request));
+        }
+        // Nothing else is served on the claim: every other request stays a
+        // session's, which no process can prove for a virtual session.
+        for request in [
+            Request::Whoami {
+                session: orca.clone(),
+            },
+            Request::SetChair {
+                session: orca.clone(),
+                committee: None,
+                senator: "x".parse().unwrap(),
+            },
+        ] {
+            assert_eq!(request_effect(&request), RequestEffect::SessionOrRead);
+            assert_eq!(session_selector(&request), Some(&orca));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_process_can_prove_an_a2a_secretary_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+        let orca = crate::a2a_secretary::selector(&"orca".parse().unwrap());
+        let me = Some(std::process::id());
+        for refused in [
+            front.verify_bound_selector(me, &orca),
+            front.verify_selector_owner(me, &orca),
+        ] {
+            assert!(refused.is_err(), "{refused:?}");
+        }
     }
 
     #[test]

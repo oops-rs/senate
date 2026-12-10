@@ -92,6 +92,7 @@ use senate_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use crate::a2a_secretary::A2aSecretary;
 use crate::ipc::{HostedModel, HostedRuntime};
 use crate::session::Runtime;
 
@@ -99,6 +100,10 @@ use crate::session::Runtime;
 pub struct BridgeConfig {
     #[serde(flatten)]
     pub managed: crate::managed::Config,
+    /// `[[a2a_secretaries]]`: external A2A agents that work the Speaker's
+    /// desk ([`crate::a2a_secretary`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub a2a_secretaries: Vec<A2aSecretary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<WorktreesConfig>,
     #[serde(default, skip_serializing_if = "ConferenceConfig::is_empty")]
@@ -1035,6 +1040,7 @@ impl BridgeConfig {
             desk: DeskConfig::default(),
             security: SecurityConfig::default(),
             managed: Default::default(),
+            a2a_secretaries: Vec::new(),
             triggers: Default::default(),
             profiles: BTreeMap::new(),
             uplink: None,
@@ -1110,6 +1116,13 @@ impl BridgeConfig {
         config
             .managed
             .validate_machine(&config.person)
+            .and_then(|()| {
+                crate::a2a_secretary::validate(
+                    &config.a2a_secretaries,
+                    &config.person,
+                    config.managed.seats().map(|seat| &seat.name),
+                )
+            })
             .map_err(|message| ConfigError::Invalid {
                 path: path.to_owned(),
                 message,

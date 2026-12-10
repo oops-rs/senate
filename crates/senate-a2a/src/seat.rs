@@ -219,6 +219,32 @@ enum Agent {
     Text(Arc<dyn TextAgent>),
 }
 
+/// How many turns a seat is working on now: a host's view of whether the
+/// agent is busy, without reading the log.
+#[derive(Debug, Clone, Default)]
+pub struct Activity(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Activity {
+    pub fn turns(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn enter(&self) -> ActiveTurn {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ActiveTurn(self.clone())
+    }
+}
+
+struct ActiveTurn(Activity);
+
+impl Drop for ActiveTurn {
+    fn drop(&mut self) {
+        (self.0)
+            .0
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
     Connecting,
@@ -236,6 +262,7 @@ struct Inner {
     people: People,
     triaged: bool,
     threads: Threads,
+    activity: Activity,
     workers: Mutex<BTreeMap<ThreadKey, Worker>>,
     turns: Semaphore,
     tasks: Mutex<JoinSet<()>>,
@@ -248,6 +275,7 @@ pub struct A2aSenator {
     connection: Option<tokio::sync::watch::Sender<Connection>>,
     config: SeatConfig,
     threads: Threads,
+    activity: Activity,
 }
 
 impl A2aSenator {
@@ -258,6 +286,7 @@ impl A2aSenator {
             connection: None,
             config,
             threads: Threads::default(),
+            activity: Activity::default(),
         }
     }
 
@@ -271,6 +300,7 @@ impl A2aSenator {
             agent: Agent::Text(agent),
             config,
             threads: Threads::default(),
+            activity: Activity::default(),
             connection: None,
         }
     }
@@ -287,6 +317,11 @@ impl A2aSenator {
     /// The thread ↔ A2A mapping, live while the senator runs.
     pub fn threads(&self) -> Threads {
         self.threads.clone()
+    }
+
+    /// The turns in flight, live while the senator runs.
+    pub fn activity(&self) -> Activity {
+        self.activity.clone()
     }
 
     /// The duty the seat posts: the configured one, else the card's.
@@ -329,6 +364,7 @@ impl A2aSenator {
             connection: self.connection,
             config: self.config,
             threads: self.threads,
+            activity: self.activity,
             workers: Mutex::new(BTreeMap::new()),
             tasks: Mutex::new(JoinSet::new()),
         });
@@ -574,6 +610,7 @@ impl Inner {
         if thread.closed || cancel.is_cancelled() {
             return;
         }
+        let _active = self.activity.enter();
         let attribution = Attribution {
             committee: key.committee.clone(),
             root_seq: key.root,

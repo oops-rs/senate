@@ -401,6 +401,11 @@ stdin.")]
         /// Exact session supplied by the owning Senate ACP client.
         #[arg(long, hide = true)]
         acp_session: Option<String>,
+        /// Serve an external A2A secretary declared in `[[a2a_secretaries]]`:
+        /// its `spawn` tool acts as that secretary, from an operator's own
+        /// terminal only, and no other tool is served.
+        #[arg(long, conflicts_with_all = ["runtime", "agy", "acp_session"])]
+        a2a_secretary: Option<SenatorName>,
     },
     /// Run a coding session's hook.
     ///
@@ -930,7 +935,8 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             runtime: flag,
             agy,
             acp_session,
-        } => run_mcp(flag, agy, acp_session),
+            a2a_secretary,
+        } => run_mcp(flag, agy, acp_session, a2a_secretary),
         Cmd::Status {
             scope,
             full_ids,

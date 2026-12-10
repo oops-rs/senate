@@ -19,6 +19,43 @@ use tokio::sync::watch;
 pub enum Entry {
     A2a(A2a),
     Acp(Acp),
+    /// An external A2A secretary (`[[a2a_secretaries]]`), seated on `office`
+    /// and whatever else it declares.
+    Secretary(Box<Secretary>),
+}
+
+/// A declared A2A secretary as the supervisor runs it.
+#[derive(Clone)]
+pub struct Secretary {
+    seat: Seat,
+    decl: crate::a2a_secretary::A2aSecretary,
+    live: crate::a2a_secretary::Live,
+}
+
+impl Entry {
+    /// `decl` as a supervised seat; what it learns while connected goes to
+    /// `live`.
+    pub fn secretary(
+        decl: crate::a2a_secretary::A2aSecretary,
+        live: crate::a2a_secretary::Live,
+    ) -> Self {
+        let committee = decl
+            .committees()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| unreachable!("office is always a secretary's committee"));
+        Self::Secretary(Box::new(Secretary {
+            seat: Seat {
+                name: decl.name.clone(),
+                committee,
+                duty: decl.duty.clone(),
+                enabled: true,
+                reconnect_backoff_secs: 2,
+            },
+            decl,
+            live,
+        }))
+    }
 }
 
 impl Config {
@@ -106,6 +143,7 @@ impl Entry {
         match self {
             Self::A2a(a) => &a.seat,
             Self::Acp(a) => &a.seat,
+            Self::Secretary(s) => &s.seat,
         }
     }
 
@@ -147,7 +185,7 @@ impl Entry {
             name: seat.name.clone(),
             committee: seat.committee.clone(),
             protocol: match self {
-                Self::A2a(_) => Protocol::A2a,
+                Self::A2a(_) | Self::Secretary(_) => Protocol::A2a,
                 Self::Acp(_) => Protocol::Acp,
             },
             state: State::Reconnecting,
@@ -228,34 +266,34 @@ impl Entry {
                     result = decl.connect(target.clone()) => result?,
                     () = stop.cancelled() => return Ok(()),
                 };
-                let probe = || async {
-                    tokio::time::timeout(Duration::from_secs(10), client.check_liveness(&target))
-                        .await
-                        .context("A2A health check timed out")?
-                        .map_err(|_| anyhow!("A2A endpoint is unreachable"))
+                let driver = A2aSenator::new(api, client.clone(), config);
+                seat_remote(driver, client, target, report, stop).await
+            }
+            Self::Secretary(secretary) => {
+                let Secretary { decl, live, .. } = &**secretary;
+                config.committees = decl.committees();
+                let target = decl.target()?;
+                // Read at each attempt: a secret set after a failure is picked up.
+                let credentials = Credentials {
+                    origin: reqwest::Url::parse(&decl.url)?,
+                    headers: decl.static_headers()?,
                 };
-                if matches!(target, Target::Endpoint { .. }) {
-                    tokio::select! { result = probe() => result?, () = stop.cancelled() => return Ok(()) }
-                }
-                let seat_stop = stop.child_token();
-                let driver =
-                    A2aSenator::new(api, client.clone(), config).observe_connection(report);
-                let seat = driver.run(seat_stop.clone());
-                tokio::pin!(seat);
-                let check = async {
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        probe().await?;
+                let client = tokio::select! {
+                    result = A2aClient::connect(target.clone(), Arc::new(credentials)) => {
+                        result.map_err(|_| anyhow!("A2A agent discovery failed"))?
                     }
+                    () = stop.cancelled() => return Ok(()),
                 };
-                tokio::select! {
-                    result = &mut seat => result.map_err(|_| anyhow!("Senate refused or could not establish the A2A seat")),
-                    result = check => {
-                        seat_stop.cancel();
-                        let _ = seat.await;
-                        result
-                    }
-                }
+                let driver = A2aSenator::new(api, client.clone(), config);
+                let card = client.card().map(|card| crate::ipc::A2aCard {
+                    name: card.name.clone(),
+                    description: card.description.clone(),
+                    skills: card.skills.iter().map(|skill| skill.name.clone()).collect(),
+                });
+                live.connected(&decl.name, card, driver.activity());
+                let result = seat_remote(driver, client, target, report, stop).await;
+                live.disconnected(&decl.name);
+                result
             }
             Self::Acp(decl) => {
                 let (mut driver, session) = acp::Driver::spawn(decl, data_dir, bridge)
@@ -279,5 +317,131 @@ impl Entry {
                 result
             }
         }
+    }
+}
+
+/// Sit `driver` until `stop`, an agent that stopped answering its health
+/// check, or a seat Senate ended.
+async fn seat_remote(
+    driver: A2aSenator,
+    client: A2aClient,
+    target: Target,
+    report: watch::Sender<Connection>,
+    stop: CancellationToken,
+) -> anyhow::Result<()> {
+    let probe = || async {
+        tokio::time::timeout(Duration::from_secs(10), client.check_liveness(&target))
+            .await
+            .context("A2A health check timed out")?
+            .map_err(|_| anyhow!("A2A endpoint is unreachable"))
+    };
+    if matches!(target, Target::Endpoint { .. }) {
+        tokio::select! { result = probe() => result?, () = stop.cancelled() => return Ok(()) }
+    }
+    let seat_stop = stop.child_token();
+    let seat = driver.observe_connection(report).run(seat_stop.clone());
+    tokio::pin!(seat);
+    let check = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            probe().await?;
+        }
+    };
+    tokio::select! {
+        result = &mut seat => result.map_err(|_| anyhow!("Senate refused or could not establish the A2A seat")),
+        result = check => {
+            seat_stop.cancel();
+            let _ = seat.await;
+            result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::A2aConnection;
+
+    fn secretary(extra: &str) -> crate::a2a_secretary::A2aSecretary {
+        // Port 1 on loopback: refused at once, like an agent that is down.
+        toml::from_str(&format!(
+            "name = 'orca'\nurl = 'http://127.0.0.1:1/'\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    async fn failure(decl: crate::a2a_secretary::A2aSecretary) -> senate_core::managed::Status {
+        let live = crate::a2a_secretary::Live::default();
+        let health = Health::default();
+        let api = ApiClient::new("http://127.0.0.1:1", "tok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let shutdown = CancellationToken::new();
+        let entry = Entry::secretary(decl.clone(), live.clone());
+        let task = {
+            let (health, shutdown, dir) = (health.clone(), shutdown.clone(), dir.path().to_owned());
+            tokio::spawn(async move { entry.supervise(api, health, &dir, shutdown).await })
+        };
+        let failed = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(status) = health
+                    .snapshot()
+                    .into_iter()
+                    .find(|status| status.state == State::Error)
+                {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an unreachable agent is reported, not waited on");
+        // It never connected: nothing is working and no card was read.
+        assert_eq!(live.connection(&decl.name), None);
+        assert_eq!(live.card(&decl.name), None);
+        // The supervisor is still running (backing off), and stops when told.
+        assert!(!task.is_finished());
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("shutdown ends the supervisor during its backoff")
+            .unwrap();
+        failed
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_secretary_is_failed_and_retried_never_fatal() {
+        let status = failure(secretary("")).await;
+        assert_eq!(status.name.to_string(), "orca");
+        assert_eq!(status.committee.as_str(), crate::a2a_secretary::OFFICE);
+        assert_eq!(status.protocol, Protocol::A2a);
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("A2A agent discovery failed")
+        );
+        assert_eq!(A2aConnection::of(Some(&status)), A2aConnection::Failed);
+        // Before anything is reported, and on the first attempt, it is starting.
+        assert_eq!(A2aConnection::of(None), A2aConnection::Starting);
+        let mut retrying = status;
+        retrying.state = State::Reconnecting;
+        assert_eq!(
+            A2aConnection::of(Some(&retrying)),
+            A2aConnection::Reconnecting
+        );
+        retrying.state = State::Online;
+        assert_eq!(A2aConnection::of(Some(&retrying)), A2aConnection::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_missing_header_secret_fails_the_attempt_by_variable_name() {
+        let status = failure(secretary(
+            "headers = { authorization = 'env:SENATE_TEST_A2A_SECRETARY_UNSET' }",
+        ))
+        .await;
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some(
+                "header authorization: environment variable SENATE_TEST_A2A_SECRETARY_UNSET is not set"
+            )
+        );
     }
 }
