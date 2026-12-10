@@ -126,6 +126,13 @@ impl Scheme {
             Self::Light => b"\x1b[?997;2n",
         }
     }
+
+    pub(super) fn colorfgbg(self) -> &'static str {
+        match self {
+            Self::Dark => "15;0",
+            Self::Light => "0;15",
+        }
+    }
 }
 
 /// What the person's terminal last said about its colours: the answers to

@@ -1227,7 +1227,7 @@ pub async fn run(
     let (mut child, mut pty_read, pty_write, pid_raw) = {
         let (pty, pts) = pty_process::open()?;
         pty.resize(Size::new(rows, cols))?;
-        let child = runtime_command(runtime, cwd, session, id, &dir, codex_override)?
+        let child = runtime_command(runtime, cwd, session, id, &dir, codex_override, scheme)?
             .spawn(pts)
             .context("start coding TUI on its PTY")?;
         let pid_raw = child.id().context("the coding TUI has no process ID")?;
@@ -1259,6 +1259,7 @@ pub async fn run(
             id,
             &dir,
             codex_override,
+            scheme,
         )?;
         let job_name = crate::win_scope::host_job_name(paths.home(), &id.to_string());
         let (pty_read, pty_write, child) = conpty::spawn(&cmd, rows, cols, Some(&job_name))
@@ -1762,6 +1763,7 @@ impl HostCommand for conpty::Command {
 
 const CODEX_WS_TOKEN_ENV: &str = "SENATE_CODEX_WS_TOKEN";
 
+#[allow(clippy::too_many_arguments)]
 fn configure_runtime_command<C: HostCommand>(
     cmd: C,
     runtime: HostedRuntime,
@@ -1770,6 +1772,7 @@ fn configure_runtime_command<C: HostCommand>(
     id: &EventId,
     dir: &Path,
     codex_override: Option<(&str, &str)>,
+    scheme: Scheme,
 ) -> anyhow::Result<C> {
     let command = match runtime {
         HostedRuntime::Codex => {
@@ -1899,6 +1902,10 @@ fn configure_runtime_command<C: HostCommand>(
         // unchanged, so advertise 24-bit colour: without it the TUIs fall
         // back to the 256-colour palette and their themes look wrong.
         .env("COLORTERM", "truecolor")
+        // Advertise dark/light background via COLORFGBG too: syntax highlighters
+        // inside hosted TUIs (such as agy) often read it once at startup and
+        // fall back to a light palette on a dark terminal when it is absent.
+        .env("COLORFGBG", scheme.colorfgbg())
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -1938,6 +1945,7 @@ fn runtime_command(
     id: &EventId,
     dir: &Path,
     codex_override: Option<(&str, &str)>,
+    scheme: Scheme,
 ) -> anyhow::Result<pty_process::Command> {
     let command = configure_runtime_command(
         pty_process::Command::new(session.program),
@@ -1947,6 +1955,7 @@ fn runtime_command(
         id,
         dir,
         codex_override,
+        scheme,
     )?;
     Ok(command.kill_on_drop(true))
 }
@@ -3721,8 +3730,13 @@ mod relay_tests {
             &id,
             temp.path(),
             None,
+            Scheme::Dark,
         )
         .unwrap();
+        assert_eq!(
+            unix_cmd.envs.get("COLORFGBG").and_then(Option::as_deref),
+            Some("15;0")
+        );
         assert_eq!(
             unix_cmd.args,
             vec![
@@ -3748,8 +3762,13 @@ mod relay_tests {
             &id,
             temp.path(),
             Some(("ws://127.0.0.1:45700", "ws-secret")),
+            Scheme::Light,
         )
         .unwrap();
+        assert_eq!(
+            win_cmd.envs.get("COLORFGBG").and_then(Option::as_deref),
+            Some("0;15")
+        );
         assert_eq!(
             win_cmd.args,
             vec![
@@ -3804,6 +3823,7 @@ mod relay_tests {
             &EventId::new(),
             temp.path(),
             None,
+            Scheme::Dark,
         )
         .unwrap();
         let cd_pos = cmd.args.iter().position(|a| a == "--cd").unwrap();
