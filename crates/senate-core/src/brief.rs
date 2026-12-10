@@ -350,17 +350,30 @@ impl BriefBuilder {
                         .map(str::trim)
                         .filter(|notes| !notes.is_empty());
                     match notes {
-                        Some(notes) => self.decision_notes.insert(
-                            agent.clone(),
-                            BriefDecisionNotes {
-                                seq: event.seq,
-                                ts: event.ts,
-                                agent: agent.clone(),
-                                notes: notes.to_owned(),
-                            },
-                        ),
-                        None => self.decision_notes.remove(agent),
-                    };
+                        // The same text again (a commit-triggered
+                        // checkpoint repeating it) keeps the seq and time
+                        // it was written at: notes are dated by when they
+                        // last changed, not by the latest checkpoint.
+                        Some(notes)
+                            if self
+                                .decision_notes
+                                .get(agent)
+                                .is_some_and(|n| n.notes == notes) => {}
+                        Some(notes) => {
+                            self.decision_notes.insert(
+                                agent.clone(),
+                                BriefDecisionNotes {
+                                    seq: event.seq,
+                                    ts: event.ts,
+                                    agent: agent.clone(),
+                                    notes: notes.to_owned(),
+                                },
+                            );
+                        }
+                        None => {
+                            self.decision_notes.remove(agent);
+                        }
+                    }
                     self.checkpoints.insert(
                         agent.clone(),
                         BriefCheckpoint {
@@ -1405,6 +1418,35 @@ mod tests {
         let mut payload = checkpoint_payload();
         payload.files.decisions = Some(decisions.into());
         ev(Kind::Checkpoint, agent, body).with_meta(meta::CHECKPOINT, payload.value())
+    }
+
+    /// A later checkpoint repeating the same DECISIONS text (a commit
+    /// checkpoint) does not re-date it: an 11-hour-old note is never shown
+    /// as written minutes ago. Changed text is dated anew.
+    #[test]
+    fn unchanged_decision_notes_keep_the_time_they_were_written() {
+        let now = Utc::now();
+        let cp = |decisions: &str| {
+            let mut payload = checkpoint_payload();
+            payload.files.decisions = Some(decisions.to_owned());
+            ev(Kind::Checkpoint, "senator::main", "progress")
+                .with_meta(meta::CHECKPOINT, payload.value())
+        };
+        let mut log = Log(Vec::new());
+        let written_at = now - Duration::hours(11);
+        let written = log.push_at(cp("- ship behind a flag"), written_at);
+        let repeat = log.push_at(cp("- ship behind a flag\n"), now - Duration::minutes(8));
+
+        let brief = Brief::from_events(c(), &log.0);
+        assert_eq!(brief.decision_notes.len(), 1);
+        assert_eq!(brief.decision_notes[0].seq, written);
+        assert_eq!(brief.decision_notes[0].ts, written_at);
+        // The checkpoint itself is still the latest one.
+        assert_eq!(brief.checkpoints[0].seq, repeat);
+
+        let changed = log.push_at(cp("- ship without the flag"), now);
+        let brief = Brief::from_events(c(), &log.0);
+        assert_eq!(brief.decision_notes[0].seq, changed);
     }
 
     #[test]

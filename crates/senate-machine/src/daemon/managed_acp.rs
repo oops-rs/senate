@@ -362,6 +362,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::DeskRespond { .. }
         | Request::OpenCommittee { .. }
         | Request::ChairDocket { .. }
+        | Request::ChairLedger { .. }
         | Request::ChairRoute { .. }
         | Request::ChairCover { .. }
         | Request::ChairEscalate { .. } => Some(desk_denied()),
@@ -946,6 +947,12 @@ mod tests {
             (
                 "ChairDocket",
                 Request::ChairDocket {
+                    session: selector.clone(),
+                },
+            ),
+            (
+                "ChairLedger",
+                Request::ChairLedger {
                     session: selector.clone(),
                 },
             ),

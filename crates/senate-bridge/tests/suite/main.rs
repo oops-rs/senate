@@ -27,6 +27,7 @@ mod common;
 
 mod approvals;
 mod chair_handover;
+mod chair_ledger;
 mod checkpoint;
 mod cli;
 mod codex;

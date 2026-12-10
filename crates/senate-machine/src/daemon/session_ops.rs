@@ -1082,8 +1082,36 @@ impl Shared {
         } else {
             HOOK_BACKLOG_RESERVE
         };
-        let room = self.config.brief_chars.min(budget.saturating_sub(reserve));
+        let mut room = self.config.brief_chars.min(budget.saturating_sub(reserve));
+        // A chair's start, with `[chair] ledger_chars` set: the ledger takes
+        // the place of the agents' DECISIONS excerpts, inside the brief's
+        // own budget. Off (0), nothing of it runs.
+        let ledger = match event {
+            HookEvent::SessionStart => {
+                let cap = self.config.chair.ledger_chars.min(room.saturating_sub(2));
+                self.hook_ledger(session, &committee, chair, brief, cap)
+                    .await
+            }
+            _ => None,
+        };
+        let ledger = ledger.filter(|text| format::char_len(text) + 2 <= room);
+        let chair_brief;
+        let brief = match (&ledger, brief) {
+            (Some(text), Some(b)) => {
+                room = room.saturating_sub(format::char_len(text) + 2);
+                chair_brief = Brief {
+                    decision_notes: Vec::new(),
+                    ..b.clone()
+                };
+                Some(&chair_brief)
+            }
+            (_, brief) => brief,
+        };
         if let Some(text) = brief.and_then(|b| brief_context(b, room, self.locale)) {
+            budget = budget.saturating_sub(format::char_len(&text) + 2);
+            parts.push(text);
+        }
+        if let Some(text) = ledger {
             budget = budget.saturating_sub(format::char_len(&text) + 2);
             parts.push(text);
         }
@@ -1096,11 +1124,12 @@ impl Shared {
                 .filter(|i| &i.agent == agent && i.redelivered)
                 .map(QueueItem::key)
                 .collect();
-            let events: Vec<Event> = items
+            let mut events: Vec<Event> = items
                 .into_iter()
                 .filter(|i| &i.agent == agent)
                 .map(|i| self.annotate(agent, i.event))
                 .collect();
+            self.with_ledger_hint(agent, &mut events).await;
             // Sized with the note when anything offered was re-sent, so the
             // batch still fits once it is said.
             let fit = format::render_push_noting(

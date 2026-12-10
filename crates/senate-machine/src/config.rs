@@ -12,6 +12,10 @@
 //! committees = ["refund-v2"]
 //! # Optional: characters of the committee brief a session start injects.
 //! brief_chars = 6000
+//! # Optional: characters of the chair ledger (workers, unmerged branches,
+//! # owed threads) a chair's session start carries; 0 (default) is off.
+//! # [chair]
+//! # ledger_chars = 1200
 //! # Optional: also bind a session to the committee a branch is named for,
 //! # `<prefix>/<committee>/<person>`. Off by default; `branch_prefix` alone
 //! # does not turn it on. When on, it is read before `.senate/committee`.
@@ -108,6 +112,9 @@ pub struct BridgeConfig {
     pub worktrees: Option<WorktreesConfig>,
     #[serde(default, skip_serializing_if = "ConferenceConfig::is_empty")]
     pub conference: ConferenceConfig,
+    /// `[chair]`: what a committee's chair is shown of its own ledger.
+    #[serde(default, skip_serializing_if = "ChairConfig::is_empty")]
+    pub chair: ChairConfig,
     #[serde(flatten)]
     pub triggers: senate_core::trigger::Config,
     /// Base URL of the Senate server, e.g. `https://senate.example.com`.
@@ -216,6 +223,23 @@ pub struct ConferenceConfig {
 impl ConferenceConfig {
     fn is_empty(&self) -> bool {
         self.profile.is_none()
+    }
+}
+
+/// `[chair]` in `senate.toml`: the chair ledger ([`crate::chair_ledger`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChairConfig {
+    /// Most characters of the chair ledger a chair's session start carries
+    /// (in place of the brief's checkpoint excerpts), and whether a worker's
+    /// answer to the chair carries a one-line ledger hint. 0 (the default)
+    /// turns both off: no ledger is folded and no git is run for them.
+    #[serde(default)]
+    pub ledger_chars: usize,
+}
+
+impl ChairConfig {
+    fn is_empty(&self) -> bool {
+        self.ledger_chars == 0
     }
 }
 
@@ -573,6 +597,7 @@ impl fmt::Debug for BridgeConfig {
             .field("locale", &self.locale)
             .field("committees", &self.committees)
             .field("brief_chars", &self.brief_chars)
+            .field("chair", &self.chair)
             .field("committee_from_branch", &self.committee_from_branch)
             .field("free_after_days", &self.free_after_days)
             .field("hosted_session_limit", &self.hosted_session_limit)
@@ -1060,6 +1085,7 @@ impl BridgeConfig {
             hosted_session_limit: None,
             worktrees: None,
             conference: ConferenceConfig::default(),
+            chair: ChairConfig::default(),
             pause_on_shutdown: false,
             resume_on_start: true,
             resume_keep_permission_skips: false,
@@ -1494,6 +1520,17 @@ note = "Use for diagnosis."
         )
         .unwrap();
         assert_eq!(c.brief_chars, 0);
+        // The chair ledger is off unless `[chair] ledger_chars` says.
+        assert_eq!(c.chair.ledger_chars, 0);
+        let c: BridgeConfig = toml::from_str(
+            "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n[chair]\nledger_chars = 1200\n",
+        )
+        .unwrap();
+        assert_eq!(c.chair.ledger_chars, 1_200);
+        // Off, it is not written back.
+        let text =
+            toml::to_string(&BridgeConfig::new("http://x", "t", "a".parse().unwrap())).unwrap();
+        assert!(!text.contains("[chair]"), "{text}");
     }
 
     #[test]

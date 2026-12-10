@@ -1074,6 +1074,7 @@ impl Shared {
         event.meta.remove(format::COVERING_META);
         event.meta.remove(format::SPEAKER_META);
         event.meta.remove(format::CHAIR_META);
+        event.meta.remove(format::LEDGER_HINT_META);
         // The daemon's own mark on a question queued for a secretary to
         // cover stands; on anything addressed to the agent itself it is
         // not ours.

@@ -443,6 +443,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::Hold { .. }
         | Request::Refer { .. }
         | Request::ChairDocket { .. }
+        | Request::ChairLedger { .. }
         | Request::ChairRoute { .. }
         | Request::ChairCover { .. }
         | Request::SecretaryCover { .. }
@@ -719,6 +720,7 @@ pub(super) fn requires_role_proof(request: &Request) -> bool {
             | Request::SetChair { .. }
             | Request::Joint(ipc::JointRequest::Propose { .. })
             | Request::ChairDocket { .. }
+            | Request::ChairLedger { .. }
             | Request::ChairRoute { .. }
             | Request::ChairCover { .. }
             | Request::ChairEscalate { .. }

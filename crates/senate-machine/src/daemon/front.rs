@@ -1222,6 +1222,7 @@ macro_rules! request_selector {
             | Request::Secretaries { session, .. }
             | Request::SecretaryWork { session, .. }
             | Request::ChairDocket { session, .. }
+            | Request::ChairLedger { session, .. }
             | Request::ChairRoute { session, .. }
             | Request::ChairCover { session, .. }
             | Request::SecretaryCover { session, .. }
