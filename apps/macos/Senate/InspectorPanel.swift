@@ -2,27 +2,33 @@ import AppKit
 import SwiftUI
 import SenateCore
 
-/// The window's inspector, at its right as Xcode's is: two tabs. *Context*
-/// follows what the centre shows (a session, a committee, a thread, the
-/// secretary): the committee's threads, its members and their roles, where
-/// the session works. *Needs You* is everything waiting on the person,
-/// wherever they are: permission prompts and approvals answered right here,
+/// The window's inspector, at its right as Xcode's is: up to three icon tabs,
+/// declared by what the centre shows (`InspectorLayout`). The first (ⓘ) is
+/// the subject itself: a session's facts and controls, a thread's, a
+/// committee's or a conference's. *Committee* is the session's or thread's
+/// committee: its threads, members and roles. *Needs You* is what waits on
+/// the person there: permission prompts and approvals answered right here,
 /// then escalations and threads put to them, each opening where it is
-/// answered.
+/// answered. A page with nothing to inspect (Profile, Scenes) has no tabs,
+/// and the inspector folds away while it shows.
 struct InspectorPanel: View {
     @Bindable var store: CoreStore
 
     var body: some View {
+        let subject = InspectorSubject.of(store)
+        let layout = InspectorLayout.of(place: store.place, subject: subject)
         Group {
-            switch store.inspectorTab {
+            switch layout.tab(chosen: store.inspectorTabs) {
             case .context:
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        InspectorContext(store: store)
+                InspectorScroll {
+                    InspectorContext(store: store, subject: subject)
+                }
+            case .committee:
+                InspectorScroll {
+                    if let committee = subject.committee {
+                        CommitteeFacts(store: store, committee: committee)
+                        CommitteeContext(store: store, committee: committee, currentThread: subject.thread)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             case .needsYou:
                 // A list of its own, so a two-finger swipe decides a row.
@@ -30,53 +36,162 @@ struct InspectorPanel: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            InspectorTabBar(tab: $store.inspectorTab, waiting: store.state.online ? store.waitingCount : 0)
+            if !layout.tabs.isEmpty {
+                InspectorTabBar(
+                    tab: $store.inspectorTab,
+                    tabs: layout.tabs,
+                    family: layout.family,
+                    waiting: store.state.online ? store.waitingCount : 0
+                )
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("inspector.title"))
     }
 }
 
+/// An inspector tab's scrolling column, inset as Xcode's.
+private struct InspectorScroll<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                content
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// One of the inspector's tabs. `context` is the subject's own (its raw
+/// value is the one remembered before the tabs became per subject).
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case context, needsYou
+    case context, committee, needsYou
 
     var id: String { rawValue }
 
+    /// Its name where no subject says more (the Secretary's receipts).
     var title: String {
         switch self {
         case .context: L("inspector.tab_context")
+        case .committee: L("inspector.tab_committee")
         case .needsYou: L("inspector.tab_needs")
         }
+    }
+
+    /// Its name over a family of subjects: ⓘ is *Session*, *Thread*, ...
+    func title(in family: InspectorFamily?) -> String {
+        guard self == .context, let family else { return title }
+        return switch family {
+        case .session: L("inspector.tab_session")
+        case .thread: L("inspector.tab_thread")
+        case .committee: L("inspector.tab_committee")
+        case .conference: L("inspector.tab_conference")
+        case .history: L("inspector.tab_history")
+        case .global: title
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .context: "info.circle"
+        case .committee: "building.columns"
+        case .needsYou: "hand.raised"
+        }
+    }
+}
+
+/// Subjects whose inspector reads alike: the tab picked on one is the tab
+/// the next opens on (Session A to Session B stays on *Committee*).
+enum InspectorFamily: String, CaseIterable {
+    case session, thread, committee, conference, history
+    /// A global page (the Inbox, Approvals): only *Needs You*.
+    case global
+}
+
+/// The tabs the inspector offers for what the centre shows, in Xcode's
+/// order, and the family whose remembered tab picks among them.
+struct InspectorLayout: Equatable {
+    var family: InspectorFamily?
+    var tabs: [InspectorTab]
+
+    /// Nothing to inspect: no tabs, and the inspector folds away.
+    static let empty = InspectorLayout(family: nil, tabs: [])
+
+    @MainActor static func of(_ store: CoreStore) -> InspectorLayout {
+        of(place: store.place, subject: InspectorSubject.of(store))
+    }
+
+    static func of(place: CoreStore.Place, subject: InspectorSubject) -> InspectorLayout {
+        switch place {
+        case .section(.senates), .scenes, .scene, .unavailable, .confirmSenate:
+            return .empty
+        case .section(.history), .past:
+            return InspectorLayout(family: .history, tabs: [.context, .needsYou])
+        default:
+            break
+        }
+        switch subject {
+        case let .session(s):
+            return InspectorLayout(
+                family: .session,
+                tabs: s.committee == nil ? [.context, .needsYou] : [.context, .committee, .needsYou]
+            )
+        case .thread:
+            return InspectorLayout(family: .thread, tabs: [.context, .committee, .needsYou])
+        case .committee:
+            return InspectorLayout(family: .committee, tabs: [.context, .needsYou])
+        case .conference:
+            return InspectorLayout(family: .conference, tabs: [.context, .needsYou])
+        case .none:
+            return InspectorLayout(family: .global, tabs: [.needsYou])
+        }
+    }
+
+    /// The tab shown: the one last picked for this family when offered here,
+    /// else the first offered (the pick is kept for when it is offered again).
+    func tab(chosen: [InspectorFamily: InspectorTab]) -> InspectorTab {
+        let pick = family.flatMap { chosen[$0] } ?? .context
+        return tabs.contains(pick) ? pick : tabs.first ?? pick
     }
 }
 
 struct InspectorTabBar: View {
     @Binding var tab: InspectorTab
+    let tabs: [InspectorTab]
+    let family: InspectorFamily?
     let waiting: Int
     /// Counts up as more come to wait: the hand wiggles once each time.
     @State private var arrivals = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // Both tabs are icons, as Xcode's inspector tabs are; how many wait
+        // Every tab is an icon, as Xcode's inspector tabs are; how many wait
         // is said to VoiceOver and in the tooltip, never drawn as text.
-        let needs = InspectorTabBar.needsYouLabel(waiting: waiting)
         let picker = Picker(L("inspector.title"), selection: $tab) {
-            Label(InspectorTab.context.title, systemImage: "info.circle")
+            ForEach(tabs) { item in
+                let label = item == .needsYou
+                    ? InspectorTabBar.needsYouLabel(waiting: waiting)
+                    : item.title(in: family)
+                Label {
+                    Text(verbatim: label)
+                } icon: {
+                    if item == .needsYou {
+                        Image(systemName: item.symbol)
+                            .symbolEffect(.wiggle, value: arrivals)
+                            .symbolEffectsRemoved(reduceMotion)
+                    } else {
+                        Image(systemName: item.symbol)
+                    }
+                }
                 .labelStyle(.iconOnly)
-                .help(InspectorTab.context.title)
-                .tag(InspectorTab.context)
-            Label {
-                Text(verbatim: InspectorTab.needsYou.title)
-            } icon: {
-                Image(systemName: "hand.raised")
-                    .symbolEffect(.wiggle, value: arrivals)
-                    .symbolEffectsRemoved(reduceMotion)
+                .accessibilityLabel(label)
+                .help(label)
+                .tag(item)
             }
-                .labelStyle(.iconOnly)
-                .accessibilityLabel(needs)
-                .help(needs)
-                .tag(InspectorTab.needsYou)
         }
         Group {
             #if compiler(>=6.4)
@@ -141,6 +256,12 @@ enum InspectorSubject {
         }
     }
 
+    /// The thread it is, to mark in its committee's list.
+    var thread: UInt64? {
+        if case let .thread(_, root) = self { return root }
+        return nil
+    }
+
     @MainActor static func of(_ store: CoreStore) -> InspectorSubject {
         switch store.place {
         case let .session(id):
@@ -167,9 +288,9 @@ enum InspectorSubject {
 
 private struct InspectorContext: View {
     @Bindable var store: CoreStore
+    let subject: InspectorSubject
 
     var body: some View {
-        let subject = InspectorSubject.of(store)
         switch subject {
         case .none:
             if let item = store.history.selected {
@@ -182,16 +303,14 @@ private struct InspectorContext: View {
                 )
             }
         case let .session(s):
+            // Only the session: its committee is the *Committee* tab's.
             SessionFacts(store: store, session: s)
-            if let committee = s.committee {
-                CommitteeContext(store: store, committee: committee, currentThread: nil)
-            }
         case let .committee(name):
             CommitteeFacts(store: store, committee: name)
             CommitteeContext(store: store, committee: name, currentThread: nil)
         case let .thread(committee, root):
+            // Only the thread: its committee is the *Committee* tab's.
             ThreadFacts(store: store, committee: committee, root: root)
-            CommitteeContext(store: store, committee: committee, currentThread: root)
         case let .conference(id):
             ConferenceFacts(store: store, id: id)
         }
