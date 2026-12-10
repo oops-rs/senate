@@ -255,6 +255,7 @@ impl Shared {
             rows,
             local_rows,
             orphans,
+            a2a_secretaries: self.a2a_secretary_rows(),
         })
     }
 

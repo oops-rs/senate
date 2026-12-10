@@ -12,7 +12,7 @@ This page lists every network endpoint Senate itself can contact. Each one happe
 | `senate update` | `github.com`, `api.github.com`, release downloads | You run `senate update` | Manual only |
 | `install.sh` / `install.ps1` | `github.com` release downloads | You run the installer | Manual only |
 | Remote Senate server | your `server_url` | Daemon running with a team profile | Off (solo profile is loopback) |
-| A2A senators | each configured agent URL | Daemon running with `[[a2a_senators]]` | Off |
+| A2A senators | each configured agent URL | Daemon running with `[[a2a_senators]]` or `[[a2a_secretaries]]` | Off |
 | Built-in Speaker model | your `[model]` provider | Server / hosting Senate with `[model]` set | Off |
 | Speaker work runner | git remote, `gh` (GitHub API), your model gateway | A work order runs | Off |
 | `/senate handoff` checkpoint push | your repository's `origin` | An agent calls `checkpoint` with `push=true` | Only when asked |
@@ -47,7 +47,7 @@ Nothing else: no license server, no notarization callback, no "phone home" from 
 
 ### A2A senators
 
-- **Host:** each `url` under `[[a2a_senators]]`.
+- **Host:** each `url` under `[[a2a_senators]]` and `[[a2a_secretaries]]`.
 - **Trigger:** the daemon starts an enabled A2A seat.
 - **Sent:** discovery of the agent card, then the committee messages addressed to that senator, with any headers you configured.
 - **Turn off:** remove the entry or set `enabled = false`.

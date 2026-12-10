@@ -13,7 +13,8 @@ use std::time::SystemTime;
 use chrono::{DateTime, Utc};
 use senate_core::{Address, Locale, SenatorName};
 use senate_machine::ipc::{
-    LocalSessionRow, SessionActivity, SessionDelivery, SessionRow, StatusReply,
+    A2aConnection, A2aSecretaryRow, LocalSessionRow, SessionActivity, SessionDelivery, SessionRow,
+    StatusReply,
 };
 use senate_machine::session::Runtime;
 use senate_machine::sessions::sidebar_order_key;
@@ -175,6 +176,10 @@ pub struct SessionGroup {
     pub sessions: Vec<SessionLine>,
 }
 
+/// [`SessionLine::runtime`] of an external A2A secretary: not a coding
+/// runtime, so not one of [`Runtime`]'s names.
+pub const A2A_RUNTIME: &str = "a2a";
+
 /// One session on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionLine {
@@ -215,6 +220,35 @@ pub struct SessionLine {
     /// What can be read of it: `true` when the runtime keeps a transcript
     /// Senate reads (Claude Code, Codex).
     pub readable: bool,
+    /// An external A2A secretary (`[[a2a_secretaries]]`, `runtime == "a2a"`):
+    /// no terminal and no transcript, so `hosted` is `None` and `readable`
+    /// false. The fields below are set only on such a line.
+    #[uniffi(default = false)]
+    pub is_secretary: bool,
+    /// Its duty: the configured one, else its Agent Card's description.
+    #[uniffi(default = None)]
+    pub duty: Option<String>,
+    /// The agent's URL as configured.
+    #[uniffi(default = None)]
+    pub a2a_url: Option<String>,
+    /// The daemon's connection to it: `starting`, `connected`,
+    /// `reconnecting` or `failed`.
+    #[uniffi(default = None)]
+    pub a2a_status: Option<String>,
+    /// Why the last connection attempt failed.
+    #[uniffi(default = None)]
+    pub a2a_error: Option<String>,
+    /// Its Agent Card's skills, by name.
+    #[uniffi(default = [])]
+    pub a2a_skills: Vec<String>,
+    /// Where it may start, restore and stop hosted senators (exact names
+    /// and trailing-`*` prefixes); empty: every committee.
+    #[uniffi(default = [])]
+    pub allowed_committees: Vec<String>,
+    /// A person put it on the Speaker's desk: until then it sits and
+    /// answers but may not start, restore or stop anything.
+    #[uniffi(default = false)]
+    pub a2a_on_desk: bool,
 }
 
 impl SessionLine {
@@ -240,6 +274,12 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
                 .iter()
                 .filter(|r| !reply.rows.iter().any(|h| h.session_id == r.session_id))
                 .map(|r| (r.started_at, local_line(r, waiting, locale))),
+        );
+        lines.extend(
+            reply
+                .a2a_secretaries
+                .iter()
+                .map(|r| (r.connected_at, a2a_secretary_line(r, waiting, locale))),
         );
     }
     lines.sort_by(|(a_start, a), (b_start, b)| {
@@ -412,6 +452,14 @@ fn hosted_line(
         active: r.is_active() || r.paused || r.prompt.is_some(),
         hosted: Some(hosted),
         readable: readable(r.runtime),
+        is_secretary: false,
+        duty: None,
+        a2a_url: None,
+        a2a_status: None,
+        a2a_error: None,
+        a2a_skills: Vec::new(),
+        allowed_committees: Vec::new(),
+        a2a_on_desk: false,
     }
 }
 
@@ -446,6 +494,72 @@ fn local_line(r: &LocalSessionRow, waiting: &[Waiting], locale: Locale) -> Sessi
         active: true,
         hosted: None,
         readable: readable(r.runtime),
+        is_secretary: false,
+        duty: None,
+        a2a_url: None,
+        a2a_status: None,
+        a2a_error: None,
+        a2a_skills: Vec::new(),
+        allowed_committees: Vec::new(),
+        a2a_on_desk: false,
+    }
+}
+
+/// An external A2A secretary as a line under `office`: no terminal
+/// (`hosted` is `None`) and nothing to read.
+fn a2a_secretary_line(r: &A2aSecretaryRow, waiting: &[Waiting], locale: Locale) -> SessionLine {
+    let unread = unread_from(&r.name, waiting);
+    let working = r.connection == A2aConnection::Connected && r.active_turns > 0;
+    let (st, label) = match r.connection {
+        A2aConnection::Connected if working => (SessionStatus::Working, None),
+        A2aConnection::Connected if unread > 0 => (SessionStatus::Unread, None),
+        A2aConnection::Connected => (SessionStatus::Idle, None),
+        A2aConnection::Starting => (
+            SessionStatus::Idle,
+            Some(locale.pick("连接中", "connecting")),
+        ),
+        A2aConnection::Reconnecting => (
+            SessionStatus::Idle,
+            Some(locale.pick("重新连接中", "reconnecting")),
+        ),
+        A2aConnection::Failed => (
+            SessionStatus::Stopped,
+            Some(locale.pick("连接失败", "connection failed")),
+        ),
+    };
+    SessionLine {
+        attention_tier: None,
+        attention_since: None,
+        session_id: r.session_id.clone(),
+        display_name: senate_core::alias::short_name(&r.name),
+        mention: Address::senator(&r.name).in_text(),
+        committee: r.committees.first().map(ToString::to_string),
+        chair: false,
+        runtime: A2A_RUNTIME.to_string(),
+        model: None,
+        dir: String::new(),
+        branch: None,
+        title: r.card.as_ref().map(|card| card.name.clone()),
+        status: st,
+        status_label: label.unwrap_or_else(|| st.label(locale)).to_string(),
+        working,
+        unread,
+        last_activity: r.connected_at.map_or(SystemTime::UNIX_EPOCH, time),
+        active: r.connection != A2aConnection::Failed,
+        hosted: None,
+        readable: false,
+        is_secretary: true,
+        duty: r.duty.clone(),
+        a2a_url: Some(r.url.clone()),
+        a2a_status: Some(r.connection.as_str().to_string()),
+        a2a_error: r.error.clone(),
+        a2a_skills: r
+            .card
+            .as_ref()
+            .map(|card| card.skills.clone())
+            .unwrap_or_default(),
+        allowed_committees: r.allowed_committees.clone(),
+        a2a_on_desk: r.on_desk,
     }
 }
 
@@ -513,7 +627,91 @@ mod tests {
             active,
             hosted: None,
             readable: true,
+            is_secretary: false,
+            duty: None,
+            a2a_url: None,
+            a2a_status: None,
+            a2a_error: None,
+            a2a_skills: Vec::new(),
+            allowed_committees: Vec::new(),
+            a2a_on_desk: false,
         }
+    }
+
+    #[test]
+    fn a2a_secretaries_are_lines_under_office_with_their_connection() {
+        let mut model = Model::new(Locale::En);
+        model.sessions = Some(
+            serde_json::from_value(serde_json::json!({
+                "rows": [],
+                "a2a_secretaries": [{
+                    "name": "orca", "session_id": "a2a:secretary-orca",
+                    "url": "https://orca.example/",
+                    "committees": ["office", "ios-bugfix"],
+                    "allowed_committees": ["ios-*", "infra"],
+                    "connection": "connected", "restarts": 1, "active_turns": 2,
+                    "connected_at": "2026-12-10T08:00:00Z", "on_desk": true,
+                    "duty": "Routes the desk from Feishu",
+                    "card": {"name": "Orca", "description": "d", "skills": ["triage", "dispatch"]}
+                }, {
+                    "name": "scout", "session_id": "a2a:secretary-scout",
+                    "url": "http://127.0.0.1:9/rpc", "committees": ["office"],
+                    "connection": "failed", "error": "A2A agent discovery failed", "restarts": 4
+                }]
+            }))
+            .unwrap(),
+        );
+        let office = groups(&model, &[])
+            .into_iter()
+            .find(|g| g.committee.as_deref() == Some("office"))
+            .expect("the secretaries' committee is a group");
+        let line = |id: &str| {
+            office
+                .sessions
+                .iter()
+                .find(|s| s.session_id == id)
+                .unwrap()
+                .clone()
+        };
+
+        let orca = line("a2a:secretary-orca");
+        assert_eq!(orca.runtime, A2A_RUNTIME);
+        assert_eq!(orca.display_name, "orca");
+        assert_eq!(orca.mention, "[senator::orca]");
+        assert_eq!(orca.committee.as_deref(), Some("office"));
+        assert_eq!(orca.title.as_deref(), Some("Orca"));
+        assert!(orca.is_secretary && orca.a2a_on_desk && orca.working && orca.active);
+        assert_eq!(orca.status, SessionStatus::Working);
+        assert_eq!(orca.status_label, "working");
+        assert_eq!(orca.duty.as_deref(), Some("Routes the desk from Feishu"));
+        assert_eq!(orca.a2a_url.as_deref(), Some("https://orca.example/"));
+        assert_eq!(orca.a2a_status.as_deref(), Some("connected"));
+        assert_eq!(orca.a2a_error, None);
+        assert_eq!(orca.a2a_skills, ["triage", "dispatch"]);
+        assert_eq!(orca.allowed_committees, ["ios-*", "infra"]);
+        // No terminal and no transcript: nothing to attach to, stop or read.
+        assert!(orca.hosted.is_none() && !orca.readable && !orca.chair);
+
+        let scout = line("a2a:secretary-scout");
+        assert_eq!(scout.status, SessionStatus::Stopped);
+        assert_eq!(scout.status_label, "connection failed");
+        assert_eq!(scout.a2a_status.as_deref(), Some("failed"));
+        assert_eq!(
+            scout.a2a_error.as_deref(),
+            Some("A2A agent discovery failed")
+        );
+        assert!(scout.is_secretary && !scout.a2a_on_desk && !scout.working && !scout.active);
+        assert!(scout.a2a_skills.is_empty() && scout.allowed_committees.is_empty());
+        assert_eq!((scout.duty, scout.title), (None, None));
+
+        // A reply from a daemon that predates A2A secretaries has none.
+        model.sessions = Some(serde_json::from_value(serde_json::json!({"rows": []})).unwrap());
+        assert!(
+            groups(&model, &[])
+                .iter()
+                .flat_map(|g| &g.sessions)
+                .all(|s| !s.is_secretary && s.runtime != A2A_RUNTIME)
+        );
     }
 
     #[test]

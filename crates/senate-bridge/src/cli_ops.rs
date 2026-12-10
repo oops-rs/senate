@@ -301,6 +301,7 @@ pub(super) fn run_mcp(
     flag: Option<RuntimeFlag>,
     agy: bool,
     acp_session: Option<String>,
+    a2a_secretary: Option<SenatorName>,
 ) -> anyhow::Result<()> {
     init_logging("senate_bridge=warn");
     let paths = Paths::from_env()?;
@@ -309,7 +310,16 @@ pub(super) fn run_mcp(
         Some(Runtime::Agy) => (Runtime::Agy, SessionSelector::default()),
         Some(Runtime::Codex) => (Runtime::Codex, SessionSelector::default()),
         _ => {
-            if let Some(session_id) = acp_session {
+            if let Some(secretary) = a2a_secretary {
+                // Pinned like an ACP client's server: the selector is this
+                // process's, never read from a request. It names the
+                // secretary and proves nothing; the daemon checks this
+                // caller's origin and the secretary's standing.
+                (
+                    Runtime::Acp,
+                    senate_machine::a2a_secretary::selector(&secretary),
+                )
+            } else if let Some(session_id) = acp_session {
                 anyhow::ensure!(
                     Runtime::Acp.native_id(&session_id).is_some(),
                     "invalid ACP session key"

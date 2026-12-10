@@ -596,6 +596,7 @@ pub(crate) mod tests {
                 rows: rows.clone(),
                 local_rows: Vec::new(),
                 orphans: Vec::new(),
+                a2a_secretaries: Vec::new(),
             },
             Utc::now(),
             Locale::En,
@@ -643,6 +644,7 @@ pub(crate) mod tests {
             rows,
             local_rows: Vec::new(),
             orphans: Vec::new(),
+            a2a_secretaries: Vec::new(),
         };
         let text = render(&reply, Utc::now(), Locale::En);
         let lines: Vec<&str> = text.lines().collect();
@@ -674,6 +676,7 @@ pub(crate) mod tests {
             rows: vec![quick],
             local_rows: Vec::new(),
             orphans: Vec::new(),
+            a2a_secretaries: Vec::new(),
         };
         let text = render(&reply, Utc::now(), Locale::En);
         let lines: Vec<&str> = text.lines().collect();
@@ -708,6 +711,7 @@ pub(crate) mod tests {
             rows: vec![running, stopped],
             local_rows: Vec::new(),
             orphans: vec![orphan.clone()],
+            a2a_secretaries: Vec::new(),
         };
         let text = render(&reply, now, Locale::En);
         let lines: Vec<&str> = text.lines().collect();
@@ -760,6 +764,7 @@ pub(crate) mod tests {
             rows: vec![stuck, busy, idle, stopped],
             local_rows: Vec::new(),
             orphans: Vec::new(),
+            a2a_secretaries: Vec::new(),
         };
         let text = render(&reply, now, Locale::En);
         let lines: Vec<&str> = text.lines().collect();
@@ -817,6 +822,7 @@ pub(crate) mod tests {
             rows: vec![waiting, asking],
             local_rows: Vec::new(),
             orphans: Vec::new(),
+            a2a_secretaries: Vec::new(),
         };
         let text = render(&reply, now, Locale::En);
         assert!(text.contains("running · prompt in terminal"), "{text}");
@@ -841,6 +847,7 @@ pub(crate) mod tests {
             rows: vec![asking],
             local_rows: Vec::new(),
             orphans: Vec::new(),
+            a2a_secretaries: Vec::new(),
         };
         let text = render(&reply, now, Locale::En);
         assert_eq!(text.lines().count(), 2, "one header, one row: {text}");

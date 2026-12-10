@@ -168,6 +168,7 @@ use crate::session::{self, Runtime, Session, SessionState};
 use crate::state::{ItemKey, ItemStatus, QueueItem, SessionUpsert, Store, StoreError};
 use crate::stream::{self, CommitteeWorker};
 
+mod a2a_secretaries;
 mod acp_approvals;
 mod activity;
 pub mod approval_guard;
@@ -543,6 +544,8 @@ pub(crate) struct Shared {
     managed_health: senate_core::managed::Health,
     pub(super) managed_acp: Arc<managed_acp::Registry>,
     server_managed: Mutex<Vec<senate_core::managed::Status>>,
+    /// What the daemon learned of each `[[a2a_secretaries]]` agent.
+    pub(super) a2a_live: crate::a2a_secretary::Live,
     scope_fixture: bool,
     #[cfg(target_os = "macos")]
     protected_hosting: bool,
@@ -976,6 +979,13 @@ async fn start_bridge(
     config
         .managed
         .validate_machine(&config.person)
+        .and_then(|()| {
+            crate::a2a_secretary::validate(
+                &config.a2a_secretaries,
+                &config.person,
+                config.managed.seats().map(|seat| &seat.name),
+            )
+        })
         .map_err(anyhow::Error::msg)?;
     config.managed.resolve_paths(&paths.config());
     if local.is_none() {
@@ -1179,7 +1189,11 @@ async fn start_bridge(
         }));
     }
     for shared in front.senates() {
-        for entry in shared.config.managed.enabled() {
+        let secretaries =
+            shared.config.a2a_secretaries.iter().map(|decl| {
+                crate::managed::Entry::secretary(decl.clone(), shared.a2a_live.clone())
+            });
+        for entry in shared.config.managed.enabled().chain(secretaries) {
             let api = shared.api.clone();
             let health = shared.managed_health.clone();
             let data_dir = shared.home.clone();
@@ -1300,6 +1314,7 @@ impl Shared {
             managed_health: Default::default(),
             managed_acp: Default::default(),
             server_managed: Default::default(),
+            a2a_live: Default::default(),
             scope_fixture: common.scope_fixture,
             #[cfg(target_os = "macos")]
             protected_hosting: common.protected_hosting,

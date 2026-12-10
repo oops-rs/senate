@@ -141,6 +141,40 @@ command = "goose"
 duty = "Explain build results"
 ```
 
+### External A2A secretaries
+
+An external A2A agent can work the Speaker's desk. Declare it in the
+machine's `senate.toml`; the daemon seats it on `office` (and any other
+`committees`), keeps it reconnecting, and shows its connection in
+`senate status` and the app.
+
+```toml
+[[a2a_secretaries]]
+name = "orca"
+url = "https://orca.example/"             # base or Agent Card URL
+# endpoint = true                         # `url` is the JSON-RPC endpoint itself
+# streaming = true                        # with `endpoint`: it streams
+headers = { authorization = "env:ORCA_TOKEN" }
+duty = "Routes the desk from chat"
+committees = ["office"]
+allowed_committees = ["ios-*", "infra"]   # empty: every committee
+```
+
+A header value `env:VAR_NAME` is read from the daemon's environment at each
+connection, so a token need not be written in the file. Headers are sent only
+to the origin of `url`.
+
+Declaring it is half of its authority. Once a person has also made it a
+secretary of the Speaker's desk, it may start, restore and stop hosted
+senators (never forced, never appointing a chair or secretary) in the
+committees `allowed_committees` matches: exact names, or a prefix ending in
+`*`. It has no local process, so the daemon accepts its requests only from an
+operator-origin caller, the same check a person's own `senate spawn` passes;
+a hosted session cannot act as it. The agent's local side mounts the tools
+with `senate mcp --a2a-secretary orca` and calls `spawn`
+(`action`: `spawn`, `restore` or `stop`). `stop` takes
+`cleanup_worktree: true` to also remove a clean, merged managed worktree.
+
 An ACP seat uses one session on its committee and processes one turn at a time.
 A restart starts a fresh ACP conversation. A2A seats retain the existing
 driver's thread-to-task mapping. See [setup](setup.md#managed-senators) for

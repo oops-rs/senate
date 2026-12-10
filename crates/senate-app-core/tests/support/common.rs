@@ -1560,6 +1560,7 @@ pub fn hosted_sessions() -> SessionsReply {
             row("reviewer", None, Runtime::Codex, HostState::Stopped),
         ],
         orphans: Vec::new(),
+        a2a_secretaries: Vec::new(),
         local_rows: Vec::new(),
     }
 }
@@ -2284,6 +2285,7 @@ pub fn session_tree(w: &mut World) {
     w.sessions = SessionsReply {
         rows,
         orphans: Vec::new(),
+        a2a_secretaries: Vec::new(),
         local_rows: vec![codex, audit, ops, scratch],
     };
     timelines(w);
