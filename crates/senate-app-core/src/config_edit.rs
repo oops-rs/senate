@@ -908,6 +908,42 @@ note = "Independent diff review."
         assert_eq!(config.brief_chars, 4_000);
     }
 
+    /// `[security] unsafe_allow_mixed_app` is not a setting here: the app
+    /// can neither show nor change it, and a structured save, even one
+    /// that edits `[security]`, keeps it byte for byte.
+    #[test]
+    fn a_structured_save_keeps_unsafe_allow_mixed_app() {
+        let security = "\n[security]\nunsafe_allow_mixed_app = true # developing Senate\n";
+        let (_dir, home) = home(Some(&format!("{FILE}{security}")));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.clone().unwrap();
+        s.brief_chars = 4_000;
+        s.user_presence_auth = Some(true);
+        s.trusted_terminals = vec![TrustedTerminalSettings {
+            identifier: "com.vandyke.SecureCRT".into(),
+            team: None,
+        }];
+        save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        let text = on_disk(&home);
+        assert!(
+            text.contains("unsafe_allow_mixed_app = true # developing Senate\n"),
+            "{text}"
+        );
+        let config = BridgeConfig::load(&Path::new(&home).join("senate.toml")).unwrap();
+        assert!(config.security.unsafe_allow_mixed_app);
+        assert_eq!(config.security.user_presence_auth, Some(true));
+        assert_eq!(config.security.trusted_terminals.len(), 1);
+        assert_eq!(config.brief_chars, 4_000);
+
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.clone().unwrap();
+        s.user_presence_auth = None;
+        s.trusted_terminals.clear();
+        save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        let config = BridgeConfig::load(&Path::new(&home).join("senate.toml")).unwrap();
+        assert!(config.security.unsafe_allow_mixed_app, "{}", on_disk(&home));
+    }
+
     #[test]
     fn profiles_and_local_come_and_go() {
         let (_dir, home) = home(Some(FILE));

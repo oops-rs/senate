@@ -70,6 +70,7 @@ pub const SENATE: &str = "alice-desk";
 pub fn status(sessions: Vec<Session>) -> StatusReply {
     StatusReply {
         self_built: false,
+        unsafe_allow_mixed_app: false,
         managed_senators: vec![],
         managed_worktrees: Default::default(),
         descriptors: None,
