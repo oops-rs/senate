@@ -906,7 +906,7 @@ async fn a_reassignment_is_confirmed_pushes_the_checkpoint_and_routes_answers() 
     assert!(
         texts
             .iter()
-            .any(|t| t.starts_with("[senator::copilot]（接手 [senator::claude]） 三次")),
+            .any(|t| t.starts_with("**[senator::copilot]（接手 [senator::claude]）**\n三次")),
         "{texts:#?}"
     );
 

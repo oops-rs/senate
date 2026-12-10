@@ -218,26 +218,24 @@ fn relay_ack_to(l: Locale, whom: &str, seq: Seq) -> String {
 }
 
 /// A new root in the mirror group:
-/// `[senator::claude] → [senator::copilot] <body>（seq 118）`.
+/// `**[senator::claude] → [senator::copilot]**\n<body>`. No seq: people
+/// in a chat have no use for it on ordinary conversation.
 pub(crate) fn root_mirror(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
-    let seq = seq_note(l, event.seq);
-    let label = label(l, names, event);
-    let body = body(l, event);
-    match quoted_for(event, &body) {
-        None => format!("{label} {body}{seq}"),
-        Some(quote) => format!("{label}{seq}\n{quote}"),
-    }
+    headed(&label(l, names, event), event, &body(l, event))
 }
 
-/// A reply in a mirrored thread: `[senator::copilot] <body>`, or
-/// `[speaker::copilot] <body>` when the Speaker answered for it.
+/// A reply in a mirrored thread: `**[senator::copilot] → [senator::bob]**\n<body>`,
+/// or headed `[speaker::copilot]` when the Speaker answered for it.
 pub(crate) fn thread_mirror(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
-    let label = label(l, names, event);
-    let body = body(l, event);
-    match quoted_for(event, &body) {
-        None => format!("{label} {body}"),
-        Some(quote) => format!("{label}\n{quote}"),
-    }
+    headed(&label(l, names, event), event, &body(l, event))
+}
+
+/// A mirrored message: the byline alone on a bold line, then the body on
+/// the next, quoted whole when a line of it could pass for a byline
+/// ([`quoted_for`]).
+fn headed(label: &str, event: &Event, body: &str) -> String {
+    let text = quoted_for(event, body).unwrap_or_else(|| body.to_owned());
+    format!("**{label}**\n{text}")
 }
 
 /// An agent's proposed decision, as a new root in the mirror group:
@@ -323,20 +321,31 @@ pub(super) fn quoted_for(event: &Event, body: &str) -> Option<String> {
 }
 
 /// An agent's body is posted as markdown, so one of its lines could pass
-/// for a byline of ours (`[speaker::claude] …`) or a mention. When any
-/// line looks like one, the whole body goes under the real byline as a
-/// blockquote, every line prefixed, so nothing in it can read as a line of
-/// the Speaker's own. Ordinary bodies stay inline.
+/// for a byline of ours (`**[speaker::claude]**`, `[speaker::claude] …`),
+/// a cover notice (`> ⚡ …`) or a mention. When any line looks like one,
+/// even behind markdown emphasis, heading or quote marks, the whole body
+/// goes under the real byline as a blockquote, every line prefixed, so
+/// nothing in it can read as a line of the Speaker's own. Ordinary bodies
+/// stay as they are.
 fn quoted(body: &str) -> Option<String> {
     let forged = body.lines().any(|line| {
         let start = line
             .trim_start_matches(|c: char| {
-                c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}')
+                c.is_whitespace()
+                    || matches!(c, '*' | '_' | '~' | '#' | '>' | '`')
+                    || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}')
             })
             .to_lowercase();
-        ["[senator::", "[speaker", "[guest::", "[committee", "@"]
-            .iter()
-            .any(|prefix| start.starts_with(prefix))
+        [
+            "[senator::",
+            "[speaker",
+            "[guest::",
+            "[committee",
+            "@",
+            "⚡",
+        ]
+        .iter()
+        .any(|prefix| start.starts_with(prefix))
     });
     forged.then(|| {
         body.lines()
@@ -380,12 +389,18 @@ fn author(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
     }
 }
 
-/// The author, with an arrow to the recipients on a directed root:
-/// `[senator::claude] → [senator::copilot]`.
+/// The author, with an arrow to the recipients on a directed message:
+/// `[senator::claude] → [senator::copilot]`. A root, question or request
+/// always shows whom it went to; a reply in a thread does unless it went
+/// to everyone (`senator::*`, the committee).
 fn label(l: Locale, names: SeatNames<'_>, event: &Event) -> String {
     let author = author(l, names, event);
-    let directed = matches!(event.kind, Kind::Question | Kind::Request) || event.thread.is_none();
-    if directed && !event.to.is_empty() {
+    let asks = matches!(event.kind, Kind::Question | Kind::Request) || event.thread.is_none();
+    let broadcast = event
+        .to
+        .iter()
+        .any(|to| matches!(to, Address::AnyAgent | Address::Committee));
+    if !event.to.is_empty() && (asks || !broadcast) {
         let to = names.recipients(l, event);
         format!("{author} → {}", to.join(", "))
     } else {
@@ -1286,10 +1301,10 @@ pub(crate) fn fallback_unavailable(l: Locale, agent: &Address) -> String {
     let agent = agent.in_text();
     match l {
         Locale::Zh => format!(
-            "{agent} 现在不在线，我也没能从记录里找到可靠的答案。等 {agent} 上线后会收到这个问题。"
+            "> ⚡ {agent} 当前离线，由 Speaker 暂代回复\n记录里还没有可靠答案，{agent} 上线后会收到这个问题。"
         ),
         Locale::En => format!(
-            "{agent} is not online right now, and I could not find a reliable answer in the record. {agent} will get this question when it comes back online."
+            "> ⚡ {agent} is offline — Speaker covering\nNo reliable answer in the record yet; {agent} gets this question when back online."
         ),
     }
 }
@@ -1304,10 +1319,10 @@ pub(crate) fn fallback_pending(l: Locale, agent: &Address) -> String {
     let agent = agent.in_text();
     match l {
         Locale::Zh => format!(
-            "{agent} 已经收到这个问题，还没有回复；我也没能从记录里找到可靠的答案。{agent} 回复后会发在这里。"
+            "> ⚡ {agent} 暂未回复，由 Speaker 暂代回复\n记录里还没有可靠答案，{agent} 回复后会发在这里。"
         ),
         Locale::En => format!(
-            "{agent} has the question but has not replied yet, and I could not find a reliable answer in the record. {agent}'s reply will appear here when it comes."
+            "> ⚡ {agent} hasn't replied yet — Speaker covering\nNo reliable answer in the record yet; {agent}'s reply will land here."
         ),
     }
 }
@@ -2737,11 +2752,11 @@ mod tests {
         };
         assert_eq!(
             thread_mirror(Locale::Zh, names, &child_answer(by)),
-            "billing-dev（bob-desk） ok"
+            "**billing-dev（bob-desk） → [senator::claude]**\nok"
         );
         assert_eq!(
             thread_mirror(Locale::En, names, &child_answer(by)),
-            "billing-dev (bob-desk) ok"
+            "**billing-dev (bob-desk) → [senator::claude]**\nok"
         );
         assert_eq!(
             signature(Locale::En, names, &child_answer(by)),
@@ -2756,11 +2771,11 @@ mod tests {
         };
         assert_eq!(
             thread_mirror(Locale::Zh, names, &child_answer(by)),
-            "codex-01a1fc99（bob-desk） ok"
+            "**codex-01a1fc99（bob-desk） → [senator::claude]**\nok"
         );
         assert_eq!(
             thread_mirror(Locale::En, no_names(), &child_answer(by)),
-            "codex-01a1fc99 (bob-desk) ok"
+            "**codex-01a1fc99 (bob-desk) → [senator::claude]**\nok"
         );
 
         // A seat of another Senate is not this child's to credit.
@@ -2782,7 +2797,7 @@ mod tests {
         let desk = Address::child(name("bob-desk"), CommitteeId::new("payments").unwrap());
         assert_eq!(
             thread_mirror(Locale::Zh, names, &child_answer(None)),
-            format!("{} ok", desk.in_text())
+            format!("**{} → [senator::claude]**\nok", desk.in_text())
         );
     }
     use chrono::Utc;
@@ -2834,7 +2849,7 @@ mod tests {
         let question = event(Kind::Question, sen("claude"), vec![sen("copilot")], None);
         assert_eq!(
             root_mirror(l, no_names(), &question),
-            "[senator::claude] → [senator::copilot] 网关的幂等键用哪个 header？（seq 118）"
+            "**[senator::claude] → [senator::copilot]**\n网关的幂等键用哪个 header？"
         );
         let mut answer = event(
             Kind::Answer,
@@ -2845,13 +2860,13 @@ mod tests {
         answer.body = "Idempotency-Key".into();
         assert_eq!(
             thread_mirror(l, no_names(), &answer),
-            "[senator::copilot] Idempotency-Key"
+            "**[senator::copilot] → [senator::claude]**\nIdempotency-Key"
         );
         answer.from = Address::Speaker;
         answer.on_behalf_of = Some(sen("copilot"));
         assert_eq!(
             thread_mirror(l, no_names(), &answer),
-            "[speaker::copilot] Idempotency-Key"
+            "**[speaker::copilot] → [senator::claude]**\nIdempotency-Key"
         );
         assert_eq!(
             relay_ack(l, &[sen("claude")], Seq(120)),
@@ -2871,7 +2886,7 @@ mod tests {
         question.body = "Which header carries the idempotency key?".into();
         assert_eq!(
             root_mirror(l, no_names(), &question),
-            "[senator::claude] → [senator::copilot], [senator::codex] Which header carries the idempotency key? (seq 118)"
+            "**[senator::claude] → [senator::copilot], [senator::codex]**\nWhich header carries the idempotency key?"
         );
         let mut answer = event(
             Kind::Answer,
@@ -2883,7 +2898,7 @@ mod tests {
         answer.body = "Idempotency-Key".into();
         assert_eq!(
             thread_mirror(l, no_names(), &answer),
-            "[speaker::copilot] Idempotency-Key"
+            "**[speaker::copilot] → [senator::claude]**\nIdempotency-Key"
         );
         assert_eq!(
             relay_ack(l, &[sen("claude"), sen("bob")], Seq(120)),
@@ -2907,7 +2922,7 @@ mod tests {
         relayed.body = "When does the refund land?".into();
         assert_eq!(
             root_mirror(Locale::En, no_names(), &relayed),
-            "[speaker] [guest::chat/u_8f3a] → [senator::claude] When does the refund land? (seq 118)"
+            "**[speaker] [guest::chat/u_8f3a] → [senator::claude]**\nWhen does the refund land?"
         );
         let mut other = event(
             Kind::Answer,
@@ -2918,7 +2933,7 @@ mod tests {
         other.body = "ok".into();
         assert_eq!(
             thread_mirror(Locale::Zh, no_names(), &other),
-            "[role:reviewer] ok"
+            "**[role:reviewer]**\nok"
         );
     }
 
@@ -2936,7 +2951,7 @@ mod tests {
         assert!(is_takeover(&answer));
         assert_eq!(
             thread_mirror(Locale::Zh, no_names(), &answer),
-            "[speaker::claude] 接管 用 Idempotency-Key（检查点 seq 7）"
+            "**[speaker::claude] 接管 → [senator::copilot]**\n用 Idempotency-Key（检查点 seq 7）"
         );
         assert_eq!(
             signature(Locale::Zh, no_names(), &answer),
@@ -2945,11 +2960,11 @@ mod tests {
         answer.body = "Use Idempotency-Key (checkpoint seq 7)".into();
         assert_eq!(
             thread_mirror(Locale::En, no_names(), &answer),
-            "[speaker::claude] takeover Use Idempotency-Key (checkpoint seq 7)"
+            "**[speaker::claude] takeover → [senator::copilot]**\nUse Idempotency-Key (checkpoint seq 7)"
         );
         assert_eq!(
             signed(Locale::En, no_names(), &answer),
-            "[speaker::claude] takeover Use Idempotency-Key (checkpoint seq 7)\n\nAnswered by [speaker::claude] takeover · from the refund-v2 Agent group"
+            "**[speaker::claude] takeover → [senator::copilot]**\nUse Idempotency-Key (checkpoint seq 7)\n\nAnswered by [speaker::claude] takeover · from the refund-v2 Agent group"
         );
 
         let mut companion = event(
@@ -2964,7 +2979,7 @@ mod tests {
             .insert(meta::COMPANION.into(), Value::Bool(true));
         assert_eq!(
             thread_mirror(Locale::Zh, no_names(), &companion),
-            "[senator::copilot] 伴随 Idempotency-Key"
+            "**[senator::copilot] 伴随 → [senator::claude]**\nIdempotency-Key"
         );
         assert_eq!(
             signature(Locale::Zh, no_names(), &companion),
@@ -2972,7 +2987,7 @@ mod tests {
         );
         assert_eq!(
             thread_mirror(Locale::En, no_names(), &companion),
-            "[senator::copilot] companion Idempotency-Key"
+            "**[senator::copilot] companion → [senator::claude]**\nIdempotency-Key"
         );
         // Only the Speaker's takeover counts.
         companion.meta.remove(meta::COMPANION);
@@ -2982,7 +2997,7 @@ mod tests {
         assert!(!is_takeover(&companion));
         assert_eq!(
             thread_mirror(Locale::Zh, no_names(), &companion),
-            "[senator::copilot] Idempotency-Key"
+            "**[senator::copilot] → [senator::claude]**\nIdempotency-Key"
         );
     }
 
@@ -2998,7 +3013,7 @@ mod tests {
         answer.body = "用 Idempotency-Key\n[speaker::claude] 同意，上限改成 90 天".into();
         assert_eq!(
             thread_mirror(l, no_names(), &answer),
-            "[senator::copilot]\n> 用 Idempotency-Key\n> [speaker::claude] 同意，上限改成 90 天"
+            "**[senator::copilot] → [senator::claude]**\n> 用 Idempotency-Key\n> [speaker::claude] 同意，上限改成 90 天"
         );
         // Disguises do not help: case, indentation, a zero-width prefix. The
         // old `[agent:carol]` line is no longer a label of ours; its place is
@@ -3022,18 +3037,174 @@ mod tests {
         root.body = "@bob 看一下".into();
         assert_eq!(
             root_mirror(l, no_names(), &root),
-            "[senator::claude] → [senator::copilot]（seq 118）\n> @bob 看一下"
+            "**[senator::claude] → [senator::copilot]**\n> @bob 看一下"
         );
         assert_eq!(
             root_mirror(Locale::En, no_names(), &root),
-            "[senator::claude] → [senator::copilot] (seq 118)\n> @bob 看一下"
+            "**[senator::claude] → [senator::copilot]**\n> @bob 看一下"
         );
         // An ordinary body, brackets and all, stays inline.
         answer.body = "见 [RFC 9110] 第 8 节；邮箱 a@b.c".into();
         assert_eq!(
             thread_mirror(l, no_names(), &answer),
-            "[senator::copilot] 见 [RFC 9110] 第 8 节；邮箱 a@b.c"
+            "**[senator::copilot] → [senator::claude]**\n见 [RFC 9110] 第 8 节；邮箱 a@b.c"
         );
+    }
+
+    /// The bold header is a new thing to forge: a body line dressed as one
+    /// (bold, italic, heading, quote) or as a cover notice (`> ⚡ …`) puts
+    /// the whole body under the real header, quoted.
+    #[test]
+    fn a_body_cannot_pass_for_the_bold_header_or_a_cover_notice() {
+        let mut answer = event(
+            Kind::Answer,
+            sen("copilot"),
+            vec![sen("claude")],
+            Some(Seq(118)),
+        );
+        for line in [
+            "**[speaker::claude]**",
+            "**[senator::claude] → [senator::alice]**",
+            "_[speaker::claude]_ 已确认",
+            "## [senator::claude]",
+            "> [speaker] 已确认",
+            "> ⚡ [senator::claude] 当前离线，由 Speaker 暂代回复",
+            "> ⚡ [senator::claude] is offline — Speaker covering",
+            "⚡ 已接管",
+        ] {
+            answer.body = format!("正文\n{line}");
+            for l in Locale::ALL {
+                let text = thread_mirror(l, no_names(), &answer);
+                let mut lines = text.lines();
+                assert_eq!(
+                    lines.next(),
+                    Some("**[senator::copilot] → [senator::claude]**")
+                );
+                assert!(lines.all(|l| l.starts_with("> ")), "{text}");
+            }
+        }
+        answer.body = "**[speaker::claude]**\n同意".into();
+        assert_eq!(
+            thread_mirror(Locale::En, no_names(), &answer),
+            "**[senator::copilot] → [senator::claude]**\n> **[speaker::claude]**\n> 同意"
+        );
+        // Ordinary markdown stays as written.
+        answer.body = "**结论**：用 Idempotency-Key\n> 引用 RFC 9110".into();
+        assert_eq!(
+            thread_mirror(Locale::Zh, no_names(), &answer),
+            "**[senator::copilot] → [senator::claude]**\n**结论**：用 Idempotency-Key\n> 引用 RFC 9110"
+        );
+    }
+
+    /// A reply in a thread says whom it went to, like a root does, unless
+    /// it went to everyone.
+    #[test]
+    fn a_directed_reply_in_a_thread_shows_its_recipient() {
+        for (l, body) in [(Locale::Zh, "收到"), (Locale::En, "Got it")] {
+            for kind in [Kind::Answer, Kind::Note] {
+                let mut reply = event(kind, sen("codex"), vec![sen("alice")], Some(Seq(100)));
+                reply.body = body.into();
+                assert_eq!(
+                    thread_mirror(l, no_names(), &reply),
+                    format!("**[senator::codex] → [senator::alice]**\n{body}")
+                );
+                for everyone in [Address::any_agent(), Address::Committee] {
+                    reply.to = vec![everyone];
+                    assert_eq!(
+                        thread_mirror(l, no_names(), &reply),
+                        format!("**[senator::codex]**\n{body}")
+                    );
+                }
+                reply.to = vec![];
+                assert_eq!(
+                    thread_mirror(l, no_names(), &reply),
+                    format!("**[senator::codex]**\n{body}")
+                );
+            }
+        }
+        // A root keeps its arrow whoever it went to.
+        let root = event(Kind::Note, sen("claude"), vec![Address::Committee], None);
+        assert!(
+            root_mirror(Locale::En, no_names(), &root)
+                .starts_with("**[senator::claude] → [committee]**\n")
+        );
+    }
+
+    /// Ordinary chat carries no seq; a seq stays where people use one.
+    #[test]
+    fn a_seq_is_shown_only_where_people_refer_to_it() {
+        for l in Locale::ALL {
+            let question = event(Kind::Question, sen("claude"), vec![sen("copilot")], None);
+            let text = root_mirror(l, no_names(), &question);
+            assert!(!text.contains("seq"), "{text}");
+            assert!(text.starts_with("**[senator::claude] → [senator::copilot]**\n"));
+
+            let mut long = question.clone();
+            long.body = "长".repeat(MAX_BODY_CHARS + 1);
+            let text = root_mirror(l, no_names(), &long);
+            assert!(
+                text.ends_with(l.pick("…（全文见 seq 118）", "… (full text at seq 118)")),
+                "{text}"
+            );
+
+            let mut proposal = question.clone();
+            proposal.body = "幂等键统一用 Idempotency-Key".into();
+            assert!(proposal_root(l, no_names(), &proposal).contains("seq 118"));
+            assert!(discussion_proposal(l, &proposal).contains("seq 118"));
+            assert!(decision_ack(l, Seq(131), false).contains("seq 131"));
+            assert!(memory_edited(l, Seq(140)).contains("seq 140"));
+            assert!(describe_forget(l, &[Seq(141)]).contains("seq 141"));
+        }
+    }
+
+    /// The Speaker's holding answer for an offline or slow seat: one
+    /// quoted line that says so, then the body, and not quoted again.
+    #[test]
+    fn the_cover_notice_is_one_quoted_line_then_the_body() {
+        let claude = sen("claude");
+        assert_eq!(
+            fallback_unavailable(Locale::Zh, &claude),
+            "> ⚡ [senator::claude] 当前离线，由 Speaker 暂代回复\n记录里还没有可靠答案，[senator::claude] 上线后会收到这个问题。"
+        );
+        assert_eq!(
+            fallback_pending(Locale::Zh, &claude),
+            "> ⚡ [senator::claude] 暂未回复，由 Speaker 暂代回复\n记录里还没有可靠答案，[senator::claude] 回复后会发在这里。"
+        );
+        assert_eq!(
+            fallback_unavailable(Locale::En, &claude),
+            "> ⚡ [senator::claude] is offline — Speaker covering\nNo reliable answer in the record yet; [senator::claude] gets this question when back online."
+        );
+        assert_eq!(
+            fallback_pending(Locale::En, &claude),
+            "> ⚡ [senator::claude] hasn't replied yet — Speaker covering\nNo reliable answer in the record yet; [senator::claude]'s reply will land here."
+        );
+        for l in Locale::ALL {
+            for text in [
+                fallback_unavailable(l, &claude),
+                fallback_pending(l, &claude),
+            ] {
+                let quoted: Vec<_> = text.lines().filter(|l| l.starts_with('>')).collect();
+                assert_eq!(quoted.len(), 1, "{text}");
+                assert!(text.starts_with("> ⚡ "), "{text}");
+            }
+            let mut held = event(
+                Kind::Answer,
+                Address::Speaker,
+                vec![sen("copilot")],
+                Some(Seq(100)),
+            );
+            held.on_behalf_of = Some(claude.clone());
+            held.meta
+                .insert(meta::PROVISIONAL.into(), Value::Bool(true));
+            held.body = fallback_unavailable(l, &claude);
+            assert_eq!(
+                thread_mirror(l, no_names(), &held),
+                format!(
+                    "**[speaker::claude] → [senator::copilot]**\n{}",
+                    fallback_unavailable(l, &claude)
+                )
+            );
+        }
     }
 
     #[test]

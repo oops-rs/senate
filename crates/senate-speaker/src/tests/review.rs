@@ -263,7 +263,10 @@ async fn m1_catching_up_does_not_answer_what_was_answered_further_down() {
     assert_eq!(events.len(), 4, "the triage note too: {events:#?}");
     let texts = rig.surface.texts();
     assert_eq!(texts.len(), 2, "the question and her answer: {texts:?}");
-    assert_eq!(texts[1], "[senator::claude] 30 天");
+    assert_eq!(
+        texts[1],
+        "**[senator::claude] → [senator::copilot]**\n30 天"
+    );
 }
 
 #[tokio::test]
@@ -341,8 +344,14 @@ async fn m6_an_answer_to_a_note_is_mirrored_like_an_answer_to_a_question() {
     let (note_answer, question_answer) = (&posts[2], &posts[3]);
     assert_eq!(note_answer.target, reply_to("m_n"));
     assert_eq!(question_answer.target, reply_to("m_q"));
-    assert_eq!(note_answer.markdown, "[senator::claude] 收到，已按 30 天");
-    assert_eq!(question_answer.markdown, "[senator::claude] 已经改了");
+    assert_eq!(
+        note_answer.markdown,
+        "**[senator::claude] → [senator::pm]**\n收到，已按 30 天"
+    );
+    assert_eq!(
+        question_answer.markdown,
+        "**[senator::claude] → [senator::pm]**\n已经改了"
+    );
     assert_eq!(note_answer.thread_ref, note_ack.thread_ref);
     assert_eq!(question_answer.thread_ref, question_ack.thread_ref);
     assert!(

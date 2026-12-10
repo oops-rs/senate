@@ -8,7 +8,7 @@ use senate_core::{
     WorkState,
 };
 
-use super::{SeatNames, author, body, cut, one_line, person, quoted_for, senator, signature_of};
+use super::{SeatNames, author, body, cut, headed, one_line, person, senator, signature_of};
 use crate::syntax::usage;
 
 /// Characters of the instruction in a card's title and a one-line reason.
@@ -527,12 +527,11 @@ pub(crate) fn thread_mirror_covering(
     event: &Event,
     old: &SenatorName,
 ) -> String {
-    let label = covering_label(l, names, event, old);
-    let body = body(l, event);
-    match quoted_for(event, &body) {
-        None => format!("{label} {body}"),
-        Some(quote) => format!("{label}\n{quote}"),
-    }
+    headed(
+        &covering_label(l, names, event, old),
+        event,
+        &body(l, event),
+    )
 }
 
 /// The same for a people group, signed.
@@ -689,7 +688,7 @@ mod tests {
         let old = path("claude");
         assert_eq!(
             thread_mirror_covering(Locale::Zh, no_names(), &e, &old),
-            "[senator::copilot]（接手 [senator::claude]） 做到第二步了"
+            "**[senator::copilot]（接手 [senator::claude]）**\n做到第二步了"
         );
         assert!(
             signed_covering(Locale::Zh, no_names(), &e, &old)
@@ -699,7 +698,7 @@ mod tests {
         );
         assert_eq!(
             thread_mirror_covering(Locale::En, no_names(), &e, &old),
-            "[senator::copilot] (covering for [senator::claude]) 做到第二步了"
+            "**[senator::copilot] (covering for [senator::claude])**\n做到第二步了"
         );
         assert!(
             signed_covering(Locale::En, no_names(), &e, &old).ends_with(
