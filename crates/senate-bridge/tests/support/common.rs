@@ -302,6 +302,10 @@ pub struct Inner {
     pub searches: Vec<(String, String, Option<usize>)>,
     /// `GET .../brief` answers 500 while set.
     pub brief_broken: bool,
+    /// `GET .../batch-context` answers 503 while set.
+    pub batch_context_broken: bool,
+    /// How many `GET .../batch-context` were asked.
+    pub batch_contexts: usize,
     /// The next brief handler signals arrival and waits for release.
     brief_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// Every `GET /v1/resolve`: `(name, committee)`.
@@ -1134,6 +1138,37 @@ async fn brief(State(st): St, UrlPath(committee): UrlPath<String>, headers: Head
 
 /// `GET .../presence`: no live presence here, only each seat's duty
 /// folded from the committee's events.
+async fn batch_context(
+    State(st): St,
+    UrlPath(committee): UrlPath<String>,
+    Query(q): Query<senate_core::BatchContextQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = auth(&st, &headers) {
+        return r;
+    }
+    let mut inner = st.inner.lock().unwrap();
+    inner.batch_contexts += 1;
+    if inner.batch_context_broken {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let events = inner.events.get(&committee).cloned().unwrap_or_default();
+    let thread = |root: Seq| -> Vec<Event> {
+        events
+            .iter()
+            .filter(|e| e.seq == root || e.thread == Some(root))
+            .cloned()
+            .collect()
+    };
+    Json(senate_core::BatchContext {
+        plan_thread: thread(q.plan_root),
+        dispatch_thread: thread(q.dispatch),
+        people: inner.roster.people(),
+        agents: inner.roster.agents(),
+    })
+    .into_response()
+}
+
 async fn presence(
     State(st): St,
     UrlPath(committee): UrlPath<String>,
@@ -1562,6 +1597,8 @@ impl FakeServer {
                 epoch: "epoch-1".into(),
                 searches: Vec::new(),
                 brief_broken: false,
+                batch_context_broken: false,
+                batch_contexts: 0,
                 secretaries: Default::default(),
                 refuse_secretaries: 0,
                 archived: Vec::new(),
@@ -1630,6 +1667,10 @@ impl FakeServer {
             .route("/v1/committees/{committee}/brief", get(brief))
             .route("/v1/committees/{committee}/memory", get(memory))
             .route("/v1/committees/{committee}/presence", get(presence))
+            .route(
+                "/v1/committees/{committee}/batch-context",
+                get(batch_context),
+            )
             .route("/v1/committees/{committee}/threads", get(threads))
             .route(
                 "/v1/committees/{committee}/checkpoints/latest",
@@ -1729,6 +1770,14 @@ impl FakeServer {
     }
 
     /// Make `GET .../brief` fail (500) or work again.
+    pub fn set_batch_context_broken(&self, broken: bool) {
+        self.state.inner.lock().unwrap().batch_context_broken = broken;
+    }
+
+    pub fn batch_contexts(&self) -> usize {
+        self.state.inner.lock().unwrap().batch_contexts
+    }
+
     pub fn set_brief_broken(&self, broken: bool) {
         self.state.inner.lock().unwrap().brief_broken = broken;
     }
@@ -1792,6 +1841,11 @@ impl FakeServer {
             .roster
             .seat(path(agent), &name(owner))
             .unwrap();
+    }
+
+    /// Unseat `agent`, as a replaced or removed seat is.
+    pub fn unseat(&self, agent: &str) {
+        self.state.inner.lock().unwrap().roster.unseat(&path(agent));
     }
 
     /// Make `/v1/me` name `speaker` as holding the Speaker's seat.

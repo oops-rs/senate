@@ -1050,7 +1050,10 @@ impl Shared {
         let items = if hosted_start {
             Vec::new()
         } else {
-            self.hook_items(session, &committee)?
+            let items = self.hook_items(session, &committee)?;
+            // A batch dispatch is checked against its plan again right
+            // before a hook hands it over ([`super::batch`]).
+            self.recheck_batches(items).await.map_err(internal)?
         };
 
         let mut parts = Vec::new();

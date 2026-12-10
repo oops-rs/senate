@@ -7,6 +7,7 @@ mod agents;
 mod agreement;
 mod announcement;
 mod basis_brain;
+mod batch_plan;
 mod continuity;
 mod decisions;
 mod desk;

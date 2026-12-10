@@ -139,6 +139,11 @@ impl Engine {
                 render::own_agent_reason(l),
             )));
         }
+        if senate_core::is_dispatch(event) {
+            // A batch dispatch: only the deterministic scope check against
+            // a person's plan may release it; anything else fails closed.
+            return self.batch_verdict(event).await.map(Some);
+        }
         if event.kind == Kind::Request {
             return Ok(Some(ruled(
                 TriageVerdict::NeedsHuman,
@@ -161,6 +166,41 @@ impl Engine {
         };
         self.start_triage(&event.committee, event.seq, input);
         Ok(None)
+    }
+
+    /// The verdict on a batch dispatch ([`senate_core::batch_plan`]): granted
+    /// when [`senate_core::authorize_dispatch`] finds it within an active
+    /// plan a person granted in the plan's thread, else refused with the
+    /// reason, which parks it on a person. Never the Brain's to judge.
+    async fn batch_verdict(&self, event: &Event) -> Result<TriagePayload, Stall> {
+        let l = self.locale(&event.committee);
+        let plan_thread = match senate_core::BatchDispatch::of(event) {
+            Some(dispatch) => {
+                self.hub
+                    .thread(&event.committee, dispatch.parent_root)
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        let verdict = senate_core::authorize_dispatch(
+            event,
+            &plan_thread,
+            &self.roster.people(),
+            |seat| self.roster.is_agent(seat),
+            chrono::Utc::now(),
+        );
+        Ok(match verdict {
+            Ok(grant) => grant.triage(l),
+            Err(refusal) => {
+                tracing::info!(
+                    committee = %event.committee,
+                    seq = %event.seq,
+                    reason = %refusal.reason(senate_core::Locale::En),
+                    "batch dispatch refused by the scope check"
+                );
+                refusal.triage(l)
+            }
+        })
     }
 
     /// Ask the Brain to judge, within `triage_deadline_secs`; the verdict

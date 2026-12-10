@@ -640,6 +640,29 @@ pub(crate) fn request_reason(
             format!("将 {senator} 从 {committee} 撤席"),
             format!("Unseat {senator} from {committee}"),
         ),
+        Request::BatchGrant {
+            committee,
+            repo,
+            base_sha,
+            seat,
+            batches,
+            expires_at,
+            ..
+        } => {
+            let sha = &base_sha[..base_sha.len().min(12)];
+            let n = batches.len();
+            let at = expires_at.format("%Y-%m-%d %H:%M UTC");
+            locale.pick(
+                format!("在 {committee} 授予批次计划：{repo}@{sha}，{n} 个批次给 {seat} 执行，{at} 过期"),
+                format!("Grant batch plan on {committee}: {repo}@{sha}, {n} batch(es) for {seat}, expires {at}"),
+            )
+        }
+        Request::BatchRevoke {
+            committee, plan, ..
+        } => locale.pick(
+            format!("撤销 {committee} 上的批次计划 {plan}"),
+            format!("Revoke batch plan {plan} on {committee}"),
+        ),
         Request::Joint(crate::ipc::JointRequest::Open { mandate }) => locale.pick(
             format!("确认联席授权 {}", mandate.command()),
             format!("Confirm joint mandate {}", mandate.command()),
@@ -1543,6 +1566,65 @@ mod tests {
     use super::*;
     use crate::ipc::Request;
     use senate_observe::{AdminRequest, LinePolicy};
+
+    /// A grant is the person's own act on Touch ID, never an agent's or a
+    /// remote one's, and the prompt names its trusted scope; revoking only
+    /// takes authority away.
+    #[test]
+    fn a_batch_grant_needs_the_person_and_says_its_scope() {
+        use crate::daemon::approval_guard::{
+            RequestEffect, always_requires_touch, person_only, refused_behind_ssh, request_effect,
+        };
+        let expires = chrono::DateTime::parse_from_rfc3339("2026-12-11T18:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let grant = Request::BatchGrant {
+            committee: "senate".parse().unwrap(),
+            thread: senate_core::Seq(12),
+            repo: "oops-rs/office".into(),
+            base_sha: "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into(),
+            caller: "claude-1".parse().unwrap(),
+            seat: "codex-2".parse().unwrap(),
+            batches: vec!["a".into(), "b".into(), "c".into()],
+            actions: vec![senate_core::BatchAction::Test],
+            expires_at: expires,
+            evaluation: None,
+            note: None,
+            id: EventId::new(),
+        };
+        let plan = EventId::new();
+        let revoke = Request::BatchRevoke {
+            committee: "senate".parse().unwrap(),
+            thread: senate_core::Seq(12),
+            plan: plan.clone(),
+            reason: None,
+            id: EventId::new(),
+        };
+        assert_eq!(request_effect(&grant), RequestEffect::Presence);
+        assert!(required(&grant) && always_requires_touch(&grant));
+        assert_eq!(request_effect(&revoke), RequestEffect::Operator);
+        assert!(refused_behind_ssh(&revoke));
+        for r in [&grant, &revoke] {
+            assert!(person_only(r).is_some_and(|m| m.contains("senate batch")));
+        }
+        let en = request_reason(&grant, "alice", Locale::En);
+        for part in [
+            "senate",
+            "oops-rs/office@0a6e8a10c0ff",
+            "3 batch(es)",
+            "codex-2",
+            "2026-12-11 18:00 UTC",
+        ] {
+            assert!(en.contains(part), "{part}: {en}");
+        }
+        let zh = request_reason(&grant, "alice", Locale::Zh);
+        assert!(zh.contains("3 个批次") && zh.contains("codex-2"), "{zh}");
+        let en = request_reason(&revoke, "alice", Locale::En);
+        assert!(
+            en.contains(&plan.to_string()) && en.contains("senate"),
+            "{en}"
+        );
+    }
 
     #[test]
     fn sensitive_requests_do_not_accept_client_assertions_of_presence() {

@@ -16,6 +16,7 @@
 //!   seat or a Speaker from anywhere.
 //! - [`mention`]: the same ids as written in running text, in brackets:
 //!   `[senator::claude]`, `[speaker::claude]`, `[ledger::senator::codex]`.
+//! - [`batch_plan`]: person-scoped batch authorization and its scope check.
 //! - [`alias`]: senator aliases, each on the committee it was given in,
 //!   and how a bare or qualified alias resolves.
 //! - [`roster`]: who sits in one Senate, the rules that hold for it, who may
@@ -81,6 +82,7 @@
 pub mod address;
 pub mod alias;
 pub mod api;
+pub mod batch_plan;
 pub mod brief;
 pub mod chair;
 pub mod chat_sim;
@@ -109,6 +111,13 @@ pub mod work;
 
 pub use address::{Address, AddressParseError, Guest, GuestError, MAX_GUEST_ID_LEN};
 pub use api::{ChildSeat, ChildSeats, ChildSenate};
+pub use batch_plan::{
+    BatchAction, BatchContext, BatchContextQuery, BatchDelivery, BatchDispatch, BatchGrant,
+    BatchPlan, BatchPlanRevocation, BatchProgress, BatchReceipt, BatchReceiptPhase, BatchRefusal,
+    BatchStage, DeliveryCheck, RULE_BATCH_PLAN, RULE_BATCH_REFUSED, ReconcileReason,
+    authorize_dispatch, batch_progress, batch_stage, delivery_check, is_agent_request_in_thread,
+    is_dispatch,
+};
 pub use brief::{Brief, BriefBuilder};
 pub use chair::{ChairFold, ChairPayload, ChairSource};
 pub use committee_seat::{

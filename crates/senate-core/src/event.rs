@@ -841,6 +841,24 @@ pub mod meta {
     pub const JOINT_RECIPIENT: &str = "joint_recipient";
     pub const JOINT_AUTHORIZER: &str = "joint_authorizer";
     pub const EXECUTION_AUTH: &str = "execution_auth";
+    /// On a person's `note` in an evaluation's thread: a
+    /// [`BatchPlan`](crate::batch_plan::BatchPlan), the person's typed,
+    /// scoped grant for an agent's batch dispatches. Only a person writes it,
+    /// as themselves; the server refuses it from anyone else.
+    pub const BATCH_PLAN: &str = "batch_plan";
+    /// On a person's `note` in a plan's thread: a
+    /// [`BatchPlanRevocation`](crate::batch_plan::BatchPlanRevocation). Only
+    /// a person writes it.
+    pub const BATCH_PLAN_REVOKE: &str = "batch_plan_revoke";
+    /// On a root `request`: a [`BatchDispatch`](crate::batch_plan::BatchDispatch),
+    /// what it asks for under a plan. A claim, never a grant: only
+    /// [`authorize_dispatch`](crate::batch_plan::authorize_dispatch) grants it.
+    pub const BATCH_DISPATCH: &str = "batch_dispatch";
+    /// On the execution seat's event in a dispatch's own thread: a
+    /// [`BatchReceipt`](crate::batch_plan::BatchReceipt), the runner's typed
+    /// report that it started, completed or failed exactly that dispatch.
+    /// The only thing that advances a dispatch past *delivered*.
+    pub const BATCH_RECEIPT: &str = "batch_receipt";
     /// On a person's in-person desk act ([`DESK_PERSON`], with a direct
     /// [`EXECUTION_AUTH`] when it carries one) and its receipt: the desk
     /// secretary that asked for the person's one-shot confirmation, as a

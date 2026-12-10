@@ -1060,6 +1060,23 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    /// `GET .../batch-context`: the plan's thread, the dispatch's own, the
+    /// people and the agents seated now, for a batch dispatch's
+    /// delivery-time check ([`senate_core::delivery_check`]).
+    pub async fn batch_context(
+        &self,
+        committee: &CommitteeId,
+        query: &senate_core::BatchContextQuery,
+    ) -> Result<senate_core::BatchContext, ApiClientError> {
+        let _permit = self.short_request().await;
+        let resp = self
+            .authed(self.http.get(self.url(&api::batch_context_path(committee))))
+            .query(query)
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     /// `GET .../presence`: each agent's presence on the committee.
     pub async fn presence(&self, committee: &CommitteeId) -> Result<PresencePage, ApiClientError> {
         let _permit = self.short_request().await;

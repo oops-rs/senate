@@ -1212,6 +1212,7 @@ macro_rules! request_selector {
             | Request::Brief { session, .. }
             | Request::Bound { session, .. }
             | Request::Task { session, .. }
+            | Request::BatchReceipt { session, .. }
             | Request::Escalate { session, .. }
             | Request::Take { session, .. }
             | Request::ThreadMutate { session, .. }
@@ -1323,6 +1324,8 @@ macro_rules! request_selector {
             | Request::DeskDecide { .. }
             | Request::DeskApproveBatch { .. }
             | Request::RecordDecision { .. }
+            | Request::BatchGrant { .. }
+            | Request::BatchRevoke { .. }
             | Request::SetSecretarySession { .. }
             | Request::Desk { .. }
             | Request::SetUnsafeMode { .. }

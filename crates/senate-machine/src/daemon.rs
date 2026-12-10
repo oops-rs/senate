@@ -173,6 +173,7 @@ mod acp_approvals;
 mod activity;
 pub mod approval_guard;
 mod auto_resume;
+mod batch;
 mod cleanup;
 mod committee_ops;
 pub mod default_secretary;
@@ -656,6 +657,9 @@ pub(crate) struct Shared {
     display_aliases: Mutex<Option<(Instant, senate_core::alias::KnownAliases)>>,
     host_notices_ready: Notify,
     active_stop_notices: Mutex<BTreeMap<EventId, SenatorName>>,
+    /// When a batch dispatch whose delivery-time check the server could
+    /// not answer is checked again ([`batch`]).
+    batch_recheck: Mutex<Option<Instant>>,
     hosted_approvals: hosted_approvals::Monitor,
     terminal_use: terminal_use::Monitor,
     hook_drops: Mutex<HookDrops>,
@@ -1410,6 +1414,7 @@ impl Shared {
             escalations: Mutex::new(BTreeMap::new()),
             host_notices_ready: Notify::new(),
             active_stop_notices: Mutex::new(BTreeMap::new()),
+            batch_recheck: Mutex::new(None),
             hosted_approvals: hosted_approvals::Monitor::default(),
             terminal_use: terminal_use::Monitor::default(),
             hook_drops: Mutex::new(HookDrops::default()),

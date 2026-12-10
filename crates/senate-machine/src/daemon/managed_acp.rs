@@ -296,6 +296,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::Checkpoint { .. }
         | Request::Send { .. }
         | Request::ChatThread { .. }
+        | Request::BatchReceipt { .. }
         | Request::Thread { .. } => None,
 
         Request::Conference(conference) => match conference {
@@ -391,6 +392,8 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         Request::Say { .. }
         | Request::Take { .. }
         | Request::RecordDecision { .. }
+        | Request::BatchGrant { .. }
+        | Request::BatchRevoke { .. }
         | Request::ChatSend { .. }
         | Request::SetCard { .. }
         | Request::RemoteControl { .. }
