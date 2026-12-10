@@ -120,6 +120,92 @@ async fn main() {
         };
         common::seat_secretary(&mut w, state);
     }
+    // FAKE_A2A=1: add two external A2A secretaries (`ios-bugfix-bot`,
+    // `data-query-bot`) and sample threads on `office` for GUI preview.
+    if std::env::var("FAKE_A2A").is_ok_and(|v| v == "1") {
+        use chrono::{Duration as ChronoDuration, Utc};
+        use senate_core::{CommitteeId, Kind, Seq, StatusState};
+        use senate_machine::ipc::{A2aCard, A2aConnection, A2aSecretaryRow};
+
+        let office = CommitteeId::new("office").unwrap();
+        let now = Utc::now();
+        w.sessions.a2a_secretaries = vec![
+            A2aSecretaryRow {
+                name: "ios-bugfix-bot".parse().unwrap(),
+                session_id: "a2a:secretary-ios-bugfix-bot".into(),
+                url: "https://dial.internal/a2a/ios-bugfix".into(),
+                committees: vec![office.clone()],
+                allowed_committees: vec!["ios-*".into(), "ios-bugfix".into()],
+                connection: A2aConnection::Connected,
+                error: None,
+                restarts: 0,
+                active_turns: 1,
+                connected_at: Some(now - ChronoDuration::minutes(24)),
+                on_desk: true,
+                duty: Some("多项目 iOS Bugfix 总调度（查旧会话、按单隔离派发 Codex）".into()),
+                card: Some(A2aCard {
+                    name: "iOS Bugfix Dispatcher".into(),
+                    description: "Routes iOS bug tickets across projects".into(),
+                    skills: vec![
+                        "triage-ios-bug".into(),
+                        "dispatch-fix".into(),
+                        "list-topics".into(),
+                    ],
+                }),
+            },
+            A2aSecretaryRow {
+                name: "data-query-bot".parse().unwrap(),
+                session_id: "a2a:secretary-data-query-bot".into(),
+                url: "https://dial.internal/a2a/data-query".into(),
+                committees: vec![office.clone()],
+                allowed_committees: vec!["data-*".into()],
+                connection: A2aConnection::Reconnecting,
+                error: Some("upstream 503: retrying in 8s".into()),
+                restarts: 2,
+                active_turns: 0,
+                connected_at: None,
+                on_desk: true,
+                duty: Some("取数机器人总调度（按话题隔离 SQL 与报表校验）".into()),
+                card: Some(A2aCard {
+                    name: "Data Query Router".into(),
+                    description: "Multi-topic data query coordinator".into(),
+                    skills: vec!["sql-query".into(), "list-topics".into()],
+                }),
+            },
+        ];
+
+        let mut t1 = common::suspended(
+            801,
+            "[Lama Ludo iOS] #BUG-4421 房间内切换语言后头像框闪烁（base: release/2.8.4）",
+            "ios-bugfix-bot",
+        );
+        t1.kind = Kind::Request;
+        t1.state = StatusState::Active;
+        t1.answered = true;
+        t1.triage = None;
+        t1.reason = None;
+        t1.updated = Seq(805);
+        t1.since_ts = now - ChronoDuration::minutes(18);
+        w.threads.push(t1);
+        w.committee_of.insert(801, office.clone());
+
+        let mut t2 = common::suspended(
+            810,
+            "[Lama Ludo iOS] #BUG-4435 支付回调弱网重试偶发双弹窗（base: main）",
+            "ios-bugfix-bot",
+        );
+        t2.kind = Kind::Request;
+        t2.state = StatusState::Processing;
+        t2.answered = false;
+        t2.triage = None;
+        t2.reason = None;
+        t2.updated = Seq(813);
+        t2.since_ts = now - ChronoDuration::minutes(6);
+        w.threads.push(t2);
+        w.committee_of.insert(810, office.clone());
+
+        println!("FAKE_A2A: 2 A2A secretaries + 2 office threads");
+    }
     // FAKE_HISTORY=N: ended and stopped sessions in History (36 by default).
     let history = std::env::var("FAKE_HISTORY")
         .ok()
