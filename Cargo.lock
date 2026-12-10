@@ -2750,6 +2750,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "senate"
+version = "0.29.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "dirs",
+ "flate2",
+ "futures",
+ "hex",
+ "libc",
+ "pty-process",
+ "reqwest",
+ "rmcp",
+ "rusqlite",
+ "rustix",
+ "senate-a2a",
+ "senate-acp",
+ "senate-bridge",
+ "senate-core",
+ "senate-log",
+ "senate-machine",
+ "senate-observe",
+ "senate-observe-protocol",
+ "senate-remote-admin",
+ "senate-server",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml 0.8.23",
+ "uuid",
+ "vt100",
+]
+
+[[package]]
 name = "senate-a2a"
 version = "0.29.0"
 dependencies = [
@@ -2823,26 +2863,18 @@ dependencies = [
  "futures",
  "hex",
  "iana-time-zone",
- "libc",
- "pty-process",
  "qrcode",
  "reqwest",
- "rmcp",
- "rusqlite",
- "rustix",
  "semver",
  "senate-a2a",
  "senate-acp",
  "senate-core",
- "senate-log",
  "senate-machine",
  "senate-markdown",
  "senate-observe",
  "senate-observe-client",
  "senate-observe-protocol",
- "senate-remote-admin",
  "senate-scene",
- "senate-server",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2850,12 +2882,9 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-stream",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
- "uuid",
- "vt100",
  "zip",
 ]
 

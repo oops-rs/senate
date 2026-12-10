@@ -92,7 +92,7 @@ repo="$app_dir/../.."
 helper_timestamp=--timestamp=none
 [[ $notarize == 1 ]] && helper_timestamp=--timestamp
 SENATE_REMOTE_ADMIN_SIGN_IDENTITY="$identity" SENATE_REMOTE_ADMIN_TIMESTAMP="$helper_timestamp" \
-  "$repo/deploy/build-remote-admin.sh" "$app_dir/$out"
+  "$repo/scripts/deploy/build-remote-admin.sh" "$app_dir/$out"
 helper_sha="$(awk 'NR == 1 { print $1 }' "$out/senate-remote-admin.sha256")"
 [[ "$helper_sha" =~ ^[0-9a-f]{64}$ ]] || die "invalid administrator artifact checksum"
 export SENATE_REMOTE_ADMIN_SHA256="$helper_sha"
@@ -104,7 +104,7 @@ else
   unset SENATE_PERSON_TEAM_ID
 fi
 cargo build --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "$repo/target" \
-  -p senate-bridge -p senated --bin senate --bin senated
+  -p senate -p senated --bin senate --bin senated
 cp "$repo/target/release/senate" "$out/senate"
 cp "$repo/target/release/senated" "$out/senated"
 # Signed as the CLI archive's are (dev.senate.cli, dev.senate.daemon), with

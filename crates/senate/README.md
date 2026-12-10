@@ -8,7 +8,6 @@ that Claude Code, Codex and the Antigravity CLI (agy) use.
 cargo install senate
 ```
 
-This package only carries the name. The command is implemented in
-[`senate-bridge`](https://crates.io/crates/senate-bridge), and both packages
-install the same `senate` binary, so install one of them, not both. The daemon
+This package builds the `senate` binary; the command is implemented in the
+[`senate-bridge`](https://crates.io/crates/senate-bridge) library. The daemon
 is a separate package, [`senated`](https://crates.io/crates/senated).

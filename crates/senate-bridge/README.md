@@ -6,7 +6,7 @@ The `senate` command: a person's coding-agent sessions joined to committee logs.
 
 ## Install the command
 
-The command is published as the [`senate`](https://crates.io/crates/senate) package, which installs the same binary:
+The command is published as the [`senate`](https://crates.io/crates/senate) package, which builds its binary from this library:
 
 ```sh
 cargo install senate senated

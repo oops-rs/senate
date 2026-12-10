@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A reproducible Senate machine to measure, and its headline numbers.
 
-    cargo build --profile perf -p senated -p senate-bridge --bins
+    cargo build --profile perf -p senated -p senate --bins
     scripts/perf/bench.py setup          # an isolated machine under /tmp/senate-perf
     scripts/perf/bench.py run            # print the numbers (--json FILE keeps them)
     scripts/perf/bench.py stop           # end what setup started, and only that
@@ -280,7 +280,7 @@ def setup(fx: Fixture, args: argparse.Namespace) -> None:
     for binary in (fx.senate, fx.senated):
         if not binary.exists():
             raise SystemExit(
-                f"{binary} is missing: cargo build --profile perf -p senated -p senate-bridge --bins"
+                f"{binary} is missing: cargo build --profile perf -p senated -p senate --bins"
             )
     fx.home.mkdir(parents=True)
     fx.work.mkdir()

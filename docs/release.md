@@ -2,7 +2,7 @@
 
 A release is the Rust crates on crates.io, a `vX.Y.Z` tag, and the macOS app
 built from the same commit. One script does the part that is only editing:
-`deploy/bump-version.sh`. Everything that leaves the machine (push, tag,
+`scripts/deploy/bump-version.sh`. Everything that leaves the machine (push, tag,
 publish) is done by hand, on the owner's word, and the script does none of it.
 
 ## 1. Before
@@ -19,22 +19,20 @@ cargo test --workspace --no-fail-fast -- --test-threads=4
 ## 2. Version
 
 ```sh
-deploy/bump-version.sh 0.14.0
+scripts/deploy/bump-version.sh 0.14.0
 ```
 
-It writes the version in every place that states it and refreshes both lock
-files:
+It writes the version in every place that states it and refreshes the lock
+file:
 
 | File | What |
 | :--- | :--- |
 | `Cargo.toml` | the workspace version, and the version of each workspace crate in `[workspace.dependencies]` |
-| `shim/senate/Cargo.toml` | the package version, and `senate-bridge`'s |
 | `apps/macos/project.yml` | `MARKETING_VERSION` |
 | `README.md` | the Version column of the crate table |
 | `Cargo.lock` | `cargo update -w` |
-| `shim/senate/Cargo.lock` | `cargo update -p senate-bridge -p senate-core`, run in `shim/senate` |
 
-`deploy/bump-version.sh --check` says the version and fails when a place
+`scripts/deploy/bump-version.sh --check` says the version and fails when a place
 states another one; the test `release_version` runs it with the workspace
 tests, so a place left behind fails the gate. `--no-lock` leaves the lock
 files alone. A place that is not in the table above is not known to the
@@ -43,7 +41,7 @@ script: add it there and to the script together.
 ## 3. Commit
 
 Review the diff: it is the version in those files and the workspace crates'
-entries in the two lock files, nothing else. Then:
+entries in the lock file, nothing else. Then:
 
 ```sh
 git commit -am "Release 0.14.0"
@@ -67,14 +65,11 @@ Each of these is done by hand, on the owner's word:
 git tag v0.14.0
 git push origin main v0.14.0
 cargo publish --workspace --exclude senate-e2e --exclude senate-app-core
-cargo publish --manifest-path shim/senate/Cargo.toml
 ```
 
-The workspace first, then the shim: `shim/senate` is the `senate` package on
-crates.io, outside the workspace, and depends on the `senate-bridge` just
-published. Within the workspace cargo orders the crates by their
-dependencies (`senate-remote-admin` and `senate-ipc` before
-`senate-machine`, and that before `senate-bridge`, which depends on it).
+Cargo orders the crates by their dependencies (`senate-remote-admin` and
+`senate-ipc` before `senate-machine`, that before `senate-bridge`, and that
+before `senate`, the package that builds the `senate` command).
 
 A published version cannot be replaced. If something is wrong after this
 step, the fix is the next patch version.
@@ -141,7 +136,7 @@ their own terminal, against the signed binaries and Senate.app
 `scripts/release.sh` left in `apps/macos/build/release/`:
 
 ```sh
-deploy/stage-check.sh apps/macos/build/release ~/.senate/bin/senate
+scripts/deploy/stage-check.sh apps/macos/build/release ~/.senate/bin/senate
 ```
 
 It starts the signed daemon as a disposable service with its own home beside

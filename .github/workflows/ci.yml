@@ -34,7 +34,7 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Check workspace version consistency
-        run: deploy/bump-version.sh --check
+        run: scripts/deploy/bump-version.sh --check
 
   test:
     name: Build & Test (${{ matrix.name }})
@@ -73,10 +73,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Build senate and senated
-        run: cargo build --locked -p senate-bridge -p senated --bin senate --bin senated
-
-      - name: Check shim/senate crate
-        run: cargo check --locked --manifest-path shim/senate/Cargo.toml --target-dir target
+        run: cargo build --locked -p senate -p senated --bin senate --bin senated
 
       - name: Smoke-test CLI and daemon binaries (Unix)
         if: runner.os != 'Windows'

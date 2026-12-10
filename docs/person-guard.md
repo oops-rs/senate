@@ -102,7 +102,7 @@ Before installing a release, run from your own terminal, in a checkout of the
 same revision:
 
 ```sh
-deploy/stage-check.sh build/release [~/.senate/bin/senate]
+scripts/deploy/stage-check.sh build/release [~/.senate/bin/senate]
 ```
 
 It starts the signed daemon as a disposable launchd job with its own label
@@ -120,7 +120,7 @@ pin admits it. It cleans up by label and recorded PIDs and ends
 with `READY TO INSTALL` or `NOT READY: <step>`.
 
 Build the launcher as a normal user with
-`sh deploy/build-host-guard.sh target/host-guard`. An administrator explicitly
+`sh scripts/deploy/build-host-guard.sh target/host-guard`. An administrator explicitly
 installs the trusted artifact with `sudo senate setup guard --helper <path>
 --sha256 <trusted-digest>`. The kernel must provide cgroup v2 and stable
 Unix peer PID handles. Restart the unprivileged daemon to pick up the

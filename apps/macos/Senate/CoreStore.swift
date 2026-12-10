@@ -326,7 +326,7 @@ final class CoreStore {
     }
 
     /// Set to `1` for a run that only connects to its daemon
-    /// (deploy/stage-check.sh runs the release's app beside the installed
+    /// (scripts/deploy/stage-check.sh runs the release's app beside the installed
     /// one so): no Dock icon, no notifications, and an empty scene folder of
     /// its own, so it changes nothing of the installed app's.
     nonisolated static let headlessEnv = "SENATE_APP_HEADLESS"

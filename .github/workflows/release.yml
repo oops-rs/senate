@@ -187,7 +187,7 @@ jobs:
             bins+=(--bin senatedw)
           fi
           cargo build --locked --release --target "${{ matrix.target }}" \
-            -p senate-bridge -p senated \
+            -p senate -p senated \
             "${bins[@]}"
 
       - name: Package Unix archive

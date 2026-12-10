@@ -8,10 +8,10 @@ publish = false
 description = "End-to-end tests: the real server, Speaker and bridge daemons, assembled by senated, against a generic fake chat platform."
 
 # Build the bridge CLI entry point under a distinct name so Cargo supplies
-# its exact path to tests without colliding with senate-bridge's binary.
+# its exact path to tests without colliding with the `senate` package's binary.
 [[bin]]
 name = "senate-e2e-cli"
-path = "../senate-bridge/src/main.rs"
+path = "../senate/src/main.rs"
 test = false
 bench = false
 

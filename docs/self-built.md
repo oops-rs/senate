@@ -39,7 +39,7 @@ to run when `SENATE_SELF_BUILT` is set.
 
 ```sh
 # CLI and daemon
-cargo build --release -p senate-bridge -p senated --features self-built
+cargo build --release -p senate -p senated --features self-built
 # The daemon must carry its identifier (re-sign after every build)
 codesign --force --sign - --identifier dev.senate.daemon target/release/senated
 

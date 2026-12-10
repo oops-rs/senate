@@ -81,7 +81,6 @@ and `native_codex`.
 
 - Running a real Codex (model turns) needs an isolated Codex credential.
 - Real Codex hooks need their Windows shell checked.
-- The `shim/senate` package also needs the stack flag.
 - A Windows service: Task Scheduler.
 
 ## Update, 2026-11-27: native re-baseline at main fbee6529
