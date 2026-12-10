@@ -123,8 +123,6 @@ enum Theme {
 
     enum Radius {
         static let code: CGFloat = 10
-        /// A pane of a split workspace (`PaneCard`).
-        static let pane: CGFloat = 12
         static let card: CGFloat = 16
         static let composer: CGFloat = 24
     }

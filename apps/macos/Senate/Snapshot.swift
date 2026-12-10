@@ -86,6 +86,27 @@ enum Snapshot {
                 NSApplication.shared.terminate(nil)
                 return
             }
+            // SENATE_APP_SNAPSHOT_SPLIT=1: only two senators side by side
+            // (a split pane on either half), then quit.
+            if ProcessInfo.processInfo.environment["SENATE_APP_SNAPSHOT_SPLIT"] == "1" {
+                let sessions = store.shownSessions
+                if sessions.count >= 2 {
+                    store.select(.session(sessions[0].sessionId))
+                    store.dropSession(sessions[1].sessionId, on: .trailing)
+                    try? await Task.sleep(for: .seconds(1.5))
+                    await shot("split")
+                    store.splitFocused = false
+                    await shot("split-main-focused")
+                    store.closeSplit()
+                    store.dropSession(sessions[1].sessionId, on: .leading)
+                    try? await Task.sleep(for: .seconds(1.5))
+                    await shot("split-leading")
+                    store.closeSplit()
+                    await shot("split-closed")
+                }
+                NSApplication.shared.terminate(nil)
+                return
+            }
             // Inbox, a thread, Approvals, a committee, sessions, Senates.
             store.place = .section(.inbox)
             store.folded = []

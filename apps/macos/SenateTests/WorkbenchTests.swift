@@ -35,40 +35,35 @@ import Testing
     }
 }
 
-@Suite struct SessionPaneLayoutTests {
-    private let size = CGSize(width: 1000, height: 600)
-
-    @Test func oneModeFillsThePage() {
-        for mode in [SessionViewMode.chat, .terminal] {
-            let layout = SessionPaneLayout(mode: mode, size: size, fraction: 0.5)
-            #expect(layout.chat == CGRect(origin: .zero, size: size))
-            #expect(layout.terminal == CGRect(origin: .zero, size: size))
-        }
-    }
-
-    @Test func splitSharesTheWidthInsetAndApart() {
-        let gap = SessionPaneLayout.gap
-        let layout = SessionPaneLayout(mode: .split, size: size, fraction: 0.5)
-        #expect(layout.chat.minX == gap)
-        #expect(layout.terminal.minX == layout.chat.maxX + gap)
-        #expect(layout.terminal.maxX == size.width - gap)
-        #expect(layout.chat.height == size.height - 2 * gap)
-        #expect(abs(layout.chat.width - layout.terminal.width) <= 1)
-    }
-
-    @Test func splitKeepsBothPanesUsable() {
-        let narrow = SessionPaneLayout(mode: .split, size: size, fraction: 0.01)
-        let wide = SessionPaneLayout(mode: .split, size: size, fraction: 0.99)
-        let shared = size.width - 3 * SessionPaneLayout.gap
-        #expect(abs(narrow.chat.width - shared * SessionPaneLayout.minFraction) <= 1)
-        #expect(abs(wide.chat.width - shared * SessionPaneLayout.maxFraction) <= 1)
-    }
-
-    @Test func theModeIsRememberedByName() {
-        #expect(SessionViewMode(rawValue: "split") == .split)
-        #expect(SessionViewMode.allCases.map(\.rawValue) == ["chat", "split", "terminal"])
+@Suite struct SessionViewModeTests {
+    @Test func twoModesEachFullBleed() {
+        #expect(SessionViewMode.allCases == [.chat, .terminal])
+        #expect(SessionViewMode.allCases.map(\.rawValue) == ["chat", "terminal"])
         #expect(!SessionViewMode.chat.showsTerminal)
-        #expect(SessionViewMode.split.showsTerminal && SessionViewMode.terminal.showsTerminal)
+        #expect(SessionViewMode.terminal.showsTerminal)
+        #expect(SessionViewMode(rawValue: "terminal") == .terminal)
+        #expect(SessionViewMode(rawValue: "nonsense") == nil)
+    }
+
+    /// The same session's Chat | Terminal side by side is gone: what an
+    /// earlier version remembered as `split` opens as Chat.
+    @Test func aRememberedSplitReadsAsChat() throws {
+        #expect(SessionViewMode(rawValue: "split") == .chat)
+        let suite = "senate-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(SessionViewMode.stored(in: defaults) == .chat, "nothing remembered")
+        defaults.set("split", forKey: SessionViewMode.key)
+        #expect(SessionViewMode.stored(in: defaults) == .chat)
+        defaults.set("terminal", forKey: SessionViewMode.key)
+        #expect(SessionViewMode.stored(in: defaults) == .terminal)
+        defaults.set("unknown", forKey: SessionViewMode.key)
+        #expect(SessionViewMode.stored(in: defaults) == .chat)
+    }
+
+    @Test func chatAndTerminalAreControlCommandOneAndTwo() {
+        #expect(SessionViewMode.chat.shortcut.key == "1")
+        #expect(SessionViewMode.terminal.shortcut.key == "2")
     }
 
     @Test func theSessionKeysAreDistinct() {
@@ -77,5 +72,55 @@ import Testing
         let names = keys.map { "\($0.modifiers.rawValue)-\($0.key.character)" }
         #expect(Set(names).count == names.count)
         #expect(SessionViewMode.allCases.allSatisfy { $0.shortcut.modifiers == [.control, .command] })
+    }
+}
+
+@Suite struct SplitPaneLayoutTests {
+    private let size = CGSize(width: 1001, height: 600)
+
+    @Test func unsplitTheMainPaneFillsTheContent() {
+        let frames = SplitPaneLayout.frames(size: size, side: nil, fraction: 0.3)
+        #expect(frames.main == CGRect(origin: .zero, size: size))
+        #expect(frames.pane == nil)
+        #expect(frames.dividerX == nil)
+    }
+
+    @Test func splitThePanesShareTheWidthEitherSideOfTheDivider() throws {
+        let d = SplitPaneLayout.divider
+        let trailing = SplitPaneLayout.frames(size: size, side: .trailing, fraction: 0.5)
+        let pane = try #require(trailing.pane)
+        #expect(trailing.main.minX == 0)
+        #expect(pane.minX == trailing.main.maxX + d)
+        #expect(pane.maxX == size.width)
+        #expect(trailing.main.height == size.height && pane.height == size.height)
+        #expect(abs(trailing.main.width - pane.width) <= 1)
+        #expect(trailing.dividerX == trailing.main.maxX + d / 2)
+
+        // On the leading half, the main pane moves to the trailing one; the
+        // fraction is still the leading pane's share.
+        let leading = SplitPaneLayout.frames(size: size, side: .leading, fraction: 0.3)
+        let left = try #require(leading.pane)
+        #expect(left.minX == 0)
+        #expect(leading.main.maxX == size.width)
+        #expect(abs(left.width - (size.width - d) * 0.3) <= 1)
+    }
+
+    @Test func splitKeepsBothPanesUsable() throws {
+        let shared = size.width - SplitPaneLayout.divider
+        let narrow = SplitPaneLayout.frames(size: size, side: .trailing, fraction: 0.01)
+        let wide = SplitPaneLayout.frames(size: size, side: .trailing, fraction: 0.99)
+        #expect(abs(narrow.main.width - shared * SplitPaneLayout.minFraction) <= 1)
+        #expect(abs(wide.main.width - shared * SplitPaneLayout.maxFraction) <= 1)
+        #expect(SplitPaneLayout.clamp(2) == SplitPaneLayout.maxFraction)
+        #expect(SplitPaneLayout.clamp(-1) == SplitPaneLayout.minFraction)
+    }
+
+    @Test func aDropGoesToTheHalfItIsOver() {
+        // Unsplit: either side of the middle.
+        #expect(SplitPaneLayout.side(at: 100, size: size, split: nil, fraction: 0.7) == .leading)
+        #expect(SplitPaneLayout.side(at: 900, size: size, split: nil, fraction: 0.7) == .trailing)
+        // Split: either side of the divider, wherever it is.
+        #expect(SplitPaneLayout.side(at: 600, size: size, split: .trailing, fraction: 0.7) == .leading)
+        #expect(SplitPaneLayout.side(at: 600, size: size, split: .trailing, fraction: 0.3) == .trailing)
     }
 }
