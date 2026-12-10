@@ -2026,6 +2026,7 @@ fn timeline_page(
         last_seq: last,
         items,
         working: working(w, session_id),
+        turns: Vec::new(),
     })
 }
 

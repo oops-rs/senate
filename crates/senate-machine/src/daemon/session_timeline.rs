@@ -106,21 +106,24 @@ impl Shared {
         let runtime = session.runtime;
         let path = timeline::path(&session);
         let limit = limit.unwrap_or(60).clamp(1, 300);
+        let person = self.person().to_string();
         let (page, unavailable_reason) = tokio::task::spawn_blocking(move || {
             let Some(path) = path else {
                 return Ok((None, None));
             };
             if runtime == Runtime::Agy {
-                return Ok(match timeline::agy::page(&path, direction, cursor, limit) {
-                    Ok(page) => (Some(page), None),
-                    Err(error) => (None, error.reason()),
-                });
+                return Ok(
+                    match timeline::agy::page_for(&path, direction, cursor, limit, Some(&person)) {
+                        Ok(page) => (Some(page), None),
+                        Err(error) => (None, error.reason()),
+                    },
+                );
             }
             let Ok(mut transcript) = Transcript::open(path, runtime) else {
                 return Ok((None, None));
             };
             transcript
-                .page(direction, cursor, limit)
+                .page_for(direction, cursor, limit, Some(&person))
                 .map(|page| (Some(page), None))
         })
         .await
@@ -145,6 +148,7 @@ impl Shared {
             has_older: page.has_older,
             has_newer: page.has_newer,
             items: page.items,
+            turns: page.turns,
         })
     }
 }

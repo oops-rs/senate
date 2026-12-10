@@ -264,13 +264,25 @@ impl Transcript {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn page(
         &mut self,
         direction: TimelineDirection,
         cursor: Option<u64>,
         limit: usize,
     ) -> io::Result<Page> {
+        self.page_for(direction, cursor, limit, None)
+    }
+
+    pub(crate) fn page_for(
+        &mut self,
+        direction: TimelineDirection,
+        cursor: Option<u64>,
+        limit: usize,
+        person: Option<&str>,
+    ) -> io::Result<Page> {
         let mut selected: VecDeque<TimelineItem> = VecDeque::new();
+        let mut turns = (direction == TimelineDirection::Tail).then(TurnAccumulator::default);
         let end = self.snapshot_len()?;
         let keep_latest = direction != TimelineDirection::After;
         let mut oldest = None;
@@ -285,6 +297,9 @@ impl Transcript {
                     selected[index] = item;
                 }
                 continue;
+            }
+            if let Some(acc) = turns.as_mut() {
+                acc.push(&item, person);
             }
             oldest.get_or_insert(seq);
             newest = Some(seq);
@@ -321,6 +336,7 @@ impl Transcript {
                 .zip(items.last().map(|item| item.seq).or(cursor))
                 .is_some_and(|(newest, last)| newest > last),
             items,
+            turns: turns.map_or_else(Vec::new, TurnAccumulator::finish),
         })
     }
 
@@ -355,6 +371,96 @@ pub(crate) struct Page {
     pub items: Vec<TimelineItem>,
     pub has_older: bool,
     pub has_newer: bool,
+    pub turns: Vec<crate::ipc::TimelineTurnSummary>,
+}
+
+const MAX_TURN_SUMMARIES: usize = 500;
+
+#[derive(Default)]
+pub(crate) struct TurnAccumulator {
+    turns: VecDeque<crate::ipc::TimelineTurnSummary>,
+}
+
+impl TurnAccumulator {
+    pub(crate) fn push(&mut self, item: &TimelineItem, person: Option<&str>) {
+        match &item.kind {
+            TimelineKind::UserMessage { text } => {
+                self.push_turn(item.seq, excerpt(text, 1), item.ts);
+            }
+            TimelineKind::SenateMessage { from, text, .. }
+                if is_person_sender(from.as_deref(), person) =>
+            {
+                self.push_turn(item.seq, excerpt(text, 1), item.ts);
+            }
+            TimelineKind::AssistantMessage { text } => {
+                if let Some(last) = self.turns.back_mut()
+                    && last.reply_preview.is_none()
+                {
+                    let preview = excerpt(text, 2);
+                    if !preview.is_empty() {
+                        last.reply_preview = Some(preview);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_turn(&mut self, seq: u64, prompt: String, ts: Option<DateTime<Utc>>) {
+        if self.turns.len() == MAX_TURN_SUMMARIES {
+            self.turns.pop_front();
+        }
+        self.turns.push_back(crate::ipc::TimelineTurnSummary {
+            seq,
+            prompt,
+            reply_preview: None,
+            ts,
+        });
+    }
+
+    pub(crate) fn finish(self) -> Vec<crate::ipc::TimelineTurnSummary> {
+        self.turns.into_iter().collect()
+    }
+}
+
+fn is_person_sender(from: Option<&str>, person: Option<&str>) -> bool {
+    let Some(from) = from.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if from.contains("(your user)") {
+        return true;
+    }
+    let Some(person) = person.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    fn normalize(raw: &str) -> &str {
+        let s = raw.trim().trim_start_matches('[').trim_end_matches(']');
+        let s = s.split(" (").next().unwrap_or(s).trim();
+        s.strip_prefix("senator::").unwrap_or(s).trim()
+    }
+    let sender = normalize(from);
+    let me = normalize(person);
+    !sender.is_empty() && sender.eq_ignore_ascii_case(me)
+}
+
+fn excerpt(text: &str, lines: usize) -> String {
+    // Bound work on very large messages, keeping the first nonblank lines.
+    let mut prefix = text;
+    if prefix.len() > 2048 {
+        let mut end = 2048;
+        while end > 0 && !prefix.is_char_boundary(end) {
+            end -= 1;
+        }
+        prefix = &prefix[..end];
+    }
+    prefix
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(lines)
+        .map(|line| line.chars().take(180).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 struct Change {

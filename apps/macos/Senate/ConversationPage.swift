@@ -205,7 +205,7 @@ final class ConversationPage: NSObject {
             switch source {
             case let .session(id):
                 if let t = store.timeline, t.sessionId == id {
-                    _ = (t.rows, t.loading, t.hasOlder, t.loadingOlder, t.available)
+                    _ = (t.rows, t.turns, t.loading, t.hasOlder, t.loadingOlder, t.available)
                 }
                 _ = store.sentNotes[id]
             case .thread:
@@ -338,12 +338,22 @@ final class ConversationPage: NSObject {
         switch source {
         case let .session(id):
             guard let timeline = store?.timeline, timeline.sessionId == id, !timeline.loading else { return [] }
+            if !timeline.turns.isEmpty {
+                return timeline.turns.map { turn in
+                    TurnMarker(
+                        id: turn.seq,
+                        prompt: Mentions.shared.plain(turn.prompt, committee: timeline.committee),
+                        replyPreview: turn.replyPreview.map { Mentions.shared.plain($0, committee: timeline.committee) },
+                        timestamp: turn.at
+                    )
+                }
+            }
             return TurnMarker.timeline(timeline.items, person: store?.state.person) {
                 Mentions.shared.plain($0, committee: timeline.committee)
             }
         case let .thread(committee, root):
             guard let view = store?.thread, view.committee == committee, view.root == root else { return [] }
-            return TurnMarker.thread(view.events.suffix(shownEvents)) { Mentions.shared.plain($0, committee: committee) }
+            return TurnMarker.thread(view.events) { Mentions.shared.plain($0, committee: committee) }
         default:
             return []
         }
@@ -351,7 +361,33 @@ final class ConversationPage: NSObject {
 
     func jumpToTurn(_ id: UInt64, source: ConversationSource, animated: Bool) {
         guard ready, self.source == source, turns.markers.contains(where: { $0.id == id }) else { return }
-        call("window.senate.scrollToRow(id, 'top', animated)", ["id": String(id), "animated": animated])
+        switch source {
+        case let .thread(committee, root):
+            if let view = store?.thread, view.committee == committee, view.root == root,
+               let index = view.events.firstIndex(where: { $0.seq == id })
+            {
+                let needed = view.events.count - index
+                if needed > shownEvents {
+                    shownEvents = needed
+                    push()
+                }
+            }
+            call("window.senate.scrollToRow(id, 'top', animated)", ["id": String(id), "animated": animated])
+        case let .session(sessionId):
+            if let t = store?.timeline, t.sessionId == sessionId, let first = t.firstSeq, id < first {
+                Task { @MainActor [weak self] in
+                    guard let self, let store else { return }
+                    await store.ensureLoaded(seq: id)
+                    guard self.ready, self.source == source else { return }
+                    self.push()
+                    self.call("window.senate.scrollToRow(id, 'top', animated)", ["id": String(id), "animated": animated])
+                }
+                return
+            }
+            call("window.senate.scrollToRow(id, 'top', animated)", ["id": String(id), "animated": animated])
+        default:
+            call("window.senate.scrollToRow(id, 'top', animated)", ["id": String(id), "animated": animated])
+        }
     }
 
     /// Back to a conversation left: put it where the reader was, once its

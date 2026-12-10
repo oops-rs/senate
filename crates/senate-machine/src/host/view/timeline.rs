@@ -954,6 +954,7 @@ mod tests {
             has_older: false,
             has_newer: false,
             working: false,
+            turns: Vec::new(),
         });
         let narrow = state.lines(60, false, Locale::En, Widths::WIDEST).len();
         let wide = state.lines(180, false, Locale::En, Widths::WIDEST).len();
@@ -993,6 +994,7 @@ mod tests {
             has_older: false,
             has_newer: false,
             working: false,
+            turns: Vec::new(),
         });
         state.apply_update(TimelineUpdate {
             items: vec![TimelineItem {
@@ -1053,6 +1055,7 @@ mod tests {
             has_older: false,
             has_newer: false,
             working: true,
+            turns: Vec::new(),
         });
 
         let collapsed = state.lines(100, false, Locale::En, Widths::WIDEST).to_vec();

@@ -3988,6 +3988,7 @@ mod tests {
                 has_older: false,
                 has_newer: false,
                 working: false,
+                turns: Vec::new(),
             });
         }
         assert_eq!(v.render_mode, RenderMode::Chat);

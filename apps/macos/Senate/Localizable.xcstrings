@@ -665,6 +665,23 @@
         }
       }
     },
+    "copy.senator_mention": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Senator Mention"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝代理引用"
+          }
+        }
+      }
+    },
     "copy.session_id": {
       "extractionState": "manual",
       "localizations": {

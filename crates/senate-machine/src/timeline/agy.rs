@@ -327,11 +327,12 @@ fn index(seq: u64) -> i64 {
     (seq / SLOTS) as i64 - 1
 }
 
-pub(crate) fn page(
+pub(crate) fn page_for(
     path: &Path,
     direction: Direction,
     cursor: Option<u64>,
     limit: usize,
+    person: Option<&str>,
 ) -> Result<Page> {
     let stamp = Stamp::read(path)?;
     let db = open(path, stamp)?;
@@ -354,6 +355,11 @@ pub(crate) fn page(
     if last_first {
         items.reverse();
     }
+    let turns = if direction == Direction::Tail {
+        collect_turns(&tx, person)?
+    } else {
+        Vec::new()
+    };
     let opposite = match direction {
         Direction::Tail => false,
         Direction::Before => {
@@ -375,7 +381,24 @@ pub(crate) fn page(
         items,
         has_older: if last_first { more } else { opposite },
         has_newer: if last_first { opposite } else { more },
+        turns,
     })
+}
+
+fn collect_turns(
+    db: &Connection,
+    person: Option<&str>,
+) -> Result<Vec<crate::ipc::TimelineTurnSummary>> {
+    let mut query = db.prepare(&format!("SELECT {STEP_FIELDS} FROM steps ORDER BY idx ASC"))?;
+    let mut rows = query.query([])?;
+    let mut acc = super::TurnAccumulator::default();
+    while let Some(row) = rows.next()? {
+        let step = Step::read(row)?;
+        for item in &step.items {
+            acc.push(item, person);
+        }
+    }
+    Ok(acc.finish())
 }
 
 fn collect(

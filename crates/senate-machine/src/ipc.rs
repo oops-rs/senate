@@ -1209,6 +1209,19 @@ pub enum TimelineDirection {
     After,
 }
 
+/// Lightweight summary of a user turn across the entire session, used by the
+/// app's right-edge Turn Scrubber so every turn is reachable without loading
+/// every transcript page upfront.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineTurnSummary {
+    pub seq: u64,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineReply {
     pub session_id: String,
@@ -1223,6 +1236,9 @@ pub struct TimelineReply {
     pub has_newer: bool,
     /// This daemon observed a prompt hook and has yet to observe its turn end.
     pub working: bool,
+    /// Lightweight full-session turn index (populated on `Tail` reads only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<TimelineTurnSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

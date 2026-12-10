@@ -17,6 +17,8 @@ final class SessionTimeline {
     /// What the page draws: the items, reasoning folded into the rows it
     /// led to.
     private(set) var rows: [ConversationRow] = []
+    /// Full-session user turns (lightweight index from Tail read + live updates).
+    private(set) var turns: [TimelineTurn] = []
     var available = true
     /// Why there is nothing to read, when there is not.
     var unavailable: String?
@@ -36,6 +38,7 @@ final class SessionTimeline {
 
     func replace(with page: TimelinePage) {
         items = page.items
+        turns = page.turns
         available = page.available
         unavailable = page.unavailable
         hasOlder = page.hasOlder
@@ -52,7 +55,7 @@ final class SessionTimeline {
 
     /// Merge what a watch said: an item with a known seq is replaced in
     /// place (a tool call completing), a new one is appended in order.
-    func merge(_ delta: TimelineDelta) {
+    func merge(_ delta: TimelineDelta, person: String? = nil) {
         working = delta.working
         for item in delta.items {
             if let i = items.lastIndex(where: { $0.seq == item.seq }) {
@@ -63,6 +66,43 @@ final class SessionTimeline {
             } else {
                 items.append(item)
             }
+            if !turns.isEmpty {
+                updateTurns(with: item, person: person)
+            }
+        }
+    }
+
+    private func updateTurns(with item: TimelineEntry, person: String?) {
+        switch item.body {
+        case let .user(text):
+            let prompt = TurnMarker.excerpt(text, lines: 1)
+            upsertTurn(seq: item.seq, prompt: prompt, at: item.at)
+        case let .senate(message) where message.isFromPerson(person):
+            let prompt = TurnMarker.excerpt(message.text, lines: 1)
+            upsertTurn(seq: item.seq, prompt: prompt, at: item.at)
+        case let .assistant(text):
+            guard let lastIndex = turns.indices.last,
+                  turns[lastIndex].replyPreview == nil,
+                  item.seq > turns[lastIndex].seq
+            else { return }
+            let preview = TurnMarker.excerpt(text, lines: 2)
+            if !preview.isEmpty {
+                turns[lastIndex].replyPreview = preview
+            }
+        default:
+            break
+        }
+    }
+
+    private func upsertTurn(seq: UInt64, prompt: String, at: Date?) {
+        if let idx = turns.lastIndex(where: { $0.seq == seq }) {
+            turns[idx].prompt = prompt
+            turns[idx].at = at
+        } else if let last = turns.last, seq < last.seq {
+            let idx = turns.firstIndex { $0.seq > seq } ?? turns.endIndex
+            turns.insert(TimelineTurn(seq: seq, prompt: prompt, replyPreview: nil, at: at), at: idx)
+        } else {
+            turns.append(TimelineTurn(seq: seq, prompt: prompt, replyPreview: nil, at: at))
         }
     }
 }
@@ -192,6 +232,20 @@ extension CoreStore {
         }
     }
 
+    /// Pull older timeline pages until `seq` is in the loaded window (or no
+    /// older pages remain), used when jumping to an earlier turn from the
+    /// right-edge Turn Scrubber.
+    func ensureLoaded(seq: UInt64) async {
+        guard let t = timeline else { return }
+        var pages = 0
+        while let first = t.firstSeq, first > seq, t.hasOlder, pages < 50 {
+            let before = t.firstSeq
+            await loadOlder()
+            guard timeline === t, t.firstSeq != before else { break }
+            pages += 1
+        }
+    }
+
     private func follow(_ t: SessionTimeline) {
         guard let core else { return }
         let (stream, continuation) = AsyncStream.makeStream(of: TimelineEvent.self)
@@ -211,7 +265,7 @@ extension CoreStore {
                         return
                     }
                     let start = ContinuousClock.now
-                    t.merge(delta)
+                    t.merge(delta, person: self.state.person)
                     Perf.Probe.updates += 1
                     Perf.Probe.updateTime += ContinuousClock.now - start
                 case let .end(error):

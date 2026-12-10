@@ -12,6 +12,16 @@ use senate_machine::ipc::{
 };
 use senate_machine::session::Runtime;
 
+/// Lightweight summary of a user turn across the entire session for the
+/// right-edge Turn Scrubber.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TimelineTurn {
+    pub seq: u64,
+    pub prompt: String,
+    pub reply_preview: Option<String>,
+    pub at: Option<SystemTime>,
+}
+
 /// One page of a session's conversation, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TimelinePage {
@@ -27,6 +37,9 @@ pub struct TimelinePage {
     pub last_seq: Option<u64>,
     /// The runtime is mid-turn.
     pub working: bool,
+    /// Full-session user turns (populated on Tail reads).
+    #[uniffi(default = [])]
+    pub turns: Vec<TimelineTurn>,
 }
 
 /// What a watch says: items appended or replaced in place (same `seq`),
@@ -185,6 +198,16 @@ pub fn page(reply: TimelineReply, locale: Locale) -> TimelinePage {
         first_seq: reply.first_seq,
         last_seq: reply.last_seq,
         working: reply.working,
+        turns: reply
+            .turns
+            .into_iter()
+            .map(|t| TimelineTurn {
+                seq: t.seq,
+                prompt: t.prompt,
+                reply_preview: t.reply_preview,
+                at: t.ts.map(SystemTime::from),
+            })
+            .collect(),
     }
 }
 

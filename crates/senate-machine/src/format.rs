@@ -1627,20 +1627,30 @@ pub fn render_push_noting(
             committees.push(&e.committee);
         }
     }
-    let mut text = preamble(&committees, events.iter().any(|e| from_user(e, me)), locale);
+    let all_from_user = !events.is_empty() && events.iter().all(|e| from_user(e, me));
+    let mut text = if all_from_user {
+        String::new()
+    } else {
+        preamble(&committees, events.iter().any(|e| from_user(e, me)), locale)
+    };
+    let push_section = |text: &mut String, section: &str| {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(section);
+    };
     if notes.redelivered {
-        text.push_str("\n\n");
-        text.push_str(&redelivered_note(locale));
+        push_section(&mut text, &redelivered_note(locale));
     }
     if notes.dropped > 0 {
-        text.push_str("\n\n");
-        text.push_str(&dropped_note(notes.dropped, locale));
+        push_section(&mut text, &dropped_note(notes.dropped, locale));
     }
     let mut used = char_len(&text);
     let mut included = 0;
     for (i, event) in events.iter().enumerate() {
         let block = render_event(event, me, locale);
-        let cost = char_len(&block) + 2;
+        let sep = if text.is_empty() { 0 } else { 2 };
+        let cost = char_len(&block) + sep;
         let last = i + 1 == events.len() && also_waiting == 0;
         let limit = if last {
             budget
@@ -1648,8 +1658,7 @@ pub fn render_push_noting(
             budget.saturating_sub(OVERFLOW_RESERVE)
         };
         if used + cost <= limit {
-            text.push_str("\n\n");
-            text.push_str(&block);
+            push_section(&mut text, &block);
             used += cost;
             included += 1;
             continue;
@@ -1658,19 +1667,18 @@ pub fn render_push_noting(
             // Cut the body until the fenced block fits; fencing makes a
             // body longer, so the first guess can overshoot.
             let note = cut_note(locale);
-            let frame = char_len(&render_block(event, me, "", Some(note), locale)) + 2;
+            let frame = char_len(&render_block(event, me, "", Some(note), locale)) + sep;
             let mut room = limit.saturating_sub(used + frame);
             let block = loop {
                 let (body, _) = truncate_chars(&event.body, room);
                 let block = render_block(event, me, &body, Some(note), locale);
-                let over = (used + char_len(&block) + 2).saturating_sub(limit);
+                let over = (used + char_len(&block) + sep).saturating_sub(limit);
                 if over == 0 || room == 0 {
                     break block;
                 }
                 room = room.saturating_sub(over);
             };
-            text.push_str("\n\n");
-            text.push_str(&block);
+            push_section(&mut text, &block);
             included = 1;
         }
         break;

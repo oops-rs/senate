@@ -80,7 +80,7 @@ struct TurnMarker: Identifiable, Equatable {
         return parsed.map { String($0.characters) } ?? text
     }
 
-    private static func excerpt(_ text: String, lines: Int) -> String {
+    static func excerpt(_ text: String, lines: Int) -> String {
         // Bound the work even for very large messages. Keep the first nonblank lines.
         text.prefix(2_048).split(whereSeparator: \.isNewline).lazy
             .map { $0.trimmingCharacters(in: .whitespaces) }
