@@ -631,7 +631,7 @@ private struct A2AFacts: View {
                 }
             }
             Fact(label: L("ledger.duty")) {
-                if let duty = store.duty(of: Mentions.id(s.mention), in: committee) {
+                if let duty = s.duty ?? store.duty(of: Mentions.id(s.mention), in: committee) {
                     Text(verbatim: duty)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
@@ -640,7 +640,16 @@ private struct A2AFacts: View {
                 }
             }
             Fact(label: L("inspector.status")) {
-                Text(verbatim: s.statusLabel)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: s.statusLabel)
+                    if let error = s.a2aError, !error.isEmpty {
+                        Text(verbatim: error)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.attention)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
             }
             Fact(label: L("inspector.a2a_active_threads")) {
                 Text(verbatim: String(active)).monospacedDigit()
@@ -650,10 +659,16 @@ private struct A2AFacts: View {
             }
         }
         InspectorGroup(title: L("inspector.a2a_card")) {
-            // Placeholders until senate-app-core reports the seat's card.
             ForEach(A2ACardField.allCases, id: \.self) { field in
                 Fact(label: field.label) {
-                    Text(verbatim: L("inspector.a2a_not_reported")).foregroundStyle(.tertiary)
+                    if let value = field.value(for: s) {
+                        Text(verbatim: value)
+                            .font(field.font)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    } else {
+                        Text(verbatim: L("inspector.a2a_not_reported")).foregroundStyle(.tertiary)
+                    }
                 }
             }
         }
@@ -672,6 +687,24 @@ enum A2ACardField: CaseIterable {
         case .url: L("inspector.a2a_url")
         case .skills: L("inspector.a2a_skills")
         case .allowedCommittees: L("inspector.a2a_committees")
+        }
+    }
+
+    var font: Font {
+        switch self {
+        case .url: .system(size: 11, design: .monospaced)
+        case .skills, .allowedCommittees: .system(size: 12)
+        }
+    }
+
+    func value(for session: SessionLine) -> String? {
+        switch self {
+        case .url:
+            session.a2aUrl.flatMap { $0.isEmpty ? nil : $0 }
+        case .skills:
+            session.a2aSkills.isEmpty ? nil : session.a2aSkills.joined(separator: ", ")
+        case .allowedCommittees:
+            session.allowedCommittees.isEmpty ? nil : session.allowedCommittees.joined(separator: ", ")
         }
     }
 }
