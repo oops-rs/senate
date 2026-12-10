@@ -406,7 +406,7 @@ async fn terminal(client: &Harness, args: &[&str], attach: bool) {
     } else {
         // Watch opens in Chat view on the session's tile (no sidebar at 80
         // columns); `t` shows its terminal.
-        until(&mut output, b"refund-v2::chair").await;
+        until(&mut output, b"refund-v2::main").await;
         input.write_all(b"t").await.unwrap();
         until(&mut output, b"terminal fixture").await;
         input.write_all(b"q").await.unwrap();

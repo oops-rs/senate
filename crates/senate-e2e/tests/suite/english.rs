@@ -52,7 +52,9 @@ async fn chat_to_terminal_and_back_in_english() {
         .await;
 
     let push = inbox.wait_for(body).await;
-    assert!(!has_cjk(&push), "{push}");
+    // The bridge prose stays English; only the roster's configured person name
+    // ("小王") is carried through as a display name.
+    assert!(!has_cjk(&push.replace("小王", "")), "{push}");
     assert!(push.contains("[speaker::pm]"), "the same label: {push}");
     assert!(push.contains("[senator::pm]"), "{push}");
     let thread = thread_of(&push, body);
@@ -86,10 +88,18 @@ async fn chat_to_terminal_and_back_in_english() {
         "{}",
         reply.markdown
     );
-    assert!(!has_cjk(&reply.markdown), "{}", reply.markdown);
-    // Everything the Speaker posted is English.
+    assert!(
+        !has_cjk(&reply.markdown.replace("小王", "")),
+        "{}",
+        reply.markdown
+    );
+    // Everything the Speaker posted is English (aside from the roster's configured person name).
     for post in world.posts() {
-        assert!(!has_cjk(&post.markdown), "{}", post.markdown);
+        assert!(
+            !has_cjk(&post.markdown.replace("小王", "")),
+            "{}",
+            post.markdown
+        );
     }
     alice.close().await;
     world.stop().await;

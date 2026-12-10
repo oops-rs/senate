@@ -49,7 +49,8 @@ async fn chat_to_terminal_and_back_within_a_minute() {
     let push = inbox.wait_for(body).await;
     let thread = thread_of(&push, body);
     assert!(
-        push.contains("来自 [speaker::pm]") && push.contains("[senator::pm] 通过 Speaker"),
+        push.contains("来自 [speaker::pm]（小王）")
+            && push.contains("[senator::pm]（小王） 通过 Speaker"),
         "the push names who is speaking through the Speaker: {push}"
     );
     let events = world.events().await;
