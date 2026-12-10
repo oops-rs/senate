@@ -437,8 +437,7 @@ impl Shared {
                 default_root,
                 &target_committee,
                 convention.as_ref(),
-                person,
-                inherited,
+                crate::worktree::PrepareTrust { person, inherited },
                 locale,
             )
         })
@@ -452,13 +451,15 @@ impl Shared {
         let audit_auth = auth;
         let launch = self
             .on_spawn_with(
-                runtime,
-                committee,
-                alias,
-                prepared.path,
-                project,
-                model,
-                self.config.hosted_session_limit,
+                super::hosts::HostLaunch {
+                    runtime,
+                    committee,
+                    alias,
+                    cwd: prepared.path,
+                    project,
+                    model,
+                    limit: self.config.hosted_session_limit,
+                },
                 attempt.as_deref_mut(),
                 move |phase, reply, runtime| async move {
                     self.audit_host_launch(audit_auth, false, phase, reply, runtime)

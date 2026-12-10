@@ -34,6 +34,16 @@ struct Record {
     pending: Option<SecretaryReminder>,
 }
 
+/// One requested change to a work item: who asks, with what rights, and
+/// the operation id that makes it idempotent.
+struct WorkChange {
+    principal: SenatorName,
+    actor: SenatorName,
+    manager: bool,
+    id: EventId,
+    update: SecretaryWorkUpdate,
+}
+
 fn prefix(principal: &SenatorName) -> String {
     format!("secretary-work:{principal}:")
 }
@@ -241,8 +251,18 @@ impl ServerHub {
                     .load_work(&principal, &item)
                     .await?
                     .ok_or_else(|| missing(&item))?;
-                self.change_work(&members, principal, actor, manager, record, id, update)
-                    .await
+                self.change_work(
+                    &members,
+                    record,
+                    WorkChange {
+                        principal,
+                        actor,
+                        manager,
+                        id,
+                        update,
+                    },
+                )
+                .await
             }
         }
     }
@@ -335,17 +355,19 @@ impl ServerHub {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn change_work(
         &self,
         members: &[SenatorName],
-        principal: SenatorName,
-        actor: SenatorName,
-        manager: bool,
         mut record: Record,
-        id: EventId,
-        update: SecretaryWorkUpdate,
+        change: WorkChange,
     ) -> Result<SecretaryWorkReply, SecretaryWorkError> {
+        let WorkChange {
+            principal,
+            actor,
+            manager,
+            id,
+            update,
+        } = change;
         if let Some(entry) = record.entries.iter().find(|entry| entry.id == id) {
             if entry.by != actor || entry.update != update {
                 return Err(SecretaryWorkError::Conflict(

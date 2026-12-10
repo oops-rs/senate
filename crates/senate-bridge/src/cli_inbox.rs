@@ -109,16 +109,20 @@ pub(super) async fn inbox(
         drop_idle_seats(&mut docket)
     };
     let mut out = person::render_unified_inbox(
-        &threads,
-        &approvals_reply.approvals,
-        &sessions_reply.rows,
-        Some(&docket),
-        awaiting > 0,
-        filter,
-        all,
-        locale,
-        aliases.as_ref(),
-        verbose,
+        person::UnifiedInbox {
+            reply: &threads,
+            approvals: &approvals_reply.approvals,
+            prompts: &sessions_reply.rows,
+            docket: Some(&docket),
+            docket_has_items: awaiting > 0,
+        },
+        person::InboxView {
+            filter,
+            all,
+            locale,
+            aliases: aliases.as_ref(),
+            verbose,
+        },
     );
     if matches!(
         filter,
@@ -364,20 +368,33 @@ pub(super) fn close_thread(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_inbox(
-    action: Option<InboxCmd>,
-    committee: Option<CommitteeId>,
-    approvals: bool,
-    threads: bool,
-    commissions: bool,
-    all: bool,
-    mark_read: bool,
-    follow: bool,
-    global: bool,
-    json: bool,
-    output: Output,
-) -> anyhow::Result<()> {
+/// The parsed `senate inbox` command line.
+pub(super) struct InboxArgs {
+    pub(super) action: Option<InboxCmd>,
+    pub(super) committee: Option<CommitteeId>,
+    pub(super) approvals: bool,
+    pub(super) threads: bool,
+    pub(super) commissions: bool,
+    pub(super) all: bool,
+    pub(super) mark_read: bool,
+    pub(super) follow: bool,
+    pub(super) global: bool,
+    pub(super) json: bool,
+}
+
+pub(super) fn run_inbox(args: InboxArgs, output: Output) -> anyhow::Result<()> {
+    let InboxArgs {
+        action,
+        committee,
+        approvals,
+        threads,
+        commissions,
+        all,
+        mark_read,
+        follow,
+        global,
+        json,
+    } = args;
     let verbose = output.verbose;
     if let Some(InboxCmd::Close {
         thread,

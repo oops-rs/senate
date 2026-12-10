@@ -534,6 +534,16 @@ pub(crate) struct HostedProject<'a> {
     pub worktree: Option<&'a crate::worktree::ManagedWorktree>,
 }
 
+/// What a hosted session is registered with besides its identity: the
+/// cursor it starts from, its model, whether it owns a private Codex
+/// backend, and its project.
+pub(crate) struct HostedRegistration<'a> {
+    pub cursor: Option<(Seq, Seq)>,
+    pub model: &'a crate::ipc::HostedModel,
+    pub private_codex: bool,
+    pub project: HostedProject<'a>,
+}
+
 struct HostedBinding<'a> {
     project: HostedProject<'a>,
     id: &'a EventId,
@@ -1837,17 +1847,19 @@ impl Store {
         self.upsert(s, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register_hosted_session(
         &self,
         s: &SessionUpsert,
         id: &EventId,
         committee: &CommitteeId,
-        cursor: Option<(Seq, Seq)>,
-        model: &crate::ipc::HostedModel,
-        private_codex: bool,
-        project: HostedProject<'_>,
+        registration: HostedRegistration<'_>,
     ) -> Result<Session, StoreError> {
+        let HostedRegistration {
+            cursor,
+            model,
+            private_codex,
+            project,
+        } = registration;
         self.upsert(
             s,
             Some(HostedBinding {
@@ -4219,10 +4231,12 @@ mod tests {
                 &session,
                 &id,
                 &committee,
-                None,
-                &Default::default(),
-                true,
-                Default::default(),
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    private_codex: true,
+                    project: Default::default(),
+                },
             )
             .unwrap();
         drop(store);
@@ -4240,10 +4254,12 @@ mod tests {
                 &session,
                 &replacement,
                 &committee,
-                None,
-                &Default::default(),
-                true,
-                Default::default(),
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    private_codex: true,
+                    project: Default::default(),
+                },
             )
             .unwrap();
         store.clear_codex_backend(&session.session_id, &id).unwrap();
@@ -4269,10 +4285,12 @@ mod tests {
                 &session,
                 &replacement,
                 &committee,
-                None,
-                &Default::default(),
-                false,
-                Default::default(),
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    private_codex: false,
+                    project: Default::default(),
+                },
             )
             .unwrap();
         assert_eq!(store.codex_backend(&session.session_id).unwrap(), None);
@@ -4832,10 +4850,12 @@ mod tests {
                 &resumed,
                 &host,
                 &committee,
-                None,
-                &Default::default(),
-                false,
-                Default::default(),
+                HostedRegistration {
+                    cursor: None,
+                    model: &Default::default(),
+                    private_codex: false,
+                    project: Default::default(),
+                },
             )
             .unwrap();
         assert!(session.is_live());
@@ -4878,14 +4898,16 @@ mod tests {
                 &upsert("old"),
                 &host,
                 &committee,
-                Some((Seq(17), Seq::ZERO)),
-                &crate::ipc::HostedModel::new(
-                    Some("opus".into()),
-                    Some("high".into()),
-                    Some("fast".into()),
-                ),
-                false,
-                Default::default(),
+                HostedRegistration {
+                    cursor: Some((Seq(17), Seq::ZERO)),
+                    model: &crate::ipc::HostedModel::new(
+                        Some("opus".into()),
+                        Some("high".into()),
+                        Some("fast".into()),
+                    ),
+                    private_codex: false,
+                    project: Default::default(),
+                },
             )
             .unwrap();
         let next = upsert("new");
@@ -4948,10 +4970,12 @@ mod tests {
                 &upsert("old"),
                 &host,
                 &committee,
-                None,
-                &crate::ipc::HostedModel::new(Some("opus".into()), None, None),
-                false,
-                Default::default(),
+                HostedRegistration {
+                    cursor: None,
+                    model: &crate::ipc::HostedModel::new(Some("opus".into()), None, None),
+                    private_codex: false,
+                    project: Default::default(),
+                },
             )
             .unwrap();
         let notice = NewEvent::new(committee, Kind::Note, Address::Committee, "changed context");
@@ -4996,10 +5020,12 @@ mod tests {
                 &gone,
                 &host,
                 &committee(),
-                None,
-                &model,
-                false,
-                Default::default(),
+                HostedRegistration {
+                    cursor: None,
+                    model: &model,
+                    private_codex: false,
+                    project: Default::default(),
+                },
             )
             .unwrap();
         store.mark_stopped(&session.agent, Utc::now()).unwrap();

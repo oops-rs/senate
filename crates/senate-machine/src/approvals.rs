@@ -265,6 +265,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What a `senate acp` session asks permission for: the tool's kind, its
+/// summary and input, and the directory it works in.
+pub(crate) struct AcpRequest<'a> {
+    pub(crate) kind: senate_acp::ToolKind,
+    pub(crate) summary: &'a str,
+    pub(crate) input: Option<Value>,
+    pub(crate) cwd: Option<String>,
+}
+
 impl Relay {
     /// `backoff`: first and longest wait between reconnects.
     pub fn new(
@@ -354,17 +363,19 @@ impl Relay {
 
     /// A `senate acp` session reports a permission request waiting for a
     /// person; `socket` is where its answer goes.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn acp_opened(
         &self,
         session_id: &str,
         permission: u64,
         socket: std::path::PathBuf,
-        kind: senate_acp::ToolKind,
-        summary: &str,
-        input: Option<Value>,
-        cwd: Option<String>,
+        request: AcpRequest<'_>,
     ) {
+        let AcpRequest {
+            kind,
+            summary,
+            input,
+            cwd,
+        } = request;
         let (approval_kind, command) = match kind {
             senate_acp::ToolKind::Execute => (
                 ApprovalKind::Command,

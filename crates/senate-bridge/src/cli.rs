@@ -842,16 +842,18 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             global,
             json,
         } => run_inbox(
-            action,
-            committee,
-            approvals,
-            threads,
-            commissions,
-            all,
-            mark_read,
-            follow,
-            global,
-            json,
+            InboxArgs {
+                action,
+                committee,
+                approvals,
+                threads,
+                commissions,
+                all,
+                mark_read,
+                follow,
+                global,
+                json,
+            },
             output,
         ),
         Cmd::Ask {
@@ -899,7 +901,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             effort,
             acp,
             prompt_quiet_ms,
-        } => run_session_host(
+        } => run_session_host(SessionHostArgs {
             id,
             harness,
             cwd,
@@ -913,7 +915,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             effort,
             acp,
             prompt_quiet_ms,
-        ),
+        }),
         Cmd::SessionCodexBackend { id, program, cwd } => {
             let paths = Paths::from_env()?;
             runtime(false)?.block_on(crate::host::codex_backend::supervise(

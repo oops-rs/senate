@@ -326,7 +326,16 @@ pub async fn supervise(paths: &Paths, id: &EventId, program: &Path, cwd: &Path) 
     let (host_tx, host_rx) = tokio::sync::watch::channel(None);
     let (tui_tx, tui_rx) = tokio::sync::watch::channel(None);
     let broker = serve_rpc(
-        paths, &rpc, &daemon, &owner, upstream, &token, host_rx, tui_rx,
+        paths,
+        &rpc,
+        &daemon,
+        RpcUpstream {
+            backend: &owner,
+            upstream,
+            token: &token,
+        },
+        host_rx,
+        tui_rx,
     );
     tokio::pin!(broker);
     #[cfg(unix)]
@@ -504,17 +513,27 @@ async fn startup_address(
 
 type OwnerWatch = tokio::sync::watch::Receiver<Option<BoundProcess>>;
 
-#[allow(clippy::too_many_arguments)]
+/// The Codex backend the broker relays to: its process, its loopback
+/// address, and the bearer token it expects.
+struct RpcUpstream<'a> {
+    backend: &'a BoundProcess,
+    upstream: SocketAddrV4,
+    token: &'a str,
+}
+
 async fn serve_rpc(
     paths: &Paths,
     listener: &Listener,
     daemon: &super::DaemonIdentity,
-    backend: &BoundProcess,
-    upstream: SocketAddrV4,
-    token: &str,
+    upstream: RpcUpstream<'_>,
     host: OwnerWatch,
     tui: OwnerWatch,
 ) -> Result<()> {
+    let RpcUpstream {
+        backend,
+        upstream,
+        token,
+    } = upstream;
     let mut clients = tokio::task::JoinSet::new();
     loop {
         tokio::select! {

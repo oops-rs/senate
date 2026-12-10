@@ -449,10 +449,12 @@ impl Shared {
                 &me,
                 &actor,
                 &event,
-                target,
-                &id,
-                Some(auth),
-                plan.secretary.as_ref(),
+                super::desk_decision::DeskForward {
+                    target,
+                    id: &id,
+                    auth: Some(auth),
+                    initiated_by: plan.secretary.as_ref(),
+                },
             )
             .await?;
         Ok(Forwarded {

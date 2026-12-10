@@ -1543,10 +1543,12 @@ mod tests {
             &conference_session(home.path(), &agent, &project),
             &host_id,
             &project,
-            None,
-            &crate::ipc::HostedModel::default(),
-            false,
-            Default::default(),
+            crate::state::HostedRegistration {
+                cursor: None,
+                model: &crate::ipc::HostedModel::default(),
+                private_codex: false,
+                project: Default::default(),
+            },
         )?;
         shared
             .store
@@ -1683,10 +1685,12 @@ mod tests {
             &conference_session(home, agent, project),
             &host_id,
             project,
-            None,
-            &crate::ipc::HostedModel::default(),
-            false,
-            Default::default(),
+            crate::state::HostedRegistration {
+                cursor: None,
+                model: &crate::ipc::HostedModel::default(),
+                private_codex: false,
+                project: Default::default(),
+            },
         )?;
         Ok((session, host_id, owner))
     }
