@@ -92,8 +92,14 @@ enum QuickJump {
         guard !q.isEmpty else { return Array(items.prefix(limit)) }
         let scored = items.enumerated().compactMap { i, item -> (Int, Int, QuickJumpItem)? in
             let title = score(q, item.title)
+            let qualified: Int? = {
+                guard let c = item.committee, !c.isEmpty else { return nil }
+                // Supports `senatemain`, `senate main`, `senate::main`, `smain`.
+                return score(q, "\(c)::\(item.title)").map { $0 - 50 }
+            }()
             let subtitle = score(q, item.subtitle).map { $0 / 3 }
-            guard let best = [title, subtitle].compactMap({ $0 }).max() else { return nil }
+            let combined = score(q, "\(item.title) \(item.subtitle)").map { $0 / 2 }
+            guard let best = [title, qualified, subtitle, combined].compactMap({ $0 }).max() else { return nil }
             return (best, i, item)
         }
         return scored

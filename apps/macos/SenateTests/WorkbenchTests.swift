@@ -33,6 +33,22 @@ import Testing
         #expect(QuickJump.filter(items, query: "refund").count == 4)
         #expect(QuickJump.filter(items, query: "zzz").isEmpty)
     }
+
+    @Test func qualifiedCommitteeAndSessionQueriesMatchTogether() {
+        let items = [
+            QuickJumpItem(id: "s-senate", kind: .session, title: "main", subtitle: "senate › agy › idle",
+                          symbol: "x", place: .session("s-senate"), committee: "senate"),
+            QuickJumpItem(id: "s-webway", kind: .session, title: "main", subtitle: "webway › claude › idle",
+                          symbol: "x", place: .session("s-webway"), committee: "webway"),
+            QuickJumpItem(id: "s-fable", kind: .session, title: "fable-architect", subtitle: "webway › claude › idle",
+                          symbol: "x", place: .session("s-fable"), committee: "webway"),
+        ]
+        #expect(QuickJump.filter(items, query: "senatemain").first?.id == "s-senate")
+        #expect(QuickJump.filter(items, query: "senate::main").first?.id == "s-senate")
+        #expect(QuickJump.filter(items, query: "senate main").first?.id == "s-senate")
+        #expect(QuickJump.filter(items, query: "webwaymain").first?.id == "s-webway")
+        #expect(QuickJump.filter(items, query: "webwayfable").first?.id == "s-fable")
+    }
 }
 
 @Suite struct SessionPaneLayoutTests {
