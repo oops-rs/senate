@@ -180,6 +180,9 @@ pub struct BridgeConfig {
     /// Startup-only security preferences (`[security]`, never mutable via agent IPC).
     #[serde(default, skip_serializing_if = "SecurityConfig::is_empty")]
     pub security: SecurityConfig,
+    /// Which sessions the installed runtime hooks serve (`[hooks]`).
+    #[serde(default, skip_serializing_if = "HooksConfig::is_empty")]
+    pub hooks: HooksConfig,
     /// Named launch settings for hosted coding sessions on this machine.
     #[serde(
         default,
@@ -310,6 +313,32 @@ impl DeskConfig {
         }
         std::fs::write(path, doc.to_string())
             .map_err(|e| format!("writing {}: {e}", path.display()))
+    }
+}
+
+/// `[hooks]` in `senate.toml`: which sessions the installed `claude` /
+/// `codex` / `agy` hooks serve.
+///
+/// The hooks are installed for the whole machine, so they fire in every
+/// session of those runtimes. Senate serves the ones it hosts and the ones
+/// that asked to join (`mcp__senate__join`); a hook from any other session
+/// is answered with nothing and records nothing.
+///
+/// ```toml
+/// [hooks]
+/// auto_register_unmanaged = true   # default: false
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HooksConfig {
+    /// Register every session whose hook reaches the daemon, hosted or not,
+    /// and bind it by its worktree's `.senate/committee`. Off unless set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_register_unmanaged: bool,
+}
+
+impl HooksConfig {
+    pub fn is_empty(&self) -> bool {
+        !self.auto_register_unmanaged
     }
 }
 
@@ -559,6 +588,7 @@ impl fmt::Debug for BridgeConfig {
             .field("agent", &self.agent)
             .field("desk", &self.desk)
             .field("security", &self.security)
+            .field("hooks", &self.hooks)
             .field("profiles", &self.profiles)
             .field("uplink", &self.uplink)
             .finish()
@@ -1039,6 +1069,7 @@ impl BridgeConfig {
             agent: AgentDefaults::default(),
             desk: DeskConfig::default(),
             security: SecurityConfig::default(),
+            hooks: HooksConfig::default(),
             managed: Default::default(),
             a2a_secretaries: Vec::new(),
             triggers: Default::default(),
@@ -1463,6 +1494,21 @@ note = "Use for diagnosis."
         )
         .unwrap();
         assert_eq!(c.brief_chars, 0);
+    }
+
+    #[test]
+    fn unmanaged_sessions_are_registered_only_when_asked() {
+        let base = "server_url = \"http://x\"\ntoken = \"t\"\nperson = \"a\"\n";
+        let parse =
+            |extra: &str| toml::from_str::<BridgeConfig>(&format!("{base}{extra}")).unwrap();
+        assert!(!parse("").hooks.auto_register_unmanaged);
+        assert!(!parse("[hooks]\n").hooks.auto_register_unmanaged);
+        let on = parse("[hooks]\nauto_register_unmanaged = true\n");
+        assert!(on.hooks.auto_register_unmanaged);
+        // Written back only when set.
+        assert!(!toml::to_string(&parse("")).unwrap().contains("hooks"));
+        let encoded = toml::to_string(&on).unwrap();
+        assert_eq!(toml::from_str::<BridgeConfig>(&encoded).unwrap(), on);
     }
 
     #[test]

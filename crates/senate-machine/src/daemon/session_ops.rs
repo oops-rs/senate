@@ -422,14 +422,83 @@ impl Shared {
         })
     }
 
+    /// Whether Senate serves the session a hook reports. The hooks are
+    /// installed for the whole machine and fire in every `claude`, `codex`
+    /// and `agy` session; Senate serves the ones it hosts and the ones on
+    /// record (an explicit `join` puts one there). Any other is served only
+    /// under `[hooks] auto_register_unmanaged`.
+    pub(super) fn serves_hook(&self, report: &HookReport) -> Result<bool, IpcError> {
+        if self.config.hooks.auto_register_unmanaged
+            // `senate acp` is Senate's own adapter: running it is the request.
+            || report.runtime == Runtime::Acp
+            || self
+                .store
+                .session(&report.session_id)
+                .map_err(internal)?
+                .is_some()
+            // A hosted launch that has not published its session yet.
+            || self.hosts.pending_host(&report.session_id).is_some()
+            // A new hosted agy, which this hook is about to name.
+            || (report.runtime == Runtime::Agy
+                && report
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| self.hosts.launching(host)))
+        {
+            return Ok(true);
+        }
+        // A hosted TUI that changed its conversation (`/clear`, a resume)
+        // reports a native ID not on record yet.
+        Ok(matches!(report.runtime, Runtime::Claude | Runtime::Agy)
+            && !self
+                .hosted_hook_reports(&Paths::new(&self.home), report)?
+                .is_empty())
+    }
+
+    /// The hook an unserved session last sent, for the `join` that
+    /// registers it.
+    pub(super) fn take_unmanaged_hook(
+        &self,
+        selector: &SessionSelector,
+    ) -> Option<(HookReport, bool)> {
+        lock(&self.unmanaged_hooks)
+            .take(selector)
+            .map(|hook| (hook.report, hook.native))
+    }
+
+    pub(super) fn keep_unmanaged_hook(&self, report: HookReport, native: bool) {
+        lock(&self.unmanaged_hooks).remember(report, native);
+    }
+
+    /// A hook from a session's runtime. `None` for a session Senate does not
+    /// serve ([`Self::serves_hook`]): nothing is recorded, joined or handed
+    /// over, and the hook prints nothing.
+    pub(super) async fn on_hook(
+        &self,
+        report: HookReport,
+        native: bool,
+    ) -> Result<Option<HookReply>, IpcError> {
+        if !self.serves_hook(&report)? {
+            self.keep_unmanaged_hook(report, native);
+            return Ok(None);
+        }
+        self.register_hook(report, native, true).await.map(Some)
+    }
+
     /// Native hooks bring their session ID. Older local bridge clients report
     /// a fixed senator selected by their harness, file or environment.
-    pub(super) async fn on_hook(
+    ///
+    /// Without `hand_over` the session is registered and nothing more: a
+    /// `join` replaying an unserved session's hook has no hook output to
+    /// carry a brief or queued messages in.
+    pub(super) async fn register_hook(
         &self,
         mut report: HookReport,
         native: bool,
+        hand_over: bool,
     ) -> Result<HookReply, IpcError> {
         let began = Instant::now();
+        lock(&self.unmanaged_hooks).forget(&report.session_id);
         if report.runtime.native_id(&report.session_id).is_none()
             || (matches!(report.runtime, Runtime::Agy | Runtime::Acp) && !native)
         {
@@ -627,6 +696,13 @@ impl Shared {
         );
         if was != Some(now) || changed_host_context {
             self.committees_changed.notify_one();
+        }
+        if !hand_over {
+            return Ok(HookReply {
+                session,
+                context: None,
+                delivered: 0,
+            });
         }
 
         let (brief, chair, owed) = match (context_event, session.committee()) {
@@ -1081,6 +1157,7 @@ impl Shared {
         host_id: Option<&EventId>,
     ) -> Result<serde_json::Value, IpcError> {
         let began = Instant::now();
+        lock(&self.unmanaged_hooks).forget(session_id);
         // A child that never published must not touch a prior session row.
         if self.hosts.unpublished(session_id) {
             return Ok(serde_json::json!({}));

@@ -119,6 +119,15 @@ person = "alice"
 # [notify]
 # desktop = false   # default true
 
+# Optional: which sessions the installed `claude` / `codex` / `agy` hooks
+# serve. The hooks fire in every session of those runtimes on this machine.
+# By default Senate serves the sessions it hosts (`senate spawn`) and the
+# ones that ask to join (the `join` tool); any other session's hooks print
+# nothing and record nothing. Set this to register every session whose
+# worktree has `.senate/committee`, as earlier versions did.
+# [hooks]
+# auto_register_unmanaged = true
+
 # Optional, startup-only: interactive user-presence authentication (Touch ID /
 # SSH write refusal / execution-auth confirmation). Defaults to true on macOS,
 # false on Linux and Windows. Coding-agent process trees stay blocked either way.

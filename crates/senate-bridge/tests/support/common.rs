@@ -2007,6 +2007,9 @@ impl Harness {
         // Tests restart daemons with sessions paused on purpose; the one
         // that tests `resume_on_start` turns it on.
         config.resume_on_start = false;
+        // The suite stands a session up with a bare hook, as an unmanaged
+        // terminal session's would; the tests of the default turn this off.
+        config.hooks.auto_register_unmanaged = true;
         Self {
             dir,
             paths,

@@ -36,6 +36,60 @@ fn host_hook_warnings_expire_independently_of_the_drop_totals() {
 }
 
 #[test]
+fn an_unserved_sessions_last_hook_is_kept_for_its_join_and_no_longer() {
+    fn report(runtime: &str, id: &str, pid: Option<u32>, ancestors: &[u32]) -> HookReport {
+        serde_json::from_value(serde_json::json!({
+            "event": "user_prompt_submit", "runtime": runtime, "session_id": id, "cwd": "/w",
+            "claude_pid": pid, "ancestor_pids": ancestors,
+        }))
+        .unwrap()
+    }
+    let by_id = |id: &str| SessionSelector {
+        session_id: Some(id.into()),
+        claude_pid: None,
+    };
+    let by_pid = |pid| SessionSelector {
+        session_id: None,
+        claude_pid: Some(pid),
+    };
+    let mut hooks = UnmanagedHooks::default();
+    hooks.remember(report("claude", "a", Some(7), &[]), true);
+    hooks.remember(report("claude", "b", None, &[9, 7]), true);
+    hooks.remember(report("codex", "thread", Some(7), &[]), true);
+    // A session's later hook replaces its earlier one.
+    let mut again = report("claude", "a", Some(7), &[]);
+    again.cwd = "/elsewhere".into();
+    hooks.remember(again, false);
+    assert_eq!(hooks.0.len(), 3);
+
+    // An ID names its session; a pid, the latest Claude of that process
+    // or below it, never a Codex thread.
+    assert_eq!(hooks.take(&by_pid(9)).unwrap().report.session_id, "b");
+    let a = hooks.take(&by_pid(7)).unwrap();
+    assert_eq!(
+        (a.report.cwd.to_str(), a.native),
+        (Some("/elsewhere"), false)
+    );
+    assert!(hooks.take(&by_pid(7)).is_none());
+    assert!(hooks.take(&by_id("a")).is_none(), "taken once");
+    assert!(hooks.take(&SessionSelector::default()).is_none());
+    assert_eq!(
+        hooks.take(&by_id("thread")).unwrap().report.session_id,
+        "thread"
+    );
+
+    // Bounded: the oldest goes first. A session that ended is forgotten.
+    for n in 0..=UnmanagedHooks::LIMIT {
+        hooks.remember(report("claude", &format!("s{n}"), None, &[]), true);
+    }
+    assert_eq!(hooks.0.len(), UnmanagedHooks::LIMIT);
+    assert!(hooks.take(&by_id("s0")).is_none());
+    hooks.forget("s1");
+    assert!(hooks.take(&by_id("s1")).is_none());
+    assert!(hooks.take(&by_id("s2")).is_some());
+}
+
+#[test]
 fn hook_drop_logging_is_throttled_without_losing_reports() {
     let began = Instant::now();
     let at = chrono::Utc::now();

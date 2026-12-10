@@ -5,6 +5,12 @@
 //! the session's environment, which carries `CLAUDE_CODE_MESSAGING_SOCKET`,
 //! `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`.
 //!
+//! The hooks are installed for the whole machine, so this runs in every
+//! session of the runtime. The daemon serves the sessions Senate hosts and
+//! the ones on record (`mcp__senate__join` puts one there); for any other
+//! it answers nothing and the hook prints nothing, unless `senate.toml`
+//! sets `[hooks] auto_register_unmanaged`.
+//!
 //! The hook registers or refreshes the session with the daemon, reporting
 //! what decides which agent the session is ([`crate::agent`]):
 //! `SENATE_AGENT` from its environment and the worktree's `.senate/agent`.
@@ -419,7 +425,11 @@ pub async fn run_as(
             None
         }
         _ => {
-            let reply: HookReply = client.call(&request, timeouts.request).await.ok()?;
+            // Nothing comes back for a session Senate does not serve.
+            let reply: HookReply = client
+                .call::<Option<HookReply>>(&request, timeouts.request)
+                .await
+                .ok()??;
             if reply.session.runtime == Runtime::Agy {
                 return agy_output(kind, &reply);
             }

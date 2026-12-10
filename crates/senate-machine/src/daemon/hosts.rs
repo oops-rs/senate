@@ -309,7 +309,7 @@ impl Shared {
         Ok((binding, None))
     }
 
-    fn hosted_hook_reports(
+    pub(super) fn hosted_hook_reports(
         &self,
         paths: &Paths,
         report: &HookReport,

@@ -25,7 +25,7 @@
 //! | --- | --- | --- |
 //! | `ping` | — | [`Pong`] |
 //! | `status` | — | [`StatusReply`] |
-//! | `hook` | [`HookReport`] | [`HookReply`] |
+//! | `hook` | [`HookReport`] | [`HookReply`], or `null` for a session Senate does not serve |
 //! | `spawn` | `session?`, `runtime`, `committee`, `alias?`, `cwd`, `chair?`, `secretary?` | [`SpawnReply`] |
 //! | `restore` | `session?`, `senator` | [`SpawnReply`] |
 //! | `attach` | `senator` (an alias may be `committee::alias`) | Local terminal socket path |
@@ -3300,6 +3300,9 @@ pub struct Pong {
     pub version: String,
 }
 
+/// What a hook is answered with for a session Senate serves. The hook of
+/// any other session (not hosted, never joined, and no `[hooks]
+/// auto_register_unmanaged`) gets `null`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookReply {
     pub session: Session,

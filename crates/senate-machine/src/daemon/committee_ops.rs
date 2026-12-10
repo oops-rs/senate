@@ -44,11 +44,14 @@ impl Shared {
             return Err(IpcError::new(
                 codes::NO_SESSION,
                 self.locale.pick(
-                    "这个会话还没有在 Senate bridge 登记。bridge 通过会话的 SessionStart / \
-                     UserPromptSubmit 钩子知道它：确认已运行过 `senate setup install` 且 daemon \
-                     在运行，在这个会话里随便发一条消息，然后再试。",
-                    "This session is not registered with the Senate bridge. The bridge learns \
-                     about a session from its SessionStart / UserPromptSubmit hooks: make sure \
+                    "这个会话还没有在 Senate bridge 登记。Senate 只服务它托管的会话和主动加入的会话：\
+                     调用 join(committee) 为这个会话登记并加入委员会。如果 join 也这样回答，说明 bridge \
+                     还没有收到这个会话的 SessionStart / UserPromptSubmit 钩子：确认已运行过 \
+                     `senate setup install` 且 daemon 在运行，在这个会话里随便发一条消息，然后再试。",
+                    "This session is not registered with the Senate bridge. Senate serves the \
+                     sessions it hosts and the ones that join: call join(committee) to register \
+                     this session and join a committee. If join answers the same, the bridge has \
+                     not heard this session's SessionStart / UserPromptSubmit hooks: make sure \
                      `senate setup install` was run and the daemon is up, send any prompt in this \
                      session, then try again.",
                 ),

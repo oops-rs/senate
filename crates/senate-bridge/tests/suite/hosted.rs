@@ -1297,6 +1297,8 @@ impl HostedClaude {
     async fn launch_with(companion: bool, limit: usize, model: HostedModel) -> Self {
         let mut h = Harness::new().await;
         h.config.hosted_session_limit = Some(limit);
+        // As installed: only the hosted seat's own hooks are served.
+        h.config.hooks = Default::default();
         h.dir = tempfile::tempdir_in("/tmp").unwrap();
         h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
         h.paths.ensure_home().unwrap();
@@ -1419,6 +1421,26 @@ done
             }))
             .unwrap(),
         )
+    }
+
+    /// An ordinary Claude beside the hosted one, known to Senate the way
+    /// one becomes known as installed: its hook is answered with nothing,
+    /// then it asks to join. The senator it speaks as.
+    async fn ordinary(&self, hook: &Request, id: &str) -> senate_core::SenatorName {
+        let unserved: Option<ipc::HookReply> = call(&self.h, hook).await;
+        assert_eq!(unserved, None, "an unhosted session's hook was served");
+        let joined: ipc::JoinReply = call(
+            &self.h,
+            &Request::Join {
+                session: ipc::SessionSelector {
+                    session_id: Some(id.into()),
+                    claude_pid: None,
+                },
+                committee: committee(),
+            },
+        )
+        .await;
+        joined.agent
     }
 
     async fn reject(&self, request: &Request, reason: &str) {
@@ -1924,23 +1946,33 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
         .unwrap();
     begin_viewer(&mut viewer).await;
     viewer.write_all(b"\x02\x00\x07nested\n").await.unwrap();
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
     let status = eventually("the nested Claude CLI to finish", TIMEOUT, || {
         std::fs::read_to_string(h.dir.path().join("nested-hook-status")).ok()
     })
     .await;
     let output = std::fs::read_to_string(h.dir.path().join("nested-hook.log")).unwrap();
     assert_eq!(status.trim(), "0", "nested Claude CLI output: {output:?}");
-    // Exit zero is also the CLI's fail-open result. Independently observe
-    // the registration within the same deadline.
-    let nested = eventually(
-        &format!("nested Claude registration (CLI output: {output:?})"),
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-        || h.store().session("fixture-nested").unwrap(),
+    // A Claude started inside the hosted TUI is a session of its own, and
+    // not one Senate hosts: its hook prints nothing and leaves no record.
+    assert_eq!(output, "");
+    assert!(h.store().session("fixture-nested").unwrap().is_none());
+    // Exit zero with no output is also the CLI's fail-open result.
+    // Independently observe that the daemon heard the hook: the session
+    // can ask to join, and is then its own senator under its own Claude.
+    let joined: ipc::JoinReply = call(
+        h,
+        &Request::Join {
+            session: ipc::SessionSelector {
+                session_id: Some("fixture-nested".into()),
+                claude_pid: None,
+            },
+            committee: committee(),
+        },
     )
     .await;
     drop(viewer);
-    assert_eq!(nested.agent, path("claude-fixture-nested"));
+    assert_eq!(joined.agent, path("claude-fixture-nested"));
+    let nested = h.store().session("fixture-nested").unwrap().unwrap();
     assert!(
         nested
             .claude_pid
@@ -2183,7 +2215,7 @@ async fn claude_hook_changes_native_context_without_moving_the_seat_or_its_mail(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_refuses_known_native_ids_without_refreshing_the_other_session() {
     use senate_bridge::SessionState;
-    use senate_bridge::ipc::{HookEvent, HookReply, StatusReply};
+    use senate_bridge::ipc::{HookEvent, StatusReply};
 
     let mut fixture = HostedClaude::launch(false).await;
     let h = &fixture.h;
@@ -2200,8 +2232,8 @@ async fn claude_refuses_known_native_ids_without_refreshing_the_other_session() 
             Some(independent),
             &[independent, pid],
         );
-        let existing: HookReply = call(h, &existing).await;
-        assert_ne!(existing.session.agent, fixture.seat.senator);
+        let existing = fixture.ordinary(&existing, target).await;
+        assert_ne!(existing, fixture.seat.senator);
         h.store().set_session_state(target, state).unwrap();
         let before = h.store().session(target).unwrap().unwrap();
 
@@ -2503,7 +2535,7 @@ async fn an_unbound_claude_tui_holds_committee_mail_and_secretary_reminders() {
         Some(independent),
         &[independent, pid],
     );
-    let _: HookReply = call(h, &occupied).await;
+    fixture.ordinary(&occupied, "unbound-context").await;
     let refused = fixture.hook(
         "unbound-context",
         HookEvent::SessionStart,
@@ -5044,6 +5076,8 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
 
     let mut h = Harness::new().await;
     h.config.hosted_session_limit = Some(1);
+    // As installed: a hosted agy's hooks need no `[hooks]` opt-in.
+    h.config.hooks = Default::default();
     h.dir = tempfile::tempdir_in("/tmp").unwrap();
     h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
     h.paths.ensure_home().unwrap();
@@ -6240,6 +6274,70 @@ async fn harness_bootstrap_shared_launch_starts_once_and_retries() {
             .count(),
         1
     );
+    h.stop().await;
+}
+
+/// As installed (no `[hooks]` opt-in), a hosted Codex thread's hooks are
+/// served, and another thread of the same app-server stays out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_codex_threads_hooks_are_served_without_the_unmanaged_opt_in() {
+    use senate_bridge::ipc::{HookReply, HookReport};
+
+    let mut h = Harness::new().await;
+    h.config.hooks = Default::default();
+    h.dir = tempfile::tempdir_in("/tmp").unwrap();
+    h.paths = senate_bridge::Paths::new(h.dir.path().join("senate"));
+    h.paths.ensure_home().unwrap();
+    let bin = common::fake_codex::lifecycle_bin(h.dir.path());
+    let _fake = h.codex();
+    std::fs::write(
+        h.paths.config(),
+        format!("[codex]\nbin = {bin:?}\nhosted_app_server = 'shared'\n"),
+    )
+    .unwrap();
+    h.config.committees.push(committee());
+    let cwd = h.workdir("codex-default", None);
+    start(&mut h).await;
+    let seat: SpawnReply = call(
+        &h,
+        &Request::Spawn {
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Codex),
+            profile: None,
+            committee: committee(),
+            alias: None,
+            duty: None,
+            cwd: cwd.clone().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: Default::default(),
+        },
+    )
+    .await;
+    let hook = |thread: &str| {
+        Request::SessionHook(
+            serde_json::from_value::<HookReport>(serde_json::json!({
+                "event": "session_start", "runtime": "codex", "source": "startup",
+                "session_id": thread, "cwd": cwd,
+            }))
+            .unwrap(),
+        )
+    };
+    let served: Option<HookReply> = call(&h, &hook(&seat.session_id)).await;
+    let served = served.expect("the hosted thread's hook is served");
+    assert_eq!(served.session.agent, seat.senator);
+    assert!(
+        served
+            .context
+            .as_deref()
+            .is_some_and(|text| text.contains("This session is joined")),
+        "{served:?}"
+    );
+    let other: Option<HookReply> = call(&h, &hook("someone-elses-thread")).await;
+    assert_eq!(other, None);
+    assert!(h.store().session("someone-elses-thread").unwrap().is_none());
     h.stop().await;
 }
 

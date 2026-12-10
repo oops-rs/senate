@@ -1030,12 +1030,19 @@ impl Front {
         }
     }
 
-    /// Register the session, and tell a presiding session what it presides over.
-    async fn on_hook(&self, report: HookReport, native: bool) -> Result<HookReply, IpcError> {
+    /// Register the session, and tell a presiding session what it presides
+    /// over. `None` for a session Senate does not serve.
+    async fn on_hook(
+        &self,
+        report: HookReport,
+        native: bool,
+    ) -> Result<Option<HookReply>, IpcError> {
         let codex = report.runtime == Runtime::Codex;
         let target = self.primary().clone();
         let event = report.event;
-        let mut reply = target.on_hook(report, native).await?;
+        let Some(mut reply) = target.on_hook(report, native).await? else {
+            return Ok(None);
+        };
         if codex {
             target.reconcile_approvals();
         }
@@ -1047,7 +1054,56 @@ impl Front {
             parts.push(text);
         }
         reply.context = (!parts.is_empty()).then(|| parts.join("\n\n"));
-        Ok(reply)
+        Ok(Some(reply))
+    }
+
+    /// A `join` from a session Senate has not been serving registers it
+    /// first, from the hook it last sent ([`Shared::serves_hook`]). The
+    /// session's owner is claimed from the caller's own process tree, by the
+    /// rules a hook's is, and the caller must be inside it: the selector is
+    /// verified against that owner like any other afterwards.
+    ///
+    /// Nothing to do for a session already on record, or one whose hooks
+    /// never reached this daemon: `join` then answers as it always has.
+    pub(super) async fn register_for_join(
+        &self,
+        peer: Option<u32>,
+        selector: &SessionSelector,
+        fixture: bool,
+    ) -> Result<(), IpcError> {
+        if *selector == SessionSelector::default()
+            || self.locate_with_activity(selector, false).is_some()
+        {
+            return Ok(());
+        }
+        let shared = self.primary();
+        let Some((heard, native)) = shared.take_unmanaged_hook(selector) else {
+            return Ok(());
+        };
+        let registered = async {
+            let mut report = heard.clone();
+            self.bind_hook_process_claims(peer, &mut report).await?;
+            if !fixture {
+                self.record_hook_owner(peer, &report, native)?;
+                let owned = shared
+                    .store
+                    .verified_native_owner(&report.session_id)
+                    .map_err(internal)?
+                    .zip(peer)
+                    .is_some_and(|(owner, peer)| owner.contains(peer, 64));
+                if !owned {
+                    return Err(self.no_session_authority(codes::BAD_REQUEST));
+                }
+            }
+            shared.register_hook(report, native, false).await
+        }
+        .await;
+        if registered.is_err() {
+            // Still what the session last said: a later `join` (after
+            // `senate session authorize`, say) starts from it again.
+            shared.keep_unmanaged_hook(heard, native);
+        }
+        registered.map(|_| ())
     }
 
     /// The presiding session behind `selector`: the Senate whose seat its

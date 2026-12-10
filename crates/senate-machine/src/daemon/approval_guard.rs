@@ -2078,6 +2078,67 @@ mod tests {
         assert_eq!(state().state, SessionState::Ended);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn join_registers_an_unserved_session_only_for_a_caller_inside_its_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+        // This test process stands in for the Codex program, a child of it
+        // for the MCP server Codex starts, and a process launchd adopted
+        // for anyone else on the machine.
+        let config = Paths::new(dir.path()).config();
+        let mut doc: toml_edit::DocumentMut =
+            std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        let codex = std::env::current_exe().unwrap();
+        doc["codex"]["bin"] = toml_edit::value(codex.to_str().unwrap());
+        std::fs::write(&config, doc.to_string()).unwrap();
+        let inside = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let inside = inside.id();
+        let adopted = ReparentedChild::spawn().await;
+        let outside = Some(adopted.0);
+
+        let shared = front.primary();
+        let store = &shared.store;
+        let report: crate::ipc::HookReport = serde_json::from_value(serde_json::json!({
+            "event": "user_prompt_submit", "runtime": "codex",
+            "session_id": "thread", "cwd": dir.path(),
+        }))
+        .unwrap();
+        assert_eq!(shared.on_hook(report, true).await.unwrap(), None);
+        let selector = SessionSelector {
+            session_id: Some("thread".into()),
+            claude_pid: None,
+        };
+        for peer in [None, outside] {
+            let refused = front.register_for_join(peer, &selector, false).await;
+            assert!(refused.is_err(), "{peer:?}: {refused:?}");
+            assert_eq!(store.session("thread").unwrap(), None);
+            assert!(front.verify_selector_owner(inside, &selector).is_err());
+        }
+
+        front
+            .register_for_join(inside, &selector, false)
+            .await
+            .unwrap();
+        let session = store.session("thread").unwrap().unwrap();
+        assert_eq!(session.agent.as_str(), "codex-thread");
+        assert_eq!(
+            front.verify_selector_owner(inside, &selector).unwrap(),
+            "thread"
+        );
+        assert!(front.verify_selector_owner(outside, &selector).is_err());
+        // Registered once: a second join finds the session on record.
+        front
+            .register_for_join(outside, &selector, false)
+            .await
+            .unwrap();
+        assert!(front.verify_selector_owner(outside, &selector).is_err());
+    }
+
     #[tokio::test]
     async fn unverified_session_errors_guide_the_caller_in_both_locales() {
         let selector = SessionSelector {

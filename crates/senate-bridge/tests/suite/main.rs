@@ -51,4 +51,5 @@ mod stats;
 mod tasks;
 mod terminal;
 mod timeline;
+mod unmanaged;
 mod update;

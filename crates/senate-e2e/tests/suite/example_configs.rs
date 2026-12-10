@@ -98,6 +98,8 @@ fn the_machine_example_parses_into_what_the_machine_reads() {
     assert_eq!(config.branches().prefix(), "senate");
     assert_eq!(config.agents.claude.to_string(), "claude");
     assert_eq!(config.agents.codex.to_string(), "codex");
+    assert!(!shipped.hooks.auto_register_unmanaged, "off as shipped");
+    assert!(config.hooks.auto_register_unmanaged);
     let under = Hosted::load(&full).unwrap();
     assert!(under.preside.is_empty());
     // Uncommented, [local] puts the machine's own Senate under the team's.
