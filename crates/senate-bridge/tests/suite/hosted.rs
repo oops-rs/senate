@@ -3274,13 +3274,20 @@ async fn a_read_only_attach_shows_the_screen_and_types_nothing() {
     pty.resize(pty_process::Size::new(30, 100)).unwrap();
     let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
+    // It opens in Chat view; `t` shows the terminal.
     wait_for_screen(&mut output, 30, 100, |screen| {
-        screen.contains("painted before anyone looked") && screen.contains("read-only")
+        screen.contains("refund-v2::watched") && screen.contains("read-only")
+    })
+    .await;
+    input.write_all(b"t").await.unwrap();
+    wait_for_screen(&mut output, 30, 100, |screen| {
+        screen.contains("painted before anyone looked")
     })
     .await;
 
-    // Typing into it: a line, an arrow, and `q`.
-    input.write_all(b"hello there\r\x1b[Aq").await.unwrap();
+    // Typing into it: a line, an arrow, and `q` (but not `t`, which
+    // switches back to Chat view).
+    input.write_all(b"hello world\r\x1b[Aq").await.unwrap();
     // A normal attach beside it types `paint`, which the session answers;
     // the read-only viewer shows the answer.
     attach(&h, &alias, b"\x1d").await;
@@ -3612,6 +3619,12 @@ async fn watch_includes_an_attached_session_without_all() {
     let cmd = command();
     let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
+    // Watch opens on the committee's Brief; `j` selects its first session.
+    wait_for_screen(&mut output, 24, 100, |s| {
+        s.contains("refund-v2 · Brief") && s.contains("north")
+    })
+    .await;
+    input.write_all(b"j").await.unwrap();
     wait_for_screen(&mut output, 24, 100, |s| {
         s.contains("refund-v2::north · claude")
     })
@@ -3712,15 +3725,22 @@ async fn viewer_diagnostics_link_success_busy_and_early_eof_without_viewer_conte
     pty.resize(pty_process::Size::new(24, 100)).unwrap();
     let mut watch = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
+    // Watch opens on the committee's Brief: select the session (`j`) and
+    // switch it to Terminal mode (`t`) to see its screen.
+    wait_for_screen(&mut output, 24, 100, |screen| {
+        screen.contains("refund-v2 · Brief") && screen.contains("north")
+    })
+    .await;
+    input.write_all(b"jt").await.unwrap();
     wait_for_screen(&mut output, 24, 100, |screen| {
         screen.contains("fixture TUI")
     })
     .await;
 
-    // Switch to Terminal mode, then send an unrecognized CSI-u followed by
-    // Kitty Enter. Only the class count and trigger kind belong in the diagnostics.
+    // Send an unrecognized CSI-u followed by Kitty Enter. Only the class
+    // count and trigger kind belong in the diagnostics.
     input
-        .write_all(b"t\t\x1b[771239;8u\x1b[13;1:1u")
+        .write_all(b"\t\x1b[771239;8u\x1b[13;1:1u")
         .await
         .unwrap();
     wait_for_screen(&mut output, 24, 100, |screen| {
@@ -3750,10 +3770,7 @@ async fn viewer_diagnostics_link_success_busy_and_early_eof_without_viewer_conte
     tokio::time::sleep(Duration::from_millis(4200)).await;
     assert_eq!(read_log(), before_idle);
     input.write_all(b"?").await.unwrap();
-    wait_for_screen(&mut output, 24, 100, |screen| {
-        screen.contains("any key closes")
-    })
-    .await;
+    wait_for_screen(&mut output, 24, 100, |screen| screen.contains("close help")).await;
     input.write_all(b"?").await.unwrap();
     wait_for_screen(&mut output, 24, 100, |screen| {
         screen.contains("Attach failed (busy)") && screen.contains(&busy)
@@ -3885,15 +3902,17 @@ async fn watch_stop_restore_attach_returns_to_the_same_session() {
     pty.resize(pty_process::Size::new(30, 120)).unwrap();
     let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
+    // Watch opens on the committee's Brief: `j` selects the session and
+    // `t` shows its terminal, where a stopped session says so.
     wait_for_screen(&mut output, 30, 120, |s| {
-        s.contains("fixture TUI") || s.contains("painted before anyone looked")
+        s.contains("refund-v2 · Brief") && s.contains("reviewer")
     })
     .await;
     tokio::time::timeout(TIMEOUT, async {
-        input.write_all(b"jx").await.unwrap();
+        input.write_all(b"jtx").await.unwrap();
         wait_terminal_output(&mut output, b"Stop refund-v2::reviewer (checkpoint first)?").await;
         input.write_all(b"n").await.unwrap();
-        wait_terminal_output(&mut output, b"[?]help").await;
+        wait_terminal_output(&mut output, b"? help").await;
         input.write_all(b"x").await.unwrap();
         wait_terminal_output(&mut output, b"Stop refund-v2::reviewer (checkpoint first)?").await;
         input.write_all(b"y").await.unwrap();
@@ -3905,7 +3924,7 @@ async fn watch_stop_restore_attach_returns_to_the_same_session() {
         input.write_all(b"watch-restored\rpaint\r").await.unwrap();
         wait_terminal_output(&mut output, b"fixture TUI").await;
         input.write_all(b"\x1d").await.unwrap();
-        wait_terminal_output(&mut output, b"[?]help").await;
+        wait_terminal_output(&mut output, b"? help").await;
         input.write_all(b"q").await.unwrap();
         assert!(
             tokio::time::timeout(TIMEOUT, child.wait())
@@ -3935,18 +3954,25 @@ async fn watch_all_shows_every_session_and_enter_attaches_to_one() {
     pty.resize(pty_process::Size::new(30, 120)).unwrap();
     let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
+    // Watch opens on the committee's Brief beside the sidebar: `b` hides
+    // the sidebar, showing the committee's tiles, and `t` their terminals.
+    wait_for_screen(&mut output, 30, 120, |screen| {
+        screen.contains("refund-v2 · Brief") && screen.contains("north") && screen.contains("south")
+    })
+    .await;
+    input.write_all(b"bt").await.unwrap();
     wait_for_screen(&mut output, 30, 120, |screen| {
         screen.contains("refund-v2::north · claude")
             && screen.contains("refund-v2::south · claude")
             && screen.matches("painted before anyone looked").count() == 2
-            && screen.matches("resized to 28 43").count() == 2
-            && screen.contains("[?]help")
+            && screen.matches("resized to 28 59").count() == 2
+            && screen.contains("? help")
     })
     .await;
 
     // Typing in the grid reaches no session; the arrow moves to `south`,
-    // and `o` attaches there directly from Chat view.
-    input.write_all(b"zu\t\x1b[Co").await.unwrap();
+    // and `o` attaches there directly.
+    input.write_all(b"zu\x1b[Co").await.unwrap();
     tokio::time::timeout(TIMEOUT, async {
         // A normal attach: it asks this terminal for its colours first.
         wait_terminal_output(&mut output, b"\x1b[c").await;
@@ -3957,7 +3983,7 @@ async fn watch_all_shows_every_session_and_enter_attaches_to_one() {
         wait_terminal_output(&mut output, b"fixture TUI").await;
         // Detaching comes back to the grid.
         input.write_all(b"\x1d").await.unwrap();
-        wait_terminal_output(&mut output, b"[?]help").await;
+        wait_terminal_output(&mut output, b"? help").await;
     })
     .await
     .expect("attached from the grid, and back");
@@ -4556,7 +4582,7 @@ note = "Use for review."
     )
     .await;
     assert!(ok, "{text}");
-    assert!(text.contains("flash → gemini-3.8-flash"), "{text}");
+    assert!(text.contains("flash → gemini-3.8-flash-high"), "{text}");
     let terminal: PathBuf = call(
         &h,
         &Request::Attach {
@@ -4566,10 +4592,13 @@ note = "Use for review."
     .await;
     let argv = hosted_fixture_argv(&terminal, &project, TIMEOUT).await;
     assert!(
-        argv.contains(&"--model=gemini-3.8-flash".to_owned()),
+        argv.contains(&"--model=gemini-3.8-flash-high".to_owned()),
         "{argv:?}"
     );
-    assert!(argv.contains(&"--effort=high".to_owned()), "{argv:?}");
+    assert!(
+        !argv.iter().any(|arg| arg.starts_with("--effort")),
+        "{argv:?}"
+    );
     assert!(!argv.contains(&"--effort=low".to_owned()), "{argv:?}");
     h.stop().await;
 }
@@ -5092,10 +5121,13 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
         "{args:?}"
     );
     assert!(
-        args.contains(&"--model=gemini-3.8-flash".to_owned()),
+        args.contains(&"--model=gemini-3.8-flash-high".to_owned()),
         "{args:?}"
     );
-    assert!(args.contains(&"--effort=high".to_owned()), "{args:?}");
+    assert!(
+        !args.iter().any(|arg| arg.starts_with("--effort")),
+        "{args:?}"
+    );
     agy_trusts_only(&args, &project);
     // The hook waited for the launch to publish, then answered as agy
     // takes it: Senate's identity line, then the orientation.
@@ -5144,7 +5176,7 @@ async fn a_hosted_agy_names_its_conversation_through_its_first_hook_and_resumes_
     let args = hosted_fixture_argv(&terminal, &project, TIMEOUT).await;
     assert_eq!(args[0], format!("--conversation={conversation}"));
     assert!(
-        args.contains(&"--model=gemini-3.8-flash".to_owned()),
+        args.contains(&"--model=gemini-3.8-flash-high".to_owned()),
         "{args:?}"
     );
     agy_trusts_only(&args, &project);
@@ -7030,6 +7062,13 @@ async fn paused_claude_and_agy_remain_on_the_hosted_roster() {
     pty.resize(pty_process::Size::new(24, 120)).unwrap();
     let mut child = pty_process::Command::from(cmd).spawn(pts).unwrap();
     let (mut output, mut input) = pty.into_split();
+    // Watch opens on the committee's Brief beside the sidebar; `b` hides
+    // the sidebar, showing the committee's tiles.
+    wait_for_screen(&mut output, 24, 120, |screen| {
+        screen.contains("refund-v2 · 简报") && screen.contains("dev") && screen.contains("docs")
+    })
+    .await;
+    input.write_all(b"b").await.unwrap();
     wait_for_screen(&mut output, 24, 120, |screen| {
         screen.contains("refund-v2::dev · claude")
             && screen.contains("refund-v2::docs · agy")

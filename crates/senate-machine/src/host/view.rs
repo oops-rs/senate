@@ -2360,15 +2360,31 @@ struct GridListing<'a> {
     fetch: Relist<'a>,
 }
 
-/// `senate attach --read-only`: show `session`'s terminal until Ctrl-],
-/// the person closes the terminal, or the session ends.
+/// `senate terminal attach --read-only`: show a scratch terminal's screen
+/// until Ctrl-], the person closes the terminal, or the terminal ends. It
+/// has no conversation to show, so it opens on the screen.
 pub async fn watch_one(session: Session) -> anyhow::Result<()> {
-    watch_one_with_secretary(session, SecretaryOptions::default()).await
+    look_at_one(
+        session,
+        SecretaryOptions::default().into(),
+        RenderMode::Terminal,
+    )
+    .await
 }
 
+/// `senate attach --read-only`: show `session`, its conversation first,
+/// until Ctrl-], the person closes the terminal, or the session ends.
 pub async fn watch_one_with_secretary(
     session: Session,
     secretary: impl Into<WatchOptions>,
+) -> anyhow::Result<()> {
+    look_at_one(session, secretary.into(), RenderMode::Chat).await
+}
+
+async fn look_at_one(
+    session: Session,
+    secretary: WatchOptions,
+    render_mode: RenderMode,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         session.watch_socket().exists() || !session.tty.exists(),
@@ -2376,6 +2392,7 @@ pub async fn watch_one_with_secretary(
         cannot_watch(&session.alias)
     );
     let mut viewer = Viewer::new(Mode::One, None);
+    viewer.render_mode = render_mode;
     if let Ok(paths) = Paths::from_env() {
         viewer.locale = crate::BridgeConfig::locale_at(&paths.config());
         viewer.timeline_source = Some(TimelineSource::Local(paths));

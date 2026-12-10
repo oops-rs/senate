@@ -134,15 +134,26 @@ pub(super) fn resolve_agy(
             .filter(|e| catalog.iter().any(|id| *id == format!("{family}-{e}")))
             .collect()
     };
-    let model = if offered(request).is_empty() {
-        resolve(request, catalog.clone())?
-    } else {
-        request.to_owned()
+    let family_of = |id: &str| -> String {
+        efforts
+            .iter()
+            .find_map(|e| id.strip_suffix(&format!("-{e}")))
+            .unwrap_or(id)
+            .to_owned()
     };
-    let family = efforts
-        .iter()
-        .find_map(|e| model.strip_suffix(&format!("-{e}")))
-        .unwrap_or(&model);
+    // A variant agy lists stands as asked; any other name is resolved
+    // among the families, so `carbon` names gemini-4-carbon rather than
+    // being ambiguous between its effort variants.
+    let model = if catalog.iter().any(|id| id == request) {
+        request.to_owned()
+    } else {
+        let mut families: Vec<String> = catalog.iter().map(|id| family_of(id)).collect();
+        families.sort();
+        families.dedup();
+        resolve(request, families)?
+    };
+    let family = family_of(&model);
+    let family = family.as_str();
     let offered = offered(family);
     if offered.contains(&effort) {
         Ok(format!("{family}-{effort}"))
@@ -191,6 +202,15 @@ mod tests {
         assert_eq!(
             choose("gemini-4-carbon", Some("low")).unwrap(),
             "gemini-4-carbon-low"
+        );
+        // A short name with an effort names the family, not one variant.
+        assert_eq!(
+            choose("carbon", Some("high")).unwrap(),
+            "gemini-4-carbon-high"
+        );
+        assert_eq!(
+            choose("neon", Some("xhigh")).unwrap(),
+            "gemini-4-neon-xhigh"
         );
         // An effort overriding a profile's variant picks the sibling.
         assert_eq!(

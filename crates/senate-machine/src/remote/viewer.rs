@@ -87,7 +87,9 @@ pub async fn attached(stream: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<A
             .await
             .context("the host closed the attach")?
         {
-            host::ATTACHED_NATIVE => Attached::Native,
+            // A shared host also takes FOCUS frames; a viewer that sends none
+            // stays the writer, so it is a native attach.
+            host::ATTACHED_SHARED | host::ATTACHED_NATIVE => Attached::Native,
             host::ATTACHED => Attached::Painted,
             host::ATTACHED_PLAIN => Attached::Plain,
             host::BUSY => Attached::Busy,
@@ -157,6 +159,10 @@ mod tests {
         );
         assert_eq!(
             attached(&mut [host::ATTACHED_NATIVE].as_slice()).await?,
+            Attached::Native
+        );
+        assert_eq!(
+            attached(&mut [host::ATTACHED_SHARED].as_slice()).await?,
             Attached::Native
         );
         Ok(())

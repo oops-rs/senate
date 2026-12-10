@@ -173,7 +173,7 @@ pub fn agy_fixture(dir: &std::path::Path, conversation: &str) -> PathBuf {
         format!(
             r#"#!/bin/sh
 case "$1" in
-    models) printf 'gemini-3.8-flash\tGemini Flash\n'; exit ;;
+    models) printf 'gemini-3.8-flash-low\tGemini Flash (low)\ngemini-3.8-flash-high\tGemini Flash (high)\n'; exit ;;
     --prompt-interactive=?*) conversation={conversation} ;;
     --conversation=?*) conversation="${{1#--conversation=}}" ;;
     *) exit 64 ;;

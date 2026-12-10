@@ -322,7 +322,7 @@ async fn a_hosted_acp_session_stops_restores_pauses_and_resumes_into_its_agent_s
     // replays it, and the earlier turns stay in the timeline.
     bench.request(&seat, "echo after restore").await;
     let timeline = bench
-        .wait_timeline(&seat.session_id, &["after restore"])
+        .wait_timeline(&seat.session_id, &["echo: echo after restore"])
         .await;
     assert!(timeline.contains("Hello from fake-acp."), "{timeline}");
 
@@ -351,7 +351,7 @@ async fn a_hosted_acp_session_stops_restores_pauses_and_resumes_into_its_agent_s
     assert!(!resumed.paused && resumed.tty.is_some());
     // The resume note reaches the agent through its socket.
     bench
-        .wait_timeline(&seat.session_id, &["resumed after a pause"])
+        .wait_timeline(&seat.session_id, &["You are resumed"])
         .await;
 }
 

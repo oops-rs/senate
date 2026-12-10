@@ -380,7 +380,10 @@ async fn chair_discovers_and_spawns_a_profile_with_existing_role_checks() {
     let (error, message) = chair.call("spawn", args.clone()).await;
     assert!(!error, "{message}");
     let seat: SpawnReply = serde_json::from_str(&message).unwrap();
-    assert_eq!(seat.resolved_model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(
+        seat.resolved_model.as_deref(),
+        Some("gemini-3.8-flash-high")
+    );
     assert_eq!(seat.display_name.as_deref(), Some("fast-review"));
     let (retry_error, retry_message) = chair.call("spawn", args).await;
     assert!(!retry_error, "{retry_message}");
@@ -410,10 +413,13 @@ async fn chair_discovers_and_spawns_a_profile_with_existing_role_checks() {
     );
     let argv = hosted_fixture_argv(&terminal, &tree, WAIT).await;
     assert!(
-        argv.contains(&"--model=gemini-3.8-flash".to_owned()),
+        argv.contains(&"--model=gemini-3.8-flash-high".to_owned()),
         "{argv:?}"
     );
-    assert!(argv.contains(&"--effort=high".to_owned()), "{argv:?}");
+    assert!(
+        !argv.iter().any(|arg| arg.starts_with("--effort")),
+        "{argv:?}"
+    );
 
     // A profile that does not parse is reported by name, not passed over
     // in favour of what the daemon read earlier.

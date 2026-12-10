@@ -231,11 +231,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<R, W> {
             .or_default()
             .push(("user".into(), text.clone()));
         // A Senate delivery wraps the message in context, its body lines
-        // behind `│`: the last line naming a command is the command.
+        // behind `│` and the bridge's hints behind `↳`: the last line
+        // naming a command is the command, else the last that is no hint.
         const COMMANDS: [&str; 6] = ["hello", "permit", "files", "run", "edit", "wait"];
         let lines: Vec<&str> = text
             .lines()
-            .map(|line| line.trim().trim_start_matches('│').trim())
+            .map(str::trim)
+            .filter(|line| !line.starts_with('↳'))
+            .map(|line| line.trim_start_matches('│').trim())
             .filter(|line| !line.is_empty())
             .collect();
         let command = lines
