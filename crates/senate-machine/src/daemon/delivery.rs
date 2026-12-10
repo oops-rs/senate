@@ -28,8 +28,8 @@
 //! it is never marked seen, and the delivery check does not wake or report
 //! a session for it.
 
-use super::intake::SECRETARY_DELIVERY;
 use super::*;
+use crate::format::SECRETARY_DELIVERY;
 use crate::host_approval::observed_at;
 
 /// A person who typed into a session's terminal this recently is talking

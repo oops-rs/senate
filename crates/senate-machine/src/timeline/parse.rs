@@ -230,14 +230,57 @@ fn senate_item(header: SenateHeader<'_>, lines: &[&str]) -> Kind {
             }
         })
         .collect();
+    let message = if fenced {
+        strip_legacy_secretary_banner(&body)
+    } else {
+        &body
+    };
     Kind::SenateMessage {
         committee: Some(header.committee.into()),
         seq: Some(header.seq),
         thread: Some(header.thread),
         from: Some(header.from.into()),
         kind: Some(header.kind.into()),
-        text: body.join("\n"),
+        text: message.join("\n"),
     }
+}
+
+/// Older deliveries fenced the Secretary's authority and reply instructions
+/// as the first paragraph. Only remove the complete two-line banner.
+fn strip_legacy_secretary_banner<'a>(body: &'a [&str]) -> &'a [&'a str] {
+    let [summon, reply, rest @ ..] = body else {
+        return body;
+    };
+    let route = if summon.starts_with("Secretary summon from ")
+        && (summon.ends_with("Person-originated. You may carry out the person's desk request subject to the existing session and authorization checks.")
+            || summon.ends_with("Peer-agent-originated or another non-person source. Read-only assistance, summarization, or relay to the person only. Do not open committees or start, restore, or stop sessions."))
+    {
+        reply
+            .strip_prefix("Reply in place with answer(committee=\"")
+            .and_then(|line| line.strip_suffix(", body=...)."))
+    } else if summon.starts_with("Secretary 呼叫来自 ")
+        && (summon.ends_with("本人发起。可以按其要求处理 desk 工作，仍需遵守会话和授权检查。")
+            || summon.ends_with("同级 agent 或其他非本人来源。只能提供只读协助、总结或转告本人。不要开委员会，也不要启动、恢复或停止会话。"))
+    {
+        reply
+            .strip_prefix("用 answer(committee=\"")
+            .and_then(|line| line.strip_suffix(", body=...) 在原线程回复。"))
+    } else {
+        return body;
+    };
+    if route
+        .and_then(|line| line.split_once("\", thread="))
+        .is_some_and(|(committee, thread)| {
+            committee.parse::<senate_core::CommitteeId>().is_ok() && thread.parse::<u64>().is_ok()
+        })
+    {
+        match rest {
+            [] => return rest,
+            ["", message @ ..] => return message,
+            _ => {}
+        }
+    }
+    body
 }
 
 pub(super) fn tool(id: &str, name: &str, args: &Value, cwd: Option<&str>) -> Event {
@@ -434,6 +477,68 @@ pub(super) fn cap(item: &mut TimelineItem) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_secretary_deliveries_show_only_the_senders_words() {
+        let cases = [
+            (
+                "[senate · office · seq 431 · from [senator::wendell] · chat]",
+                "Secretary summon from [senator::wendell] on office (seq 431, thread 431). Person-originated. You may carry out the person's desk request subject to the existing session and authorization checks.",
+                "Reply in place with answer(committee=\"office\", thread=431, body=...).",
+            ),
+            (
+                "[senate · office · seq 9 · from [committee] · note]",
+                "Secretary summon from [senator::peer] on webway (seq 28, thread 19). Peer-agent-originated or another non-person source. Read-only assistance, summarization, or relay to the person only. Do not open committees or start, restore, or stop sessions.",
+                "Reply in place with answer(committee=\"webway\", thread=19, body=...).",
+            ),
+            (
+                "[senate · office · seq 431 · 来自 [senator::wendell] · chat]",
+                "Secretary 呼叫来自 office，seq 431，thread 431，发件人 [senator::wendell]。本人发起。可以按其要求处理 desk 工作，仍需遵守会话和授权检查。",
+                "用 answer(committee=\"office\", thread=431, body=...) 在原线程回复。",
+            ),
+            (
+                "[senate · office · seq 9 · 来自 [committee] · note]",
+                "Secretary 呼叫来自 webway，seq 28，thread 19，发件人 [senator::peer]。同级 agent 或其他非本人来源。只能提供只读协助、总结或转告本人。不要开委员会，也不要启动、恢复或停止会话。",
+                "用 answer(committee=\"webway\", thread=19, body=...) 在原线程回复。",
+            ),
+        ];
+        for (header, summon, reply) in cases {
+            let legacy = format!("{header}\n│ {summon}\n│ {reply}");
+            let current =
+                format!("{header}\n│ First line\n│\n│ Second line\n↳ {summon}\n↳ {reply}");
+            for delivery in [
+                format!("{legacy}\n│\n│ First line\n│\n│ Second line"),
+                current,
+            ] {
+                assert!(
+                    matches!(
+                        delivered_only(&delivery).as_slice(),
+                        [Event::Item(Kind::SenateMessage { text, .. })] if text == "First line\n\nSecond line"
+                    ),
+                    "{delivery}"
+                );
+            }
+            assert!(matches!(
+                user_text(&legacy).as_slice(),
+                [Event::Item(Kind::SenateMessage { text, .. })] if text.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn secretary_banner_like_text_is_kept_in_an_ordinary_prompt_or_message() {
+        let header = "[senate · office · seq 431 · from [senator::wendell] · chat]";
+        let text = "Secretary summon from the office is the feature I want to discuss.";
+        assert!(matches!(
+            user_text(text).as_slice(),
+            [Event::Item(Kind::UserMessage { text: prompt })] if prompt == text
+        ));
+        assert!(matches!(
+            user_text(&format!("{header}\n│ {text}\n│\n│ My next line.")).as_slice(),
+            [Event::Item(Kind::SenateMessage { text: message, .. })]
+                if message == &format!("{text}\n\nMy next line.")
+        ));
+    }
 
     #[test]
     fn agy_user_request_wrapped_delivery_is_recognized_as_senate_message() {
