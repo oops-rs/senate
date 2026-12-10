@@ -126,8 +126,10 @@ struct ConversationPageTests {
         let report = await page.evaluate("""
             const allowed = new Set(["DIV","SPAN","BUTTON","P","H1","H2","H3","H4","H5","H6","UL","OL","LI","PRE","CODE",
               "BLOCKQUOTE","TABLE","THEAD","TBODY","TR","TH","TD","HR","BR","STRONG","EM","DEL","A","MAIN"]);
+            const copyIconTags = new Set(["svg", "path", "rect"]);
             const bad = [];
             for (const e of document.querySelectorAll("#rows *")) {
+              if (e.closest(".code-head button.copy") && copyIconTags.has(e.tagName.toLowerCase())) continue;
               if (!allowed.has(e.tagName)) bad.push("tag " + e.tagName);
               for (const a of e.attributes) {
                 if (a.name.startsWith("on")) bad.push("attribute " + a.name);

@@ -219,6 +219,57 @@
     debug.render(key, r, whole, tails, tailLines, performance.now() - t0);
   }
 
+  // Monochrome vector icons matching SF Symbols `doc.on.doc` and `checkmark`
+  // (currentColor, no bitmap, works identically in macOS & iOS WKWebView).
+  function copyButton() {
+    const ns = "http://www.w3.org/2000/svg";
+    const btn = el("button", "copy");
+    btn.type = "button";
+    btn.setAttribute("aria-label", labels.copy);
+    btn.title = labels.copy;
+
+    const copySvg = document.createElementNS(ns, "svg");
+    copySvg.setAttribute("viewBox", "0 0 16 16");
+    copySvg.setAttribute("width", "13");
+    copySvg.setAttribute("height", "13");
+    copySvg.setAttribute("aria-hidden", "true");
+    copySvg.classList.add("icon-copy");
+    const front = document.createElementNS(ns, "rect");
+    front.setAttribute("x", "5.5"); front.setAttribute("y", "5");
+    front.setAttribute("width", "7.5"); front.setAttribute("height", "9");
+    front.setAttribute("rx", "1.6");
+    const back = document.createElementNS(ns, "path");
+    back.setAttribute("d", "M10.5 5V3.6A1.6 1.6 0 0 0 8.9 2H4.6A1.6 1.6 0 0 0 3 3.6v6.8A1.6 1.6 0 0 0 4.6 12h.9");
+    copySvg.appendChild(back);
+    copySvg.appendChild(front);
+
+    const checkSvg = document.createElementNS(ns, "svg");
+    checkSvg.setAttribute("viewBox", "0 0 16 16");
+    checkSvg.setAttribute("width", "13");
+    checkSvg.setAttribute("height", "13");
+    checkSvg.setAttribute("aria-hidden", "true");
+    checkSvg.classList.add("icon-check");
+    const tick = document.createElementNS(ns, "path");
+    tick.setAttribute("d", "M3.2 8.6 L6.4 11.8 L12.8 4.4");
+    checkSvg.appendChild(tick);
+
+    btn.appendChild(copySvg);
+    btn.appendChild(checkSvg);
+    return btn;
+  }
+
+  function flashCopied(btn) {
+    if (btn._copiedTimer) clearTimeout(btn._copiedTimer);
+    btn.classList.remove("copied");
+    // Force reflow so rapid re-clicks replay the spring transition cleanly.
+    void btn.offsetWidth;
+    btn.classList.add("copied");
+    btn._copiedTimer = setTimeout(() => {
+      btn.classList.remove("copied");
+      btn._copiedTimer = null;
+    }, 1500);
+  }
+
   // Code panels: a small language label and a copy button over each block.
   function decorate(root) {
     for (const pre of root.querySelectorAll("pre")) {
@@ -226,7 +277,7 @@
       const wrap = el("div", "code");
       const head = el("div", "code-head");
       head.appendChild(el("span", "lang", (code && code.dataset.language) || ""));
-      head.appendChild(el("button", "copy", labels.copy));
+      head.appendChild(copyButton());
       pre.replaceWith(wrap);
       wrap.appendChild(head);
       wrap.appendChild(pre);
@@ -451,10 +502,22 @@
       case "senate": {
         const s = row.senate, d = el("div", "senate");
         const head = el("div", "senate-head");
-        head.appendChild(el("span", "from", s.from || ""));
-        head.appendChild(el("span", "meta", "  " + (s.kindLabel || "") + "  " + (s.committee || "") + (s.thread ? " · #" + s.thread : "")));
+        const rawFrom = s.from || "";
+        const cleanFrom = rawFrom
+          .replace(/^\[|\]$/g, "")
+          .replace(/^(?:senator|speaker|guest)::/i, "")
+          .replace(/\s*\((?:your user(?:'s own agent)?|you)\)\s*$/i, "")
+          .trim() || rawFrom;
+        const fromEl = el("span", "from", cleanFrom);
+        if (cleanFrom !== rawFrom && rawFrom) fromEl.title = rawFrom;
+        head.appendChild(fromEl);
+        const metaParts = [];
+        if (s.kindLabel) metaParts.push(s.kindLabel);
+        if (s.committee) metaParts.push(s.committee);
+        if (s.thread) metaParts.push("#" + s.thread);
+        if (metaParts.length) head.appendChild(el("span", "meta", metaParts.join(" · ")));
         // Sent from here, not in the session's conversation yet.
-        if (row.pending) { d.classList.add("pending"); head.appendChild(el("span", "pending-mark", "  " + row.pending)); }
+        if (row.pending) { d.classList.add("pending"); head.appendChild(el("span", "pending-mark", row.pending)); }
         d.appendChild(head);
         const content = el("div", "senate-body");
         content.appendChild(body(row.md));
@@ -661,7 +724,11 @@
     const a = e.target.closest("a[href]");
     if (a) { e.preventDefault(); post({ action: "link", href: a.getAttribute("href") }); return; }
     const copy = e.target.closest("button.copy");
-    if (copy) { post({ action: "copy", text: copy.closest(".code").querySelector("pre > code").textContent }); return; }
+    if (copy) {
+      post({ action: "copy", text: copy.closest(".code").querySelector("pre > code").textContent });
+      flashCopied(copy);
+      return;
+    }
     const t = e.target.closest("[data-toggle]");
     if (t && !window.getSelection().toString()) { toggle(t.dataset.toggle); return; }
     const s = e.target.closest(".senate[data-thread]");

@@ -467,13 +467,6 @@ private struct Sidebar: View {
                     ForEach(groups.filter { !needsYou.contains($0.id) && !quiet.contains($0.id) }) { group in
                         committeeGroup(group, brief: true)
                     }
-                    if !set.quiet.isEmpty {
-                        QuietRow(count: set.quiet.count, expanded: quietShown) { quietExpanded.toggle() }
-                            .selectionDisabled()
-                        ForEach(groups.filter { quiet.contains($0.id) }) { group in
-                            committeeGroup(group, brief: false)
-                        }
-                    }
                     if set.needsYou.isEmpty && set.focus.isEmpty && set.quiet.isEmpty {
                         Text(verbatim: store.query.isEmpty ? L("sidebar.no_sessions") : L("sidebar.no_matches"))
                             .font(Theme.Fonts.row)
@@ -485,6 +478,18 @@ private struct Sidebar: View {
                         Text(verbatim: L("sidebar.committees"))
                         Spacer()
                         SidebarFilter(store: store)
+                    }
+                }
+                if !set.quiet.isEmpty {
+                    Section(isExpanded: Binding(
+                        get: { quietShown },
+                        set: { quietExpanded = $0 }
+                    )) {
+                        ForEach(groups.filter { quiet.contains($0.id) }) { group in
+                            committeeGroup(group, brief: false)
+                        }
+                    } header: {
+                        Text(verbatim: L("sidebar.quiet", Int64(set.quiet.count)))
                     }
                 }
                 // Archived committees, when asked for: under their own
@@ -1511,33 +1516,6 @@ enum FocusPins {
         var pins = list(stored)
         if let i = pins.firstIndex(of: committee) { pins.remove(at: i) } else { pins.append(committee) }
         return pins.joined(separator: "\n")
-    }
-}
-
-/// `▸ 4 quiet`: the committees outside the working set, folded into one
-/// muted row at the foot of Committees.
-private struct QuietRow: View {
-    let count: Int
-    let expanded: Bool
-    let toggle: () -> Void
-
-    var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-                    .frame(width: 18)
-                Text(verbatim: L("sidebar.quiet", Int64(count)))
-                    .font(Theme.Fonts.row)
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(.secondary)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L("sidebar.quiet", Int64(count)))
-        .accessibilityValue(expanded ? L("a11y.expanded") : L("a11y.collapsed"))
     }
 }
 

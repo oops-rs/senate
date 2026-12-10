@@ -92,6 +92,14 @@ nonisolated final class TimelineEvents: TimelineListener {
 extension CoreStore {
     /// How many items a page reads.
     static let timelinePage: UInt32 = 60
+    /// Minimum folded visible rows after an initial tail read before we stop
+    /// pulling extra older pages (prevents a long run of tool calls that
+    /// collapses into one pill from leaving the initial viewport nearly empty).
+    static let minInitialVisibleRows = 8
+    /// Minimum net new folded rows when the user clicks "Show earlier".
+    static let minLoadOlderVisibleRows = 4
+    /// Hard cap on automatic extra pages per load so extreme tool loops stay fast.
+    static let maxAutoPages = 5
 
     /// The session id whose conversation `place` shows, when any.
     private func timelineSessionId(for place: Place) -> String? {
@@ -140,6 +148,19 @@ extension CoreStore {
             let page = try await core.timeline(sessionId: t.sessionId, before: nil, limit: Self.timelinePage)
             guard timeline === t else { return }
             t.replace(with: page)
+            var extraPages = 0
+            while page.available,
+                  t.hasOlder,
+                  t.rows.count < Self.minInitialVisibleRows,
+                  extraPages < Self.maxAutoPages,
+                  let first = t.firstSeq
+            {
+                let older = try await core.timeline(sessionId: t.sessionId, before: first, limit: Self.timelinePage)
+                guard timeline === t else { return }
+                t.prepend(older)
+                extraPages += 1
+                if t.firstSeq == first { break }
+            }
             if page.available { follow(t) }
         } catch {
             guard timeline === t else { return }
@@ -153,10 +174,19 @@ extension CoreStore {
         guard let core, let t = timeline, t.hasOlder, !t.loadingOlder, let first = t.firstSeq else { return }
         t.loadingOlder = true
         defer { t.loadingOlder = false }
+        let startRows = t.rows.count
+        var cursor = first
+        var pages = 0
         do {
-            let page = try await core.timeline(sessionId: t.sessionId, before: first, limit: Self.timelinePage)
-            guard timeline === t else { return }
-            t.prepend(page)
+            while t.hasOlder, pages < Self.maxAutoPages {
+                let page = try await core.timeline(sessionId: t.sessionId, before: cursor, limit: Self.timelinePage)
+                guard timeline === t else { return }
+                t.prepend(page)
+                pages += 1
+                guard let nextFirst = t.firstSeq, nextFirst != cursor else { break }
+                cursor = nextFirst
+                if t.rows.count - startRows >= Self.minLoadOlderVisibleRows { break }
+            }
         } catch {
             t.error = describe(error)
         }
