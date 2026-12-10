@@ -708,6 +708,7 @@ impl Shared {
         mut status: StatusPayload,
         id: Option<EventId>,
         acting: Acting,
+        batch_receipt: Option<crate::ipc::BatchReceiptInput>,
     ) -> Result<Posted, IpcError> {
         let (session, committee) =
             self.session_and_committee(selector, acting.committee.clone())?;
@@ -735,7 +736,26 @@ impl Shared {
                 }
             });
         let from = self.speaker_for(session.as_ref(), &committee, &acting)?;
-        let event = Self::status_event(committee.clone(), from, root.seq, &status, id);
+        let mut event = Self::status_event(committee.clone(), from, root.seq, &status, id);
+        if let Some(input) = batch_receipt {
+            // The runner's report names the dispatch exactly as its root
+            // does; only the dispatch's execution seat makes one.
+            let receipt = senate_core::BatchReceipt::for_dispatch(
+                &root,
+                input.phase,
+                input.run_id,
+                input.evidence_ref,
+            )
+            .filter(|r| r.matches(&event.from, event.on_behalf_of.is_some(), &root))
+            .ok_or_else(|| {
+                IpcError::bad_request(self.locale.pick(
+                    "批次回执只能由该批次请求的执行席位本身在其 thread 里给出",
+                    "a batch receipt is given only by the dispatch's own execution seat, in its thread",
+                ))
+            })?;
+            receipt.check().map_err(IpcError::bad_request)?;
+            event = event.with_meta(meta::BATCH_RECEIPT, receipt.value());
+        }
         let posted = self.post(event).await?;
         if let Some(owner) = owner {
             self.store

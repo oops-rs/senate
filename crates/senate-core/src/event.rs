@@ -854,6 +854,11 @@ pub mod meta {
     /// what it asks for under a plan. A claim, never a grant: only
     /// [`authorize_dispatch`](crate::batch_plan::authorize_dispatch) grants it.
     pub const BATCH_DISPATCH: &str = "batch_dispatch";
+    /// On the execution seat's event in a dispatch's own thread: a
+    /// [`BatchReceipt`](crate::batch_plan::BatchReceipt), the runner's typed
+    /// report that it started, completed or failed exactly that dispatch.
+    /// The only thing that advances a dispatch past *delivered*.
+    pub const BATCH_RECEIPT: &str = "batch_receipt";
     /// On a person's in-person desk act ([`DESK_PERSON`], with a direct
     /// [`EXECUTION_AUTH`] when it carries one) and its receipt: the desk
     /// secretary that asked for the person's one-shot confirmation, as a

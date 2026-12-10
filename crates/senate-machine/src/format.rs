@@ -1359,8 +1359,10 @@ fn triage_note(event: &Event, locale: Locale) -> Option<String> {
 }
 
 /// A batch dispatch the Speaker's scope check granted
-/// ([`senate_core::batch_plan`]): what exactly it covers, and that granted
-/// is not started or completed until the seat says so.
+/// ([`senate_core::batch_plan`]): what exactly it covers, the one id a
+/// runner locks on before it starts (`dispatch_id`, the root's own id), and
+/// that granted is not started or completed until the seat's typed receipt
+/// says so.
 fn batch_note(event: &Event, locale: Locale) -> Option<String> {
     let dispatch = senate_core::BatchDispatch::of(event)
         .filter(|_| senate_core::is_dispatch(event) && event.thread.is_none())?;
@@ -1369,19 +1371,23 @@ fn batch_note(event: &Event, locale: Locale) -> Option<String> {
         return None;
     }
     let seq = event.seq;
-    let sha = &dispatch.base_sha[..dispatch.base_sha.len().min(12)];
-    let (plan, batch, action, repo) = (
+    let (dispatch_id, plan, batch, action, repo, sha) = (
+        &event.id,
         &dispatch.plan_id,
         one_line(&dispatch.batch_id),
         dispatch.action.wire(),
         one_line(&dispatch.repo),
+        one_line(&dispatch.base_sha),
+    );
+    let envelope = format!(
+        "batch_dispatch: dispatch_id={dispatch_id} plan_id={plan} batch_id={batch} action={action} repo={repo} base_sha={sha}"
     );
     Some(match locale {
         Locale::Zh => format!(
-            "↳ 批次请求已按本人授予的批次计划 {plan} 核准：只限批次 {batch}、动作 {action}、{repo}@{sha}。超出范围需要新的授权。已授权≠已开始/已完成：开始时用 mcp__senate__status(thread={seq}, state=\"processing\") 报告，完成后用 mcp__senate__answer(thread={seq}) 回复"
+            "↳ 批次请求已按本人授予的批次计划 {plan} 核准：只限批次 {batch}、动作 {action}、{repo}@{sha}。超出范围需要新的授权。\n  {envelope}\n  dispatch_id 是唯一的幂等键：启动运行前先锁定它，同一 dispatch_id 只运行一次。已授权≠已开始/已完成：开始时用 mcp__senate__status(thread={seq}, state=\"processing\", batch_receipt={{phase: \"started\", run_id}}) 报告，结束时用 batch_receipt={{phase: \"completed\" 或 \"failed\", run_id, evidence_ref}} 报告；只有回执算数，一般的进度或回答不算"
         ),
         Locale::En => format!(
-            "↳ Batch dispatch granted under a person's batch plan {plan}: only batch {batch}, action {action}, {repo}@{sha}. Anything beyond it needs a new grant. Granted is not started or completed: report the start with mcp__senate__status(thread={seq}, state=\"processing\") and completion with mcp__senate__answer(thread={seq})"
+            "↳ Batch dispatch granted under a person's batch plan {plan}: only batch {batch}, action {action}, {repo}@{sha}. Anything beyond it needs a new grant.\n  {envelope}\n  dispatch_id is the one idempotency key: lock it before starting a run, and run one dispatch_id once. Granted is not started or completed: report the start with mcp__senate__status(thread={seq}, state=\"processing\", batch_receipt={{phase: \"started\", run_id}}) and the end with batch_receipt={{phase: \"completed\" or \"failed\", run_id, evidence_ref}}; only receipts count, never a generic status or answer"
         ),
     })
 }
@@ -3700,7 +3706,7 @@ mod batch_tests {
             batch_id: "case-1".into(),
             action: BatchAction::Test,
             repo: "oops-rs/office".into(),
-            base_sha: "0a6e8a10c0ffee".into(),
+            base_sha: "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into(),
         };
         let mut e = NewEvent::new(committee(), Kind::Request, addr("senator::claude"), "run")
             .to(addr("senator::codex"))
@@ -3735,10 +3741,20 @@ mod batch_tests {
                 "只限批次 case-1、动作 test",
             ),
         ] {
-            let text = render_event(&dispatch_root(Some(TriageVerdict::Agent)), &me, locale);
+            let root = dispatch_root(Some(TriageVerdict::Agent));
+            let text = render_event(&root, &me, locale);
             assert!(text.contains(granted), "{text}");
             assert!(text.contains(scope), "{text}");
             assert!(text.contains("mcp__senate__status(thread=9"), "{text}");
+            // The exact idempotency key and scope a runner locks on.
+            let d = BatchDispatch::of(&root).unwrap();
+            assert_eq!(root.id, d.event_id());
+            let envelope = format!(
+                "batch_dispatch: dispatch_id={} plan_id={} batch_id=case-1 action=test repo=oops-rs/office base_sha=0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff",
+                root.id, d.plan_id
+            );
+            assert!(text.contains(&envelope), "{text}");
+            assert!(text.contains("batch_receipt"), "{text}");
         }
         // No grant, no grant line.
         for verdict in [

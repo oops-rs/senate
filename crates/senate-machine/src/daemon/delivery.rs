@@ -395,6 +395,9 @@ impl Shared {
         if let Some(at) = self.check_deliveries(&sessions).await {
             due = Some(due.map_or(at, |d| d.min(at)));
         }
+        if let Some(at) = self.take_batch_recheck() {
+            due = Some(due.map_or(at, |d| d.min(at)));
+        }
         Ok(due)
     }
 
@@ -415,6 +418,12 @@ impl Shared {
     /// session is its agent's. Returns whether another pass is needed
     /// (items held back, or the session turned out gone).
     async fn deliver_to(&self, session: &Session, items: Vec<QueueItem>) -> anyhow::Result<bool> {
+        // A batch dispatch is checked against its plan again right before
+        // it is handed over, and at most once ([`super::batch`]).
+        let items = self.recheck_batches(items).await?;
+        if items.is_empty() {
+            return Ok(false);
+        }
         let _binding = self.session_bindings.read().await;
         let sid = session.session_id.as_str();
         let agent = &session.agent;
@@ -958,7 +967,9 @@ impl Shared {
             Request::Join { session, .. } | Request::JoinAs { session, .. } => ("join", session),
             Request::Post { session, .. } => ("post", session),
             Request::Duty { session, .. } => ("duty", session),
-            Request::Task { session, .. } => ("status", session),
+            Request::Task { session, .. } | Request::BatchReceipt { session, .. } => {
+                ("status", session)
+            }
             Request::ThreadMutate { session, .. } => ("thread operation", session),
             Request::Escalate { session, .. } => ("escalate", session),
             Request::Take { session, .. } => ("take", session),

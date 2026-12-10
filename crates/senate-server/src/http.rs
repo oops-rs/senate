@@ -111,6 +111,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/committees/{committee}/threads", get(threads))
         .route("/v1/committees/{committee}/presence", get(presence))
         .route(
+            "/v1/committees/{committee}/batch-context",
+            get(batch_context),
+        )
+        .route(
             "/v1/committees/{committee}/checkpoints/latest",
             get(latest_checkpoint),
         )
@@ -1266,7 +1270,52 @@ async fn check_batch_plan(
             )));
         }
     }
+    if event.meta.contains_key(meta::BATCH_RECEIPT) {
+        let receipt = senate_core::BatchReceipt::of_new(event).ok_or_else(|| {
+            ApiFailure::bad_request(format!(
+                "meta.{} is not a batch receipt",
+                meta::BATCH_RECEIPT
+            ))
+        })?;
+        receipt.check().map_err(ApiFailure::bad_request)?;
+        let root = match event.thread {
+            Some(root) => state.hub.get(&event.committee, root).await?,
+            None => None,
+        };
+        if sender != Sender::Senator
+            || !root.is_some_and(|root| {
+                receipt.matches(&event.from, event.on_behalf_of.is_some(), &root)
+            })
+        {
+            return Err(ApiFailure::forbidden(format!(
+                "meta.{}: a batch receipt is the execution seat's own, in the dispatch's thread, naming exactly that dispatch's id, plan, batch and action",
+                meta::BATCH_RECEIPT
+            )));
+        }
+    }
     Ok(())
+}
+
+/// `GET .../batch-context`: what a bridge re-checks a granted batch
+/// dispatch against just before it hands it over
+/// ([`senate_core::delivery_check`]): the plan's thread and the dispatch's
+/// own as stored now, the people and the agents seated now.
+async fn batch_context(
+    State(state): State<AppState>,
+    person: Person,
+    path: Result<Path<String>, PathRejection>,
+    params: Result<Query<senate_core::BatchContextQuery>, QueryRejection>,
+) -> Result<Json<senate_core::BatchContext>, ApiFailure> {
+    let committee = committee_path(path)?;
+    state.require_read_committee(&person, &committee)?;
+    let params = query(params)?;
+    let roster = state.hub.roster().await?;
+    Ok(Json(senate_core::BatchContext {
+        plan_thread: state.hub.thread(&committee, params.plan_root).await?,
+        dispatch_thread: state.hub.thread(&committee, params.dispatch).await?,
+        people: roster.people(),
+        agents: roster.agents(),
+    }))
 }
 
 /// [`meta::COMPANION`] labels an agent's answer as its companion session's;

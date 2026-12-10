@@ -112,9 +112,11 @@ pub mod work;
 pub use address::{Address, AddressParseError, Guest, GuestError, MAX_GUEST_ID_LEN};
 pub use api::{ChildSeat, ChildSeats, ChildSenate};
 pub use batch_plan::{
-    BatchAction, BatchDispatch, BatchGrant, BatchPlan, BatchPlanRevocation, BatchRefusal,
-    BatchStage, RULE_BATCH_PLAN, RULE_BATCH_REFUSED, authorize_dispatch, batch_stage,
-    is_agent_request_in_thread, is_dispatch,
+    BatchAction, BatchContext, BatchContextQuery, BatchDelivery, BatchDispatch, BatchGrant,
+    BatchPlan, BatchPlanRevocation, BatchProgress, BatchReceipt, BatchReceiptPhase, BatchRefusal,
+    BatchStage, DeliveryCheck, RULE_BATCH_PLAN, RULE_BATCH_REFUSED, ReconcileReason,
+    authorize_dispatch, batch_progress, batch_stage, delivery_check, is_agent_request_in_thread,
+    is_dispatch,
 };
 pub use brief::{Brief, BriefBuilder};
 pub use chair::{ChairFold, ChairPayload, ChairSource};

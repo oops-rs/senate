@@ -722,6 +722,20 @@ pub struct ArtifactParam {
     pub value: String,
 }
 
+/// A runner's report on a batch dispatch it was handed.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct BatchReceiptParam {
+    /// `started` (after locking the dispatch id, before the run),
+    /// `completed` or `failed`.
+    pub phase: String,
+    /// The run's own id (a process or job id), one line.
+    pub run_id: String,
+    /// Where the run's evidence is (a path, URL or artifact id), one line.
+    #[serde(default)]
+    pub evidence_ref: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct StatusParams {
@@ -755,6 +769,11 @@ pub struct StatusParams {
     /// way); a progress update never does.
     #[serde(default)]
     pub withdraw_escalation: bool,
+    /// Only on a batch dispatch handed to you: your run's typed receipt.
+    /// The dispatch's id, plan, batch and action are filled in from it. Only
+    /// a receipt moves a dispatch to started, completed or failed.
+    #[serde(default)]
+    pub batch_receipt: Option<BatchReceiptParam>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -2578,8 +2597,35 @@ impl SenateMcp {
         status.withdraw = p.withdraw_escalation;
         status.check()?;
         let state = status.state;
-        let posted = self
-            .append(Request::Task {
+        let batch_receipt = p
+            .batch_receipt
+            .map(|r| {
+                let phase = match r.phase.trim() {
+                    "started" => senate_core::BatchReceiptPhase::Started,
+                    "completed" => senate_core::BatchReceiptPhase::Completed,
+                    "failed" => senate_core::BatchReceiptPhase::Failed,
+                    other => {
+                        return Err(format!(
+                            "batch_receipt.phase must be started, completed or failed, not {other:?}"
+                        ));
+                    }
+                };
+                Ok(crate::ipc::BatchReceiptInput {
+                    phase,
+                    run_id: r.run_id,
+                    evidence_ref: r.evidence_ref,
+                })
+            })
+            .transpose()?;
+        let request = match batch_receipt {
+            Some(receipt) => Request::BatchReceipt {
+                session: self.selector.clone(),
+                thread: Seq(p.thread),
+                status,
+                receipt,
+                id: Some(EventId::new()),
+            },
+            None => Request::Task {
                 session: self.selector.clone(),
                 thread: Seq(p.thread),
                 status,
@@ -2587,8 +2633,9 @@ impl SenateMcp {
                 committee: None,
                 agent: None,
                 as_person: false,
-            })
-            .await?;
+            },
+        };
+        let posted = self.append(request).await?;
         let thread = posted.thread.unwrap_or(Seq(p.thread));
         let (c, seq, again) = (&posted.committee, posted.seq, already(&posted, l));
         let state = state_label(state, l);

@@ -7,6 +7,8 @@
 // These two stay beside this file under their own names.
 #[path = "cli_a2a.rs"]
 mod cli_a2a;
+#[path = "cli_batch.rs"]
+mod cli_batch;
 #[path = "cli_chat.rs"]
 mod cli_chat;
 #[path = "cli_cleanup.rs"]
@@ -258,6 +260,11 @@ enum Cmd {
     /// in person (or the owner of the agent serving as Speaker), from your
     /// own terminal.
     Desk(cli_desk::Desk),
+    /// Grant or revoke a batch plan for an agent's batch dispatches.
+    Batch {
+        #[command(subcommand)]
+        action: cli_batch::BatchCmd,
+    },
     /// Set up and verify this machine.
     #[command(after_help = cli_help::locale().pick("示例：\n  senate setup                  预览并在终端中确认\n  senate setup --dry-run        仅预览\n  senate setup --local --person alice --yes", "Examples:\n  senate setup                  Preview setup and confirm on a terminal\n  senate setup --dry-run        Preview without prompting\n  senate setup --local --person alice --yes"))]
     #[command(args_conflicts_with_subcommands = true)]
@@ -807,6 +814,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Senator { command } => run_senator(command, output),
         Cmd::Terminal(args) => cli_terminal::run(args),
         Cmd::Desk(args) => cli_desk::run(args),
+        Cmd::Batch { action } => cli_batch::run(action),
         Cmd::Schedule(args) => cli_schedule::run(args),
         Cmd::Update(args) => cli_update::run(args, cli_locale()),
         Cmd::Setup {

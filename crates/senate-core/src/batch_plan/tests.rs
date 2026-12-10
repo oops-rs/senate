@@ -187,7 +187,7 @@ fn out_of_scope_dispatches_fail_closed() {
         BatchRefusal::WrongRepo { .. }
     ));
     let mut stale = dispatch("case-1", BatchAction::Test);
-    stale.base_sha = "deadbeef".into();
+    stale.base_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into();
     assert!(matches!(
         refused(&request(&stale)),
         BatchRefusal::StaleBase { .. }
@@ -410,69 +410,116 @@ fn reply(from: Address, kind: Kind, meta_kv: Option<(&str, Value)>, seq: u64) ->
     e.into_event(Seq(seq), t0())
 }
 
-#[test]
-fn stages_keep_granted_delivered_started_and_completed_apart() {
-    let root = request(&dispatch("case-1", BatchAction::Test));
-    let runner = Address::Senator(seat("codex-runner"));
-    let granted = reply(
+fn receipt_from(from: &str, root: &Event, phase: BatchReceiptPhase, seq: u64) -> Event {
+    let r =
+        BatchReceipt::for_dispatch(root, phase, "run-7".into(), Some("out/case-1".into())).unwrap();
+    reply(
+        Address::Senator(seat(from)),
+        Kind::Status,
+        Some((meta::BATCH_RECEIPT, r.value())),
+        seq,
+    )
+}
+
+fn granted_note(root: &Event) -> Event {
+    reply(
         Address::Speaker,
         Kind::Note,
         Some((
             meta::TRIAGE,
-            check(&root, &thread()).unwrap().triage(Locale::En).value(),
+            check(root, &thread()).unwrap().triage(Locale::En).value(),
         )),
         21,
-    );
-    let mut status = StatusPayload::new(StatusState::Processing);
-    let started = reply(
-        runner.clone(),
-        Kind::Status,
-        Some((meta::STATUS, status.value())),
-        22,
-    );
-    let done = reply(runner.clone(), Kind::Answer, None, 23);
+    )
+}
 
+#[test]
+fn only_a_full_commit_id_is_a_base_sha() {
+    let hex = |n: usize| "a1b2c3d4e5f6".repeat(8)[..n].to_owned();
+    for ok in [hex(40), hex(64), hex(40).to_uppercase()] {
+        assert!(check_sha(&ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        hex(7),
+        hex(12),
+        hex(39),
+        hex(41),
+        hex(63),
+        hex(65),
+        String::new(),
+        format!("{}g", hex(39)),
+        format!("{} ", hex(39)),
+        "main".into(),
+    ] {
+        assert!(check_sha(&bad).is_err(), "{bad:?}");
+        let mut p = plan();
+        p.base_sha = bad.clone();
+        assert!(p.check().is_err(), "a plan with {bad:?}");
+        let mut d = dispatch("case-1", BatchAction::Test);
+        d.base_sha = bad.clone();
+        assert!(d.check().is_err(), "a dispatch with {bad:?}");
+        // And the scope check refuses it as malformed, never as a match.
+        assert!(matches!(
+            check(&request(&d), &thread()),
+            Err(BatchRefusal::Malformed(_))
+        ));
+    }
+}
+
+#[test]
+fn stages_advance_only_on_the_execution_seats_verified_receipts() {
+    use BatchDelivery::{Delivered, NotDelivered, Uncertain, Unknown};
+    let root = request(&dispatch("case-1", BatchAction::Test));
+    let granted = granted_note(&root);
+    let started = receipt_from("codex-runner", &root, BatchReceiptPhase::Started, 22);
+    let done = receipt_from("codex-runner", &root, BatchReceiptPhase::Completed, 23);
+    let failed = receipt_from("codex-runner", &root, BatchReceiptPhase::Failed, 23);
+    let stage = |replies: &[&Event], d| batch_stage(&root, replies.iter().copied(), d);
+
+    assert_eq!(stage(&[], Unknown), Some(BatchStage::AwaitingVerification));
+    assert_eq!(stage(&[&granted], Unknown), Some(BatchStage::Granted));
+    assert_eq!(stage(&[&granted], NotDelivered), Some(BatchStage::Granted));
+    assert_eq!(stage(&[&granted], Delivered), Some(BatchStage::Delivered));
     assert_eq!(
-        batch_stage(&root, [], None),
-        Some(BatchStage::AwaitingVerification)
-    );
-    assert_eq!(
-        batch_stage(&root, [&granted], None),
-        Some(BatchStage::Granted)
-    );
-    assert_eq!(
-        batch_stage(&root, [&granted], Some(true)),
-        Some(BatchStage::Delivered)
-    );
-    assert_eq!(
-        batch_stage(&root, [&granted, &started], Some(true)),
+        stage(&[&granted, &started], Delivered),
         Some(BatchStage::Started)
     );
     assert_eq!(
-        batch_stage(&root, [&granted, &started, &done], Some(true)),
+        stage(&[&granted, &started], Unknown),
+        Some(BatchStage::Started)
+    );
+    assert_eq!(
+        stage(&[&granted, &started, &done], Delivered),
         Some(BatchStage::Completed)
     );
-    // Progress without a grant, or a completion the seat was never
-    // delivered, needs reconciling.
     assert_eq!(
-        batch_stage(&root, [&started], None),
-        Some(BatchStage::ReconcileNeeded)
+        stage(&[&granted, &started, &failed], Delivered),
+        Some(BatchStage::Failed)
+    );
+    let progress = |replies: &[&Event], d| {
+        batch_progress(&root, replies.iter().copied(), d)
+            .unwrap()
+            .reconcile
+    };
+    // A receipt on a dispatch never granted, or never handed over here.
+    assert_eq!(
+        progress(&[&started], Unknown),
+        Some(ReconcileReason::ActivityWithoutGrant)
     );
     assert_eq!(
-        batch_stage(&root, [&granted, &done], Some(false)),
-        Some(BatchStage::ReconcileNeeded)
+        progress(&[&granted, &done], NotDelivered),
+        Some(ReconcileReason::ReceiptWithoutDelivery)
     );
-    // Evidence on a thread closed with no completion.
-    status.artifacts = vec![crate::ArtifactRef {
-        label: "log".into(),
-        value: "out/case-1.log".into(),
-    }];
-    let evidence = reply(
-        runner,
-        Kind::Status,
-        Some((meta::STATUS, status.value())),
-        24,
+    // A hand-over that began and never finished recorded.
+    assert_eq!(
+        progress(&[&granted], Uncertain),
+        Some(ReconcileReason::DeliveryUncertain)
     );
+    assert_eq!(
+        progress(&[&granted, &started], Uncertain),
+        Some(ReconcileReason::DeliveryUncertain)
+    );
+    // Closed with no verified completion.
     let closed = reply(
         Address::senior(&name("wendell")),
         Kind::Status,
@@ -483,8 +530,16 @@ fn stages_keep_granted_delivered_started_and_completed_apart() {
         25,
     );
     assert_eq!(
-        batch_stage(&root, [&granted, &evidence, &closed], Some(true)),
-        Some(BatchStage::ReconcileNeeded)
+        progress(&[&granted, &started, &closed], Delivered),
+        Some(ReconcileReason::ArchivedWithoutCompletion)
+    );
+    assert_eq!(
+        progress(&[&granted, &closed], Delivered),
+        Some(ReconcileReason::ArchivedWithoutCompletion)
+    );
+    assert_eq!(
+        stage(&[&granted, &started, &done, &closed], Delivered),
+        Some(BatchStage::Completed)
     );
     let refused = reply(
         Address::Speaker,
@@ -495,19 +550,201 @@ fn stages_keep_granted_delivered_started_and_completed_apart() {
         )),
         26,
     );
-    assert_eq!(
-        batch_stage(&root, [&refused], None),
-        Some(BatchStage::Refused)
-    );
+    assert_eq!(stage(&[&refused], Unknown), Some(BatchStage::Refused));
     for stage in [
         BatchStage::Granted,
         BatchStage::Delivered,
         BatchStage::Started,
         BatchStage::Completed,
+        BatchStage::Failed,
         BatchStage::ReconcileNeeded,
     ] {
         assert_ne!(stage.label(Locale::En), stage.label(Locale::Zh));
     }
     // Only dispatches have a stage.
-    assert_eq!(batch_stage(&parent(), [], None), None);
+    assert_eq!(batch_stage(&parent(), [], Unknown), None);
+}
+
+/// The seat's generic `processing` status, its artifacts or its answer is
+/// no start and no completion: without a verified receipt it needs
+/// reconciling.
+#[test]
+fn generic_progress_or_an_answer_never_starts_or_completes_a_dispatch() {
+    use BatchDelivery::Delivered;
+    let root = request(&dispatch("case-1", BatchAction::Test));
+    let granted = granted_note(&root);
+    let runner = Address::Senator(seat("codex-runner"));
+    let mut status = StatusPayload::new(StatusState::Processing);
+    let processing = reply(
+        runner.clone(),
+        Kind::Status,
+        Some((meta::STATUS, status.value())),
+        22,
+    );
+    status.artifacts = vec![crate::ArtifactRef {
+        label: "log".into(),
+        value: "out/case-1.log".into(),
+    }];
+    let evidence = reply(
+        runner.clone(),
+        Kind::Status,
+        Some((meta::STATUS, status.value())),
+        23,
+    );
+    let answer = reply(runner.clone(), Kind::Answer, None, 24);
+    for generic in [&processing, &evidence, &answer] {
+        let p = batch_progress(&root, [&granted, generic], Delivered).unwrap();
+        assert_eq!(p.stage, BatchStage::ReconcileNeeded, "{generic:?}");
+        assert_eq!(p.reconcile, Some(ReconcileReason::UnverifiedActivity));
+        assert_ne!(
+            ReconcileReason::UnverifiedActivity.label(Locale::En),
+            ReconcileReason::UnverifiedActivity.label(Locale::Zh)
+        );
+        // Without a grant it is activity on an ungranted dispatch.
+        assert_eq!(
+            batch_progress(&root, [generic], Delivered)
+                .unwrap()
+                .reconcile,
+            Some(ReconcileReason::ActivityWithoutGrant)
+        );
+    }
+    // After a verified start, the seat's answer is no completion.
+    let started = receipt_from("codex-runner", &root, BatchReceiptPhase::Started, 25);
+    assert_eq!(
+        batch_stage(&root, [&granted, &started, &answer], Delivered),
+        Some(BatchStage::Started)
+    );
+}
+
+#[test]
+fn a_receipt_counts_only_from_the_execution_seat_for_exactly_its_dispatch() {
+    let root = request(&dispatch("case-1", BatchAction::Test));
+    let granted = granted_note(&root);
+    let good = receipt_from("codex-runner", &root, BatchReceiptPhase::Completed, 22);
+    assert!(BatchReceipt::verified(&good, &root).is_some());
+    // From the caller, or a stranger.
+    for from in ["claude-caller", "intruder"] {
+        let e = receipt_from(from, &root, BatchReceiptPhase::Completed, 22);
+        assert!(BatchReceipt::verified(&e, &root).is_none(), "{from}");
+        assert_eq!(
+            batch_progress(&root, [&granted, &e], BatchDelivery::Delivered)
+                .unwrap()
+                .reconcile,
+            Some(ReconcileReason::UnverifiedReceipt)
+        );
+    }
+    // On someone's behalf.
+    let mut proxied = good.clone();
+    proxied.on_behalf_of = Some(Address::Senator(seat("codex-runner")));
+    assert!(BatchReceipt::verified(&proxied, &root).is_none());
+    // Naming another dispatch, plan, batch or action.
+    let other = request(&dispatch("case-2", BatchAction::Test));
+    let r = BatchReceipt::of(&good).unwrap();
+    for wrong in [
+        BatchReceipt {
+            dispatch_id: other.id.clone(),
+            ..r.clone()
+        },
+        BatchReceipt {
+            plan_id: EventId::new(),
+            ..r.clone()
+        },
+        BatchReceipt {
+            batch_id: "case-2".into(),
+            ..r.clone()
+        },
+        BatchReceipt {
+            action: BatchAction::Verify,
+            ..r.clone()
+        },
+        BatchReceipt {
+            run_id: "a\nb".into(),
+            ..r.clone()
+        },
+    ] {
+        let mut e = good.clone();
+        e.meta.insert(meta::BATCH_RECEIPT.into(), wrong.value());
+        assert!(BatchReceipt::verified(&e, &root).is_none(), "{wrong:?}");
+    }
+    // In another thread.
+    let mut elsewhere = good.clone();
+    elsewhere.thread = Some(Seq(99));
+    assert!(BatchReceipt::verified(&elsewhere, &root).is_none());
+}
+
+fn context(plan_thread: Vec<Event>, dispatch_thread: Vec<Event>) -> BatchContext {
+    BatchContext {
+        plan_thread,
+        dispatch_thread,
+        people: people(),
+        agents: vec![seat("claude-caller"), seat("codex-runner")],
+    }
+}
+
+/// The delivery-time re-check: what changed since the Speaker's grant
+/// refuses the hand-over.
+#[test]
+fn the_delivery_check_refuses_what_changed_since_the_grant() {
+    let root = request(&dispatch("case-1", BatchAction::Test));
+    let soon = t0() + Duration::minutes(6);
+    assert!(matches!(
+        delivery_check(&root, &context(thread(), vec![]), soon),
+        DeliveryCheck::Deliver(_)
+    ));
+    // Expired since.
+    assert!(matches!(
+        delivery_check(&root, &context(thread(), vec![]), t0() + Duration::hours(5)),
+        DeliveryCheck::Refused(BatchRefusal::Expired { .. })
+    ));
+    // Revoked since.
+    let revoked = vec![
+        parent(),
+        grant(),
+        revoke_by(Address::senior(&name("wendell")), "wendell"),
+    ];
+    assert!(matches!(
+        delivery_check(&root, &context(revoked, vec![]), soon),
+        DeliveryCheck::Refused(BatchRefusal::Revoked { .. })
+    ));
+    // A seat unseated or replaced since.
+    for (gone, keep) in [
+        ("codex-runner", "claude-caller"),
+        ("claude-caller", "codex-runner"),
+    ] {
+        let mut ctx = context(thread(), vec![]);
+        ctx.agents = vec![seat(keep), seat(&format!("{gone}-2"))];
+        let got = delivery_check(&root, &ctx, soon);
+        assert!(
+            matches!(
+                got,
+                DeliveryCheck::Refused(
+                    BatchRefusal::SeatGone { .. } | BatchRefusal::CallerGone { .. }
+                )
+            ),
+            "{gone}: {got:?}"
+        );
+    }
+    // The plan gone from its thread.
+    assert!(matches!(
+        delivery_check(&root, &context(vec![parent()], vec![]), soon),
+        DeliveryCheck::Refused(BatchRefusal::PlanNotFound { .. })
+    ));
+    // Something already ran on it: reconcile, never again.
+    let started = receipt_from("codex-runner", &root, BatchReceiptPhase::Started, 22);
+    assert_eq!(
+        delivery_check(&root, &context(thread(), vec![started]), soon),
+        DeliveryCheck::Reconcile(ReconcileReason::ReceiptWithoutDelivery)
+    );
+    let mut status = StatusPayload::new(StatusState::Processing);
+    status.artifacts.clear();
+    let processing = reply(
+        Address::Senator(seat("codex-runner")),
+        Kind::Status,
+        Some((meta::STATUS, status.value())),
+        22,
+    );
+    assert_eq!(
+        delivery_check(&root, &context(thread(), vec![processing]), soon),
+        DeliveryCheck::Reconcile(ReconcileReason::UnverifiedActivity)
+    );
 }

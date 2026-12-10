@@ -12,8 +12,9 @@ use common::*;
 use reqwest::StatusCode;
 use senate_core::api::AppendResponse;
 use senate_core::{
-    Address, BatchAction, BatchDispatch, BatchPlan, BatchPlanRevocation, EventId, Kind, NewEvent,
-    Seq, TriagePayload, TriageVerdict, meta,
+    Address, BatchAction, BatchContext, BatchDispatch, BatchPlan, BatchPlanRevocation,
+    BatchReceipt, BatchReceiptPhase, EventId, Kind, NewEvent, Seq, TriagePayload, TriageVerdict,
+    meta,
 };
 
 const SHA: &str = "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff";
@@ -276,4 +277,84 @@ async fn a_person_revokes_a_plan() {
             .value(),
         );
     ok(&server, BOB, &revoke).await;
+}
+
+fn receipt_event(from: &str, root: &senate_core::Event, receipt: &BatchReceipt) -> NewEvent {
+    let status = senate_core::StatusPayload::new(senate_core::StatusState::Processing);
+    NewEvent::new(committee(), Kind::Status, agent_addr(from), "")
+        .in_thread(root.seq)
+        .with_meta(meta::STATUS, status.value())
+        .with_meta(meta::BATCH_RECEIPT, receipt.value())
+}
+
+/// Only the execution seat, as itself, reports on exactly its dispatch.
+#[tokio::test]
+async fn a_batch_receipt_is_the_execution_seats_own_for_exactly_its_dispatch() {
+    let (server, root) = seated().await;
+    let p = plan(root, "alice");
+    ok(&server, ALICE, &grant(person_addr("alice"), &p)).await;
+    let d = dispatch(&p);
+    let stored = ok(&server, BOB, &dispatch_request(&d)).await.event;
+    let receipt =
+        BatchReceipt::for_dispatch(&stored, BatchReceiptPhase::Started, "run-1".into(), None)
+            .unwrap();
+    // The caller (or anyone but the seat) cannot report it.
+    let (status, text) = refused(&server, BOB, &receipt_event("claude", &stored, &receipt)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    // Nor can the seat name another dispatch, or report outside its thread.
+    let wrong = BatchReceipt {
+        dispatch_id: EventId::new(),
+        ..receipt.clone()
+    };
+    assert_eq!(
+        refused(&server, ALICE, &receipt_event("codex", &stored, &wrong))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut elsewhere = receipt_event("codex", &stored, &receipt);
+    elsewhere.thread = Some(root);
+    assert_eq!(
+        refused(&server, ALICE, &elsewhere).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // The seat's own receipt is stored and verifies.
+    let ok_receipt = ok(&server, ALICE, &receipt_event("codex", &stored, &receipt))
+        .await
+        .event;
+    assert_eq!(BatchReceipt::verified(&ok_receipt, &stored), Some(receipt));
+}
+
+/// What a bridge re-checks a dispatch against at delivery: the plan's
+/// thread, the dispatch's own, the people and the agents seated now.
+#[tokio::test]
+async fn the_batch_context_serves_the_plan_thread_and_the_seats() {
+    let (server, root) = seated().await;
+    let p = plan(root, "alice");
+    ok(&server, ALICE, &grant(person_addr("alice"), &p)).await;
+    let stored = ok(&server, BOB, &dispatch_request(&dispatch(&p)))
+        .await
+        .event;
+    let response = server
+        .request(
+            reqwest::Method::GET,
+            &senate_core::api::batch_context_path(&committee()),
+            BOB,
+        )
+        .query(&[
+            ("plan_root", root.0.to_string()),
+            ("dispatch", stored.seq.0.to_string()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let ctx: BatchContext = response.json().await.unwrap();
+    assert!(ctx.plan_thread.iter().any(|e| e.id == p.plan_id));
+    assert!(ctx.agents.contains(&path("codex")) && ctx.agents.contains(&path("claude")));
+    assert!(ctx.people.is_person(&path("alice")));
+    match senate_core::delivery_check(&stored, &ctx, Utc::now()) {
+        senate_core::DeliveryCheck::Deliver(grant) => assert_eq!(grant.plan_id, p.plan_id),
+        other => panic!("{other:?}"),
+    }
 }
