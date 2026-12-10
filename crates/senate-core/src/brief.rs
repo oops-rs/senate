@@ -422,6 +422,23 @@ impl BriefBuilder {
             .values()
             .filter(|n| !self.is_unseated(&n.agent))
             .collect();
+        // Once an explicitly active (Online / Idle / Disconnected) seat has
+        // decision notes, drop stale notes left behind by absent historical
+        // workers. A sleeping committee (or one with no live presence yet)
+        // keeps its latest notes for cold return.
+        let is_live = |agent: &SenatorName| {
+            self.presence
+                .get(agent)
+                .is_some_and(|p| p.state != PresenceState::Absent)
+        };
+        let is_absent = |agent: &SenatorName| {
+            self.presence
+                .get(agent)
+                .is_some_and(|p| p.state == PresenceState::Absent)
+        };
+        if candidates.iter().any(|n| is_live(&n.agent)) {
+            candidates.retain(|n| !is_absent(&n.agent));
+        }
         candidates.sort_by_key(|n| std::cmp::Reverse(n.seq));
 
         let mut excerpts = Vec::new();
@@ -1505,6 +1522,65 @@ mod tests {
         let brief = Brief::from_events(c(), &log.0);
         assert_eq!(brief.checkpoints.len(), 2);
         assert_eq!(brief.decision_notes.len(), 2);
+    }
+
+    #[test]
+    fn absent_agents_decision_notes_yield_to_active_agents() {
+        let mut log = Log(Vec::new());
+        let old_worker: SenatorName = "old-worker".parse().unwrap();
+        let active_chair: SenatorName = "active-chair".parse().unwrap();
+        log.push(checkpoint_with_decisions(
+            "senator::old-worker",
+            "v0.16 release",
+            "- v0.16.0 released",
+        ));
+        log.push(presence_event(
+            c(),
+            &PresencePayload {
+                hosted: Some(true),
+                paused: false,
+                agent: old_worker.clone(),
+                state: PresenceState::Absent,
+                since: Utc::now(),
+                since_seq: Seq(1),
+                previous: Some(PresenceState::Online),
+                last_seen: None,
+                cursor: None,
+                lag: Some(0),
+                new_owner: None,
+            },
+        ));
+        // Sleeping committee (only absent seats): keeps the latest notes for cold return.
+        let sleeping = Brief::from_events(c(), &log.0);
+        assert_eq!(sleeping.decision_notes.len(), 1);
+        assert_eq!(sleeping.decision_notes[0].agent, old_worker);
+
+        // Once an active seat records decision notes, stale absent notes drop out.
+        log.push(presence_event(
+            c(),
+            &PresencePayload {
+                hosted: Some(true),
+                paused: false,
+                agent: active_chair.clone(),
+                state: PresenceState::Online,
+                since: Utc::now(),
+                since_seq: Seq(2),
+                previous: None,
+                last_seen: None,
+                cursor: None,
+                lag: Some(0),
+                new_owner: None,
+            },
+        ));
+        log.push(checkpoint_with_decisions(
+            "senator::active-chair",
+            "v0.27 release",
+            "- v0.27.0 active decisions",
+        ));
+        let awake = Brief::from_events(c(), &log.0);
+        assert_eq!(awake.decision_notes.len(), 1);
+        assert_eq!(awake.decision_notes[0].agent, active_chair);
+        assert!(awake.decision_notes[0].notes.contains("v0.27.0"));
     }
 
     #[test]
