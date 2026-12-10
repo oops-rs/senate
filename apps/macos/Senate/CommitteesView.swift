@@ -99,9 +99,34 @@ struct CommitteePage: View {
                 let shown = allDecisions ? decisions : Array(decisions.prefix(Self.most))
                 Section {
                     ForEach(shown, id: \.seq) { line in
-                        LedgerLine(by: line.by, text: line.text, at: line.at, committee: committeeName)
-                            .listRowInsets(rowInsets)
-                            .listRowBackground(Color.clear)
+                        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                            LedgerLine(by: line.by, text: line.text, at: line.at, committee: committeeName)
+                            if !confirmed, let core = store.core as? AppCore {
+                                Button {
+                                    Task {
+                                        do {
+                                            try await recordDecision(
+                                                core: core,
+                                                committee: committeeName,
+                                                thread: nil,
+                                                summary: line.text
+                                            )
+                                            await CommitteeBriefs.shared.load([committeeName], core: core, force: true)
+                                        } catch {
+                                            store.actionError = describe(error)
+                                        }
+                                    }
+                                } label: {
+                                    Label(LFallback("ledger.record_decision", "Record"), systemImage: "checkmark.seal")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help(LFallback("ledger.record_decision_help", "Confirm and record as an official committee decision"))
+                            }
+                        }
+                        .listRowInsets(rowInsets)
+                        .listRowBackground(Color.clear)
                     }
                     if decisions.count > Self.most {
                         ShowMoreRow(expanded: $allDecisions, total: decisions.count)

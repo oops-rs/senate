@@ -383,7 +383,18 @@ private struct SessionFacts: View {
                 ChairFact(store: store, roster: roster, chairId: chairId)
             }
             Fact(label: L("inspector.status")) {
-                Text(verbatim: s.statusLabel)
+                if let detail = s.hosted?.statusDetail, !detail.isEmpty {
+                    Text(verbatim: "\(s.statusLabel) · \(detail)")
+                } else {
+                    Text(verbatim: s.statusLabel)
+                }
+            }
+            if let note = s.hosted?.autoResumeNote, !note.isEmpty {
+                Fact(label: LFallback("inspector.auto_resume", "Auto-resume")) {
+                    Text(verbatim: note)
+                        .foregroundStyle(Theme.attention)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Fact(label: L("inspector.session_id"), actionable: true) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {

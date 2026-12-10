@@ -170,9 +170,25 @@ struct CloseThreadSheet: View {
                 Button(L("close.cancel")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(L("inbox.close_confirm"), role: .destructive) {
-                    if !trimmed.isEmpty { Mentions.copyText(trimmed) }
+                    let decision = trimmed.isEmpty ? nil : trimmed
                     dismiss()
-                    Task { await store.close(row) }
+                    Task {
+                        if let core = store.core as? AppCore, let decision {
+                            do {
+                                try await closeThreadWithDecision(
+                                    core: core,
+                                    committee: row.committee,
+                                    thread: row.root,
+                                    decision: decision
+                                )
+                                await CommitteeBriefs.shared.load([row.committee], core: core, force: true)
+                            } catch {
+                                store.actionError = describe(error)
+                            }
+                        } else {
+                            await store.close(row)
+                        }
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(busy || !store.state.online)
