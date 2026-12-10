@@ -48,8 +48,13 @@ struct CommitteePage: View {
         let title = name.isEmpty ? L("sidebar.no_committee") : name
         let subtitle = roster.map(Self.subtitle)
 
-        let rowInsets = EdgeInsets(top: 4, leading: PageLayout.margin, bottom: 4, trailing: PageLayout.margin)
-        let headerInsets = EdgeInsets(top: 14, leading: PageLayout.margin, bottom: 4, trailing: PageLayout.margin)
+        let rowInsets = EdgeInsets(
+            top: 2,
+            leading: max(0, PageLayout.margin - Theme.Space.s),
+            bottom: 2,
+            trailing: max(0, PageLayout.margin - Theme.Space.s)
+        )
+        let headerInsets = EdgeInsets(top: 18, leading: PageLayout.margin, bottom: 4, trailing: PageLayout.margin)
         let top = brief?.top.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         let confirmed = !(brief?.decisions.isEmpty ?? true)
         let decisions = (confirmed ? brief?.decisions : brief?.decisionNotes) ?? []
@@ -77,22 +82,26 @@ struct CommitteePage: View {
                     ForEach(prompts, id: \.sessionId) { session in
                         TerminalPromptCard(store: store, session: session)
                             .listRowInsets(rowInsets)
+                            .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                     }
                     ForEach(approvals) { approval in
                         ApprovalCard(store: store, approval: approval)
                             .listRowInsets(rowInsets)
+                            .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                     }
                     ForEach(waiting) { item in
                         NeedsYouLedgerRow(store: store, item: item)
                             .listRowInsets(rowInsets)
+                            .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                     }
                 } header: {
                     PageSectionHeader(L("ledger.needs_you"), count: needsYouCount, tint: Theme.attention)
                         .listRowInsets(headerInsets)
                 }
+                .listSectionSeparator(.hidden)
             }
 
             if let committeeName, !decisions.isEmpty {
@@ -126,6 +135,7 @@ struct CommitteePage: View {
                             }
                         }
                         .listRowInsets(rowInsets)
+                        .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                     }
                     if decisions.count > Self.most {
@@ -142,6 +152,7 @@ struct CommitteePage: View {
                     }
                     .listRowInsets(headerInsets)
                 }
+                .listSectionSeparator(.hidden)
             }
 
             if let committeeName, !questions.isEmpty {
@@ -152,6 +163,7 @@ struct CommitteePage: View {
                             store.openThread(committee: committeeName, root: line.seq)
                         }
                         .listRowInsets(rowInsets)
+                        .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                     }
                     if questions.count > Self.most {
@@ -164,6 +176,7 @@ struct CommitteePage: View {
                     PageSectionHeader(L("brief.open_questions"), count: questions.count, tint: Theme.attention)
                         .listRowInsets(headerInsets)
                 }
+                .listSectionSeparator(.hidden)
             }
 
             if let committeeName, !work.isEmpty {
@@ -172,7 +185,7 @@ struct CommitteePage: View {
                         let items = work.items(band)
                         if !items.isEmpty {
                             WorkBandLabel(band: band, count: items.count)
-                                .listRowInsets(EdgeInsets(top: 8, leading: PageLayout.margin, bottom: 0, trailing: PageLayout.margin))
+                                .listRowInsets(EdgeInsets(top: 6, leading: max(0, PageLayout.margin - Theme.Space.s), bottom: 0, trailing: max(0, PageLayout.margin - Theme.Space.s)))
                                 .listRowSeparator(.hidden)
                                 .listRowBackground(Color.clear)
                             ForEach(items.prefix(WorkLedger.shown)) { item in
@@ -183,6 +196,7 @@ struct CommitteePage: View {
                                     }
                                 }
                                 .listRowInsets(rowInsets)
+                                .listRowSeparator(.hidden)
                                 .listRowBackground(Color.clear)
                             }
                         }
@@ -201,6 +215,7 @@ struct CommitteePage: View {
                     }
                     .listRowInsets(headerInsets)
                 }
+                .listSectionSeparator(.hidden)
             }
 
             if !seats.isEmpty {
@@ -208,6 +223,7 @@ struct CommitteePage: View {
                     ForEach(seats) { seat in
                         SeatRow(store: store, seat: seat, committee: committeeName, brief: brief)
                             .listRowInsets(rowInsets)
+                            .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                     }
                 } header: {
@@ -219,6 +235,7 @@ struct CommitteePage: View {
                     }
                     .listRowInsets(headerInsets)
                 }
+                .listSectionSeparator(.hidden)
             }
 
             if top == nil && needsYouCount == 0 && decisions.isEmpty && questions.isEmpty
@@ -606,27 +623,31 @@ private struct ShowMoreRow: View {
 private struct NeedsYouLedgerRow: View {
     let store: CoreStore
     let item: Waiting
+    @State private var hovering = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: Theme.Space.xs) {
+        ZStack(alignment: .trailing) {
             WaitingRow(store: store, item: item)
                 .contextMenu {
                     if case let .thread(t) = item.kind {
                         InboxThreadContextMenu(store: store, thread: t)
                     }
                 }
-            if case let .thread(t) = item.kind, !t.awaitingAcceptance {
-                Button {
+            if case let .thread(t) = item.kind, !t.awaitingAcceptance, hovering {
+                RowIconButton(
+                    symbol: "arrowshape.turn.up.left",
+                    label: L("inbox.reply")
+                ) {
                     store.openThread(committee: t.committee, root: t.root)
                     store.input.requestFocus()
-                } label: {
-                    Label(L("inbox.reply"), systemImage: "arrowshape.turn.up.left")
                 }
-                .controlSize(.small)
                 .help(L("ledger.reply_help"))
                 .disabled(store.isBusy(t.key) || !store.state.online)
+                .padding(.trailing, Theme.Space.s)
+                .background(Theme.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
         }
+        .onHover { hovering = $0 }
     }
 }
 
