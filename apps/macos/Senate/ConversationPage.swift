@@ -1192,6 +1192,11 @@ struct ConversationPane: View {
     /// The web page to show it in: the store's own, unless another is given
     /// (the focused thread's, over the timeline).
     var page: ConversationPage?
+    /// Whether this pane draws its own turn scrubber overlay. Callers that
+    /// constrain the pane inside a narrower column (like Thread Focus) can
+    /// disable it here and mount `TurnScrubber` on the full-pane container so
+    /// the rail stays at the same trailing edge as main content.
+    var showScrubber: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Split, only the focused pane's page answers ⌘F and ⌘G.
     @Environment(\.paneFocused) private var paneFocused
@@ -1200,7 +1205,7 @@ struct ConversationPane: View {
         let page = page ?? store.page
         ConversationView(page: page, source: source)
             .overlay {
-                if page.turns.source == source, page.turns.markers.count >= 2 {
+                if showScrubber, page.turns.source == source, page.turns.markers.count >= 2 {
                     TurnScrubber(markers: page.turns.markers, activeID: page.turns.activeID) { id in
                         page.jumpToTurn(id, source: source, animated: !reduceMotion)
                     }

@@ -84,6 +84,11 @@ struct ThreadFocusOverlay: View {
     var inToolbar: Bool = false
     @State private var confirmClose = false
     @Environment(\.paneFocused) private var paneFocused
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var focusSource: ConversationSource {
+        .thread(committee: focus.committee, root: focus.seq)
+    }
 
     /// The thread's column: as wide as a comfortable reading width, no
     /// wider, so a wide window keeps the Timeline in sight either side.
@@ -105,6 +110,18 @@ struct ThreadFocusOverlay: View {
                 .frame(maxWidth: Self.maxWidth, maxHeight: .infinity)
                 .padding(.horizontal, Theme.Space.xl)
                 .padding(.vertical, Theme.Space.m)
+            if store.readThread(committee: focus.committee, root: focus.seq) != nil,
+               store.focusPage.turns.source == focusSource,
+               store.focusPage.turns.markers.count >= 2
+            {
+                TurnScrubber(
+                    markers: store.focusPage.turns.markers,
+                    activeID: store.focusPage.turns.activeID
+                ) { id in
+                    store.focusPage.jumpToTurn(id, source: focusSource, animated: !reduceMotion)
+                }
+                .id(focusSource)
+            }
         }
         .background {
             // Esc, wherever the keyboard is in this pane.
@@ -171,8 +188,9 @@ struct ThreadFocusOverlay: View {
         if store.readThread(committee: focus.committee, root: focus.seq) != nil {
             ConversationPane(
                 store: store,
-                source: .thread(committee: focus.committee, root: focus.seq),
-                page: store.focusPage
+                source: focusSource,
+                page: store.focusPage,
+                showScrubber: false
             )
         } else if let error = store.focusedThreadError {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
