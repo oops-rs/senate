@@ -625,6 +625,27 @@
   // Whether the reader is at the foot, as of their last scroll (content
   // that grows afterwards does not count as scrolling up).
   let stuck = true;
+  let pinnedJump = null;
+  const clearPinnedJump = () => { pinnedJump = null; };
+  const findRow = (id) => main().querySelector('[data-id="' + id + '"]') || main().querySelector('[data-id="m' + id + '"]');
+  const rowOffset = (r, at) => {
+    const box = r.getBoundingClientRect();
+    return at === "top" ? box.top - 8 : at === "bottom" ? box.bottom - window.innerHeight + 16 :
+      at === "middle" ? box.top + box.height / 2 - window.innerHeight / 2 : box.top - window.innerHeight / 2;
+  };
+  const alignPinnedJump = () => {
+    if (!pinnedJump) return false;
+    if (performance.now() > pinnedJump.until) { pinnedJump = null; return false; }
+    const r = findRow(pinnedJump.id);
+    if (!r) return false;
+    const dy = rowOffset(r, pinnedJump.at);
+    if (Math.abs(dy) > 1) scroller().scrollTop += dy;
+    stuck = false;
+    return true;
+  };
+  for (const ev of ["wheel", "pointerdown", "touchstart"]) {
+    window.addEventListener(ev, clearPinnedJump, { passive: true, capture: true });
+  }
   const atBottom = () => stuck;
   const toBottom = () => { scroller().scrollTop = scroller().scrollHeight; };
 
@@ -766,7 +787,8 @@
       reportedTurn = undefined;
       document.documentElement.classList.toggle("has-turn-scrubber", !!turnIDs);
     }
-    if (op.type === "reset" || bottom) { toBottom(); stuck = true; } else keep(anchor);
+    if (alignPinnedJump()) { /* keep jumped-to row pinned while older pages/markdown settle */ }
+    else if (op.type === "reset" || bottom) { toBottom(); stuck = true; } else keep(anchor);
     if (op.turns || turnRows.some((row) => !row.isConnected)) {
       turnRows = turnIDs ? Array.from(main().children).filter((row) => turnIDs.has(row.dataset.id)) : [];
     }
@@ -825,7 +847,11 @@
   const nearTop = () => {
     if (hasOlder && !askedOlder && scroller().scrollTop < window.innerHeight * 1.5) { askedOlder = true; post({ action: "older" }); }
   };
-  new ResizeObserver(() => { if (stuck) toBottom(); reportTurn(); }).observe(document.getElementById("rows"));
+  new ResizeObserver(() => {
+    if (alignPinnedJump()) { reportTurn(); return; }
+    if (stuck) toBottom();
+    reportTurn();
+  }).observe(document.getElementById("rows"));
   window.addEventListener("resize", reportTurn, { passive: true });
   document.addEventListener("scroll", () => { stuck = measureBottom(); nearTop(); reportTurn(); }, { passive: true });
 
@@ -1073,20 +1099,24 @@
     labels(l) { labels = Object.assign(labels, l); },
     debug(on) { document.querySelector(".debug").hidden = !on; debug.note("debug overlay on (⌥D)"); },
     scrollToRow(id, at, animated) {
-      let r = main().querySelector('[data-id="' + id + '"]') || main().querySelector('[data-id="m' + id + '"]');
+      let r = findRow(id);
       const group = r && r.closest(".group-members");
       if (group && group.hidden) { toggle(group.parentElement.dataset.id); r = main().querySelector('[data-id="m' + id + '"]'); }
       if (!r) return;
-      const box = r.getBoundingClientRect();
-      const y = at === "top" ? box.top - 8 : at === "bottom" ? box.bottom - window.innerHeight + 16 :
-        at === "middle" ? box.top + box.height / 2 - window.innerHeight / 2 : box.top - window.innerHeight / 2;
-      if (animated) {
-        stuck = false;
+      const y = rowOffset(r, at);
+      stuck = false;
+      // Only smooth-scroll short in-view/nearby jumps; far jumps cross many
+      // lazy-rendered placeholder rows whose heights expand mid-scroll.
+      if (animated && Math.abs(y) <= window.innerHeight * 1.5) {
+        pinnedJump = null;
         scroller().scrollBy({ top: y, behavior: "smooth" });
+        reportTurn();
         return;
       }
       scroller().scrollTop += y;
-      stuck = measureBottom();
+      pinnedJump = { id, at, until: performance.now() + 900 };
+      requestAnimationFrame(() => { alignPinnedJump(); reportTurn(); });
+      nearTop();
       reportTurn();
     },
     // Where the reader is: the row at the top of the window and how far

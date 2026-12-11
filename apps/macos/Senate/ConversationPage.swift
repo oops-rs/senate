@@ -374,7 +374,11 @@ final class ConversationPage: NSObject {
         }
     }
 
+    private var jumpTask: Task<Void, Never>?
+
     func jumpToTurn(_ id: UInt64, source: ConversationSource, animated: Bool) {
+        jumpTask?.cancel()
+        jumpTask = nil
         guard ready, self.source == source, turns.markers.contains(where: { $0.id == id }) else { return }
         switch source {
         case let .thread(committee, root):
@@ -390,12 +394,12 @@ final class ConversationPage: NSObject {
             call("window.senate.scrollToRow(id, 'top', animated)", ["id": String(id), "animated": animated])
         case let .session(sessionId):
             if let t = store?.timeline, t.sessionId == sessionId, let first = t.firstSeq, id < first {
-                Task { @MainActor [weak self] in
+                jumpTask = Task { @MainActor [weak self] in
                     guard let self, let store else { return }
                     await store.ensureLoaded(seq: id)
-                    guard self.ready, self.source == source else { return }
+                    guard !Task.isCancelled, self.ready, self.source == source else { return }
                     self.push()
-                    self.call("window.senate.scrollToRow(id, 'top', animated)", ["id": String(id), "animated": animated])
+                    self.call("window.senate.scrollToRow(id, 'top', false)", ["id": String(id)])
                 }
                 return
             }
