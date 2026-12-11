@@ -228,7 +228,7 @@ use crate::config::{SpeakerConfig, SpeakerMode, WorkConfig};
 use crate::ids::{content_operation_id, derived_event_id, operation_id, unbound_operation_id};
 use crate::render;
 use crate::secretary::{Effective, SecretaryConfigs};
-use crate::syntax::{is_affirmative, parse_command};
+use crate::syntax::{Confirmation, confirmation, confirmation_reprompt, parse_command};
 use route::{Choice, Settled, Waiting};
 
 /// The Speaker's named cursor on every committee.
@@ -3747,16 +3747,22 @@ impl Engine {
                 .await?;
             return Ok(());
         }
-        let text = if is_affirmative(&chat.body) {
-            // One trigger per restatement, whoever confirms it and where:
-            // the chat that asked (a direct reply uses the same).
-            let trigger = match &pending.origin {
-                Origin::Bound { committee, seq } => direct::action_trigger(committee, *seq),
-                Origin::Unbound => direct::action_trigger(&chat.committee, chat.seq),
-            };
-            self.execute_pending(index, &pending, &trigger).await?
-        } else {
-            render::cancelled(l)
+        let text = match confirmation(&chat.body, &self.config.bot_name) {
+            Confirmation::Yes => {
+                // One trigger per restatement, whoever confirms it and where:
+                // the chat that asked (a direct reply uses the same).
+                let trigger = match &pending.origin {
+                    Origin::Bound { committee, seq } => direct::action_trigger(committee, *seq),
+                    Origin::Unbound => direct::action_trigger(&chat.committee, chat.seq),
+                };
+                self.execute_pending(index, &pending, &trigger).await?
+            }
+            Confirmation::No => render::cancelled(l),
+            Confirmation::Unclear => {
+                // Neither a yes nor a no: nothing runs, and it keeps waiting.
+                self.reply_to_chat(chat, &confirmation_reprompt(l)).await?;
+                return Ok(());
+            }
         };
         if !text.is_empty() {
             self.reply_to_chat(chat, &text).await?;
@@ -3785,7 +3791,9 @@ impl Engine {
         let Some(root) = chat.thread else {
             return Ok(false);
         };
-        if !is_affirmative(&chat.body) || !self.is_member(&chat.from) {
+        if confirmation(&chat.body, &self.config.bot_name) != Confirmation::Yes
+            || !self.is_member(&chat.from)
+        {
             return Ok(false);
         }
         let Some(proposal) = self
@@ -4145,11 +4153,20 @@ impl Engine {
             });
         if let Some((index, pending)) = pending {
             if pending.requester == mention.sender {
-                let text = if is_affirmative(&mention.text) {
-                    let trigger = format!("unbound:{}:{}", mention.group_id, mention.message_ref);
-                    self.execute_pending(index, &pending, &trigger).await?
-                } else {
-                    render::cancelled(l)
+                let text = match confirmation(&mention.text, &self.config.bot_name) {
+                    Confirmation::Yes => {
+                        let trigger =
+                            format!("unbound:{}:{}", mention.group_id, mention.message_ref);
+                        self.execute_pending(index, &pending, &trigger).await?
+                    }
+                    Confirmation::No => render::cancelled(l),
+                    Confirmation::Unclear => {
+                        // Neither a yes nor a no: nothing runs, and it keeps
+                        // waiting.
+                        self.reply_unbound(&mention, &confirmation_reprompt(l))
+                            .await?;
+                        return Ok(());
+                    }
                 };
                 self.reply_unbound(&mention, &text).await?;
                 self.pending

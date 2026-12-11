@@ -55,7 +55,7 @@ use tracing::{debug, warn};
 
 use super::tasks::approve_id;
 use super::{Engine, Origin, Pending, PendingAction, Stall, derived_event_id, meta, render};
-use crate::syntax::{is_affirmative, is_negative};
+use crate::syntax::{Confirmation, confirmation};
 
 /// Where bindings are kept in the hub's registry.
 pub(crate) const REGISTRY_PREFIX: &str = "speaker:direct-approval:v1:";
@@ -427,14 +427,14 @@ impl Engine {
                 .await;
             return Ok(());
         }
-        let outcome = if is_affirmative(&reply.text) {
-            DirectOutcome::Confirm
-        } else if is_negative(&reply.text) {
-            DirectOutcome::Cancel
-        } else {
-            self.post_direct(&binding.user, &render::direct_help(l), &refusal_op)
-                .await;
-            return Ok(());
+        let outcome = match confirmation(&reply.text, &self.config.bot_name) {
+            Confirmation::Yes => DirectOutcome::Confirm,
+            Confirmation::No => DirectOutcome::Cancel,
+            Confirmation::Unclear => {
+                self.post_direct(&binding.user, &render::direct_help(l), &refusal_op)
+                    .await;
+                return Ok(());
+            }
         };
         let accepted = match binding.action_kind {
             ActionKind::TaskApprove => match self.check_task(&binding, outcome).await? {

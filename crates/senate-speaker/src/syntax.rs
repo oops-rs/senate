@@ -287,6 +287,107 @@ pub(crate) fn proposal_confirmation(l: Locale) -> String {
     }
 }
 
+/// What a reply that is neither a plain yes nor a plain no gets: the
+/// restated action stays as it was, waiting.
+pub(crate) fn confirmation_reprompt(l: Locale) -> String {
+    match l {
+        Locale::Zh => format!("请单独回复「{}」确认，或回复「取消」放弃。", ZH_CONFIRM[0]),
+        Locale::En => {
+            format!("Reply \"{EN_CONFIRM}\" on its own to confirm, or \"cancel\" to drop it.")
+        }
+    }
+}
+
+/// What a reply to a restated action says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirmation {
+    /// A plain yes: do it.
+    Yes,
+    /// A plain no: drop it.
+    No,
+    /// More words, a caveat, a question: neither, and the action waits.
+    Unclear,
+}
+
+/// Reads a reply to a restated action. The reply may address the Speaker
+/// (`@Speaker 对`, `yes @speaker`): that mention is not part of the answer.
+/// Everything else has to be a yes or a no on its own.
+pub(crate) fn confirmation(text: &str, bot_name: &str) -> Confirmation {
+    let answer = without_mention(text, bot_name);
+    if is_affirmative(&answer) {
+        Confirmation::Yes
+    } else if is_negative(&answer) {
+        Confirmation::No
+    } else {
+        Confirmation::Unclear
+    }
+}
+
+/// `text` without the `@<bot_name>` that stand alone in it, whatever their
+/// case, with whitespace folded and the separator a leading mention leaves
+/// behind (`@Speaker，对`) dropped. A mention inside a longer word or an
+/// address (`foo@speaker.com`, `@speakers`) is not one and stays.
+fn without_mention(text: &str, bot_name: &str) -> String {
+    let name = bot_name.trim().trim_start_matches('@');
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while !name.is_empty()
+        && let Some(at) = rest.find('@')
+    {
+        kept.push_str(&rest[..at]);
+        let after_at = &rest[at + 1..];
+        match prefix_len_ignoring_case(after_at, name) {
+            Some(len)
+                if !kept.chars().next_back().is_some_and(joins_before)
+                    && !joins_after(&after_at[len..]) =>
+            {
+                kept.push(' ');
+                rest = &after_at[len..];
+            }
+            _ => {
+                kept.push('@');
+                rest = after_at;
+            }
+        }
+    }
+    kept.push_str(rest);
+    kept.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '，' | ',' | '：' | ':' | '、')
+        })
+        .to_owned()
+}
+
+/// How many bytes of `text` spell `prefix`, case ignored.
+fn prefix_len_ignoring_case(text: &str, prefix: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    for want in prefix.chars() {
+        let (_, got) = chars.next()?;
+        if !got.to_lowercase().eq(want.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(chars.next().map_or(text.len(), |(at, _)| at))
+}
+
+/// Whether an `@` right after `c` continues a word or an address's local
+/// part. Chinese is written without spaces, so only Latin text joins.
+fn joins_before(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')
+}
+
+/// Whether what follows a name continues it: a longer handle, or a domain.
+fn joins_after(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') => true,
+        Some('.') => chars.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+        _ => false,
+    }
+}
+
 /// Accept either language regardless of the locale of the proposal.
 pub(crate) fn is_affirmative(text: &str) -> bool {
     let word = normalize(text);
@@ -319,6 +420,9 @@ pub(crate) fn is_negative(text: &str) -> bool {
         "不" | "不要"
             | "不行"
             | "不对"
+            | "不用"
+            | "不用了"
+            | "算了"
             | "否"
             | "取消"
             | "拒绝"
@@ -635,6 +739,103 @@ mod tests {
         for not_no in ["yes", "好", "no but", "不知道"] {
             assert!(!is_negative(not_no), "{not_no}");
         }
+    }
+
+    #[test]
+    fn a_confirmation_may_address_the_speaker() {
+        for yes in [
+            "@Speaker 对",
+            "对 @Speaker",
+            "对@Speaker",
+            "@Speaker对",
+            "@speaker 好的",
+            "@SPEAKER yes",
+            "@Speaker yes",
+            "@Speaker，对",
+            "@Speaker, yes",
+            "@Speaker: ok.",
+            "对，@Speaker。",
+            "  @Speaker   go   ahead  ",
+            "@Speaker @Speaker 对",
+            "对",
+        ] {
+            assert_eq!(confirmation(yes, "Speaker"), Confirmation::Yes, "{yes}");
+        }
+        for no in [
+            "@Speaker 取消",
+            "不用了 @Speaker",
+            "@speaker no.",
+            "cancel",
+            "算了",
+        ] {
+            assert_eq!(confirmation(no, "Speaker"), Confirmation::No, "{no}");
+        }
+        // More than the one word is neither: it must not execute, nor cancel.
+        for unclear in [
+            "对 @Speaker 看看",
+            "对，但是先别发",
+            "对吗？",
+            "@Speaker 对吗？",
+            "yes but wait",
+            "@Speaker yes but wait",
+            "等等",
+            "@Speaker",
+            "",
+            // Not a mention of the Speaker: a longer handle, an address.
+            "@Speakers 对",
+            "@Speaker-bot yes",
+            "@Speaker.com yes",
+            "foo@speaker 对",
+            "foo@speaker.com yes",
+            "yes foo@speaker",
+            "@alice 对",
+        ] {
+            assert_eq!(
+                confirmation(unclear, "Speaker"),
+                Confirmation::Unclear,
+                "{unclear}"
+            );
+        }
+        // The name is whatever the bot is called on the surface.
+        assert_eq!(confirmation("@小助手 对", "小助手"), Confirmation::Yes);
+        assert_eq!(
+            confirmation("@Helper Bot ok", "Helper Bot"),
+            Confirmation::Yes
+        );
+        assert_eq!(confirmation("@Speaker 对", "Helper"), Confirmation::Unclear);
+        assert_eq!(confirmation("@ 对", ""), Confirmation::Unclear);
+        assert_eq!(confirmation("对", ""), Confirmation::Yes);
+    }
+
+    #[test]
+    fn only_a_standalone_mention_of_the_bot_is_dropped() {
+        for (text, want) in [
+            ("@Speaker 对", "对"),
+            ("对 @speaker 看看", "对 看看"),
+            ("@Speaker，对", "对"),
+            ("mail foo@speaker today", "mail foo@speaker today"),
+            ("foo@speaker.com", "foo@speaker.com"),
+            ("a.b@Speaker", "a.b@Speaker"),
+            ("@speakerphone", "@speakerphone"),
+            ("ping @Speaker.", "ping ."),
+            ("@alice  和  @Speaker", "@alice 和"),
+        ] {
+            assert_eq!(without_mention(text, "Speaker"), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_reprompt_names_the_words_the_parser_takes() {
+        assert_eq!(
+            confirmation_reprompt(Locale::Zh),
+            "请单独回复「对」确认，或回复「取消」放弃。"
+        );
+        assert_eq!(
+            confirmation_reprompt(Locale::En),
+            "Reply \"yes\" on its own to confirm, or \"cancel\" to drop it."
+        );
+        assert!(is_affirmative("对") && is_affirmative("yes"));
+        assert!(is_negative("取消") && is_negative("cancel"));
     }
 
     #[test]
