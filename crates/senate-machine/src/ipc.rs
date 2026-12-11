@@ -569,6 +569,11 @@ pub struct SpawnReply {
     /// runtime lacks, a speed it does not take. The session runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The review mode it runs in, from the person's `senate.toml`
+    /// ([`crate::review_mode`]); `None`: the runtime's own default. Told,
+    /// never asked: no request carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_mode: Option<crate::review_mode::ReviewMode>,
     pub senator: SenatorName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -2460,6 +2465,18 @@ pub enum Request {
     SetUnsafeMode {
         enabled: bool,
     },
+    /// `senate session review-mode set|clear`: set or remove a review mode in the
+    /// person's `senate.toml` ([`crate::review_mode`]): the machine's
+    /// default, one runtime's, or one profile's. Served to the person's own
+    /// terminal or app only, never to a session: an agent does not choose
+    /// how freely hosted sessions run.
+    SetReviewMode {
+        #[serde(flatten)]
+        scope: crate::review_mode::ReviewScope,
+        /// `None` removes the key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<crate::review_mode::ReviewMode>,
+    },
     /// The person's appointment of a specific registered native session.
     SetSecretarySession {
         #[serde(default)]
@@ -2668,6 +2685,14 @@ pub enum SecretaryOp {
     Remove,
     GrantProxy,
     RevokeProxy,
+}
+
+/// Reply to [`Request::SetReviewMode`]: the key written and what it now holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewModeReply {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::review_mode::ReviewMode>,
 }
 
 /// Reply to [`Request::SetUnsafeMode`].

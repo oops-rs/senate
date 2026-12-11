@@ -6,6 +6,7 @@ use super::hosts::LaunchAudit;
 use super::spawn_attempt::SpawnAttempt;
 use super::*;
 use crate::ipc::{HostedModel, HostedRuntime, SpawnProfile, SpawnReply, StopReply};
+use crate::review_mode::{ReviewMode, ReviewModes};
 
 const ROLE_TIMEOUT: Duration = Duration::from_secs(4);
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -162,6 +163,12 @@ pub(super) struct SpawnOrder {
     pub(super) prompt: Option<String>,
     /// The runtime's model and effort; unset, its own default.
     pub(super) model: HostedModel,
+    /// The review mode the person's configuration gives this launch
+    /// ([`crate::review_mode`]). The daemon fills it in
+    /// ([`Shared::resolve_spawn_order`]); [`SpawnInput`], what a caller
+    /// asked for, has no such field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) review_mode: Option<ReviewMode>,
 }
 
 fn role_holder(senator: Option<&SenatorName>, locale: Locale) -> String {
@@ -282,8 +289,9 @@ impl Shared {
     }
 
     pub(super) fn resolve_spawn_order(&self, input: SpawnInput) -> Result<SpawnOrder, IpcError> {
-        let (runtime, alias, model) =
+        let (runtime, alias, model, profile_mode) =
             self.spawn_settings(input.runtime, input.profile, input.alias, input.model)?;
+        let review_mode = self.review_mode_for(runtime, profile_mode)?;
         Ok(SpawnOrder {
             runtime,
             committee: input.committee,
@@ -295,7 +303,29 @@ impl Shared {
             secretary: input.secretary,
             prompt: input.prompt,
             model,
+            review_mode,
         })
+    }
+
+    /// The review mode a session of `runtime` launches in: its profile's
+    /// (`profile`), else the runtime's default, else the machine's, from
+    /// `[review_mode]` as the configuration file has it now. Read at each
+    /// launch like the profiles ([`Self::launch_profiles`]), so the person's
+    /// change needs no restart; a table that no longer parses refuses the
+    /// launch rather than start it in the runtime's own mode. With no file
+    /// (a daemon configured in memory) it is the table the daemon started
+    /// with. Nothing a caller sends reaches this.
+    pub(super) fn review_mode_for(
+        &self,
+        runtime: HostedRuntime,
+        profile: Option<ReviewMode>,
+    ) -> Result<Option<ReviewMode>, IpcError> {
+        let modes = ReviewModes::at(&Paths::new(&self.home).config())
+            .map_err(|error| {
+                IpcError::bad_request(format!("cannot read the review mode: {error}"))
+            })?
+            .unwrap_or(self.config.review_mode);
+        Ok(modes.resolve(runtime, profile))
     }
 
     /// The launch profiles as the configuration file has them now, so an
@@ -323,14 +353,22 @@ impl Shared {
         profile: Option<SpawnProfile>,
         alias: Option<SenatorName>,
         model: HostedModel,
-    ) -> Result<(HostedRuntime, Option<SenatorName>, HostedModel), IpcError> {
+    ) -> Result<
+        (
+            HostedRuntime,
+            Option<SenatorName>,
+            HostedModel,
+            Option<ReviewMode>,
+        ),
+        IpcError,
+    > {
         let Some(SpawnProfile {
             name,
             runtime: asserted_runtime,
         }) = profile
         else {
             return runtime
-                .map(|runtime| (runtime, alias, model))
+                .map(|runtime| (runtime, alias, model, None))
                 .ok_or_else(|| IpcError::bad_request("specify a runtime or launch profile"));
         };
         let profiles = self.launch_profiles()?;
@@ -363,6 +401,7 @@ impl Shared {
             secretary: appoint_secretary,
             prompt,
             model,
+            review_mode,
         } = order;
         // Nothing starts for an effort that is no level at all; a level or
         // speed the runtime lacks is fitted at launch, with a warning.
@@ -465,6 +504,7 @@ impl Shared {
                     cwd: prepared.path,
                     project,
                     model,
+                    review_mode,
                     limit: self.config.hosted_session_limit,
                 },
                 attempt.as_deref_mut(),
@@ -1045,7 +1085,8 @@ impl Shared {
 
 /// A launch from profile `name`: its runtime (which `runtime` and the
 /// profile selection's `asserted_runtime` may only repeat), an alias from
-/// its name, and its model, effort and speed under what `model` sets.
+/// its name, its model, effort and speed under what `model` sets, and its
+/// review mode, which nothing a caller sends overrides.
 fn settings_from_profile(
     profiles: &BTreeMap<String, crate::config::LaunchProfile>,
     name: String,
@@ -1053,7 +1094,15 @@ fn settings_from_profile(
     runtime: Option<HostedRuntime>,
     alias: Option<SenatorName>,
     model: HostedModel,
-) -> Result<(HostedRuntime, Option<SenatorName>, HostedModel), IpcError> {
+) -> Result<
+    (
+        HostedRuntime,
+        Option<SenatorName>,
+        HostedModel,
+        Option<ReviewMode>,
+    ),
+    IpcError,
+> {
     let profile = profiles.get(&name).ok_or_else(|| {
         IpcError::bad_request(format!(
             "unknown launch profile {name:?}; see senate profiles"
@@ -1083,6 +1132,7 @@ fn settings_from_profile(
         profile.runtime,
         Some(alias),
         profile.model.overridden_by(&model),
+        profile.review_mode,
     ))
 }
 
@@ -1108,15 +1158,15 @@ mod tests {
             )
         };
         // The profile alone.
-        let (runtime, alias, model) = settings(None, HostedModel::default()).unwrap();
+        let (runtime, alias, model, _) = settings(None, HostedModel::default()).unwrap();
         assert_eq!(runtime, HostedRuntime::Codex);
         assert_eq!(alias.unwrap().as_str(), "review");
         assert_eq!(model.label(), "astra/high (fast)");
         // An effort beside it overrides the profile's, and only that.
-        let (_, _, model) =
+        let (_, _, model, _) =
             settings(None, HostedModel::new(None, Some("xhigh".into()), None)).unwrap();
         assert_eq!(model.label(), "astra/xhigh (fast)");
-        let (_, _, model) = settings(
+        let (_, _, model, _) = settings(
             Some(HostedRuntime::Codex),
             HostedModel::new(Some("sol".into()), None, Some(" ".into())),
         )

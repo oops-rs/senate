@@ -139,6 +139,29 @@ person = "alice"
 # [hooks]
 # auto_register_unmanaged = true
 
+# Optional: the review mode hosted `claude` / `codex` / `agy` sessions start
+# in, that is how much one may do before it asks you: "plan" (read and plan
+# only), "manual" (ask before every edit and command), "accept_edits" (edits
+# in the project go through, commands ask; Codex has no such mode and runs
+# as "manual") or "auto" (the runtime's own reviewer decides). A launch
+# profile's `review_mode` wins over its runtime's here, which wins over
+# `default`; unset, a session starts as the runtime's own settings say.
+# Yours alone: read from this file at every launch, never from what an agent
+# or an MCP tool sends, and no value skips review. `senate session
+# review-mode` shows and sets it; ACP sessions take none (an ACP profile
+# sets `permission_mode`).
+# [review_mode]
+# default = "manual"
+# claude = "accept_edits"
+# codex = "auto"
+# agy = "plan"
+#
+# [profiles.review]
+# runtime = "codex"
+# effort = "high"
+# review_mode = "plan"
+# note = "Independent diff review."
+
 # Optional, startup-only: interactive user-presence authentication (Touch ID /
 # SSH write refusal / execution-auth confirmation). Defaults to true on macOS,
 # false on Linux and Windows. Coding-agent process trees stay blocked either way.

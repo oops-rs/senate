@@ -61,6 +61,15 @@
 //! # has none; a duty set on the seat wins.
 //! [agent]
 //! duty = "reviews the server crate"
+//!
+//! # Optional: the review mode hosted claude / agy / codex sessions start
+//! # in (`plan`, `manual`, `accept_edits` or `auto`): for all of them, and
+//! # per runtime. A `[profiles.<name>]` may set its own `review_mode`.
+//! # Unset, each runtime keeps its own default. Read at every launch; only
+//! # the person sets it ([`crate::review_mode`]).
+//! [review_mode]
+//! default = "manual"
+//! codex = "plan"
 //! ```
 //!
 //! # A machine is a person running agents
@@ -98,6 +107,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::a2a_secretary::A2aSecretary;
 use crate::ipc::{HostedModel, HostedRuntime};
+pub use crate::review_mode::{ReviewMode, ReviewModes};
 use crate::session::Runtime;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +191,11 @@ pub struct BridgeConfig {
     /// Defaults for every agent this machine seats.
     #[serde(default, skip_serializing_if = "AgentDefaults::is_empty")]
     pub agent: AgentDefaults,
+    /// `[review_mode]`: the review mode hosted sessions start in. The
+    /// daemon reads the file's own table again at each launch
+    /// ([`ReviewModes::at`]); this is what it started with.
+    #[serde(default, skip_serializing_if = "ReviewModes::is_empty")]
+    pub review_mode: ReviewModes,
     /// Receiver-side desk preferences (for cross-committee execution auth).
     #[serde(default, skip_serializing_if = "DeskConfig::is_empty")]
     pub desk: DeskConfig,
@@ -438,6 +453,10 @@ pub struct LaunchProfile {
     pub runtime: HostedRuntime,
     #[serde(flatten)]
     pub model: HostedModel,
+    /// The review mode sessions started from this profile run in, over
+    /// `[review_mode]`'s defaults. Not for ACP, which has `permission_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_mode: Option<ReviewMode>,
     pub note: String,
 }
 
@@ -465,6 +484,11 @@ where
                 .model
                 .check(profile.runtime)
                 .map_err(|error| profile_error(&error))?;
+            if profile.runtime == HostedRuntime::Acp && profile.review_mode.is_some() {
+                return Err(profile_error(
+                    &"acp takes no review_mode; set its permission_mode instead",
+                ));
+            }
             Ok((name, profile))
         })
         .collect()
@@ -624,6 +648,7 @@ impl fmt::Debug for BridgeConfig {
             .field("branch_prefix", &self.branch_prefix)
             .field("agents", &self.agents)
             .field("agent", &self.agent)
+            .field("review_mode", &self.review_mode)
             .field("desk", &self.desk)
             .field("security", &self.security)
             .field("hooks", &self.hooks)
@@ -1106,6 +1131,7 @@ impl BridgeConfig {
             branch_prefix: default_branch_prefix(),
             agents: AgentNames::default(),
             agent: AgentDefaults::default(),
+            review_mode: ReviewModes::default(),
             desk: DeskConfig::default(),
             security: SecurityConfig::default(),
             hooks: HooksConfig::default(),
@@ -1131,11 +1157,6 @@ impl BridgeConfig {
     /// nothing else in the file has to be complete or even known to this
     /// version for a profile to be used.
     pub fn profiles_at(path: &Path) -> Result<BTreeMap<String, LaunchProfile>, ConfigError> {
-        #[derive(Deserialize)]
-        struct Profiles {
-            #[serde(default, deserialize_with = "deserialize_profiles")]
-            profiles: BTreeMap<String, LaunchProfile>,
-        }
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1148,12 +1169,20 @@ impl BridgeConfig {
                 });
             }
         };
-        toml::from_str::<Profiles>(&text)
-            .map(|file| file.profiles)
-            .map_err(|source| ConfigError::Parse {
-                path: path.to_path_buf(),
-                source,
-            })
+        Self::profiles_in(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// [`BridgeConfig::profiles_at`] of `text`, a file's contents.
+    pub fn profiles_in(text: &str) -> Result<BTreeMap<String, LaunchProfile>, toml::de::Error> {
+        #[derive(Deserialize)]
+        struct Profiles {
+            #[serde(default, deserialize_with = "deserialize_profiles")]
+            profiles: BTreeMap<String, LaunchProfile>,
+        }
+        toml::from_str::<Profiles>(text).map(|file| file.profiles)
     }
 
     /// Read and parse, without [`BridgeConfig::validate`]: for `senated
@@ -1421,6 +1450,59 @@ mod tests {
         )
         .unwrap();
         assert!(BridgeConfig::profiles_at(&path).is_err());
+    }
+
+    #[test]
+    fn review_modes_load_serialize_and_are_refused_for_acp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("senate.toml");
+        std::fs::write(
+            &path,
+            "person = \"alice\"\n[local]\n[review_mode]\ndefault = \"manual\"\nclaude = \"auto\"\n\
+             [profiles.review]\nruntime = \"codex\"\nreview_mode = \"plan\"\nnote = \"Review.\"\n\
+             [profiles.plain]\nruntime = \"claude\"\nnote = \"Plain.\"\n",
+        )
+        .unwrap();
+        let config = BridgeConfig::load_unchecked(&path).unwrap();
+        assert_eq!(config.review_mode.default, Some(ReviewMode::Manual));
+        assert_eq!(config.review_mode.claude, Some(ReviewMode::Auto));
+        assert_eq!(config.review_mode.codex, None);
+        assert_eq!(
+            config.profiles["review"].review_mode,
+            Some(ReviewMode::Plan)
+        );
+        assert_eq!(config.profiles["plain"].review_mode, None);
+        // What the daemon reads at each launch is the same.
+        assert_eq!(ReviewModes::at(&path).unwrap(), Some(config.review_mode));
+        assert_eq!(BridgeConfig::profiles_at(&path).unwrap(), config.profiles);
+        // It survives being written out, and an unset mode writes no key.
+        let encoded = toml::to_string(&config).unwrap();
+        let again: BridgeConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(again.review_mode, config.review_mode);
+        assert_eq!(again.profiles, config.profiles);
+        assert_eq!(encoded.matches("review_mode").count(), 2, "{encoded}");
+        let bare =
+            toml::to_string(&BridgeConfig::new("http://x", "t", config.person.clone())).unwrap();
+        assert!(!bare.contains("review_mode"), "{bare}");
+
+        // A mode that skips review is not a review mode, anywhere.
+        for bad in [
+            "person = \"alice\"\n[review_mode]\ndefault = \"bypassPermissions\"\n",
+            "person = \"alice\"\n[review_mode]\ncodex = \"never\"\n",
+            "person = \"alice\"\n[profiles.p]\nruntime = \"claude\"\nreview_mode = \"yolo\"\nnote = \"n\"\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(BridgeConfig::load_unchecked(&path).is_err(), "{bad}");
+        }
+        // ACP keeps its own permission_mode: a review_mode there is refused
+        // rather than left ambiguous.
+        std::fs::write(
+            &path,
+            "[profiles.oc]\nruntime = \"acp\"\nreview_mode = \"plan\"\nnote = \"n\"\n",
+        )
+        .unwrap();
+        let error = BridgeConfig::profiles_at(&path).unwrap_err().to_string();
+        assert!(error.contains("permission_mode"), "{error}");
     }
 
     #[test]

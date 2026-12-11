@@ -929,7 +929,7 @@ fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
 
 /// Write `text` to `target` atomically: a temp file beside it with `mode`,
 /// synced, renamed over it, then the directory synced.
-fn replace_file(target: &Path, text: &str, mode: Option<u32>) -> io::Result<()> {
+pub(crate) fn replace_file(target: &Path, text: &str, mode: Option<u32>) -> io::Result<()> {
     let dir = target
         .parent()
         .filter(|d| !d.as_os_str().is_empty())

@@ -450,6 +450,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::SetSecretarySession { .. }
         | Request::Desk { .. }
         | Request::SetUnsafeMode { .. }
+        | Request::SetReviewMode { .. }
         | Request::Approvals
         | Request::Approve { .. }
         | Request::ApproveSession { .. }

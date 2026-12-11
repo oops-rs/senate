@@ -335,6 +335,7 @@ impl Shared {
                 on_heap(|| self.on_secretaries(&session, action, for_, secretary, expires_at)).await,
             ),
             Request::SetUnsafeMode { enabled } => wrap(self.on_set_unsafe_mode(enabled)),
+            Request::SetReviewMode { scope, mode } => wrap(self.on_set_review_mode(&scope, mode)),
             Request::Waiting { session_id } => wrap(on_heap(|| self.on_waiting(&session_id)).await),
             Request::SessionEnd { session_id, .. } => {
                 self.sessions_changed(wrap(on_heap(|| self.on_session_end(&session_id, None)).await))

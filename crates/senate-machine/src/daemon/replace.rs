@@ -54,6 +54,9 @@ struct Record {
     runtime: HostedRuntime,
     cwd: PathBuf,
     model: HostedModel,
+    /// The review mode the old seat ran in, for the new one.
+    #[serde(default)]
+    review_mode: Option<crate::review_mode::ReviewMode>,
     #[serde(default)]
     prompt: Option<String>,
     /// What the old seat held when the replacement began.
@@ -280,6 +283,7 @@ impl Shared {
             runtime: target.runtime,
             cwd: session.cwd.clone(),
             model,
+            review_mode: target.review_mode,
             prompt,
             alias,
             duty,
@@ -434,6 +438,7 @@ impl Shared {
             secretary: false,
             prompt: None,
             model: record.model.clone(),
+            review_mode: record.review_mode,
         };
         let reply = self
             .on_hosted_spawn(&SessionSelector::default(), order)

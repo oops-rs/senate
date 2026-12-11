@@ -129,6 +129,20 @@ struct SessionsSettings: View {
                 Text(verbatim: L("config.lifecycle"))
             }
             Section {
+                ReviewModePicker(title: L("config.review_all"), selection: editor.binding(\.reviewModeDefault, default: nil),
+                                 noneLabel: L("config.review_runtime_default"))
+                ReviewModePicker(title: "Claude Code", selection: editor.binding(\.reviewModeClaude, default: nil),
+                                 noneLabel: L("config.review_use_default"))
+                ReviewModePicker(title: "Codex", selection: editor.binding(\.reviewModeCodex, default: nil),
+                                 noneLabel: L("config.review_use_default"))
+                ReviewModePicker(title: "Antigravity", selection: editor.binding(\.reviewModeAgy, default: nil),
+                                 noneLabel: L("config.review_use_default"))
+            } header: {
+                Text(verbatim: L("config.review_mode"))
+            } footer: {
+                Text(verbatim: L("config.review_help"))
+            }
+            Section {
                 Toggle(isOn: editor.binding(\.committeeFromBranch, default: false)) {
                     Text(verbatim: L("config.from_branch"))
                     Text(verbatim: L("config.from_branch_help", prefix))
@@ -260,7 +274,7 @@ struct ProfilesSettings: View {
     }
 
     private func summary(_ p: ProfileSettings) -> String {
-        let parts = [p.model, p.effort, p.speed].compactMap { $0 }
+        let parts = [p.model, p.effort, p.speed, p.reviewMode.map(ReviewModePicker.name)].compactMap { $0 }
         let head = parts.isEmpty ? L("config.profile_runtime_default") : parts.joined(separator: " · ")
         return p.note.isEmpty ? head : "\(head) — \(p.note)"
     }
@@ -279,7 +293,7 @@ struct ProfilesSettings: View {
 
     static func blank(name: String) -> ProfileSettings {
         ProfileSettings(
-            name: name, runtime: "claude", model: nil, effort: nil, speed: nil, note: "",
+            name: name, runtime: "claude", model: nil, effort: nil, speed: nil, reviewMode: nil, note: "",
             command: [], agent: nil, permissionMode: nil, trustSenateTools: false
         )
     }
@@ -395,6 +409,8 @@ struct LaunchProfileEditor: View {
                                 }
                             }
                         }
+                        ReviewModePicker(title: L("config.review_mode"), selection: p.reviewMode,
+                                         noneLabel: L("config.review_machine_default"))
                     } header: {
                         Text(verbatim: L("config.model_section"))
                     }
@@ -428,7 +444,7 @@ struct LaunchProfileEditor: View {
                     profile.name = profile.name.trimmingCharacters(in: .whitespaces)
                     profile.command = command.split(separator: " ").map(String.init)
                     if profile.runtime != "codex" { profile.speed = nil }
-                    if profile.runtime == "acp" { profile.effort = nil; profile.model = nil }
+                    if profile.runtime == "acp" { profile.effort = nil; profile.model = nil; profile.reviewMode = nil }
                     done(profile)
                     dismiss()
                 }
@@ -446,6 +462,31 @@ struct LaunchProfileEditor: View {
             get: { edit.profile[keyPath: path] ?? "" },
             set: { edit.profile[keyPath: path] = $0.isEmpty ? nil : $0 }
         )
+    }
+}
+
+/// A review mode (`[review_mode]`, a profile's `review_mode`), with "none"
+/// for the default it falls back to.
+struct ReviewModePicker: View {
+    let title: String
+    @Binding var selection: String?
+    let noneLabel: String
+
+    static let modes = ["plan", "manual", "accept_edits", "auto"]
+
+    static func name(_ mode: String) -> String {
+        modes.contains(mode) ? L("config.review_\(mode)") : mode
+    }
+
+    var body: some View {
+        Picker(title, selection: $selection) {
+            Text(verbatim: noneLabel).tag(String?.none)
+            ForEach(Self.modes, id: \.self) { Text(verbatim: Self.name($0)).tag(String?.some($0)) }
+            // A mode the file names that this version does not know.
+            if let selection, !Self.modes.contains(selection) {
+                Text(verbatim: selection).tag(String?.some(selection))
+            }
+        }
     }
 }
 

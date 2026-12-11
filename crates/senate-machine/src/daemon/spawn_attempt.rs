@@ -138,12 +138,17 @@ impl Shared {
                 })?;
                 let same_input = match &record.input {
                     Some(original) => original == &input,
-                    // Older receipts recorded the concrete order only.
+                    // Older receipts recorded the concrete order only, and
+                    // no review mode: the person's has no part in whether
+                    // this is the same spawn.
                     None => {
                         input.profile.is_none()
-                            && self
-                                .resolve_spawn_order(input)
-                                .is_ok_and(|order| order == record.order)
+                            && self.resolve_spawn_order(input).is_ok_and(|order| {
+                                SpawnOrder {
+                                    review_mode: record.order.review_mode,
+                                    ..order
+                                } == record.order
+                            })
                     }
                 };
                 if record.actor != actor || !same_input {

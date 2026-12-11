@@ -1544,6 +1544,7 @@ mod tests {
             &host_id,
             &project,
             crate::state::HostedRegistration {
+                review_mode: None,
                 cursor: None,
                 model: &crate::ipc::HostedModel::default(),
                 private_codex: false,
@@ -1686,6 +1687,7 @@ mod tests {
             &host_id,
             project,
             crate::state::HostedRegistration {
+                review_mode: None,
                 cursor: None,
                 model: &crate::ipc::HostedModel::default(),
                 private_codex: false,

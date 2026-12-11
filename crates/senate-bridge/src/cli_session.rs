@@ -1,6 +1,7 @@
 //! `senate spawn` and `senate session` subcommands.
 
 use super::*;
+use std::collections::BTreeMap;
 
 #[derive(clap::Args)]
 pub(super) struct SpawnArgs {
@@ -107,11 +108,83 @@ impl From<ModelArgs> for crate::ipc::HostedModel {
     }
 }
 
+/// Whose review mode: one runtime's, one launch profile's, or with neither
+/// the default for every runtime.
+#[derive(clap::Args)]
+pub(super) struct ReviewScopeArgs {
+    /// The mode for this runtime's sessions (claude, codex or agy).
+    #[arg(long, value_enum, conflicts_with = "profile")]
+    runtime: Option<HostedRuntime>,
+    /// The mode for sessions started from this launch profile.
+    #[arg(long, add = ArgValueCandidates::new(completion::profiles))]
+    profile: Option<String>,
+}
+
+impl From<ReviewScopeArgs> for crate::review_mode::ReviewScope {
+    fn from(args: ReviewScopeArgs) -> Self {
+        Self {
+            runtime: args.runtime,
+            profile: args.profile,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum ReviewModeCmd {
+    /// Set the mode: plan, manual, accept_edits or auto.
+    Set {
+        /// plan, manual, accept_edits or auto.
+        #[arg(value_enum)]
+        mode: crate::review_mode::ReviewMode,
+        #[command(flatten)]
+        scope: ReviewScopeArgs,
+    },
+    /// Remove the mode, leaving the next one in line to apply.
+    Clear {
+        #[command(flatten)]
+        scope: ReviewScopeArgs,
+    },
+}
+
 #[derive(Subcommand)]
 pub(super) enum SessionCmd {
     /// List this machine's named launch profiles and when to use them.
     Profiles {
         /// Print JSON: each profile by name, as senate.toml has it.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or set the review mode hosted sessions start in.
+    ///
+    /// The review mode is how much a hosted claude, codex or agy session
+    /// may do before it asks you: `plan` (read and plan only), `manual`
+    /// (ask before every edit and command), `accept_edits` (edits in the
+    /// project go through, commands ask) or `auto` (the runtime's own
+    /// reviewer decides). With none set, each runtime starts as its own
+    /// settings say.
+    ///
+    /// It is yours alone. A launch profile's mode wins over its runtime's,
+    /// which wins over the default; the daemon reads all three from
+    /// senate.toml at every launch. A session, the chair or an MCP tool
+    /// cannot name or change the mode a launch gets, and `set` and `clear`
+    /// are refused when a coding agent runs them. No mode here skips
+    /// review altogether.
+    ///
+    /// A session keeps the mode it started in when it is restored or
+    /// replaced; a change applies to sessions started after it.
+    #[command(
+        name = "review-mode",
+        after_help = "Examples:
+  senate session review-mode                       What is set, and what runs
+  senate session review-mode set plan              The default for every runtime
+  senate session review-mode set auto --runtime codex
+  senate session review-mode set manual --profile review
+  senate session review-mode clear --runtime codex"
+    )]
+    ReviewMode {
+        #[command(subcommand)]
+        action: Option<ReviewModeCmd>,
+        /// Print JSON: what is set, and what each runtime starts in.
         #[arg(long)]
         json: bool,
     },
@@ -1476,6 +1549,120 @@ pub(super) fn run_spawn(args: SpawnArgs, output: Output) -> anyhow::Result<()> {
     )
 }
 
+/// What `senate session review-mode` prints: the table and the profiles'
+/// modes as senate.toml has them, and what each runtime starts in.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct ReviewModeView {
+    review_mode: crate::review_mode::ReviewModes,
+    profiles: BTreeMap<String, crate::review_mode::ReviewMode>,
+    effective: BTreeMap<&'static str, Option<crate::review_mode::ReviewMode>>,
+}
+
+const REVIEWED_RUNTIMES: [HostedRuntime; 3] = [
+    HostedRuntime::Claude,
+    HostedRuntime::Codex,
+    HostedRuntime::Agy,
+];
+
+impl ReviewModeView {
+    /// Read the same way the daemon reads it at a launch.
+    fn at(config: &std::path::Path) -> anyhow::Result<Self> {
+        let review_mode = crate::review_mode::ReviewModes::at(config)
+            .map_err(anyhow::Error::msg)?
+            .unwrap_or_default();
+        let profiles = match BridgeConfig::profiles_at(config) {
+            Ok(profiles) => profiles,
+            Err(crate::config::ConfigError::Missing(_)) => BTreeMap::new(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            review_mode,
+            profiles: profiles
+                .into_iter()
+                .filter_map(|(name, profile)| Some((name, profile.review_mode?)))
+                .collect(),
+            effective: REVIEWED_RUNTIMES
+                .into_iter()
+                .map(|runtime| {
+                    (
+                        crate::session::Runtime::from(runtime).as_str(),
+                        review_mode.resolve(runtime, None),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    /// One line a key, tab-separated: the key, what is set for it (`-`
+    /// for nothing), and for a runtime what its sessions start in
+    /// (`runtime` for the runtime's own settings).
+    fn lines(&self) -> Vec<String> {
+        let set = |mode: Option<crate::review_mode::ReviewMode>| {
+            mode.map_or("-", crate::review_mode::ReviewMode::as_str)
+        };
+        let mut lines = vec![format!("default\t{}", set(self.review_mode.default))];
+        for runtime in REVIEWED_RUNTIMES {
+            let name = crate::session::Runtime::from(runtime).as_str();
+            let effective = self.effective.get(name).copied().flatten();
+            lines.push(format!(
+                "{name}\t{}\t{}",
+                set(self.review_mode.for_runtime(runtime)),
+                effective.map_or("runtime", crate::review_mode::ReviewMode::as_str)
+            ));
+        }
+        for (name, mode) in &self.profiles {
+            lines.push(format!("profile {name}\t{mode}\t{mode}"));
+        }
+        lines
+    }
+}
+
+/// `senate session review-mode`: reading is from the file, as the daemon
+/// reads it at a launch; a change is the daemon's to make, which refuses a
+/// coding agent's process.
+fn review_mode(action: Option<ReviewModeCmd>, json: bool) -> anyhow::Result<()> {
+    let paths = Paths::from_env()?;
+    let (scope, mode) = match action {
+        None => {
+            let view = ReviewModeView::at(&paths.config())?;
+            if json {
+                return print_json(&view);
+            }
+            for line in view.lines() {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        Some(ReviewModeCmd::Set { mode, scope }) => (scope, Some(mode)),
+        Some(ReviewModeCmd::Clear { scope }) => (scope, None),
+    };
+    let reply: crate::ipc::ReviewModeReply = runtime(false)?.block_on(daemon_call(
+        &paths,
+        &Request::SetReviewMode {
+            scope: scope.into(),
+            mode,
+        },
+    ))?;
+    if json {
+        return print_json(&reply);
+    }
+    let locale = cli_locale();
+    println!(
+        "{}",
+        match reply.mode {
+            Some(mode) => locale.pick(
+                format!("{} = {mode}（此后启动的会话生效）", reply.key),
+                format!("{} = {mode} (for sessions started from now on)", reply.key),
+            ),
+            None => locale.pick(
+                format!("已清除 {}（此后启动的会话生效）", reply.key),
+                format!("{} cleared (for sessions started from now on)", reply.key),
+            ),
+        }
+    );
+    Ok(())
+}
+
 pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result<()> {
     match command {
         SessionCmd::Profiles { json } => {
@@ -1504,6 +1691,7 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             }
             Ok(())
         }
+        SessionCmd::ReviewMode { action, json } => review_mode(action, json),
         SessionCmd::Cleanup(args) => cli_cleanup::run(args, output),
         SessionCmd::Acp {
             launch,
@@ -1942,6 +2130,7 @@ pub(super) struct SessionHostArgs {
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
     pub(super) acp: Option<String>,
+    pub(super) review_mode: Option<crate::review_mode::ReviewMode>,
     pub(super) prompt_quiet_ms: Option<u64>,
 }
 
@@ -1959,6 +2148,7 @@ pub(super) fn run_session_host(args: SessionHostArgs) -> anyhow::Result<()> {
         model,
         effort,
         acp,
+        review_mode,
         prompt_quiet_ms,
     } = args;
     let paths = Paths::from_env()?;
@@ -1985,6 +2175,7 @@ pub(super) fn run_session_host(args: SessionHostArgs) -> anyhow::Result<()> {
             codex_lease: codex_lease.as_deref(),
             name: name.as_deref(),
             model: &model,
+            review_mode,
             prompt_quiet,
             // Told to this process in its environment, by whoever
             // started it.
@@ -2123,4 +2314,114 @@ fn find_says_which_terminal_rings_or_that_none_holds_it() {
         render_found(&found(false, None), Locale::En),
         "senate::main is not attached in any terminal; `senate attach senate::main` opens it here."
     );
+}
+
+#[cfg(test)]
+#[test]
+fn review_mode_shows_what_is_set_and_what_each_runtime_starts_in() {
+    use crate::review_mode::{ReviewMode, ReviewScope};
+
+    let parse = |args: &[&str]| {
+        let line = [&["senate", "session", "review-mode"], args].concat();
+        match Cli::try_parse_from(line).map(|cli| cli.command) {
+            Ok(Some(Cmd::Session {
+                command: SessionCmd::ReviewMode { action, json },
+            })) => Ok((
+                action.map(|action| match action {
+                    ReviewModeCmd::Set { mode, scope } => (ReviewScope::from(scope), Some(mode)),
+                    ReviewModeCmd::Clear { scope } => (ReviewScope::from(scope), None),
+                }),
+                json,
+            )),
+            Ok(_) => panic!("not review-mode: {args:?}"),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let scope = |runtime, profile: Option<&str>| ReviewScope {
+        runtime,
+        profile: profile.map(str::to_owned),
+    };
+    assert_eq!(parse(&[]), Ok((None, false)));
+    assert_eq!(parse(&["--json"]), Ok((None, true)));
+    assert_eq!(
+        parse(&["set", "accept_edits"]),
+        Ok((
+            Some((scope(None, None), Some(ReviewMode::AcceptEdits))),
+            false
+        ))
+    );
+    assert_eq!(
+        parse(&["set", "auto", "--runtime", "codex"]),
+        Ok((
+            Some((
+                scope(Some(HostedRuntime::Codex), None),
+                Some(ReviewMode::Auto)
+            )),
+            false
+        ))
+    );
+    assert_eq!(
+        parse(&["clear", "--profile", "review"]),
+        Ok((Some((scope(None, Some("review")), None)), false))
+    );
+    // One scope at a time, and only the four modes: nothing that skips
+    // review is a value here.
+    assert!(parse(&["set", "plan", "--runtime", "agy", "--profile", "review"]).is_err());
+    for refused in [
+        "bypassPermissions",
+        "bypass_permissions",
+        "dontAsk",
+        "never",
+        "yolo",
+        "acceptEdits",
+    ] {
+        let error = parse(&["set", refused]).unwrap_err();
+        assert!(
+            error.contains("plan") && error.contains("accept_edits"),
+            "{error}"
+        );
+    }
+
+    // What it shows is what the daemon reads at a launch.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senate.toml");
+    let view = ReviewModeView::at(&config).unwrap();
+    assert_eq!(
+        view.lines(),
+        [
+            "default\t-",
+            "claude\t-\truntime",
+            "codex\t-\truntime",
+            "agy\t-\truntime"
+        ]
+    );
+    std::fs::write(
+        &config,
+        "[review_mode]\ndefault = \"plan\"\ncodex = \"auto\"\n\
+         [profiles.review]\nruntime = \"claude\"\nnote = \"Review\"\nreview_mode = \"manual\"\n\
+         [profiles.fast]\nruntime = \"codex\"\nnote = \"Fast\"\n",
+    )
+    .unwrap();
+    let view = ReviewModeView::at(&config).unwrap();
+    assert_eq!(
+        view.lines(),
+        [
+            "default\tplan",
+            "claude\t-\tplan",
+            "codex\tauto\tauto",
+            "agy\t-\tplan",
+            "profile review\tmanual\tmanual"
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        serde_json::json!({
+            "review_mode": {"default": "plan", "codex": "auto"},
+            "profiles": {"review": "manual"},
+            "effective": {"agy": "plan", "claude": "plan", "codex": "auto"},
+        })
+    );
+    // A table that does not parse is an error, as it is to the daemon.
+    std::fs::write(&config, "[review_mode]\ndefault = \"bypassPermissions\"\n").unwrap();
+    assert!(ReviewModeView::at(&config).is_err());
 }

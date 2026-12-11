@@ -46,7 +46,8 @@ pub struct ConfigDocument {
 pub struct ConfigSaved {
     pub document: ConfigDocument,
     /// The change reaches the daemon only when it starts again. Launch
-    /// profiles, `[ui]` and `[conference]` are read when used.
+    /// profiles, `[review_mode]`, `[ui]` and `[conference]` are read when
+    /// used.
     pub restart_required: bool,
 }
 
@@ -89,6 +90,12 @@ pub struct ConfigSettings {
     pub agent_acp: String,
     pub agent_duty: Option<String>,
     pub agy_bin: Option<String>,
+    // `[review_mode]`: `plan`, `manual`, `accept_edits` or `auto`; `None`:
+    // the runtime's own default (or, per runtime, `review_mode_default`).
+    pub review_mode_default: Option<String>,
+    pub review_mode_claude: Option<String>,
+    pub review_mode_codex: Option<String>,
+    pub review_mode_agy: Option<String>,
     // `[profiles.*]`, by name.
     pub profiles: Vec<ProfileSettings>,
     // `[security]`. `None`: the platform's default (on, on macOS).
@@ -112,6 +119,9 @@ pub struct ProfileSettings {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub speed: Option<String>,
+    /// `plan`, `manual`, `accept_edits` or `auto`; `None`: the machine's
+    /// `[review_mode]`. Not for ACP, which has `permission_mode`.
+    pub review_mode: Option<String>,
     pub note: String,
     // ACP only.
     pub command: Vec<String>,
@@ -301,6 +311,10 @@ fn settings(config: &BridgeConfig, hosted: &Hosted, extras: &Extras) -> ConfigSe
         agent_acp: config.agents.acp.to_string(),
         agent_duty: config.agent.duty.clone(),
         agy_bin: extras.agy.bin.as_deref().map(path_text),
+        review_mode_default: config.review_mode.default.as_ref().map(word),
+        review_mode_claude: config.review_mode.claude.as_ref().map(word),
+        review_mode_codex: config.review_mode.codex.as_ref().map(word),
+        review_mode_agy: config.review_mode.agy.as_ref().map(word),
         profiles: config
             .profiles
             .iter()
@@ -342,6 +356,7 @@ fn profile(name: &str, p: &LaunchProfile) -> ProfileSettings {
         model: p.model.model.clone(),
         effort: p.model.effort.clone(),
         speed: p.model.speed.clone(),
+        review_mode: p.review_mode.as_ref().map(word),
         note: p.note.clone(),
         command: acp.command.clone(),
         agent: acp.agent.clone(),
@@ -439,6 +454,13 @@ fn entries(s: &ConfigSettings) -> Vec<Entry> {
         key(&["agent", "duty"], opt_text(&s.agent_duty)),
         key(&["agy", "bin"], opt_text(&s.agy_bin)),
         key(
+            &["review_mode", "default"],
+            opt_text(&s.review_mode_default),
+        ),
+        key(&["review_mode", "claude"], opt_text(&s.review_mode_claude)),
+        key(&["review_mode", "codex"], opt_text(&s.review_mode_codex)),
+        key(&["review_mode", "agy"], opt_text(&s.review_mode_agy)),
+        key(
             &["security", "user_presence_auth"],
             s.user_presence_auth.and_then(flag),
         ),
@@ -477,6 +499,9 @@ fn profile_keys(p: &ProfileSettings) -> ProfileKeys {
     put("model", opt_text(&p.model));
     put("effort", opt_text(&p.effort));
     put("speed", opt_text(&p.speed));
+    if p.runtime != "acp" {
+        put("review_mode", opt_text(&p.review_mode));
+    }
     put("note", Some(toml::Value::String(p.note.trim().to_owned())));
     if p.runtime == "acp" {
         let command: Vec<String> = p
@@ -617,6 +642,10 @@ fn empty() -> ConfigSettings {
         agent_acp: String::new(),
         agent_duty: None,
         agy_bin: None,
+        review_mode_default: None,
+        review_mode_claude: None,
+        review_mode_codex: None,
+        review_mode_agy: None,
         profiles: Vec::new(),
         user_presence_auth: None,
         trusted_terminals: Vec::new(),
@@ -702,7 +731,7 @@ fn write(path: &Path, before: &str, raw: &str) -> Result<ConfigSaved, CoreError>
 }
 
 /// The tables read when used: a change in them alone needs no restart.
-const READ_WHEN_USED: [&str; 3] = ["profiles", "ui", "conference"];
+const READ_WHEN_USED: [&str; 4] = ["profiles", "review_mode", "ui", "conference"];
 
 fn restart_required(before: &str, after: &str) -> bool {
     let started = |raw: &str| {
@@ -855,6 +884,7 @@ note = "Independent diff review."
             model: Some("sonnet".into()),
             effort: None,
             speed: None,
+            review_mode: None,
             note: "Quick fixes.".into(),
             command: vec!["ignored".into()],
             agent: None,
@@ -972,6 +1002,152 @@ note = "Independent diff review."
         s.profiles[0].note = "Reviews.".into();
         let saved = save_bridge_config(home, doc.revision, s).unwrap();
         assert!(!saved.restart_required);
+    }
+
+    const REVIEW: &str = r#"person = "alice"
+server_url = "https://senate.example.com"
+token = "secret"
+
+# How freely hosted sessions run.
+[review_mode]
+default = "manual" # every runtime
+codex = "plan"
+
+[profiles.review]
+runtime = "claude"
+# Read-only.
+review_mode = "plan"
+note = "Review."
+
+[profiles.oc]
+runtime = "acp"
+command = ["opencode", "acp"]
+permission_mode = "ask"
+note = "OpenCode."
+"#;
+
+    #[test]
+    fn loads_review_modes() {
+        let (_dir, home) = home(Some(REVIEW));
+        let doc = load_bridge_config(home).unwrap();
+        assert_eq!(doc.error, None);
+        let s = doc.settings.unwrap();
+        assert_eq!(s.review_mode_default.as_deref(), Some("manual"));
+        assert_eq!(s.review_mode_claude, None);
+        assert_eq!(s.review_mode_codex.as_deref(), Some("plan"));
+        assert_eq!(s.review_mode_agy, None);
+        let review = s.profiles.iter().find(|p| p.name == "review").unwrap();
+        assert_eq!(review.review_mode.as_deref(), Some("plan"));
+        let oc = s.profiles.iter().find(|p| p.name == "oc").unwrap();
+        assert_eq!(oc.review_mode, None);
+    }
+
+    #[test]
+    fn review_modes_are_set_changed_and_cleared_in_place() {
+        let (_dir, home) = home(Some(REVIEW));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.unwrap();
+        s.review_mode_default = Some("auto".into());
+        s.review_mode_claude = Some("accept_edits".into());
+        s.review_mode_codex = None;
+        s.review_mode_agy = Some("plan".into());
+        let review = s.profiles.iter_mut().find(|p| p.name == "review").unwrap();
+        review.review_mode = Some("manual".into());
+        let saved = save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        assert!(!saved.restart_required);
+        let text = on_disk(&home);
+        assert!(
+            text.contains(
+                "# How freely hosted sessions run.\n[review_mode]\ndefault = \"auto\" # every runtime\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("claude = \"accept_edits\""), "{text}");
+        assert!(text.contains("agy = \"plan\""), "{text}");
+        assert!(!text.contains("codex"), "{text}");
+        assert!(
+            text.contains("runtime = \"claude\"\n# Read-only.\nreview_mode = \"manual\"\nnote"),
+            "{text}"
+        );
+        assert!(text.contains("permission_mode = \"ask\""), "{text}");
+        let s = saved.document.settings.unwrap();
+        assert_eq!(s.review_mode_default.as_deref(), Some("auto"));
+        assert_eq!(s.review_mode_claude.as_deref(), Some("accept_edits"));
+        assert_eq!(s.review_mode_codex, None);
+        assert_eq!(s.review_mode_agy.as_deref(), Some("plan"));
+
+        // Cleared, every key: the file still reads, and nothing else moved.
+        let mut s = s;
+        s.review_mode_default = None;
+        s.review_mode_claude = Some(String::new());
+        s.review_mode_agy = None;
+        for p in &mut s.profiles {
+            p.review_mode = None;
+        }
+        let saved = save_bridge_config(home.clone(), saved.document.revision, s).unwrap();
+        assert!(!saved.restart_required);
+        let text = on_disk(&home);
+        assert!(!text.contains("default ="), "{text}");
+        assert!(!text.contains("review_mode ="), "{text}");
+        assert!(text.starts_with("person = \"alice\"\n"), "{text}");
+        BridgeConfig::parse_unchecked(&Path::new(&home).join("senate.toml"), &text).unwrap();
+        let s = saved.document.settings.unwrap();
+        assert_eq!(
+            (
+                s.review_mode_default,
+                s.review_mode_claude,
+                s.review_mode_codex,
+                s.review_mode_agy
+            ),
+            (None, None, None, None)
+        );
+    }
+
+    #[test]
+    fn an_acp_profile_never_gets_a_review_mode() {
+        let (_dir, home) = home(Some(REVIEW));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.unwrap();
+        let oc = s.profiles.iter_mut().find(|p| p.name == "oc").unwrap();
+        oc.review_mode = Some("plan".into());
+        s.profiles.push(ProfileSettings {
+            name: "gemini".into(),
+            runtime: "acp".into(),
+            model: None,
+            effort: None,
+            speed: None,
+            review_mode: Some("auto".into()),
+            note: "Gemini.".into(),
+            command: vec!["gemini".into(), "--acp".into()],
+            agent: None,
+            permission_mode: None,
+            trust_senate_tools: false,
+        });
+        // A profile moved to ACP drops the review mode it had.
+        let review = s.profiles.iter_mut().find(|p| p.name == "review").unwrap();
+        review.runtime = "acp".into();
+        review.command = vec!["opencode".into(), "acp".into()];
+        save_bridge_config(home.clone(), doc.revision, s).unwrap();
+        let text = on_disk(&home);
+        assert!(!text.contains("review_mode ="), "{text}");
+        assert!(text.contains("[profiles.gemini]"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_review_mode_is_refused() {
+        let (_dir, home) = home(Some(REVIEW));
+        let doc = load_bridge_config(home.clone()).unwrap();
+        let mut s = doc.settings.clone().unwrap();
+        s.review_mode_default = Some("bypassPermissions".into());
+        let error = save_bridge_config(home.clone(), doc.revision.clone(), s).unwrap_err();
+        assert!(matches!(error, CoreError::Invalid { .. }), "{error:?}");
+        assert_eq!(on_disk(&home), REVIEW);
+
+        let mut s = doc.settings.unwrap();
+        let review = s.profiles.iter_mut().find(|p| p.name == "review").unwrap();
+        review.review_mode = Some("yolo".into());
+        assert!(save_bridge_config(home.clone(), doc.revision, s).is_err());
+        assert_eq!(on_disk(&home), REVIEW);
     }
 
     #[test]

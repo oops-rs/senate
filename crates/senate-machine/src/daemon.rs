@@ -1790,6 +1790,23 @@ impl Shared {
         Ok(crate::ipc::UnsafeModeReply { enabled })
     }
 
+    /// `senate session review-mode set|clear` ([`crate::ipc::Request::SetReviewMode`]):
+    /// write the person's change into `senate.toml`. The next launch reads
+    /// it there ([`Self::review_mode_for`]); nothing is kept in memory.
+    pub(crate) fn on_set_review_mode(
+        &self,
+        scope: &crate::review_mode::ReviewScope,
+        mode: Option<crate::review_mode::ReviewMode>,
+    ) -> Result<crate::ipc::ReviewModeReply, IpcError> {
+        scope
+            .set_at(&Paths::new(&self.home).config(), mode)
+            .map_err(IpcError::bad_request)?;
+        Ok(crate::ipc::ReviewModeReply {
+            key: scope.key(),
+            mode,
+        })
+    }
+
     /// How `agent` reads a pushed event: who the Senate's people are, and
     /// which agents this machine's person runs.
     pub(crate) fn reader(&self, agent: &SenatorName) -> format::Reader {

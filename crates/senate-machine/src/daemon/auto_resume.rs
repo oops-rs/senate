@@ -299,6 +299,33 @@ mod tests {
         );
     }
 
+    /// A review mode is a safe value: what a hosted session's mode adds to
+    /// its command survives the strip whole, in every mode and runtime.
+    #[test]
+    fn a_review_modes_flags_are_never_stripped() {
+        use crate::ipc::HostedRuntime;
+        use crate::review_mode::ReviewMode;
+        for runtime in [
+            HostedRuntime::Claude,
+            HostedRuntime::Codex,
+            HostedRuntime::Agy,
+            HostedRuntime::Acp,
+        ] {
+            for mode in ReviewMode::ALL {
+                let mut command = vec!["program".to_owned()];
+                command.extend(mode.runtime_args(runtime));
+                let (kept, dropped) = strip_permission_skips(&command);
+                assert_eq!(kept, command, "{runtime:?} {mode}");
+                assert!(dropped.is_empty(), "{runtime:?} {mode}: {dropped:?}");
+                // And no mode is one of the flags that skip review.
+                for word in &command[1..] {
+                    assert!(!word.contains("bypass") && !word.contains("danger"));
+                    assert!(!word.contains("never") && !word.contains("yolo"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn safe_values_and_the_program_are_kept() {
         let command = words(

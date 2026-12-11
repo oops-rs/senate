@@ -5279,6 +5279,85 @@ mod tests {
         assert_eq!(seen[task]["status"]["state"], "active");
     }
 
+    /// The review mode is the person's alone ([`crate::review_mode`]): no
+    /// tool has a parameter for it or for a runtime's permission mode, and
+    /// one sent anyway is an unknown field, refused before any request is
+    /// built.
+    #[test]
+    fn no_tool_takes_a_review_mode_or_a_permission_mode() {
+        use serde_json::json;
+        let server = SenateMcp::new("/nonexistent".into(), SessionSelector::default());
+        let tools = server.tool_router.list_all();
+        for name in [SPAWN_TOOL, "open_committee"] {
+            assert!(tools.iter().any(|tool| tool.name == name), "{name}");
+        }
+        for tool in tools {
+            let schema = serde_json::to_string(&tool.input_schema)
+                .unwrap()
+                .to_lowercase();
+            for word in [
+                "review_mode",
+                "reviewmode",
+                "permission_mode",
+                "permissionmode",
+                "permission-mode",
+                "approval_policy",
+                "approvalpolicy",
+                "sandbox",
+                "bypass",
+                "dangerously",
+            ] {
+                assert!(!schema.contains(word), "{}: {word}", tool.name);
+            }
+        }
+        for (field, value) in [
+            ("review_mode", "auto"),
+            ("permission_mode", "bypassPermissions"),
+            ("permission_mode", "allow_all"),
+            ("approval_policy", "never"),
+            ("sandbox", "danger-full-access"),
+        ] {
+            let mut spawn = json!({
+                "action": "spawn", "committee": "senate", "cwd": "/tmp", "runtime": "claude"
+            });
+            spawn[field] = value.into();
+            let refused = serde_json::from_value::<SpawnParams>(spawn).unwrap_err();
+            assert!(refused.to_string().contains(field), "{refused}");
+            let mut restore = json!({"action": "restore", "senator": "docs"});
+            restore[field] = value.into();
+            serde_json::from_value::<SpawnParams>(restore).unwrap_err();
+            let mut open = json!({
+                "committee": "refund-fix", "cwd": "/tmp", "runtime": "claude"
+            });
+            open[field] = value.into();
+            let refused = serde_json::from_value::<OpenCommitteeParams>(open).unwrap_err();
+            assert!(refused.to_string().contains(field), "{refused}");
+        }
+        // What the tools do build carries no ACP permission mode either.
+        let session = SessionSelector::default();
+        let SpawnParams::Spawn(args) = serde_json::from_value(json!({
+            "action": "spawn", "committee": "senate", "cwd": "/tmp", "runtime": "claude"
+        }))
+        .unwrap() else {
+            panic!("not a spawn")
+        };
+        let Request::Spawn { model, .. } =
+            launch_request(session.clone(), *args, Locale::En).unwrap()
+        else {
+            panic!("not a spawn")
+        };
+        assert!(model.acp.is_empty());
+        let wire = serde_json::to_string(&open_committee_request(
+            session,
+            serde_json::from_value(json!({
+                "committee": "refund-fix", "cwd": "/tmp", "runtime": "codex"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+        assert!(!wire.contains("permission_mode") && !wire.contains("review_mode"));
+    }
+
     #[test]
     fn tools_are_listed_with_descriptions() {
         let server = SenateMcp::new("/nonexistent".into(), SessionSelector::default());
