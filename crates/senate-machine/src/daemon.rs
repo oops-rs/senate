@@ -718,6 +718,8 @@ pub(crate) struct Shared {
     announced_to_person: Mutex<BTreeSet<(CommitteeId, Seq)>>,
     /// Messages for a local seat the person was nudged about ([`nudge`]).
     nudged: nudge::Nudged,
+    /// When the dialogue hold kept or let go each item ([`delivery`]).
+    dialogue_holds: delivery::DialogueHolds,
     /// Commission notification signals deduplicated across cross-committee origin + destination.
     announced_commissions:
         Mutex<BTreeSet<(CommitteeId, Seq, senate_core::CommissionSignalKind, String)>>,
@@ -1468,6 +1470,7 @@ impl Shared {
             notifications: common.notifications.clone(),
             announced_to_person: Mutex::new(BTreeSet::new()),
             nudged: nudge::Nudged::default(),
+            dialogue_holds: delivery::DialogueHolds::default(),
             announced_commissions: Mutex::new(BTreeSet::new()),
             thread_roots: Mutex::new(BTreeMap::new()),
             covering: Mutex::new(routing::Covering::new()),

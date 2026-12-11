@@ -13,9 +13,10 @@
 //!   to.
 //! - **Unconsumed** ([`Nudge::Unconsumed`]): a blocking or urgent message
 //!   for a hosted session is still not in its record [`UNCONSUMED_AFTER`]
-//!   after it came in, and nobody is talking with the session (a
-//!   conversation holds such messages on purpose, see
-//!   [`super::delivery`]).
+//!   after it came in, or after a conversation's hold let it go (a
+//!   conversation holds such messages on purpose, see [`super::delivery`]:
+//!   the time it spent held is not time it went unread), and nobody is
+//!   talking with the session.
 //!
 //! Either is said once per `(committee, seq)` for the daemon's run. Never
 //! for bookkeeping (it is not queued at all), the delivery check's own
@@ -70,6 +71,16 @@ pub(super) fn worth_nudging(event: &Event, people: &People, person: &Name) -> bo
     classify(event, people) != DeliveryClass::Bookkeeping
         && !event.meta.contains_key(meta::DELIVERY_CHECK)
         && !event.from.as_senator().is_some_and(|s| s.name() == person)
+}
+
+/// How long a message has waited unread, for [`unconsumed_due`]: since it
+/// came in `enqueued_ago`, or since a conversation's hold let it go
+/// `released_ago` ([`super::delivery::DialogueHolds`]), whichever is later.
+pub(super) fn unconsumed_waited(
+    enqueued_ago: Duration,
+    released_ago: Option<Duration>,
+) -> Duration {
+    released_ago.map_or(enqueued_ago, |released| released.min(enqueued_ago))
 }
 
 /// When an unseen message for a hosted session is due an
@@ -227,6 +238,7 @@ impl Shared {
         self.notifications.as_ref()?;
         let people = self.people();
         let typed_ago = self.typed_ago(session);
+        let now = Instant::now();
         let mut due = Vec::new();
         let mut next: Option<Duration> = None;
         for row in rows {
@@ -236,9 +248,13 @@ impl Shared {
             {
                 continue;
             }
-            let waited = (chrono::Utc::now() - row.item.enqueued_at)
+            let enqueued_ago = (chrono::Utc::now() - row.item.enqueued_at)
                 .to_std()
                 .unwrap_or_default();
+            let waited = unconsumed_waited(
+                enqueued_ago,
+                self.dialogue_holds.released_ago(&row.item.key(), now),
+            );
             match unconsumed_due(classify(event, &people), waited, typed_ago) {
                 Some(Duration::ZERO) => due.push(event),
                 Some(wait) => next = Some(next.map_or(wait, |n| n.min(wait))),
@@ -418,6 +434,32 @@ mod tests {
             )]
         );
         assert!(nudged.contains(&committee(), Seq(9)));
+    }
+
+    /// Time a conversation held a message is not time it went unread: the
+    /// count starts again when the hold lets it go.
+    #[test]
+    fn unread_time_counts_from_the_dialogue_release() {
+        use DeliveryClass::*;
+        let s = Duration::from_secs;
+        // Never held: from when it came in.
+        assert_eq!(unconsumed_waited(s(73), None), s(73));
+        // The incident: in 73s ago, held 72.85s, let go just now.
+        let waited = unconsumed_waited(s(73), Some(Duration::ZERO));
+        assert_eq!(waited, Duration::ZERO);
+        assert_eq!(
+            unconsumed_due(Blocking, waited, Some(s(90))),
+            Some(UNCONSUMED_AFTER),
+            "a full window to take it after the release"
+        );
+        // Let go 31s ago and still unread: due.
+        let waited = unconsumed_waited(s(103), Some(s(31)));
+        assert_eq!(
+            unconsumed_due(Blocking, waited, Some(s(121))),
+            Some(Duration::ZERO)
+        );
+        // A release can never make it look older than it is.
+        assert_eq!(unconsumed_waited(s(5), Some(s(600))), s(5));
     }
 
     #[test]

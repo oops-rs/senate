@@ -27,7 +27,7 @@ const EVERY: Duration = Duration::from_secs(1);
 const MARKER: &str = "output";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Output {
+pub(crate) struct Output {
     /// When the TUI last wrote, [`observed_at`]'s clock.
     pub at: u64,
     #[serde(default)]
@@ -41,7 +41,7 @@ pub(super) struct Output {
 
 /// How long ago host `id`'s TUI last wrote to its terminal, to within
 /// [`EVERY`]; `None` when the host never said (an older host).
-pub(super) fn marker(paths: &Paths, id: &EventId) -> Option<Output> {
+pub(crate) fn marker(paths: &Paths, id: &EventId) -> Option<Output> {
     let data = std::fs::read(directory(paths, id).join(MARKER)).ok()?;
     serde_json::from_slice(&data).ok()
 }

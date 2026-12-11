@@ -234,13 +234,13 @@ fn age(row: &Tracked) -> Duration {
 }
 
 /// Split `rows` into those the check follows and the items held for hooks
-/// that wait on a conversation a person last typed in `typed_ago` ago,
-/// with how soon the first of those may go. Only held items wait: what a
-/// runtime already took is followed as before.
+/// that wait on the conversation `talk` shows, with how soon the first of
+/// those may go. Only held items wait: what a runtime already took is
+/// followed as before.
 fn dialogue_deferred_rows(
     rows: Vec<Tracked>,
     people: &People,
-    typed_ago: Duration,
+    talk: super::delivery::Conversation,
 ) -> (Vec<Tracked>, Option<Duration>) {
     use super::delivery::{classify, dialogue_hold};
     let mut until: Option<Duration> = None;
@@ -253,7 +253,7 @@ fn dialogue_deferred_rows(
             let waited = (chrono::Utc::now() - row.item.enqueued_at)
                 .to_std()
                 .unwrap_or_default();
-            match dialogue_hold(classify(&row.item.event, people), waited, Some(typed_ago)) {
+            match dialogue_hold(classify(&row.item.event, people), waited, Some(talk)) {
                 Some(wait) => {
                     until = Some(until.map_or(wait, |u| u.min(wait)));
                     false
@@ -546,13 +546,25 @@ impl Shared {
         session: &Session,
         rows: Vec<Tracked>,
     ) -> (Vec<Tracked>, Option<Duration>) {
-        if !rows.iter().any(|row| row.item.status == ItemStatus::Queued) {
+        let queued: Vec<ItemKey> = rows
+            .iter()
+            .filter(|row| row.item.status == ItemStatus::Queued)
+            .map(|row| row.item.key())
+            .collect();
+        if queued.is_empty() {
             return (rows, None);
         }
-        let Some(typed_ago) = self.typed_ago(session) else {
-            return (rows, None);
+        let (rest, until) = match self.conversation(session) {
+            Some(talk) => dialogue_deferred_rows(rows, &self.people(), talk),
+            None => (rows, None),
         };
-        dialogue_deferred_rows(rows, &self.people(), typed_ago)
+        // Time spent deferred is not time unread ([`super::nudge`]).
+        let now = Instant::now();
+        for key in queued {
+            let followed = rest.iter().any(|row| row.item.key() == key);
+            self.dialogue_holds.note(key, !followed, now);
+        }
+        (rest, until)
     }
 
     /// Check one session with something not known seen. Returns when to
@@ -1369,13 +1381,17 @@ mod tests {
                 super::super::delivery::DIALOGUE_HOLD_CAP,
             ),
         ];
-        let (rest, until) = dialogue_deferred_rows(rows.clone(), &people, secs(30));
+        let talk = |ago: Duration| super::super::delivery::Conversation {
+            typed_ago: ago,
+            ..Default::default()
+        };
+        let (rest, until) = dialogue_deferred_rows(rows.clone(), &people, talk(secs(5)));
         let kept: Vec<u64> = rest.iter().map(|r| r.item.event.seq.0).collect();
         assert_eq!(kept, vec![2, 3, 4]);
-        assert_eq!(until, Some(secs(60)));
+        assert_eq!(until, Some(secs(10)));
         // Quiet: nothing waits.
         let (rest, until) =
-            dialogue_deferred_rows(rows, &people, super::super::delivery::DIALOGUE_QUIET);
+            dialogue_deferred_rows(rows, &people, talk(super::super::delivery::DIALOGUE_TYPING));
         assert_eq!(rest.len(), 4);
         assert_eq!(until, None);
     }

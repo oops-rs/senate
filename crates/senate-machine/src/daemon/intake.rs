@@ -1297,7 +1297,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::super::delivery::{DIALOGUE_HOLD_CAP, DIALOGUE_QUIET};
+    use super::super::delivery::{DIALOGUE_HOLD_CAP, DIALOGUE_QUIET, DIALOGUE_TYPING};
     use super::*;
     use crate::session::CommitteeSource;
     use futures::FutureExt as _;
@@ -1698,14 +1698,43 @@ mod tests {
     }
 
     fn typed(home: &Path, host_id: &EventId, ago: Duration) -> anyhow::Result<()> {
+        talking(home, host_id, ago, false, None)
+    }
+
+    /// What a person's hosted terminal shows: they typed `ago`, left a
+    /// line unsubmitted (`draft`), and its TUI last wrote `wrote_ago`.
+    fn talking(
+        home: &Path,
+        host_id: &EventId,
+        ago: Duration,
+        draft: bool,
+        wrote_ago: Option<Duration>,
+    ) -> anyhow::Result<()> {
+        let now = crate::host_approval::observed_at();
         let activity = crate::host::ViewerActivity {
             attached: true,
-            input_at: crate::host_approval::observed_at() - ago.as_nanos() as u64,
+            input_at: now - ago.as_nanos() as u64,
             detached_at: 0,
             tty: None,
+            draft,
         };
         let dir = crate::host::directory(&Paths::new(home), host_id);
         std::fs::write(dir.join("viewer.json"), serde_json::to_vec(&activity)?)?;
+        let marker = dir.join("output");
+        match wrote_ago {
+            Some(wrote) => {
+                let output = crate::host::activity::Output {
+                    at: now - wrote.as_nanos() as u64,
+                    startup: false,
+                    viewed: 0,
+                    program: None,
+                };
+                std::fs::write(marker, serde_json::to_vec(&output)?)?;
+            }
+            None => {
+                let _ = std::fs::remove_file(marker);
+            }
+        }
         Ok(())
     }
 
@@ -1859,6 +1888,180 @@ mod tests {
             shared.store.item(&agent, &project, Seq(3))?.unwrap().status,
             ItemStatus::Pending
         );
+        Ok(())
+    }
+
+    /// A peer's question in thread 1 and a peer's note, both for `agent`.
+    fn ingest_peer_messages(
+        shared: &Shared,
+        agent: &SenatorName,
+        project: &CommitteeId,
+    ) -> anyhow::Result<()> {
+        shared
+            .store
+            .seed_cursor(agent, project, Seq::ZERO, Seq::ZERO)?;
+        let peer = Address::senator(&"bob".parse::<SenatorName>().unwrap());
+        let question = NewEvent::new(project.clone(), Kind::Question, peer.clone(), "q")
+            .to(Address::senator(agent))
+            .in_thread(Seq(1))
+            .into_event(Seq(2), chrono::Utc::now());
+        let note = NewEvent::new(project.clone(), Kind::Note, peer, "fyi")
+            .to(Address::senator(agent))
+            .into_event(Seq(3), chrono::Utc::now());
+        shared.store.ingest(agent, &question, true, None)?;
+        shared.store.ingest(agent, &note, true, None)?;
+        Ok(())
+    }
+
+    /// The incident: a person typed 17s ago into a terminal left open, the
+    /// session idle with no draft. What waits goes now, not 90s after the
+    /// keystroke.
+    #[tokio::test]
+    async fn an_open_idle_terminal_with_no_draft_holds_nothing_past_the_typing_debounce()
+    -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, pushes) = pushing_fixture(home.path());
+        let agent: SenatorName = "worker".parse().unwrap();
+        let project: CommitteeId = "project".parse().unwrap();
+        let (_, host, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        talking(
+            home.path(),
+            &host,
+            Duration::from_secs(17),
+            false,
+            Some(Duration::from_secs(16)),
+        )?;
+        ingest_peer_messages(&shared, &agent, &project)?;
+        shared.delivery_pass().await?;
+        assert_eq!(seqs(&pushes), vec![vec![2, 3]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_draft_or_the_persons_running_turn_holds_what_can_wait() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, pushes) = pushing_fixture(home.path());
+        let agent: SenatorName = "worker".parse().unwrap();
+        let project: CommitteeId = "project".parse().unwrap();
+        let (_, host, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        ingest_peer_messages(&shared, &agent, &project)?;
+        let past_debounce = DIALOGUE_TYPING + Duration::from_secs(5);
+        let pending = |seq: u64| -> anyhow::Result<bool> {
+            Ok(shared
+                .store
+                .item(&agent, &project, Seq(seq))?
+                .unwrap()
+                .status
+                == ItemStatus::Pending)
+        };
+
+        // A line left unsubmitted, past the typing debounce: held.
+        talking(home.path(), &host, past_debounce, true, None)?;
+        shared.delivery_pass().await?;
+        assert!(seqs(&pushes).is_empty(), "held for the draft");
+        assert!(pending(2)? && pending(3)?);
+
+        // Submitted: the turn it started is running. Still held.
+        talking(
+            home.path(),
+            &host,
+            past_debounce,
+            false,
+            Some(Duration::ZERO),
+        )?;
+        shared.delivery_pass().await?;
+        assert!(seqs(&pushes).is_empty(), "held for the running turn");
+
+        // The turn is over, no draft: both go as one push.
+        talking(
+            home.path(),
+            &host,
+            past_debounce,
+            false,
+            Some(Duration::from_secs(10)),
+        )?;
+        shared.delivery_pass().await?;
+        assert_eq!(seqs(&pushes), vec![vec![2, 3]]);
+        Ok(())
+    }
+
+    /// A message the dialogue hold kept back is not reported unread the
+    /// moment it is let go: its unread time counts from the release. One
+    /// truly left unread past the threshold still is.
+    #[tokio::test]
+    async fn a_message_the_hold_let_go_is_not_reported_unread_at_once() -> anyhow::Result<()> {
+        use super::super::nudge::UNCONSUMED_AFTER;
+        use crate::notify::{Notifications, Recording};
+        let home = tempfile::tempdir()?;
+        let (mut shared, pushes) = pushing_fixture(home.path());
+        let rec = Recording::new();
+        Arc::get_mut(&mut shared).unwrap().notifications = Some(Notifications::spawn(
+            rec.clone(),
+            Duration::from_millis(20),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            senate_core::Locale::En,
+        ));
+        let agent: SenatorName = "worker".parse().unwrap();
+        let project: CommitteeId = "project".parse().unwrap();
+        let (session, host, _owner) = hosted_session(home.path(), &shared, &agent, &project)?;
+        ingest_peer_messages(&shared, &agent, &project)?;
+
+        // Held while the person types, then let go.
+        typed(home.path(), &host, Duration::from_secs(1))?;
+        shared.delivery_pass().await?;
+        assert!(seqs(&pushes).is_empty());
+        typed(home.path(), &host, DIALOGUE_QUIET + Duration::from_secs(1))?;
+        shared.delivery_pass().await?;
+        assert_eq!(seqs(&pushes), vec![vec![2, 3]]);
+
+        // As in the incident: it came in 73s ago, past the threshold, and
+        // nobody has typed for longer than the quiet window.
+        let row = |seq: u64| -> anyhow::Result<crate::state::Tracked> {
+            let mut item = shared.store.item(&agent, &project, Seq(seq))?.unwrap();
+            item.enqueued_at -= chrono::Duration::seconds(73);
+            Ok(crate::state::Tracked {
+                item,
+                via: Some("inbox".into()),
+                injected_at: Some(chrono::Utc::now()),
+                seen_at: None,
+                acted_at: None,
+                stuck_at: None,
+            })
+        };
+        let released = row(2)?;
+        let before = Instant::now();
+        let next = shared.nudge_unconsumed(&session, &[&released]);
+        let next = next.expect("looked at again once the threshold passes");
+        assert!(
+            next >= before + UNCONSUMED_AFTER - Duration::from_secs(2),
+            "a full window after the release: {:?}",
+            next - before
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            rec.posted().is_empty(),
+            "no nudge on release: {:?}",
+            rec.posted()
+        );
+
+        // Never held, 73s unread: the person is told.
+        let mut never_held = row(2)?;
+        never_held.item.event.seq = Seq(9);
+        shared.nudge_unconsumed(&session, &[&never_held]);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(rec.posted().len(), 1, "{:?}", rec.posted());
+
+        // Let go long enough ago and still unread: told as well.
+        shared.dialogue_holds.released_at(
+            released.item.key(),
+            Instant::now()
+                .checked_sub(UNCONSUMED_AFTER + Duration::from_secs(1))
+                .unwrap(),
+        );
+        shared.nudge_unconsumed(&session, &[&released]);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(rec.posted().len(), 2, "{:?}", rec.posted());
+        assert!(rec.posted().iter().all(|(_, line)| line.starts_with('⏳')));
         Ok(())
     }
 

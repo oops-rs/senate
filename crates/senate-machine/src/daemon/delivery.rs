@@ -12,12 +12,16 @@
 //!   refusal, a message reported not getting through.
 //! - **Blocking** (a peer's question or request) and **Informational**
 //!   (answers, notes, progress) wait while a person is talking with the
-//!   session: someone typed into its hosted terminal within
-//!   [`DIALOGUE_QUIET`]. They are released together, as one push, once the
-//!   terminal goes quiet, and never later than [`DIALOGUE_HOLD_CAP`] after
-//!   they came in, so a worker waiting on an answer never starves. An urgent
-//!   message takes what is held before it in its own thread along, so a
-//!   thread is never read out of order.
+//!   session ([`Conversation`]): they typed into its hosted terminal within
+//!   [`DIALOGUE_TYPING`], a line they typed stands unsubmitted at the
+//!   viewer they sit at, or the turn they sent is still running (within
+//!   [`DIALOGUE_QUIET`] of their last keystroke). An open terminal with an
+//!   idle session and no draft holds nothing past [`DIALOGUE_TYPING`]. What
+//!   waits is released together, as one push, once the conversation ends,
+//!   and never later than [`DIALOGUE_HOLD_CAP`] after it came in, so a
+//!   worker waiting on an answer never starves. An urgent message takes
+//!   what is held before it in its own thread along, so a thread is never
+//!   read out of order.
 //! - **Bookkeeping** (the desk's receipt that a forward was delivered, a
 //!   routine progress tick) changes nobody's next action: it is not queued
 //!   at all. The committee log and `catch_up` still have it.
@@ -26,17 +30,122 @@
 //! inbox push, a Codex steer and the prompt hooks of Claude Code and agy all
 //! keep it alike. A held item stays pending: it is in no session's hands, so
 //! it is never marked seen, and the delivery check does not wake or report
-//! a session for it.
+//! a session for it. When the hold lets it go is remembered
+//! ([`DialogueHolds`]), so the person's nudge that a message waits unread
+//! ([`super::nudge`]) counts from then, not from when the hold began.
 
 use super::*;
 use crate::format::SECRETARY_DELIVERY;
+use crate::host::evidence::Program;
 use crate::host_approval::observed_at;
 
-/// A person who typed into a session's terminal this recently is talking
-/// with it: what can wait, waits.
+/// Keys typed this recently: the person is mid-sentence, or has just sent
+/// a turn. What can wait, waits, whatever else the session shows.
+pub(super) const DIALOGUE_TYPING: Duration = Duration::from_secs(15);
+/// A turn still running this long after the person last typed is theirs:
+/// what can wait, waits for it to end. Also how long a person who typed
+/// counts as at the terminal for [`super::nudge`].
 pub(super) const DIALOGUE_QUIET: Duration = Duration::from_secs(90);
+/// How soon a hold kept by a draft or a running turn is looked at again:
+/// either can end with no keystroke (a turn finishing, a line cleared).
+pub(super) const DIALOGUE_RECHECK: Duration = Duration::from_secs(5);
+/// A TUI that wrote to its terminal this recently is running a turn, when
+/// its program does not say ([`crate::host::activity`]).
+const TURN_OUTPUT: Duration = Duration::from_secs(3);
 /// The longest a message waits on a conversation, from when it came in.
 pub(super) const DIALOGUE_HOLD_CAP: Duration = Duration::from_secs(10 * 60);
+
+/// What a session's hosted terminal shows of a person talking with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Conversation {
+    /// Since a person last typed into it.
+    pub(super) typed_ago: Duration,
+    /// A line typed and not submitted, at a viewer someone sits at.
+    pub(super) draft: bool,
+    /// Its TUI is running a turn.
+    pub(super) turn: bool,
+}
+
+impl Conversation {
+    /// How much longer it holds what can wait; `None`: it does not.
+    pub(super) fn holds_for(self) -> Option<Duration> {
+        let left = |window: Duration| window.checked_sub(self.typed_ago).filter(|d| !d.is_zero());
+        let typing = left(DIALOGUE_TYPING);
+        // A draft or a turn can end with no keystroke: looked at again soon.
+        let engaged = if self.draft {
+            Some(DIALOGUE_RECHECK)
+        } else if self.turn {
+            left(DIALOGUE_QUIET).map(|d| d.min(DIALOGUE_RECHECK))
+        } else {
+            None
+        };
+        match (typing, engaged) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Whether a TUI whose output marker says `marker` runs a turn at `now`
+/// ([`observed_at`]'s clock): what its program says, else whether it wrote
+/// within [`TURN_OUTPUT`].
+fn turn_running(marker: &crate::host::activity::Output, now: u64) -> bool {
+    match marker.program.map(|report| report.state) {
+        Some(Program::Working) => true,
+        Some(Program::Idle | Program::Done | Program::Error | Program::Blocked) => false,
+        None => {
+            !marker.startup
+                && marker.at > 0
+                && Duration::from_nanos(now.saturating_sub(marker.at)) < TURN_OUTPUT
+        }
+    }
+}
+
+/// The items the dialogue hold kept back: when each was last kept, or when
+/// it was let go. Only in memory, for this run.
+#[derive(Default)]
+pub(super) struct DialogueHolds(Mutex<HashMap<ItemKey, HoldMark>>);
+
+#[derive(Debug, Clone, Copy)]
+enum HoldMark {
+    Held(Instant),
+    Released(Instant),
+}
+
+impl DialogueHolds {
+    pub(super) fn note(&self, key: ItemKey, held: bool, now: Instant) {
+        let mut marks = lock(&self.0);
+        // A mark outlives its use: a hold ends by the cap, and a release
+        // older than that no longer changes any count.
+        marks.retain(|_, mark| match *mark {
+            HoldMark::Held(at) | HoldMark::Released(at) => {
+                now.saturating_duration_since(at) <= DIALOGUE_HOLD_CAP
+            }
+        });
+        if held {
+            marks.insert(key, HoldMark::Held(now));
+        } else if let Some(mark) = marks.get_mut(&key)
+            && matches!(mark, HoldMark::Held(_))
+        {
+            *mark = HoldMark::Released(now);
+        }
+    }
+
+    /// How long ago the hold let `key` go: when it was let go, or else when
+    /// it was last seen held (so a release noted nowhere never silences
+    /// the nudge); `None` when it was never held, or long enough ago not to
+    /// matter.
+    pub(super) fn released_ago(&self, key: &ItemKey, now: Instant) -> Option<Duration> {
+        lock(&self.0).get(key).map(|mark| match *mark {
+            HoldMark::Held(at) | HoldMark::Released(at) => now.saturating_duration_since(at),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn released_at(&self, key: ItemKey, at: Instant) {
+        lock(&self.0).insert(key, HoldMark::Released(at));
+    }
+}
 
 /// How soon a message must reach its agent (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,19 +236,17 @@ pub(super) fn classify(event: &Event, people: &People) -> DeliveryClass {
 }
 
 /// How much longer a message of `class` that came in `waited` ago waits,
-/// for a session a person last typed into `typed_ago` ago; `None`: it goes
-/// now.
+/// for a session showing `talk` of a person talking with it (`None`: no
+/// one typed there); `None`: it goes now.
 pub(super) fn dialogue_hold(
     class: DeliveryClass,
     waited: Duration,
-    typed_ago: Option<Duration>,
+    talk: Option<Conversation>,
 ) -> Option<Duration> {
     if !class.waits_on_dialogue() {
         return None;
     }
-    let quiet_in = DIALOGUE_QUIET
-        .checked_sub(typed_ago?)
-        .filter(|d| !d.is_zero())?;
+    let quiet_in = talk?.holds_for()?;
     let cap_in = DIALOGUE_HOLD_CAP
         .checked_sub(waited)
         .filter(|d| !d.is_zero())?;
@@ -171,10 +278,42 @@ impl Shared {
         (input_at > 0 && input_at <= now).then(|| Duration::from_nanos(now - input_at))
     }
 
+    /// What `session`'s hosted terminal shows of a person talking with it;
+    /// `None` when it has no host or nobody typed there in this boot.
+    pub(super) fn conversation(&self, session: &Session) -> Option<Conversation> {
+        let paths = Paths::new(&self.home);
+        let host = self.store.session_host(&session.session_id).ok()??;
+        let viewer = crate::host::viewer_activity(&paths, &host)?;
+        let now = observed_at();
+        let input_at = viewer.input_at;
+        if input_at == 0 || input_at > now {
+            return None;
+        }
+        Some(Conversation {
+            typed_ago: Duration::from_nanos(now - input_at),
+            // A draft at a terminal nobody sits at holds nothing.
+            draft: viewer.draft && viewer.attended(now),
+            turn: crate::host::activity::marker(&paths, &host)
+                .is_some_and(|marker| turn_running(&marker, now)),
+        })
+    }
+
     /// How much longer `item` waits on a conversation with `session`, its
     /// recipient; `None`: it goes now. An urgent item behind it in its
-    /// thread takes it along, so the thread stays in order.
+    /// thread takes it along, so the thread stays in order. When the hold
+    /// keeps it or lets it go is noted ([`DialogueHolds`]).
     pub(super) fn held_for_dialogue(
+        &self,
+        item: &QueueItem,
+        session: &Session,
+    ) -> Result<Option<Duration>, StoreError> {
+        let held = self.dialogue_wait(item, session)?;
+        self.dialogue_holds
+            .note(item.key(), held.is_some(), Instant::now());
+        Ok(held)
+    }
+
+    fn dialogue_wait(
         &self,
         item: &QueueItem,
         session: &Session,
@@ -184,7 +323,7 @@ impl Shared {
         if !class.waits_on_dialogue() {
             return Ok(None);
         }
-        let Some(wait) = dialogue_hold(class, waited(item), self.typed_ago(session)) else {
+        let Some(wait) = dialogue_hold(class, waited(item), self.conversation(session)) else {
             return Ok(None);
         };
         let root = item.event.thread.unwrap_or(item.event.seq);
@@ -1149,33 +1288,186 @@ mod class_tests {
     #[test]
     fn a_conversation_holds_until_quiet_or_the_cap() {
         let secs = Duration::from_secs;
-        // Typed 30s ago: held 60s more, till the conversation is quiet.
+        let typed = |ago: u64| Conversation {
+            typed_ago: secs(ago),
+            ..Conversation::default()
+        };
+        // Typed 5s ago: held 10s more, till the typing debounce ends.
         assert_eq!(
-            dialogue_hold(Blocking, secs(5), Some(secs(30))),
-            Some(secs(60))
+            dialogue_hold(Blocking, secs(5), Some(typed(5))),
+            Some(secs(10))
         );
         assert_eq!(
-            dialogue_hold(Informational, secs(5), Some(secs(30))),
-            Some(secs(60))
+            dialogue_hold(Informational, secs(5), Some(typed(5))),
+            Some(secs(10))
         );
         // Near the cap, the cap wins.
         assert_eq!(
-            dialogue_hold(Blocking, DIALOGUE_HOLD_CAP - secs(10), Some(secs(1))),
-            Some(secs(10))
+            dialogue_hold(Blocking, DIALOGUE_HOLD_CAP - secs(3), Some(typed(1))),
+            Some(secs(3))
         );
         // Past the cap, or quiet, or nobody typing: it goes now.
         assert_eq!(
-            dialogue_hold(Blocking, DIALOGUE_HOLD_CAP, Some(secs(1))),
+            dialogue_hold(Blocking, DIALOGUE_HOLD_CAP, Some(typed(1))),
             None
         );
         assert_eq!(
-            dialogue_hold(Informational, secs(5), Some(DIALOGUE_QUIET)),
+            dialogue_hold(
+                Informational,
+                secs(5),
+                Some(typed(DIALOGUE_QUIET.as_secs()))
+            ),
             None
         );
         assert_eq!(dialogue_hold(Informational, secs(5), None), None);
         // Urgent and bookkeeping never wait on a conversation.
-        assert_eq!(dialogue_hold(Urgent, secs(0), Some(secs(0))), None);
-        assert_eq!(dialogue_hold(Bookkeeping, secs(0), Some(secs(0))), None);
+        assert_eq!(dialogue_hold(Urgent, secs(0), Some(typed(0))), None);
+        assert_eq!(dialogue_hold(Bookkeeping, secs(0), Some(typed(0))), None);
+    }
+
+    /// An open terminal is not a conversation: an idle session with no
+    /// draft lets what waits go once the typing debounce is over, not 90s
+    /// after the last keystroke.
+    #[test]
+    fn an_idle_session_with_no_draft_releases_after_the_typing_debounce() {
+        let secs = Duration::from_secs;
+        let idle = |ago: Duration| Conversation {
+            typed_ago: ago,
+            ..Conversation::default()
+        };
+        // The incident: typed 17s ago, idle, no draft. It goes now.
+        assert_eq!(dialogue_hold(Blocking, secs(0), Some(idle(secs(17)))), None);
+        assert_eq!(
+            dialogue_hold(Informational, secs(0), Some(idle(DIALOGUE_TYPING))),
+            None
+        );
+        // Within the debounce it still waits, only for what is left of it.
+        assert_eq!(
+            dialogue_hold(Blocking, secs(0), Some(idle(DIALOGUE_TYPING - secs(1)))),
+            Some(secs(1))
+        );
+        // Never as long as the old 90s quiet window.
+        assert!(dialogue_hold(Blocking, secs(0), Some(idle(secs(0)))).unwrap() <= DIALOGUE_TYPING);
+    }
+
+    #[test]
+    fn a_draft_or_the_persons_running_turn_keeps_the_hold() {
+        let secs = Duration::from_secs;
+        let talk = |ago: u64, draft: bool, turn: bool| Conversation {
+            typed_ago: secs(ago),
+            draft,
+            turn,
+        };
+        // A line left unsubmitted: held, looked at again soon, past the
+        // debounce and past the old quiet window alike.
+        for ago in [20, 60, 120] {
+            assert_eq!(
+                dialogue_hold(Blocking, secs(0), Some(talk(ago, true, false))),
+                Some(DIALOGUE_RECHECK),
+                "draft, typed {ago}s ago"
+            );
+        }
+        // Typing and a draft: the longer of the two.
+        assert_eq!(
+            dialogue_hold(Blocking, secs(0), Some(talk(2, true, false))),
+            Some(secs(13))
+        );
+        // The turn the person sent is running: held, looked at again soon.
+        assert_eq!(
+            dialogue_hold(Informational, secs(0), Some(talk(30, false, true))),
+            Some(DIALOGUE_RECHECK)
+        );
+        // Its last moments: only what is left of the quiet window.
+        assert_eq!(
+            dialogue_hold(Informational, secs(0), Some(talk(88, false, true))),
+            Some(secs(2))
+        );
+        // A turn long after the last keystroke is not the person's.
+        assert_eq!(
+            dialogue_hold(Blocking, secs(0), Some(talk(91, false, true))),
+            None
+        );
+        // The draft cleared, the turn over: it goes.
+        assert_eq!(
+            dialogue_hold(Blocking, secs(0), Some(talk(20, false, false))),
+            None
+        );
+        // The cap still bounds a draft, and urgent never waits on one.
+        assert_eq!(
+            dialogue_hold(
+                Blocking,
+                DIALOGUE_HOLD_CAP - secs(1),
+                Some(talk(60, true, true))
+            ),
+            Some(secs(1))
+        );
+        assert_eq!(
+            dialogue_hold(Blocking, DIALOGUE_HOLD_CAP, Some(talk(60, true, true))),
+            None
+        );
+        assert_eq!(
+            dialogue_hold(Urgent, secs(0), Some(talk(0, true, true))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_turn_is_what_the_program_says_or_else_recent_output() {
+        use crate::host::activity::Output;
+        use crate::host::evidence::ProgramReport;
+        let now = 1_000 * 1_000_000_000;
+        let ago = |secs: u64| now - secs * 1_000_000_000;
+        let output = |at: u64, program: Option<Program>| Output {
+            at,
+            startup: false,
+            viewed: 0,
+            program: program.map(|state| ProgramReport { state, at }),
+        };
+        assert!(turn_running(&output(ago(60), Some(Program::Working)), now));
+        for state in [
+            Program::Idle,
+            Program::Done,
+            Program::Error,
+            Program::Blocked,
+        ] {
+            assert!(
+                !turn_running(&output(ago(0), Some(state)), now),
+                "{state:?}"
+            );
+        }
+        assert!(turn_running(&output(ago(1), None), now));
+        assert!(!turn_running(&output(ago(10), None), now));
+        let started = Output {
+            startup: true,
+            ..output(ago(0), None)
+        };
+        assert!(!turn_running(&started, now), "no output since it started");
+    }
+
+    #[test]
+    fn the_hold_remembers_when_it_let_an_item_go() {
+        let key: ItemKey = ("worker".parse().unwrap(), committee(), Seq(7));
+        let other: ItemKey = ("worker".parse().unwrap(), committee(), Seq(8));
+        let holds = DialogueHolds::default();
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        // Never held: nothing to say.
+        holds.note(other.clone(), false, t0);
+        assert_eq!(holds.released_ago(&other, t0 + secs(5)), None);
+        // Held: counts from when it was last seen held.
+        holds.note(key.clone(), true, t0);
+        holds.note(key.clone(), true, t0 + secs(70));
+        assert_eq!(holds.released_ago(&key, t0 + secs(72)), Some(secs(2)));
+        // Let go at 73s: counts from then, and later routes do not move it.
+        holds.note(key.clone(), false, t0 + secs(73));
+        holds.note(key.clone(), false, t0 + secs(80));
+        assert_eq!(holds.released_ago(&key, t0 + secs(83)), Some(secs(10)));
+        // Past the cap the mark is gone: it no longer changes any count.
+        holds.note(other, false, t0 + secs(73) + DIALOGUE_HOLD_CAP + secs(1));
+        assert_eq!(
+            holds.released_ago(&key, t0 + secs(73) + DIALOGUE_HOLD_CAP + secs(1)),
+            None
+        );
     }
 }
 
