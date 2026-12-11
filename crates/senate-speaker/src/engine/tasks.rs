@@ -282,7 +282,9 @@ impl Engine {
     /// A `status` in a task thread. One that hands the thread to a person
     /// (`escalated_to`, no takeover) mentions them in the thread: the
     /// Speaker's own is "needs a person", an agent's is `escalate`, which
-    /// also tells the asker. At output level "everything" any other status
+    /// also tells the asker; a child Senate's office, in a thread put to
+    /// it, passes up an escalation made there, and the person is asked as
+    /// for an agent's. At output level "everything" any other status
     /// is posted in the Agent group's thread. The card is updated by
     /// [`after`](Engine::after).
     pub(super) async fn on_status(&mut self, event: &Event) -> Result<(), Stall> {
@@ -304,9 +306,11 @@ impl Engine {
         let Some(state) = self.committees.get(&event.committee) else {
             return Ok(());
         };
-        if state.board.get(root).is_none() {
+        let Some(thread) = state.board.get(root) else {
             return Ok(());
-        }
+        };
+        // A child Senate's office reports only on what was put to it.
+        let from_child = event.from.as_child().is_some() && thread.to.contains(&event.from);
         let level = state.output_level();
         let agents = state.agents_group().map(|g| g.group.group_id.clone());
         if let (Some(person), None) = (&status.escalated_to, &status.takeover) {
@@ -318,8 +322,11 @@ impl Engine {
                 let text = render::escalated(l, &event.from, status.reason.as_deref());
                 self.post_mention(event, root, person, &text).await?;
                 self.ack_escalation(event, root, person).await?;
+            } else if from_child {
+                let text = render::escalated(l, &event.from, status.reason.as_deref());
+                self.post_child_mention(event, root, person, &text).await?;
             }
-            if (event.from == Address::Speaker || from_agent)
+            if (event.from == Address::Speaker || from_agent || from_child)
                 && status.state == StatusState::Suspended
             {
                 // Parked on this one person: also theirs to approve
@@ -379,6 +386,37 @@ impl Engine {
             in_thread: true,
         };
         self.post_mention_as(event, to, group, person, text).await
+    }
+
+    /// The mention for an escalation a child Senate passed up: in the group
+    /// the thread was relayed from, when it was (the person's reply there
+    /// is read as their answer to the child), else where any thread's goes.
+    async fn post_child_mention(
+        &self,
+        event: &Event,
+        root: Seq,
+        person: &Name,
+        text: &str,
+    ) -> Result<(), Stall> {
+        let platform = self.surface.platform().to_owned();
+        if let Some(relay) = self.hub.get(&event.committee, root).await?
+            && relayed_from(&relay).is_some()
+            && let Some(source) = relay.source.filter(|s| s.platform == platform)
+            && let Some(copy) = self
+                .plain_copies(&event.committee, root)
+                .await?
+                .into_iter()
+                .find(|copy| copy.target == source.group_id)
+        {
+            let to = PostTarget::Reply {
+                message_ref: copy.message_ref,
+                in_thread: true,
+            };
+            return self
+                .post_mention_as(event, to, source.group_id, person, text)
+                .await;
+        }
+        self.post_mention(event, root, person, text).await
     }
 
     /// Post `text` to `to` with a native mention of `person` (`@<handle>`
@@ -724,9 +762,75 @@ impl Engine {
         .with_meta(meta::STATUS, status.value());
         (task, processing)
     }
+
+    /// What a person's approval of a task thread put to a child Senate
+    /// appends: their go-ahead to the child's office, in the thread and as
+    /// themselves (it is their own word, which ends the escalation here;
+    /// the child's uplink brings it down to the seat that waits on it), and
+    /// the thread `processing` again. The ids are the escalation's
+    /// (`action`, [`child_approve_id`]): a child parks one thread on a
+    /// person as often as it has something to ask, each approval is
+    /// stored once, and none stands for the next.
+    pub(super) fn child_approval_events(
+        &self,
+        root: &Event,
+        by: &Address,
+        child: &Address,
+        action: &str,
+    ) -> (NewEvent, NewEvent) {
+        let l = self.locale(&root.committee);
+        let approval = NewEvent::new(
+            root.committee.clone(),
+            Kind::Note,
+            by.clone(),
+            render::child_approved(l),
+        )
+        .with_id(child_approve_id(&root.committee, root.seq, action))
+        .to(child.clone())
+        .in_thread(root.seq);
+        let reason = render::child_approved_reason(l, by, child);
+        let mut status = StatusPayload::new(StatusState::Processing);
+        status.reason = Some(reason.clone());
+        let processing = NewEvent::new(
+            root.committee.clone(),
+            Kind::Status,
+            Address::Speaker,
+            reason,
+        )
+        .with_id(derived_event_id(&[
+            "approve-status",
+            root.committee.as_str(),
+            &root.seq.to_string(),
+            action,
+        ]))
+        .in_thread(root.seq)
+        .with_meta(meta::STATUS, status.value());
+        (approval, processing)
+    }
+}
+
+/// The child Senate's office the task thread `root` was put to, when it was
+/// put to one and to nobody else: a person's approval of it goes back to
+/// that office, not to an agent here.
+pub(super) fn child_desk(root: &Event) -> Option<&Address> {
+    match root.to.as_slice() {
+        [to] if to.as_child().is_some() => Some(to),
+        _ => None,
+    }
 }
 
 /// The id of a person's approval of task thread `root`: one per thread.
 pub(super) fn approve_id(committee: &CommitteeId, root: Seq) -> senate_core::EventId {
     derived_event_id(&["approve", committee.as_str(), &root.to_string()])
+}
+
+/// The id of a person's approval of one escalation (`action`, as a direct
+/// approval's binding names it) in task thread `root`, which was put to a
+/// child Senate's office: one per escalation.
+pub(super) fn child_approve_id(
+    committee: &CommitteeId,
+    root: Seq,
+    action: &str,
+) -> senate_core::EventId {
+    derived_event_id(&["approve", committee.as_str(), &root.to_string(), action])
 }

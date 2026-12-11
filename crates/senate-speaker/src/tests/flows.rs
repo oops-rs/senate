@@ -2471,6 +2471,356 @@ async fn child_escalation_and_verified_reply_share_the_original_chat_thread() {
     }
 }
 
+/// A rig whose surface posts privately, over a hub with carol's child
+/// Senate online, and the relay pm had the Speaker put to it.
+async fn child_thread_with_direct() -> (Rig, Event, Address) {
+    let surface = FakeSurface::new();
+    surface.set_direct(true);
+    let rig = Rig::start_config(
+        hub_with_child_seen(Some(0)).await,
+        surface,
+        ScriptedBrain::new(),
+        super::rig::config(),
+    )
+    .await;
+    let root = relayed_to_north(&rig, "/tell carol check the docs?", "m_root").await;
+    (rig, root, desk_of("north-desk"))
+}
+
+/// The child's office parks the thread on `person`: its escalation passed up.
+fn child_parks(child: &Address, root: Seq, person: &str, reason: &str) -> NewEvent {
+    let mut status = senate_core::StatusPayload::new(senate_core::StatusState::Suspended);
+    status.escalated_to = Some(name(person));
+    status.reason = Some(reason.into());
+    NewEvent::new(refund(), Kind::Status, child.clone(), reason)
+        .in_thread(root)
+        .with_meta(meta::STATUS, status.value())
+}
+
+/// The thread `root` as the task fold sees it.
+fn folded(rig: &Rig, root: Seq) -> senate_core::ThreadSummary {
+    let mut board = senate_core::TaskBoard::new(roster_with_carol().people());
+    for event in rig.hub.events(&refund()) {
+        board.observe(&event);
+    }
+    board.get(root).expect("a task thread").clone()
+}
+
+fn direct_bindings(rig: &Rig) -> Vec<serde_json::Value> {
+    rig.hub
+        .registry_entries(crate::engine::DIRECT_REGISTRY_PREFIX)
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect()
+}
+
+/// A child Senate's escalation, passed up as a status in the thread put to
+/// it, is handled like an agent's: the person is mentioned in the group
+/// the thread was relayed from and offered the approval privately. Their
+/// yes is their go-ahead to the child in the thread, stored once, and no
+/// agent of theirs here is handed anything.
+#[tokio::test]
+async fn a_child_senates_escalation_is_offered_privately_and_a_yes_goes_back_to_it() {
+    let (rig, root, child) = child_thread_with_direct().await;
+    // A hosted session's permission prompt in the child is only a note
+    // here: it asks nobody.
+    rig.append(
+        NewEvent::new(
+            refund(),
+            Kind::Note,
+            child.clone(),
+            "Waiting for approval: cargo test",
+        )
+        .in_thread(root.seq)
+        .with_meta(meta::APPROVAL_WAIT, json!(true)),
+    )
+    .await;
+    rig.settle().await;
+    assert!(rig.surface.directs().is_empty());
+    assert!(direct_bindings(&rig).is_empty());
+    // Nor does a status from an office the thread was not put to.
+    rig.append(child_parks(
+        &desk_of("south-desk"),
+        root.seq,
+        "pm",
+        "not mine",
+    ))
+    .await;
+    rig.settle().await;
+    assert!(rig.surface.directs().is_empty());
+    assert!(!rig.surface.texts().iter().any(|t| t.contains("not mine")));
+
+    let parked = rig
+        .append(child_parks(&child, root.seq, "pm", "Which branch?"))
+        .await;
+    rig.settle().await;
+    // Mentioned where the thread was relayed from.
+    let mentions: Vec<_> = rig
+        .surface
+        .posts()
+        .into_iter()
+        .filter(|p| p.markdown.contains("Which branch?"))
+        .collect();
+    assert_eq!(mentions.len(), 1, "{mentions:#?}");
+    assert_eq!(mentions[0].target, reply_to("m_root"));
+    // (This surface has no native mentions: the person is written out.)
+    assert!(
+        mentions[0].markdown.starts_with("@pm "),
+        "{}",
+        mentions[0].markdown
+    );
+    assert!(
+        mentions[0]
+            .markdown
+            .contains("[north-desk::refund-v2::speaker]"),
+        "{}",
+        mentions[0].markdown
+    );
+    // And asked privately: a yes approves, nothing is handed to an agent.
+    let dms = rig.surface.directs();
+    assert_eq!(dms.len(), 1, "{dms:#?}");
+    assert_eq!(dms[0].user, "u_pm");
+    assert!(
+        dms[0].markdown.contains("Which branch?"),
+        "{}",
+        dms[0].markdown
+    );
+    assert!(dms[0].markdown.contains("批准"), "{}", dms[0].markdown);
+    assert!(
+        !dms[0].markdown.contains("交给你的 agent"),
+        "{}",
+        dms[0].markdown
+    );
+    let bindings = direct_bindings(&rig);
+    assert_eq!(bindings.len(), 1, "{bindings:#?}");
+    assert_eq!(bindings[0]["state"], "open");
+    assert_eq!(bindings[0]["action_kind"], "task_approve");
+    assert_eq!(bindings[0]["expected_principal"], "pm");
+    assert_eq!(bindings[0]["thread"], json!(root.seq.0));
+    assert_eq!(
+        bindings[0]["action_id"],
+        json!(format!("escalation:{}", parked.seq))
+    );
+    let thread = folded(&rig, root.seq);
+    assert_eq!(thread.state, senate_core::StatusState::Suspended);
+    assert_eq!(thread.escalated_now(), Some(&name("pm")));
+
+    // Somebody else's yes is nobody's approval.
+    rig.reply_direct("bob", &dms[0].message_ref, "好", "dm_b1")
+        .await;
+    assert_eq!(direct_bindings(&rig)[0]["state"], "open");
+
+    rig.reply_direct("pm", &dms[0].message_ref, "好", "dm_p1")
+        .await;
+    let events = rig.hub.events(&refund());
+    let approvals: Vec<_> = events
+        .iter()
+        .filter(|e| e.thread == Some(root.seq) && e.from == user("pm") && e.kind != Kind::Chat)
+        .collect();
+    assert_eq!(approvals.len(), 1, "{events:#?}");
+    let approval = approvals[0];
+    assert_eq!(approval.kind, Kind::Note);
+    assert_eq!(approval.to, vec![child.clone()]);
+    assert_eq!(approval.body, "已批准，请继续。");
+    assert!(approval.source.is_none() && approval.on_behalf_of.is_none());
+    // No agent here was looked up or handed the thread.
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.thread == Some(root.seq) && e.to.contains(&agent("pm"))),
+        "{events:#?}"
+    );
+    let thread = folded(&rig, root.seq);
+    assert_eq!(thread.state, senate_core::StatusState::Processing);
+    assert_eq!(thread.escalated_now(), None);
+    assert_eq!(direct_bindings(&rig)[0]["state"], "committed");
+    let dms = rig.surface.directs();
+    assert_eq!(
+        dms.last().unwrap().markdown,
+        "已批准，已告知 [north-desk::refund-v2::speaker]。"
+    );
+
+    // A second yes finds it handled: the approval is stored once.
+    rig.reply_direct("pm", &dms[0].message_ref, "好", "dm_p2")
+        .await;
+    let again = rig.hub.events(&refund());
+    assert_eq!(
+        again
+            .iter()
+            .filter(|e| e.thread == Some(root.seq) && e.from == user("pm") && e.kind == Kind::Note)
+            .count(),
+        1
+    );
+    assert_eq!(
+        folded(&rig, root.seq).state,
+        senate_core::StatusState::Processing
+    );
+
+    // The child parks the same thread on them again, for something else:
+    // asked again, and this yes is its own approval (an agent here is
+    // handed a thread once; a child asks as often as it has to).
+    let again = rig
+        .append(child_parks(&child, root.seq, "pm", "And the tag?"))
+        .await;
+    rig.settle().await;
+    let second = rig
+        .surface
+        .directs()
+        .into_iter()
+        .find(|dm| dm.markdown.contains("And the tag?"))
+        .expect("asked privately again");
+    assert_eq!(folded(&rig, root.seq).escalated_now(), Some(&name("pm")));
+    rig.reply_direct("pm", &second.message_ref, "好", "dm_p3")
+        .await;
+    let events = rig.hub.events(&refund());
+    let approvals: Vec<_> = events
+        .iter()
+        .filter(|e| e.thread == Some(root.seq) && e.from == user("pm") && e.kind == Kind::Note)
+        .collect();
+    assert_eq!(approvals.len(), 2, "{events:#?}");
+    assert!(approvals[1].seq > again.seq);
+    assert_eq!(approvals[1].to, vec![child.clone()]);
+    assert_ne!(approvals[0].id, approvals[1].id);
+    let thread = folded(&rig, root.seq);
+    assert_eq!(thread.state, senate_core::StatusState::Processing);
+    assert_eq!(thread.escalated_now(), None);
+    let bindings = direct_bindings(&rig);
+    assert_eq!(bindings.len(), 2, "{bindings:#?}");
+    assert!(bindings.iter().all(|b| b["state"] == "committed"));
+    // The first prompt is still the first approval's: nothing new.
+    rig.reply_direct("pm", &dms[0].message_ref, "好", "dm_p4")
+        .await;
+    assert_eq!(
+        rig.hub
+            .events(&refund())
+            .iter()
+            .filter(|e| e.thread == Some(root.seq) && e.from == user("pm") && e.kind == Kind::Note)
+            .count(),
+        2
+    );
+}
+
+/// The person's no closes the thread, said by the Speaker on their behalf:
+/// what the child's uplink brings down to close the thread there.
+#[tokio::test]
+async fn a_no_to_a_child_senates_escalation_closes_the_thread() {
+    let (rig, root, child) = child_thread_with_direct().await;
+    rig.append(child_parks(&child, root.seq, "pm", "Deploy to prod?"))
+        .await;
+    rig.settle().await;
+    let dms = rig.surface.directs();
+    assert_eq!(dms.len(), 1, "{dms:#?}");
+    rig.reply_direct("pm", &dms[0].message_ref, "不", "dm_p1")
+        .await;
+    let events = rig.hub.events(&refund());
+    let declined: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.thread == Some(root.seq)
+                && e.from == Address::Speaker
+                && senate_core::StatusPayload::of(e)
+                    .is_some_and(|s| s.state == senate_core::StatusState::Archived)
+        })
+        .collect();
+    assert_eq!(declined.len(), 1, "{events:#?}");
+    assert_eq!(declined[0].on_behalf_of, Some(user("pm")));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.thread == Some(root.seq) && e.from == user("pm") && e.kind == Kind::Note),
+        "a no approves nothing"
+    );
+    let thread = folded(&rig, root.seq);
+    assert_eq!(thread.state, senate_core::StatusState::Archived);
+    assert_eq!(thread.escalated_now(), None);
+    assert_eq!(direct_bindings(&rig)[0]["state"], "committed");
+    assert_eq!(
+        rig.surface.directs().last().unwrap().markdown,
+        "已拒绝，任务已关闭。"
+    );
+    // A yes afterwards changes nothing.
+    rig.reply_direct("pm", &dms[0].message_ref, "好", "dm_p2")
+        .await;
+    assert_eq!(
+        folded(&rig, root.seq).state,
+        senate_core::StatusState::Archived
+    );
+}
+
+/// A reply in the group to a child's escalation is still the person's
+/// answer to the child: free text, from the one who was asked. Anyone
+/// else's words, a simulated message, and a reply after the child took
+/// its escalation back are notes.
+#[tokio::test]
+async fn a_group_reply_to_a_child_senates_escalation_is_the_persons_answer() {
+    let rig = Rig::start(hub_with_child_seen(Some(0)).await).await;
+    let root = relayed_to_north(&rig, "/tell carol check the docs?", "m_root").await;
+    let child = desk_of("north-desk");
+    rig.append(child_parks(&child, root.seq, "pm", "Which branch?"))
+        .await;
+    rig.settle().await;
+    assert!(
+        rig.surface
+            .posts()
+            .iter()
+            .any(|p| p.target == reply_to("m_root") && p.markdown.contains("Which branch?")),
+        "{:#?}",
+        rig.surface.posts()
+    );
+    let reply = |body: &str| {
+        rig.hub
+            .events(&refund())
+            .into_iter()
+            .find(|e| e.from == Address::Speaker && e.body == body)
+            .unwrap_or_else(|| panic!("no relay of {body}"))
+    };
+    for (who, simulated, kind) in [
+        ("bob", false, Kind::Note),
+        ("pm", true, Kind::Note),
+        ("pm", false, Kind::Answer),
+    ] {
+        let body = format!("use main, says {who} {simulated}");
+        let mut chat = mention(who, &body, &body).in_thread(root.seq);
+        chat.source.as_mut().unwrap().simulated = simulated;
+        rig.append(chat).await;
+        rig.settle().await;
+        let relayed = reply(&body);
+        assert_eq!(
+            (relayed.kind.clone(), relayed.thread, relayed.to.clone()),
+            (kind, Some(root.seq), vec![child.clone()])
+        );
+        assert_eq!(relayed.is_simulated(), simulated);
+        assert_eq!(relayed.on_behalf_of, Some(user(who)));
+        assert!(relayed.source.is_some(), "the child routes on the source");
+    }
+    // Nobody took the thread over by answering the child.
+    assert!(
+        !rig.hub
+            .events(&refund())
+            .iter()
+            .filter_map(senate_core::StatusPayload::of)
+            .any(|s| s.takeover.is_some())
+    );
+    // The child asks again, then takes it back: a reply after that
+    // answers nothing.
+    rig.append(child_parks(&child, root.seq, "pm", "And which tag?"))
+        .await;
+    let mut back = senate_core::StatusPayload::new(senate_core::StatusState::Processing);
+    back.withdraw = true;
+    rig.append(
+        NewEvent::new(refund(), Kind::Status, child.clone(), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, back.value()),
+    )
+    .await;
+    rig.settle().await;
+    let mut chat = mention("pm", "v1.2", "late").in_thread(root.seq);
+    chat.source.as_mut().unwrap().simulated = false;
+    rig.append(chat).await;
+    rig.settle().await;
+    assert_eq!(reply("v1.2").kind, Kind::Note);
+}
+
 /// A question relayed to a child Senate that is offline is still written
 /// for it, seat and all; the rules hold it, and the one who asked is told
 /// it is offline, once.

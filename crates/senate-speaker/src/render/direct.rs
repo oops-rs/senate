@@ -27,6 +27,55 @@ pub(crate) fn direct_task_prompt(
     }
 }
 
+/// The private prompt for a task thread that a child Senate's office parked
+/// on the person: their yes goes back to the child, to no agent here.
+pub(crate) fn direct_child_prompt(
+    l: Locale,
+    committee: &CommitteeId,
+    root: Seq,
+    title: &str,
+    reason: &str,
+    child: &Address,
+) -> String {
+    let child = child.in_text();
+    match l {
+        Locale::Zh => format!(
+            "委员会 {committee} 的任务 #{root}「{}」在等你本人，{child} 问：{}。\n回复本条「好」批准并让它继续，回复「不」拒绝；也可以在 Senate.app 里处理。",
+            one_line(title),
+            one_line(reason),
+        ),
+        Locale::En => format!(
+            "Task #{root} \"{}\" in committee {committee} needs you in person; {child} asks: {}.\nReply \"yes\" to this message to approve it and let it go on, or \"no\" to decline; or handle it in Senate.app.",
+            one_line(title),
+            one_line(reason),
+        ),
+    }
+}
+
+/// The person's go-ahead as it stands in the thread, for the child Senate
+/// that asked.
+pub(crate) fn child_approved(l: Locale) -> String {
+    l.pick("已批准，请继续。", "Approved. Go ahead.").to_owned()
+}
+
+/// The reason on the status of a thread a person approved for a child
+/// Senate.
+pub(crate) fn child_approved_reason(l: Locale, who: &Address, child: &Address) -> String {
+    match l {
+        Locale::Zh => format!("{} 已批准，{} 继续", who.in_text(), child.in_text()),
+        Locale::En => format!("approved by {}; {} goes on", who.in_text(), child.in_text()),
+    }
+}
+
+/// The private acknowledgement of an approval that went back to a child
+/// Senate.
+pub(crate) fn direct_child_approved(l: Locale, child: &Address) -> String {
+    match l {
+        Locale::Zh => format!("已批准，已告知 {}。", child.in_text()),
+        Locale::En => format!("Approved; {} has been told.", child.in_text()),
+    }
+}
+
 /// The private copy of a restated action that waits on the person's yes.
 pub(crate) fn direct_action_prompt(l: Locale, committee: &CommitteeId, restated: &str) -> String {
     match l {

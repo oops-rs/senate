@@ -1335,10 +1335,12 @@ fn check_companion(roster: &Roster, event: &NewEvent) -> Result<(), ApiFailure> 
 }
 
 /// A `status` is a step of a task thread: it must be in the thread of a root
-/// `question` / `request` addressed to an agent, and carry a sound
-/// [`StatusPayload`]. An agent reports only on threads addressed to that very
-/// agent (another agent of the same person does not qualify), and never
-/// takes a thread over: only people do.
+/// `question` / `request` addressed to an agent or to a child Senate's
+/// office, and carry a sound [`StatusPayload`]. An agent reports only on
+/// threads addressed to that very agent (another agent of the same person
+/// does not qualify), and never takes a thread over: only people do. A
+/// child Senate's office reports only on threads addressed to it
+/// ([`check_child_status`]).
 async fn check_status(
     state: &AppState,
     roster: &Roster,
@@ -1393,13 +1395,18 @@ async fn check_status(
     let task = root.as_ref().filter(|r| {
         r.thread.is_none()
             && matches!(r.kind, Kind::Question | Kind::Request)
-            && r.to.iter().any(|a| roster.is_agent_address(a))
+            && r.to
+                .iter()
+                .any(|a| roster.is_agent_address(a) || a.as_child().is_some())
     });
     let Some(root) = task else {
         return Err(ApiFailure::bad_request(format!(
             "seq {thread} is not the root of a task thread"
         )));
     };
+    if let Some((senate, _)) = event.from.as_child() {
+        return check_child_status(state, roster, event, root, senate, &payload);
+    }
     if roster.is_agent_address(&event.from) {
         let assigned = if root.to.contains(&event.from) {
             true
@@ -1429,6 +1436,62 @@ async fn check_status(
         }
     }
     Ok(())
+}
+
+/// A child Senate's office reports on a thread put to it, as an agent
+/// does on its own: its progress, that it waits on a person (an escalation
+/// passed up from the child), that it no longer does. It never takes a
+/// thread over (only people do), and the person it parks a thread on is
+/// one this Senate would have asked anyway: whoever asked the thread, the
+/// child's own owner here, or a person on the committee. Anyone else is
+/// refused, so a child cannot summon an arbitrary person of this Senate.
+fn check_child_status(
+    state: &AppState,
+    roster: &Roster,
+    event: &NewEvent,
+    root: &senate_core::Event,
+    senate: &Name,
+    payload: &StatusPayload,
+) -> Result<(), ApiFailure> {
+    if !root.to.contains(&event.from) {
+        return Err(ApiFailure::forbidden(format!(
+            "{} may only report on threads addressed to it",
+            event.from
+        )));
+    }
+    if payload.takeover.is_some() {
+        return Err(ApiFailure::forbidden("only people take a thread over"));
+    }
+    let Some(person) = &payload.escalated_to else {
+        return Ok(());
+    };
+    if !roster
+        .principal(person)
+        .is_some_and(|principal| principal.kind.is_person())
+    {
+        return Err(ApiFailure::bad_request(format!(
+            "meta.{}: escalated_to names a person of this Senate, and {person} is not one",
+            meta::STATUS
+        )));
+    }
+    let asked = [Some(&root.from), root.on_behalf_of.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|asker| asker.as_senator().is_some_and(|s| s.name() == person));
+    let owns_child = state.hub.child(senate).is_some_and(|child| {
+        if roster.is_person(&child.speaker) {
+            child.speaker.name() == person
+        } else {
+            roster.owner_of(&child.speaker) == Some(person)
+        }
+    });
+    if asked || owns_child || roster.can_read_committee(person, &event.committee) {
+        return Ok(());
+    }
+    Err(ApiFailure::forbidden(format!(
+        "{} may park this thread only on who asked it, on its own owner here, or on a person of {}; {person} is none of them",
+        event.from, event.committee
+    )))
 }
 
 /// Whether `who` asked the thread `root` opens: wrote it, or it was written

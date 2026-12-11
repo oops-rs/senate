@@ -36,6 +36,33 @@
 //!   an answer above in that root's thread is relayed down into the
 //!   asker's thread here, from `speaker`, `meta.answered_by` naming who
 //!   answered above.
+//! - **Up: a thread that waits on a person.** A seat here that parks a
+//!   thread from above on a person (`status`: `suspended`, `escalated_to`)
+//!   has that passed up as the same structured `status`, from
+//!   `<name>::<committee>::speaker`, so the Senate above asks the person
+//!   its own way (its inbox, its app, a direct message, a mention). The
+//!   person is the same handle when the Senate above has that person, else
+//!   whoever asked the thread there, else this Senate's owner there; the
+//!   Senate above refuses anyone else. One it cannot take as a `status` (a
+//!   Senate from before this answers 400) goes up as the `note` it always
+//!   was (`meta.relay_asked_person`). When the thread stops waiting here
+//!   (the person answered here, the seat took it back, it was closed),
+//!   that goes up too, as a `status` withdrawing it: one per escalation,
+//!   under one id whatever ended it, and never an `archived` (a thread
+//!   closed here stays whoever's it is to close above). A hosted
+//!   session's permission prompt (`meta.approval_wait`) is never passed
+//!   up this way: it stays a `note` for information, answered on this
+//!   machine only.
+//! - **Down: the person's word.** What the person asked says above in
+//!   that thread (their own reply or status from an app or the CLI, an
+//!   approval or a refusal the Speaker's office there records as theirs,
+//!   a chat reply it relays for them) goes to the seat that waits on it,
+//!   in its thread here; the escalation is withdrawn here and above. Only
+//!   what they say after the escalation got there counts; anybody else's
+//!   word reaches the seat and ends nothing, and what a senator presiding
+//!   as Speaker says on a person's behalf is nobody's word. A
+//!   thread archived above by a person is archived here, and nothing is
+//!   said back.
 //!
 //! # Polling
 //!
@@ -51,13 +78,14 @@
 //! | `uplink:child-cursor:<committee>` | the last seq read here |
 //! | `uplink:down:<committee>:<thread>` | the root here a thread above was brought to (`{committee, seq}`) |
 //! | `uplink:up:<committee>:<seq>` | a root above the desk forwarded, and where it was asked here ([`Origin`]) |
-//! | `uplink:epoch` | the epoch of the log above that the `cursor`, `down` and `up` entries belong to |
+//! | `uplink:escalated:<committee>:<thread>` | a thread here whose escalation is in force above (`{above, thread, desk, seq, at, asked, resolve}`) |
+//! | `uplink:epoch` | the epoch of the log above that the `cursor`, `down`, `up` and `escalated` entries belong to |
 //!
 //! # A log above that was reset
 //!
 //! A seq above means something within one epoch of that log only
-//! ([`senate_core::api`]), and the cursor, `down` and `up` entries are all
-//! seqs above. So the uplink follows the epoch the way the bridge daemon
+//! ([`senate_core::api`]), and the cursor, `down`, `up` and `escalated`
+//! entries are all seqs above. So the uplink follows the epoch the way the bridge daemon
 //! does for its own cursors: every answer of the Senate above names its
 //! epoch, and one that is not the recorded one means the log there was
 //! reset. Everything kept about the old log is dropped, the new epoch is
@@ -77,9 +105,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use senate_core::api::Me;
 use senate_core::{
     Address, ChildSeat, ChildSeats, CommitteeId, Event, EventId, Hub, Kind, Locale, Locator, Name,
-    NewEvent, Origin, PresenceState, SenatePath, SenatorId, SenatorName, Seq, is_provisional, meta,
+    NewEvent, Origin, People, PresenceState, SenatePath, SenatorId, SenatorName, Seq,
+    StatusPayload, StatusState, TaskBoard, is_provisional, meta,
 };
 use senate_log::LogStore;
 use senate_machine::client::{ApiClient, ApiClientError, Decoded, decode_event};
@@ -100,8 +130,9 @@ const CURSOR: &str = "uplink:cursor:";
 const CHILD_CURSOR: &str = "uplink:child-cursor:";
 const DOWN: &str = "uplink:down:";
 const UP: &str = "uplink:up:";
-/// The epoch of the log above that the [`CURSOR`], [`DOWN`] and [`UP`]
-/// entries belong to.
+const ESCALATED: &str = "uplink:escalated:";
+/// The epoch of the log above that the [`CURSOR`], [`DOWN`], [`UP`] and
+/// [`ESCALATED`] entries belong to.
 const EPOCH: &str = "uplink:epoch";
 
 /// What the uplink needs to run.
@@ -148,6 +179,7 @@ impl Uplink {
             shared: Vec::new(),
             last: None,
             backoff: Duration::ZERO,
+            known: None,
         };
         let token = stop.clone();
         let task = tokio::spawn(async move { worker.run(token).await });
@@ -178,6 +210,79 @@ struct Brought {
     recipient: Option<(CommitteeId, Seq, Address)>,
 }
 
+/// A thread here whose escalation was passed up and is in force above:
+/// kept by the thread here (`uplink:escalated:<committee>:<thread>`) until
+/// it is withdrawn, from here or from above.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Escalated {
+    /// The thread above it was passed up in.
+    above: CommitteeId,
+    thread: Seq,
+    /// The committee here whose desk that thread was put to: who reports
+    /// on it above (`<name>::<desk>::speaker`).
+    desk: CommitteeId,
+    /// The status here that parked the thread.
+    seq: Seq,
+    /// Where that status is stored above: only what is said there after
+    /// it answers it.
+    at: Seq,
+    /// The person above it was passed to: only their word withdraws it.
+    asked: Name,
+    /// The id its withdrawal is appended above under, whatever ends it:
+    /// one escalation is withdrawn there once, however often either log
+    /// is read again.
+    resolve: EventId,
+}
+
+/// What the uplink knows of the Senate above, from its last `/v1/me`.
+#[derive(Debug, Clone)]
+struct Above {
+    people: People,
+    /// Its built-in Speaker session, which nobody acts as over HTTP.
+    built_in: Option<SenatorName>,
+    /// The person whose token this Senate registers with: its owner there.
+    person: Name,
+}
+
+impl Above {
+    fn of(me: &Me) -> Self {
+        Self {
+            people: me.people.clone(),
+            built_in: me.office.as_ref().and_then(|o| o.built_in.clone()),
+            person: me.person.clone(),
+        }
+    }
+
+    fn is_person(&self, name: &Name) -> bool {
+        self.people.handles().any(|h| h == name)
+    }
+
+    /// The person above whose own word `event` there is, if it is one's:
+    /// written by them (an app, the CLI, an approval recorded as theirs),
+    /// relayed for them by the Speaker's office from a chat platform
+    /// (`source`, which only the server sets), or written for them by its
+    /// built-in session (a direct approval: nobody acts as that session
+    /// over HTTP). Never a simulated message, nor what a senator presiding
+    /// as Speaker says on somebody's behalf.
+    fn word_of(&self, event: &Event) -> Option<Address> {
+        if event.is_simulated() {
+            return None;
+        }
+        if self.people.is_person_address(&event.from) {
+            return Some(event.from.clone());
+        }
+        let behalf = event
+            .on_behalf_of
+            .as_ref()
+            .filter(|a| self.people.is_person_address(a))?;
+        let by_built_in = self.built_in.as_ref().is_some_and(|built_in| {
+            event.meta.get(meta::ACTED_BY).and_then(|v| v.as_str()) == Some(built_in.as_str())
+        });
+        (event.from == Address::Speaker && (event.source.is_some() || by_built_in))
+            .then(|| behalf.clone())
+    }
+}
+
 struct Worker {
     hub: Arc<ServerHub>,
     /// The hosted Senate's store: its registry keeps the cursors.
@@ -194,6 +299,8 @@ struct Worker {
     /// after a first failure, doubled by each next one up to
     /// [`MAX_BACKOFF`]; zero once registered.
     backoff: Duration,
+    /// The Senate above as its last `/v1/me` described it.
+    known: Option<Above>,
 }
 
 /// Why a pass stopped.
@@ -362,6 +469,13 @@ impl Worker {
             .map_err(|e| Pass::Failed(format!("keeping {key}: {e}")))
     }
 
+    async fn drop_key(&self, key: &str) -> Result<(), Pass> {
+        self.store()
+            .put_registry(key, None)
+            .await
+            .map_err(|e| Pass::Failed(format!("dropping {key}: {e}")))
+    }
+
     /// Remove every registry entry whose key starts with `prefix`; how
     /// many there were.
     async fn forget(&self, prefix: &str) -> Result<usize, Pass> {
@@ -403,7 +517,7 @@ impl Worker {
         // The entries go first and the epoch is recorded last: stopped in
         // between, the next pass finds entries with no epoch and finishes.
         let mut dropped = 0;
-        for prefix in [CURSOR, DOWN, UP] {
+        for prefix in [CURSOR, DOWN, UP, ESCALATED] {
             dropped += self.forget(prefix).await?;
         }
         self.put(EPOCH, &observed).await?;
@@ -431,6 +545,18 @@ impl Worker {
     async fn forget_committee(&self, committee: &CommitteeId) -> Result<(), Pass> {
         let mut dropped = self.forget(&format!("{DOWN}{committee}:")).await?;
         dropped += self.forget(&format!("{UP}{committee}:")).await?;
+        // What was passed up in that committee's threads went with its log.
+        let escalated = self
+            .store()
+            .registry(ESCALATED)
+            .await
+            .map_err(|e| Pass::Failed(format!("reading {ESCALATED}*: {e}")))?;
+        for (key, value) in escalated {
+            if serde_json::from_value::<Escalated>(value).is_ok_and(|e| &e.above == committee) {
+                self.drop_key(&key).await?;
+                dropped += 1;
+            }
+        }
         let key = format!("{CURSOR}{committee}");
         self.store()
             .put_registry(&key, None)
@@ -516,6 +642,8 @@ impl Worker {
             return Ok(());
         };
         self.shared.clone_from(&me.committees);
+        let above = Above::of(&me);
+        self.known = Some(above.clone());
         for committee in me.committees {
             let key = format!("{CURSOR}{committee}");
             let mut cursor: Seq = self.get(&key).await?.unwrap_or(Seq::ZERO);
@@ -567,7 +695,7 @@ impl Worker {
             }
             let settled = self.settled_above(&pending);
             for event in &pending {
-                self.on_above(&parent, event, &me.people, &settled).await?;
+                self.on_above(&parent, event, &above, &settled).await?;
             }
             self.put(&key, &next_cursor).await?;
         }
@@ -605,7 +733,7 @@ impl Worker {
         &self,
         parent: &SenatePath,
         event: &Event,
-        people: &senate_core::People,
+        above: &Above,
         settled: &HashMap<Seq, Seq>,
     ) -> Result<(), Pass> {
         let name = &self.config.name;
@@ -642,6 +770,14 @@ impl Worker {
                 return self.relay_down(parent, event, &origin).await;
             }
         }
+        // A status is a step of its thread, addressed to nobody: a
+        // person's, in a thread brought down, closes or resumes it here.
+        if event.kind == Kind::Status {
+            return match event.thread {
+                Some(thread) => self.bring_status_down(parent, event, thread, above).await,
+                None => Ok(()),
+            };
+        }
         let for_us = event.to.iter().find_map(|a| match a {
             Address::Child { senate, committee } if senate == name => Some(committee.clone()),
             _ => None,
@@ -657,7 +793,7 @@ impl Worker {
                     return Ok(());
                 }
             }
-            return self.bring_down(parent, event, committee, people).await;
+            return self.bring_down(parent, event, committee, above).await;
         }
         Ok(())
     }
@@ -729,7 +865,7 @@ impl Worker {
         parent: &SenatePath,
         event: &Event,
         committee: CommitteeId,
-        people: &senate_core::People,
+        above: &Above,
     ) -> Result<(), Pass> {
         let thread = event.thread.unwrap_or(event.seq);
         let origin = Origin {
@@ -797,19 +933,26 @@ impl Worker {
                 here.on_behalf_of = event
                     .on_behalf_of
                     .as_ref()
-                    .filter(|a| people.is_person_address(a) || a.as_guest().is_some())
+                    .filter(|a| above.people.is_person_address(a) || a.as_guest().is_some())
                     .cloned();
             }
         }
+        // A person's own word above, when it is one: it answers the seat
+        // here that waits on a person, whoever carried it.
+        let word = above
+            .word_of(event)
+            .filter(|_| matches!(event.kind, Kind::Answer | Kind::Note));
+        let mut answered = None;
         if let Some(b) = brought {
             here = here.in_thread(b.seq);
-            if event.from == Address::Speaker
-                && event.source.is_some()
+            let relayed = event.from == Address::Speaker && event.source.is_some();
+            if (relayed || word.is_some())
                 && let Some((committee, seq, recipient)) = &b.recipient
             {
                 here.committee = committee.clone();
                 here.thread = Some(*seq);
                 here.to = vec![recipient.clone()];
+                answered = word.map(|person| (committee.clone(), *seq, recipient.clone(), person));
             }
         }
         let stored = self
@@ -817,6 +960,10 @@ impl Worker {
             .append(here)
             .await
             .map_err(|e| Pass::Failed(format!("bringing {} down: {e}", event.id)))?;
+        if let Some((committee, seq, seat, person)) = answered {
+            self.resume_below(parent, event, &committee, seq, &seat, &person)
+                .await?;
+        }
         if kept.is_none() {
             // Read again after a reset, it is stored already, and where it
             // was put then is where its thread stays.
@@ -828,6 +975,386 @@ impl Worker {
             self.put(&down_key, &b).await?;
         }
         Ok(())
+    }
+
+    /// Whether the thread `thread` on `committee` here is parked on a
+    /// person, as of the event `upto`: an escalation is in force.
+    async fn parked_here(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+        upto: Seq,
+    ) -> Result<bool, Pass> {
+        let events = self
+            .hub
+            .thread(committee, thread)
+            .await
+            .map_err(|e| Pass::Failed(format!("reading the thread {thread} here: {e}")))?;
+        let mut board = TaskBoard::new(self.hub.roster_now().people());
+        for event in events.iter().filter(|e| e.seq <= upto) {
+            board.observe(event);
+        }
+        Ok(board.get(thread).is_some_and(|t| t.escalation.is_some()))
+    }
+
+    /// Append `up` above, and where it is stored there. `Err` when the
+    /// Senate above did not answer (the pass is over); the inner error
+    /// when it refused.
+    async fn send_up(&self, up: &NewEvent) -> Result<Result<Seq, ApiClientError>, Pass> {
+        match tokio::time::timeout(TIMEOUT, self.above.append(up)).await {
+            Err(_) => Err(Pass::Lost("timed out".into())),
+            Ok(Ok(stored)) => Ok(Ok(stored.event.seq)),
+            Ok(Err(e)) => match lost_or_failed(&e) {
+                lost @ Pass::Lost(_) => Err(lost),
+                Pass::Failed(_) => Ok(Err(e)),
+            },
+        }
+    }
+
+    /// Say above that the thread no longer waits on a person: the child's
+    /// own withdrawal of the escalation it passed up, after `cause`. Its
+    /// id is the escalation's, so it is stored there once.
+    async fn withdraw_above(
+        &self,
+        cause: &Event,
+        pending: &Escalated,
+        by: &Locator,
+        reason: Option<String>,
+    ) -> Result<(), Pass> {
+        let mut status = StatusPayload::new(StatusState::Processing);
+        status.withdraw = true;
+        status.reason = reason;
+        let up = NewEvent::new(
+            pending.above.clone(),
+            Kind::Status,
+            Address::child(self.config.name.clone(), pending.desk.clone()),
+            "",
+        )
+        .in_thread(pending.thread)
+        .with_id(pending.resolve.clone())
+        .with_meta(meta::STATUS, status.value())
+        .with_meta(meta::ANSWERED_BY, serde_json::Value::String(by.to_string()));
+        if let Err(why) = self.send_up(&up).await? {
+            // Refused above: it will be refused again. Said, and passed over.
+            tracing::warn!(id = %cause.id, "the Senate above refused the withdrawal of an escalation: {why}");
+        }
+        Ok(())
+    }
+
+    /// The person asked above has spoken (`event`, now delivered to `seat`
+    /// in its thread `seq` on `committee` here): the escalation that was
+    /// passed up is over. It is withdrawn here when the person's word did
+    /// not end it by itself (it carries no platform source, or the person
+    /// asked above is not the one named here), and above, where a reply
+    /// relayed by the Speaker's office leaves it in force. Somebody else's
+    /// word, or one said above before the escalation got there, is
+    /// delivered and changes nothing: the thread still waits on whom it
+    /// was passed to.
+    async fn resume_below(
+        &self,
+        parent: &SenatePath,
+        event: &Event,
+        committee: &CommitteeId,
+        seq: Seq,
+        seat: &Address,
+        person: &Address,
+    ) -> Result<(), Pass> {
+        let key = format!("{ESCALATED}{committee}:{seq}");
+        let Some(pending) = self.get::<Escalated>(&key).await? else {
+            return Ok(());
+        };
+        if event.seq <= pending.at
+            || person.as_senator().map(SenatorName::name) != Some(&pending.asked)
+        {
+            return Ok(());
+        }
+        if self.parked_here(committee, seq, Seq(u64::MAX)).await? {
+            let mut status = StatusPayload::new(StatusState::Processing);
+            status.withdraw = true;
+            self.status_below(parent, event, committee, seq, &status, "uplink:down-resume")
+                .await?;
+        }
+        let by = Locator::at(self.here(), committee.clone(), seat.clone());
+        self.withdraw_above(event, &pending, &by, None).await?;
+        self.drop_key(&key).await
+    }
+
+    /// A `status` here in the thread `seq` on `committee`, written for the
+    /// event above it follows from: `from: committee`, which the task fold
+    /// lets withdraw an escalation, and which carries where it started so
+    /// it is never sent back up.
+    async fn status_below(
+        &self,
+        parent: &SenatePath,
+        event: &Event,
+        committee: &CommitteeId,
+        seq: Seq,
+        status: &StatusPayload,
+        what: &str,
+    ) -> Result<(), Pass> {
+        let origin = Origin {
+            locator: Locator::at(
+                parent.clone().absolute(),
+                event.committee.clone(),
+                event.from.clone(),
+            ),
+            thread: event.thread.unwrap_or(event.seq),
+        };
+        let here = NewEvent::new(
+            committee.clone(),
+            Kind::Status,
+            Address::Committee,
+            status.reason.as_deref().unwrap_or_default(),
+        )
+        .in_thread(seq)
+        .with_id(derived(event, what))
+        .with_meta(meta::STATUS, status.value())
+        .with_meta(meta::ORIGIN, origin.value())
+        .with_meta(
+            meta::ANSWERED_BY,
+            serde_json::Value::String(origin.locator.to_string()),
+        );
+        self.hub
+            .append(here)
+            .await
+            .map_err(|e| Pass::Failed(format!("bringing the status {} down: {e}", event.id)))?;
+        Ok(())
+    }
+
+    /// A person's `status` above in a thread that was brought down and
+    /// waits on a person here: archived there, it is archived here (their
+    /// refusal, or their closing it); in progress again by the person who
+    /// was asked, the escalation here is withdrawn. Anything else a status
+    /// above says (progress, a takeover, somebody presiding) stays above.
+    async fn bring_status_down(
+        &self,
+        parent: &SenatePath,
+        event: &Event,
+        thread: Seq,
+        above: &Above,
+    ) -> Result<(), Pass> {
+        let Some(status) = StatusPayload::of(event) else {
+            return Ok(());
+        };
+        if status.takeover.is_some()
+            || status.escalated_to.is_some()
+            || !matches!(
+                status.state,
+                StatusState::Processing | StatusState::Archived
+            )
+        {
+            return Ok(());
+        }
+        let Some(person) = above.word_of(event) else {
+            return Ok(());
+        };
+        let down_key = format!("{DOWN}{}:{thread}", event.committee);
+        let Some((committee, seq, _)) = self
+            .get::<Brought>(&down_key)
+            .await?
+            .and_then(|b| b.recipient)
+        else {
+            return Ok(());
+        };
+        let key = format!("{ESCALATED}{committee}:{seq}");
+        // What was passed up after this status is not what it speaks of.
+        let pending = self
+            .get::<Escalated>(&key)
+            .await?
+            .filter(|p| event.seq > p.at);
+        let archived = status.state == StatusState::Archived;
+        let asked = pending
+            .as_ref()
+            .is_some_and(|p| person.as_senator().map(SenatorName::name) == Some(&p.asked));
+        if !archived && !asked {
+            return Ok(());
+        }
+        let mut here = StatusPayload::new(status.state);
+        here.withdraw = !archived;
+        here.reason = status.reason;
+        self.status_below(parent, event, &committee, seq, &here, "uplink:down")
+            .await?;
+        if pending.is_some() {
+            // Over above by the status itself: nothing to say back.
+            self.drop_key(&key).await?;
+        }
+        Ok(())
+    }
+
+    /// The root of the thread `thread` above, read again.
+    async fn root_above(
+        &self,
+        committee: &CommitteeId,
+        thread: Seq,
+    ) -> Result<Option<Event>, Pass> {
+        let Some(before) = thread.0.checked_sub(1) else {
+            return Ok(None);
+        };
+        let page =
+            match tokio::time::timeout(TIMEOUT, self.above.events(committee, Seq(before), Some(1)))
+                .await
+            {
+                Err(_) => return Err(Pass::Lost("timed out".into())),
+                Ok(Ok(page)) => page,
+                Ok(Err(e)) => {
+                    return match lost_or_failed(&e) {
+                        lost @ Pass::Lost(_) => Err(lost),
+                        Pass::Failed(_) => Ok(None),
+                    };
+                }
+            };
+        Ok(page
+            .events
+            .into_iter()
+            .next()
+            .and_then(|raw| match decode_event(raw) {
+                Decoded::Event(root) if root.seq == thread && root.thread.is_none() => Some(*root),
+                _ => None,
+            }))
+    }
+
+    /// Whom the Senate above may be asked for `person`, a person here, in
+    /// the order tried: the same handle when it has that person; whoever
+    /// asked the thread there; this Senate's owner there. Only people of
+    /// the Senate above; none when it has none of them.
+    async fn people_to_ask(&self, origin: &Origin, person: &Name) -> Result<Vec<Name>, Pass> {
+        let Some(above) = &self.known else {
+            return Ok(Vec::new());
+        };
+        let mut found: Vec<Name> = Vec::new();
+        let mut add = |name: &Name| {
+            if above.is_person(name) && !found.contains(name) {
+                found.push(name.clone());
+            }
+        };
+        add(person);
+        let root = match origin.locator.committee() {
+            Some(committee) => self.root_above(committee, origin.thread).await?,
+            None => None,
+        };
+        let askers = root
+            .iter()
+            .flat_map(|root| [root.on_behalf_of.as_ref(), Some(&root.from)])
+            .flatten()
+            .chain([origin.locator.address()]);
+        for asker in askers {
+            if let Some(senator) = asker.as_senator() {
+                add(senator.name());
+            }
+        }
+        add(self.config.speaker.name());
+        add(&above.person);
+        Ok(found)
+    }
+
+    /// A seat here parked a thread from above on `person`: pass that up as
+    /// the structured `status` it is, naming a person the Senate above
+    /// has. One it refuses for that person (403: not theirs to be asked)
+    /// is tried for the next; when it takes none as a status (a Senate
+    /// from before this answers 400, as does a thread that is no task
+    /// there), `legacy` goes up instead, the note it always was.
+    async fn pass_escalation_up(
+        &self,
+        event: &Event,
+        desk: &CommitteeId,
+        origin: &Origin,
+        person: &Name,
+        reason: Option<&str>,
+        legacy: NewEvent,
+    ) -> Result<(), Pass> {
+        let text = reason
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| self.config.locale.pick("请回复。", "Please reply."));
+        for asked in self.people_to_ask(origin, person).await? {
+            let mut status = StatusPayload::new(StatusState::Suspended);
+            status.escalated_to = Some(asked.clone());
+            status.reason = Some(text.to_owned());
+            let mut up = NewEvent::new(
+                legacy.committee.clone(),
+                Kind::Status,
+                legacy.from.clone(),
+                text,
+            )
+            .in_thread(origin.thread)
+            .with_id(derived(event, "uplink:escalate"))
+            .with_meta(meta::STATUS, status.value());
+            for key in [meta::ANSWERED_BY, meta::ACTED_BY] {
+                if let Some(value) = legacy.meta.get(key) {
+                    up = up.with_meta(key, value.clone());
+                }
+            }
+            match self.send_up(&up).await? {
+                Ok(at) => {
+                    let pending = Escalated {
+                        above: legacy.committee.clone(),
+                        thread: origin.thread,
+                        desk: desk.clone(),
+                        seq: event.seq,
+                        at,
+                        asked,
+                        resolve: derived(event, "uplink:resolve"),
+                    };
+                    // The status is a step of the thread it parks.
+                    let thread = event.thread.unwrap_or(event.seq);
+                    let key = format!("{ESCALATED}{}:{thread}", event.committee);
+                    return self.put(&key, &pending).await;
+                }
+                Err(why) if why.status() == Some(403) => {
+                    tracing::debug!(id = %event.id, %asked, "the Senate above will not ask this person: {why}");
+                }
+                Err(why) => {
+                    tracing::info!(id = %event.id, "the Senate above takes no status for this thread; passing the escalation up as a note: {why}");
+                    break;
+                }
+            }
+        }
+        if let Err(why) = self.send_up(&legacy).await? {
+            tracing::warn!(id = %event.id, "the Senate above refused the thread update: {why}");
+        }
+        Ok(())
+    }
+
+    /// An event here in a thread whose escalation is in force above: when
+    /// the thread no longer waits on a person here (they answered here,
+    /// the seat took it back, it was closed), say so above, once.
+    async fn settle_escalation(&self, event: &Event, thread: Seq) -> Result<(), Pass> {
+        let key = format!("{ESCALATED}{}:{thread}", event.committee);
+        let Some(pending) = self.get::<Escalated>(&key).await? else {
+            return Ok(());
+        };
+        if event.seq <= pending.seq
+            || self
+                .parked_here(&event.committee, thread, event.seq)
+                .await?
+        {
+            return Ok(());
+        }
+        let by = local_author(
+            &self.here(),
+            &event.committee,
+            &event.from,
+            event.meta.get(meta::ANSWERED_BY),
+        );
+        let closed = StatusPayload::of(event).is_some_and(|s| s.state == StatusState::Archived);
+        // Closed by the Senate above itself (its person's `archived`,
+        // brought down): it knows, and a withdrawal would open it again.
+        let from_above = Origin::of(event)
+            .and_then(|origin| origin.locator.senate().cloned())
+            .is_some_and(|senate| !self.here().ends_with(&senate));
+        if closed && from_above {
+            return self.drop_key(&key).await;
+        }
+        let reason = closed.then(|| {
+            self.config
+                .locale
+                .pick(
+                    "该线程已在下级 Senate 关闭。",
+                    "Closed in the child Senate.",
+                )
+                .to_owned()
+        });
+        self.withdraw_above(event, &pending, &by, reason).await?;
+        self.drop_key(&key).await
     }
 
     async fn archived_here(&self, committee: &CommitteeId) -> Result<bool, Pass> {
@@ -1006,11 +1533,15 @@ impl Worker {
         Ok(true)
     }
 
-    /// One event here: an answer in a thread that came from above goes up.
+    /// One event here: an answer in a thread that came from above goes up,
+    /// as does a seat parking that thread on a person, and the end of that.
     async fn on_here(&self, event: &Event) -> Result<(), Pass> {
         let Some(parent) = self.parent() else {
             return Ok(());
         };
+        if let Some(thread) = event.thread {
+            self.settle_escalation(event, thread).await?;
+        }
         if event.thread.is_none()
             && event.from == Address::Speaker
             && event.source.is_some()
@@ -1054,18 +1585,22 @@ impl Worker {
             .meta
             .get(meta::APPROVAL_WAIT)
             .filter(|_| notice.is_hosted_approval(&roster.people()));
-        let question = senate_core::StatusPayload::of(event)
+        // A seat parking the thread on a person is passed up as that; a
+        // hosted session's permission prompt never is (it stays a note),
+        // and a plain question to a person goes up as the note it was.
+        let escalation = senate_core::StatusPayload::of(event)
             .filter(|s| s.takeover.is_none() && s.state == senate_core::StatusState::Suspended)
-            .and_then(|s| s.escalated_to.map(|person| (person, s.reason)))
-            .or_else(|| match event.to.as_slice() {
-                [to] if approval.is_none()
-                    && event.kind == Kind::Question
-                    && roster.is_person_address(to) =>
-                {
-                    Some((to.as_senator()?.name().clone(), Some(event.body.clone())))
-                }
-                _ => None,
-            });
+            .and_then(|s| s.escalated_to.map(|person| (person, s.reason)));
+        let escalated = escalation.is_some() && approval.is_none();
+        let question = escalation.or_else(|| match event.to.as_slice() {
+            [to] if approval.is_none()
+                && event.kind == Kind::Question
+                && roster.is_person_address(to) =>
+            {
+                Some((to.as_senator()?.name().clone(), Some(event.body.clone())))
+            }
+            _ => None,
+        });
         let (root_seq, kind, body) = if let Some(wait) = approval {
             let (Some(root), Some(label)) = (wait["thread"].as_u64(), wait["label"].as_str())
             else {
@@ -1223,15 +1758,6 @@ impl Worker {
             meta::ANSWERED_BY,
             serde_json::Value::String(answered_by.to_string()),
         );
-        if let Some((person, _)) = question {
-            if !self
-                .link_recipient(&root, event, root_seq, &event.from)
-                .await?
-            {
-                return Ok(());
-            }
-            up = up.with_meta(meta::RELAY_ASKED_PERSON, serde_json::json!(person));
-        }
         if approval.is_some() {
             up = up.with_meta(meta::APPROVAL_WAIT, serde_json::Value::Bool(true));
         }
@@ -1239,19 +1765,32 @@ impl Worker {
             up = up.with_meta(meta::ACTED_BY, acted_by.clone());
         }
         up.refs = event.refs.clone();
-        match tokio::time::timeout(TIMEOUT, self.above.append(&up)).await {
-            Err(_) => Err(Pass::Lost("timed out".into())),
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => match lost_or_failed(&e) {
-                lost @ Pass::Lost(_) => Err(lost),
-                Pass::Failed(why) => {
-                    // Refused above: it will be refused again. Said, and
-                    // passed over.
-                    tracing::warn!(id = %event.id, "the Senate above refused the thread update: {why}");
-                    Ok(())
-                }
-            },
+        if let Some((person, reason)) = question {
+            if !self
+                .link_recipient(&root, event, root_seq, &event.from)
+                .await?
+            {
+                return Ok(());
+            }
+            up = up.with_meta(meta::RELAY_ASKED_PERSON, serde_json::json!(person));
+            if escalated {
+                return self
+                    .pass_escalation_up(
+                        event,
+                        &root.committee,
+                        &origin,
+                        &person,
+                        reason.as_deref(),
+                        up,
+                    )
+                    .await;
+            }
         }
+        if let Err(why) = self.send_up(&up).await? {
+            // Refused above: it will be refused again. Said, and passed over.
+            tracing::warn!(id = %event.id, "the Senate above refused the thread update: {why}");
+        }
+        Ok(())
     }
 }
 
@@ -1306,5 +1845,135 @@ mod attribution_tests {
             local_author(&here, &committee, &Address::Speaker, Some(&by)).to_string(),
             by.as_str().unwrap()
         );
+    }
+
+    /// Whose word an event above is: only what a person there wrote, what
+    /// the Speaker's office relayed for one from a chat platform, and what
+    /// its built-in session wrote for one.
+    #[test]
+    fn only_a_persons_own_word_above_counts_as_theirs() {
+        let above = Above {
+            people: People::new(["alice".parse().unwrap(), "bob".parse().unwrap()]),
+            built_in: Some("clerk".parse().unwrap()),
+            person: "alice".parse().unwrap(),
+        };
+        let committee = CommitteeId::new("desk").unwrap();
+        let alice: Address = "senator::alice".parse().unwrap();
+        let source = |simulated: bool| senate_core::Source {
+            platform: "chat".into(),
+            group_id: "team".into(),
+            group_name: None,
+            simulated,
+            simulated_by: None,
+        };
+        let event = |from: &str| {
+            NewEvent::new(
+                committee.clone(),
+                Kind::Answer,
+                from.parse().unwrap(),
+                "use main",
+            )
+        };
+        let word = |new: NewEvent| above.word_of(&new.into_event(Seq(7), chrono::Utc::now()));
+        let acted = |by: &str| serde_json::json!(by);
+
+        // Written by them: an app, the CLI.
+        assert_eq!(word(event("senator::alice")), Some(alice.clone()));
+        // Relayed for them from a chat platform (the server sets `source`).
+        assert_eq!(
+            word(
+                event("speaker")
+                    .on_behalf_of(alice.clone())
+                    .with_source(source(false))
+            ),
+            Some(alice.clone())
+        );
+        // Written for them by the built-in session (a direct approval).
+        assert_eq!(
+            word(
+                event("speaker")
+                    .on_behalf_of(alice.clone())
+                    .with_meta(meta::ACTED_BY, acted("clerk"))
+            ),
+            Some(alice.clone())
+        );
+
+        // A senator presiding as Speaker speaks for nobody.
+        assert_eq!(
+            word(
+                event("speaker")
+                    .on_behalf_of(alice.clone())
+                    .with_meta(meta::ACTED_BY, acted("bob"))
+            ),
+            None
+        );
+        assert_eq!(word(event("speaker").on_behalf_of(alice.clone())), None);
+        // Nor does the office speak for itself, or for somebody the Senate
+        // above does not have.
+        assert_eq!(word(event("speaker").with_source(source(false))), None);
+        assert_eq!(
+            word(
+                event("speaker")
+                    .on_behalf_of("senator::zoe".parse().unwrap())
+                    .with_source(source(false))
+            ),
+            None
+        );
+        // A simulated message is nobody's word, whoever it names.
+        assert_eq!(
+            word(
+                event("speaker")
+                    .on_behalf_of(alice.clone())
+                    .with_source(source(true))
+            ),
+            None
+        );
+        // An agent's is its own, as is another Senate's desk's.
+        assert_eq!(word(event("senator::claude")), None);
+        assert_eq!(word(event("north-desk::desk::speaker")), None);
+        assert_eq!(
+            word(event("senator::claude").on_behalf_of(alice.clone())),
+            None
+        );
+        // With no built-in session above, nothing is written "by" one.
+        let presided = Above {
+            built_in: None,
+            ..above.clone()
+        };
+        assert_eq!(
+            presided.word_of(
+                &event("speaker")
+                    .on_behalf_of(alice)
+                    .with_meta(meta::ACTED_BY, acted("clerk"))
+                    .into_event(Seq(7), chrono::Utc::now())
+            ),
+            None
+        );
+    }
+
+    /// What crosses is stored under an id derived from what it came from,
+    /// one per purpose: crossing again stores nothing new, and an
+    /// escalation, its legacy note and its withdrawal never collide.
+    #[test]
+    fn what_crosses_is_keyed_to_what_it_came_from() {
+        let committee = CommitteeId::new("desk").unwrap();
+        let parked = NewEvent::new(
+            committee,
+            Kind::Status,
+            "senator::claude".parse().unwrap(),
+            "",
+        )
+        .into_event(Seq(3), chrono::Utc::now());
+        let purposes = [
+            "uplink:escalate",
+            "uplink:up",
+            "uplink:resolve",
+            "uplink:down",
+        ];
+        let ids: Vec<EventId> = purposes.iter().map(|what| derived(&parked, what)).collect();
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(*id, derived(&parked, purposes[i]));
+            assert!(ids[i + 1..].iter().all(|other| other != id));
+        }
     }
 }

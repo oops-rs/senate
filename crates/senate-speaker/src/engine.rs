@@ -3093,11 +3093,10 @@ impl Engine {
             let Some(question) = self.hub.get(&chat.committee, copy.seq).await? else {
                 return Ok(false);
             };
-            let Some(seq) = question.thread.filter(|seq| {
-                siblings.contains(seq)
-                    && question.from.as_child().is_some()
-                    && question.meta.contains_key(meta::RELAY_ASKED_PERSON)
-            }) else {
+            let Some(seq) = question
+                .thread
+                .filter(|seq| siblings.contains(seq) && child_asks(&question).is_some())
+            else {
                 return Ok(false);
             };
             seq
@@ -3114,17 +3113,19 @@ impl Engine {
         if child.as_child().is_none() {
             return Ok(false);
         }
+        // What the child's office said last of whom it waits on (its
+        // escalation passed up as a status, which a later status of its
+        // takes back; an older child's note), unless it was answered since.
         let awaiting = thread.iter().filter(|e| e.seq < chat.seq).rev().find(|e| {
-            (&e.from == child && e.meta.contains_key(meta::RELAY_ASKED_PERSON))
+            (&e.from == child
+                && (e.kind == Kind::Status || e.meta.contains_key(meta::RELAY_ASKED_PERSON)))
                 || (e.kind == Kind::Answer && (&e.from == child || e.from == Address::Speaker))
         });
         let answer = !chat.is_simulated()
             && self.is_member(&chat.from)
             && awaiting.is_some_and(|e| {
                 &e.from == child
-                    && e.kind == Kind::Note
-                    && e.meta.get(meta::RELAY_ASKED_PERSON).and_then(Value::as_str)
-                        == chat.from.as_senator().map(|s| s.as_str())
+                    && child_asks(e).as_deref() == chat.from.as_senator().map(|s| s.as_str())
             });
         let kind = if answer { Kind::Answer } else { Kind::Note };
         let mut reply = NewEvent::new(chat.committee.clone(), kind, Address::Speaker, &chat.body)
@@ -4571,6 +4572,26 @@ fn command_decision(parsed: Result<Intent, String>) -> Decision {
             confirm: false,
         },
         Err(usage) => Decision::Say(usage),
+    }
+}
+
+/// The person a child Senate's office asks in `event`, as the handle it
+/// names: its escalation passed up (a `status`: `suspended`,
+/// `escalated_to`, no takeover), or the note a child from before that
+/// sends ([`meta::RELAY_ASKED_PERSON`]).
+fn child_asks(event: &Event) -> Option<String> {
+    event.from.as_child()?;
+    match event.kind {
+        Kind::Note => event
+            .meta
+            .get(meta::RELAY_ASKED_PERSON)
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        Kind::Status => StatusPayload::of(event)
+            .filter(|s| s.state == senate_core::StatusState::Suspended && s.takeover.is_none())
+            .and_then(|s| s.escalated_to)
+            .map(|person| person.to_string()),
+        _ => None,
     }
 }
 

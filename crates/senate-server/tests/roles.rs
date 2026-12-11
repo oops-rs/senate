@@ -1984,6 +1984,204 @@ async fn a_registered_child_is_addressed_and_speaks_through_its_speaker() {
     server.running.shutdown().await.unwrap();
 }
 
+/// A child Senate's office reports on a thread put to it as an agent does
+/// on its own task: it parks it on a person (an escalation passed up from
+/// the child) and takes that back. The person is one this Senate would
+/// have asked anyway: whoever asked, the child's owner here, or a person
+/// on the committee.
+#[tokio::test]
+async fn a_child_senate_parks_a_thread_put_to_it_on_a_person_it_may_name() {
+    use senate_core::{StatusPayload, StatusState, TaskBoard};
+    let server = start(None, |c| {
+        boundary(c);
+        // carol is on `ledger` only; dan is on every committee; acme is a
+        // team, not a person.
+        c.roster.principals[2] = Principal::new(name("carol")).with_committees([ledger()]);
+        c.roster.principals.push(Principal::new(name("dan")));
+        c.roster.principals.push(Principal::of_kind(
+            name("acme"),
+            senate_core::PrincipalKind::Team,
+        ));
+    })
+    .await;
+    let response = put(
+        &server,
+        ALICE,
+        &senate_core::api::child_path(&name("north-desk")),
+        &register("/senate::senator::alice"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let child: Address = "north-desk::refund-v2::speaker".parse().unwrap();
+    let root = stored(
+        &server,
+        BOB,
+        &NewEvent::new(committee(), Kind::Request, person_addr("bob"), "ship it").to(child.clone()),
+    )
+    .await;
+    let parked = |person: &str| {
+        let mut status = StatusPayload::new(StatusState::Suspended);
+        status.escalated_to = Some(name(person));
+        status.reason = Some("which branch?".into());
+        NewEvent::new(committee(), Kind::Status, child.clone(), "which branch?")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, status.value())
+    };
+
+    // Whoever asked the thread.
+    let asked = parked("bob");
+    let stored_status = stored(&server, ALICE, &asked).await;
+    assert_eq!(stored_status.from, child);
+    let escalated = StatusPayload::of(&stored_status).unwrap();
+    assert_eq!(escalated.state, StatusState::Suspended);
+    assert_eq!(escalated.escalated_to, Some(name("bob")));
+    // The same status again (the uplink read its log twice) stores nothing new.
+    let again: AppendResponse = server.post_event(ALICE, &asked).await.json().await.unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.event.seq, stored_status.seq);
+    // The child's own owner here, and a person on the committee.
+    stored(&server, ALICE, &parked("alice")).await;
+    stored(&server, ALICE, &parked("dan")).await;
+    // The thread is a task thread now, parked on the person.
+    let events = server
+        .running
+        .hub
+        .thread(&committee(), root.seq)
+        .await
+        .unwrap();
+    let mut board = TaskBoard::new(server.running.hub.roster().await.unwrap().people());
+    for event in &events {
+        board.observe(event);
+    }
+    let thread = board.get(root.seq).unwrap();
+    assert_eq!(thread.state, StatusState::Suspended);
+    assert_eq!(thread.escalated_now(), Some(&name("dan")));
+
+    // A person who is not on the committee, asked nothing and does not own
+    // the child: refused, a child summons nobody it pleases.
+    let refused = api_error(
+        server.post_event(ALICE, &parked("carol")).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    assert!(refused.message.contains("carol"), "{}", refused.message);
+    // Nobody of this Senate, and a principal that is no person.
+    for unknown in ["mallory", "acme", "claude"] {
+        api_error(
+            server.post_event(ALICE, &parked(unknown)).await,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        )
+        .await;
+    }
+    // A child takes nothing over: only people do.
+    let mut takeover = StatusPayload::new(StatusState::Suspended);
+    takeover.takeover = Some(name("bob"));
+    api_error(
+        server
+            .post_event(
+                ALICE,
+                &NewEvent::new(committee(), Kind::Status, child.clone(), "")
+                    .in_thread(root.seq)
+                    .with_meta(meta::STATUS, takeover.value()),
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    // Only its registered Speaker writes as the child.
+    api_error(
+        server.post_event(BOB, &parked("bob")).await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+
+    // Not on a thread put to someone else: an agent's task, another
+    // committee's desk of the same child.
+    let agents = stored(
+        &server,
+        BOB,
+        &NewEvent::new(committee(), Kind::Request, person_addr("bob"), "review")
+            .to(agent_addr("codex")),
+    )
+    .await;
+    let other_desk = stored(
+        &server,
+        BOB,
+        &NewEvent::new(committee(), Kind::Request, person_addr("bob"), "audit")
+            .to("north-desk::ledger::speaker".parse().unwrap()),
+    )
+    .await;
+    for thread in [agents.seq, other_desk.seq] {
+        let mut status = parked("bob");
+        status.thread = Some(thread);
+        api_error(
+            server.post_event(ALICE, &status).await,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        )
+        .await;
+    }
+    // Nor on a thread that is no task at all (a note to the child): 400,
+    // what a Senate from before this answers for every child status.
+    let fyi = stored(
+        &server,
+        BOB,
+        &NewEvent::new(committee(), Kind::Note, person_addr("bob"), "fyi").to(child.clone()),
+    )
+    .await;
+    let mut status = parked("bob");
+    status.thread = Some(fyi.seq);
+    api_error(
+        server.post_event(ALICE, &status).await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+
+    // Resolved in the child: it takes its escalation back, and the thread
+    // is in progress again.
+    let mut back = StatusPayload::new(StatusState::Processing);
+    back.withdraw = true;
+    stored(
+        &server,
+        ALICE,
+        &NewEvent::new(committee(), Kind::Status, child.clone(), "")
+            .in_thread(root.seq)
+            .with_meta(meta::STATUS, back.value()),
+    )
+    .await;
+    let events = server
+        .running
+        .hub
+        .thread(&committee(), root.seq)
+        .await
+        .unwrap();
+    let mut board = TaskBoard::new(server.running.hub.roster().await.unwrap().people());
+    for event in &events {
+        board.observe(event);
+    }
+    let thread = board.get(root.seq).unwrap();
+    assert_eq!(thread.state, StatusState::Processing);
+    assert_eq!(thread.escalated_now(), None);
+    // The person who asked closes a thread put to a child, as any task.
+    stored(
+        &server,
+        BOB,
+        &NewEvent::new(committee(), Kind::Status, person_addr("bob"), "")
+            .in_thread(root.seq)
+            .with_meta(
+                meta::STATUS,
+                StatusPayload::new(StatusState::Archived).value(),
+            ),
+    )
+    .await;
+    server.running.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_team_principal_runs_agents_but_only_a_person_decides() {
     let server = start(None, |c| {

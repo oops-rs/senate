@@ -9,6 +9,14 @@
 //! item where it already is (the thread, Senate.app, the desk). Decisions
 //! a group makes (an agent's proposal, an agreement) never come here.
 //!
+//! A task thread put to a child Senate's office, which that office parked
+//! on the person (an escalation passed up from the child), is offered the
+//! same way and stays as binary: their yes is their go-ahead to the child
+//! in the thread (no agent here is looked up or handed anything; one for
+//! each time the child parks the thread on them, keyed to that
+//! escalation), their no closes the thread. The child's uplink brings
+//! either down to the seat that waits on it.
+//!
 //! # The binding
 //!
 //! Each direct post is bound, durably ([`Hub::registry`](senate_core::Hub::registry)), by its
@@ -53,7 +61,7 @@ use senate_core::{
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use super::tasks::approve_id;
+use super::tasks::{approve_id, child_approve_id, child_desk};
 use super::{Engine, Origin, Pending, PendingAction, Stall, derived_event_id, meta, render};
 use crate::syntax::{Confirmation, confirmation};
 
@@ -189,8 +197,9 @@ fn action_event_id(
 
 /// Where a task approval stands against the log and the thread's state.
 enum Check {
-    /// Waiting on exactly this decision; an approval goes to `agent`.
-    Proceed(Option<SenatorName>),
+    /// Waiting on exactly this decision, which is appended under this id;
+    /// an approval goes to `agent`.
+    Proceed(EventId, Option<SenatorName>),
     /// This very decision is already in the log.
     Landed,
     /// The other decision is already in the log.
@@ -296,7 +305,20 @@ impl Engine {
             .map(|thread| thread.title.clone())
             .unwrap_or_default();
         let l = self.locale(&event.committee);
-        let text = render::direct_task_prompt(l, &event.committee, root, &title, reason);
+        let child = self
+            .committees
+            .get(&event.committee)
+            .and_then(|state| state.board.get(root))
+            .and_then(|thread| match thread.to.as_slice() {
+                [to] if to.as_child().is_some() => Some(to.clone()),
+                _ => None,
+            });
+        let text = match &child {
+            Some(child) => {
+                render::direct_child_prompt(l, &event.committee, root, &title, reason, child)
+            }
+            None => render::direct_task_prompt(l, &event.committee, root, &title, reason),
+        };
         let operation_id = self.op_id(&event.committee, event.seq, &format!("dm#{person}"))?;
         let now = Utc::now();
         let binding = DirectApprovalBinding {
@@ -439,7 +461,7 @@ impl Engine {
         };
         let accepted = match binding.action_kind {
             ActionKind::TaskApprove => match self.check_task(&binding, outcome).await? {
-                Check::Proceed(agent) => Some((approve_or_decline(&binding, outcome), agent)),
+                Check::Proceed(id, agent) => Some((id, agent)),
                 other => {
                     let text = check_text(l, &other);
                     self.post_direct(&binding.user, &text, &refusal_op).await;
@@ -503,7 +525,17 @@ impl Engine {
         outcome: DirectOutcome,
     ) -> Result<Check, Stall> {
         let events = self.hub.thread(&binding.committee, binding.thread).await?;
-        let approved = approve_id(&binding.committee, binding.thread);
+        // Put to a child Senate's office: the approval goes back to it,
+        // one for each time it parks the thread on the person (an agent
+        // here is handed a thread once).
+        let child = events
+            .first()
+            .is_some_and(|root| root.seq == binding.thread && child_desk(root).is_some());
+        let approved = if child {
+            child_approve_id(&binding.committee, binding.thread, &binding.action_id)
+        } else {
+            approve_id(&binding.committee, binding.thread)
+        };
         let declined = decline_id(&binding.committee, binding.thread);
         let has = |id: &EventId| events.iter().any(|e| &e.id == id);
         match (outcome, has(&approved), has(&declined)) {
@@ -533,7 +565,11 @@ impl Engine {
             return Ok(Check::Drift);
         }
         if outcome == DirectOutcome::Cancel {
-            return Ok(Check::Proceed(None));
+            return Ok(Check::Proceed(declined, None));
+        }
+        // No agent here is chosen for what goes back to a child Senate.
+        if child {
+            return Ok(Check::Proceed(approved, None));
         }
         let person = &binding.expected_principal;
         let theirs: Vec<SenatorName> = self.roster.agents_of(person).into_iter().cloned().collect();
@@ -544,7 +580,7 @@ impl Engine {
             .collect();
         let candidates = if in_root.is_empty() { theirs } else { in_root };
         Ok(match candidates.as_slice() {
-            [agent] => Check::Proceed(Some(agent.clone())),
+            [agent] => Check::Proceed(approved, Some(agent.clone())),
             _ => Check::ChooseAgent,
         })
     }
@@ -570,35 +606,46 @@ impl Engine {
         let ack = match binding.action_kind {
             ActionKind::TaskApprove => {
                 match self.check_task(&binding, outcome).await? {
-                    Check::Landed | Check::Proceed(_) => {}
+                    Check::Landed | Check::Proceed(..) => {}
                     other => return self.reopen(key, binding, &check_text(l, &other)).await,
                 }
-                match (outcome, agent) {
-                    (DirectOutcome::Confirm, Some(agent)) => {
+                match outcome {
+                    DirectOutcome::Confirm => {
                         let Some(root) = self.hub.get(&binding.committee, binding.thread).await?
                         else {
                             let text = render::direct_no_longer_waiting(l);
                             return self.reopen(key, binding, &text).await;
                         };
                         let by = Address::senior(&binding.expected_principal);
-                        let agent = Address::senator(&agent);
-                        let (task, processing) =
-                            self.approval_events(&root, &by, &agent, None, None);
+                        let (approval, processing, ack) = if let Some(child) =
+                            child_desk(&root).cloned()
+                        {
+                            // The child's own thread: their yes goes
+                            // back to it, in the thread.
+                            let (approval, processing) =
+                                self.child_approval_events(&root, &by, &child, &binding.action_id);
+                            let ack = render::direct_child_approved(l, &child);
+                            (approval, processing, ack)
+                        } else if let Some(agent) = agent {
+                            let agent = Address::senator(&agent);
+                            let (task, processing) =
+                                self.approval_events(&root, &by, &agent, None, None);
+                            (task, processing, render::handed_off(l, &agent))
+                        } else {
+                            let text = render::direct_choose_agent(l);
+                            return self.reopen(key, binding, &text).await;
+                        };
                         // Both ids are the thread's: whatever landed already
                         // is found, not written twice.
-                        if self.append(task).await?.is_none() {
+                        if self.append(approval).await?.is_none() {
                             // The log refused it for good: nothing landed.
                             let text = render::direct_no_longer_waiting(l);
                             return self.reopen(key, binding, &text).await;
                         }
                         self.append(processing).await?;
-                        render::handed_off(l, &agent)
+                        ack
                     }
-                    (DirectOutcome::Confirm, None) => {
-                        let text = render::direct_choose_agent(l);
-                        return self.reopen(key, binding, &text).await;
-                    }
-                    (DirectOutcome::Cancel, _) => {
+                    DirectOutcome::Cancel => {
                         if self.append(self.decline_event(&binding)).await?.is_none() {
                             let text = render::direct_no_longer_waiting(l);
                             return self.reopen(key, binding, &text).await;
@@ -816,19 +863,12 @@ impl Engine {
     }
 }
 
-fn approve_or_decline(binding: &DirectApprovalBinding, outcome: DirectOutcome) -> EventId {
-    match outcome {
-        DirectOutcome::Confirm => approve_id(&binding.committee, binding.thread),
-        DirectOutcome::Cancel => decline_id(&binding.committee, binding.thread),
-    }
-}
-
 fn check_text(l: senate_core::Locale, check: &Check) -> String {
     match check {
         Check::Landed => render::direct_already_handled(l),
         Check::Opposite => render::direct_opposite(l),
         Check::ChooseAgent => render::direct_choose_agent(l),
-        Check::Drift | Check::Proceed(_) => render::direct_no_longer_waiting(l),
+        Check::Drift | Check::Proceed(..) => render::direct_no_longer_waiting(l),
     }
 }
 

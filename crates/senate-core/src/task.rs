@@ -1,7 +1,8 @@
 //! Task threads: state, triage, and the view derived from them.
 //!
 //! A **task thread** is the thread rooted at a `question` or `request`
-//! addressed to an agent, or at a Speaker `note` carrying
+//! addressed to an agent or to a child Senate's office
+//! (`<child>::<committee>::speaker`), or at a Speaker `note` carrying
 //! [`meta::WORK`] (a work run, [`crate::work`]). Its
 //! state is never stored: [`TaskBoard`] folds it from the log, the same way
 //! [`BriefBuilder`](crate::BriefBuilder) folds the brief, so a restarted
@@ -59,7 +60,10 @@
 //!   the person. A message without `seen` (a chat platform's, an older
 //!   writer) ends it as it always did;
 //! - or whoever made it withdraws it with a `status` carrying
-//!   [`StatusPayload::withdraw`] (the `status` tool's `withdraw_escalation`);
+//!   [`StatusPayload::withdraw`] (the `status` tool's `withdraw_escalation`).
+//!   In a child Senate, the uplink withdraws one too (`from: committee`,
+//!   which no senator can write) once the person it was passed to has
+//!   answered in the Senate above;
 //! - or the thread is archived.
 //!
 //! Meanwhile the agent's own progress updates still change the title, steps
@@ -1105,8 +1109,14 @@ impl TaskBoard {
     }
 
     fn observe_root(&mut self, event: &Event) {
+        // Put to an agent here, or to a child Senate's office: the child
+        // reports on the thread as an agent would (it parks it on a person,
+        // resumes it, answers it). `agents` stays this Senate's own.
         let is_task = (matches!(event.kind, Kind::Question | Kind::Request)
-            && event.to.iter().any(|a| self.people.is_agent_address(a)))
+            && event
+                .to
+                .iter()
+                .any(|a| self.people.is_agent_address(a) || a.as_child().is_some()))
             || crate::work::is_work_root(event);
         let agents = event
             .to
@@ -1280,11 +1290,15 @@ impl TaskBoard {
                 };
                 let archives = status.state == StatusState::Archived;
                 let takes = status.takeover.is_some();
+                // Its author takes an escalation back; so does the Senate
+                // above, when the person it was passed to answered there
+                // (`from: committee` is written in process only, by the
+                // uplink: no senator can append as it).
                 let withdraws = status.withdraw
                     && thread
                         .escalation
                         .as_ref()
-                        .is_some_and(|e| e.by == event.from);
+                        .is_some_and(|e| e.by == event.from || event.from == Address::Committee);
                 if archives || takes {
                     thread.escalation = None;
                 } else if withdraws && let Some(gone) = thread.escalation.take() {
@@ -2327,6 +2341,84 @@ mod tests {
         let t = log.board().get(root).unwrap().clone();
         assert!(t.escalation.is_none());
         assert!(t.waits_on_person(&name("wendell"), Seq(0)).is_none());
+    }
+
+    /// A root put to a child Senate's office is a task thread: the child
+    /// parks it on a person and takes that back like an agent does, and it
+    /// is nobody's agent's here.
+    #[test]
+    fn a_root_put_to_a_child_senate_is_a_task_thread_of_no_local_agent() {
+        let child = addr("wyak::refund-v2::speaker");
+        let mut log = Log(Vec::new());
+        let root = log.push(
+            NewEvent::new(c(), Kind::Request, addr("senator::wendell"), "ship it")
+                .to(child.clone()),
+        );
+        let t = log.board().get(root).unwrap().clone();
+        assert_eq!(t.state, StatusState::Processing);
+        assert_eq!(t.agents().count(), 0, "a child Senate is no local agent");
+        assert!(!t.is_for(&path("cursor")));
+        assert!(log.board().threads_for(&path("cursor"), None).is_empty());
+        assert_eq!(t.waits(), Some(WaitsOn::Agents));
+        // A note to a child is no task, and neither is a question to a person.
+        let note = log.push(
+            NewEvent::new(c(), Kind::Note, addr("senator::wendell"), "fyi").to(child.clone()),
+        );
+        assert!(log.board().get(note).is_none());
+        // The child parks it on a person.
+        let mut parked = StatusPayload::new(StatusState::Suspended);
+        parked.escalated_to = Some(name("wendell"));
+        parked.reason = Some("which branch?".into());
+        let asked = log.push(status(root, child.clone(), parked));
+        let t = log.board().get(root).unwrap().clone();
+        assert_eq!(t.state, StatusState::Suspended);
+        assert_eq!(t.escalated_now(), Some(&name("wendell")));
+        let escalation = t.escalation.clone().unwrap();
+        assert_eq!((escalation.by, escalation.seq), (child.clone(), asked));
+        assert!(t.waits_on_person(&name("wendell"), Seq(0)).is_some());
+        // Resolved in the child: it takes its own escalation back.
+        let mut back = StatusPayload::new(StatusState::Processing);
+        back.withdraw = true;
+        log.push(status(root, child.clone(), back));
+        let t = log.board().get(root).unwrap().clone();
+        assert!(t.escalation.is_none());
+        assert_eq!(t.state, StatusState::Processing);
+        assert_eq!(t.waits(), Some(WaitsOn::Agents));
+        // The person's own word ends one as well.
+        let mut again = StatusPayload::new(StatusState::Suspended);
+        again.escalated_to = Some(name("wendell"));
+        log.push(status(root, child.clone(), again));
+        log.push(
+            NewEvent::new(c(), Kind::Note, addr("senator::wendell"), "go ahead")
+                .to(child)
+                .in_thread(root),
+        );
+        let t = log.board().get(root).unwrap().clone();
+        assert!(t.escalation.is_none());
+        assert_eq!(t.state, StatusState::Processing);
+    }
+
+    /// In a child Senate the uplink (`from: committee`) withdraws an
+    /// agent's escalation once it was answered above; a plain status of
+    /// its does not, and it withdraws nothing where nothing is in force.
+    #[test]
+    fn the_uplink_withdraws_an_escalation_answered_above() {
+        let (mut log, root) = the_real_sequence();
+        log.push(status(
+            root,
+            Address::Committee,
+            StatusPayload::new(StatusState::Processing),
+        ));
+        assert!(log.board().get(root).unwrap().escalation.is_some());
+        let mut back = StatusPayload::new(StatusState::Processing);
+        back.withdraw = true;
+        log.push(status(root, Address::Committee, back));
+        let t = log.board().get(root).unwrap().clone();
+        assert!(t.escalation.is_none());
+        assert_eq!(t.state, StatusState::Processing);
+        assert_eq!(t.waits(), Some(WaitsOn::Agents));
+        let w = t.waits_on_person(&name("wendell"), Seq(0)).unwrap();
+        assert!(w.escalation.is_none(), "no longer parked on the person");
     }
 
     #[test]
