@@ -684,6 +684,12 @@ pub enum Action {
         /// Asks for an answer, rather than only saying something.
         question: bool,
     },
+    /// Set a committee alias for a senator the person runs (`senate alias`).
+    SetAlias {
+        senator: AliasName,
+        alias: SenatorName,
+        committee: Option<CommitteeId>,
+    },
 }
 
 impl Action {
@@ -753,6 +759,15 @@ impl Action {
                 committee,
                 marks: vec![senate_machine::ipc::ThreadSeen { thread, seen }],
             },
+            Action::SetAlias {
+                senator,
+                alias,
+                committee,
+            } => Request::SetAlias {
+                senator,
+                alias,
+                committee,
+            },
             Action::Approvals => Request::Approvals,
             Action::Docket => Request::Docket {
                 session,
@@ -817,6 +832,7 @@ impl Action {
             | Action::Accept { committee, .. }
             | Action::MarkRead { committee, .. }
             | Action::Say { committee, .. } => Some(committee),
+            Action::SetAlias { committee, .. } => committee.as_ref(),
             Action::Approvals
             | Action::Docket
             | Action::Approve { .. }

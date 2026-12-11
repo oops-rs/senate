@@ -926,6 +926,14 @@ impl<S: Sink> Driver<S> {
                 self.refresh_sessions().await;
                 r
             }
+            Action::SetAlias { .. } => {
+                let r = self.link.call::<Value>(&request).await;
+                if r.is_ok() {
+                    self.refresh_aliases(true).await;
+                    self.refresh_sessions().await;
+                }
+                r
+            }
         };
         if let Some(committee) = action.committee() {
             self.refresh_committee(committee).await;

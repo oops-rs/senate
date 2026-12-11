@@ -8,6 +8,9 @@ struct MemberRow: View {
     let chair: Bool
     let secretarySessionID: String?
     var selected = false
+    /// Compact inspector typography (`11.5pt` name, `10.5pt` metadata) when
+    /// rendered inside the narrow Inspector panel.
+    var compact = false
     let openSession: (String) -> Void
     @State private var hovered = false
 
@@ -50,7 +53,9 @@ struct MemberRow: View {
 
     private var row: some View {
         let detail = metadata
-        return HStack(spacing: 7) {
+        let nameFont: Font = compact ? .system(size: 11.5) : Theme.Fonts.row
+        let metaFont: Font = compact ? .system(size: 10.5) : Theme.Fonts.meta
+        return HStack(spacing: compact ? 6 : 7) {
             if let session {
                 SessionMark(runtime: session.runtime, status: session.status)
             } else {
@@ -60,7 +65,7 @@ struct MemberRow: View {
             }
             HStack(spacing: Theme.Space.xs) {
                 Text(verbatim: member.displayName)
-                    .font(Theme.Fonts.row.weight(member.active ? .medium : .regular))
+                    .font(nameFont.weight(member.active ? .medium : .regular))
                     .foregroundStyle(member.active ? Theme.onSurface : Theme.onSurfaceVariant)
                     .lineLimit(1)
                 if chair {
@@ -84,7 +89,7 @@ struct MemberRow: View {
             .font(.system(size: 10, weight: .medium))
             if !detail.isEmpty {
                 Text(verbatim: "· \(detail)")
-                    .font(Theme.Fonts.meta)
+                    .font(metaFont)
                     .foregroundStyle(Theme.onSurfaceVariant)
                     .lineLimit(1)
                     .layoutPriority(-1)
@@ -97,7 +102,7 @@ struct MemberRow: View {
                     Text(verbatim: presence)
                 }
             }
-            .font(Theme.Fonts.meta)
+            .font(metaFont)
             .foregroundStyle(Theme.onSurfaceVariant)
             .lineLimit(1)
             .layoutPriority(1)

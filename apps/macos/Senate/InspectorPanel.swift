@@ -330,6 +330,14 @@ private struct InspectorContext: View {
 
 /// A titled group of the inspector, matching Xcode's compact section header
 /// with a hairline divider above it.
+/// Compact typography shared across the Inspector panel (matching Xcode's
+/// 11–11.5pt inspector scale rather than the 14pt sidebar scale).
+private enum InspectorFonts {
+    static let row = Font.system(size: 11.5)
+    static let meta = Font.system(size: 10.5)
+    static let mono = Font.system(size: 11, design: .monospaced)
+}
+
 private struct InspectorGroup<Content: View>: View {
     let title: String
     var count: Int?
@@ -479,11 +487,7 @@ private struct SessionFacts: View {
         let s = session
         let roster = s.committee.flatMap { c in store.roster.first { $0.committee == c } }
         InspectorGroup(title: L("inspector.senator"), showsDivider: false) {
-            Fact(label: L("inspector.alias")) {
-                Text(verbatim: s.displayName)
-                    .fontWeight(.medium)
-                    .textSelection(.enabled)
-            }
+            SessionAliasFact(store: store, session: s)
             Fact(label: L("inspector.senator_id")) {
                 Text(verbatim: Mentions.id(s.mention))
                     .font(.system(size: 11, design: .monospaced))
@@ -587,6 +591,106 @@ private struct SessionFacts: View {
                 }
             }
         }
+    }
+}
+
+/// The session's alias row with inline editing (`senate alias`).
+private struct SessionAliasFact: View {
+    let store: CoreStore
+    let session: SessionLine
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+
+    private var senatorId: String { Mentions.id(session.mention) }
+    private var busy: Bool { store.isBusy("alias:\(senatorId)") }
+
+    /// The bare alias name (without a `committee::` prefix), or empty when the
+    /// session has no alias yet.
+    private var currentAlias: String {
+        let name = session.displayName
+        if name == senatorId { return "" }
+        if let range = name.range(of: "::", options: .backwards) {
+            return String(name[range.upperBound...])
+        }
+        return name
+    }
+
+    var body: some View {
+        Fact(label: L("inspector.alias"), actionable: true) {
+            if editing {
+                HStack(spacing: 4) {
+                    TextField(L("inspector.alias"), text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .font(.system(size: 11.5))
+                        .focused($focused)
+                        .disabled(busy)
+                        .onSubmit { save() }
+                        .onExitCommand { cancel() }
+                    Button { save() } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.primary)
+                    .disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help(LFallback("config.save", "Save"))
+                    Button { cancel() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .disabled(busy)
+                    .help(L("close.cancel"))
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(verbatim: session.displayName)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 0)
+                    if busy {
+                        ProgressView().controlSize(.mini)
+                    } else if store.state.online {
+                        Button {
+                            draft = currentAlias
+                            editing = true
+                            focused = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(LFallback("inspector.edit_alias", "Rename alias"))
+                        .accessibilityLabel(LFallback("inspector.edit_alias", "Rename alias"))
+                    }
+                }
+            }
+        }
+        .onChange(of: session.sessionId) { editing = false }
+    }
+
+    private func save() {
+        let next = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !next.isEmpty else { return }
+        if next == currentAlias {
+            editing = false
+            return
+        }
+        Task {
+            let ok = await store.setAlias(senator: senatorId, alias: next, committee: session.committee)
+            if ok { editing = false }
+        }
+    }
+
+    private func cancel() {
+        editing = false
+        focused = false
     }
 }
 
@@ -802,11 +906,11 @@ private struct InspectorWorkRow: View {
         } label: {
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: Mentions.shared.plain(title, committee: committee))
-                    .font(Theme.Fonts.row)
+                    .font(InspectorFonts.row)
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 Text(verbatim: meta)
-                    .font(Theme.Fonts.meta)
+                    .font(InspectorFonts.meta)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -895,7 +999,14 @@ private struct CommitteeFacts: View {
             }
         }
         CommitteeStanding(store: store, committee: committee)
-        let dirs = Array(Set((store.state.groups.first { $0.committee == committee }?.sessions ?? []).map(\.dir))).sorted()
+        let sessions = store.state.groups.first { $0.committee == committee }?.sessions ?? []
+        let liveDirs = sessions
+            .filter { $0.status != .stopped && !$0.dir.isEmpty }
+            .map(\.dir)
+        let dirs = Array(Set(liveDirs.isEmpty
+            ? sessions.map(\.dir).filter { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) }
+            : liveDirs
+        )).sorted()
         if !dirs.isEmpty {
             InspectorGroup(title: L("inspector.workspace")) {
                 ForEach(dirs, id: \.self) { dir in
@@ -903,7 +1014,7 @@ private struct CommitteeFacts: View {
                         revealInFinder(dir)
                     } value: {
                         Text(verbatim: dir)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(InspectorFonts.mono)
                             .foregroundStyle(Theme.onSurface)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1272,7 +1383,7 @@ private struct CommitteeContext: View {
         InspectorGroup(title: L("inspector.threads"), count: threads.isEmpty ? nil : threads.count) {
             if threads.isEmpty {
                 Text(verbatim: L("inspector.no_threads"))
-                    .font(Theme.Fonts.meta)
+                    .font(InspectorFonts.meta)
                     .foregroundStyle(Theme.onSurfaceVariant)
                     .padding(.horizontal, Theme.Space.xs)
             }
@@ -1284,18 +1395,18 @@ private struct CommitteeContext: View {
                         ThreadStateMark(state: t.state, waiting: t.waitsOn != nil && t.state != "archived")
                         VStack(alignment: .leading, spacing: 1) {
                             Text(verbatim: Mentions.shared.plain(t.title, committee: t.committee))
-                                .font(Theme.Fonts.row.weight(store.threads.unread(t) ? .semibold : .regular))
+                                .font(InspectorFonts.row.weight(store.threads.unread(t) ? .semibold : .regular))
                                 .foregroundStyle(Theme.onSurface)
                                 .lineLimit(2)
                             Text(verbatim: ThreadParties.line(t))
-                                .font(Theme.Fonts.meta)
+                                .font(InspectorFonts.meta)
                                 .foregroundStyle(Theme.onSurfaceVariant)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
                         if let at = t.lastAt {
                             Ago(date: at)
-                                .font(Theme.Fonts.meta)
+                                .font(InspectorFonts.meta)
                                 .foregroundStyle(Theme.onSurfaceVariant)
                         }
                     }
@@ -1308,7 +1419,7 @@ private struct CommitteeContext: View {
             ) {
                 Button(L("inspector.show_all")) { store.place = .threads(committee) }
                     .buttonStyle(.plain)
-                    .font(Theme.Fonts.meta)
+                    .font(InspectorFonts.meta)
                     .foregroundStyle(Theme.primary)
                     .padding(.horizontal, Theme.Space.xs)
                     .padding(.top, 2)
@@ -1328,7 +1439,7 @@ private struct CommitteeContext: View {
         InspectorGroup(title: L("inspector.members"), count: members.isEmpty ? nil : members.count) {
             if members.isEmpty {
                 Text(verbatim: L("inspector.no_members"))
-                    .font(Theme.Fonts.meta)
+                    .font(InspectorFonts.meta)
                     .foregroundStyle(Theme.onSurfaceVariant)
                     .padding(.horizontal, Theme.Space.xs)
             }
@@ -1340,7 +1451,8 @@ private struct CommitteeContext: View {
                     session: session,
                     chair: member.senatorId == roster?.chairId,
                     secretarySessionID: store.secretarySession?.sessionId,
-                    selected: current
+                    selected: current,
+                    compact: true
                 ) { id in
                     store.place = .session(id)
                 }

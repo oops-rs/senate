@@ -514,6 +514,33 @@ impl AppCore {
         .await
     }
 
+    /// Set a committee alias for a senator the person runs (`senate alias`).
+    pub async fn set_alias(
+        &self,
+        senator: String,
+        alias: String,
+        committee: Option<String>,
+    ) -> Result<(), CoreError> {
+        let senator = senator.trim().parse().map_err(|e| CoreError::Invalid {
+            message: format!("senator: {e}"),
+        })?;
+        let alias = alias.trim().parse().map_err(|e| CoreError::Invalid {
+            message: format!("alias: {e}"),
+        })?;
+        let committee = committee
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| self.committee_id(c))
+            .transpose()?;
+        self.act(Action::SetAlias {
+            senator,
+            alias,
+            committee,
+        })
+        .await
+    }
+
     /// Answer an approval request. The first answer wins across the TUI,
     /// the app and any chat platform; a late one fails with the daemon's
     /// reason.

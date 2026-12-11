@@ -1164,6 +1164,15 @@ final class CoreStore {
         return ok
     }
 
+    @discardableResult
+    func setAlias(senator: String, alias: String, committee: String?) async -> Bool {
+        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return await run("alias:\(senator)") { core in
+            try await core.setAlias(senator: senator, alias: trimmed, committee: committee)
+        }
+    }
+
     func loadConference(_ id: String) async {
         guard let core else { return }
         do {
