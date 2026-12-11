@@ -245,8 +245,9 @@ use crate::session::{Runtime, Session};
 use crate::state::QueueCounts;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-/// Longest accepted line, in bytes.
-pub const MAX_LINE: usize = 1 << 20;
+/// Longest accepted line, in bytes (16 MiB — enough for large docket/inbox
+/// replies while still bounded on the local same-UID IPC socket).
+pub const MAX_LINE: usize = 16 << 20;
 /// Separate from the JSON line budget: an authorized SessionDrop transfer
 /// sends exactly this many bytes at most after the daemon says it is ready.
 pub const MAX_SESSION_DROP_BYTES: u32 = 20 * 1024 * 1024;

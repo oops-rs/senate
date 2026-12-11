@@ -26,11 +26,13 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::ipc::{
-    MAX_LINE, TimelineDirection, TimelineItem, TimelineKind, TimelineToolDetail, TimelineToolStatus,
+    TimelineDirection, TimelineItem, TimelineKind, TimelineToolDetail, TimelineToolStatus,
 };
 use crate::session::{Runtime, Session};
 
-const FRAME_BUDGET: usize = MAX_LINE - 8192;
+// Keep timeline frames at ~1 MiB for responsive streaming even though IPC
+// accepts larger single-shot replies (such as docket/inbox snapshots).
+const FRAME_BUDGET: usize = (1 << 20) - 8192;
 const RETAINED_RECORD_CAPACITY: usize = 1024 * 1024;
 const MAX_ITEMS: usize = 300;
 
