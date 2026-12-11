@@ -271,6 +271,11 @@ impl Model {
             WatchEvent::Status(status) => {
                 crate::names::update(|n| {
                     n.people = status.people.clone();
+                    n.senates = status
+                        .roles
+                        .iter()
+                        .filter_map(|r| r.senate.as_ref().map(|p| p.name().clone()))
+                        .collect();
                     // Child Senates by name, whichever Senate reported them.
                     for child in status.roles.iter().flat_map(|r| &r.children) {
                         n.children.retain(|c| c.name != child.name);
