@@ -458,11 +458,12 @@ impl Watch {
         let db = open(&path, stamp)?;
         let tx = db.unchecked_transaction()?;
         let trajectory = verify(&tx, &path, true)?;
-        // A status-index lookup finds calls already in flight before the
-        // cursor. Refresh them by primary key until they settle.
+        // A status-index lookup finds calls already in flight at or before the
+        // cursor (including a still-streaming reply at `high`). Refresh them by
+        // primary key until they settle.
         let high = index(after);
         let mut query =
-            tx.prepare("SELECT idx FROM steps WHERE status IN (1,2,8,9,11) AND idx < ?1")?;
+            tx.prepare("SELECT idx FROM steps WHERE status IN (1,2,8,9,11) AND idx <= ?1")?;
         let pending = query
             .query_map([high], |row| row.get(0))?
             .map(|row| row.map(|idx| (idx, Vec::new())))
@@ -538,6 +539,11 @@ impl Watch {
                 // Re-send the cursor row in case it changed between the page
                 // and subscription. The consumer merges by seq.
                 changed.extend(last.items.iter().cloned().map(|item| (item.seq, item)));
+                if proto::running(last.status) {
+                    pending
+                        .entry(last.idx)
+                        .or_insert_with(|| last.items.clone());
+                }
             }
             anchor = Some(last.anchor());
         }
@@ -798,6 +804,86 @@ mod tests {
                 } if c == "commons"
             )),
             "expected updates() to scan past {skipped} cleared steps and find seq 416, got: {items:?}"
+        );
+    }
+
+    #[test]
+    fn watch_tracks_streaming_cursor_step_until_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("442df79f-a565-400b-a774-dbeece66f1e6.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA user_version = 1;
+             CREATE TABLE battle_mode_infos(idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE executor_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+             CREATE TABLE parent_references(idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE steps(
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER,
+                 status INTEGER,
+                 has_subtrajectory NUMERIC,
+                 metadata BLOB,
+                 error_details BLOB,
+                 permissions BLOB,
+                 task_details BLOB,
+                 render_info BLOB,
+                 step_payload BLOB,
+                 step_format INTEGER
+             );
+             CREATE TABLE trajectory_meta(
+                 trajectory_id TEXT PRIMARY KEY,
+                 cascade_id TEXT,
+                 trajectory_type INTEGER,
+                 source INTEGER
+             );
+             CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB);
+             INSERT INTO trajectory_meta VALUES ('traj-2', '442df79f-a565-400b-a774-dbeece66f1e6', 1, 1);
+             INSERT INTO trajectory_metadata_blob VALUES ('main', X'');",
+        )
+        .unwrap();
+
+        let make_planner_payload = |status: u64, text: &str| {
+            let mut planner = Vec::new();
+            pb_bytes(1, text.as_bytes(), &mut planner);
+            let mut payload = Vec::new();
+            pb_int(1, 15, &mut payload);
+            pb_int(4, status, &mut payload);
+            pb_bytes(20, &planner, &mut payload);
+            payload
+        };
+
+        let partial = "看 [tasks.rs:322-330](file:///Users/wendell/.cargo/registry/";
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, metadata, step_payload, step_format)
+             VALUES (0, 15, 2, X'', ?1, 0)",
+            params![make_planner_payload(2, partial)],
+        )
+        .unwrap();
+
+        // Initial page returns the in-flight partial reply at idx = 0.
+        let page = page_for(&db_path, Direction::Tail, None, 20, None).unwrap();
+        let after = page.items.last().unwrap().seq;
+        let mut watch = Watch::open(db_path.clone(), after).unwrap();
+        let _ = watch.updates(&db_path).unwrap();
+
+        // Now Antigravity finishes streaming idx = 0 and marks it done (status = 3).
+        let full =
+            "看 [tasks.rs:322-330](file:///Users/wendell/.cargo/registry/src/tasks.rs) 完整内容";
+        conn.execute(
+            "UPDATE steps SET status = 3, step_payload = ?1 WHERE idx = 0",
+            params![make_planner_payload(3, full)],
+        )
+        .unwrap();
+        // Bump mtime/size so Stamp::read observes the update immediately.
+        let items = watch.updates(&db_path).unwrap();
+        assert!(
+            items.iter().any(|item| matches!(
+                &item.kind,
+                TimelineKind::AssistantMessage { text } if text == full
+            )),
+            "expected completed reply for cursor step idx=0, got: {items:?}"
         );
     }
 }
