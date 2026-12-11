@@ -156,6 +156,11 @@ pub enum SpeakerMsg {
         committee: CommitteeId,
         group: String,
     },
+    /// A mirror group's presence card is due for a refresh (debounced).
+    PresenceCardDue {
+        committee: CommitteeId,
+        group: String,
+    },
     /// A committee's digest of its discussion is due: its daily time came,
     /// or a busy stretch went quiet.
     DigestDue {
@@ -284,6 +289,9 @@ impl Actor for Speaker {
             SpeakerMsg::PinnedDue(committee) => engine.on_pinned_due(committee).await,
             SpeakerMsg::AnnouncementDue { committee, group } => {
                 engine.on_announcement_due(committee, group).await
+            }
+            SpeakerMsg::PresenceCardDue { committee, group } => {
+                engine.on_presence_card_due(committee, group).await;
             }
             SpeakerMsg::DigestDue { committee, trigger } => {
                 engine.on_digest_due(committee, trigger).await;

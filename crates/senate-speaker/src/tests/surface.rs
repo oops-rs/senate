@@ -189,6 +189,11 @@ struct State {
     directs: Vec<DirectPost>,
     /// operation id → (user, markdown, the answer).
     direct_operations: HashMap<String, (String, String, Posted)>,
+    card_post_faults: VecDeque<SurfaceError>,
+    card_update_faults: VecDeque<SurfaceError>,
+    /// Every `post_card` and `update_card` call, answered or not:
+    /// `post:<operation id>` / `update:<operation id>`.
+    card_calls: Vec<String>,
 }
 
 #[derive(Default)]
@@ -259,6 +264,26 @@ impl FakeSurface {
         self.cards()
             .into_iter()
             .find(|c| c.first.title == title || c.now.title == title)
+    }
+
+    /// Every card call that reached the surface, replays and failures
+    /// included: `post:<operation id>` / `update:<operation id>`.
+    pub(crate) fn card_calls(&self) -> Vec<String> {
+        self.lock().card_calls.clone()
+    }
+
+    /// Someone deleted the card `message_ref` in the group: an update of it
+    /// is refused from now on.
+    pub(crate) fn delete_card(&self, message_ref: &str) {
+        self.lock().cards.retain(|c| c.message_ref != message_ref);
+    }
+
+    pub(crate) fn fail_next_card_post(&self, error: SurfaceError) {
+        self.lock().card_post_faults.push_back(error);
+    }
+
+    pub(crate) fn fail_next_card_update(&self, error: SurfaceError) {
+        self.lock().card_update_faults.push_back(error);
     }
 
     pub(crate) fn pins(&self) -> Vec<String> {
@@ -534,8 +559,12 @@ impl ChatSurface for FakeSurface {
         operation_id: &str,
     ) -> Result<Posted, SurfaceError> {
         let mut state = self.lock();
+        state.card_calls.push(format!("post:{operation_id}"));
         if !state.caps.cards {
             return unsupported("cards");
+        }
+        if let Some(error) = state.card_post_faults.pop_front() {
+            return Err(error);
         }
         if let Some((first_target, first_card, first)) =
             state.card_operations.get(operation_id).cloned()
@@ -575,8 +604,12 @@ impl ChatSurface for FakeSurface {
         operation_id: &str,
     ) -> Result<(), SurfaceError> {
         let mut state = self.lock();
+        state.card_calls.push(format!("update:{operation_id}"));
         if !state.caps.cards {
             return unsupported("card updates");
+        }
+        if let Some(error) = state.card_update_faults.pop_front() {
+            return Err(error);
         }
         let payload = (message_ref.to_owned(), card.clone());
         if let Some(first) = state.update_operations.get(operation_id) {

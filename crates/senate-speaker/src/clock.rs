@@ -37,6 +37,15 @@ impl Zone {
         }
     }
 
+    /// `ts` as a card shows it here: `05-03 14:32`.
+    pub fn stamp(self, ts: DateTime<Utc>) -> String {
+        const FORMAT: &str = "%m-%d %H:%M";
+        match self {
+            Self::Local => ts.with_timezone(&Local).format(FORMAT).to_string(),
+            Self::Named(tz) => ts.with_timezone(&tz).format(FORMAT).to_string(),
+        }
+    }
+
     /// Today here.
     pub fn today(self) -> NaiveDate {
         self.date_of(Utc::now())

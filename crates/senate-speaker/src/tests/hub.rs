@@ -31,6 +31,11 @@ struct State {
     /// A registry write whose value's `state` is this lands, then fails: a
     /// crash right after a durable write, as the writer sees it.
     halt_after: Option<String>,
+    /// The hub keeps no registry at all.
+    no_registry: bool,
+    /// Registry writes that still land before every later one fails
+    /// (`None`: they all land).
+    registry_puts_left: Option<usize>,
 }
 
 /// Each one is a fresh log with its own epoch, as a restarted `memory:`
@@ -272,6 +277,17 @@ impl MemoryHub {
         self.lock().registry.insert(key.to_owned(), value);
     }
 
+    /// A hub that keeps no registry: reads and writes are unavailable.
+    pub(crate) fn drop_registry(&self) {
+        self.lock().no_registry = true;
+    }
+
+    /// The next `landing` registry writes land; every one after them fails
+    /// and stores nothing (`None`: they all land again).
+    pub(crate) fn fail_registry_puts_after(&self, landing: Option<usize>) {
+        self.lock().registry_puts_left = landing;
+    }
+
     /// The next registry write whose `state` field is `state` is stored and
     /// then reported as failed, once.
     pub(crate) fn halt_after_registry_state(&self, state: &str) {
@@ -438,6 +454,9 @@ impl Hub for MemoryHub {
     }
 
     async fn registry(&self, prefix: &str) -> Result<Vec<(String, serde_json::Value)>, HubError> {
+        if self.lock().no_registry {
+            return Err(HubError::Unavailable("this hub keeps no registry".into()));
+        }
         Ok(self.registry_entries(prefix))
     }
 
@@ -447,6 +466,16 @@ impl Hub for MemoryHub {
         value: Option<serde_json::Value>,
     ) -> Result<(), HubError> {
         let mut state = self.lock();
+        if state.no_registry {
+            return Err(HubError::Unavailable("this hub keeps no registry".into()));
+        }
+        match &mut state.registry_puts_left {
+            Some(0) => {
+                return Err(HubError::Unavailable("the registry write failed".into()));
+            }
+            Some(left) => *left -= 1,
+            None => {}
+        }
         let halt = match &value {
             Some(value) => {
                 let halt = state.halt_after.as_deref().is_some_and(|wanted| {

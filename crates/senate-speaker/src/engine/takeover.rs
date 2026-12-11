@@ -6,18 +6,27 @@
 //! agent is never answered from another's checkpoint, nor rerouted to a
 //! sibling of the same person.
 //!
-//! # Lines in the mirror group
+//! # Presence in the mirror group
 //!
-//! Each `presence` transition (written by the server, `from: committee`) is
-//! one root line in the mirror group (the Agent group when there is one),
-//! e.g. `[senator::claude] 失联` / `[senator::claude] absent`,
-//! `… taken over by the Speaker`, `… reassigned → [senator::copilot]`.
+//! Each `presence` transition (written by the server, `from: committee`)
+//! shows in the mirror group (the Agent group when there is one):
+//!
+//! - **On the presence card.** An agent going `online`, `disconnected` or
+//!   `absent` is no line of its own: it refreshes the group's one presence
+//!   card, debounced, so several seats changing at once are one edit
+//!   ([`presence_card`](super::presence_card); a surface without cards gets
+//!   one line for them all).
+//! - **As a line**, when it is an alert: `… taken over by the Speaker`,
+//!   `… reassigned → [senator::copilot]`, and an agent back `online` from
+//!   either. These refresh the card too.
+//!
 //! At output level "answers only" just `absent`, `taken_over` and `online`
-//! are posted; otherwise every transition. Each hand-off `checkpoint`
-//! (trigger `handoff`) is one line too, at "status" and "everything"; other
-//! checkpoints (a commit, the interval, a session end, the tool) are not
-//! posted, only logged and in the brief. Both are the event's copy in that
-//! group, so a replay posts nothing twice.
+//! are said in lines; otherwise every transition (the card shows every seat
+//! at any level). Each hand-off `checkpoint` (trigger `handoff`) is one
+//! line, at "status" and "everything"; other checkpoints (a commit, the
+//! interval, a session end, the tool) are not posted, only logged and in
+//! the brief. A line is the event's copy in that group, so a replay posts
+//! nothing twice.
 //!
 //! # Takeover
 //!
@@ -151,9 +160,10 @@ impl Engine {
             .collect()
     }
 
-    /// A `presence` transition: its line in the mirror group; questions
-    /// waiting on an agent that is now away are due; an agent back from a
-    /// takeover gets its mailbox handed back.
+    /// A `presence` transition: the mirror group's presence card is
+    /// refreshed, and an alert gets its line; questions waiting on an agent
+    /// that is now away are due; an agent back from a takeover gets its
+    /// mailbox handed back.
     pub(super) async fn on_presence(&mut self, event: &Event) -> Result<(), Stall> {
         let l = self.locale(&event.committee);
         if event.from != Address::Committee {
@@ -176,15 +186,27 @@ impl Engine {
                 payload.state,
                 PresenceState::Absent | PresenceState::TakenOver | PresenceState::Online
             );
-        if wanted && let Some(group) = &group {
-            self.post_line(
-                event,
-                group,
-                group.clone(),
+        // A takeover, a reassignment, and an agent back from either keep a
+        // line of their own; any other transition only moves the card.
+        let alert = matches!(
+            payload.state,
+            PresenceState::TakenOver | PresenceState::Reassigned
+        ) || (payload.state == PresenceState::Online
+            && (previous == Some(PresenceState::TakenOver)
+                || payload.previous == Some(PresenceState::Reassigned)));
+        if let Some(group) = &group {
+            let line = wanted.then(|| {
                 self.seat_names()
-                    .display_bylines(&render::presence_line(l, &payload), &event.committee),
-            )
-            .await?;
+                    .display_bylines(&render::presence_line(l, &payload), &event.committee)
+            });
+            let line = match line {
+                Some(line) if alert => {
+                    self.post_line(event, group, group.clone(), line).await?;
+                    None
+                }
+                line => line,
+            };
+            self.presence_changed(&event.committee, group, &payload.agent, event.seq, line);
         }
         match payload.state {
             PresenceState::Absent | PresenceState::TakenOver => {
