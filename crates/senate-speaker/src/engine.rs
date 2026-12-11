@@ -267,10 +267,12 @@ pub(crate) enum Stall {
     Surface(String),
 }
 
-/// A checked operation either stalls for retry or is permanently refused.
+/// A checked operation either stalls for retry, is permanently refused, or
+/// is not run for a reason to say as it is (a relay to a seat that is gone).
 enum ActionError {
     Retry(Stall),
     Refused,
+    NotRun(String),
 }
 
 impl From<Stall> for ActionError {
@@ -3586,13 +3588,20 @@ impl Engine {
             let text = render::unknown_targets(l, &unknown, &self.roster);
             return self.say(chat, &text).await;
         }
+        let committee = self.acting_committee(chat);
+        // The roster is the whole Senate's: an agent it knows may have no
+        // seat on this committee (unseated, or never seated here), and
+        // nothing written for it would be delivered or answered.
+        let to: Vec<Address> = recipients.iter().map(|(to, _)| to.clone()).collect();
+        if let Some(text) = self.not_seated(l, &committee, &to).await? {
+            return self.say(chat, &text).await;
+        }
         let kind = match kind {
             RelayKind::Question => Kind::Question,
             RelayKind::Note => Kind::Note,
             RelayKind::Request => Kind::Request,
         };
         let seq = agent::event_key(chat);
-        let committee = self.acting_committee(chat);
         let mut relay = NewEvent::new(committee.clone(), kind.clone(), Address::Speaker, body)
             .with_id(derived_event_id(&["relay", committee.as_str(), &seq]));
         // Attribution only: a simulated chat keeps its person for the record,
@@ -3845,6 +3854,7 @@ impl Engine {
             Ok(text) => Ok(text),
             Err(ActionError::Retry(stall)) => Err(stall),
             Err(ActionError::Refused) => Ok(render::action_not_allowed(l)),
+            Err(ActionError::NotRun(why)) => Ok(why),
         }
     }
 
@@ -3955,6 +3965,10 @@ impl Engine {
                 })
             }
             PendingAction::Relay { event } => {
+                // Restated a while ago: a seat it names may be gone since.
+                if let Some(text) = self.not_seated(l, &event.committee, &event.to).await? {
+                    return Err(ActionError::NotRun(text));
+                }
                 let relayed = self.append_action((**event).clone(), strict).await?;
                 Ok(match relayed {
                     Some(event) => render::with_manual_pull(

@@ -2833,6 +2833,47 @@ pub(crate) fn seat_removed(l: Locale, seat: &str) -> String {
     }
 }
 
+/// A relay named agents (`gone`, as people are shown them) with no seat on
+/// the committee now: unseated since, or never seated there. Nothing was
+/// sent; `seated` are the agents that do sit there.
+pub(crate) fn not_seated(l: Locale, gone: &[String], seated: &[String]) -> String {
+    let names = join(l, gone.iter().cloned());
+    let here = join(l, seated.iter().cloned());
+    match (l, seated.is_empty()) {
+        (Locale::Zh, false) => format!(
+            "席位 {names} 已退席或不在当前委员会，消息没有转出。当前在席的 agent：{here}。请改转给其中一位，或请该席位的负责人让它重新入席。"
+        ),
+        (Locale::Zh, true) => format!(
+            "席位 {names} 已退席或不在当前委员会，消息没有转出。当前委员会没有在席的 agent，请该席位的负责人让它重新入席后再试。"
+        ),
+        (Locale::En, none) => {
+            let (seat, is) = if gone.len() == 1 {
+                ("Seat", "is")
+            } else {
+                ("Seats", "are")
+            };
+            let instead = if none {
+                "No agent is seated here now; ask the seat's owner to seat it again, then send it again.".to_owned()
+            } else {
+                format!(
+                    "Agents seated here now: {here}. Send it to one of them, or ask the seat's owner to seat it again."
+                )
+            };
+            format!(
+                "{seat} {names} {is} no longer seated in this committee, so nothing was sent. {instead}"
+            )
+        }
+    }
+}
+
+/// An agent plan's step that was not run, and why; the rest still runs.
+pub(crate) fn action_not_run(l: Locale, index: usize, description: &str, why: &str) -> String {
+    match l {
+        Locale::Zh => format!("{}. 未执行：{description}\n{why}", index + 1),
+        Locale::En => format!("{}. Not run: {description}\n{why}", index + 1),
+    }
+}
+
 /// The desk's note in the asker's thread: where the message was forwarded.
 pub(crate) fn crossing_forwarded(l: Locale, to: &senate_core::Locator) -> String {
     let to = to.in_text();

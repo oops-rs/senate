@@ -147,6 +147,8 @@ async fn multiple_actions_wait_for_one_confirmation_and_have_distinct_ids() {
 async fn steps_after_a_bind_wait_for_the_confirmation_and_run_on_the_new_committee() {
     let hub = MemoryHub::new();
     hub.append(bind_event(&refund(), GROUP)).await.unwrap();
+    hub.sit(&refund(), &agent_path("alice"));
+    hub.sit(&committee("refund-v3"), &agent_path("bob"));
     // A decision only refund-v2 has: superseding it on refund-v3 is refused.
     let old = hub
         .append(senate_core::NewEvent::new(
@@ -295,6 +297,8 @@ async fn steps_after_an_unbind_are_left_out_except_a_new_binding() {
 #[tokio::test]
 async fn relays_run_immediately_and_each_question_gets_its_own_triage() {
     let rig = rig().await;
+    rig.hub.sit(&refund(), &agent_path("alice"));
+    rig.hub.sit(&refund(), &agent_path("bob"));
     rig.brain.converses(Ok(AgentTurn::act(
         "",
         vec![
@@ -957,6 +961,9 @@ async fn rig_with_two_agents_of_alice() -> Rig {
     let hub = MemoryHub::new();
     hub.append(bind_event(&refund(), GROUP)).await.unwrap();
     hub.seat(&path("codex"), "alice");
+    // Both sit on the committee, offline.
+    hub.sit(&refund(), &agent_path("alice"));
+    hub.sit(&refund(), &path("codex"));
     start(hub, FakeSurface::new(), ScriptedBrain::new()).await
 }
 

@@ -392,7 +392,7 @@ impl Engine {
         }
         let mut lines = execution.completed.clone();
         for (i, action) in pending.actions.iter().enumerate().skip(lines.len()) {
-            match self
+            let line = match self
                 .execute(
                     action,
                     &pending.group,
@@ -402,15 +402,10 @@ impl Engine {
                 )
                 .await
             {
-                Ok(text) => {
-                    lines.push(render::action_completed(l, i, &action.plan_line(l), &text));
-                    if let Some(execution) = self
-                        .pending
-                        .get_mut(index)
-                        .and_then(|p| p.execution.as_mut())
-                    {
-                        execution.completed = lines.clone();
-                    }
+                Ok(text) => render::action_completed(l, i, &action.plan_line(l), &text),
+                // A step not run changes nothing, so the rest still runs.
+                Err(ActionError::NotRun(why)) => {
+                    render::action_not_run(l, i, &action.plan_line(l), &why)
                 }
                 Err(ActionError::Retry(stall)) => return Err(stall),
                 Err(ActionError::Refused) => {
@@ -422,6 +417,14 @@ impl Engine {
                     ));
                     break;
                 }
+            };
+            lines.push(line);
+            if let Some(execution) = self
+                .pending
+                .get_mut(index)
+                .and_then(|p| p.execution.as_mut())
+            {
+                execution.completed = lines.clone();
             }
         }
         let result = lines.join("\n");

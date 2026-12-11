@@ -313,6 +313,7 @@ async fn a_relay_carries_its_verdict_inline() {
 #[tokio::test]
 async fn a_relay_that_needs_its_person_is_still_relayed_and_says_so() {
     let rig = Rig::start(bound_hub().await).await;
+    rig.hub.sit(&refund(), &agent_path("alice"));
     rig.brain.interprets(Ok(Intent::Relay {
         targets: vec!["alice".into()],
         kind: RelayKind::Question,

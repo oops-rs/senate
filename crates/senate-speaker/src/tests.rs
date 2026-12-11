@@ -24,6 +24,7 @@ mod rig;
 mod secretary;
 mod surface;
 mod tasks;
+mod unseated;
 mod work;
 
 /// A short debounce exposes the interval between startup and the uplink's
