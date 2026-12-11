@@ -3322,6 +3322,41 @@ mod tests {
             let model = ipc::HostedModel::default().with_acp(acp.clone());
             assert!(model.check_launch(runtime).is_err(), "{runtime:?}");
         }
+        // Session-bearing (agent) IPC requests cannot pass ACP permission_mode,
+        // trust_senate_tools, or a custom command even for `runtime = "acp"`.
+        let agent_session = SessionSelector {
+            session_id: Some("chair-session".into()),
+            ..Default::default()
+        };
+        for acp_override in [
+            ipc::AcpLaunch {
+                permission_mode: Some(senate_acp::PermissionMode::AllowAll),
+                ..Default::default()
+            },
+            ipc::AcpLaunch {
+                trust_senate_tools: true,
+                ..Default::default()
+            },
+            ipc::AcpLaunch {
+                command: vec!["opencode".into(), "acp".into(), "--yolo".into()],
+                ..Default::default()
+            },
+        ] {
+            let model = ipc::HostedModel::default().with_acp(acp_override);
+            let reply = shared
+                .refuse_agent_acp_override(&agent_session, &model)
+                .expect("agent ACP override must be refused");
+            assert_eq!(
+                reply.error.as_ref().map(|e| e.code.as_str()),
+                Some(codes::NOT_A_PERSON)
+            );
+            // A person (empty selector) is still allowed from their own terminal.
+            assert!(
+                shared
+                    .refuse_agent_acp_override(&SessionSelector::default(), &model)
+                    .is_none()
+            );
+        }
         // A table the daemon cannot read starts nothing in the runtime's
         // own mode instead.
         write("[review_mode]\ndefault = \"bypassPermissions\"\n");

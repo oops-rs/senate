@@ -1,6 +1,30 @@
 use super::*;
 
 impl Shared {
+    /// Session-bearing launch requests (from an agent) may never supply ACP
+    /// `permission_mode`, `trust_senate_tools`, or custom `command` directly;
+    /// only the person's own terminal or a configured `[profiles.*]` may.
+    pub(super) fn refuse_agent_acp_override(
+        &self,
+        session: &SessionSelector,
+        model: &ipc::HostedModel,
+    ) -> Option<Reply> {
+        if *session != SessionSelector::default()
+            && (model.acp.permission_mode.is_some()
+                || model.acp.trust_senate_tools
+                || !model.acp.command.is_empty())
+        {
+            return Some(Reply::err(IpcError::new(
+                codes::NOT_A_PERSON,
+                self.locale.pick(
+                    "只有人员可以直接指定 ACP 权限模式、工具信任或命令；代理请使用用户配置的 profile。",
+                    "Only a person may set ACP permission_mode, trust_senate_tools, or command directly; agents must use a configured profile.",
+                ),
+            )));
+        }
+        None
+    }
+
     // ---- IPC handlers ----------------------------------------------------
 
     pub(super) async fn dispatch(self: &Arc<Self>, request: Request) -> Reply {
@@ -48,21 +72,29 @@ impl Shared {
                 duty,
                 prompt,
                 model,
-            } => self.sessions_changed(wrap(
-                on_heap(|| self.on_desk_open_committee(
-                    &session,
-                    committee,
-                    desk_open::ChairOrder {
-                        cwd,
-                        runtime,
-                        profile,
-                        alias,
-                        duty,
-                        prompt,
-                        model,
-                    },
-                )).await,
-            )),
+            } => {
+                if let Some(reply) = self.refuse_agent_acp_override(&session, &model) {
+                    return reply;
+                }
+                self.sessions_changed(wrap(
+                    on_heap(|| {
+                        self.on_desk_open_committee(
+                            &session,
+                            committee,
+                            desk_open::ChairOrder {
+                                cwd,
+                                runtime,
+                                profile,
+                                alias,
+                                duty,
+                                prompt,
+                                model,
+                            },
+                        )
+                    })
+                    .await,
+                ))
+            }
             Request::ArchiveCommittee {
                 committee,
                 archived,
@@ -141,6 +173,9 @@ impl Shared {
                     return Reply::err(IpcError::new(codes::NOT_A_PERSON, self.locale.pick(
                         "只有人员可以任命办公桌秘书。", "Only a person may appoint a desk secretary.")));
                 }
+                if let Some(reply) = self.refuse_agent_acp_override(&session, &model) {
+                    return reply;
+                }
                 let input = host_policy::SpawnInput {
                     runtime,
                     profile,
@@ -167,7 +202,12 @@ impl Shared {
                 session,
                 senator,
                 model,
-            } => self.sessions_changed(wrap(on_heap(|| self.on_hosted_restore(&session, &senator, model)).await)),
+            } => {
+                if let Some(reply) = self.refuse_agent_acp_override(&session, &model) {
+                    return reply;
+                }
+                self.sessions_changed(wrap(on_heap(|| self.on_hosted_restore(&session, &senator, model)).await))
+            }
             Request::Stop {
                 session,
                 senator,
