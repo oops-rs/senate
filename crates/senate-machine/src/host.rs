@@ -1820,6 +1820,8 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
                 None => cmd,
             };
             cmd.args(["-c", "check_for_update_on_startup=false"])
+                .arg("-c")
+                .arg(codex_backend::projects_trust_override(cwd))
                 .arg("--cd")
                 .arg(&canonical_cwd)
                 .args(session.model.runtime_args(runtime))
@@ -1827,6 +1829,13 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
                 .arg(session.session_id)
         }
         HostedRuntime::Claude => {
+            // Seed Claude Code's per-project workspace trust in ~/.claude.json
+            // so hosted sessions in trusted repos/worktrees do not stall on the
+            // interactive "Quick safety check" dialog. Best-effort; never blocks
+            // launch if the file is unavailable or outside test confinement.
+            if let Err(err) = ensure_claude_workspace_trusted(cwd) {
+                tracing::debug!(error = %err, cwd = %cwd.display(), "skipped Claude workspace trust pre-seeding");
+            }
             // Claude merges this overlay with its other settings. Only a
             // Senate-hosted Claude session runs these observer hooks.
             let settings = dir.join("approval-hooks.json");
@@ -1980,6 +1989,92 @@ fn runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<pty_process::Comma
 fn agy_settings(cwd: &Path) -> serde_json::Value {
     let dir = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     serde_json::json!({ "trustedWorkspaces": [dir] })
+}
+
+/// Resolve Claude Code's user config file (`$CLAUDE_CONFIG_DIR/.claude.json`
+/// or `~/.claude.json`).
+fn claude_user_config_path() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(dir).join(".claude.json"));
+    }
+    dirs::home_dir().map(|h| h.join(".claude.json"))
+}
+
+/// Mark `cwd` (and its canonical real path, if different) as trusted in
+/// Claude Code's `.claude.json` (`projects.<path>.hasTrustDialogAccepted = true`),
+/// preserving all other keys and writing atomically under an advisory lock.
+fn ensure_claude_workspace_trusted(cwd: &Path) -> anyhow::Result<()> {
+    let Some(path) = claude_user_config_path() else {
+        return Ok(());
+    };
+    if !crate::testenv::confined(&path) {
+        return Ok(());
+    }
+    ensure_claude_workspace_trusted_at(&path, cwd)
+}
+
+fn ensure_claude_workspace_trusted_at(path: &Path, cwd: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = path.with_extension("json.senate.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    let result = (|| -> anyhow::Result<()> {
+        let mut root: serde_json::Value = match std::fs::read_to_string(path) {
+            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
+            Ok(_) => serde_json::json!({}),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(root_obj) = root.as_object_mut() else {
+            return Ok(());
+        };
+        let projects = root_obj
+            .entry("projects")
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(projects_obj) = projects.as_object_mut() else {
+            return Ok(());
+        };
+        let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+        let mut keys = vec![canonical.to_string_lossy().into_owned()];
+        let raw = cwd.to_string_lossy().into_owned();
+        if !keys.contains(&raw) {
+            keys.push(raw);
+        }
+        let mut changed = false;
+        for key in keys {
+            let entry = projects_obj
+                .entry(key)
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(obj) = entry.as_object_mut()
+                && obj.get("hasTrustDialogAccepted").and_then(|v| v.as_bool()) != Some(true)
+            {
+                obj.insert(
+                    "hasTrustDialogAccepted".to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec_pretty(&root)?;
+        let tmp = path.with_extension(format!("json.senate.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    let _ = lock_file.unlock();
+    result
 }
 
 /// How often a host checks that its directory is still there.
@@ -3751,6 +3846,7 @@ mod relay_tests {
             unix_cmd.envs.get("COLORFGBG").and_then(Option::as_deref),
             Some("15;0")
         );
+        let unix_trust = codex_backend::projects_trust_override(&dir);
         assert_eq!(
             unix_cmd.args,
             vec![
@@ -3759,6 +3855,8 @@ mod relay_tests {
                 "unix:///tmp/codex.sock",
                 "-c",
                 "check_for_update_on_startup=false",
+                "-c",
+                &unix_trust,
                 "--cd",
                 &canonical.to_string_lossy(),
                 "--",
@@ -3785,6 +3883,8 @@ mod relay_tests {
             win_cmd.envs.get("COLORFGBG").and_then(Option::as_deref),
             Some("0;15")
         );
+        let win_trust =
+            codex_backend::projects_trust_override(Path::new(r"\\?\C:\Users\alice\.senate"));
         assert_eq!(
             win_cmd.args,
             vec![
@@ -3795,6 +3895,8 @@ mod relay_tests {
                 CODEX_WS_TOKEN_ENV,
                 "-c",
                 "check_for_update_on_startup=false",
+                "-c",
+                &win_trust,
                 "--cd",
                 r"C:\Users\alice\.senate",
                 "--",
@@ -3807,6 +3909,31 @@ mod relay_tests {
                 .get(CODEX_WS_TOKEN_ENV)
                 .and_then(Option::as_deref),
             Some("ws-secret")
+        );
+    }
+
+    #[test]
+    fn claude_workspace_trust_seeds_and_preserves_existing_claude_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude.json");
+        let repo = dir.path().join("vellux");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"theme":"dark","projects":{"/existing":{"allowedTools":["Bash"]}}}"#,
+        )
+        .unwrap();
+
+        ensure_claude_workspace_trusted_at(&config, &repo).unwrap();
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["projects"]["/existing"]["allowedTools"][0], "Bash");
+        let canonical = std::fs::canonicalize(&repo).unwrap();
+        assert_eq!(
+            parsed["projects"][canonical.to_string_lossy().as_ref()]["hasTrustDialogAccepted"],
+            true
         );
     }
 

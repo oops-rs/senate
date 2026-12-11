@@ -107,6 +107,29 @@ pub(crate) fn looks_like_choice(rows: &[String]) -> bool {
             _ => None,
         };
     }
+    // Unnumbered confirmation menus (such as Claude Code's "Quick safety
+    // check" trust dialog): a footer saying "enter to confirm" and
+    // "esc to cancel", with a highlighted choice line above it.
+    let window = &rows[start..end];
+    let has_confirm_footer = window.iter().any(|row| {
+        let lower = row.to_ascii_lowercase();
+        lower.contains("enter to confirm") && lower.contains("esc to cancel")
+    });
+    if has_confirm_footer {
+        let has_selected = window.iter().any(|row| {
+            let trimmed = row.trim_start_matches(|c: char| c == '│' || c.is_whitespace());
+            trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| SELECTED.contains(&c))
+                && !trimmed[trimmed.chars().next().map_or(0, char::len_utf8)..]
+                    .trim()
+                    .is_empty()
+        });
+        if has_selected {
+            return true;
+        }
+    }
     false
 }
 
@@ -117,6 +140,9 @@ pub(crate) fn looks_like_choice(rows: &[String]) -> bool {
 /// than [`looks_like_choice`] and only holds typing back, where a false
 /// alarm costs a delay and a miss answers the question.
 pub(super) fn may_be_choice(rows: &[String]) -> bool {
+    if looks_like_choice(rows) {
+        return true;
+    }
     let end = rows
         .iter()
         .rposition(|row| !row.trim().is_empty())
@@ -373,13 +399,22 @@ mod tests {
             "",
             "  Press enter to confirm or esc to go back",
         ])));
-        // Claude Code.
+        // Claude Code (older numbered trust dialog).
         assert!(looks_like_choice(&screen(&[
             " Do you trust the files in this folder?",
             " ❯ 1. Yes, proceed",
             "   2. No, exit",
             "",
             " Enter to confirm · Esc to cancel",
+        ])));
+        // Claude Code (newer unnumbered "Quick safety check" trust dialog).
+        assert!(looks_like_choice(&screen(&[
+            " Quick safety check: Is this a project you created or one you trust?",
+            "",
+            " ❯ No, exit",
+            "   Yes, I trust this folder",
+            "",
+            " enter to confirm · esc to cancel",
         ])));
         // The selection need not be on the first option.
         assert!(looks_like_choice(&screen(
