@@ -2261,7 +2261,8 @@ pub enum Request {
         grantee: Name,
         #[serde(default, skip_serializing_if = "is_false")]
         include_their_agents: bool,
-        expires_at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<DateTime<Utc>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
         /// The grant note's event id (the `grant_id`); a retry resends the same one.

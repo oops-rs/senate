@@ -669,18 +669,32 @@ pub(crate) fn request_reason(
             expires_at,
             ..
         } => {
-            let at = expires_at.format("%Y-%m-%d %H:%M UTC");
             let scope = if *include_their_agents {
                 locale.pick("及其名下 agent", " and their agents")
             } else {
                 ""
             };
-            locale.pick(
-                format!("在 {committee} 将席位 {target_seat} 授权给 {grantee}{scope}，{at} 过期"),
-                format!(
-                    "Grant seat {target_seat} on {committee} to {grantee}{scope}, expires {at}"
+            match expires_at {
+                Some(ts) => {
+                    let at = ts.format("%Y-%m-%d %H:%M UTC");
+                    locale.pick(
+                        format!(
+                            "在 {committee} 将席位 {target_seat} 授权给 {grantee}{scope}，{at} 过期"
+                        ),
+                        format!(
+                            "Grant seat {target_seat} on {committee} to {grantee}{scope}, expires {at}"
+                        ),
+                    )
+                }
+                None => locale.pick(
+                    format!(
+                        "在 {committee} 将席位 {target_seat} 永久授权给 {grantee}{scope}（不过期）"
+                    ),
+                    format!(
+                        "Permanently grant seat {target_seat} on {committee} to {grantee}{scope} (never expires)"
+                    ),
                 ),
-            )
+            }
         }
         Request::SeatGrantRevoke {
             committee,
@@ -2165,10 +2179,21 @@ mod tests {
             target_seat: "codex-01a2".parse().unwrap(),
             grantee: "bob".parse().unwrap(),
             include_their_agents: true,
-            expires_at: expires,
+            expires_at: Some(expires),
             note: Some("pair debugging".into()),
             id: grant_id.clone(),
         };
+        let permanent = Request::SeatGrant {
+            committee: "senate".parse().unwrap(),
+            target_seat: "codex-01a2".parse().unwrap(),
+            grantee: "bob".parse().unwrap(),
+            include_their_agents: false,
+            expires_at: None,
+            note: None,
+            id: EventId::new(),
+        };
+        assert_eq!(request_effect(&permanent), RequestEffect::Presence);
+        assert!(required(&permanent) && always_requires_touch(&permanent));
         let revoke = Request::SeatGrantRevoke {
             committee: "senate".parse().unwrap(),
             grant_id: grant_id.clone(),
@@ -2184,6 +2209,8 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         {
+            assert!(request_reason(&permanent, "alice", Locale::Zh).contains("永久"));
+            assert!(request_reason(&permanent, "alice", Locale::En).contains("never expires"));
             let en = request_reason(&grant, "alice", Locale::En);
             for part in [
                 "senate",

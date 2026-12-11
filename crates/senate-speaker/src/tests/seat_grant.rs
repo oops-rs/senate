@@ -44,7 +44,7 @@ fn make_grant(
         granted_by: name(granted_by),
         grantee: name(grantee),
         include_their_agents,
-        expires_at: Utc::now() + ttl,
+        expires_at: Some(Utc::now() + ttl),
         note: Some("collaborate".into()),
     }
 }
@@ -558,5 +558,84 @@ async fn agent_escalation_and_hosted_approval_wait_are_unaffected_by_seat_grant(
         )
         .is_none(),
         "APPROVAL_WAIT prompt is never authorized by SeatGrant"
+    );
+}
+
+#[tokio::test]
+async fn permanent_grant_authorizes_and_fails_closed_on_revoke_and_unseat() {
+    let hub = seated_hub().await;
+    let perm = SeatGrant {
+        expires_at: None,
+        ..make_grant("claude", "alice", "bob", false, Duration::hours(1))
+    };
+    let perm_ev = hub.append(grant_note(user("alice"), &perm)).await.unwrap();
+    let rig = Rig::start(hub.clone()).await;
+
+    // 1. Permanent grant authorizes Bob's request directly.
+    let perm_req = rig
+        .append(
+            NewEvent::new(refund(), Kind::Request, user("bob"), "permanent check")
+                .to(agent("alice")),
+        )
+        .await;
+    rig.settle().await;
+    let events = rig.hub.events(&refund());
+    assert_eq!(
+        verdicts(&events, perm_req.seq)[0].verdict,
+        TriageVerdict::Agent
+    );
+    assert_eq!(
+        verdicts(&events, perm_req.seq)[0].rule.as_deref(),
+        Some(RULE_SEAT_GRANT)
+    );
+
+    // 2. Unseat claude -> permanent grant fails closed immediately.
+    let unseat = CommitteeSeatChange {
+        senator: path("claude"),
+        action: CommitteeSeatAction::Unseat,
+        by: name("alice"),
+    }
+    .event(refund(), EventId::new());
+    rig.append(unseat).await;
+    rig.settle().await;
+    let after_unseat = rig
+        .append(
+            NewEvent::new(refund(), Kind::Request, user("bob"), "after unseat").to(agent("alice")),
+        )
+        .await;
+    rig.settle().await;
+    assert_eq!(
+        verdicts(&rig.hub.events(&refund()), after_unseat.seq)[0]
+            .rule
+            .as_deref(),
+        Some("request")
+    );
+
+    // 3. Re-seat claude, then revoke the permanent grant -> fails closed.
+    let reseat = CommitteeSeatChange {
+        senator: path("claude"),
+        action: CommitteeSeatAction::Join,
+        by: name("alice"),
+    }
+    .event(refund(), EventId::new());
+    rig.append(reseat).await;
+    hub.append(revoke_note(user("alice"), perm_ev.event.id, Some("done")))
+        .await
+        .unwrap();
+    rig.settle().await;
+    let after_rev = rig
+        .append(
+            NewEvent::new(refund(), Kind::Request, user("bob"), "after revoke").to(agent("alice")),
+        )
+        .await;
+    rig.settle().await;
+    let events = rig.hub.events(&refund());
+    assert_eq!(
+        verdicts(&events, after_rev.seq)[0].verdict,
+        TriageVerdict::NeedsHuman
+    );
+    assert_eq!(
+        verdicts(&events, after_rev.seq)[0].rule.as_deref(),
+        Some("request")
     );
 }

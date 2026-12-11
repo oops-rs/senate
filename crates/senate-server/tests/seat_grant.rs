@@ -59,7 +59,7 @@ fn make_grant(target: &str, granted_by: &str, grantee: &str, days: i64) -> SeatG
         granted_by: name(granted_by),
         grantee: name(grantee),
         include_their_agents: false,
-        expires_at: Utc::now() + Duration::days(days),
+        expires_at: Some(Utc::now() + Duration::days(days)),
         note: Some("collaborate".into()),
     }
 }
@@ -266,7 +266,7 @@ async fn unknown_fields_aliases_bounds_and_wrong_committee_rejected() {
 
     // >90 days expiry rejected (400).
     let too_long = SeatGrant {
-        expires_at: Utc::now() + Duration::days(90) + Duration::minutes(1),
+        expires_at: Some(Utc::now() + Duration::days(90) + Duration::minutes(1)),
         ..make_grant("codex", "alice", "bob", 30)
     };
     assert_eq!(
@@ -278,7 +278,7 @@ async fn unknown_fields_aliases_bounds_and_wrong_committee_rejected() {
 
     // Past expiry rejected (400).
     let past = SeatGrant {
-        expires_at: Utc::now() - Duration::seconds(1),
+        expires_at: Some(Utc::now() - Duration::seconds(1)),
         ..make_grant("codex", "alice", "bob", 30)
     };
     assert_eq!(
@@ -403,4 +403,77 @@ async fn unknown_fields_aliases_bounds_and_wrong_committee_rejected() {
 
     // Dummy use of Seq to keep imports clean if needed.
     let _ = Seq(1);
+}
+
+#[tokio::test]
+async fn server_accepts_permanent_seat_grant_and_allows_revoke() {
+    let server = seated_server().await;
+    let perm = SeatGrant {
+        expires_at: None,
+        ..make_grant("codex", "alice", "bob", 30)
+    };
+    let stored = ok(&server, ALICE, &grant_note(person_addr("alice"), &perm))
+        .await
+        .event;
+
+    let page: SeatGrantsPage = server
+        .client
+        .get(server.url(&format!("/v1/committees/{}/seat-grants", committee())))
+        .bearer_auth(ALICE)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rec = page
+        .grants
+        .iter()
+        .find(|r| r.grant_id == stored.id)
+        .unwrap();
+    assert_eq!(rec.grant.expires_at, None);
+    assert_eq!(
+        rec.status(Utc::now() + Duration::days(3650)),
+        SeatGrantStatus::Active
+    );
+
+    // Non-owner still cannot issue a permanent grant (403).
+    let bad_owner = SeatGrant {
+        expires_at: None,
+        ..make_grant("codex", "bob", "carol", 30)
+    };
+    assert_eq!(
+        refused(&server, BOB, &grant_note(person_addr("bob"), &bad_owner))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Grantee or owner can revoke the permanent grant.
+    ok(
+        &server,
+        BOB,
+        &revoke_note(
+            person_addr("bob"),
+            stored.id.clone(),
+            Some("no longer needed"),
+        ),
+    )
+    .await;
+    let page2: SeatGrantsPage = server
+        .client
+        .get(server.url(&format!("/v1/committees/{}/seat-grants", committee())))
+        .bearer_auth(ALICE)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rec2 = page2
+        .grants
+        .iter()
+        .find(|r| r.grant_id == stored.id)
+        .unwrap();
+    assert_eq!(rec2.status(Utc::now()), SeatGrantStatus::Revoked);
 }

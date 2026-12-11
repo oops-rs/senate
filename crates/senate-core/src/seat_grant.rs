@@ -11,9 +11,10 @@
 //!   grant's `grant_id`. Its scope is exact: one committee, one primary
 //!   agent [`SenatorName`] (never an alias or a person — it does not transfer
 //!   on seat replace or alias rebind), one collaborator [`Name`] (`grantee`),
-//!   an opt-in `include_their_agents` flag (default `false`), and a hard
-//!   expiry (default 30 days on CLI creation, hard maximum 90 days from
-//!   issuance; fail-closed once expired).
+//!   an opt-in `include_their_agents` flag (default `false`), and an optional
+//!   hard expiry (`None` for a permanent non-expiring grant; `Some(ts)`
+//!   defaults to 30 days on CLI creation, hard maximum 90 days from issuance,
+//!   fail-closed once expired).
 //! - A **revocation** is a root `note` (`thread: None`, `on_behalf_of: None`,
 //!   `source: None`) written by an authenticated person carrying
 //!   [`meta::SEAT_GRANT_REVOKE`]. It takes effect when written by the grantor
@@ -91,8 +92,10 @@ pub struct SeatGrant {
     /// Whether `grantee`'s own agents may also use this grant.
     #[serde(default)]
     pub include_their_agents: bool,
-    /// Hard UTC expiry; fail-closed once `now >= expires_at`.
-    pub expires_at: DateTime<Utc>,
+    /// Optional hard UTC expiry; `None` means a permanent (non-expiring) grant.
+    /// When `Some(ts)`, fail-closed once `now >= ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -139,13 +142,15 @@ impl SeatGrant {
 
     /// Validate expiry bounds relative to `issued_at` and optional note shape.
     pub fn check_bounds(&self, issued_at: DateTime<Utc>) -> Result<(), String> {
-        if self.expires_at <= issued_at {
-            return Err("expires_at must be in the future".into());
-        }
-        if self.expires_at - issued_at > max_grant_ttl() {
-            return Err(format!(
-                "expires_at exceeds the maximum lifetime of {MAX_GRANT_DAYS} days"
-            ));
+        if let Some(expires_at) = self.expires_at {
+            if expires_at <= issued_at {
+                return Err("expires_at must be in the future".into());
+            }
+            if expires_at - issued_at > max_grant_ttl() {
+                return Err(format!(
+                    "expires_at exceeds the maximum lifetime of {MAX_GRANT_DAYS} days"
+                ));
+            }
         }
         check_optional_line("note", self.note.as_deref())
     }
@@ -267,11 +272,12 @@ pub struct SeatGrantRecord {
 }
 
 impl SeatGrantRecord {
-    /// Current status at `now`. Fail-closed once `now >= expires_at`.
+    /// Current status at `now`. Fail-closed once `now >= expires_at`; a
+    /// permanent grant (`expires_at: None`) stays active until revoked.
     pub fn status(&self, now: DateTime<Utc>) -> SeatGrantStatus {
         if self.revoked.is_some() {
             SeatGrantStatus::Revoked
-        } else if now >= self.grant.expires_at {
+        } else if self.grant.expires_at.is_some_and(|exp| now >= exp) {
             SeatGrantStatus::Expired
         } else {
             SeatGrantStatus::Active
@@ -593,7 +599,7 @@ pub fn authorize_request(
             .active_for(committee, target, now)
             .into_iter()
             .find(|record| {
-                request_ts.is_none_or(|ts| ts < record.grant.expires_at)
+                request_ts.is_none_or(|ts| record.grant.expires_at.is_none_or(|exp| ts < exp))
                     && roster.owner_of(&record.grant.target_seat) == Some(&record.grant.granted_by)
                     && is_human_person(roster, &record.grant.granted_by)
                     && is_human_person(roster, &record.grant.grantee)
@@ -700,7 +706,7 @@ mod tests {
             granted_by: name(granted_by),
             grantee: name(grantee),
             include_their_agents,
-            expires_at,
+            expires_at: Some(expires_at),
             note: Some("pair debugging".into()),
         }
     }
@@ -1092,5 +1098,70 @@ mod tests {
         // 10. Unseated from committee fails closed immediately!
         let seated_without_claude = vec![seat("codex"), seat("copilot")];
         assert!(authorize_event(&direct, &fold, &roster, &seated_without_claude, now).is_none());
+    }
+
+    #[test]
+    fn permanent_grant_never_expires_and_still_respects_revoke_owner_and_unseat() {
+        let roster = base_roster();
+        let people = roster.people();
+        let seated = vec![seat("claude"), seat("codex"), seat("copilot")];
+        let t0 = Utc::now();
+
+        let perm = SeatGrant {
+            expires_at: None,
+            ..make_grant("claude", "alice", "bob", true, t0 + Duration::hours(1))
+        };
+        assert!(perm.check_bounds(t0).is_ok());
+        // JSON omits expires_at when None, and deserializes cleanly without it.
+        let encoded = serde_json::to_value(&perm).unwrap();
+        assert!(encoded.get("expires_at").is_none(), "{encoded}");
+        let decoded: SeatGrant = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, perm);
+
+        let e_grant = grant_event(1, "senator::alice", &perm, t0);
+        let mut fold = SeatGrantFold::fold([&e_grant], people.clone());
+        let far_future = t0 + Duration::days(3650);
+        assert_eq!(
+            fold.get(&e_grant.id).unwrap().status(far_future),
+            SeatGrantStatus::Active
+        );
+
+        let direct = NewEvent::new(
+            committee("senate"),
+            Kind::Request,
+            addr("senator::bob"),
+            "run",
+        )
+        .to(addr("senator::claude"))
+        .into_event(Seq(2), far_future);
+        assert!(authorize_event(&direct, &fold, &roster, &seated, far_future).is_some());
+
+        // Ownership change invalidates permanent grant immediately.
+        let mut changed_roster = roster.clone();
+        changed_roster.unseat(&seat("claude"));
+        changed_roster.seat(seat("claude"), &name("carol")).unwrap();
+        assert!(authorize_event(&direct, &fold, &changed_roster, &seated, far_future).is_none());
+
+        // Unseating invalidates permanent grant immediately.
+        let seated_without_claude = vec![seat("codex"), seat("copilot")];
+        assert!(
+            authorize_event(&direct, &fold, &roster, &seated_without_claude, far_future).is_none()
+        );
+
+        // Revocation invalidates permanent grant immediately.
+        let e_rev = revoke_event(
+            3,
+            "senate",
+            "senator::alice",
+            e_grant.id.clone(),
+            Some("done"),
+            far_future,
+        );
+        fold.observe(&e_rev);
+        assert_eq!(
+            fold.get(&e_grant.id).unwrap().status(far_future),
+            SeatGrantStatus::Revoked
+        );
+        assert!(authorize_event(&direct, &fold, &roster, &seated, far_future).is_none());
     }
 }

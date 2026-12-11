@@ -22,10 +22,10 @@ use crate::ipc::{Posted, Request};
 pub(super) enum SeatCmd {
     #[command(
         about = cli_help::locale().pick(
-            "授予协作者直接向你的某个 agent 席位发起 request 的权限（默认 30 天，上限 90 天）。",
-            "Grant a collaborator permission to send requests directly to one of your agent seats (default 30d, max 90d)."
+            "授予协作者直接向你的某个 agent 席位发起 request 的权限（默认 30 天，上限 90 天；--expires never 永久授权）。",
+            "Grant a collaborator permission to send requests directly to one of your agent seats (default 30d, max 90d; --expires never for permanent)."
         ),
-        after_help = "Examples:\n  senate seat grant senate codex-01a2 --to bob\n  senate seat grant senate main --to bob --include-agents --expires 14d\n  senate seat grant senate codex-01a2 --to bob --note 'release week'"
+        after_help = "Examples:\n  senate seat grant senate codex-01a2 --to bob\n  senate seat grant senate main --to bob --include-agents --expires 14d\n  senate seat grant senate main --to bob --include-agents --expires never\n  senate seat grant senate codex-01a2 --to bob --note 'release week'"
     )]
     Grant {
         #[arg(help = cli_help::locale().pick("委员会。", "The committee."))]
@@ -36,7 +36,7 @@ pub(super) enum SeatCmd {
         to: Name,
         #[arg(long = "include-agents", help = cli_help::locale().pick("同时允许被授权人名下的 agent 使用该授权。", "Also allow agents owned by the grantee to use this grant."))]
         include_agents: bool,
-        #[arg(long = "expires", value_name = "DUR", help = cli_help::locale().pick("有效期（默认 30d，上限 90d；如 7d、24h 或 RFC 3339 时间）。", "Lifetime (default 30d, max 90d; e.g. 7d, 24h, or RFC 3339 timestamp)."))]
+        #[arg(long = "expires", value_name = "DUR", help = cli_help::locale().pick("有效期（默认 30d，上限 90d；如 7d、24h、RFC 3339 时间，或 never/permanent 表示永久）。", "Lifetime (default 30d, max 90d; e.g. 7d, 24h, RFC 3339 timestamp, or never/permanent for no expiry)."))]
         expires: Option<String>,
         #[arg(long, help = cli_help::locale().pick("可选备注，记入日志。", "Optional note recorded in the committee log."))]
         note: Option<String>,
@@ -71,11 +71,17 @@ pub(super) enum SeatCmd {
     },
 }
 
-/// Resolve an optional expiry string (default `30d`, hard max `90d`) relative
-/// to `now`.
-pub(super) fn expires_at(text: Option<&str>, now: DateTime<Utc>) -> anyhow::Result<DateTime<Utc>> {
+/// Resolve an optional expiry string (default `30d`, hard max `90d`, or
+/// `never` / `permanent` for a non-expiring grant) relative to `now`.
+pub(super) fn expires_at(
+    text: Option<&str>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<DateTime<Utc>>> {
     let at = match text.map(str::trim).filter(|s| !s.is_empty()) {
         None => now + chrono::Duration::days(DEFAULT_GRANT_DAYS),
+        Some(raw) if raw.eq_ignore_ascii_case("never") || raw.eq_ignore_ascii_case("permanent") => {
+            return Ok(None);
+        }
         Some(raw) => match DateTime::parse_from_rfc3339(raw) {
             Ok(ts) => ts.with_timezone(&Utc),
             Err(_) => {
@@ -89,7 +95,7 @@ pub(super) fn expires_at(text: Option<&str>, now: DateTime<Utc>) -> anyhow::Resu
         at - now <= max_grant_ttl(),
         "the expiry exceeds the maximum lifetime of {MAX_GRANT_DAYS} days"
     );
-    Ok(at)
+    Ok(Some(at))
 }
 
 /// Resolve `written` on `committee` to a primary [`SenatorName`]. Returns the
@@ -210,7 +216,10 @@ pub(super) fn said(
             note,
             id,
         } => {
-            let at = expires_at.format("%Y-%m-%d %H:%M:%S UTC");
+            let at = match expires_at {
+                Some(ts) => ts.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                None => l.pick("永久（不过期）", "never (permanent)").to_owned(),
+            };
             let seq = posted.seq;
             let alias_note = from_alias
                 .map(|a| {
@@ -307,9 +316,12 @@ pub(super) fn render_grants(
             } else {
                 ""
             };
-            let exp = g.expires_at.format("%Y-%m-%d %H:%M UTC");
+            let exp = match g.expires_at {
+                Some(ts) => format!("exp {}", ts.format("%Y-%m-%d %H:%M UTC")),
+                None => l.pick("永久", "exp never").to_owned(),
+            };
             let mut line = format!(
-                "  {}  [{}]  [senator::{}]{alias}  {} -> {}{agents}  exp {exp}",
+                "  {}  [{}]  [senator::{}]{alias}  {} -> {}{agents}  {exp}",
                 r.grant_id,
                 status.wire(),
                 g.target_seat,
@@ -449,7 +461,7 @@ mod tests {
         assert_eq!(grantee.as_str(), "bob");
         assert!(!include_their_agents);
         assert_eq!(note, None);
-        assert_eq!(expires_at, now + chrono::Duration::days(30));
+        assert_eq!(expires_at, Some(now + chrono::Duration::days(30)));
 
         // Exactly 90d succeeds; 91d or past fails.
         assert!(
@@ -506,6 +518,34 @@ mod tests {
             )
             .is_err()
         );
+        // Explicit --expires never / permanent (case-insensitive) produces None.
+        for kw in ["never", "NEVER", "permanent", "Permanent"] {
+            let perm = parse(
+                &[
+                    "senate",
+                    "seat",
+                    "grant",
+                    "senate",
+                    "codex-01a2",
+                    "--to",
+                    "bob",
+                    "--expires",
+                    kw,
+                ],
+                now,
+            )
+            .unwrap();
+            let Request::SeatGrant { expires_at, .. } = &perm else {
+                panic!("{perm:?}");
+            };
+            assert_eq!(*expires_at, None, "keyword {kw}");
+            let posted: Posted = serde_json::from_value(serde_json::json!({
+                "committee": "senate", "seq": 12, "to": [], "thread": null, "duplicate": false
+            }))
+            .unwrap();
+            assert!(said(&perm, &posted, None, Locale::Zh).contains("永久"));
+            assert!(said(&perm, &posted, None, Locale::En).contains("never"));
+        }
     }
 
     #[test]
@@ -529,7 +569,7 @@ mod tests {
         assert!(resolve_target_seat(&committee, &"other::main".parse().unwrap(), &known).is_err());
 
         let now = Utc::now();
-        let make = |seq: u64, expires_at, revoked| SeatGrantRecord {
+        let make = |seq: u64, expires_at: Option<DateTime<Utc>>, revoked| SeatGrantRecord {
             grant_id: EventId::new(),
             seq: Seq(seq),
             issued_at: now - chrono::Duration::days(1),
@@ -548,11 +588,12 @@ mod tests {
             committee: committee.clone(),
             head: Seq(10),
             grants: vec![
-                make(1, now + chrono::Duration::days(10), None),
-                make(2, now - chrono::Duration::hours(1), None),
+                make(1, Some(now + chrono::Duration::days(10)), None),
+                make(4, None, None),
+                make(2, Some(now - chrono::Duration::hours(1)), None),
                 make(
                     3,
-                    now + chrono::Duration::days(10),
+                    Some(now + chrono::Duration::days(10)),
                     Some(SeatGrantRevokedInfo {
                         by: Name::new("bob").unwrap(),
                         seq: Seq(9),
@@ -570,6 +611,7 @@ mod tests {
             assert!(rendered.contains("codex-01a2"), "{rendered}");
             assert!(rendered.contains("(main)"), "{rendered}");
             assert!(rendered.contains("revoked by bob"), "{rendered}");
+            assert!(rendered.contains(l.pick("永久", "exp never")), "{rendered}");
         }
     }
 

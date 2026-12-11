@@ -39,7 +39,7 @@ impl Shared {
             target_seat = %grant.target_seat,
             grantee = %grant.grantee,
             include_their_agents = grant.include_their_agents,
-            expires_at = %grant.expires_at,
+            expires_at = ?grant.expires_at,
             "the person granted collaborator access to a seat"
         );
         Ok(posted)
@@ -102,19 +102,32 @@ impl Shared {
 
 /// One-line summary for the grant note's body.
 pub(crate) fn seat_grant_summary(grant: &senate_core::SeatGrant, l: Locale) -> String {
-    let at = grant.expires_at.format("%Y-%m-%d %H:%M UTC");
     let scope = if grant.include_their_agents {
         l.pick("（含其名下 agent）", " (and their agents)")
     } else {
         ""
     };
-    let base = match l {
-        Locale::Zh => format!(
-            "席位授权：允许 [senator::{}]{scope} 直接向 [senator::{}] 发起请求，{at} 过期",
+    let base = match (l, grant.expires_at) {
+        (Locale::Zh, Some(ts)) => {
+            let at = ts.format("%Y-%m-%d %H:%M UTC");
+            format!(
+                "席位授权：允许 [senator::{}]{scope} 直接向 [senator::{}] 发起请求，{at} 过期",
+                grant.grantee, grant.target_seat
+            )
+        }
+        (Locale::Zh, None) => format!(
+            "席位授权：允许 [senator::{}]{scope} 直接向 [senator::{}] 发起请求，永久有效",
             grant.grantee, grant.target_seat
         ),
-        Locale::En => format!(
-            "Seat grant: allow [senator::{}]{scope} to send requests directly to [senator::{}], expires {at}",
+        (Locale::En, Some(ts)) => {
+            let at = ts.format("%Y-%m-%d %H:%M UTC");
+            format!(
+                "Seat grant: allow [senator::{}]{scope} to send requests directly to [senator::{}], expires {at}",
+                grant.grantee, grant.target_seat
+            )
+        }
+        (Locale::En, None) => format!(
+            "Seat grant: allow [senator::{}]{scope} to send requests directly to [senator::{}], never expires",
             grant.grantee, grant.target_seat
         ),
     };
