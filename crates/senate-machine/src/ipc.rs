@@ -2249,6 +2249,40 @@ pub enum Request {
         /// The revocation's event id; a retry resends the same one.
         id: EventId,
     },
+    /// The person grants a collaborator permission to send `Kind::Request`
+    /// directly to one of the person's primary agent seats
+    /// (`senate seat grant`). Speaker-level: requires the person's own local
+    /// confirmation (Touch ID or the Senate app), never from an agent's
+    /// process tree, never behind SSH, never from a paired remote device.
+    SeatGrant {
+        committee: CommitteeId,
+        /// Primary `SenatorName` of the target agent seat (never an alias).
+        target_seat: SenatorName,
+        grantee: Name,
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_their_agents: bool,
+        expires_at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        /// The grant note's event id (the `grant_id`); a retry resends the same one.
+        id: EventId,
+    },
+    /// The person revokes a seat grant (`senate seat revoke`) in their own
+    /// name. Local operator only: never from an agent's process tree, never
+    /// behind SSH, never from a paired remote device.
+    SeatGrantRevoke {
+        committee: CommitteeId,
+        grant_id: EventId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The revocation note's event id; a retry resends the same one.
+        id: EventId,
+    },
+    /// List active, expired and revoked seat grants on a committee
+    /// (`senate seat grants`).
+    SeatGrants {
+        committee: CommitteeId,
+    },
     /// The person records a decision on a committee, in their own name
     /// (`senator::<person>`): a `decision` event, in `thread` when given.
     /// Agents only propose decisions; the daemon refuses this from an

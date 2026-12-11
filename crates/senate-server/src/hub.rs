@@ -39,8 +39,8 @@ use senate_core::{
     Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, ChairSource, CheckpointFacts,
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, Hub, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
-    NewEvent, Office, Origin, People, Principal, Roster, RosterError, SeatFacts, SenatePath,
-    SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard, meta,
+    NewEvent, Office, Origin, People, Principal, Roster, RosterError, SeatFacts, SeatGrantFold,
+    SenatePath, SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard, meta,
 };
 use senate_log::{CursorOwner, LogError, LogStore};
 use tokio::sync::{broadcast, mpsc};
@@ -133,6 +133,7 @@ pub struct ServerHub {
     chairs: Caches<ChairView>,
     chair_dockets: Caches<ChairDocket>,
     duties: Caches<DutyFold>,
+    seat_grants: Caches<SeatGrantFold>,
 }
 
 /// Something folded from a committee's log, in seq order, that ignores what it
@@ -241,6 +242,18 @@ impl Fold for Checkpoints {
     }
 }
 
+impl Fold for SeatGrantFold {
+    fn fresh(_: &CommitteeId, people: &People) -> Self {
+        SeatGrantFold::new(people.clone())
+    }
+    fn head(&self) -> Seq {
+        SeatGrantFold::head(self)
+    }
+    fn observe(&mut self, event: &Event) {
+        SeatGrantFold::observe(self, event);
+    }
+}
+
 /// A committee's fold and the epoch of the log it folded. The async mutex
 /// around it is held while new events are read and folded, so two
 /// concurrent readers of one committee fold each event once.
@@ -326,6 +339,7 @@ impl ServerHub {
             chairs: Mutex::default(),
             chair_dockets: Mutex::default(),
             duties: Mutex::default(),
+            seat_grants: Mutex::default(),
         }
     }
 
@@ -2012,6 +2026,14 @@ impl Hub for ServerHub {
     /// [`Hub::brief`].
     async fn tasks(&self, committee: &CommitteeId) -> Result<TaskBoard, HubError> {
         Ok(self.folded(&self.tasks, committee).await?.fold.clone())
+    }
+
+    async fn seat_grants(&self, committee: &CommitteeId) -> Result<SeatGrantFold, HubError> {
+        Ok(self
+            .folded(&self.seat_grants, committee)
+            .await?
+            .fold
+            .clone())
     }
 
     async fn latest_checkpoint(

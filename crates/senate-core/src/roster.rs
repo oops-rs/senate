@@ -80,6 +80,11 @@ impl People {
         self.0.is_empty()
     }
 
+    /// Whether `handle` is listed as a principal handle in this Senate.
+    pub fn contains(&self, handle: &Name) -> bool {
+        self.0.contains(handle)
+    }
+
     pub fn is_person(&self, senator: &SenatorName) -> bool {
         self.0.contains(senator.name())
     }

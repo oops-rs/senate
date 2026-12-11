@@ -23,6 +23,7 @@ mod presence_card;
 mod reply_progress;
 mod review;
 mod rig;
+mod seat_grant;
 mod secretary;
 mod surface;
 mod tasks;

@@ -1077,6 +1077,20 @@ impl ApiClient {
         Ok(checked(resp).await?.json().await?)
     }
 
+    /// `GET .../seat-grants`: folded seat grants on a committee
+    /// ([`senate_core::SeatGrantsPage`]).
+    pub async fn seat_grants(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::SeatGrantsPage, ApiClientError> {
+        let _permit = self.short_request().await;
+        let resp = self
+            .authed(self.http.get(self.url(&api::seat_grants_path(committee))))
+            .send()
+            .await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
     /// `GET .../presence`: each agent's presence on the committee.
     pub async fn presence(&self, committee: &CommitteeId) -> Result<PresencePage, ApiClientError> {
         let _permit = self.short_request().await;

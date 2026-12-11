@@ -205,6 +205,7 @@ mod replace;
 mod roles;
 mod roster;
 mod seat_duty;
+mod seat_grant;
 mod secretary_work;
 mod session_attention;
 mod session_drop;

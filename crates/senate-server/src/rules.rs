@@ -61,7 +61,7 @@ const STATE_KINDS: [Kind; 6] = [
 /// committee's memory and digests, and everything
 /// the Speaker writes (triage, level, work runs, provisional answers,
 /// takeover).
-const STATE_KEYS: [&str; 16] = [
+const STATE_KEYS: [&str; 18] = [
     meta::DIGEST,
     meta::MEMORY,
     meta::BINDING,
@@ -78,6 +78,8 @@ const STATE_KEYS: [&str; 16] = [
     meta::WORK,
     meta::PROVISIONAL,
     meta::TAKEOVER,
+    meta::SEAT_GRANT,
+    meta::SEAT_GRANT_REVOKE,
 ];
 
 /// A sender that [may not change state](senate_core::Address::may_change_state)

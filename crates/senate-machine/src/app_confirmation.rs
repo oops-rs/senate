@@ -661,6 +661,35 @@ pub(crate) fn request_reason(
             format!("撤销 {committee} 上的批次计划 {plan}"),
             format!("Revoke batch plan {plan} on {committee}"),
         ),
+        Request::SeatGrant {
+            committee,
+            target_seat,
+            grantee,
+            include_their_agents,
+            expires_at,
+            ..
+        } => {
+            let at = expires_at.format("%Y-%m-%d %H:%M UTC");
+            let scope = if *include_their_agents {
+                locale.pick("及其名下 agent", " and their agents")
+            } else {
+                ""
+            };
+            locale.pick(
+                format!("在 {committee} 将席位 {target_seat} 授权给 {grantee}{scope}，{at} 过期"),
+                format!(
+                    "Grant seat {target_seat} on {committee} to {grantee}{scope}, expires {at}"
+                ),
+            )
+        }
+        Request::SeatGrantRevoke {
+            committee,
+            grant_id,
+            ..
+        } => locale.pick(
+            format!("撤销 {committee} 上的席位授权 {grant_id}"),
+            format!("Revoke seat grant {grant_id} on {committee}"),
+        ),
         Request::Joint(crate::ipc::JointRequest::Open { mandate }) => locale.pick(
             format!("确认联席授权 {}", mandate.command()),
             format!("Confirm joint mandate {}", mandate.command()),
@@ -2118,6 +2147,62 @@ mod tests {
             assert!(
                 en.contains(&plan.to_string()) && en.contains("senate"),
                 "{en}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_seat_grant_needs_local_presence_touch_and_rejects_remote_paired_devices() {
+        use crate::daemon::approval_guard::{
+            RequestEffect, always_requires_touch, person_only, refused_behind_ssh, request_effect,
+        };
+        let expires = chrono::DateTime::parse_from_rfc3339("2026-12-30T18:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let grant_id = EventId::new();
+        let grant = Request::SeatGrant {
+            committee: "senate".parse().unwrap(),
+            target_seat: "codex-01a2".parse().unwrap(),
+            grantee: "bob".parse().unwrap(),
+            include_their_agents: true,
+            expires_at: expires,
+            note: Some("pair debugging".into()),
+            id: grant_id.clone(),
+        };
+        let revoke = Request::SeatGrantRevoke {
+            committee: "senate".parse().unwrap(),
+            grant_id: grant_id.clone(),
+            reason: Some("done".into()),
+            id: EventId::new(),
+        };
+        assert_eq!(request_effect(&grant), RequestEffect::Presence);
+        assert!(required(&grant) && always_requires_touch(&grant));
+        assert_eq!(request_effect(&revoke), RequestEffect::Operator);
+        assert!(refused_behind_ssh(&revoke));
+        for r in [&grant, &revoke] {
+            assert!(person_only(r).is_some_and(|m| m.contains("senate seat")));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let en = request_reason(&grant, "alice", Locale::En);
+            for part in [
+                "senate",
+                "codex-01a2",
+                "bob",
+                "and their agents",
+                "2026-12-30 18:00 UTC",
+            ] {
+                assert!(en.contains(part), "{part}: {en}");
+            }
+            let zh = request_reason(&grant, "alice", Locale::Zh);
+            assert!(
+                zh.contains("codex-01a2") && zh.contains("bob") && zh.contains("及其名下 agent"),
+                "{zh}"
+            );
+            let en_rev = request_reason(&revoke, "alice", Locale::En);
+            assert!(
+                en_rev.contains(&grant_id.to_string()) && en_rev.contains("senate"),
+                "{en_rev}"
             );
         }
     }

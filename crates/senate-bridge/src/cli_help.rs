@@ -39,6 +39,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
             "senator",
             "desk",
             "batch",
+            "seat",
             "app",
         ],
     ),
@@ -151,6 +152,7 @@ fn command(terminal: Option<Terminal>) -> Command {
             ("senator", "管理参议员、别名和职责。"),
             ("desk", "处理议长待办事项并管理秘书和工作凭据。"),
             ("batch", "授予或撤销批次计划。"),
+            ("seat", "授予、撤销或查看席位协作者授权。"),
             ("setup", "配置本机并检查运行状态。"),
             ("update", "检查并安装 Senate 更新。"),
         ] {

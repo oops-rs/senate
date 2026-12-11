@@ -1086,3 +1086,168 @@ async fn the_execution_seat_reports_its_run_with_a_receipt_for_exactly_its_dispa
     assert!(refused.is_err(), "{refused:?}");
     h.stop().await;
 }
+
+/// The person grants, lists, and revokes a SeatGrant through the daemon:
+/// written as alice, `grant_id` is the note's id, verified by `SeatGrant::grant_of`
+/// and `SeatGrantRevocation::verified`, and >90d expiry is rejected before posting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_grants_lists_and_revokes_a_seat_grant_through_the_daemon() {
+    use senate_bridge::ipc::{Posted, Request};
+    use senate_core::{SeatGrant, SeatGrantRevocation, SeatGrantStatus, SeatGrantsPage};
+
+    let mut h = Harness::new().await;
+    let _inbox = joined(&mut h, gated(Duration::from_secs(30))).await;
+    h.server.seat("claude", "alice");
+    h.server.seat("copilot", "bob");
+    let people = senate_core::People::new([name("alice"), name("bob"), name("pm")]);
+
+    let grant_id = senate_core::EventId::new();
+    let grant_req = Request::SeatGrant {
+        committee: committee(),
+        target_seat: path("claude"),
+        grantee: name("bob"),
+        include_their_agents: true,
+        expires_at: chrono::Utc::now() + chrono::Duration::days(30),
+        note: Some("pair debugging".into()),
+        id: grant_id.clone(),
+    };
+    let posted: Posted = ipc_call(&h, &grant_req).await.unwrap();
+    let stored = h
+        .server
+        .events("refund-v2")
+        .into_iter()
+        .find(|e| e.seq == posted.seq)
+        .unwrap();
+    assert_eq!(stored.id, grant_id);
+    assert_eq!(stored.from, person("alice"));
+    assert_eq!(stored.thread, None);
+    let parsed = SeatGrant::grant_of(&stored, &people).expect("verified seat grant");
+    assert_eq!(parsed.target_seat, path("claude"));
+    assert_eq!(parsed.granted_by, name("alice"));
+    assert_eq!(parsed.grantee, name("bob"));
+    assert!(parsed.include_their_agents);
+
+    // Listing shows the active grant.
+    let page: SeatGrantsPage = ipc_call(
+        &h,
+        &Request::SeatGrants {
+            committee: committee(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.grants.len(), 1);
+    assert_eq!(page.grants[0].grant_id, grant_id);
+    assert_eq!(
+        page.grants[0].status(chrono::Utc::now()),
+        SeatGrantStatus::Active
+    );
+
+    // Revoking an unknown grant_id is rejected before writing.
+    let missing = senate_core::EventId::new();
+    let err = ipc_call::<Posted>(
+        &h,
+        &Request::SeatGrantRevoke {
+            committee: committee(),
+            grant_id: missing.clone(),
+            reason: None,
+            id: senate_core::EventId::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains(&missing.to_string()), "{err}");
+
+    // Revoking the real grant succeeds and verifies.
+    let rev_posted: Posted = ipc_call(
+        &h,
+        &Request::SeatGrantRevoke {
+            committee: committee(),
+            grant_id: grant_id.clone(),
+            reason: Some("done".into()),
+            id: senate_core::EventId::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let rev_ev = h
+        .server
+        .events("refund-v2")
+        .into_iter()
+        .find(|e| e.seq == rev_posted.seq)
+        .unwrap();
+    let verified = SeatGrantRevocation::verified(&rev_ev, &people).expect("verified revocation");
+    assert_eq!(verified.grant_id, grant_id);
+    assert_eq!(verified.revoked_by, name("alice"));
+
+    let page_after: SeatGrantsPage = ipc_call(
+        &h,
+        &Request::SeatGrants {
+            committee: committee(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page_after.grants[0].status(chrono::Utc::now()),
+        SeatGrantStatus::Revoked
+    );
+
+    // >90d expiry is rejected before writing.
+    let before = h.server.events("refund-v2").len();
+    let too_long = Request::SeatGrant {
+        committee: committee(),
+        target_seat: path("claude"),
+        grantee: name("bob"),
+        include_their_agents: false,
+        expires_at: chrono::Utc::now() + chrono::Duration::days(91),
+        note: None,
+        id: senate_core::EventId::new(),
+    };
+    assert!(ipc_call::<Posted>(&h, &too_long).await.is_err());
+    assert_eq!(h.server.events("refund-v2").len(), before);
+    h.stop().await;
+}
+
+/// `senate seat grant` / `revoke` from an agent's process tree is refused with
+/// `NOT_A_PERSON`: nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_process_cannot_grant_or_revoke_a_seat_grant() {
+    let mut h = Harness::new().await;
+    let _inbox = joined(&mut h, gated(Duration::from_secs(30))).await;
+    h.server.seat("claude", "alice");
+    h.server.seat("copilot", "bob");
+    let before = h.server.events("refund-v2").len();
+    let gid = senate_core::EventId::new().to_string();
+    for args in [
+        vec!["seat", "grant", "refund-v2", "claude", "--to", "bob"],
+        vec!["seat", "revoke", "refund-v2", &gid],
+    ] {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_senate"));
+        senate_bridge::testenv::isolate_async(&mut cmd, h.dir.path());
+        let out = cmd
+            .env("SENATE_HOME", h.paths.home())
+            .args(&args)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} was accepted: {stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(5),
+            "expected Refused (NOT_A_PERSON) exit code 5 for {args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("process tree") && stderr.contains("senate seat"),
+            "refused as an agent's process, with what to do instead: {stderr}"
+        );
+    }
+    assert_eq!(
+        h.server.events("refund-v2").len(),
+        before,
+        "nothing written"
+    );
+    h.stop().await;
+}

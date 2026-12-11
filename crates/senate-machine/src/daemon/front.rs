@@ -1328,6 +1328,9 @@ macro_rules! request_selector {
             | Request::RecordDecision { .. }
             | Request::BatchGrant { .. }
             | Request::BatchRevoke { .. }
+            | Request::SeatGrant { .. }
+            | Request::SeatGrantRevoke { .. }
+            | Request::SeatGrants { .. }
             | Request::SetSecretarySession { .. }
             | Request::Desk { .. }
             | Request::SetUnsafeMode { .. }

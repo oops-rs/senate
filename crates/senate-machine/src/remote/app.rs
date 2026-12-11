@@ -286,10 +286,23 @@ mod tests {
             serde_json::json!({"op": "prune_hosts"}),
             serde_json::json!({"op": "set_alias", "alias": "x", "senator": "y"}),
             serde_json::json!({"op": "checkpoint", "session": {"session_id": "s"}}),
+            serde_json::json!({
+                "op": "seat_grant",
+                "committee": "senate",
+                "target_seat": "codex-01a2",
+                "grantee": "bob",
+                "expires_at": "2026-12-30T18:00:00Z",
+                "id": "01JZ0000000000000000000000"
+            }),
+            serde_json::json!({
+                "op": "seat_grant_revoke",
+                "committee": "senate",
+                "grant_id": "01JZ0000000000000000000000",
+                "id": "01JZ0000000000000000000001"
+            }),
         ] {
-            if let Ok(request) = serde_json::from_value::<Request>(value) {
-                assert_eq!(admit(&request, &all(), true), Err(Refusal::NotRemote));
-            }
+            let request = serde_json::from_value::<Request>(value).expect("valid request");
+            assert_eq!(admit(&request, &all(), true), Err(Refusal::NotRemote));
         }
         let as_agent = request(serde_json::json!({
             "op": "answer", "session": {"session_id": "agent"}, "thread": 3, "body": "ok"

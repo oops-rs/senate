@@ -242,6 +242,12 @@ pub fn batch_context_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/batch-context")
 }
 
+/// `GET .../seat-grants`: folded seat grants on a committee
+/// ([`crate::seat_grant::SeatGrantsPage`]).
+pub fn seat_grants_path(committee: &CommitteeId) -> String {
+    format!("/v1/committees/{committee}/seat-grants")
+}
+
 pub fn presence_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/presence")
 }

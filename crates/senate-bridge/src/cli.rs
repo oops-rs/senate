@@ -35,6 +35,8 @@ mod cli_open;
 mod cli_scene;
 #[path = "cli_schedule.rs"]
 mod cli_schedule;
+#[path = "cli_seat.rs"]
+mod cli_seat;
 #[path = "cli_secretary.rs"]
 mod cli_secretary;
 #[path = "cli_terminal.rs"]
@@ -264,6 +266,11 @@ enum Cmd {
     Batch {
         #[command(subcommand)]
         action: cli_batch::BatchCmd,
+    },
+    /// Grant, revoke or list collaborator access to your agent seats.
+    Seat {
+        #[command(subcommand)]
+        action: cli_seat::SeatCmd,
     },
     /// Set up and verify this machine.
     #[command(after_help = cli_help::locale().pick("示例：\n  senate setup                  预览并在终端中确认\n  senate setup --dry-run        仅预览\n  senate setup --local --person alice --yes", "Examples:\n  senate setup                  Preview setup and confirm on a terminal\n  senate setup --dry-run        Preview without prompting\n  senate setup --local --person alice --yes"))]
@@ -818,6 +825,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Terminal(args) => cli_terminal::run(args),
         Cmd::Desk(args) => cli_desk::run(args),
         Cmd::Batch { action } => cli_batch::run(action),
+        Cmd::Seat { action } => cli_seat::run(action),
         Cmd::Schedule(args) => cli_schedule::run(args),
         Cmd::Update(args) => cli_update::run(args, cli_locale()),
         Cmd::Setup {

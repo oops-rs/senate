@@ -859,6 +859,16 @@ pub mod meta {
     /// report that it started, completed or failed exactly that dispatch.
     /// The only thing that advances a dispatch past *delivered*.
     pub const BATCH_RECEIPT: &str = "batch_receipt";
+    /// On a person's root `note`: a [`SeatGrant`](crate::seat_grant::SeatGrant),
+    /// the seat owner's collaborator grant allowing `grantee` (and optionally
+    /// their agents) to send `Kind::Request` directly to one primary agent seat.
+    /// Only an authenticated person writes it, as themselves; the server
+    /// refuses anyone else.
+    pub const SEAT_GRANT: &str = "seat_grant";
+    /// On a person's root `note`: a
+    /// [`SeatGrantRevocation`](crate::seat_grant::SeatGrantRevocation). Only
+    /// the seat owner (grantor or current owner) or the grantee writes it.
+    pub const SEAT_GRANT_REVOKE: &str = "seat_grant_revoke";
     /// On a person's in-person desk act ([`DESK_PERSON`], with a direct
     /// [`EXECUTION_AUTH`] when it carries one) and its receipt: the desk
     /// secretary that asked for the person's one-shot confirmation, as a

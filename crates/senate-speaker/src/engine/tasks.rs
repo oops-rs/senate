@@ -27,6 +27,8 @@ use crate::syntax::handoff;
 pub(super) const RULE_REQUEST: &str = "request";
 /// A person asking one of their own agents needs nobody's approval.
 pub(super) const RULE_OWN_AGENT: &str = "own_agent";
+/// A request released under an active collaborator [`senate_core::SeatGrant`].
+pub(super) const RULE_SEAT_GRANT: &str = senate_core::RULE_SEAT_GRANT;
 /// The rule on the verdict a person's approval carries.
 pub(super) const RULE_APPROVED: &str = "approved";
 
@@ -62,7 +64,22 @@ impl Engine {
     /// or watch it so someone answers if the agent does not.
     pub(super) async fn on_task_root(&mut self, event: &Event) -> Result<Flow, Stall> {
         let l = self.locale(&event.committee);
-        let judged = needs_triage(event, &self.roster.people()) && self.judges(&event.committee);
+        // Speaker-authored chat relays of `Kind::Request` normally carry their
+        // deterministic verdict inline (see `Engine::relay`); if one arrives
+        // without an inline verdict (e.g. appended directly without `relay`),
+        // judge it deterministically here too instead of skipping triage.
+        let untriaged_speaker_request_relay = event.kind == Kind::Request
+            && event.thread.is_none()
+            && event.from == Address::Speaker
+            && event.on_behalf_of.is_some()
+            && senate_core::Origin::of(event).is_none()
+            && senate_core::ExecutionAuthPayload::of(event).is_none()
+            && !event.is_chair_discussion()
+            && event.to.iter().any(|a| self.roster.is_agent_address(a))
+            && !event.meta.contains_key(meta::TRIAGE);
+        let judged = (needs_triage(event, &self.roster.people())
+            || untriaged_speaker_request_relay)
+            && self.judges(&event.committee);
         let triage = if judged {
             match self.root_verdict(event).await? {
                 Some(triage) => Some(triage),
@@ -125,11 +142,26 @@ impl Engine {
         if logged.is_some() {
             return Ok(logged);
         }
-        if let Some(asker) = event.from.as_senator().filter(|p| self.roster.is_person(p))
+        let own_asker = event
+            .from
+            .as_senator()
+            .filter(|p| {
+                self.roster.is_person(p) && event.on_behalf_of.is_none() && !event.is_simulated()
+            })
+            .map(SenatorName::name)
+            .or_else(|| {
+                senate_core::human_request_caller(
+                    &event.from,
+                    event.on_behalf_of.as_ref(),
+                    event.source.as_ref(),
+                    &self.roster,
+                )
+            });
+        if let Some(asker) = own_asker
             && !event.to.is_empty()
             && event.to.iter().all(|to| {
                 to.as_senator()
-                    .is_some_and(|a| self.roster.owner_of(a) == Some(asker.name()))
+                    .is_some_and(|a| self.roster.owner_of(a) == Some(asker))
             })
         {
             // A person's own task for their own agents: they are the person.
@@ -145,6 +177,11 @@ impl Engine {
             return self.batch_verdict(event).await.map(Some);
         }
         if event.kind == Kind::Request {
+            // Pure deterministic SeatGrant check strictly after own_agent and
+            // batch_dispatch, before RULE_REQUEST. Never asks the Brain.
+            if let Some(triage) = self.seat_grant_verdict(event).await? {
+                return Ok(Some(triage));
+            }
             return Ok(Some(ruled(
                 TriageVerdict::NeedsHuman,
                 RULE_REQUEST,
@@ -201,6 +238,89 @@ impl Engine {
                 refusal.triage(l)
             }
         })
+    }
+
+    /// Deterministic [`senate_core::SeatGrant`] check for a root `Kind::Request`:
+    /// releases it as `TriageVerdict::Agent` (`RULE_SEAT_GRANT`) only when EVERY
+    /// recipient is a local `Address::Senator` covered by `own_agent` or an
+    /// active, dynamically valid grant (unchanged owner, still seated on the
+    /// committee, unrevoked, unexpired). Returns `Ok(None)` to fail closed to
+    /// `RULE_REQUEST`. Never asks the Brain.
+    async fn seat_grant_verdict(&self, event: &Event) -> Result<Option<TriagePayload>, Stall> {
+        let l = self.locale(&event.committee);
+        let fold = self.hub.seat_grants(&event.committee).await?;
+        let seated = self.hub.committee_agents(&event.committee).await?;
+        Ok(senate_core::authorize_seat_grant_event(
+            event,
+            &fold,
+            &self.roster,
+            &seated,
+            chrono::Utc::now(),
+        )
+        .map(|matched| {
+            ruled(
+                TriageVerdict::Agent,
+                RULE_SEAT_GRANT,
+                senate_core::seat_grant_reason(&matched, l),
+            )
+        }))
+    }
+
+    /// Deterministic inline verdict for a Speaker chat relay of
+    /// `Kind::Request` addressed to local agent(s): checks `RULE_OWN_AGENT`,
+    /// then `RULE_SEAT_GRANT`, else fails closed to `RULE_REQUEST`. Never asks
+    /// the Brain.
+    pub(super) async fn relay_request_verdict(
+        &self,
+        committee: &CommitteeId,
+        chat: &Event,
+        to: &[Address],
+    ) -> Result<TriagePayload, Stall> {
+        let l = self.locale(committee);
+        if let Some(asker) = senate_core::human_request_caller(
+            &Address::Speaker,
+            Some(&chat.from),
+            chat.source.as_ref(),
+            &self.roster,
+        ) && !to.is_empty()
+            && to.iter().all(|recipient| {
+                recipient
+                    .as_senator()
+                    .is_some_and(|a| self.roster.owner_of(a) == Some(asker))
+            })
+        {
+            return Ok(ruled(
+                TriageVerdict::Agent,
+                RULE_OWN_AGENT,
+                render::own_agent_reason(l),
+            ));
+        }
+        let fold = self.hub.seat_grants(committee).await?;
+        let seated = self.hub.committee_agents(committee).await?;
+        if let Some(matched) = senate_core::authorize_seat_grant_request(
+            committee,
+            &Kind::Request,
+            &Address::Speaker,
+            Some(&chat.from),
+            chat.source.as_ref(),
+            to,
+            None,
+            &fold,
+            &self.roster,
+            &seated,
+            chrono::Utc::now(),
+        ) {
+            return Ok(ruled(
+                TriageVerdict::Agent,
+                RULE_SEAT_GRANT,
+                senate_core::seat_grant_reason(&matched, l),
+            ));
+        }
+        Ok(ruled(
+            TriageVerdict::NeedsHuman,
+            RULE_REQUEST,
+            render::request_rule_reason(l),
+        ))
     }
 
     /// Ask the Brain to judge, within `triage_deadline_secs`; the verdict

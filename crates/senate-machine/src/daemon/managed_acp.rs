@@ -395,6 +395,9 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::RecordDecision { .. }
         | Request::BatchGrant { .. }
         | Request::BatchRevoke { .. }
+        | Request::SeatGrant { .. }
+        | Request::SeatGrantRevoke { .. }
+        | Request::SeatGrants { .. }
         | Request::ChatSend { .. }
         | Request::SetCard { .. }
         | Request::RemoteControl { .. }

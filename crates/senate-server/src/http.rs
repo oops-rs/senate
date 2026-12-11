@@ -115,6 +115,7 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/committees/{committee}/batch-context",
             get(batch_context),
         )
+        .route("/v1/committees/{committee}/seat-grants", get(seat_grants))
         .route(
             "/v1/committees/{committee}/checkpoints/latest",
             get(latest_checkpoint),
@@ -732,6 +733,7 @@ async fn append(
     check_memory(&roster, sender, &event)?;
     check_duty(&state, &roster, sender, &event).await?;
     check_batch_plan(&state, &roster, sender, &event).await?;
+    check_seat_grant(&state, &roster, sender, &event).await?;
     check_checkpoint(&roster, &event)?;
     check_companion(&roster, &event)?;
     check_status(&state, &roster, &event).await?;
@@ -1317,6 +1319,169 @@ async fn batch_context(
         dispatch_thread: state.hub.thread(&committee, params.dispatch).await?,
         people: roster.people(),
         agents: roster.agents(),
+    }))
+}
+
+/// Seat owner collaborator grants ([`senate_core::seat_grant`]).
+///
+/// - `meta::SEAT_GRANT` and `meta::SEAT_GRANT_REVOKE` may ONLY be written by
+///   an authenticated person on a root `note` (`thread.is_none()`,
+///   `on_behalf_of.is_none()`, `source.is_none()`); agents, the Speaker's
+///   office, child Senates, teams/services and proxied writes are refused
+///   (403).
+/// - `meta::SEAT_GRANT`: validates the typed payload (rejects unknown fields
+///   and expiry outside `(now, now + 90d]`), requires
+///   `event.committee == grant.committee`, `granted_by == person`,
+///   `target_seat` is a seated non-person primary `SenatorName` owned by
+///   `person` (rejects aliases and people), and `grantee` is a person on the
+///   roster.
+/// - `meta::SEAT_GRANT_REVOKE`: validates the typed payload, verifies
+///   `grant_id` names an existing grant in the same committee, and requires
+///   the revoking person to be `grant.granted_by`, the current owner of
+///   `grant.target_seat`, or `grant.grantee` (403 otherwise).
+async fn check_seat_grant(
+    state: &AppState,
+    roster: &Roster,
+    sender: Sender,
+    event: &NewEvent,
+) -> Result<(), ApiFailure> {
+    use senate_core::{SeatGrant, SeatGrantRevocation};
+    let grant_raw = event.meta.get(meta::SEAT_GRANT);
+    let revoke_raw = event.meta.get(meta::SEAT_GRANT_REVOKE);
+    if grant_raw.is_none() && revoke_raw.is_none() {
+        return Ok(());
+    }
+    let person = match (sender, event.from.as_senator()) {
+        (Sender::Senator, Some(from))
+            if event.on_behalf_of.is_none()
+                && event.source.is_none()
+                && roster
+                    .principal(from.name())
+                    .is_some_and(|p| p.kind.is_person()) =>
+        {
+            from.name()
+        }
+        _ => {
+            return Err(ApiFailure::forbidden(format!(
+                "only an authenticated person, writing as themselves, grants or revokes a seat grant (refused from {})",
+                event.from
+            )));
+        }
+    };
+    if grant_raw.is_some() && revoke_raw.is_some() {
+        return Err(ApiFailure::bad_request(
+            "an event cannot carry both seat_grant and seat_grant_revoke",
+        ));
+    }
+    if event.kind != Kind::Note || event.thread.is_some() {
+        return Err(ApiFailure::bad_request(
+            "a seat grant or its revocation must be a root note (kind = note, thread = none)",
+        ));
+    }
+    if let Some(raw) = grant_raw {
+        let grant: SeatGrant = serde_json::from_value(raw.clone()).map_err(|e| {
+            ApiFailure::bad_request(format!(
+                "meta.{} is not a seat grant: {e}",
+                meta::SEAT_GRANT
+            ))
+        })?;
+        let refused = |why: String| {
+            Err(ApiFailure::bad_request(format!(
+                "meta.{}: {why}",
+                meta::SEAT_GRANT
+            )))
+        };
+        if &grant.granted_by != person {
+            return Err(ApiFailure::forbidden(format!(
+                "meta.{}: granted_by must name the person writing it ({person})",
+                meta::SEAT_GRANT
+            )));
+        }
+        if grant.committee != event.committee {
+            return refused(format!(
+                "committee must match the event's committee ({})",
+                event.committee
+            ));
+        }
+        grant
+            .check_bounds(chrono::Utc::now())
+            .map_err(|why| ApiFailure::bad_request(format!("meta.{}: {why}", meta::SEAT_GRANT)))?;
+        if !roster
+            .principal(&grant.grantee)
+            .is_some_and(|p| p.kind.is_person())
+        {
+            return refused(format!(
+                "grantee must be a person on this Senate's roster: {}",
+                grant.grantee
+            ));
+        }
+        let aliases = state.hub.aliases().await;
+        if roster.is_person(&grant.target_seat)
+            || !roster.is_agent(&grant.target_seat)
+            || aliases.get(&event.committee, &grant.target_seat).is_some()
+        {
+            return refused(format!(
+                "target_seat must be a seated agent's primary name, not an alias or a person: {}",
+                Address::senator(&grant.target_seat)
+            ));
+        }
+        if roster.owner_of(&grant.target_seat) != Some(person) {
+            return Err(ApiFailure::forbidden(format!(
+                "meta.{}: only the owner of {} may grant collaborator access to it",
+                meta::SEAT_GRANT,
+                Address::senator(&grant.target_seat)
+            )));
+        }
+    }
+    if let Some(raw) = revoke_raw {
+        let revoke: SeatGrantRevocation = serde_json::from_value(raw.clone()).map_err(|e| {
+            ApiFailure::bad_request(format!(
+                "meta.{} is not a seat grant revocation: {e}",
+                meta::SEAT_GRANT_REVOKE
+            ))
+        })?;
+        revoke.check().map_err(|why| {
+            ApiFailure::bad_request(format!("meta.{}: {why}", meta::SEAT_GRANT_REVOKE))
+        })?;
+        let grants = state.hub.seat_grants(&event.committee).await?;
+        let Some(record) = grants.get(&revoke.grant_id) else {
+            return Err(ApiFailure::bad_request(format!(
+                "meta.{}: no seat grant {} exists on committee {}",
+                meta::SEAT_GRANT_REVOKE,
+                revoke.grant_id,
+                event.committee
+            )));
+        };
+        let is_grantor = &record.grant.granted_by == person;
+        let is_current_owner = roster.owner_of(&record.grant.target_seat) == Some(person);
+        let is_grantee = &record.grant.grantee == person;
+        if !(is_grantor || is_current_owner || is_grantee) {
+            return Err(ApiFailure::forbidden(format!(
+                "meta.{}: only the seat owner ({}) or grantee ({}) may revoke grant {}",
+                meta::SEAT_GRANT_REVOKE,
+                record.grant.granted_by,
+                record.grant.grantee,
+                revoke.grant_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `GET .../seat-grants`: folded seat grants on a committee.
+async fn seat_grants(
+    State(state): State<AppState>,
+    person: Person,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<senate_core::SeatGrantsPage>, ApiFailure> {
+    let committee = committee_path(path)?;
+    state.require_read_committee(&person, &committee)?;
+    let roster = state.hub.roster().await?;
+    let fold = state.hub.seat_grants(&committee).await?;
+    Ok(Json(senate_core::SeatGrantsPage {
+        committee,
+        head: fold.head(),
+        grants: fold.records_with_roster(&roster),
     }))
 }
 

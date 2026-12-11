@@ -3675,7 +3675,20 @@ impl Engine {
             }
         }
         if !ordinary.is_empty() {
-            relays.push(relay.with_to(ordinary));
+            let mut ordinary_relay = relay.with_to(ordinary);
+            if kind == Kind::Request
+                && self.judges(&committee)
+                && ordinary_relay
+                    .to
+                    .iter()
+                    .any(|a| self.roster.is_agent_address(a))
+            {
+                let triage = self
+                    .relay_request_verdict(&committee, chat, &ordinary_relay.to)
+                    .await?;
+                ordinary_relay = ordinary_relay.with_meta(meta::TRIAGE, triage.value());
+            }
+            relays.push(ordinary_relay);
         }
         let mut stored = Vec::new();
         for event in relays {
