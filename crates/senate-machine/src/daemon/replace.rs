@@ -394,6 +394,7 @@ impl Shared {
                     action: senate_core::CommitteeSeatAction::Unseat,
                     id,
                     acted_by: auth.acted_by.clone(),
+                    duty: None,
                 };
                 timed(self.api.set_committee_seat(&record.committee, &request)).await?;
                 self.seed_chair(&record.committee).await;
@@ -415,7 +416,10 @@ impl Shared {
             committee: record.committee.clone(),
             alias: None,
             default_alias: false,
-            duty: None,
+            // The old seat's, from the start: a Senate that requires a
+            // duty seats no new agent without one. The duty step sets it
+            // again, which changes nothing.
+            duty: record.duty.clone(),
             cwd: record.cwd.clone().into(),
             chair: false,
             secretary: false,

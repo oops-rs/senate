@@ -505,6 +505,7 @@ fn open_committee_request(
         runtime,
         profile,
         alias: p.alias.as_deref().map(parse_senator).transpose()?,
+        duty: p.duty,
         prompt: p.prompt,
         model: crate::ipc::HostedModel::new(p.model, p.effort, p.speed),
     };
@@ -648,6 +649,11 @@ pub struct OpenCommitteeParams {
     /// The chair's role alias, e.g. `main`.
     #[serde(default)]
     pub alias: Option<String>,
+    /// The chair's one-line duty on the committee, written
+    /// "<repo/module> + <specific work>". Required where the Senate's
+    /// `seat_duty_policy` is `require`.
+    #[serde(default)]
+    pub duty: Option<String>,
     /// The chair's first request: self-contained.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -4755,7 +4761,8 @@ mod tests {
             session.clone(),
             serde_json::from_value(json!({
                 "committee": "refund-fix", "cwd": "/tmp",
-                "runtime": "claude", "model": "opus", "effort": "xhigh"
+                "runtime": "claude", "model": "opus", "effort": "xhigh",
+                "duty": "commons / refund rounding fix"
             }))
             .unwrap(),
         )
@@ -4764,12 +4771,14 @@ mod tests {
             runtime,
             profile,
             model,
+            duty,
             ..
         } = &open
         else {
             panic!("not an open: {open:?}")
         };
         assert_eq!((*runtime, profile), (Some(HostedRuntime::Claude), &None));
+        assert_eq!(duty.as_deref(), Some("commons / refund rounding fix"));
         assert_eq!(
             model,
             &HostedModel::new(Some("opus".into()), Some("xhigh".into()), None)
@@ -6062,6 +6071,7 @@ mod tests {
                             member: true,
                             chairs: Vec::new(),
                             desk: None,
+                            seat_duty_policy: Default::default(),
                         },
                         capabilities: Vec::new(),
                         seat: None,
@@ -6206,6 +6216,7 @@ mod tests {
                         member: true,
                         chairs: vec![CommitteeId::new("payments").unwrap()],
                         desk: None,
+                        seat_duty_policy: Default::default(),
                     };
                     let capabilities = crate::capabilities::for_identity(&identity, Locale::En);
                     let reply = ipc::Reply::ok(&ipc::WhoamiReply {

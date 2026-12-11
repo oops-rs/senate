@@ -325,6 +325,15 @@ pub struct SetCommitteeSeat {
     /// The senator acting for the Speaker's office on this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acted_by: Option<SenatorName>,
+    /// With a join by the agent's owner: the duty the agent takes its seat
+    /// with ([`crate::duty`]). Read only by a Senate whose
+    /// [`crate::SeatDutyPolicy`] requires one, and only for a seat that is
+    /// new to the committee and has no duty there: the server checks it
+    /// ([`crate::check_duty_quality`]) and writes it as the seat's duty
+    /// before seating the agent. A seat already known, and every other
+    /// Senate, ignores it. `None` from an older client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duty: Option<String>,
 }
 
 /// The current explicit state, including after replay of an older operation.
@@ -766,6 +775,11 @@ pub struct Me {
     /// server older than the field: its version is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Whether this Senate asks its agents' seats to declare a duty
+    /// ([`crate::SeatDutyPolicy`]). A server that does not say asks for
+    /// none.
+    #[serde(default, skip_serializing_if = "crate::SeatDutyPolicy::is_off")]
+    pub seat_duty_policy: crate::SeatDutyPolicy,
 }
 
 impl Me {
@@ -969,6 +983,11 @@ mod tests {
             old.triaged,
             "a server that does not say judges, as all once did"
         );
+        assert_eq!(
+            old.seat_duty_policy,
+            crate::SeatDutyPolicy::Off,
+            "a server that does not say asks no seat for a duty"
+        );
         // An older server's `presider` is ignored.
         assert!(
             serde_json::from_value::<Me>(json!({ "person": "wendell", "presider": "x/y" })).is_ok()
@@ -990,8 +1009,20 @@ mod tests {
             epoch: "e1".into(),
             triaged: false,
             version: Some("0.4.0".into()),
+            seat_duty_policy: crate::SeatDutyPolicy::Off,
         };
         let value = serde_json::to_value(&me).unwrap();
+        assert!(
+            value.get("seat_duty_policy").is_none(),
+            "off is not written: an older reader sees what it always saw"
+        );
+        let asking = Me {
+            seat_duty_policy: crate::SeatDutyPolicy::Require,
+            ..me.clone()
+        };
+        let told = serde_json::to_value(&asking).unwrap();
+        assert_eq!(told["seat_duty_policy"], "require");
+        assert_eq!(serde_json::from_value::<Me>(told).unwrap(), asking);
         assert_eq!(value["senate"], "north-desk");
         assert_eq!(value["parent"], "acme", "as configured");
         assert_eq!(value["people"], json!(["wendell"]));

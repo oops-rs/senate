@@ -1132,6 +1132,214 @@ async fn whichever_agent_with_none_on_the_committee_is_nobody_among_several_peop
     );
 }
 
+/// codex and copilot on the committee, with the duties given (none for
+/// `None`), in a Senate whose `seat_duty_policy` is `policy`.
+async fn two_seats_under(
+    policy: senate_core::SeatDutyPolicy,
+    codex: Option<&str>,
+    copilot: Option<&str>,
+) -> std::sync::Arc<MemoryHub> {
+    let hub = hub_with_codex().await;
+    hub.set_seat_duty_policy(policy);
+    hub.connect(&refund(), &path("codex"));
+    hub.connect(&refund(), &agent_path("bob"));
+    for (seat, duty) in [(path("codex"), codex), (agent_path("bob"), copilot)] {
+        if let Some(duty) = duty {
+            hub.append(
+                senate_core::DutyPayload {
+                    senator: seat.clone(),
+                    duty: duty.into(),
+                }
+                .note(refund(), Address::senator(&seat)),
+            )
+            .await
+            .expect("duty");
+        }
+    }
+    hub
+}
+
+/// The committee's chair, set explicitly.
+async fn chaired_by(hub: &MemoryHub, chair: &senate_core::SenatorName) {
+    hub.append(
+        NewEvent::new(refund(), Kind::Note, Address::Committee, "chair").with_meta(
+            senate_core::ChairPayload::META_KEY,
+            senate_core::ChairPayload {
+                senator: chair.clone(),
+            }
+            .value(),
+        ),
+    )
+    .await
+    .expect("chair");
+}
+
+/// `seat_duty_policy = "off"` changes nothing: a seat with no duty is as
+/// good a candidate for `[senator::*]` as any.
+#[tokio::test]
+async fn whichever_agent_ignores_duties_when_the_policy_is_off() {
+    let hub = two_seats_under(
+        senate_core::SeatDutyPolicy::Off,
+        Some("owns the retry path"),
+        None,
+    )
+    .await;
+    let rig = Rig::start(hub).await;
+    rig.brain.picks(Ok(Pick::Agent(agent_path("bob"))));
+
+    rig.append(mention("pm", "/tell [senator::*] 记得更新退款文档", "m_h1"))
+        .await;
+    rig.settle().await;
+    assert_eq!(last_relay(&rig).to, vec![agent("bob")]);
+    let picks = rig.brain.pick_inputs();
+    assert_eq!(picks.len(), 1, "{picks:#?}");
+    assert_eq!(picks[0].candidates.len(), 2, "{picks:#?}");
+}
+
+/// Under `warn` and `require` alike a seat that declared no duty is no
+/// candidate: the one that did gets it, and nothing is picked.
+#[tokio::test]
+async fn whichever_agent_skips_a_seat_with_no_duty_when_the_senate_asks_for_one() {
+    for policy in [
+        senate_core::SeatDutyPolicy::Warn,
+        senate_core::SeatDutyPolicy::Require,
+    ] {
+        let hub = two_seats_under(policy, Some("owns the retry path"), None).await;
+        let rig = Rig::start(hub).await;
+
+        rig.append(mention("pm", "/tell [senator::*] 记得更新退款文档", "m_h1"))
+            .await;
+        rig.settle().await;
+        assert_eq!(
+            last_relay(&rig).to,
+            vec![agent_named("alice", "codex")],
+            "{policy}"
+        );
+        assert!(
+            rig.brain.pick_inputs().is_empty(),
+            "{policy}: one declared seat, no pick"
+        );
+    }
+}
+
+/// A duty of only spaces is no duty.
+#[tokio::test]
+async fn whichever_agent_skips_a_seat_whose_duty_is_blank() {
+    let hub = two_seats_under(
+        senate_core::SeatDutyPolicy::Require,
+        Some("   "),
+        Some("reviews refund changes"),
+    )
+    .await;
+    let rig = Rig::start(hub).await;
+
+    rig.append(mention("pm", "/tell [senator::*] 记得更新退款文档", "m_h1"))
+        .await;
+    rig.settle().await;
+    assert_eq!(last_relay(&rig).to, vec![agent("bob")]);
+    assert!(rig.brain.pick_inputs().is_empty());
+}
+
+/// Several seats with a duty and one without: the pick is among the
+/// declared ones only.
+#[tokio::test]
+async fn whichever_agent_is_picked_among_the_seats_with_a_duty_only() {
+    let hub = two_seats_under(
+        senate_core::SeatDutyPolicy::Warn,
+        Some("owns the retry path"),
+        Some("reviews refund changes"),
+    )
+    .await;
+    hub.connect(&refund(), &agent_path("pm"));
+    let rig = Rig::start(hub).await;
+    rig.brain.picks(Ok(Pick::Agent(agent_path("bob"))));
+
+    rig.append(mention("pm", "/tell [senator::*] 记得更新退款文档", "m_h1"))
+        .await;
+    rig.settle().await;
+    assert_eq!(last_relay(&rig).to, vec![agent("bob")]);
+    let picks = rig.brain.pick_inputs();
+    assert_eq!(picks.len(), 1, "{picks:#?}");
+    let candidates: Vec<String> = picks[0]
+        .candidates
+        .iter()
+        .map(|c| c.agent.to_string())
+        .collect();
+    assert_eq!(candidates, ["copilot", "codex"], "aider declared no duty");
+}
+
+/// Every seat there is without a duty: the message is not dropped and not
+/// handed to one of them blind. The Speaker says so in the thread and it
+/// goes to the committee's chair.
+#[tokio::test]
+async fn whichever_agent_with_no_declared_duty_anywhere_goes_to_the_chair_with_a_notice() {
+    let hub = two_seats_under(senate_core::SeatDutyPolicy::Require, None, None).await;
+    chaired_by(&hub, &path("codex")).await;
+    let rig = Rig::start(hub).await;
+
+    rig.append(mention("pm", "/tell [senator::*] 记得更新退款文档", "m_h1"))
+        .await;
+    rig.settle().await;
+    let relay = last_relay(&rig);
+    assert_eq!(relay.to, vec![agent_named("alice", "codex")], "the chair");
+    assert_eq!(relay.body, "记得更新退款文档");
+    assert!(rig.brain.pick_inputs().is_empty(), "nothing picked blind");
+    let texts = rig.surface.texts();
+    let notice = texts
+        .iter()
+        .find(|t| t.contains("都还没有声明职责"))
+        .unwrap_or_else(|| panic!("no notice in {texts:#?}"));
+    assert!(notice.contains("已转交主席"), "{notice}");
+    assert!(
+        notice.contains("codex") && notice.contains("copilot"),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(senate_core::duty_template(Locale::Zh)),
+        "{notice}"
+    );
+}
+
+/// The same with no chair to hand it to, under `warn`, in English: the
+/// person is told, and asked to name an agent; nothing is relayed.
+#[tokio::test]
+async fn whichever_agent_with_no_declared_duty_and_no_chair_is_asked_of_the_person() {
+    let hub = two_seats_under(senate_core::SeatDutyPolicy::Warn, None, None).await;
+    let rig = Rig::start_config(
+        hub,
+        FakeSurface::new(),
+        ScriptedBrain::new(),
+        config_in(Locale::En),
+    )
+    .await;
+    let before = rig.hub.events(&refund()).len();
+
+    rig.append(mention(
+        "pm",
+        "/tell [senator::*] update the refund doc",
+        "m_h1",
+    ))
+    .await;
+    rig.settle().await;
+    let events = rig.hub.events(&refund());
+    assert_eq!(events.len(), before + 1, "only the chat: {events:#?}");
+    assert!(rig.brain.pick_inputs().is_empty(), "nothing picked blind");
+    let texts = rig.surface.texts();
+    let notice = texts
+        .iter()
+        .find(|t| t.contains("has declared a duty"))
+        .unwrap_or_else(|| panic!("no notice in {texts:#?}"));
+    assert!(
+        notice.contains("there is no chair to hand it to"),
+        "{notice}"
+    );
+    assert!(notice.contains("Say which one and ask again"), "{notice}");
+    assert!(
+        notice.contains(senate_core::duty_template(Locale::En)),
+        "{notice}"
+    );
+}
+
 /// Unnamed, with exactly one of the person's agents connected: that one.
 #[tokio::test]
 async fn an_unnamed_relay_reaches_the_only_connected_agent() {

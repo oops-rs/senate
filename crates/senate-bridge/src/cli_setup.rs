@@ -990,6 +990,7 @@ fn cli_only_announces_authentication_for_speaker_level_commands() {
                 action: senate_core::CommitteeSeatAction::Unseat,
                 id: Default::default(),
                 acted_by: None,
+                duty: None,
             },
         },
         Request::SetCard {

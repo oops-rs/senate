@@ -921,6 +921,7 @@ mod tests {
                     runtime: None,
                     profile: None,
                     alias: None,
+                    duty: None,
                     prompt: None,
                     model: Default::default(),
                 },

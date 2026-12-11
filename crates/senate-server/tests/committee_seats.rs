@@ -41,6 +41,7 @@ fn change(senator: &str, action: CommitteeSeatAction) -> SetCommitteeSeat {
         action,
         id: EventId::new(),
         acted_by: None,
+        duty: None,
     }
 }
 

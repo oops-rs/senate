@@ -210,6 +210,32 @@ pub trait Hub: Send + Sync + 'static {
         None
     }
 
+    /// Whether this Senate asks its agents' seats to declare a duty
+    /// ([`crate::SeatDutyPolicy`]). The default asks for none; the server
+    /// says what its configuration says. The Speaker routes by it: under
+    /// `warn` and `require` an unaddressed question goes only to a seat
+    /// with a duty.
+    fn seat_duty_policy(&self) -> crate::SeatDutyPolicy {
+        crate::SeatDutyPolicy::Off
+    }
+
+    /// The committee's chair ([`crate::chair`]), when it has one. The
+    /// default scans the log, which tells a chair that was set, the first
+    /// agent seated, or the committee's creator; the server keeps the fold.
+    async fn committee_chair(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Option<SenatorName>, HubError> {
+        let fold = scan(
+            self,
+            committee,
+            crate::chair::ChairFold::new(),
+            crate::chair::ChairFold::observe,
+        )
+        .await?;
+        Ok(fold.chair().map(|(chair, _)| chair.clone()))
+    }
+
     /// Resolve every `senator::*` in `event.to` against the agents on the
     /// committee ([`Hub::committee_agents`]), then [`Hub::append`].
     ///

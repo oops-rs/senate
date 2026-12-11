@@ -666,6 +666,29 @@ pub(super) fn run_join(
             .map(|(committee, _)| committee),
         _ => None,
     };
+    // The Senate's seat duty policy, for the coding session this runs in
+    // (a person binding a directory seats no one yet): before anything is
+    // written, so a seat it would refuse is not bound here.
+    let duty_reminder = match session_from_env() {
+        None => None,
+        Some(session) => match rt.block_on(daemon_call::<ipc::WhoamiReply>(
+            &paths,
+            &Request::Whoami { session },
+        )) {
+            Ok(seat) => crate::seat_duty::join_gate(
+                &seat.identity,
+                committee.as_ref().filter(|_| kept.is_none()),
+                duty.as_deref(),
+                crate::seat_duty::default_duty(&paths.config()).as_deref(),
+                settings.locale,
+            )
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?,
+            Err(error) => {
+                tracing::debug!(%error, "reading the seat duty policy");
+                None
+            }
+        },
+    };
     // A committee archived is not joined: it takes no new seats.
     if let Some(named) = committee.as_ref()
         && rt
@@ -722,6 +745,9 @@ pub(super) fn run_join(
     if let (Some(duty), Some(session), Some(committee)) = (duty, session, committee.clone()) {
         let line = rt.block_on(set_duty(&paths, session, committee, duty, settings.locale))?;
         println!("{line}");
+    }
+    if let Some(reminder) = &duty_reminder {
+        eprintln!("{reminder}");
     }
     // Last, so it is the line the person's eye lands on.
     if let Some(committee) = &committee {
@@ -790,6 +816,7 @@ fn senate_join_ends_with_the_seats_status_line() {
             member: true,
             chairs: Vec::new(),
             desk: None,
+            seat_duty_policy: Default::default(),
         },
         capabilities: Vec::new(),
         seat,

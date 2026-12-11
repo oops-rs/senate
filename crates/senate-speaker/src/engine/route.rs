@@ -174,6 +174,14 @@ pub(super) enum Settled {
     Child(ChildTarget),
 }
 
+/// What [`Engine::declared`] came to.
+enum ByDuty {
+    /// Route among these, as always.
+    Among(Vec<SenatorName>),
+    /// No seat has a declared duty: said in the thread, and settled so.
+    Parked(Settled),
+}
+
 /// Where a message goes in a child Senate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ChildTarget {
@@ -398,6 +406,65 @@ impl Engine {
         }
     }
 
+    /// Who of `agents` (those on `committee`) an unaddressed `senator::*`
+    /// may go to. A Senate that asks its seats for a duty
+    /// ([`senate_core::SeatDutyPolicy`] `warn` or `require`) routes such a
+    /// message by duty, so a seat that declared none is no candidate.
+    ///
+    /// When that leaves nobody (agents are seated, and none of them has a
+    /// duty) the message is not dropped and not handed out blind: the
+    /// Speaker says so in the thread and parks it on the committee's
+    /// chair, or with no chair (or when the chair is the one asking) asks
+    /// the person to name one.
+    async fn declared(
+        &mut self,
+        chat: &Event,
+        committee: &CommitteeId,
+        agents: Vec<SenatorName>,
+    ) -> Result<ByDuty, Stall> {
+        if self.hub.seat_duty_policy().is_off() || agents.is_empty() {
+            return Ok(ByDuty::Among(agents));
+        }
+        let duties = match self.hub.presence(committee).await {
+            Ok(page) => page.duties,
+            Err(error) => {
+                // What cannot be read is not held against the seats.
+                tracing::debug!(%committee, %error, "routing without the seats' duties");
+                return Ok(ByDuty::Among(agents));
+            }
+        };
+        let declared: Vec<SenatorName> = agents
+            .iter()
+            .filter(|agent| duties.get(*agent).is_some_and(|d| !d.trim().is_empty()))
+            .cloned()
+            .collect();
+        if !declared.is_empty() {
+            return Ok(ByDuty::Among(declared));
+        }
+        let chair = match self.hub.committee_chair(committee).await {
+            // The one who asked is no one to hand their own message to
+            // (a committee nobody chairs falls back to its creator).
+            Ok(chair) => chair
+                .filter(|chair| self.roster.knows(chair) && Address::senator(chair) != chat.from),
+            Err(error) => {
+                tracing::debug!(%committee, %error, "parking without the chair");
+                None
+            }
+        };
+        warn!(%committee, chair = ?chair, "no seated agent has a declared duty; not routed by duty");
+        let text = render::no_declared_duty(
+            self.locale(&chat.committee),
+            committee,
+            &agents,
+            chair.as_ref(),
+        );
+        self.reply_to_chat(chat, &text).await?;
+        Ok(ByDuty::Parked(match chair {
+            Some(chair) => Settled::To(chair),
+            None => Settled::Asked,
+        }))
+    }
+
     /// Settle `raw` (as said in `chat`) to one senator for `waiting`, which
     /// is what carries on once a person answers if the Speaker has to ask.
     /// `task` is what the agent would be asked to do.
@@ -418,6 +485,10 @@ impl Engine {
             Resolved::AnyAgent => {
                 let committee = self.acting_committee(chat);
                 let on_committee = self.hub.committee_agents(&committee).await?;
+                let on_committee = match self.declared(chat, &committee, on_committee).await? {
+                    ByDuty::Among(agents) => agents,
+                    ByDuty::Parked(settled) => return Ok(settled),
+                };
                 match self.roster.any_agent_among(&on_committee) {
                     AgentOf::One(agent) => Ok(Settled::To(agent)),
                     AgentOf::None(Some(person)) => Ok(Settled::To(person)),

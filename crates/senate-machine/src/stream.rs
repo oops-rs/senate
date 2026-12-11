@@ -287,6 +287,11 @@ async fn consume(
         Intake::Resync(r) => Ended::Resync(r, generation),
         Intake::Failed(e) => Ended::Lost(e),
     };
+    // A Senate that requires a duty seats no new agent without one.
+    tokio::select! {
+        () = shared.seat_duty_first(agent, committee) => {}
+        _ = stop.changed() => return Ended::Stop,
+    }
     let seeded = tokio::select! {
         r = shared.ensure_seeded(agent, committee, generation) => r,
         _ = stop.changed() => return Ended::Stop,

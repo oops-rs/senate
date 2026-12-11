@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use chrono::Utc;
 use senate_core::continuity::short_commit;
-use senate_core::{Address, Locale, Name, SenatorName};
+use senate_core::{Address, CommitteeId, Locale, Name, SenatorName};
 
 use crate::brain::AgentCandidate;
 
@@ -127,6 +127,34 @@ pub(crate) fn name_one_of(l: Locale, owner: Option<&Name>, candidates: &[Senator
         (Locale::En, None) => {
             format!("There are several agents here; say which one and ask again: {list}")
         }
+    }
+}
+
+/// An unaddressed question on a committee where no seated agent has
+/// declared a duty, in a Senate that routes by duty: said instead of
+/// routing it to one of `candidates` blind. `parked` is the chair it goes
+/// to; with none, the person names an agent and asks again.
+pub(crate) fn no_declared_duty(
+    l: Locale,
+    committee: &CommitteeId,
+    candidates: &[SenatorName],
+    parked: Option<&SenatorName>,
+) -> String {
+    let list = mentions(candidates, l);
+    let template = senate_core::duty_template(l);
+    match (l, parked.map(|chair| Address::senator(chair).in_text())) {
+        (Locale::Zh, Some(chair)) => format!(
+            "委员会 `{committee}` 在席的 agent 都还没有声明职责（duty），无法按职责分派这条未点名的消息，已转交主席 {chair} 处理。在席 agent：{list}。请为它们设置职责（`senate senator duty` 或 mcp__senate__duty）。{template}"
+        ),
+        (Locale::Zh, None) => format!(
+            "委员会 `{committee}` 在席的 agent 都还没有声明职责（duty），无法按职责分派这条未点名的消息，这里也没有主席可以转交。请指明是哪一个再说一次：{list}。并为它们设置职责（`senate senator duty` 或 mcp__senate__duty）。{template}"
+        ),
+        (Locale::En, Some(chair)) => format!(
+            "No agent seated on `{committee}` has declared a duty, so this unaddressed message cannot be routed by duty; it goes to the chair {chair}. Seated agents: {list}. Set their duties (`senate senator duty` or mcp__senate__duty). {template}"
+        ),
+        (Locale::En, None) => format!(
+            "No agent seated on `{committee}` has declared a duty, so this unaddressed message cannot be routed by duty, and there is no chair to hand it to. Say which one and ask again: {list}. And set their duties (`senate senator duty` or mcp__senate__duty). {template}"
+        ),
     }
 }
 

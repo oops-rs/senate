@@ -660,11 +660,14 @@ impl Shared {
             duty: senate_core::duty::normalize(&duty),
         };
         payload.check().map_err(IpcError::bad_request)?;
+        let seat = (payload.senator.clone(), committee.clone());
         let mut event = payload.note(committee, from);
         if let Some(id) = id {
             event = event.with_id(id);
         }
-        self.post(event).await
+        let posted = self.post(event).await?;
+        self.seat_duty_declared(&seat.0, &seat.1);
+        Ok(posted)
     }
 
     /// A simulated chat message. The caller is the coding session the

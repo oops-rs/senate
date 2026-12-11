@@ -204,6 +204,7 @@ mod remote_approve;
 mod replace;
 mod roles;
 mod roster;
+mod seat_duty;
 mod secretary_work;
 mod session_attention;
 mod session_drop;
@@ -619,6 +620,12 @@ pub(crate) struct Shared {
     /// Whether a Speaker judges roots on this Senate, as `/v1/me` last said;
     /// until it has said, as if it does.
     triaged: AtomicBool,
+    /// Whether this Senate asks its agents' seats for a duty, as `/v1/me`
+    /// last said ([`senate_core::SeatDutyPolicy`]).
+    seat_duty_policy: Mutex<senate_core::SeatDutyPolicy>,
+    /// Told when a seat's duty is set from this machine: a new seat's
+    /// first contact may be waiting for it ([`Shared::seat_duty_first`]).
+    duty_declared: tokio::sync::Notify,
     /// Local explicit opt-in receiver bypass for cross-committee execution auth.
     unsafe_ignore_execution_auth: AtomicBool,
     /// Who holds this Senate's Speaker's seat, as `/v1/me` last said.
@@ -1402,6 +1409,8 @@ impl Shared {
             senate: Mutex::new(None),
             person_names: Mutex::new(senate_core::PersonNames::default()),
             triaged: AtomicBool::new(true),
+            seat_duty_policy: Mutex::default(),
+            duty_declared: tokio::sync::Notify::new(),
             unsafe_ignore_execution_auth: AtomicBool::new(unsafe_ignore_execution_auth),
             speaker: Mutex::new(None),
             config,
@@ -1836,6 +1845,7 @@ impl Shared {
 
     /// Record the Senate `/v1/me` named: its path and its people.
     pub(crate) fn note_senate(&self, me: &senate_core::api::Me) {
+        self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);
         lock(&self.person_names).clone_from(&me.person_names);
         let mut people = me.people.clone();
@@ -2080,7 +2090,10 @@ impl Shared {
             if let std::collections::btree_map::Entry::Vacant(slot) = streams.entry(seat) {
                 let (agent, committee) = slot.key().clone();
                 tracing::info!(%agent, %committee, "joining committee");
+                // Under `require` the stream posts it itself, before its
+                // first contact ([`Shared::seat_duty_first`]).
                 if !senate_core::is_conference_stream(&committee)
+                    && !self.seat_duty_policy().is_require()
                     && let Some(duty) = self.config.agent.duty()
                 {
                     let shared = self.clone();

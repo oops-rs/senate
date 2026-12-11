@@ -358,6 +358,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
             runtime: None,
             profile: None,
             alias: None,
+            duty: None,
             prompt: None,
             model: Default::default(),
         },
@@ -511,6 +512,7 @@ async fn hosted_session_caller_is_refused_for_speaker_and_prompt_free_requests()
                 action: CommitteeSeatAction::Unseat,
                 id: Default::default(),
                 acted_by: None,
+                duty: None,
             },
         },
         Request::SetCard {

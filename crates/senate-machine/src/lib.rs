@@ -115,6 +115,7 @@ pub mod remote;
 pub mod routing;
 #[cfg_attr(windows, path = "safe_path_windows.rs")]
 mod safe_path;
+pub mod seat_duty;
 pub mod service;
 pub mod session;
 pub mod sessions;

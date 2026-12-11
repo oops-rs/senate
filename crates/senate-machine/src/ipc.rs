@@ -1870,6 +1870,11 @@ pub enum Request {
         profile: Option<SpawnProfile>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<SenatorName>,
+        /// The chair's one-line duty on the new committee, set once seated.
+        /// A Senate that requires one ([`senate_core::SeatDutyPolicy`])
+        /// opens nothing without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duty: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
         /// The chair's model, effort and speed; over the profile's.
@@ -3094,6 +3099,11 @@ pub struct SessionIdentity {
     pub member: bool,
     pub chairs: Vec<CommitteeId>,
     pub desk: Option<DeskRole>,
+    /// Whether the Senate asks its agents' seats for a duty
+    /// ([`senate_core::SeatDutyPolicy`]); an older daemon says nothing,
+    /// which reads as `off`.
+    #[serde(default, skip_serializing_if = "senate_core::SeatDutyPolicy::is_off")]
+    pub seat_duty_policy: senate_core::SeatDutyPolicy,
 }
 
 /// Reply to `whoami`: the session's verified identity plus its role-scoped
