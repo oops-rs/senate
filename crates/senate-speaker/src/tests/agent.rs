@@ -599,7 +599,7 @@ async fn conversations_expire_and_confirmations_cancel() {
     let reply = rig.surface.posts().pop().unwrap();
     rig.append(in_thread(
         "pm",
-        "等等",
+        "取消",
         "no",
         root.seq,
         reply.thread_ref,

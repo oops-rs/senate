@@ -8,6 +8,7 @@ mod agreement;
 mod announcement;
 mod basis_brain;
 mod batch_plan;
+mod confirm;
 mod continuity;
 mod decisions;
 mod desk;

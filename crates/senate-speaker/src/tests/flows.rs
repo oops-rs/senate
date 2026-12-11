@@ -384,7 +384,8 @@ async fn a_first_binding_from_an_unbound_group_is_restated_and_confirmed() {
         "the confirmation needs no model"
     );
 
-    // Anything but a confirmation word cancels.
+    // Neither a yes nor a no is asked again, and it keeps waiting; a no
+    // cancels.
     rig.brain.interprets(Ok(Intent::Bind {
         committee: "checkout".into(),
     }));
@@ -398,8 +399,21 @@ async fn a_first_binding_from_an_unbound_group_is_restated_and_confirmed() {
     rig.mention_unbound(UnboundMention {
         group_id: "other".into(),
         message_ref: "m_o2".into(),
-        thread_ref: thread,
+        thread_ref: thread.clone(),
         text: "等等，先不要".into(),
+        ..ask.clone()
+    })
+    .await;
+    assert_eq!(
+        rig.surface.texts().last().map(String::as_str),
+        Some("请单独回复「对」确认，或回复「取消」放弃。")
+    );
+    assert!(rig.hub.events(&committee("checkout")).is_empty());
+    rig.mention_unbound(UnboundMention {
+        group_id: "other".into(),
+        message_ref: "m_o3".into(),
+        thread_ref: thread,
+        text: "取消".into(),
         ..ask
     })
     .await;
