@@ -309,6 +309,11 @@ pub(crate) struct ViewerActivity {
     /// The attached viewer's terminal device (`/dev/ttys012`), when it said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tty: Option<String>,
+    /// Whether a viewer left a line typed but not submitted ([`Viewer`]'s
+    /// draft): only whether, never the text. The daemon holds what can
+    /// wait while it stands ([`crate::daemon`]'s dialogue hold).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
 }
 
 // An attached terminal only stands in for a person who has used it in
@@ -316,6 +321,12 @@ pub(crate) struct ViewerActivity {
 const VIEWER_IDLE_NS: u64 = 3 * 60 * 1_000_000_000;
 
 impl ViewerActivity {
+    /// Whether a person sits at this viewer: attached and typed into it
+    /// within the last three minutes.
+    pub(crate) fn attended(&self, now: u64) -> bool {
+        self.unattended_since(now).is_none()
+    }
+
     /// When this viewer stopped counting as attended, if it has.
     pub(crate) fn unattended_since(&self, now: u64) -> Option<u64> {
         if self.attached && self.input_at > self.detached_at {
@@ -2933,6 +2944,12 @@ async fn forward_keys(
             // Terminal reports are escape sequences, which the draft passes over.
             viewer.draft.observe(keys);
         }
+        // Whether a draft stands is recorded for the daemon; the text is not.
+        let pending = viewer.draft.pending();
+        if viewer.activity.draft != pending {
+            viewer.activity.draft = pending;
+            viewer.dirty = true;
+        }
     }
     let mut translated = Vec::new();
     let mut stripped = None;
@@ -3486,6 +3503,8 @@ mod tests {
         tty.output(b"redraw").await;
         relay.await?;
         assert!(Viewer::lock(&viewer).draft.pending());
+        // Only whether a draft stands is recorded for the daemon.
+        assert!(Viewer::lock(&viewer).activity.draft);
         Ok(())
     }
 
@@ -3626,6 +3645,7 @@ mod tests {
             detached_at: 10,
             input_at: 9,
             tty: None,
+            draft: false,
         };
         assert_eq!(
             viewer.unattended_since(11),
