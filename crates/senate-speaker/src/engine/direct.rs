@@ -247,8 +247,14 @@ impl Engine {
 
     /// Post `text` to `user` privately. Any failure is logged and nothing
     /// is posted anywhere else.
-    async fn post_direct(&self, user: &str, text: &str, operation_id: &str) -> Option<String> {
-        let text = self.seat_names().people(text);
+    async fn post_direct(
+        &self,
+        committee: Option<&CommitteeId>,
+        user: &str,
+        text: &str,
+        operation_id: &str,
+    ) -> Option<String> {
+        let text = self.seat_names().display(committee, text);
         let call = self.surface.post_direct(user, &text, operation_id);
         match tokio::time::timeout(super::POST_TIMEOUT, call).await {
             Ok(Ok(posted)) => Some(posted.message_ref),
@@ -274,7 +280,10 @@ impl Engine {
         if !self.has_registry().await {
             return Ok(());
         }
-        let Some(message_ref) = self.post_direct(&binding.user, text, operation_id).await else {
+        let Some(message_ref) = self
+            .post_direct(Some(&binding.committee), &binding.user, text, operation_id)
+            .await
+        else {
             return Ok(());
         };
         binding.message_ref = message_ref;
@@ -432,8 +441,13 @@ impl Engine {
         );
         if !self.is_expected_sender(&binding, &reply) {
             // Fail closed, and leave the binding as it is.
-            self.post_direct(&reply.sender_id, &render::direct_not_yours(l), &refusal_op)
-                .await;
+            self.post_direct(
+                Some(&binding.committee),
+                &reply.sender_id,
+                &render::direct_not_yours(l),
+                &refusal_op,
+            )
+            .await;
             return Ok(());
         }
         match &binding.state {
@@ -441,21 +455,32 @@ impl Engine {
             BindingState::Accepted { .. } => return self.commit_direct(&key, binding).await,
             BindingState::Committed { .. } => {
                 let text = render::direct_already_handled(l);
-                self.post_direct(&binding.user, &text, &refusal_op).await;
+                self.post_direct(Some(&binding.committee), &binding.user, &text, &refusal_op)
+                    .await;
                 return self.ack_direct(&key, binding).await;
             }
         }
         if Utc::now() > binding.expires_at {
-            self.post_direct(&binding.user, &render::direct_expired(l), &refusal_op)
-                .await;
+            self.post_direct(
+                Some(&binding.committee),
+                &binding.user,
+                &render::direct_expired(l),
+                &refusal_op,
+            )
+            .await;
             return Ok(());
         }
         let outcome = match confirmation(&reply.text, &self.config.bot_name) {
             Confirmation::Yes => DirectOutcome::Confirm,
             Confirmation::No => DirectOutcome::Cancel,
             Confirmation::Unclear => {
-                self.post_direct(&binding.user, &render::direct_help(l), &refusal_op)
-                    .await;
+                self.post_direct(
+                    Some(&binding.committee),
+                    &binding.user,
+                    &render::direct_help(l),
+                    &refusal_op,
+                )
+                .await;
                 return Ok(());
             }
         };
@@ -464,7 +489,8 @@ impl Engine {
                 Check::Proceed(id, agent) => Some((id, agent)),
                 other => {
                     let text = check_text(l, &other);
-                    self.post_direct(&binding.user, &text, &refusal_op).await;
+                    self.post_direct(Some(&binding.committee), &binding.user, &text, &refusal_op)
+                        .await;
                     None
                 }
             },
@@ -481,7 +507,13 @@ impl Engine {
                             true => render::direct_already_handled(l),
                             false => render::direct_no_longer_waiting(l),
                         };
-                        self.post_direct(&binding.user, &text, &refusal_op).await;
+                        self.post_direct(
+                            Some(&binding.committee),
+                            &binding.user,
+                            &text,
+                            &refusal_op,
+                        )
+                        .await;
                         None
                     }
                 }
@@ -718,7 +750,8 @@ impl Engine {
             "senate:direct-refused:{key}:{}",
             accepted_at.timestamp_micros()
         );
-        self.post_direct(&binding.user, text, &operation_id).await;
+        self.post_direct(Some(&binding.committee), &binding.user, text, &operation_id)
+            .await;
         Ok(())
     }
 
@@ -733,7 +766,10 @@ impl Engine {
             return Ok(());
         };
         let operation_id = format!("senate:direct-ack:{key}");
-        let Some(_) = self.post_direct(&binding.user, ack, &operation_id).await else {
+        let Some(_) = self
+            .post_direct(Some(&binding.committee), &binding.user, ack, &operation_id)
+            .await
+        else {
             // Tried again at the next start, or on the person's next reply.
             return Ok(());
         };

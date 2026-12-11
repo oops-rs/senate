@@ -639,3 +639,73 @@ async fn permanent_grant_authorizes_and_fails_closed_on_revoke_and_unseat() {
         Some("request")
     );
 }
+
+#[tokio::test]
+async fn aliased_uuid_agent_renders_alias_in_seat_grant_note_escalate_and_dm() {
+    const CODEX_UUID: &str = "codex-01a24fff-cfbf-77c0-9b18-745fd0518cf6";
+    let hub = seated_hub().await;
+    hub.seat(&path(CODEX_UUID), "alice");
+    hub.connect(&refund(), &path(CODEX_UUID));
+    hub.set_alias(&refund(), "cloud-codex-agent", CODEX_UUID);
+    let rig = Rig::start(hub.clone()).await;
+
+    // 1. SeatGrant root note mirrored to the group renders alias, not raw UUID.
+    let grant = SeatGrant {
+        target_seat: path(CODEX_UUID),
+        expires_at: None,
+        ..make_grant(CODEX_UUID, "alice", "bob", true, Duration::hours(1))
+    };
+    let note = NewEvent::new(
+        refund(),
+        Kind::Note,
+        user("alice"),
+        format!(
+            "席位授权：允许 [senator::bob] 直接向 [senator::{CODEX_UUID}] 发起请求（`[senator::{CODEX_UUID}]`）"
+        ),
+    )
+    .with_meta(meta::SEAT_GRANT, grant.value());
+    rig.append(note).await;
+    rig.settle().await;
+
+    let posts = rig.surface.texts();
+    assert!(
+        posts.iter().any(|t| {
+            t.contains("直接向 [senator::cloud-codex-agent] 发起请求")
+                && t.contains(&format!("`[senator::{CODEX_UUID}]`"))
+        }),
+        "expected aliased SeatGrant note in group posts: {posts:?}"
+    );
+
+    // 2. Escalation from the aliased agent mentioning itself renders alias in group mention.
+    let req = rig
+        .append(
+            NewEvent::new(refund(), Kind::Request, user("bob"), "deploy")
+                .to(Address::senator(&path(CODEX_UUID))),
+        )
+        .await;
+    rig.settle().await;
+    let mut esc = StatusPayload::new(StatusState::Suspended);
+    esc.escalated_to = Some(name("alice"));
+    esc.reason = Some(format!("请确认 [senator::{CODEX_UUID}] 的发布计划"));
+    rig.append(
+        NewEvent::new(
+            refund(),
+            Kind::Status,
+            Address::senator(&path(CODEX_UUID)),
+            "waiting",
+        )
+        .in_thread(req.seq)
+        .with_meta(meta::STATUS, esc.value()),
+    )
+    .await;
+    rig.settle().await;
+
+    let posts = rig.surface.texts();
+    assert!(
+        posts.iter().any(
+            |t| t.contains("请确认 [senator::cloud-codex-agent] 的发布计划")
+                && !t.contains(CODEX_UUID)
+        ),
+        "expected aliased escalate notice in group posts: {posts:?}"
+    );
+}

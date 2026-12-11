@@ -238,10 +238,10 @@ impl Engine {
                 return Ok(());
             }
             let names = self.seat_names();
-            let card =
-                names.people_card(&render::presence_card(l, names, committee, &agents, |ts| {
-                    zone.stamp(ts)
-                }));
+            let card = names.display_card(
+                Some(committee),
+                &render::presence_card(l, names, committee, &agents, |ts| zone.stamp(ts)),
+            );
             if self
                 .sync_presence_card(committee, group, &card, create)
                 .await?
@@ -444,8 +444,13 @@ impl Engine {
         let to = PostTarget::NewRoot {
             group_id: group.to_owned(),
         };
-        self.post(to, &render::presence_summary(l, &lines), &operation)
-            .await?;
+        self.post(
+            Some(committee),
+            to,
+            &render::presence_summary(l, &lines),
+            &operation,
+        )
+        .await?;
         if let Some(board) = self.presence_board(committee, group) {
             board.pending.retain(|_, (seq, _)| *seq > through);
         }

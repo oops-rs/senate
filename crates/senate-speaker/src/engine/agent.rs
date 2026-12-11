@@ -595,6 +595,7 @@ impl Engine {
         );
         let posted = self
             .post(
+                None,
                 PostTarget::Reply {
                     message_ref: mention.message_ref.clone(),
                     in_thread: true,

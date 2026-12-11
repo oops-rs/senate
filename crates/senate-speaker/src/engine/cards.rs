@@ -171,9 +171,10 @@ impl Engine {
             return Ok(()); // this revision already landed
         }
         let names = self.seat_names();
-        let card = names.people_card(&render::task_card(
-            l, names, committee, thread, None, answer,
-        ));
+        let card = names.display_card(
+            Some(committee),
+            &render::task_card(l, names, committee, thread, None, answer),
+        );
         let operation = self.content_op_id(committee, thread.updated, &marker, &card)?;
         match self
             .call(self.surface.update_card(&message_ref, &card, &operation))
@@ -248,8 +249,8 @@ impl Engine {
         };
         let (waiting, today_card) = pinned_cards(state, &seats, zone);
         let (waiting, today_card) = (
-            self.seat_names().people_card(&waiting),
-            self.seat_names().people_card(&today_card),
+            self.seat_names().display_card(Some(committee), &waiting),
+            self.seat_names().display_card(Some(committee), &today_card),
         );
         let group = agents.group.group_id.clone();
         for (target, card) in [
@@ -371,8 +372,8 @@ impl Engine {
         let head = state.board.head();
         let (waiting, today_card) = pinned_cards(state, &seats, zone);
         let (waiting, today_card) = (
-            self.seat_names().people_card(&waiting),
-            self.seat_names().people_card(&today_card),
+            self.seat_names().display_card(Some(committee), &waiting),
+            self.seat_names().display_card(Some(committee), &today_card),
         );
         let group = agents.group.group_id.clone();
         let copies = self

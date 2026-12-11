@@ -2059,11 +2059,15 @@ impl Engine {
                 }
                 Outcome::Unsupported => {
                     self.cards_unsupported_once();
-                    self.post(plan.to, &plan.text, &operation).await?
+                    self.post(Some(committee), plan.to, &plan.text, &operation)
+                        .await?
                 }
                 Outcome::Refused => None,
             },
-            None => self.post(plan.to, &plan.text, &operation).await?,
+            None => {
+                self.post(Some(committee), plan.to, &plan.text, &operation)
+                    .await?
+            }
         };
         let Some(posted) = posted else {
             return Ok(());
@@ -2191,14 +2195,17 @@ impl Engine {
             text: render::root_mirror(l, self.seat_names(), event),
             target: group.to_owned(),
             record_as: None,
-            card: Some(self.seat_names().people_card(&render::task_card(
-                l,
-                self.seat_names(),
-                &event.committee,
-                thread,
-                verdict,
-                None,
-            ))),
+            card: Some(self.seat_names().display_card(
+                Some(&event.committee),
+                &render::task_card(
+                    l,
+                    self.seat_names(),
+                    &event.committee,
+                    thread,
+                    verdict,
+                    None,
+                ),
+            )),
         })
     }
 
@@ -3427,7 +3434,12 @@ impl Engine {
             }
             let operation = self.op_id(&committee, chat.seq, &target)?;
             if let Some(posted) = self
-                .post(PostTarget::NewRoot { group_id: group }, &text, &operation)
+                .post(
+                    Some(&committee),
+                    PostTarget::NewRoot { group_id: group },
+                    &text,
+                    &operation,
+                )
                 .await?
             {
                 self.hub
@@ -4136,6 +4148,7 @@ impl Engine {
         let operation = self.op_id(&chat.committee, chat.seq, &target)?;
         let posted = self
             .post(
+                Some(&chat.committee),
                 PostTarget::Reply {
                     message_ref: mirror.message_ref.clone(),
                     in_thread: true,
@@ -4357,6 +4370,7 @@ impl Engine {
             return Ok(None);
         }
         self.post(
+            None,
             PostTarget::Reply {
                 message_ref: mention.message_ref.clone(),
                 in_thread: true,
@@ -4386,13 +4400,14 @@ impl Engine {
     /// within [`POST_TIMEOUT`] as the surface being unavailable.
     async fn post(
         &self,
+        committee: Option<&CommitteeId>,
         target: PostTarget,
         text: &str,
         operation_id: &str,
     ) -> Result<Option<Posted>, Stall> {
         self.before_reply(&target).await;
         let reply_to = target.clone();
-        let text = &self.seat_names().people(text);
+        let text = &self.seat_names().display(committee, text);
         let result =
             tokio::time::timeout(POST_TIMEOUT, self.surface.post(target, text, operation_id))
                 .await

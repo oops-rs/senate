@@ -533,7 +533,10 @@ impl Engine {
                 return Ok(());
             }
             let operation = self.op_id(&event.committee, event.seq, &target)?;
-            if let Some(posted) = self.post(to, &text, &operation).await? {
+            if let Some(posted) = self
+                .post(Some(&event.committee), to, &text, &operation)
+                .await?
+            {
                 self.record(event, target, posted).await?;
             }
             return Ok(());

@@ -254,8 +254,10 @@ impl Engine {
         let brief = self.hub.brief(committee).await?;
         let section = announcement_section(committee, state, &seats, &brief);
         let section = AnnouncementSection {
-            title: self.seat_names().people(&section.title),
-            markdown: self.seat_names().people(&section.markdown),
+            title: self.seat_names().display(Some(committee), &section.title),
+            markdown: self
+                .seat_names()
+                .display(Some(committee), &section.markdown),
         };
         if entry.last.as_ref() == Some(&section) {
             return Ok(()); // nothing people would see changed
@@ -354,6 +356,7 @@ impl Engine {
         };
         if self
             .post(
+                None,
                 target,
                 &render::announcement_unsupported(locale),
                 &operation,

@@ -83,45 +83,75 @@ impl SeatNames<'_> {
             .and_then(senate_core::Principal::display_name)
     }
 
-    /// `text` as a chat shows it: each mention of a principal the roster
-    /// gives a name (`[senator::weidehong]`) written as that name
-    /// (`魏德宏`), so people read each other by the names they use.
+    /// `text` as a chat shows it on `committee`:
+    /// - `[senator::<person>]` with a roster display name becomes that plain
+    ///   name (`魏德宏`),
+    /// - `[senator::<agent>]` becomes its readable local form on `committee`
+    ///   (alias mention, `owner·runtime`, or short session id — never a raw
+    ///   UUID primary name),
+    /// - `[speaker::<agent>]` becomes `[speaker::<readable>]`.
     ///
-    /// This is the Speaker's one place for it: everything it posts,
-    /// pins or shows on a card passes through here on its way out, its own
-    /// lines and the agents' bodies alike. The name is plain text, never a
-    /// bracketed mention: a display name is no senator name
-    /// ([`SenatorName`]) and a gateway that turns mentions into its own
-    /// markup would not know it. Agents keep their mentions, which aliases
-    /// already name ([`Self::local`]). Inside code (between backticks) a
-    /// mention stays as written: it may be meant to be copied.
-    pub(crate) fn people(&self, text: &str) -> String {
-        if !self
-            .roster
-            .principals()
-            .iter()
-            .any(|p| p.display_name().is_some())
-        {
-            return text.to_owned();
-        }
+    /// Inside code (inline backticks or fenced code blocks) a mention stays
+    /// as written so it can be copied verbatim.
+    pub(crate) fn display(&self, committee: Option<&CommitteeId>, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         let mut start = 0;
         for found in senate_core::Mention::scan(text) {
-            let senate_core::Mention::Senator(senator) = &found.mention else {
-                continue;
-            };
-            let Some(name) = self.person(senator.name()) else {
-                continue;
-            };
             if in_code(text, found.range.start) {
                 continue;
             }
+            let shown = match &found.mention {
+                senate_core::Mention::Senator(senator) => {
+                    if let Some(name) = self.person(senator.name()) {
+                        name.to_owned()
+                    } else if !self.roster.is_person(senator) {
+                        match committee {
+                            Some(c) => self.local(c, &Address::senator(senator)),
+                            None => self.local_any(senator),
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                senate_core::Mention::SpeakerFor(agent) => {
+                    let name = match committee {
+                        Some(c) => self.agent(c, agent),
+                        None => self.aliases.display_name(None, agent),
+                    };
+                    format!("[speaker::{name}]")
+                }
+                _ => continue,
+            };
+            if shown == text[found.range.clone()] {
+                continue;
+            }
             out.push_str(&text[start..found.range.start]);
-            out.push_str(name);
+            out.push_str(&shown);
             start = found.range.end;
+        }
+        if start == 0 {
+            return text.to_owned();
         }
         out.push_str(&text[start..]);
         out
+    }
+
+    /// `text` as a chat shows it without a committee context (people by
+    /// display name, agents by unambiguous alias or short session id).
+    #[cfg(test)]
+    pub(crate) fn people(&self, text: &str) -> String {
+        self.display(None, text)
+    }
+
+    fn local_any(&self, agent: &SenatorName) -> String {
+        let shown = self.aliases.display_name(None, agent);
+        if shown == agent.as_str() {
+            Address::senator(agent).in_text()
+        } else {
+            shown
+                .parse::<SenatorName>()
+                .map_or_else(|_| shown.clone(), |name| senator(&name))
+        }
     }
 
     /// A seat as plain text on a card, never a raw session id: a person by
@@ -192,21 +222,27 @@ impl SeatNames<'_> {
             .map_or_else(|| handle.to_string(), str::to_owned)
     }
 
-    /// A card as a chat shows it ([`Self::people`]).
-    pub(crate) fn people_card(&self, card: &Card) -> Card {
+    /// A card as a chat shows it on `committee` ([`Self::display`]).
+    pub(crate) fn display_card(&self, committee: Option<&CommitteeId>, card: &Card) -> Card {
         Card {
-            title: self.people(&card.title),
-            markdown: self.people(&card.markdown),
+            title: self.display(committee, &card.title),
+            markdown: self.display(committee, &card.markdown),
             steps: card
                 .steps
                 .iter()
                 .map(|step| senate_core::Step {
-                    label: self.people(&step.label),
+                    label: self.display(committee, &step.label),
                     ..step.clone()
                 })
                 .collect(),
             ..card.clone()
         }
+    }
+
+    /// A card as a chat shows it without a committee context ([`Self::people`]).
+    #[cfg(test)]
+    pub(crate) fn people_card(&self, card: &Card) -> Card {
+        self.display_card(None, card)
     }
 
     /// The display names a line of an agent's body could pass a byline
@@ -5035,5 +5071,80 @@ mod tests {
         );
         e.body = "carol 确认过了".into();
         assert!(thread_mirror(Locale::Zh, names, &e).ends_with("\ncarol 确认过了"));
+    }
+
+    #[test]
+    fn display_renders_agent_aliases_and_preserves_code_in_bodies_and_cards() {
+        const CODEX_UUID: &str = "codex-01a24fff-cfbf-77c0-9b18-745fd0518cf6";
+        const UNALIASED_UUID: &str = "claude-01a25e07-1111-7777-8888-999999999999";
+
+        let mut roster = named_roster();
+        roster.seat(path(CODEX_UUID), &name("weidehong")).unwrap();
+        roster
+            .seat(path(UNALIASED_UUID), &name("weidehong"))
+            .unwrap();
+        let mut aliases = senate_core::alias::CommitteeAliases::default();
+        aliases
+            .set(&committee(), path("cloud-codex-agent"), path(CODEX_UUID))
+            .unwrap();
+        let names = SeatNames {
+            aliases: &aliases,
+            children: &[],
+            roster: &roster,
+        };
+        let comm = committee();
+
+        // 1. SeatGrant note body: person -> display name, aliased UUID agent -> alias,
+        // unaliased owned UUID agent -> owner·runtime, backticks preserved verbatim.
+        let note = format!(
+            "席位授权：允许 [senator::weidehong]（含其名下 agent）直接向 [senator::{CODEX_UUID}] 发起请求，\
+             参考 [senator::{UNALIASED_UUID}]，原始 ID `[senator::{CODEX_UUID}]`：\n```\n[senator::{CODEX_UUID}]\n```"
+        );
+        let rendered = names.display(Some(&comm), &note);
+        assert!(
+            rendered.contains("允许 魏德宏（含其名下 agent）"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("直接向 [senator::cloud-codex-agent] 发起请求"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("参考 魏德宏·claude"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("`[senator::{CODEX_UUID}]`")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("```\n[senator::{CODEX_UUID}]\n```")),
+            "{rendered}"
+        );
+
+        // 2. Speaker-for mention rewrites agent UUID too.
+        assert_eq!(
+            names.display(Some(&comm), &format!("[speaker::{CODEX_UUID}] 接管中")),
+            "[speaker::cloud-codex-agent] 接管中"
+        );
+
+        // 3. Card title, markdown, and step labels rewrite both people and agent aliases.
+        let card = Card {
+            title: format!("审批 [senator::{CODEX_UUID}]"),
+            state: StatusState::Suspended,
+            markdown: format!(
+                "[senator::weidehong] 请确认 [senator::{CODEX_UUID}]（`[senator::{CODEX_UUID}]`）"
+            ),
+            steps: vec![Step {
+                id: "s1".into(),
+                label: format!("转交 [senator::{CODEX_UUID}]"),
+                done: false,
+            }],
+            links: vec![],
+        };
+        let shown = names.display_card(Some(&comm), &card);
+        assert_eq!(shown.title, "审批 [senator::cloud-codex-agent]");
+        assert_eq!(
+            shown.markdown,
+            format!("魏德宏 请确认 [senator::cloud-codex-agent]（`[senator::{CODEX_UUID}]`）")
+        );
+        assert_eq!(shown.steps[0].label, "转交 [senator::cloud-codex-agent]");
     }
 }

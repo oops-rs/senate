@@ -571,7 +571,7 @@ impl Engine {
             Some(id) => match self
                 .call(self.surface.post_mentioning(
                     to.clone(),
-                    &self.seat_names().people(text),
+                    &self.seat_names().display(Some(&event.committee), text),
                     &id,
                     &operation,
                 ))
@@ -579,14 +579,24 @@ impl Engine {
             {
                 super::Outcome::Done(posted) => Some(posted),
                 super::Outcome::Unsupported => {
-                    self.post(to, &render::with_at(&name, text), &operation)
-                        .await?
+                    self.post(
+                        Some(&event.committee),
+                        to,
+                        &render::with_at(&name, text),
+                        &operation,
+                    )
+                    .await?
                 }
                 super::Outcome::Refused => None,
             },
             None => {
-                self.post(to, &render::with_at(&name, text), &operation)
-                    .await?
+                self.post(
+                    Some(&event.committee),
+                    to,
+                    &render::with_at(&name, text),
+                    &operation,
+                )
+                .await?
             }
         };
         if let Some(posted) = posted {
