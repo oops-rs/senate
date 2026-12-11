@@ -18,6 +18,8 @@ struct State {
     cursors: HashMap<(CommitteeId, String), Seq>,
     mirrors: Vec<MirrorRef>,
     connected: HashSet<(CommitteeId, SenatorName)>,
+    /// Seats on a committee with no connection now ([`MemoryHub::sit`]).
+    seats: HashSet<(CommitteeId, SenatorName)>,
     roster: Roster,
     children: Vec<senate_core::ChildSenate>,
     aliases: senate_core::alias::CommitteeAliases,
@@ -98,6 +100,15 @@ impl MemoryHub {
         let mut state = self.lock();
         let _ = state.roster.seat_again(agent.clone());
         state.connected.insert((committee.clone(), agent.clone()));
+    }
+
+    /// `agent` has a seat on `committee` and is not connected: it joined
+    /// once, as the server keeps a seat (a presence, in any state) until it
+    /// is unseated. Seats it in the Senate first, like [`Self::connect`].
+    pub(crate) fn sit(&self, committee: &CommitteeId, agent: &SenatorName) {
+        let mut state = self.lock();
+        let _ = state.roster.seat_again(agent.clone());
+        state.seats.insert((committee.clone(), agent.clone()));
     }
 
     /// Seat another agent in the Senate under `owner`, the person who runs
@@ -398,8 +409,9 @@ impl Hub for MemoryHub {
         self.lock().seat_duty_policy
     }
 
-    /// The agents connected on `committee` or with a presence there, in
-    /// roster order: like the server.
+    /// The agents with a seat on `committee`, in roster order, like the
+    /// server: connected there, with a presence there, or seated there
+    /// ([`MemoryHub::sit`]), and not unseated since by the log.
     async fn committee_agents(
         &self,
         committee: &CommitteeId,
@@ -412,12 +424,22 @@ impl Hub for MemoryHub {
             .map(|p| p.agent)
             .collect();
         let state = self.lock();
+        let mut changes = senate_core::CommitteeSeats::default();
+        for event in state.logs.get(committee).into_iter().flatten() {
+            if let Some(change) = senate_core::CommitteeSeatChange::of(event) {
+                changes.apply(&change, event.seq);
+            }
+        }
         Ok(state
             .roster
             .agents()
             .into_iter()
             .filter(|a| {
-                present.contains(a) || state.connected.contains(&(committee.clone(), a.clone()))
+                let seat = (committee.clone(), a.clone());
+                !changes.is_unseated(a)
+                    && (present.contains(a)
+                        || state.connected.contains(&seat)
+                        || state.seats.contains(&seat))
             })
             .collect())
     }

@@ -77,6 +77,15 @@ async fn hub_with_codex() -> std::sync::Arc<MemoryHub> {
     hub
 }
 
+/// [`hub_with_codex`], both of alice's agents with a seat on the committee
+/// and neither connected.
+async fn hub_with_both_seated() -> std::sync::Arc<MemoryHub> {
+    let hub = hub_with_codex().await;
+    hub.sit(&refund(), &agent_path("alice"));
+    hub.sit(&refund(), &path("codex"));
+    hub
+}
+
 #[tokio::test]
 async fn criterion_1_a_relay_is_acknowledged_and_the_answer_lands_in_the_same_thread() {
     let hub = bound_hub().await;
@@ -1049,7 +1058,7 @@ async fn a_relay_to_a_person_with_no_agent_goes_to_the_person() {
 /// An agent named outright is that agent, by `/tell` or in words.
 #[tokio::test]
 async fn a_relay_to_an_agent_named_outright_reaches_that_one() {
-    let hub = hub_with_codex().await;
+    let hub = hub_with_both_seated().await;
     hub.connect(&refund(), &agent_path("alice"));
     let rig = Rig::start(hub).await;
 
@@ -1399,7 +1408,7 @@ async fn an_unnamed_relay_reaches_the_only_connected_agent() {
 /// and the asker's number carries the relay on.
 #[tokio::test]
 async fn an_unnamed_relay_with_no_agent_connected_asks_which_and_a_number_answers() {
-    let rig = Rig::start(hub_with_codex().await).await;
+    let rig = Rig::start(hub_with_both_seated().await).await;
 
     let ask = rig
         .append(mention("pm", "/tell alice 记得更新退款文档", "m_h1"))
@@ -1527,7 +1536,7 @@ async fn an_unnamed_relay_with_both_connected_asks_and_a_name_answers() {
 /// is not trusted, and the Speaker asks.
 #[tokio::test]
 async fn the_brains_pick_is_honoured_and_a_pick_of_a_stranger_asks() {
-    let hub = hub_with_codex().await;
+    let hub = hub_with_both_seated().await;
     hub.connect(&refund(), &agent_path("alice"));
     let rig = Rig::start(hub).await;
 
@@ -1766,7 +1775,7 @@ async fn the_main_flows_read_in_english() {
 /// on-behalf question is headed by the same byline as in Chinese.
 #[tokio::test]
 async fn which_agent_and_answers_on_behalf_read_in_english() {
-    let hub = hub_with_codex().await;
+    let hub = hub_with_both_seated().await;
     let rig = Rig::start_config(
         hub,
         FakeSurface::new(),
@@ -1954,6 +1963,7 @@ async fn the_brain_may_pick_one_of_a_persons_child_senates() {
 #[tokio::test]
 async fn a_person_with_an_agent_here_keeps_it_over_a_child_senate() {
     let hub = bound_hub().await;
+    hub.sit(&refund(), &agent_path("alice"));
     hub.add_child("north-desk", "alice");
     let rig = Rig::start(hub).await;
     rig.append(mention("pm", "/tell alice 记得更新退款文档", "m_c1"))
@@ -2315,6 +2325,7 @@ async fn a_child_senates_seat_named_outright_is_that_seat() {
 #[tokio::test]
 async fn a_senator_here_wins_over_a_child_senates_seat_of_the_same_name() {
     let hub = bound_hub().await;
+    hub.sit(&refund(), &agent_path("alice"));
     hub.add_child("north-desk", "alice");
     hub.declare_seats(
         "north-desk",

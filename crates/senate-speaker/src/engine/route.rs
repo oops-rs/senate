@@ -502,6 +502,49 @@ impl Engine {
         }
     }
 
+    /// What to say instead of delivering a message to `to` on `committee`,
+    /// when it names an agent with no seat there now
+    /// ([`Hub::committee_agents`](senate_core::Hub::committee_agents)): one
+    /// unseated since it was named, or one the roster knows that never sat
+    /// there. Nothing reaches such a seat, so nothing is written for it and
+    /// nobody is left waiting; the reply names the agents that do sit there.
+    /// A person, a child Senate's desk and the Speaker's own session are
+    /// never asked about.
+    pub(super) async fn not_seated(
+        &self,
+        l: senate_core::Locale,
+        committee: &CommitteeId,
+        to: &[Address],
+    ) -> Result<Option<String>, Stall> {
+        let agents: Vec<&Address> = to
+            .iter()
+            .filter(|address| {
+                address
+                    .as_senator()
+                    .is_some_and(|s| *s != self.me && !self.roster.is_person(s))
+            })
+            .collect();
+        if agents.is_empty() {
+            return Ok(None);
+        }
+        let seated = self.hub.committee_agents(committee).await?;
+        let names = self.seat_names();
+        let gone: Vec<String> = agents
+            .into_iter()
+            .filter(|address| address.as_senator().is_some_and(|s| !seated.contains(s)))
+            .map(|address| names.local(committee, address))
+            .collect();
+        if gone.is_empty() {
+            return Ok(None);
+        }
+        let seated: Vec<String> = seated
+            .into_iter()
+            .filter(|agent| *agent != self.me)
+            .map(|agent| names.local(committee, &Address::Senator(agent)))
+            .collect();
+        Ok(Some(render::not_seated(l, &gone, &seated)))
+    }
+
     /// The child Senates registered here whose Speaker is `person`.
     fn child_senates_of(&self, person: &SenatorName) -> Vec<Name> {
         self.children
