@@ -961,6 +961,48 @@ extension CoreStore {
         }
         return items
     }
+
+    /// All threads in `committee` involving `mention` (as sender, addressee,
+    /// owner, nextOwner, escalated target, takeover, or last author), both
+    /// active and archived, sorted newest-first.
+    func threadsInvolving(mention: String, in committee: String) -> [WorkLedger.Item] {
+        let id = Mentions.id(mention)
+        func involves(_ who: String?) -> Bool {
+            guard let who, !who.isEmpty else { return false }
+            return Mentions.id(who) == id
+        }
+        var seen = Set<String>()
+        var entries: [(item: WorkLedger.Item, date: Date, seq: UInt64)] = []
+        for row in state.inbox where row.committee == committee {
+            let hit = involves(row.from)
+                || involves(row.onBehalfOf)
+                || row.to.contains(where: { involves($0) })
+                || involves(row.owner)
+                || involves(row.nextOwner)
+                || involves(row.escalatedTo)
+                || involves(row.takeover)
+            if hit, seen.insert(row.key).inserted {
+                entries.append((.init(id: row.key, source: .inbox(row)), row.since, row.updated))
+            }
+        }
+        for t in threads.threads(committee) {
+            let hit = involves(t.opener)
+                || t.addressees.contains(where: { involves($0) })
+                || involves(t.owner)
+                || involves(t.escalatedTo)
+                || involves(t.takeover)
+                || involves(t.lastAuthor)
+            let key = "\(t.committee):\(t.root)"
+            if hit, seen.insert(key).inserted {
+                entries.append((.init(id: key, source: .listed(t)), t.lastAt ?? .distantPast, t.lastSeq))
+            }
+        }
+        entries.sort { a, b in
+            if a.date != b.date { return a.date > b.date }
+            return a.seq > b.seq
+        }
+        return entries.map(\.item)
+    }
 }
 
 /// A seat on the committee page: who, their duty and how they are; their

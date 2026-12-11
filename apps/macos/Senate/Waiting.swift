@@ -226,7 +226,8 @@ extension AppModel {
     func destination(_ item: Waiting) -> CoreStore.Place {
         switch item.kind {
         case let .prompt(session): .session(session.sessionId)
-        case .approval, .docket: .section(.approvals)
+        case .approval: .section(.approvals)
+        case let .docket(entry): .desk(entry)
         case let .thread(thread): .thread(thread.key)
         }
     }

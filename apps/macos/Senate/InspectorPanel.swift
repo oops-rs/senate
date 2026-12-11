@@ -555,11 +555,6 @@ private struct SessionFacts: View {
             Fact(label: L("inspector.last_activity")) {
                 TimedMention(date: s.lastActivity) { L("session.active_ago", $0) }
             }
-        }
-        if let committee = s.committee {
-            SessionStanding(store: store, session: s, committee: committee)
-        }
-        InspectorGroup(title: L("inspector.workspace")) {
             Fact(label: L("inspector.runtime")) {
                 Text(verbatim: [s.runtime, s.model].compactMap { $0 }.joined(separator: " · "))
                     .textSelection(.enabled)
@@ -569,7 +564,7 @@ private struct SessionFacts: View {
                     revealInFinder(s.dir)
                 } value: {
                     Text(verbatim: s.dir)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(InspectorFonts.mono)
                         .lineLimit(3)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
@@ -579,7 +574,7 @@ private struct SessionFacts: View {
             if let branch = s.branch {
                 Fact(label: L("inspector.branch")) {
                     Label(branch, systemImage: "arrow.triangle.branch")
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(InspectorFonts.mono)
                         .textSelection(.enabled)
                 }
             }
@@ -590,6 +585,9 @@ private struct SessionFacts: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+        if let committee = s.committee {
+            SessionStanding(store: store, session: s, committee: committee)
         }
     }
 }
@@ -825,7 +823,7 @@ private struct SessionStanding: View {
     var body: some View {
         let brief = CommitteeBriefs.shared.brief(committee)
         let checkpoint = brief?.checkpoint(for: session.mention)
-        let work = store.work(of: session.mention, in: committee)
+        let related = store.threadsInvolving(mention: session.mention, in: committee)
         let confirmed = !(brief?.decisions.isEmpty ?? true)
         let decisions = (confirmed ? brief?.decisions : brief?.decisionNotes) ?? []
         // A stack, not a group: its task runs even when nothing is shown yet.
@@ -867,9 +865,9 @@ private struct SessionStanding: View {
                     .padding(.horizontal, Theme.Space.xs)
                 }
             }
-            if !work.isEmpty {
-                InspectorGroup(title: L("inspector.working_on"), count: work.count) {
-                    ForEach(work.prefix(InspectorThreads.shown)) { item in
+            if !related.isEmpty {
+                InspectorGroup(title: L("inspector.threads"), count: related.count) {
+                    ForEach(related) { item in
                         InspectorWorkRow(store: store, item: item, committee: committee)
                     }
                 }
@@ -885,34 +883,46 @@ private struct SessionStanding: View {
     }
 }
 
-/// A thread someone works on, in the inspector: its title, then its phase
-/// and who has it next.
+/// A thread involving the senator, in the inspector: opens in Thread Focus
+/// over the main content rather than leaving the session.
 private struct InspectorWorkRow: View {
     let store: CoreStore
     let item: WorkLedger.Item
     let committee: String
 
     var body: some View {
-        let (root, title, meta): (UInt64, String, String) = switch item.source {
+        let (root, title, meta, state, waiting, at): (UInt64, String, String, String, Bool, Date?) = switch item.source {
         case let .inbox(row):
             (row.root, row.title, ["#\(row.root)", row.phase ?? row.stateLabel,
                                    row.nextOwner.map { "→ " + Mentions.shared.plain($0, committee: committee) }]
-                .compactMap { $0 }.joined(separator: " · "))
+                .compactMap { $0 }.joined(separator: " · "),
+             row.state, row.forPerson || row.escalated, row.since)
         case let .listed(t):
-            (t.root, t.title, "#\(t.root) · " + ThreadStateMark.label(t.state, waiting: t.waitsOn != nil))
+            (t.root, t.title, "#\(t.root) · " + ThreadStateMark.label(t.state, waiting: t.waitsOn != nil),
+             t.state, t.waitsOn != nil && t.state != "archived", t.lastAt)
         }
-        InspectorRowButton {
-            store.openThread(committee: committee, root: root)
+        let focused = store.focusedThread?.committee == committee && store.focusedThread?.seq == root
+        InspectorRowButton(selected: focused) {
+            store.openThreadFocus(committee: committee, seq: root)
         } label: {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: Mentions.shared.plain(title, committee: committee))
-                    .font(InspectorFonts.row)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                Text(verbatim: meta)
-                    .font(InspectorFonts.meta)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                ThreadStateMark(state: state, waiting: waiting)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: Mentions.shared.plain(title, committee: committee))
+                        .font(InspectorFonts.row)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(verbatim: meta)
+                        .font(InspectorFonts.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if let at {
+                    Ago(date: at)
+                        .font(InspectorFonts.meta)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -1584,6 +1594,23 @@ private struct PermissionRow: View {
                         .disabled(disabled)
                     }
                 }
+                .contextMenu {
+                    if session.promptAnswerable {
+                        Button { decide(session, .allow) } label: {
+                            Label(L("prompt.allow"), systemImage: "checkmark.circle.fill")
+                        }
+                        .disabled(disabled)
+                        Button(role: .destructive) { decide(session, .deny) } label: {
+                            Label(L("prompt.deny"), systemImage: "xmark.circle")
+                        }
+                        .disabled(disabled)
+                    } else {
+                        Button { store.attach(session) } label: {
+                            Label(L("prompt.attach"), systemImage: "terminal")
+                        }
+                        .disabled(disabled)
+                    }
+                }
         case let .approval(approval):
             let disabled = store.isBusy("approval:\(approval.id)") || !online
             ApprovalCard(store: store, approval: approval)
@@ -1599,6 +1626,16 @@ private struct PermissionRow: View {
                         Label(L("approvals.deny"), systemImage: "xmark.circle")
                     }
                     .tint(Theme.danger)
+                    .disabled(disabled)
+                }
+                .contextMenu {
+                    Button { decide(approval, .allow) } label: {
+                        Label(L("approvals.allow"), systemImage: "checkmark.circle.fill")
+                    }
+                    .disabled(disabled)
+                    Button(role: .destructive) { decide(approval, .deny) } label: {
+                        Label(L("approvals.deny"), systemImage: "xmark.circle")
+                    }
                     .disabled(disabled)
                 }
         case .thread, .docket:
@@ -1625,7 +1662,11 @@ private struct NeedsYouRow: View {
 
     var body: some View {
         let thread: InboxThread? = if case let .thread(t) = item.kind { t } else { nil }
-        let disabled = thread.map { store.isBusy($0.key) } ?? false || !store.state.online
+        let docket: DocketEntry? = if case let .docket(d) = item.kind { d } else { nil }
+        let busy = thread.map { store.isBusy($0.key) }
+            ?? docket.map { store.isBusy("desk:\($0.committee):\($0.seq)") }
+            ?? false
+        let disabled = busy || !store.state.online
         HoverActionsRow {
             Button { store.open(item) } label: {
                 WaitingLine(item: item).contentShape(Rectangle())
@@ -1638,7 +1679,26 @@ private struct NeedsYouRow: View {
             if let thread { actions(thread, disabled: disabled, icons: true) }
         }
         .contextMenu {
-            if let thread { InboxThreadContextMenu(store: store, thread: thread) }
+            if let thread {
+                InboxThreadContextMenu(store: store, thread: thread)
+            } else if let docket {
+                Button {
+                    Task { await store.quickDecideDesk(docket, authorize: true) }
+                } label: {
+                    Label(L("desk.forward_authorize_title"), systemImage: "checkmark.seal.fill")
+                }
+                .disabled(disabled)
+                Button(role: .destructive) {
+                    Task { await store.quickDecideDesk(docket, authorize: false) }
+                } label: {
+                    Label(L("desk.refuse_title"), systemImage: "xmark.circle")
+                }
+                .disabled(disabled)
+                Divider()
+                Button { store.open(item) } label: {
+                    Label(LFallback("common.open", "Open"), systemImage: "arrow.up.right")
+                }
+            }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if let thread {

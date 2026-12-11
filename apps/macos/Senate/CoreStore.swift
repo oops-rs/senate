@@ -992,6 +992,32 @@ final class CoreStore {
         return try await core.deskDecide(committee: entry.committee, seq: entry.seq, itemId: itemId, id: id, decision: choice, userVerified: false)
     }
 
+    /// One-step confirm/refuse for a desk item from the Inspector context menu.
+    func quickDecideDesk(_ entry: DocketEntry, authorize: Bool) async {
+        await run("desk:\(entry.committee):\(entry.seq)") { core in
+            let detail = try await core.deskItem(committee: entry.committee, seq: entry.seq)
+            let actionId = core.newDeskActionId()
+            let choice: DeskChoice
+            if authorize {
+                if detail.actions.contains(.forwardAndAuthorize) {
+                    choice = .forwardAndAuthorize(note: nil)
+                } else {
+                    choice = .forward
+                }
+            } else {
+                choice = .refuse(reason: L("desk.refuse_title"))
+            }
+            _ = try await core.deskDecide(
+                committee: entry.committee,
+                seq: entry.seq,
+                itemId: detail.eventId,
+                id: actionId,
+                decision: choice,
+                userVerified: false
+            )
+        }
+    }
+
     /// Toggle local receiver-side opt-in bypass for unverified cross-committee execution requests.
     func setUnsafeIgnoreExecutionAuth(_ enabled: Bool) async -> Bool {
         await app.setUnsafeIgnoreExecutionAuth(enabled, report: self)
