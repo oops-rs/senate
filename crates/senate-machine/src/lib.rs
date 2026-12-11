@@ -112,6 +112,7 @@ pub mod person;
 pub mod preside;
 #[doc(hidden)]
 pub mod remote;
+pub mod review_mode;
 pub mod routing;
 #[cfg_attr(windows, path = "safe_path_windows.rs")]
 mod safe_path;

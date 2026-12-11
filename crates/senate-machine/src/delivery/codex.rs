@@ -48,6 +48,34 @@
 //!
 //! The session-start brief needs no `thread/inject_items`: Codex runs the
 //! SessionStart hook with the same `additionalContext` output as Claude Code.
+//!
+//! # A hosted thread's review mode, as observed against codex-cli 0.172
+//!
+//! The thread carries its approval policy, sandbox and approvals reviewer,
+//! and that is where a hosted session's review mode
+//! ([`crate::review_mode`]) is set, never on the hosted terminal's `codex
+//! resume` command line:
+//!
+//! - `thread/start` takes `approvalPolicy`, `sandbox` (`read-only`,
+//!   `workspace-write`) and `approvalsReviewer` (`user`, `auto_review`) and
+//!   reports what is in force (`approvalPolicy`, `sandbox.type`,
+//!   `approvalsReviewer`).
+//! - `thread/resume` takes the same overrides, but only when it loads the
+//!   thread: for a thread already loaded it ignores them, bypassing ones
+//!   included (the app-server logs `thread/resume overrides ignored for
+//!   loaded thread`). The daemon loads a hosted thread before its terminal
+//!   resumes it, so the terminal's `-s`, `-a` or `--approve-for-me` would
+//!   change nothing.
+//! - `thread/settings/update` takes `approvalPolicy`, `approvalsReviewer`
+//!   and `sandboxPolicy` (`{type: "readOnly" | "workspaceWrite"}`) for a
+//!   loaded thread.
+//! - A thread's sandbox is not restored when it is loaded again later (its
+//!   reviewer is): a restore sets the mode again.
+//! - The remote terminal sends no overrides on its `thread/resume`, and its
+//!   `turn/start` for a turn a person types repeats the thread's approval
+//!   policy, not `config.toml`'s: with `approval_policy = "never"` and
+//!   `sandbox_mode = "danger-full-access"` configured, a typed turn left a
+//!   `read-only` thread as it was.
 
 pub mod ws;
 
@@ -61,6 +89,7 @@ use serde_json::{Value, json};
 use tokio::process::Child;
 
 use super::{Batch, DeliveryAdapter, DeliveryOutcome};
+use crate::review_mode::CodexReview;
 use crate::session::{Runtime, Session};
 use ws::WebSocket;
 
@@ -500,16 +529,129 @@ impl AppServer {
         }
     }
 
-    pub(crate) async fn create_thread(&mut self, cwd: &Path) -> Result<String, CodexError> {
-        let result = self
-            .request("thread/start", "", json!({"cwd": cwd}))
-            .await?;
-        result
+    /// A new thread in `cwd`, in `review`'s mode when one is set
+    /// ([`crate::review_mode`]). The second value warns when the thread did
+    /// not take the mode as asked (a managed Codex may hold it to another);
+    /// a thread that came up with no review at all is an error.
+    pub(crate) async fn create_thread(
+        &mut self,
+        cwd: &Path,
+        review: Option<CodexReview>,
+    ) -> Result<(String, Option<String>), CodexError> {
+        let mut params = json!({"cwd": cwd});
+        if let Some(review) = review {
+            Self::review_overrides(&mut params, review);
+        }
+        let result = self.request("thread/start", "", params).await?;
+        let id = result
             .pointer("/thread/id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| CodexError::Protocol("thread/start returned no thread ID".into()))
+            .ok_or_else(|| CodexError::Protocol("thread/start returned no thread ID".into()))?;
+        let warning = review
+            .map(|review| Self::review_checked(&result, review))
+            .transpose()?
+            .flatten();
+        Ok((id, warning))
+    }
+
+    /// `review` as the overrides `thread/start` and `thread/resume` take.
+    /// `thread/start` applies them. `thread/resume` applies them only to a
+    /// thread it loads: for one already loaded the app-server ignores them
+    /// (which is why a hosted terminal's own `codex resume -s … -a …` would
+    /// change nothing, and why [`Self::apply_review`] checks).
+    fn review_overrides(params: &mut Value, review: CodexReview) {
+        params["approvalPolicy"] = json!(review.approval_policy);
+        params["sandbox"] = json!(review.sandbox.mode());
+        params["approvalsReviewer"] = json!(review.approvals_reviewer);
+    }
+
+    /// Why the settings a thread reports (`thread/start`'s or
+    /// `thread/resume`'s result) are not `review`'s; `None` when they are.
+    pub(crate) fn review_warning(effective: &Value, review: CodexReview) -> Option<String> {
+        let text = |pointer: &str| effective.pointer(pointer).and_then(Value::as_str);
+        let differs: Vec<String> = [
+            (
+                "approval policy",
+                review.approval_policy,
+                text("/approvalPolicy"),
+            ),
+            ("sandbox", review.sandbox.policy(), text("/sandbox/type")),
+            (
+                "reviewer",
+                review.approvals_reviewer,
+                text("/approvalsReviewer"),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, wanted, actual)| *actual != Some(*wanted))
+        .map(|(label, wanted, actual)| {
+            format!(
+                "{label} {} (wanted {wanted})",
+                actual.unwrap_or("unreported")
+            )
+        })
+        .collect();
+        (!differs.is_empty()).then(|| {
+            format!(
+                "Codex: review mode {} is not in force: {}",
+                review.mode,
+                differs.join(", ")
+            )
+        })
+    }
+
+    /// What [`Self::review_warning`] says of a thread a mode was asked
+    /// for, unless the thread reports no review at all (it never asks, or
+    /// has no sandbox): then the launch is refused instead of run so.
+    fn review_checked(
+        effective: &Value,
+        review: CodexReview,
+    ) -> Result<Option<String>, CodexError> {
+        let text = |pointer: &str| effective.pointer(pointer).and_then(Value::as_str);
+        let unreviewed = text("/approvalPolicy") == Some("never")
+            || matches!(
+                text("/sandbox/type"),
+                Some("dangerFullAccess" | "externalSandbox")
+            );
+        match Self::review_warning(effective, review) {
+            Some(warning) if unreviewed => Err(CodexError::Protocol(format!(
+                "{warning}; not starting a session that skips review"
+            ))),
+            warning => Ok(warning),
+        }
+    }
+
+    /// Put an existing thread in `review`'s mode, before its terminal
+    /// resumes it. Codex does not restore a thread's sandbox with the
+    /// thread, so a restore sets the mode again: on the `thread/resume` that
+    /// loads it, and, when the thread was loaded already (those overrides
+    /// are then ignored), with `thread/settings/update`. The warning says
+    /// what is still not in force after both; a thread left with no review
+    /// at all is an error.
+    pub(crate) async fn apply_review(
+        &mut self,
+        id: &str,
+        review: CodexReview,
+    ) -> Result<Option<String>, CodexError> {
+        let effective = self.load_hosted_thread(id, Some(review)).await?;
+        if Self::review_warning(&effective, review).is_none() {
+            return Ok(None);
+        }
+        self.request(
+            "thread/settings/update",
+            id,
+            json!({
+                "threadId": id,
+                "approvalPolicy": review.approval_policy,
+                "approvalsReviewer": review.approvals_reviewer,
+                "sandboxPolicy": {"type": review.sandbox.policy()},
+            }),
+        )
+        .await?;
+        let effective = self.hosted_settings(id).await?;
+        Self::review_checked(&effective, review)
     }
 
     pub(crate) async fn update_hosted_settings(
@@ -546,12 +688,21 @@ impl AppServer {
     /// A resume without overrides reports effective server settings. It also
     /// loads an existing thread when a restore's TUI has not resumed it yet.
     pub(crate) async fn hosted_settings(&mut self, id: &str) -> Result<Value, CodexError> {
-        self.request(
-            "thread/resume",
-            id,
-            json!({"threadId": id, "excludeTurns": true}),
-        )
-        .await
+        self.load_hosted_thread(id, None).await
+    }
+
+    /// [`Self::hosted_settings`], asking for `review`'s mode on the way: it
+    /// is taken when this resume is what loads the thread.
+    pub(crate) async fn load_hosted_thread(
+        &mut self,
+        id: &str,
+        review: Option<CodexReview>,
+    ) -> Result<Value, CodexError> {
+        let mut params = json!({"threadId": id, "excludeTurns": true});
+        if let Some(review) = review {
+            Self::review_overrides(&mut params, review);
+        }
+        self.request("thread/resume", id, params).await
     }
 
     pub(crate) fn hosted_settings_warning(
@@ -996,6 +1147,114 @@ impl CodexModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The overrides a review mode sends, and the check of what a thread
+    /// reports back, in the shapes Codex 0.172's app-server uses.
+    #[test]
+    fn a_review_mode_is_sent_and_checked_in_the_app_servers_words() {
+        use crate::review_mode::ReviewMode;
+        let overrides = |mode: ReviewMode| {
+            let mut params = json!({"cwd": "/w"});
+            AppServer::review_overrides(&mut params, mode.codex());
+            params
+        };
+        assert_eq!(
+            overrides(ReviewMode::Plan),
+            json!({"cwd": "/w", "approvalPolicy": "on-request", "sandbox": "read-only", "approvalsReviewer": "user"})
+        );
+        assert_eq!(
+            overrides(ReviewMode::Manual),
+            json!({"cwd": "/w", "approvalPolicy": "untrusted", "sandbox": "workspace-write", "approvalsReviewer": "user"})
+        );
+        assert_eq!(
+            overrides(ReviewMode::AcceptEdits),
+            overrides(ReviewMode::Manual)
+        );
+        assert_eq!(
+            overrides(ReviewMode::Auto),
+            json!({"cwd": "/w", "approvalPolicy": "on-request", "sandbox": "workspace-write", "approvalsReviewer": "auto_review"})
+        );
+        // No mode asks Codex to stop asking or to drop its sandbox.
+        for mode in ReviewMode::ALL {
+            let sent = overrides(mode).to_string();
+            assert!(
+                !sent.contains("never") && !sent.contains("danger"),
+                "{sent}"
+            );
+        }
+
+        // What `thread/start` and `thread/resume` report.
+        let reported = |policy: &str, sandbox: &str, reviewer: &str| {
+            json!({
+                "approvalPolicy": policy,
+                "approvalsReviewer": reviewer,
+                "sandbox": {"type": sandbox, "networkAccess": false},
+                "thread": {"id": "t"}
+            })
+        };
+        let warning = |effective: &Value, mode: ReviewMode| {
+            AppServer::review_warning(effective, mode.codex())
+        };
+        let plan = reported("on-request", "readOnly", "user");
+        let auto = reported("on-request", "workspaceWrite", "auto_review");
+        assert_eq!(warning(&plan, ReviewMode::Plan), None);
+        assert_eq!(warning(&auto, ReviewMode::Auto), None);
+        let manual = reported("untrusted", "workspaceWrite", "user");
+        assert_eq!(warning(&manual, ReviewMode::Manual), None);
+        assert_eq!(warning(&manual, ReviewMode::AcceptEdits), None);
+        // Working unasked inside the project is not manual.
+        assert_eq!(
+            warning(
+                &reported("on-request", "workspaceWrite", "user"),
+                ReviewMode::Manual
+            )
+            .as_deref(),
+            Some(
+                "Codex: review mode manual is not in force: approval policy on-request \
+                 (wanted untrusted)"
+            )
+        );
+        // A restored thread that came back without its sandbox.
+        assert_eq!(
+            warning(&plan, ReviewMode::Auto).as_deref(),
+            Some(
+                "Codex: review mode auto is not in force: sandbox readOnly (wanted \
+                 workspaceWrite), reviewer user (wanted auto_review)"
+            )
+        );
+        // A thread that skips review is never taken for one in a mode.
+        let bypass = reported("never", "dangerFullAccess", "user");
+        for mode in ReviewMode::ALL {
+            let warned = warning(&bypass, mode).unwrap();
+            assert!(warned.contains("approval policy never"), "{warned}");
+            assert!(warned.contains("sandbox dangerFullAccess"), "{warned}");
+        }
+        assert!(
+            warning(&json!({}), ReviewMode::Plan)
+                .unwrap()
+                .contains("unreported")
+        );
+
+        // A difference is a warning while the thread is still reviewed; a
+        // thread with no review at all is refused.
+        let checked = |effective: &Value, mode: ReviewMode| {
+            AppServer::review_checked(effective, mode.codex()).map_err(|e| e.to_string())
+        };
+        assert_eq!(checked(&plan, ReviewMode::Plan), Ok(None));
+        assert!(checked(&plan, ReviewMode::Auto).unwrap().is_some());
+        assert!(checked(&json!({}), ReviewMode::Plan).unwrap().is_some());
+        for mode in ReviewMode::ALL {
+            for unreviewed in [
+                reported("never", "readOnly", "user"),
+                reported("on-request", "dangerFullAccess", "user"),
+                reported("untrusted", "externalSandbox", "auto_review"),
+                bypass.clone(),
+            ] {
+                let refused = checked(&unreviewed, mode).unwrap_err();
+                assert!(refused.contains("skips review"), "{refused}");
+            }
+        }
+    }
 
     #[test]
     fn a_model_list_row_gives_its_efforts_and_speed_tiers() {

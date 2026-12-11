@@ -533,6 +533,9 @@ pub struct SessionCommand<'a> {
     pub name: Option<&'a str>,
     /// The model and effort the TUI is started with.
     pub model: &'a HostedModel,
+    /// The review mode the TUI is started in, from the person's
+    /// configuration ([`crate::review_mode`]); `None`: the runtime's own.
+    pub review_mode: Option<crate::review_mode::ReviewMode>,
     /// See [`prompt::QUIET`].
     pub prompt_quiet: Duration,
     /// Started by a test's daemon: the test's process, which the host is
@@ -993,6 +996,9 @@ pub(crate) fn start(
             "--acp={}",
             serde_json::to_string(&session.model.acp)?
         ));
+    }
+    if let Some(mode) = session.review_mode {
+        command.arg(format!("--review-mode={mode}"));
     }
     command.arg(format!(
         "--prompt-quiet-ms={}",
@@ -1774,6 +1780,16 @@ struct LaunchContext<'a> {
     scheme: Scheme,
 }
 
+/// The session's review mode in `runtime`'s own flags
+/// ([`crate::review_mode`]). Codex has none here: its remote terminal
+/// follows its app-server thread, where the daemon sets the mode.
+fn review_args(session: &SessionCommand<'_>, runtime: HostedRuntime) -> Vec<String> {
+    session
+        .review_mode
+        .map(|mode| mode.runtime_args(runtime))
+        .unwrap_or_default()
+}
+
 fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) -> anyhow::Result<C> {
     let LaunchContext {
         runtime,
@@ -1842,7 +1858,8 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
                 .arg(format!("{flag}={}", session.session_id))
                 .arg("--settings")
                 .arg(settings)
-                .args(session.model.runtime_args(runtime));
+                .args(session.model.runtime_args(runtime))
+                .args(review_args(session, runtime));
             // Claude Code shows this in its prompt and the window title, so
             // an attached terminal says which senator it is.
             match session.name {
@@ -1866,6 +1883,7 @@ fn configure_runtime_command<C: HostCommand>(cmd: C, ctx: &LaunchContext<'_>) ->
                 .arg("--settings")
                 .arg(settings)
                 .args(session.model.runtime_args(runtime))
+                .args(review_args(session, runtime))
         }
         // The program is Senate itself: `senate session acp` owns the ACP
         // connection and draws the terminal UI on this PTY.
@@ -3709,6 +3727,7 @@ mod relay_tests {
             codex_remote: Some("unix:///tmp/codex.sock"),
             codex_lease: None,
             model: &model,
+            review_mode: None,
             prompt_quiet: Duration::from_secs(1),
             test_owner: None,
         };
@@ -3809,6 +3828,7 @@ mod relay_tests {
             codex_remote: Some("unix:///tmp/codex.sock"),
             codex_lease: None,
             model: &model,
+            review_mode: None,
             prompt_quiet: Duration::from_secs(1),
             test_owner: None,
         };
@@ -3828,6 +3848,101 @@ mod relay_tests {
         .unwrap();
         let cd_pos = cmd.args.iter().position(|a| a == "--cd").unwrap();
         assert_eq!(cmd.args[cd_pos + 1], canonical.to_string_lossy());
+    }
+
+    /// Every review mode on every runtime, new and resumed: Claude and agy
+    /// are told on their command line; Codex's terminal is told nothing (its
+    /// app-server thread carries the mode), and no mode ever becomes a flag
+    /// that skips review.
+    #[test]
+    fn a_review_mode_becomes_each_runtimes_own_flag() {
+        use crate::review_mode::ReviewMode::{self, AcceptEdits, Auto, Manual, Plan};
+        let temp = tempfile::tempdir().unwrap();
+        let model = HostedModel::default();
+        let id = EventId::new();
+        let args = |runtime: HostedRuntime, review_mode: Option<ReviewMode>, resume: bool| {
+            let session = SessionCommand {
+                program: Path::new("tui"),
+                // A restored agy is named by its conversation.
+                session_id: "agy:0a1b2c3d-0000-4000-8000-000000000001",
+                name: None,
+                resume,
+                codex_remote: Some("unix:///tmp/codex.sock"),
+                codex_lease: None,
+                model: &model,
+                review_mode,
+                prompt_quiet: Duration::from_secs(1),
+                test_owner: None,
+            };
+            configure_runtime_command(
+                RecordedCommand::default(),
+                &LaunchContext {
+                    runtime,
+                    cwd: temp.path(),
+                    session: &session,
+                    id: &id,
+                    dir: temp.path(),
+                    codex_override: None,
+                    scheme: Scheme::Dark,
+                },
+            )
+            .unwrap()
+            .args
+        };
+        let expected: [(HostedRuntime, ReviewMode, Option<&str>); 12] = [
+            (HostedRuntime::Claude, Plan, Some("--permission-mode=plan")),
+            (
+                HostedRuntime::Claude,
+                Manual,
+                Some("--permission-mode=manual"),
+            ),
+            (
+                HostedRuntime::Claude,
+                AcceptEdits,
+                Some("--permission-mode=acceptEdits"),
+            ),
+            (HostedRuntime::Claude, Auto, Some("--permission-mode=auto")),
+            (HostedRuntime::Agy, Plan, Some("--mode=plan")),
+            (HostedRuntime::Agy, Manual, None),
+            (HostedRuntime::Agy, AcceptEdits, Some("--mode=accept-edits")),
+            (HostedRuntime::Agy, Auto, Some("--mode=auto")),
+            (HostedRuntime::Codex, Plan, None),
+            (HostedRuntime::Codex, Manual, None),
+            (HostedRuntime::Codex, AcceptEdits, None),
+            (HostedRuntime::Codex, Auto, None),
+        ];
+        let is_mode_flag = |arg: &String| {
+            arg.starts_with("--permission-mode")
+                || arg.starts_with("--mode")
+                || arg.starts_with("--approve")
+                || arg.starts_with("--ask-for-approval")
+                || arg.starts_with("--sandbox")
+                || arg.starts_with("--dangerously")
+                || arg == "-a"
+                || arg == "-s"
+        };
+        for resume in [false, true] {
+            for (runtime, mode, flag) in expected {
+                let plain = args(runtime, None, resume);
+                // Unset: no mode flag at all, the runtime keeps its default.
+                assert!(!plain.iter().any(is_mode_flag), "{runtime:?}: {plain:?}");
+                let with = args(runtime, Some(mode), resume);
+                let added: Vec<&String> = with.iter().filter(|arg| !plain.contains(arg)).collect();
+                assert_eq!(
+                    added,
+                    flag.iter().collect::<Vec<_>>(),
+                    "{mode} on {runtime:?} (resume: {resume})"
+                );
+                assert_eq!(
+                    with.iter().filter(|arg| is_mode_flag(arg)).count(),
+                    usize::from(flag.is_some()),
+                    "{with:?}"
+                );
+            }
+        }
+        // ACP's own `--permission-mode` is its profile's, never this.
+        let acp = args(HostedRuntime::Acp, Some(Auto), false);
+        assert!(!acp.iter().any(is_mode_flag), "{acp:?}");
     }
 
     #[test]

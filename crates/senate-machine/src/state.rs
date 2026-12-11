@@ -146,7 +146,8 @@ CREATE TABLE IF NOT EXISTS hosted_models (
     model      TEXT,
     effort     TEXT,
     verification_warning TEXT,
-    speed      TEXT
+    speed      TEXT,
+    review_mode TEXT
 );
 CREATE TABLE IF NOT EXISTS history_names (
     session_id TEXT PRIMARY KEY,
@@ -540,6 +541,9 @@ pub(crate) struct HostedProject<'a> {
 pub(crate) struct HostedRegistration<'a> {
     pub cursor: Option<(Seq, Seq)>,
     pub model: &'a crate::ipc::HostedModel,
+    /// The review mode it was started in ([`crate::review_mode`]), kept so
+    /// a restore runs it in the same one.
+    pub review_mode: Option<crate::review_mode::ReviewMode>,
     pub private_codex: bool,
     pub project: HostedProject<'a>,
 }
@@ -553,6 +557,8 @@ struct HostedBinding<'a> {
     /// The model and effort this launch starts with; a switch carries the
     /// first session's over.
     model: Option<&'a crate::ipc::HostedModel>,
+    /// The launch's review mode, recorded with its model.
+    review_mode: Option<crate::review_mode::ReviewMode>,
     private_codex: bool,
 }
 
@@ -1071,8 +1077,8 @@ fn retire_hosted(
     )?;
     // The same TUI runs on: so does its model.
     tx.execute(
-                    "INSERT OR REPLACE INTO hosted_models (session_id, model, effort, speed, verification_warning)
-                     SELECT ?2, model, effort, speed, verification_warning FROM hosted_models WHERE session_id = ?1",
+                    "INSERT OR REPLACE INTO hosted_models (session_id, model, effort, speed, verification_warning, review_mode)
+                     SELECT ?2, model, effort, speed, verification_warning, review_mode FROM hosted_models WHERE session_id = ?1",
                     params![first.session_id, next],
                 )?;
     tx.execute(
@@ -1162,6 +1168,12 @@ impl Store {
             .exists([])?;
         if !hosted_model_speed {
             conn.execute("ALTER TABLE hosted_models ADD COLUMN speed TEXT", [])?;
+        }
+        let hosted_review_mode = conn
+            .prepare("SELECT 1 FROM pragma_table_info('hosted_models') WHERE name = 'review_mode'")?
+            .exists([])?;
+        if !hosted_review_mode {
+            conn.execute("ALTER TABLE hosted_models ADD COLUMN review_mode TEXT", [])?;
         }
         // A database from before cursors were dated: they were seen now.
         let dated = conn
@@ -1857,6 +1869,7 @@ impl Store {
         let HostedRegistration {
             cursor,
             model,
+            review_mode,
             private_codex,
             project,
         } = registration;
@@ -1869,6 +1882,7 @@ impl Store {
                 cursor,
                 transition: None,
                 model: Some(model),
+                review_mode,
                 private_codex,
             }),
         )
@@ -2076,6 +2090,29 @@ impl Store {
             .unwrap_or_default())
     }
 
+    /// The review mode a hosted session was last started in; `None` when it
+    /// had none, or was recorded before review modes were.
+    pub(crate) fn hosted_review_mode(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::review_mode::ReviewMode>, StoreError> {
+        let recorded: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT review_mode FROM hosted_models WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        recorded
+            .map(|mode| {
+                mode.parse()
+                    .map_err(|e| StoreError::Corrupt(format!("hosted review mode: {e}")))
+            })
+            .transpose()
+    }
+
     /// Discard a fresh launch and the local cursor that transaction created.
     pub(crate) fn discard_hosted_launch(
         &self,
@@ -2168,6 +2205,7 @@ impl Store {
                 project: Default::default(),
                 transition: Some((first, notice)),
                 model: None,
+                review_mode: None,
                 private_codex: false,
             }),
         )
@@ -2563,9 +2601,9 @@ impl Store {
                 }
                 if let Some(model) = binding.model {
                     tx.execute(
-                        "INSERT OR REPLACE INTO hosted_models (session_id, model, effort, speed, verification_warning)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![s.session_id, model.model, model.effort, model.speed, model.verification_warning],
+                        "INSERT OR REPLACE INTO hosted_models (session_id, model, effort, speed, verification_warning, review_mode)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![s.session_id, model.model, model.effort, model.speed, model.verification_warning, binding.review_mode.map(crate::review_mode::ReviewMode::as_str)],
                     )?;
                 }
                 if matches!(s.runtime, Runtime::Claude | Runtime::Agy) {
@@ -4232,6 +4270,7 @@ mod tests {
                 &id,
                 &committee,
                 HostedRegistration {
+                    review_mode: None,
                     cursor: None,
                     model: &Default::default(),
                     private_codex: true,
@@ -4255,6 +4294,7 @@ mod tests {
                 &replacement,
                 &committee,
                 HostedRegistration {
+                    review_mode: None,
                     cursor: None,
                     model: &Default::default(),
                     private_codex: true,
@@ -4286,6 +4326,7 @@ mod tests {
                 &replacement,
                 &committee,
                 HostedRegistration {
+                    review_mode: None,
                     cursor: None,
                     model: &Default::default(),
                     private_codex: false,
@@ -4294,6 +4335,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.codex_backend(&session.session_id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_hosted_sessions_review_mode_is_kept_for_its_restore() {
+        use crate::review_mode::ReviewMode;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.db");
+        let committee: CommitteeId = "project".parse().unwrap();
+        let session = upsert("reviewed");
+        let register = |store: &Store, review_mode| {
+            store
+                .register_hosted_session(
+                    &session,
+                    &EventId::new(),
+                    &committee,
+                    HostedRegistration {
+                        review_mode,
+                        cursor: None,
+                        model: &Default::default(),
+                        private_codex: false,
+                        project: Default::default(),
+                    },
+                )
+                .unwrap();
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.hosted_review_mode("reviewed").unwrap(), None);
+        for mode in ReviewMode::ALL {
+            register(&store, Some(mode));
+            assert_eq!(store.hosted_review_mode("reviewed").unwrap(), Some(mode));
+        }
+        drop(store);
+        // A restart keeps it.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.hosted_review_mode("reviewed").unwrap(),
+            Some(ReviewMode::Auto)
+        );
+        // A record from before review modes has none, and opens.
+        drop(store);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("ALTER TABLE hosted_models DROP COLUMN review_mode", [])
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.hosted_review_mode("reviewed").unwrap(), None);
+        register(&store, Some(ReviewMode::Plan));
+        assert_eq!(
+            store.hosted_review_mode("reviewed").unwrap(),
+            Some(ReviewMode::Plan)
+        );
+        // Started again with none: none is what it has.
+        register(&store, None);
+        assert_eq!(store.hosted_review_mode("reviewed").unwrap(), None);
     }
 
     #[test]
@@ -4851,6 +4946,7 @@ mod tests {
                 &host,
                 &committee,
                 HostedRegistration {
+                    review_mode: None,
                     cursor: None,
                     model: &Default::default(),
                     private_codex: false,
@@ -4899,6 +4995,7 @@ mod tests {
                 &host,
                 &committee,
                 HostedRegistration {
+                    review_mode: None,
                     cursor: Some((Seq(17), Seq::ZERO)),
                     model: &crate::ipc::HostedModel::new(
                         Some("opus".into()),
@@ -4971,6 +5068,7 @@ mod tests {
                 &host,
                 &committee,
                 HostedRegistration {
+                    review_mode: None,
                     cursor: None,
                     model: &crate::ipc::HostedModel::new(Some("opus".into()), None, None),
                     private_codex: false,
@@ -5021,6 +5119,7 @@ mod tests {
                 &host,
                 &committee(),
                 HostedRegistration {
+                    review_mode: None,
                     cursor: None,
                     model: &model,
                     private_codex: false,

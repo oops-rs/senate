@@ -1331,6 +1331,7 @@ macro_rules! request_selector {
             | Request::SetSecretarySession { .. }
             | Request::Desk { .. }
             | Request::SetUnsafeMode { .. }
+            | Request::SetReviewMode { .. }
             | Request::Approvals
             | Request::Approve { .. }
             | Request::ApproveSession { .. }

@@ -271,6 +271,9 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
                 Operator
             }
         }
+        // The person's own configuration, changed from their own terminal
+        // or app: never on a session's authority, whatever the request says.
+        Request::SetReviewMode { .. } => Operator,
         Request::Desk { set } => {
             if set.is_some() {
                 Presence
@@ -514,6 +517,7 @@ fn routine_operator_action(request: &Request) -> bool {
             | Request::RemoveAlias { .. }
             | Request::SetCommitteeSeat { .. }
             | Request::BatchRevoke { .. }
+            | Request::SetReviewMode { .. }
     ) {
         return false;
     }
@@ -627,6 +631,10 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::SetUnsafeMode { .. } => {
             "Receiver unsafe mode must be toggled in person from your own terminal or the Senate app"
         }
+        Request::SetReviewMode { .. } => locale.pick(
+            "托管会话的审查模式只能由本人设置：请本人在自己的终端运行 `senate session review-mode`，或在 Senate app 的设置中修改",
+            "Only the person sets the review mode of hosted sessions: ask them to run `senate session review-mode` from their own terminal or change it in the Senate app's Settings",
+        ),
         Request::EnsureSecretary => {
             "Only the person starts the default secretary: use your Senate MCP tools or ask the person to run it from their own terminal or the Senate app"
         }
@@ -3087,6 +3095,287 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `senate session review-mode set` is the person's: a caller with no
+    /// proof, or inside a coding agent's process tree, is refused and the
+    /// file is left as it was, whatever the request says of itself; the
+    /// person's own terminal changes the file, and the next launch reads it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_review_mode_is_set_from_the_persons_terminal_never_an_agents() {
+        use crate::review_mode::{ReviewMode, ReviewModes, ReviewScope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+        let config = Paths::new(dir.path()).config();
+        let set = |mode| Request::SetReviewMode {
+            scope: ReviewScope::default(),
+            mode,
+        };
+        let request = set(Some(ReviewMode::Auto));
+        assert_eq!(request_effect(&request), RequestEffect::Operator);
+        assert!(request_effect(&request).requires_operator());
+        assert!(session_selector(&request).is_none());
+        assert!(!routine_operator_action(&request));
+        for locale in [Locale::En, Locale::Zh] {
+            let guidance = person_only_in(&request, locale).expect("person-only");
+            assert!(
+                guidance.contains("senate session review-mode"),
+                "{guidance}"
+            );
+        }
+        // A session selector in the request buys nothing: there is no such
+        // field, and the classification does not change.
+        let dressed: Request = serde_json::from_value(serde_json::json!({
+            "op": "set_review_mode", "mode": "auto",
+            "session": {"session_id": "agent-guard-test"}, "as_person": true
+        }))
+        .unwrap();
+        assert_eq!(dressed, request);
+
+        let mut agent_child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let agent_pid = agent_child.id().unwrap();
+        front
+            .primary()
+            .store
+            .upsert_session(&crate::state::SessionUpsert {
+                session_id: "agent-guard-test".into(),
+                cwd: dir.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: Some(agent_pid),
+                transcript_path: None,
+                ancestor_pids: Vec::new(),
+                runtime: Runtime::Claude,
+                agent: "claude".parse().unwrap(),
+                agent_source: crate::agent::AgentSource::Session,
+            })
+            .unwrap();
+        let before = std::fs::read_to_string(&config).unwrap();
+        for blocked in [None, Some(agent_pid)] {
+            let guidance = agent_refusal_guidance(&request, Locale::En);
+            let reply = front
+                .guarded_dispatch(blocked, guidance, request.clone())
+                .await;
+            assert!(!reply.ok, "expected a refusal for {blocked:?}");
+            assert_eq!(
+                reply.error.as_ref().map(|e| e.code.as_str()),
+                Some(codes::NOT_A_PERSON)
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+            assert_eq!(
+                front
+                    .primary()
+                    .review_mode_for(ipc::HostedRuntime::Claude, None)
+                    .unwrap(),
+                None
+            );
+        }
+
+        let person = ReparentedChild::spawn().await;
+        let guidance = agent_refusal_guidance(&request, Locale::En);
+        let reply = front
+            .guarded_dispatch(Some(person.0), guidance, request.clone())
+            .await;
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(
+            ReviewModes::at(&config).unwrap().unwrap().default,
+            Some(ReviewMode::Auto)
+        );
+        // No restart: the next launch resolves from the file as it is now.
+        assert_eq!(
+            front
+                .primary()
+                .review_mode_for(ipc::HostedRuntime::Claude, None)
+                .unwrap(),
+            Some(ReviewMode::Auto)
+        );
+        let reply = front
+            .guarded_dispatch(Some(person.0), guidance, set(None))
+            .await;
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(
+            ReviewModes::at(&config).unwrap(),
+            Some(ReviewModes::default())
+        );
+        let _ = agent_child.kill().await;
+    }
+
+    /// What a spawn sends has no say in the review mode: the fields are not
+    /// in the request, so one sent anyway is dropped at the socket, and the
+    /// order the daemon builds takes the mode from the file as it is now.
+    #[tokio::test]
+    async fn a_spawn_takes_its_review_mode_from_the_file_whatever_it_sends() {
+        use crate::review_mode::ReviewMode;
+        use ipc::HostedRuntime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let front = test_front(dir.path(), Some(false), Locale::En).await;
+        let shared = front.primary();
+        let config = Paths::new(dir.path()).config();
+        let base = std::fs::read_to_string(&config).unwrap();
+        let write = |tail: &str| std::fs::write(&config, format!("{base}\n{tail}")).unwrap();
+        let resolve = |spawn: serde_json::Value| {
+            let mut spawn = spawn;
+            let fields = spawn.as_object_mut().unwrap();
+            fields.insert("op".into(), "spawn".into());
+            fields.insert("committee".into(), "senate".into());
+            fields.insert("cwd".into(), "/tmp".into());
+            fields.insert(
+                "session".into(),
+                serde_json::json!({"session_id": "agent-guard-test"}),
+            );
+            let Request::Spawn {
+                runtime,
+                profile,
+                committee,
+                alias,
+                duty,
+                cwd,
+                chair,
+                secretary,
+                prompt,
+                model,
+                ..
+            } = serde_json::from_value(spawn).unwrap()
+            else {
+                panic!("not a spawn")
+            };
+            shared
+                .resolve_spawn_order(super::super::host_policy::SpawnInput {
+                    runtime,
+                    profile,
+                    committee,
+                    alias,
+                    duty,
+                    cwd,
+                    chair,
+                    secretary,
+                    prompt,
+                    model,
+                })
+                .map(|order| order.review_mode)
+        };
+        let asked = |runtime: &str| {
+            serde_json::json!({
+                "runtime": runtime, "review_mode": "auto", "reviewMode": "auto",
+                "permission_mode": "allow_all", "model": "opus",
+            })
+        };
+
+        // Nothing configured: nothing, whatever the request says.
+        for runtime in ["claude", "codex", "agy"] {
+            assert_eq!(resolve(asked(runtime)), Ok(None), "{runtime}");
+        }
+        // The machine's default, then a runtime's own over it, then a
+        // profile's over both; each read from the file with no restart.
+        write("[review_mode]\ndefault = \"plan\"\n");
+        for runtime in ["claude", "codex", "agy"] {
+            assert_eq!(
+                resolve(asked(runtime)),
+                Ok(Some(ReviewMode::Plan)),
+                "{runtime}"
+            );
+        }
+        write(
+            "[review_mode]\ndefault = \"plan\"\nclaude = \"manual\"\n\
+             [profiles.careful]\nruntime = \"claude\"\nnote = \"Careful\"\n\
+             review_mode = \"accept_edits\"\n\
+             [profiles.plain]\nruntime = \"claude\"\nnote = \"Plain\"\n",
+        );
+        assert_eq!(resolve(asked("claude")), Ok(Some(ReviewMode::Manual)));
+        assert_eq!(resolve(asked("codex")), Ok(Some(ReviewMode::Plan)));
+        let profile = |name: &str| {
+            serde_json::json!({
+                "profile": {"name": name}, "review_mode": "auto",
+                "permission_mode": "allow_all",
+            })
+        };
+        assert_eq!(
+            resolve(profile("careful")),
+            Ok(Some(ReviewMode::AcceptEdits))
+        );
+        assert_eq!(resolve(profile("plain")), Ok(Some(ReviewMode::Manual)));
+        assert_eq!(
+            shared.review_mode_for(HostedRuntime::Acp, Some(ReviewMode::Auto)),
+            Ok(None)
+        );
+        // ACP's own permission mode is no way round it: a launch of another
+        // runtime that carries one is refused before anything starts.
+        let acp = ipc::AcpLaunch {
+            permission_mode: Some(senate_acp::PermissionMode::AllowAll),
+            ..Default::default()
+        };
+        for runtime in [
+            HostedRuntime::Claude,
+            HostedRuntime::Codex,
+            HostedRuntime::Agy,
+        ] {
+            let model = ipc::HostedModel::default().with_acp(acp.clone());
+            assert!(model.check_launch(runtime).is_err(), "{runtime:?}");
+        }
+        // A table the daemon cannot read starts nothing in the runtime's
+        // own mode instead.
+        write("[review_mode]\ndefault = \"bypassPermissions\"\n");
+        let refused = resolve(asked("claude")).unwrap_err();
+        assert!(refused.message.contains("review mode"), "{refused:?}");
+        write("[review_mode]\nyolo = \"auto\"\n");
+        assert!(resolve(asked("claude")).is_err());
+        // Cleared: back to none.
+        write("");
+        assert_eq!(resolve(asked("claude")), Ok(None));
+
+        // A restore keeps the mode the session ran in, whatever the file
+        // says by then; one recorded with none takes the file's.
+        let register = |id: &str, review_mode| {
+            let committee: CommitteeId = "senate".parse().unwrap();
+            shared
+                .store
+                .register_hosted_session(
+                    &crate::state::SessionUpsert {
+                        session_id: id.into(),
+                        cwd: dir.path().into(),
+                        git_root: None,
+                        branch: None,
+                        inferred_committee: None,
+                        socket: None,
+                        token: None,
+                        claude_pid: None,
+                        transcript_path: None,
+                        ancestor_pids: Vec::new(),
+                        runtime: Runtime::Claude,
+                        agent: "claude".parse().unwrap(),
+                        agent_source: crate::agent::AgentSource::Session,
+                    },
+                    &senate_core::EventId::new(),
+                    &committee,
+                    crate::state::HostedRegistration {
+                        review_mode,
+                        cursor: None,
+                        model: &Default::default(),
+                        private_codex: false,
+                        project: Default::default(),
+                    },
+                )
+                .unwrap();
+        };
+        register("ran-in-plan", Some(ReviewMode::Plan));
+        register("ran-in-none", None);
+        let restored = |id: &str| shared.restored_review_mode(id, HostedRuntime::Claude);
+        assert_eq!(restored("ran-in-plan"), Ok(Some(ReviewMode::Plan)));
+        assert_eq!(restored("ran-in-none"), Ok(None));
+        write("[review_mode]\nclaude = \"auto\"\n");
+        assert_eq!(restored("ran-in-plan"), Ok(Some(ReviewMode::Plan)));
+        assert_eq!(restored("ran-in-none"), Ok(Some(ReviewMode::Auto)));
+        assert_eq!(restored("never-recorded"), Ok(Some(ReviewMode::Auto)));
     }
 
     #[cfg(unix)]

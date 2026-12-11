@@ -211,6 +211,7 @@ async fn upgrade_fixture() {
                     codex_remote: Some("ws://127.0.0.1:1"),
                     codex_lease: Some(&directory(&paths, &id).join("host")),
                     name: None,
+                    review_mode: None,
                     model: &HostedModel::default(),
                     prompt_quiet: Duration::from_millis(100),
                     test_owner: crate::testenv::owner(),

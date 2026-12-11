@@ -11,6 +11,7 @@ use super::spawn_attempt::SpawnAttempt;
 use super::*;
 use crate::host;
 use crate::ipc::{HostedModel, HostedRuntime, SpawnReply};
+use crate::review_mode::ReviewMode;
 
 const HOST_NOTICE_FAILURE_LIMIT: u32 = 3;
 
@@ -96,6 +97,8 @@ pub(super) struct RestoreTarget {
     pub(super) runtime: HostedRuntime,
     /// The model and effort it was last started with.
     pub(super) model: HostedModel,
+    /// The review mode it was last started in.
+    pub(super) review_mode: Option<ReviewMode>,
 }
 
 pub(super) struct StopTarget {
@@ -122,6 +125,7 @@ impl Drop for StopAuditGuard<'_> {
 
 struct HostResume {
     recorded_model: HostedModel,
+    recorded_review_mode: Option<ReviewMode>,
     session_id: String,
     senator: SenatorName,
     start_empty: bool,
@@ -201,6 +205,10 @@ pub(super) struct HostLaunch<'a> {
     pub(super) cwd: PathBuf,
     pub(super) project: crate::state::HostedProject<'a>,
     pub(super) model: HostedModel,
+    /// The review mode a new session starts in, as the person's
+    /// configuration resolved it ([`crate::review_mode`]); a restore runs
+    /// in its recorded one instead. Never from a request.
+    pub(super) review_mode: Option<ReviewMode>,
     pub(super) limit: Option<usize>,
 }
 
@@ -689,6 +697,25 @@ impl Shared {
         }
     }
 
+    /// The review mode a recorded session comes back in: the one it ran
+    /// in. A session recorded with none (it had none, or predates review
+    /// modes) comes back under the person's configuration as it is now.
+    /// Whoever asks for the restore has no say in either.
+    pub(super) fn restored_review_mode(
+        &self,
+        session_id: &str,
+        runtime: HostedRuntime,
+    ) -> Result<Option<ReviewMode>, IpcError> {
+        match self
+            .store
+            .hosted_review_mode(session_id)
+            .map_err(internal)?
+        {
+            Some(mode) if runtime != HostedRuntime::Acp => Ok(Some(mode)),
+            _ => self.review_mode_for(runtime, None),
+        }
+    }
+
     pub(super) async fn resolve_restore(
         &self,
         senator: &AliasName,
@@ -718,11 +745,13 @@ impl Shared {
             })?;
             model.acp = record.launch;
         }
+        let review_mode = self.restored_review_mode(&session.session_id, runtime)?;
         Ok(RestoreTarget {
             runtime,
             committee,
             session,
             model,
+            review_mode,
         })
     }
 
@@ -987,10 +1016,12 @@ impl Shared {
                         worktree: managed.as_ref(),
                     },
                     model,
+                    review_mode: None,
                     limit,
                 },
                 Some(HostResume {
                     recorded_model: target.model,
+                    recorded_review_mode: target.review_mode,
                     session_id: session.session_id,
                     senator: session.agent,
                     start_empty,
@@ -1331,6 +1362,7 @@ impl Shared {
             cwd,
             project,
             model,
+            review_mode,
             limit,
         } = launch;
         if !cwd.is_absolute() {
@@ -1360,9 +1392,20 @@ impl Shared {
             .map(|r| r.recorded_model.overridden_by(&model))
             .unwrap_or(model);
         model.verification_warning = None;
+        // A restore runs in the mode on its record; a new session in the
+        // one the person's configuration resolved.
+        let review_mode = match &resume {
+            Some(resume) => resume.recorded_review_mode,
+            None => review_mode,
+        }
+        .filter(|_| runtime != HostedRuntime::Acp);
+        let codex_review = review_mode
+            .filter(|_| runtime == HostedRuntime::Codex)
+            .map(ReviewMode::codex);
         // What was asked, before it is fitted to what the runtime takes.
         let (asked_effort, asked_speed) = (model.effort.clone(), model.speed.clone());
         let mut fallbacks = model.fit(runtime);
+        fallbacks.extend(review_mode.and_then(|mode| mode.fit_warning(runtime)));
         let (resume, seat, start_empty) = match resume {
             Some(resume) => (
                 Some(resume.session_id),
@@ -1569,9 +1612,11 @@ impl Shared {
                             if delay_ms > 0 {
                                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             }
+                            // The first load of the thread: it takes the
+                            // review mode's settings with it.
                             match tokio::time::timeout(
                                 CODEX_PUSH_TIMEOUT,
-                                server.hosted_settings(&id),
+                                server.load_hosted_thread(&id, codex_review),
                             )
                             .await
                             {
@@ -1607,17 +1652,38 @@ impl Shared {
                             )));
                         }
                     }
+                    // A thread's sandbox is not restored with it: set the
+                    // mode again before the terminal resumes the thread, so
+                    // no turn runs outside it.
+                    if let Some(review) = codex_review {
+                        let warning = tokio::time::timeout(
+                            CODEX_PUSH_TIMEOUT,
+                            server.apply_review(&id, review),
+                        )
+                        .await
+                        .map_err(|_| {
+                            IpcError::internal(
+                                "timed out applying the review mode to the Codex thread",
+                            )
+                        })?
+                        .map_err(IpcError::internal)?;
+                        fallbacks.extend(warning);
+                    }
                     id
                 } else {
                     if let Some(attempt) = attempt.as_deref_mut() {
                         attempt.begin_launch(&self.store)?;
                     }
-                    let id = tokio::time::timeout(CODEX_PUSH_TIMEOUT, server.create_thread(&cwd))
-                        .await
-                        .map_err(|_| {
-                            IpcError::new(codes::SERVER, "timed out creating the Codex thread")
-                        })?
-                        .map_err(IpcError::internal)?;
+                    let (id, warning) = tokio::time::timeout(
+                        CODEX_PUSH_TIMEOUT,
+                        server.create_thread(&cwd, codex_review),
+                    )
+                    .await
+                    .map_err(|_| {
+                        IpcError::new(codes::SERVER, "timed out creating the Codex thread")
+                    })?
+                    .map_err(IpcError::internal)?;
+                    fallbacks.extend(warning);
                     let seeded =
                         tokio::time::timeout(CODEX_PUSH_TIMEOUT, server.seed_hosted_thread(&id))
                             .await;
@@ -1672,6 +1738,7 @@ impl Shared {
                 .map(|backend| backend.lease.as_path()),
             name: name.as_deref(),
             model: &model,
+            review_mode,
             prompt_quiet: self.timing.screen_prompt_quiet,
             // A test's daemon: its hosts end with the test's process.
             test_owner: self.scope_fixture.then(crate::testenv::fixture_owner),
@@ -1695,6 +1762,7 @@ impl Shared {
                 .clone()
                 .filter(|applied| asked_speed.as_ref().is_some_and(|asked| asked != applied)),
             warnings: fallbacks,
+            review_mode,
             senator: seat.unwrap_or_else(|| agent::session_name(session_runtime, &session_id)),
             session_id: session_id.clone(),
             committee: committee.clone(),
@@ -1859,7 +1927,7 @@ impl Shared {
                         runtime: session_runtime,
                         agent: reply.senator.clone(),
                         agent_source: AgentSource::Session,
-                    }, &id, &reply.committee, crate::state::HostedRegistration { cursor: cursor.map(|(_, seqs)| seqs), model: &recorded_model, private_codex: codex_backend.is_some(), project })
+                    }, &id, &reply.committee, crate::state::HostedRegistration { cursor: cursor.map(|(_, seqs)| seqs), model: &recorded_model, review_mode, private_codex: codex_backend.is_some(), project })
                 .map_err(internal)?;
             if !restoring {
                 staged = Some(cursor.is_some());

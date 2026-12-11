@@ -291,7 +291,7 @@ The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `
 | `senate committee` | `list` (default) · `joint` · `archive` · `unarchive` · `leave` · `where` · `memory` · `stats` |
 | `senate thread` | `show <seq>` (also `thread <seq>`) · `take` · `close` · `conference` · `chat` |
 | `senate app` | `open` · `scene` (Unix) |
-| `senate session` | `list` · `start` · `watch` · `find` · `approve` · `stop` · `resume` · `replace` · `restart` · `authorize` · `history` · `show` · `rebind` · `prune` · `profiles` · `cleanup` · `acp` |
+| `senate session` | `list` · `start` · `watch` · `find` · `approve` · `stop` · `resume` · `replace` · `restart` · `authorize` · `history` · `show` · `rebind` · `prune` · `profiles` · `review-mode` · `cleanup` · `acp` |
 | `senate terminal` | `open -- <command>` · `list` · `screen` · `type` · `key` · `wait` · `resize` · `close` · `attach` |
 | `senate senator` | `list` · `alias` · `unalias` · `chair` · `seat` · `unseat` · `duty` · `a2a` · `card` · `observe` |
 | `senate desk` | `list` · `show <item>` · `answer <item> <text>` · `authorize <item>` · `close <item> [--reason]` · `forward <item>` · `refuse <item> <reason>` · `secretary` · `worker` · `unsafe` |
@@ -343,6 +343,40 @@ A profile in `senate.toml` is checked strictly. A launch is fitted instead of re
 | codex | the model's `supportedReasoningEfforts` (else low…xhigh) | nearest offered; `max` → `xhigh` | the model's `serviceTiers`; unlisted → `default` |
 | agy | the model family's `<family>-<effort>` variants | nearest variant; a model with no variants drops the effort | dropped, with a warning |
 | acp | the agent's own | dropped, with a warning | dropped, with a warning |
+
+## Review Mode
+
+The review mode is how much a hosted `claude`, `codex`, or `agy` session may do before it asks you. It is yours alone: the daemon takes it from `~/.senate/senate.toml` at every launch, and nothing an agent sends can name or change it. MCP `spawn` and `open_committee` have no field for it, and a daemon request that carries one has it dropped.
+
+```toml
+[review_mode]
+default = "manual"        # every hosted claude, codex, and agy session
+codex = "auto"            # one runtime, over the default
+
+[profiles.review]
+runtime = "claude"
+review_mode = "plan"      # one profile, over both
+note = "Use for independent diff review."
+```
+
+```sh
+senate session review-mode                        # what is set, and what each runtime starts in
+senate session review-mode set plan               # the default for every runtime
+senate session review-mode set auto --runtime codex
+senate session review-mode set manual --profile review
+senate session review-mode clear --runtime codex
+```
+
+A profile's mode wins over its runtime's, which wins over `default`. With none set, a session starts as the runtime's own settings say. `set` and `clear` are person-only: run by a coding agent they are refused, like `senate desk unsafe`. The same settings are in the app under Settings → Sessions and Settings → Profiles. A change applies to sessions started after it; a restored or replaced session keeps the mode it first ran in, and one that had none takes the configuration as it is at the restore. The spawn reply reports the mode in `review_mode`.
+
+| Mode | claude | agy | codex (thread settings) |
+| --- | --- | --- | --- |
+| `plan` | `--permission-mode=plan` | `--mode=plan` | sandbox `read-only`, approvals `on-request`, reviewer `user` |
+| `manual` | `--permission-mode=manual` | no flag (agy's default asks) | sandbox `workspace-write`, approvals `untrusted` (ask before every edit and every command but a plain read), reviewer `user` |
+| `accept_edits` | `--permission-mode=acceptEdits` | `--mode=accept-edits` | runs as `manual`, with a warning: Codex does not approve edits apart from commands |
+| `auto` | `--permission-mode=auto` | `--mode=auto` | sandbox `workspace-write`, approvals `on-request`, reviewer `auto_review` |
+
+No value skips review: `bypassPermissions`, `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, and `-a never` are not modes, and a `[review_mode]` table with an unknown key or value refuses the launch instead of starting it unreviewed. Codex's mode is set on its app-server thread (`thread/start`, and `thread/settings/update` on a restore), where the hosted TUI's turns take it from; if the app-server reports different settings than were asked, the spawn reply says so in `warnings`, and a thread that reports no review at all (approvals `never`, or no sandbox) is not started. ACP sessions take no review mode: an ACP profile sets its own `permission_mode`.
 
 ## Personal Activity Statistics & Observe
 

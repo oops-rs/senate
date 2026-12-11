@@ -543,6 +543,9 @@ stdin.")]
         /// The ACP launch (JSON) an acp session's `senate session acp` is given.
         #[arg(long)]
         acp: Option<String>,
+        /// The review mode the daemon resolved from the person's configuration.
+        #[arg(long)]
+        review_mode: Option<crate::review_mode::ReviewMode>,
         /// See `host::prompt::QUIET`.
         #[arg(long)]
         prompt_quiet_ms: Option<u64>,
@@ -900,6 +903,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             model,
             effort,
             acp,
+            review_mode,
             prompt_quiet_ms,
         } => run_session_host(SessionHostArgs {
             id,
@@ -914,6 +918,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             model,
             effort,
             acp,
+            review_mode,
             prompt_quiet_ms,
         }),
         Cmd::SessionCodexBackend { id, program, cwd } => {
