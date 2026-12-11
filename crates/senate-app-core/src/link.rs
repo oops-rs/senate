@@ -70,23 +70,32 @@ pub enum Link {
     Remote(Arc<RemoteLink>),
 }
 
-/// A paired Mac: its client, whose address can change.
+/// A paired Mac: one long connection for the app's requests (protocol
+/// v6, made again when lost; single calls to an older Mac), whose address
+/// can change.
 pub struct RemoteLink {
-    client: Mutex<remote::Client>,
+    session: remote::AppSession,
 }
 
 impl std::fmt::Debug for RemoteLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RemoteLink({})", self.client().at())
+        write!(f, "RemoteLink({})", self.session.at())
     }
 }
 
 impl RemoteLink {
     pub(crate) fn client(&self) -> remote::Client {
-        self.client
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.session.client()
+    }
+
+    /// Drop the request connection: the next request makes another.
+    pub fn reset(&self) {
+        self.session.reset();
+    }
+
+    /// Whether the request connection is open now.
+    pub fn session_connected(&self) -> bool {
+        self.session.connected()
     }
 }
 
@@ -130,7 +139,7 @@ impl Link {
     /// A paired Mac, with the keys the app keeps for it.
     pub fn remote(credentials: &Credentials) -> anyhow::Result<Self> {
         Ok(Self::Remote(Arc::new(RemoteLink {
-            client: Mutex::new(remote::Client::from_credentials(credentials)?),
+            session: remote::AppSession::new(remote::Client::from_credentials(credentials)?),
         })))
     }
 
@@ -146,7 +155,7 @@ impl Link {
     pub fn describe(&self) -> String {
         match self {
             Self::Local(socket) => socket.display().to_string(),
-            Self::Remote(remote) => remote.client().at().to_string(),
+            Self::Remote(remote) => remote.session.at().to_string(),
         }
     }
 
@@ -157,15 +166,11 @@ impl Link {
         let Self::Remote(remote) = self else {
             return false;
         };
-        let mut client = remote.client.lock().unwrap_or_else(|e| e.into_inner());
-        if client.at() == at {
-            return false;
-        }
-        *client = client.with_endpoint(at);
-        true
+        remote.session.set_endpoint(at)
     }
 
-    /// One request on a fresh connection.
+    /// One request: on a fresh connection here, on the paired Mac's
+    /// request session there.
     pub async fn call<T: DeserializeOwned>(&self, request: &Request) -> Result<T, ClientError> {
         let mut timeout = match request {
             Request::Answer { .. }
@@ -195,12 +200,13 @@ impl Link {
         match self {
             Self::Local(socket) => ipc::request(socket, request, CONNECT_TIMEOUT, timeout).await,
             Self::Remote(remote) => {
-                let client = remote.client();
                 let verified = USER_VERIFIED.try_with(|v| *v).unwrap_or(false);
-                let reply = client
-                    .app_call(request, verified, CONNECT_TIMEOUT + timeout)
+                let at = remote.session.at();
+                let reply = remote
+                    .session
+                    .call(request, verified, CONNECT_TIMEOUT + timeout)
                     .await
-                    .map_err(|e| remote_error(client.at(), e))?;
+                    .map_err(|e| remote_error(at, e))?;
                 match (reply.ok, reply.result, reply.error) {
                     (true, result, _) => serde_json::from_value(result.unwrap_or(Value::Null))
                         .map_err(|e| ClientError::Protocol(e.to_string())),
@@ -213,6 +219,7 @@ impl Link {
 
     /// Open a stream: `request` on its own connection, whose lines follow.
     async fn open(&self, request: &Request) -> Result<WatchStream, ClientError> {
+        let mut idle = None;
         let reader: Box<dyn AsyncRead + Send + Unpin> =
             match self {
                 Self::Local(socket) => {
@@ -250,16 +257,19 @@ impl Link {
                         _ => return Err(ClientError::Protocol("not a stream".into())),
                     };
                     let client = remote.client();
-                    Box::new(
-                        client
-                            .app_stream(stream)
-                            .await
-                            .map_err(|e| remote_error(client.at(), e))?,
-                    )
+                    let (stream, kept_alive) = client
+                        .app_stream_kept_alive(stream)
+                        .await
+                        .map_err(|e| remote_error(client.at(), e))?;
+                    // A Mac that keeps the stream alive is gone once it
+                    // has been silent this long.
+                    idle = kept_alive.then_some(remote::SILENCE_LIMIT);
+                    Box::new(stream)
                 }
             };
         Ok(WatchStream {
             reader: BufReader::new(reader),
+            idle,
         })
     }
 
@@ -283,7 +293,7 @@ impl Link {
     /// Open a `watch` stream.
     pub async fn watch(&self) -> Result<WatchStream, ClientError> {
         let mut stream = self.open(&Request::Watch { app: true }).await?;
-        let first = tokio::time::timeout(READ_TIMEOUT, stream.line())
+        let first = tokio::time::timeout(READ_TIMEOUT, stream.content_line())
             .await
             .map_err(|_| ClientError::Timeout)??
             .ok_or_else(|| ClientError::Protocol("connection closed".into()))?;
@@ -312,7 +322,7 @@ impl Link {
                 after,
             })
             .await?;
-        let first = tokio::time::timeout(READ_TIMEOUT, lines.line())
+        let first = tokio::time::timeout(READ_TIMEOUT, lines.content_line())
             .await
             .map_err(|_| ClientError::Timeout)??
             .ok_or_else(|| ClientError::Protocol("connection closed".into()))?;
@@ -337,7 +347,7 @@ impl Link {
         request: &Request,
     ) -> Result<ActivityStream, ClientError> {
         let mut lines = self.open(request).await?;
-        let first = tokio::time::timeout(READ_TIMEOUT, lines.line())
+        let first = tokio::time::timeout(READ_TIMEOUT, lines.content_line())
             .await
             .map_err(|_| ClientError::Timeout)??
             .ok_or_else(|| ClientError::Protocol("connection closed".into()))?;
@@ -368,7 +378,7 @@ impl ActivityStream {
             return Ok(Some(batch));
         }
         self.lines
-            .line()
+            .content_line()
             .await?
             .map(|line| {
                 serde_json::from_str(&line).map_err(|e| ClientError::Protocol(e.to_string()))
@@ -407,6 +417,9 @@ impl TimelineStream {
 /// An open `watch` connection.
 pub struct WatchStream {
     reader: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
+    /// How long it may stay silent before it is taken for dead: a paired
+    /// Mac that keeps it alive writes a blank line while it is quiet.
+    idle: Option<Duration>,
 }
 
 impl WatchStream {
@@ -428,13 +441,29 @@ impl WatchStream {
         }
     }
 
+    /// The next line that says something: keepalives (blank lines) are
+    /// skipped.
+    async fn content_line(&mut self) -> Result<Option<String>, ClientError> {
+        loop {
+            match self.line().await? {
+                Some(line) if line.trim().is_empty() => continue,
+                line => return Ok(line),
+            }
+        }
+    }
+
     async fn line(&mut self) -> Result<Option<String>, ClientError> {
         let mut buf = Vec::new();
         let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX) + 1;
-        let n = (&mut self.reader)
-            .take(limit)
-            .read_until(b'\n', &mut buf)
-            .await?;
+        let mut taken = (&mut self.reader).take(limit);
+        let read = taken.read_until(b'\n', &mut buf);
+        let n = match self.idle {
+            // Silent past its keepalives: the connection is gone.
+            Some(idle) => tokio::time::timeout(idle, read)
+                .await
+                .map_err(|_| ClientError::Timeout)??,
+            None => read.await?,
+        };
         if n == 0 {
             return Ok(None);
         }

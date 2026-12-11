@@ -244,3 +244,133 @@ async fn a_device_without_any_app_grant_stays_offline() {
     assert!(!s.online);
     machine.abort();
 }
+
+async fn online(core: &Arc<AppCore>) -> Arc<Listener> {
+    let listener = Arc::new(Listener::default());
+    core.start(listener.clone()).unwrap();
+    until(&listener, "online", |s| s.online).await;
+    listener
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_one_session_and_it_is_made_again_when_lost() {
+    let (_dir, socket, world) = setup();
+    common::busy_senate(&mut world.lock().unwrap());
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let (credentials, machine) = fake::listen_with(
+        socket.clone(),
+        grant(true, true, false),
+        fake::Options::default(),
+    )
+    .await
+    .unwrap();
+    let core = AppCore::new_remote(RemoteConfig::from(credentials), Some("en".into())).unwrap();
+    let _listener = online(&core).await;
+    let before = machine.session_calls();
+
+    // Eight at once: one connection carries them all, answered by id.
+    let calls = (0..8).map(|_| core.default_secretary());
+    for result in futures::future::join_all(calls).await {
+        result.unwrap();
+    }
+    assert_eq!(machine.sessions(), 1, "one session for every request");
+    assert_eq!(machine.single_calls(), 0, "no single calls to a v6 machine");
+    assert!(machine.session_calls() >= before + 8);
+
+    // The network drops it: the next request makes another.
+    machine.sever();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    core.reply("refund-v2".into(), 118, "after the drop".into())
+        .await
+        .unwrap();
+    assert_eq!(machine.sessions(), 2);
+    assert!(world.lock().unwrap().requests.iter().any(|r| matches!(
+        r,
+        Request::Answer { body, .. } if body == "after the drop"
+    )));
+
+    // Back from the background: dropped on purpose, and made again.
+    core.restart_connection();
+    core.default_secretary().await.unwrap();
+    assert_eq!(machine.sessions(), 3);
+    assert_eq!(machine.single_calls(), 0);
+}
+
+#[tokio::test]
+async fn an_older_mac_gets_single_calls_and_plain_streams() {
+    let (_dir, socket, world) = setup();
+    {
+        let mut w = world.lock().unwrap();
+        common::busy_senate(&mut w);
+        common::session_tree(&mut w);
+        w.grow_every = Some(Duration::from_millis(50));
+    }
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    let options = fake::Options {
+        v6: false,
+        ..fake::Options::default()
+    };
+    let (credentials, machine) =
+        fake::listen_with(socket.clone(), grant(true, true, false), options)
+            .await
+            .unwrap();
+    let core = AppCore::new_remote(RemoteConfig::from(credentials), Some("en".into())).unwrap();
+    let listener = online(&core).await;
+    until(&listener, "the inbox", |s| !s.inbox.is_empty()).await;
+    core.reply("refund-v2".into(), 118, "from an old mac".into())
+        .await
+        .unwrap();
+    core.default_secretary().await.unwrap();
+    assert_eq!(machine.sessions(), 0);
+    assert!(machine.single_calls() >= 2);
+    assert!(world.lock().unwrap().requests.iter().any(|r| matches!(
+        r,
+        Request::Answer { body, .. } if body == "from an old mac"
+    )));
+}
+
+#[tokio::test]
+async fn keepalive_lines_leave_the_streams_and_the_answers_alone() {
+    let (_dir, socket, world) = setup();
+    {
+        let mut w = world.lock().unwrap();
+        common::busy_senate(&mut w);
+        common::session_tree(&mut w);
+        w.grow_every = Some(Duration::from_millis(50));
+    }
+    let _daemon = FakeDaemon::start(&socket, world.clone());
+    // A keepalive every few frames' time, on every stream and the session.
+    let options = fake::Options {
+        keepalive: Duration::from_millis(20),
+        ..fake::Options::default()
+    };
+    let (credentials, machine) =
+        fake::listen_with(socket.clone(), grant(true, true, false), options)
+            .await
+            .unwrap();
+    let core = AppCore::new_remote(RemoteConfig::from(credentials), Some("en".into())).unwrap();
+    let listener = online(&core).await;
+    until(&listener, "the inbox", |s| !s.inbox.is_empty()).await;
+
+    let page = core
+        .timeline("s-claude".into(), None, Some(20))
+        .await
+        .unwrap();
+    let seen = Arc::new(Timeline::default());
+    core.watch_timeline("s-claude".into(), page.last_seq.unwrap(), seen.clone())
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while seen.deltas.lock().unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "no timeline deltas");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    core.stop_timeline("s-claude".into());
+
+    // Many keepalives later: still online, and requests still answered.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(listener.last.lock().unwrap().as_ref().unwrap().online);
+    core.reply("refund-v2".into(), 118, "between keepalives".into())
+        .await
+        .unwrap();
+    assert_eq!(machine.sessions(), 1);
+}

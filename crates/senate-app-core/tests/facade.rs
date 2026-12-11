@@ -929,6 +929,7 @@ async fn secretary_prompt_tracks_only_activity_after_its_own_post() {
         core.clone(),
         "What is the status?\n\n[ctx: refund-v2 #140]".into(),
         None,
+        false,
     )
     .await
     .unwrap();
@@ -976,11 +977,21 @@ async fn secretary_prompt_tracks_only_activity_after_its_own_post() {
         assert_eq!(activity.reply.as_deref(), reply);
     }
 
-    let follow_up = send_secretary_prompt(core, "What's next?".into(), Some(receipt.root))
+    let follow_up = send_secretary_prompt(core, "What's next?".into(), Some(receipt.root), false)
         .await
         .unwrap();
     assert_eq!(follow_up.root, receipt.root);
     let requests = daemon.requests();
+    // Started once; running after that, it is only read (a paired device
+    // would otherwise have to verify a Speaker act for every prompt).
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| matches!(r, Request::EnsureSecretary))
+            .count(),
+        1
+    );
+    assert!(requests.contains(&Request::DefaultSecretary));
     assert!(requests.iter().any(|r| matches!(r,
         Request::Say { session, kind: SayKind::Request, body, thread: None, .. }
         if *session == SessionSelector::default() && body.ends_with("[ctx: refund-v2 #140]"))));

@@ -2281,6 +2281,7 @@ impl Front {
         session: &str,
         attach: bool,
         device_name: &str,
+        device_verified: bool,
     ) -> anyhow::Result<local::Stream> {
         let shared = self.primary();
         // The input is a native session ID. Resolve the host exclusively
@@ -2296,7 +2297,22 @@ impl Front {
         );
         let paths = Paths::new(&shared.home);
         ensure!(crate::host::running(&paths, &id)?, "host is stopped");
-        if attach && !self.scope_fixture && self.user_presence_auth {
+        if device_verified && attach {
+            // The device verified its user and holds the attach and Speaker
+            // grants (`remote::verified_on_device`): its confirmation is
+            // the person's own, as the signed app's is here.
+            tracing::info!(
+                session,
+                device = device_name,
+                "writable terminal access confirmed on the paired device"
+            );
+        }
+        if local_attach_confirmation(
+            attach,
+            device_verified,
+            self.scope_fixture,
+            self.user_presence_auth,
+        ) {
             #[cfg(target_os = "macos")]
             {
                 ensure!(
@@ -2595,6 +2611,33 @@ fn answered_for_me_by_a_secretary(
     event.kind == Kind::Answer
         && format::secretary_answer(event)
             .is_some_and(|(principal, secretary)| principal == me && secretary != companion)
+}
+
+/// Whether a paired device's terminal access waits for the person's own
+/// confirmation on this machine first: a writable attach, unless the device
+/// already confirmed it (its user verified with Face ID / Touch ID, with the
+/// attach and Speaker grants), or user-presence checks are off or faked.
+/// A watch never does.
+fn local_attach_confirmation(
+    attach: bool,
+    device_verified: bool,
+    scope_fixture: bool,
+    user_presence_auth: bool,
+) -> bool {
+    attach && !device_verified && !scope_fixture && user_presence_auth
+}
+
+#[cfg(test)]
+#[test]
+fn remote_attach_verified_on_the_device_needs_no_confirmation_on_the_hosting_mac() {
+    // Confirmed on the device: served at once, on any host.
+    assert!(!local_attach_confirmation(true, true, false, true));
+    // Not confirmed there: the hosting Mac asks (or, elsewhere, refuses).
+    assert!(local_attach_confirmation(true, false, false, true));
+    // Watching never asks; presence checks off or faked never ask.
+    assert!(!local_attach_confirmation(false, false, false, true));
+    assert!(!local_attach_confirmation(true, false, true, true));
+    assert!(!local_attach_confirmation(true, false, false, false));
 }
 
 /// What a committee that is archived says to a spawn, a join, a seat or a

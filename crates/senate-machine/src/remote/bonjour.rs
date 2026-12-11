@@ -218,8 +218,8 @@ mod tests {
     #[test]
     fn the_record_names_the_version_and_a_pin_prefix() {
         let record = txt(&"ab".repeat(32));
-        assert_eq!(record[0] as usize, "v=5".len());
-        assert_eq!(&record[1..4], b"v=5");
+        assert_eq!(record[0] as usize, "v=6".len());
+        assert_eq!(&record[1..4], b"v=6");
         assert_eq!(record[4] as usize, "host_pin=".len() + 16);
         assert_eq!(
             &record[5..],

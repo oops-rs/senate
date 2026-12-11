@@ -116,8 +116,12 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func openWatch(sessionId: String, listener: TerminalListener) throws -> TerminalStream {
         throw CoreError.Invalid(message: "local core")
     }
-    func openAttach(sessionId: String, rows: UInt16, cols: UInt16, listener: TerminalListener) throws -> TerminalStream {
+    func openAttach(sessionId: String, rows: UInt16, cols: UInt16, listener: TerminalListener, userVerified: Bool) throws -> TerminalStream {
         throw CoreError.Invalid(message: "local core")
+    }
+    func deskApproveBatch(items: [DeskBatchItemInput], note: String?, userVerified: Bool) async throws -> [DeskBatchResultView] {
+        try record("approve batch \(items.map { "\($0.committee)#\($0.seq)" }.joined(separator: ","))")
+        return items.map { DeskBatchResultView(committee: $0.committee, seq: $0.seq, outcome: nil, error: nil) }
     }
 
     func approve(id: String, decision: ApprovalDecision, userVerified: Bool) async throws {

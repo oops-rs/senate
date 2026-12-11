@@ -39,12 +39,10 @@
 #![allow(unsafe_code)]
 
 pub mod activity;
-#[cfg(feature = "desktop")]
 pub mod app_link;
 #[cfg(feature = "desktop")]
 pub mod config_edit;
 pub mod ffi;
-#[cfg(feature = "desktop")]
 pub mod history;
 #[cfg(not(target_os = "ios"))]
 mod inbox;
@@ -62,14 +60,12 @@ pub mod remote;
 #[cfg(feature = "desktop")]
 pub mod scene;
 pub mod state;
-#[cfg(feature = "desktop")]
 pub mod stats;
 pub mod text;
 pub mod timeline;
 pub mod tree;
 pub mod working_set;
 
-#[cfg(feature = "desktop")]
 pub use app_link::{AppLinkRoute, AppRoute, parse_app_link};
 #[cfg(feature = "desktop")]
 pub use ffi::TerminalCommand;

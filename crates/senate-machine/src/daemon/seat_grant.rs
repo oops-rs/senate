@@ -5,7 +5,8 @@
 //!   confirmation); `granted_by` is always stamped as this machine's human
 //!   principal (`self.config.person`).
 //! - `revoke` is local-operator-only (`RequestEffect::Operator`, refused behind
-//!   SSH and from paired devices).
+//!   SSH). A paired device may grant or revoke only with its `app_speaker`
+//!   grant and Face ID / Touch ID ([`crate::remote`]'s app scopes).
 //! - Both are refused from any agent's process tree with `NOT_A_PERSON`, and
 //!   the server validates ownership, primary seat identity, grantee and bounds
 //!   again before storing the root note.

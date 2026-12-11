@@ -692,6 +692,71 @@ impl AppCore {
         Ok(DeskOutcomeView::new(outcome, self.locale()))
     }
 
+    /// Forward-and-authorize several desk requests at once, each sealed to
+    /// the request event the person saw (`item_id`) with its own decision
+    /// `id` (a retry is the same decision): one confirmation for all, at
+    /// most [`senate_machine::ipc::DESK_BATCH_MAX`]. Each item comes back
+    /// with its outcome or its error, in the order given. `user_verified`
+    /// as for [`Self::approve`].
+    #[uniffi::method(default(note = None, user_verified = false))]
+    pub async fn desk_approve_batch(
+        &self,
+        items: Vec<DeskBatchItemInput>,
+        note: Option<String>,
+        user_verified: bool,
+    ) -> Result<Vec<DeskBatchResultView>, CoreError> {
+        if items.is_empty() || items.len() > senate_machine::ipc::DESK_BATCH_MAX {
+            return Err(CoreError::Invalid {
+                message: format!(
+                    "a batched approval covers 1 to {} desk requests",
+                    senate_machine::ipc::DESK_BATCH_MAX
+                ),
+            });
+        }
+        let event_id = |value: &str| {
+            value
+                .parse::<EventId>()
+                .map_err(|error| CoreError::Invalid {
+                    message: error.to_string(),
+                })
+        };
+        let items = items
+            .iter()
+            .map(|item| {
+                Ok(senate_machine::ipc::DeskBatchItem {
+                    committee: self.committee_id(&item.committee)?,
+                    seq: Seq(item.seq),
+                    item_id: event_id(&item.item_id)?,
+                    id: event_id(&item.id)?,
+                })
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let request = Request::DeskApproveBatch {
+            items,
+            note: note.filter(|n| !n.trim().is_empty()),
+        };
+        let reply: senate_machine::ipc::DeskBatchReply = self
+            .on_runtime_as(user_verified, move |driver| async move {
+                let reply = driver.read(&request).await?;
+                tokio::spawn(async move { driver.refresh_desk().await });
+                Ok(reply)
+            })
+            .await?;
+        let locale = self.locale();
+        Ok(reply
+            .results
+            .into_iter()
+            .map(|result| DeskBatchResultView {
+                committee: result.committee.to_string(),
+                seq: result.seq.0,
+                outcome: result
+                    .outcome
+                    .map(|outcome| DeskOutcomeView::new(outcome, locale)),
+                error: result.error,
+            })
+            .collect())
+    }
+
     /// The machine's default secretary, as it stands: where it sits, its
     /// senator once there is one, and its state. Changes nothing.
     pub async fn default_secretary(&self) -> Result<SecretaryView, CoreError> {
@@ -1173,91 +1238,10 @@ impl AppCore {
     }
 }
 
-#[cfg(feature = "desktop")]
+/// What a paired phone or tablet reads too: activity, History and its
+/// search, and forgetting a record (each needs its own grant there).
 #[uniffi::export]
 impl AppCore {
-    /// A new observer grant for a scene the person allows in this app:
-    /// metadata only, every committee now and later, this Senate's direct
-    /// links (topology) only when the scene asks for them, for 30 days. The
-    /// person-only path the `senate observe token create` command uses; the
-    /// daemon checks the caller. The bearer comes back once: keep it in the
-    /// Keychain.
-    pub async fn observe_grant(
-        &self,
-        name: String,
-        topology: bool,
-    ) -> Result<ObserveGrant, CoreError> {
-        let request = Request::ObserveAdmin {
-            command: senate_observe::AdminRequest::Create {
-                grant: senate_observe::CreateGrant {
-                    name,
-                    committees: None,
-                    all_committees: true,
-                    scope: senate_observe::Scope::Metadata,
-                    lines: None,
-                    origins: Vec::new(),
-                    topology,
-                    expires_in_days: Some(30),
-                },
-            },
-        };
-        let issued: senate_observe::IssuedGrant = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(ObserveGrant {
-            url: issued.url,
-            token: issued.token,
-            id: issued.grant.id,
-            expires_at: issued.grant.expires_at.to_rfc3339(),
-        })
-    }
-
-    /// Where this machine's Observe is now, as the daemon says over the
-    /// app's own IPC: its installation id and base URL. A scene's client
-    /// asks on every (re)connect and sends its bearer nowhere else.
-    pub async fn observe_endpoint(&self) -> Result<ObserveEndpoint, CoreError> {
-        let request = Request::ObserveAdmin {
-            command: senate_observe::AdminRequest::Identity,
-        };
-        let installation: senate_observe::Installation = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(ObserveEndpoint {
-            id: installation.id,
-            url: installation.url,
-        })
-    }
-
-    /// The observer grants the daemon holds (ids, names, expiry; no secrets).
-    pub async fn observe_grants(&self) -> Result<Vec<ObserveGrantInfo>, CoreError> {
-        let request = Request::ObserveAdmin {
-            command: senate_observe::AdminRequest::List,
-        };
-        let grants: Vec<senate_observe::GrantInfo> = self
-            .on_runtime(move |driver| async move { driver.read(&request).await })
-            .await?;
-        Ok(grants
-            .into_iter()
-            .map(|g| ObserveGrantInfo {
-                id: g.id,
-                name: g.name,
-                expires_at: g.expires_at.to_rfc3339(),
-            })
-            .collect())
-    }
-
-    /// Revoke an observer grant (its bearer stops working at once).
-    pub async fn observe_revoke(&self, id: String) -> Result<(), CoreError> {
-        let request = Request::ObserveAdmin {
-            command: senate_observe::AdminRequest::Revoke { id },
-        };
-        self.on_runtime(
-            move |driver| async move { driver.read::<serde_json::Value>(&request).await },
-        )
-        .await?;
-        Ok(())
-    }
-
     /// Local personal activity for two inclusive ISO calendar dates and an
     /// IANA timezone. The report is local to this machine.
     pub async fn stats(
@@ -1353,6 +1337,92 @@ impl AppCore {
         let _: serde_json::Value = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[uniffi::export]
+impl AppCore {
+    /// A new observer grant for a scene the person allows in this app:
+    /// metadata only, every committee now and later, this Senate's direct
+    /// links (topology) only when the scene asks for them, for 30 days. The
+    /// person-only path the `senate observe token create` command uses; the
+    /// daemon checks the caller. The bearer comes back once: keep it in the
+    /// Keychain.
+    pub async fn observe_grant(
+        &self,
+        name: String,
+        topology: bool,
+    ) -> Result<ObserveGrant, CoreError> {
+        let request = Request::ObserveAdmin {
+            command: senate_observe::AdminRequest::Create {
+                grant: senate_observe::CreateGrant {
+                    name,
+                    committees: None,
+                    all_committees: true,
+                    scope: senate_observe::Scope::Metadata,
+                    lines: None,
+                    origins: Vec::new(),
+                    topology,
+                    expires_in_days: Some(30),
+                },
+            },
+        };
+        let issued: senate_observe::IssuedGrant = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(ObserveGrant {
+            url: issued.url,
+            token: issued.token,
+            id: issued.grant.id,
+            expires_at: issued.grant.expires_at.to_rfc3339(),
+        })
+    }
+
+    /// Where this machine's Observe is now, as the daemon says over the
+    /// app's own IPC: its installation id and base URL. A scene's client
+    /// asks on every (re)connect and sends its bearer nowhere else.
+    pub async fn observe_endpoint(&self) -> Result<ObserveEndpoint, CoreError> {
+        let request = Request::ObserveAdmin {
+            command: senate_observe::AdminRequest::Identity,
+        };
+        let installation: senate_observe::Installation = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(ObserveEndpoint {
+            id: installation.id,
+            url: installation.url,
+        })
+    }
+
+    /// The observer grants the daemon holds (ids, names, expiry; no secrets).
+    pub async fn observe_grants(&self) -> Result<Vec<ObserveGrantInfo>, CoreError> {
+        let request = Request::ObserveAdmin {
+            command: senate_observe::AdminRequest::List,
+        };
+        let grants: Vec<senate_observe::GrantInfo> = self
+            .on_runtime(move |driver| async move { driver.read(&request).await })
+            .await?;
+        Ok(grants
+            .into_iter()
+            .map(|g| ObserveGrantInfo {
+                id: g.id,
+                name: g.name,
+                expires_at: g.expires_at.to_rfc3339(),
+            })
+            .collect())
+    }
+
+    /// Revoke an observer grant (its bearer stops working at once).
+    pub async fn observe_revoke(&self, id: String) -> Result<(), CoreError> {
+        let request = Request::ObserveAdmin {
+            command: senate_observe::AdminRequest::Revoke { id },
+        };
+        self.on_runtime(
+            move |driver| async move { driver.read::<serde_json::Value>(&request).await },
+        )
+        .await?;
         Ok(())
     }
 
@@ -1726,6 +1796,26 @@ pub struct ObserveGrantInfo {
     pub expires_at: String,
 }
 
+/// One desk request in a batched approval ([`AppCore::desk_approve_batch`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeskBatchItemInput {
+    pub committee: String,
+    pub seq: u64,
+    /// The request's event id, as the person saw it.
+    pub item_id: String,
+    /// This decision's own id ([`AppCore::new_desk_action_id`]).
+    pub id: String,
+}
+
+/// How one item of a batched approval came out: its outcome, or why not.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeskBatchResultView {
+    pub committee: String,
+    pub seq: u64,
+    pub outcome: Option<DeskOutcomeView>,
+    pub error: Option<String>,
+}
+
 /// A Secretary message and the thread to follow for its response.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SecretaryReceipt {
@@ -1736,20 +1826,30 @@ pub struct SecretaryReceipt {
     pub recipients: Vec<String>,
 }
 
-/// Post through the same person-scoped daemon path as the TUI.
-#[uniffi::export]
+/// Post through the same person-scoped daemon path as the TUI. The default
+/// secretary is started first only when it is not running: starting it is
+/// a Speaker-level act, which a paired Mac serves only with
+/// `user_verified` (Face ID / Touch ID on this device just before).
+#[uniffi::export(default(user_verified = false))]
 pub async fn send_secretary_prompt(
     core: Arc<AppCore>,
     body: String,
     thread: Option<u64>,
+    user_verified: bool,
 ) -> Result<SecretaryReceipt, CoreError> {
     if body.trim().is_empty() {
         return Err(CoreError::Invalid {
             message: text::empty_reply(core.locale()),
         });
     }
-    core.on_runtime(move |driver| async move {
-        let secretary: DefaultSecretary = driver.read(&Request::EnsureSecretary).await?;
+    core.on_runtime_as(user_verified, move |driver| async move {
+        // A read: running already, there is nothing to ensure (or verify).
+        let current: DefaultSecretary = driver.read(&Request::DefaultSecretary).await?;
+        let secretary: DefaultSecretary = if current.state == DefaultSecretaryState::Running {
+            current
+        } else {
+            driver.read(&Request::EnsureSecretary).await?
+        };
         let recipient = secretary.senator.as_ref().unwrap_or(&secretary.alias);
         post_overlay_prompt(
             &driver,

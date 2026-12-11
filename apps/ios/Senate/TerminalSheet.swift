@@ -12,7 +12,8 @@ enum TerminalMode: String, Identifiable {
 /// Watch shows the session's own screen at its size and types nothing.
 /// Attach drives it: keys from the keyboard (a hardware one too) and the
 /// key bar, its size following this view's (rotation, a Duo folding or
-/// unfolding); the Mac asks its person to allow an attach first.
+/// unfolding). With the Speaker grant the person confirms an attach here
+/// with Face ID or Touch ID; otherwise the Mac asks its person first.
 struct TerminalSheet: View {
     @Environment(CoreStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -57,7 +58,10 @@ struct TerminalSheet: View {
         }
         .task(id: mode) {
             guard let core = store.core else { return }
-            controller.open(core: core, sessionId: sessionId, mode: mode)
+            // Confirmed here (Face ID / Touch ID), the Mac attaches at once;
+            // otherwise it asks its own person.
+            let verified = mode == .attach ? await store.verifyAttach() : false
+            controller.open(core: core, sessionId: sessionId, mode: mode, userVerified: verified)
         }
         .onDisappear { controller.close() }
     }
@@ -74,7 +78,7 @@ final class TerminalController {
     @ObservationIgnored private var mode: TerminalMode = .watch
     @ObservationIgnored private var size: (rows: UInt16, cols: UInt16) = (24, 80)
 
-    func open(core: any AppCoreProtocol, sessionId: String, mode: TerminalMode) {
+    func open(core: any AppCoreProtocol, sessionId: String, mode: TerminalMode, userVerified: Bool = false) {
         close()
         self.mode = mode
         let (stream, continuation) = AsyncStream<TerminalEvent>.makeStream()
@@ -85,8 +89,13 @@ final class TerminalController {
                 status = String(localized: "Connecting…")
                 self.stream = try core.openWatch(sessionId: sessionId, listener: listener)
             case .attach:
-                status = String(localized: "Allow the attach on the Mac…")
-                self.stream = try core.openAttach(sessionId: sessionId, rows: size.rows, cols: size.cols, listener: listener)
+                status = userVerified
+                    ? String(localized: "Connecting…")
+                    : String(localized: "Allow the attach on the Mac…")
+                self.stream = try core.openAttach(
+                    sessionId: sessionId, rows: size.rows, cols: size.cols,
+                    listener: listener, userVerified: userVerified
+                )
             }
         } catch {
             status = (error as? CoreError).map { "\($0)" } ?? error.localizedDescription

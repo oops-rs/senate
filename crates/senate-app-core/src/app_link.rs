@@ -4,11 +4,15 @@
 //! an `id:` selector names, and which ended session an Observe History link
 //! means). A link only says where to look; nothing here acts.
 
+#[cfg(feature = "desktop")]
 use senate_machine::ipc::Request;
+#[cfg(feature = "desktop")]
 use senate_observe::AdminRequest;
 use senate_observe_protocol::link::{AppLink, Target};
+#[cfg(any(feature = "desktop", test))]
 use serde::Deserialize;
 
+#[cfg(feature = "desktop")]
 use crate::ffi::{AppCore, CoreError};
 
 /// Where a link asks the app to go.
@@ -95,11 +99,15 @@ pub fn parse_app_link(url: String) -> Option<AppLinkRoute> {
     })
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 struct Installation {
     id: String,
 }
 
+/// The Observe lookups behind a link: the person-only `observe_admin`
+/// requests, served on this Mac only.
+#[cfg(feature = "desktop")]
 #[uniffi::export]
 impl AppCore {
     /// This machine's public Senate ID, the one Observe links carry as

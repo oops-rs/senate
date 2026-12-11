@@ -19,7 +19,6 @@ self-built = ["senate-machine/self-built"]
 default = ["desktop"]
 desktop = [
     "dep:senate-observe",
-    "dep:senate-observe-protocol",
     "dep:senate-scene",
 ]
 
@@ -28,7 +27,7 @@ senate-machine = { workspace = true }
 senate-core = { workspace = true }
 senate-markdown = { workspace = true }
 senate-observe = { workspace = true, optional = true }
-senate-observe-protocol = { workspace = true, optional = true }
+senate-observe-protocol = { workspace = true }
 senate-scene = { workspace = true, optional = true }
 uniffi = { workspace = true }
 tokio = { workspace = true }
@@ -48,6 +47,7 @@ cc = "1"
 
 [dev-dependencies]
 axum = { workspace = true }
+futures = { workspace = true }
 # The fake daemon refuses what a signed daemon refuses: a request that did
 # not go through `ipc::request_line` (tests/support/common.rs).
 senate-machine = { workspace = true, features = ["fake-proofs"] }

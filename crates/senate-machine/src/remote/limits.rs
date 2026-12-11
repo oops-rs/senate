@@ -17,9 +17,9 @@ pub(super) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            incoming: Budget::new(16, 4),
+            incoming: Budget::new(16, 12),
             reserve: Arc::new(Semaphore::new(1)),
-            requests: Budget::new(64, 8),
+            requests: Budget::new(64, 16),
         }
     }
 }
@@ -128,10 +128,10 @@ mod tests {
         let limits = Limits::default();
         let first: IpAddr = "2001:db8:1:2::1".parse()?;
         let second: IpAddr = "2001:db8:1:2::2".parse()?;
-        let permits: Vec<_> = (0..4)
+        let permits: Vec<_> = (0..12)
             .filter_map(|_| limits.handshake(first, false))
             .collect();
-        assert_eq!(permits.len(), 4);
+        assert_eq!(permits.len(), 12);
         assert!(limits.handshake(second, false).is_none());
         let reserved = limits
             .handshake(second, true)
@@ -145,15 +145,15 @@ mod tests {
     fn stalled_handshakes_leave_device_budget_available() {
         let limits = Limits::default();
         let source = IpAddr::from([127, 0, 0, 1]);
-        let one_peer: Vec<_> = (0..4)
+        let one_peer: Vec<_> = (0..12)
             .filter_map(|_| limits.handshake(source, false))
             .collect();
-        assert_eq!(one_peer.len(), 4);
+        assert_eq!(one_peer.len(), 12);
         assert!(limits.handshake(source, false).is_none());
         let many_peers: Vec<_> = (2..20)
             .filter_map(|i| limits.handshake(IpAddr::from([127, 0, 0, i]), false))
             .collect();
-        assert_eq!(many_peers.len(), 12);
+        assert_eq!(many_peers.len(), 4);
         assert!(
             limits
                 .handshake(IpAddr::from([127, 0, 1, 1]), false)
@@ -162,6 +162,20 @@ mod tests {
         assert!(limits.device("enrolled".into()).is_some());
         drop(one_peer);
         assert!(limits.handshake(source, false).is_some());
+    }
+
+    /// A phone's app holds a session, the watch, a timeline, the activity
+    /// stream and a terminal or two at once, with room to reconnect.
+    #[test]
+    fn one_device_holds_sixteen_connections_at_once() {
+        let limits = Limits::default();
+        let held: Vec<_> = (0..20)
+            .filter_map(|_| limits.device("phone".into()))
+            .collect();
+        assert_eq!(held.len(), 16);
+        assert!(limits.device("tablet".into()).is_some());
+        drop(held);
+        assert!(limits.device("phone".into()).is_some());
     }
 }
 

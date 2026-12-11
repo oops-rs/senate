@@ -2829,6 +2829,7 @@ dependencies = [
  "axum",
  "cc",
  "chrono",
+ "futures",
  "senate-core",
  "senate-machine",
  "senate-markdown",

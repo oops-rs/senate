@@ -225,7 +225,12 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func launchProfiles() async throws -> [LaunchProfileView] { [] }
     func markRead(committee _: String, thread _: UInt64, seen _: UInt64) async throws {}
     func newDeskActionId() -> String { "id" }
-    func openAttach(sessionId _: String, rows _: UInt16, cols _: UInt16, listener _: TerminalListener) throws -> TerminalStream { fatalError() }
+    func openAttach(sessionId _: String, rows _: UInt16, cols _: UInt16, listener _: TerminalListener, userVerified _: Bool) throws -> TerminalStream { fatalError() }
+    func deskApproveBatch(items _: [DeskBatchItemInput], note _: String?, userVerified _: Bool) async throws -> [DeskBatchResultView] { [] }
+    func stats(from _: String, to _: String, tz _: String) async throws -> StatsReport { fatalError() }
+    func history(committee _: String?, before _: String?, limit _: UInt32) async throws -> HistoryPage { fatalError() }
+    func searchSessions(query _: String, committee _: String?, cursor _: String?, limit _: UInt32) async throws -> SearchPage { fatalError() }
+    func forgetSession(sessionId _: String) async throws {}
     func openWatch(sessionId _: String, listener _: TerminalListener) throws -> TerminalStream { fatalError() }
     func pauseSession(label _: String) async throws {}
     func postConferenceMessage(id _: String, body _: String) async throws -> ConferenceDetailView { fatalError() }

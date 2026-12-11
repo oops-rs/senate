@@ -284,6 +284,9 @@ impl AppCore {
     /// afresh: after the app comes back to the foreground, when the
     /// connection may have died without a word.
     pub fn restart_connection(&self) {
+        if let Link::Remote(remote) = &self.link {
+            remote.reset();
+        }
         if let Ok(driver) = self.started() {
             driver.restart();
         }
@@ -320,20 +323,26 @@ impl AppCore {
     }
 
     /// Attach to a hosted session's terminal on the paired Mac, sized
-    /// `rows` × `cols`. The Mac asks its person to allow it first (it may
-    /// take a minute); someone else attached ends it at once.
+    /// `rows` × `cols`. `user_verified`: the person verified themselves on
+    /// this device just before (Face ID, Touch ID); with the device's
+    /// attach and Speaker grants the Mac takes that for its own
+    /// confirmation and attaches at once. Otherwise (or on an older Mac)
+    /// the Mac asks its person to allow it first, which may take a minute.
+    /// Someone else attached ends it at once.
+    #[uniffi::method(default(user_verified = false))]
     pub fn open_attach(
         &self,
         session_id: String,
         rows: u16,
         cols: u16,
         listener: Arc<dyn TerminalListener>,
+        user_verified: bool,
     ) -> Result<Arc<TerminalStream>, CoreError> {
         let client = self.remote_client()?;
         let (input, mut keys) = mpsc::unbounded_channel::<Vec<u8>>();
         let task = self.handle.spawn(async move {
             let result = async {
-                let stream = client.stream(session_id, true).await?;
+                let stream = client.terminal(session_id, true, user_verified).await?;
                 let (mut screen, mut out) = tokio::io::split(stream);
                 if viewer::attached(&mut screen).await? == viewer::Attached::Busy {
                     anyhow::bail!("someone else is attached to this terminal");

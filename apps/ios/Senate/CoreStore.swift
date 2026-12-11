@@ -300,6 +300,20 @@ final class CoreStore {
         return await perform(key, op)
     }
 
+    /// Confirm a terminal attach on this device (Face ID / Touch ID), so
+    /// the Mac attaches at once as it would for its own person. Needs the
+    /// attach and Speaker grants; without them, or when the person
+    /// declines, the attach goes ahead unconfirmed and the Mac asks there.
+    func verifyAttach() async -> Bool {
+        guard canAttach, canSpeak else { return false }
+        do {
+            try await verifyUser(String(localized: "Attach to this terminal on the Mac"))
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// What to read again now (pull to refresh).
     func refresh() {
         try? core?.refresh()

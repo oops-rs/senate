@@ -26,13 +26,19 @@ What a device may do is its grant, set at pairing:
 | grant | flag | the app may |
 | --- | --- | --- |
 | `app_read` | `--app-read` | show everything (implied by the others) |
-| `app_control` | `--app-control`, `--ios` | reply, take, close, say and ask, pause, resume, stop, restore, start sessions |
-| `app_speaker` | `--app-speaker` | desk decisions, approvals, permission prompts, unsafe mode; each after Face ID or Touch ID on the device |
-| `watch`, `attach` | `--ios`, `--attach` | the terminal sheet; an attach is allowed on the Mac each time |
+| `app_control` | `--app-control`, `--ios` | reply, take, close, say and ask, pause, resume, stop, restore, replace, restart, start sessions; aliases, profile cards, open committees, forget History records |
+| `app_speaker` | `--app-speaker` | desk decisions (one or a batch), approvals, permission prompts, unsafe mode, archiving committees, seat and batch grants and their revocation, review modes, joint mandates, secretaries, committee seats; each after Face ID or Touch ID on the device |
+| `watch`, `attach` | `--ios`, `--attach` | the terminal sheet; with `app_speaker` too, an attach confirmed with Face ID or Touch ID on the device is served at once, otherwise it is allowed on the Mac each time |
 
 Pairing and revoking devices stay on the Mac (`senate setup remote devices`,
-`senate setup remote revoke`). Every write and Speaker act from a device is in
-`~/.senate/remote/audit-app.jsonl`.
+`senate setup remote revoke`), and so do attachments (`session_drop`). Every
+write and Speaker act from a device is in `~/.senate/remote/audit-app.jsonl`,
+and every attach confirmed on the device in `audit-attach.jsonl`.
+
+The app keeps one connection to the Mac for its requests (protocol v6),
+many at once, made again when it is lost; an older Mac gets one connection
+per request. That connection and the app's streams carry a keepalive every
+25 seconds, so a dead network path is noticed within a minute.
 
 ## Building
 

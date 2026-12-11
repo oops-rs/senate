@@ -55,6 +55,15 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
+    /// The scope the audit records for it.
+    pub(crate) fn scope(self) -> &'static str {
+        match self {
+            Self::NoGrant(scope) => scope.as_str(),
+            Self::Unverified => AppScope::Speaker.as_str(),
+            Self::NotRemote => "none",
+        }
+    }
+
     pub(crate) fn outcome(self) -> &'static str {
         match self {
             Self::NotRemote => "not_remote",
@@ -106,6 +115,10 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::Brief { .. }
         | Request::ChatThread { .. }
         | Request::Desk { set: None }
+        | Request::SeatGrants { .. }
+        | Request::Directory { .. }
+        | Request::Memory { .. }
+        | Request::Joint(crate::ipc::JointRequest::List { .. })
         | Request::Thread {
             mark_seen: false, ..
         }
@@ -150,7 +163,15 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
             chair: false,
             secretary: false,
             ..
-        } => Control,
+        }
+        | Request::SetAlias { .. }
+        | Request::RemoveAlias { .. }
+        | Request::SetCard { .. }
+        | Request::SessionForget { .. }
+        | Request::Replace { .. }
+        | Request::OpenCommittee { .. }
+        | Request::RestartHost { .. }
+        | Request::Joint(crate::ipc::JointRequest::Propose { .. }) => Control,
 
         Request::DeskDecide { .. }
         | Request::DeskApproveBatch { .. }
@@ -164,8 +185,24 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::SetChair { .. }
         | Request::Spawn { .. }
         | Request::Desk { set: Some(_) }
-        | Request::Secretaries { .. } => Speaker,
+        | Request::Secretaries { .. }
+        // Speaker-level here (archiving a committee) or acts on who holds
+        // authority: seat and batch grants and their revocation, review
+        // modes, joint mandates, secretaries and seats.
+        | Request::ArchiveCommittee { .. }
+        | Request::SeatGrant { .. }
+        | Request::SeatGrantRevoke { .. }
+        | Request::BatchGrant { .. }
+        | Request::BatchRevoke { .. }
+        | Request::SetReviewMode { .. }
+        | Request::Joint(
+            crate::ipc::JointRequest::Open { .. } | crate::ipc::JointRequest::Dissolve { .. },
+        )
+        | Request::SetSecretarySession { .. }
+        | Request::SetCommitteeSeat { .. } => Speaker,
 
+        // Notably `session_drop` (an upload connection whose reply is a
+        // path on this Mac's disk) and `remote_control` (pairing).
         _ => return None,
     })
 }
@@ -284,22 +321,10 @@ mod tests {
             serde_json::json!({"op": "remote_control", "command": {"op": "pair", "scopes": {"watch": true, "attach": true}, "valid_secs": 60}}),
             serde_json::json!({"op": "watch", "app": true}),
             serde_json::json!({"op": "prune_hosts"}),
-            serde_json::json!({"op": "set_alias", "alias": "x", "senator": "y"}),
             serde_json::json!({"op": "checkpoint", "session": {"session_id": "s"}}),
-            serde_json::json!({
-                "op": "seat_grant",
-                "committee": "senate",
-                "target_seat": "codex-01a2",
-                "grantee": "bob",
-                "expires_at": "2026-12-30T18:00:00Z",
-                "id": "01JZ0000000000000000000000"
-            }),
-            serde_json::json!({
-                "op": "seat_grant_revoke",
-                "committee": "senate",
-                "grant_id": "01JZ0000000000000000000000",
-                "id": "01JZ0000000000000000000001"
-            }),
+            // An upload whose reply is a path on this Mac's disk.
+            serde_json::json!({"op": "session_drop", "session_id": "s", "name": "a.png", "size": 1}),
+            serde_json::json!({"op": "rebind_host", "host": "01JZ0000000000000000000000", "to": "s"}),
         ] {
             let request = serde_json::from_value::<Request>(value).expect("valid request");
             assert_eq!(admit(&request, &all(), true), Err(Refusal::NotRemote));
@@ -315,6 +340,186 @@ mod tests {
                 claude_pid: None,
             })
         );
+        // What the person may do from the device is never a session's.
+        for value in [
+            serde_json::json!({"op": "directory", "session": {"session_id": "agent"}}),
+            serde_json::json!({"op": "memory", "session": {"session_id": "agent"}}),
+            serde_json::json!({"op": "set_card", "session": {"session_id": "agent"}, "target": {"kind": "own"}, "document": "x"}),
+            serde_json::json!({"op": "joint", "do": "propose", "session": {"session_id": "agent"}, "mandate": {"name": "audit", "committees": ["a", "b"]}, "reason": "r"}),
+            serde_json::json!({"op": "joint", "do": "list", "session": {"session_id": "agent"}}),
+        ] {
+            let request = serde_json::from_value::<Request>(value.clone()).expect("a request");
+            assert!(
+                crate::daemon::approval_guard::session_selector(&request).is_some(),
+                "{value}"
+            );
+            assert_eq!(
+                admit(&request, &all(), true),
+                Err(Refusal::NotRemote),
+                "{value}"
+            );
+        }
+    }
+
+    /// What the person does on this Mac they do from the device too, each
+    /// with the grant it needs: reads, routine writes, and the Speaker's
+    /// acts (grants, review modes, joint mandates, seats) only verified.
+    #[test]
+    fn remote_scope_matrix_matches_the_persons_own_reach() {
+        let read = Scopes {
+            app_read: true,
+            ..Scopes::default()
+        };
+        let control = Scopes {
+            app_control: true,
+            ..read
+        };
+        let cases = [
+            (
+                serde_json::json!({"op": "seat_grants", "committee": "senate"}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({"op": "directory", "session": {}}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({"op": "memory", "session": {}}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({"op": "set_alias", "alias": "x", "senator": "y"}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "remove_alias", "primary": "y", "alias": "x"}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "set_card", "session": {}, "target": {"kind": "own"}, "document": "x"}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "session_forget", "session_id": "s"}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "replace", "senator": "main"}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "open_committee", "committee": "senate"}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "restart_host", "senator": "main", "host": "01JZ0000000000000000000000", "force": false}),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({"op": "archive_committee", "committee": "senate", "archived": true}),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({
+                    "op": "seat_grant",
+                    "committee": "senate",
+                    "target_seat": "codex-01a2",
+                    "grantee": "bob",
+                    "expires_at": "2026-12-30T18:00:00Z",
+                    "id": "01JZ0000000000000000000000"
+                }),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({
+                    "op": "seat_grant_revoke",
+                    "committee": "senate",
+                    "grant_id": "01JZ0000000000000000000000",
+                    "id": "01JZ0000000000000000000001"
+                }),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({"op": "set_review_mode"}),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({
+                    "op": "set_committee_seat", "committee": "senate", "senator": "bob",
+                    "action": "join", "id": "01JZ0000000000000000000000"
+                }),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({"op": "joint", "do": "list", "session": {}}),
+                AppScope::Read,
+            ),
+            (
+                serde_json::json!({
+                    "op": "joint", "do": "propose", "session": {},
+                    "mandate": {"name": "audit", "committees": ["a", "b"]}, "reason": "r"
+                }),
+                AppScope::Control,
+            ),
+            (
+                serde_json::json!({
+                    "op": "joint", "do": "open",
+                    "mandate": {"name": "audit", "committees": ["a", "b"]}
+                }),
+                AppScope::Speaker,
+            ),
+            (
+                serde_json::json!({"op": "joint", "do": "dissolve", "name": "audit"}),
+                AppScope::Speaker,
+            ),
+        ];
+        let mut checked = 0;
+        for (value, scope) in cases {
+            let Ok(request) = serde_json::from_value::<Request>(value.clone()) else {
+                panic!("{value} should be a request");
+            };
+            assert_eq!(required_scope(&request), Some(scope), "{value}");
+            // As in `speaker_tier_is_exactly_the_presence_effect`.
+            let effect = request_effect(&request);
+            if effect == RequestEffect::Presence {
+                assert_eq!(scope, AppScope::Speaker, "{value}");
+            } else if scope == AppScope::Speaker {
+                assert!(effect.requires_operator(), "{value}");
+            }
+            match scope {
+                AppScope::Read => {
+                    assert_eq!(admit(&request, &read, false), Ok(scope), "{value}");
+                    assert_eq!(
+                        admit(&request, &Scopes::default(), true),
+                        Err(Refusal::NoGrant(scope)),
+                        "{value}"
+                    );
+                }
+                AppScope::Control => {
+                    assert_eq!(admit(&request, &control, false), Ok(scope), "{value}");
+                    assert_eq!(
+                        admit(&request, &read, true),
+                        Err(Refusal::NoGrant(scope)),
+                        "{value}"
+                    );
+                }
+                AppScope::Speaker => {
+                    assert_eq!(admit(&request, &all(), true), Ok(scope), "{value}");
+                    assert_eq!(
+                        admit(&request, &all(), false),
+                        Err(Refusal::Unverified),
+                        "{value}"
+                    );
+                    assert_eq!(
+                        admit(&request, &control, true),
+                        Err(Refusal::NoGrant(scope)),
+                        "{value}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 19);
     }
 
     /// Whatever the signed app on this Mac must have the person confirm

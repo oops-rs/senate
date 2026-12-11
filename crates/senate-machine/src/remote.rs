@@ -3,7 +3,9 @@
 //!
 //! Version 4 is pairing, the session list and the terminal streams; version
 //! 5 adds the Senate app's own requests and streams ([`app`]), for a paired
-//! phone or tablet. A version 4 call is still sent and served as one.
+//! phone or tablet; version 6 adds the app's multiplexed request session
+//! and the keepalive of its long streams ([`session`]). A call is sent at
+//! its own version, so an older machine still serves the calls it has.
 mod app;
 mod audit;
 pub mod authority;
@@ -12,6 +14,7 @@ mod bonjour;
 #[doc(hidden)]
 pub mod fake;
 mod limits;
+mod session;
 mod terminal;
 mod tls;
 pub mod viewer;
@@ -35,11 +38,16 @@ use tokio::sync::{oneshot, watch};
 use crate::paths::Paths;
 use senate_core::Name;
 
-const VERSION: u8 = 5;
+const VERSION: u8 = SESSION;
 /// The enrollment protocol and the calls from before the app's: unchanged
 /// since version 4, which both sides still speak for them.
 const PAIRING: u8 = 4;
+/// The app's requests and streams.
+const APP: u8 = 5;
+/// The app's multiplexed session, and keepalive lines on its streams.
+const SESSION: u8 = 6;
 use authority::MAX_VALID_SECS;
+pub use session::{AppSession, KEEPALIVE, SILENCE_LIMIT};
 const HANDSHAKE: Duration = Duration::from_secs(6);
 const ATTACH_HANDSHAKE: Duration = Duration::from_secs(70);
 const OFFER_TTL: Duration = Duration::from_secs(authority::OFFER_SECONDS);
@@ -107,6 +115,12 @@ enum Call {
     },
     Attach {
         session: String,
+        /// The device verified its user just before (Face ID / Touch
+        /// ID). With the device's `attach` and `app_speaker` grants it
+        /// stands for the hosting Mac's own confirmation. Sent only when
+        /// true: an older machine refuses the field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_verified: bool,
     },
     /// One of the app's requests ([`app`] admits it), `app_call`.
     #[serde(rename = "app_call")]
@@ -131,6 +145,9 @@ enum Call {
         #[serde(default)]
         after: BTreeMap<senate_core::CommitteeId, senate_core::Seq>,
     },
+    /// One long connection for many of the app's requests, each with its
+    /// own id ([`session`]).
+    AppSession {},
 }
 
 impl Envelope {
@@ -150,9 +167,44 @@ impl Call {
             Self::App { .. }
             | Self::AppWatch {}
             | Self::TimelineWatch { .. }
-            | Self::ActivityWatch { .. } => VERSION,
+            | Self::ActivityWatch { .. } => APP,
+            Self::AppSession {} => SESSION,
         }
     }
+}
+
+/// The machine closed the connection without answering the call: an
+/// older machine that does not know it (or the device's budget or grant
+/// ran out). A client may fall back to what that machine does know.
+#[derive(Debug, thiserror::Error)]
+#[error("the remote machine closed the connection without an answer")]
+pub struct Closed;
+
+fn closed_early(error: &anyhow::Error) -> bool {
+    error.is::<Closed>()
+        || error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                )
+            })
+}
+
+/// A refusal's message, made safe to show.
+fn refused(message: &str) -> Refused {
+    Refused(
+        message
+            .chars()
+            .filter(|ch| !authority::unsafe_display(*ch))
+            .take(256)
+            .collect(),
+    )
 }
 
 /// One of the app's streams, opened with [`Client::app_stream`]. Its lines
@@ -930,6 +982,9 @@ async fn read_message<T: DeserializeOwned, S: AsyncRead + Unpin>(
         .take(u64::try_from(limit)? + 1)
         .read_until(b'\n', &mut bytes)
         .await?;
+    if n == 0 {
+        return Err(Closed.into());
+    }
     ensure!(
         n <= limit && bytes.last() == Some(&b'\n'),
         "invalid remote message framing"
@@ -1051,6 +1106,9 @@ pub struct Client {
     at: SocketAddr,
     host: String,
     config: Arc<rustls::ClientConfig>,
+    /// Until when this machine is taken for one from before protocol v6
+    /// (it closed a v6 call unanswered): shared by the client's clones.
+    legacy: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 /// An app stream's connection, after the machine accepted it.
@@ -1066,6 +1124,7 @@ impl Client {
             at: machine.at,
             host: machine.host,
             config,
+            legacy: Arc::default(),
         })
     }
 
@@ -1080,6 +1139,7 @@ impl Client {
             at: credentials.at,
             host: credentials.host.clone(),
             config,
+            legacy: Arc::default(),
         })
     }
 
@@ -1091,12 +1151,40 @@ impl Client {
     /// The same machine at another address (found again on the network):
     /// its pinned key still decides whether it is the one.
     pub fn with_endpoint(&self, at: SocketAddr) -> Self {
-        Self { at, ..self.clone() }
+        Self {
+            at,
+            legacy: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether this machine is taken for one from before protocol v6 now.
+    fn legacy(&self) -> bool {
+        locked(&self.legacy).is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    /// Take this machine for one from before protocol v6 for a while; it
+    /// is asked again after (it may have been upgraded, or the refusal was
+    /// the device's budget).
+    fn mark_legacy(&self) {
+        *locked(&self.legacy) = Some(tokio::time::Instant::now() + session::LEGACY_RETRY);
     }
 
     async fn call(
         &self,
         call: Call,
+        pairing: bool,
+        timeout: Duration,
+    ) -> anyhow::Result<(RemoteStream, Reply)> {
+        let version = call.version();
+        self.call_at(call, version, pairing, timeout).await
+    }
+
+    /// `call` in an envelope of `version` (at least the call's own).
+    async fn call_at(
+        &self,
+        call: Call,
+        version: u8,
         pairing: bool,
         timeout: Duration,
     ) -> anyhow::Result<(RemoteStream, Reply)> {
@@ -1120,20 +1208,22 @@ impl Client {
             send(
                 &mut stream,
                 &Envelope {
-                    version: call.version(),
+                    version: version.max(call.version()),
                     call,
                 },
             )
             .await?;
-            match read_message(&mut stream, MAX_REPLY).await? {
-                Reply::Refused { message } => {
-                    let display: String = message
-                        .chars()
-                        .filter(|ch| !authority::unsafe_display(*ch))
-                        .take(256)
-                        .collect();
-                    Err(Refused(display).into())
-                }
+            let reply = read_message(&mut stream, MAX_REPLY)
+                .await
+                .map_err(|error| {
+                    if closed_early(&error) {
+                        Closed.into()
+                    } else {
+                        error
+                    }
+                })?;
+            match reply {
+                Reply::Refused { message } => Err(refused(&message).into()),
                 reply => Ok((stream, reply)),
             }
         })
@@ -1184,8 +1274,40 @@ impl Client {
     }
 
     pub async fn stream(&self, session: String, attach: bool) -> anyhow::Result<RemoteStream> {
+        self.terminal(session, attach, false).await
+    }
+
+    /// [`Self::stream`]; an attach `user_verified` on this device (Face ID
+    /// / Touch ID) needs no confirmation on the hosting Mac when the
+    /// device holds the `attach` and `app_speaker` grants. A machine from
+    /// before that asks its own person, as it always did.
+    pub async fn terminal(
+        &self,
+        session: String,
+        attach: bool,
+        user_verified: bool,
+    ) -> anyhow::Result<RemoteStream> {
+        if attach && user_verified {
+            let call = Call::Attach {
+                session: session.clone(),
+                user_verified: true,
+            };
+            match self.call(call, false, ATTACH_HANDSHAKE).await {
+                Ok((stream, Reply::Stream)) => return Ok(stream),
+                Ok(_) => bail!("unexpected remote reply"),
+                // An older machine refuses the field: ask as before.
+                Err(error) if error.is::<Closed>() => {}
+                Err(error) => return Err(error),
+            }
+        }
         let (call, timeout) = if attach {
-            (Call::Attach { session }, ATTACH_HANDSHAKE)
+            (
+                Call::Attach {
+                    session,
+                    user_verified: false,
+                },
+                ATTACH_HANDSHAKE,
+            )
         } else {
             (
                 Call::Watch {
@@ -1228,6 +1350,41 @@ impl Client {
             AppStream::Activity { committees, after } => Call::ActivityWatch { committees, after },
         };
         let (stream, reply) = self.call(call, false, HANDSHAKE).await?;
+        ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
+        Ok(stream)
+    }
+
+    /// [`Self::app_stream`] with the keepalive of protocol v6 when the
+    /// machine speaks it: a blank line every [`KEEPALIVE`] while the stream
+    /// is quiet, so a reader can call it dead after [`SILENCE_LIMIT`] of
+    /// silence. The flag says whether it does.
+    pub async fn app_stream_kept_alive(
+        &self,
+        stream: AppStream,
+    ) -> anyhow::Result<(RemoteStream, bool)> {
+        if !self.legacy() {
+            let call = match stream.clone() {
+                AppStream::Watch => Call::AppWatch {},
+                AppStream::Timeline { session_id, after } => {
+                    Call::TimelineWatch { session_id, after }
+                }
+                AppStream::Activity { committees, after } => {
+                    Call::ActivityWatch { committees, after }
+                }
+            };
+            match self.call_at(call, SESSION, false, HANDSHAKE).await {
+                Ok((opened, Reply::Stream)) => return Ok((opened, true)),
+                Ok(_) => bail!("unexpected remote reply"),
+                Err(error) if error.is::<Closed>() => self.mark_legacy(),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((self.app_stream(stream).await?, false))
+    }
+
+    /// Open the app's multiplexed session ([`session`]).
+    async fn open_session(&self) -> anyhow::Result<RemoteStream> {
+        let (stream, reply) = self.call(Call::AppSession {}, false, HANDSHAKE).await?;
         ensure!(matches!(reply, Reply::Stream), "unexpected remote reply");
         Ok(stream)
     }
@@ -1320,6 +1477,7 @@ impl Client {
                 at: machine.at,
                 host: machine.host.clone(),
                 config: tls::client(&dir, &machine)?,
+                legacy: Arc::default(),
             };
             let own = machine.identity.cert.clone();
             let device = client
@@ -1455,10 +1613,14 @@ impl Service {
             };
             let request = read_message::<Envelope, _>(&mut wire, limit).await?;
             ensure!(request.supported(), "unknown remote protocol version");
-            Ok::<_, anyhow::Error>((pairing, wire, id, request.call))
+            Ok::<_, anyhow::Error>((pairing, wire, id, request))
         })
         .await
         .context("remote handshake timed out")??;
+        let Envelope {
+            version,
+            call: request,
+        } = request;
         if pairing {
             let Call::Enroll { secret, name } = request else {
                 bail!("enrollment connection only")
@@ -1506,7 +1668,7 @@ impl Service {
         tokio::select! {
             biased;
             _ = self.revoked(&device, changes) => {},
-            result = self.action(wire, front, &device, peer, request) => {
+            result = self.action(wire, front, &device, peer, (version, request)) => {
                 self.audit.record(&device, "disconnect", Some(peer), None);
                 return result;
             },
@@ -1521,12 +1683,14 @@ impl Service {
         front: &Arc<crate::daemon::Front>,
         device: &Device,
         peer: SocketAddr,
-        request: Call,
+        (version, request): (u8, Call),
     ) -> anyhow::Result<()> {
         async fn reply(wire: &mut (impl AsyncWrite + Unpin), value: Reply) -> anyhow::Result<()> {
             tokio::time::timeout(HANDSHAKE, send(wire, &value)).await?
         }
 
+        // A v6 client reads the blank keepalive lines of a long stream.
+        let keepalive = version >= SESSION;
         let stream = match request {
             Call::List { attention: watch } => {
                 self.audit.record(device, "list", Some(peer), None);
@@ -1538,8 +1702,17 @@ impl Service {
             Call::Watch {
                 session,
                 report_views,
-            } => (device.scopes.watch, false, session, report_views),
-            Call::Attach { session } => (device.scopes.attach, true, session, false),
+            } => (device.scopes.watch, false, session, report_views, false),
+            Call::Attach {
+                session,
+                user_verified,
+            } => (
+                device.scopes.attach,
+                true,
+                session,
+                false,
+                verified_on_device(&device.scopes, user_verified),
+            ),
             Call::Enroll { .. } => bail!("enrollment endpoint required"),
             Call::App {
                 request,
@@ -1561,16 +1734,11 @@ impl Service {
                         Reply::App { reply: answer }
                     }
                     Err(refusal) => {
-                        let scope = match refusal {
-                            app::Refusal::NoGrant(scope) => scope.as_str(),
-                            app::Refusal::Unverified => app::AppScope::Speaker.as_str(),
-                            app::Refusal::NotRemote => "none",
-                        };
                         self.audit.app_call(
                             device,
                             peer,
                             &kind,
-                            scope,
+                            refusal.scope(),
                             user_verified,
                             refusal.outcome(),
                         );
@@ -1583,19 +1751,24 @@ impl Service {
             }
             Call::AppWatch {} => {
                 return self
-                    .app_stream(wire, front, device, peer, AppStream::Watch)
+                    .app_stream(wire, front, device, peer, (AppStream::Watch, keepalive))
                     .await;
             }
             Call::TimelineWatch { session_id, after } => {
                 let stream = AppStream::Timeline { session_id, after };
-                return self.app_stream(wire, front, device, peer, stream).await;
+                return self
+                    .app_stream(wire, front, device, peer, (stream, keepalive))
+                    .await;
             }
             Call::ActivityWatch { committees, after } => {
                 let stream = AppStream::Activity { committees, after };
-                return self.app_stream(wire, front, device, peer, stream).await;
+                return self
+                    .app_stream(wire, front, device, peer, (stream, keepalive))
+                    .await;
             }
+            Call::AppSession {} => return self.app_session(wire, front, device, peer).await,
         };
-        let (allowed, attach, session, report_views) = stream;
+        let (allowed, attach, session, report_views, device_verified) = stream;
         let action = if attach { "attach" } else { "watch" };
         if !allowed {
             self.audit.record(
@@ -1619,7 +1792,7 @@ impl Service {
         let timeout = if attach { ATTACH_HANDSHAKE } else { HANDSHAKE };
         let host = match tokio::time::timeout(
             timeout,
-            front.remote_terminal(&session, attach, &device.name),
+            front.remote_terminal(&session, attach, &device.name, device_verified),
         )
         .await
         {
@@ -1642,8 +1815,14 @@ impl Service {
                 return reply(&mut wire, Reply::Refused { message }).await;
             }
         };
+        // Writable access confirmed on the device itself, every one kept.
+        let granted = if device_verified {
+            "attach_device_verified"
+        } else {
+            action
+        };
         self.audit
-            .record(device, action, Some(peer), Some(&session));
+            .record(device, granted, Some(peer), Some(&session));
         reply(&mut wire, Reply::Stream).await?;
         terminal::relay(wire, host, attach, report_views).await
     }
@@ -1655,7 +1834,7 @@ impl Service {
         front: &Arc<crate::daemon::Front>,
         device: &Device,
         peer: SocketAddr,
-        stream: AppStream,
+        (stream, keepalive): (AppStream, bool),
     ) -> anyhow::Result<()> {
         let kind = match stream {
             AppStream::Watch => "app_watch",
@@ -1675,11 +1854,92 @@ impl Service {
             .app_call(device, peer, kind, read.as_str(), false, "ok");
         tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
         let (reader, writer) = tokio::io::split(wire);
-        front
-            .remote_app_stream(stream, BufReader::new(reader), writer)
-            .await;
+        if !keepalive {
+            front
+                .remote_app_stream(stream, BufReader::new(reader), writer)
+                .await;
+            return Ok(());
+        }
+        // The daemon writes its lines into a pipe; the relay passes them
+        // on whole, with a blank line between them while it is quiet.
+        let (lines, relayed) = tokio::io::duplex(64 * 1024);
+        let relay = session::relay(relayed, writer, KEEPALIVE);
+        tokio::pin!(relay);
+        tokio::select! {
+            () = front.remote_app_stream(stream, BufReader::new(reader), lines) => {
+                // What the daemon wrote last (a refusal) still goes out.
+                let _ = relay.await;
+            }
+            _ = &mut relay => {}
+        }
         Ok(())
     }
+
+    /// The app's multiplexed session: many requests on one connection,
+    /// each admitted and audited as a single `app_call` is.
+    async fn app_session(
+        &self,
+        mut wire: Pipe<tokio_rustls::server::TlsStream<TcpStream>>,
+        front: &Arc<crate::daemon::Front>,
+        device: &Device,
+        peer: SocketAddr,
+    ) -> anyhow::Result<()> {
+        let scopes = &device.scopes;
+        if !(scopes.app_read || scopes.app_control || scopes.app_speaker) {
+            self.audit
+                .app_call(device, peer, "app_session", "none", false, "no_grant");
+            let message = "device has no app grant".to_owned();
+            return tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Refused { message }))
+                .await?;
+        }
+        self.audit.record(device, "app_session", Some(peer), None);
+        tokio::time::timeout(HANDSHAKE, send(&mut wire, &Reply::Stream)).await??;
+        let (reader, writer) = tokio::io::split(wire);
+        session::serve(
+            reader,
+            writer,
+            (KEEPALIVE, SILENCE_LIMIT),
+            |request, user_verified| async move {
+                let kind = app::kind(&request);
+                match app::admit(&request, scopes, user_verified) {
+                    Ok(scope) => {
+                        let answer = front.remote_app_call(*request).await;
+                        let outcome = if answer.ok { "ok" } else { "failed" };
+                        self.audit.app_call(
+                            device,
+                            peer,
+                            &kind,
+                            scope.as_str(),
+                            user_verified,
+                            outcome,
+                        );
+                        Ok(answer)
+                    }
+                    Err(refusal) => {
+                        self.audit.app_call(
+                            device,
+                            peer,
+                            &kind,
+                            refusal.scope(),
+                            user_verified,
+                            refusal.outcome(),
+                        );
+                        Err(refusal.message())
+                    }
+                }
+            },
+        )
+        .await;
+        Ok(())
+    }
+}
+
+/// Whether an attach is confirmed on the device itself: it verified its
+/// user (Face ID / Touch ID) and holds the grants that make that word
+/// count, writable terminal access and the Speaker's. Without them the
+/// hosting Mac asks its own person, as before.
+fn verified_on_device(scopes: &Scopes, user_verified: bool) -> bool {
+    user_verified && scopes.attach && scopes.app_speaker
 }
 
 #[cfg(test)]
@@ -1782,7 +2042,8 @@ mod tests {
         assert!(parse(r#"{"version":4,"call":{"op":"list"}}"#)?.supported());
         assert!(parse(r#"{"version":5,"call":{"op":"list"}}"#)?.supported());
         assert!(!parse(r#"{"version":3,"call":{"op":"list"}}"#)?.supported());
-        assert!(!parse(r#"{"version":6,"call":{"op":"list"}}"#)?.supported());
+        assert!(parse(r#"{"version":6,"call":{"op":"list"}}"#)?.supported());
+        assert!(!parse(r#"{"version":7,"call":{"op":"list"}}"#)?.supported());
         let app = parse(r#"{"version":5,"call":{"op":"app_call","request":{"op":"status"}}}"#)?;
         assert!(app.supported());
         assert!(matches!(
@@ -1802,7 +2063,96 @@ mod tests {
         assert_eq!(Call::List { attention: false }.version(), 4);
         assert_eq!(Call::AppWatch {}.version(), 5);
         assert!(parse(r#"{"version":5,"call":{"op":"app_watch","extra":1}}"#).is_err());
+        // The session is version 6's, and so is a stream's keepalive.
+        assert_eq!(Call::AppSession {}.version(), 6);
+        assert!(!parse(r#"{"version":5,"call":{"op":"app_session"}}"#)?.supported());
+        assert!(parse(r#"{"version":6,"call":{"op":"app_session"}}"#)?.supported());
+        assert!(parse(r#"{"version":6,"call":{"op":"app_watch"}}"#)?.supported());
         Ok(())
+    }
+
+    #[test]
+    fn an_attach_says_it_was_verified_only_when_it_was() -> anyhow::Result<()> {
+        // Unverified, it is the version 4 call an older machine knows.
+        let plain = serde_json::to_value(Call::Attach {
+            session: "s".into(),
+            user_verified: false,
+        })?;
+        assert_eq!(plain, serde_json::json!({"op": "attach", "session": "s"}));
+        let verified = serde_json::to_value(Call::Attach {
+            session: "s".into(),
+            user_verified: true,
+        })?;
+        assert_eq!(verified["user_verified"], true);
+        let parsed: Envelope = serde_json::from_str(
+            r#"{"version":4,"call":{"op":"attach","session":"s","user_verified":true}}"#,
+        )?;
+        assert!(parsed.supported());
+        assert!(matches!(
+            parsed.call,
+            Call::Attach {
+                user_verified: true,
+                ..
+            }
+        ));
+        let old: Envelope =
+            serde_json::from_str(r#"{"version":4,"call":{"op":"attach","session":"s"}}"#)?;
+        assert!(matches!(
+            old.call,
+            Call::Attach {
+                user_verified: false,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_attach_is_confirmed_on_the_device_only_with_attach_and_speaker_grants() {
+        let both = Scopes {
+            attach: true,
+            app_speaker: true,
+            ..Default::default()
+        };
+        assert!(verified_on_device(&both, true));
+        // Not verified: the hosting Mac asks, as before.
+        assert!(!verified_on_device(&both, false));
+        // Verified, but the word does not count without the Speaker grant.
+        let attach_only = Scopes {
+            attach: true,
+            ..Default::default()
+        };
+        assert!(!verified_on_device(&attach_only, true));
+        // Nor without the attach grant (which refuses the attach anyway).
+        let speaker_only = Scopes {
+            app_speaker: true,
+            ..Default::default()
+        };
+        assert!(!verified_on_device(&speaker_only, true));
+    }
+
+    #[test]
+    fn remote_closed_calls_are_told_apart_from_other_failures() {
+        assert!(closed_early(&Closed.into()));
+        assert!(closed_early(&anyhow::Error::from(std::io::Error::from(
+            std::io::ErrorKind::UnexpectedEof
+        ))));
+        assert!(!closed_early(&Refused("no".into()).into()));
+        assert!(!closed_early(&anyhow::Error::from(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        ))));
+    }
+
+    #[tokio::test]
+    async fn remote_read_message_says_closed_at_the_end_of_the_stream() {
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        let mut pipe = Pipe::new(client);
+        let error = read_message::<Reply, _>(&mut pipe, MAX_REPLY)
+            .await
+            .err()
+            .expect("closed");
+        assert!(error.is::<Closed>());
     }
 
     #[test]

@@ -111,6 +111,9 @@ impl Audit {
     ) {
         let sink = if matches!(action, "pair" | "revoke") {
             &self.critical
+        } else if action == "attach_device_verified" {
+            // Writable access the device confirmed itself: every one kept.
+            &self.attach
         } else if !self.allow_routine(&device.id, action) {
             return;
         } else if action == "attach" {
@@ -276,6 +279,7 @@ mod tests {
         for _ in 0..128 {
             audit.record(&device, "attach", None, None);
         }
+        audit.record(&device, "attach_device_verified", None, None);
         audit.record(&device, "revoke", None, None);
         let peer = "127.0.0.1:4000".parse()?;
         for _ in 0..3 {
@@ -285,7 +289,9 @@ mod tests {
         audit.app_call(&device, peer, "desk_decide", "speaker", false, "unverified");
         assert_eq!(app_records.try_iter().count(), 4);
         assert_eq!(routine_records.try_iter().count(), 2);
-        assert_eq!(attach_records.try_iter().count(), 1);
+        let attached: Vec<_> = attach_records.try_iter().collect();
+        assert_eq!(attached.len(), 2);
+        assert_eq!(attached[1]["action"], "attach_device_verified");
         let important = critical_records.try_recv()?;
         assert_eq!(important["action"], "revoke");
         Ok(())
