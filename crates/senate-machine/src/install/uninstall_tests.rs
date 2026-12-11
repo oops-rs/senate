@@ -156,7 +156,7 @@ fn uninstall_removes_only_senates_entries_and_is_idempotent() {
         "{text}"
     );
     assert!(
-        text.contains("claude mcp remove --scope user senate"),
+        text.contains("nonexistent-claude") && text.contains("mcp remove --scope user senate"),
         "{text}"
     );
     assert!(
