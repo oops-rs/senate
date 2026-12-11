@@ -496,22 +496,53 @@ impl Task {
     }
 }
 
+fn committee_origin_attribution(e: &Event, locale: Locale) -> Option<(String, Option<String>)> {
+    if e.from != Address::Committee {
+        return None;
+    }
+    if let Some(by) = e
+        .meta
+        .get(senate_core::meta::ANSWERED_BY)
+        .and_then(serde_json::Value::as_str)
+    {
+        let author = by
+            .parse::<senate_core::Locator>()
+            .map_or_else(|_| format!("[{by}]"), |l| l.in_text());
+        return Some((author, None));
+    }
+    let origin = senate_core::Origin::of(e)?;
+    let via = origin.locator.committee().map(|committee| match locale {
+        Locale::Zh => format!("来自 {committee} #{}", origin.thread.0),
+        Locale::En => format!("from {committee} #{}", origin.thread.0),
+    });
+    Some((origin.locator.in_text(), via))
+}
+
 fn thread_event(e: &Event, me: Option<&Address>, locale: Locale) -> ThreadEvent {
     let carried = e.carried();
+    let committee_origin = if carried.is_none() {
+        committee_origin_attribution(e, locale)
+    } else {
+        None
+    };
     let execution_auth = carried
         .as_ref()
         .and_then(|c| c.execution_auth.as_ref())
         .cloned()
         .or_else(|| senate_core::ExecutionAuthPayload::of(e));
+    let (by, via) = if let Some(c) = carried {
+        (c.author.clone(), Some(c.line(locale)))
+    } else if let Some((author, via)) = committee_origin {
+        (author, via)
+    } else {
+        (e.byline(locale).unwrap_or_else(|| e.from.in_text()), None)
+    };
     ThreadEvent {
         seq: e.seq.0,
         kind: e.kind.as_str().to_string(),
         kind_label: text::kind(locale, &e.kind),
-        by: carried.as_ref().map_or_else(
-            || e.byline(locale).unwrap_or_else(|| e.from.in_text()),
-            |c| c.author.clone(),
-        ),
-        via: carried.map(|c| c.line(locale)),
+        by,
+        via,
         to: e.to.iter().map(Address::in_text).collect(),
         body: e.body.clone(),
         at: e.ts.into(),
@@ -546,6 +577,24 @@ mod tests {
             mirror: None,
             meta: Default::default(),
         }
+    }
+
+    #[test]
+    fn cross_committee_note_attributes_origin_senator_instead_of_committee() {
+        let mut note = event(1, Kind::Note, Address::Committee, "Stage 2 done");
+        note.meta.insert(
+            senate_core::meta::ORIGIN.into(),
+            serde_json::json!({
+                "locator": "/senate/dark-conclave::etch::senator::agy-1234",
+                "thread": 68
+            }),
+        );
+        let projected = thread_event(&note, None, Locale::En);
+        assert_eq!(
+            projected.by,
+            "[/senate/dark-conclave::etch::senator::agy-1234]"
+        );
+        assert_eq!(projected.via.as_deref(), Some("from etch #68"));
     }
 
     #[test]
