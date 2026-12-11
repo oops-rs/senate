@@ -61,12 +61,13 @@ struct PilledRow: Equatable {
 /// motion.
 struct ThreadFocusLayer: View {
     @Bindable var store: CoreStore
+    var inToolbar: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
             if let focus = store.focusedThread {
-                ThreadFocusOverlay(store: store, focus: focus)
+                ThreadFocusOverlay(store: store, focus: focus, inToolbar: inToolbar)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985)))
             }
         }
@@ -80,6 +81,7 @@ struct ThreadFocusLayer: View {
 struct ThreadFocusOverlay: View {
     @Bindable var store: CoreStore
     let focus: FocusedThread
+    var inToolbar: Bool = false
     @State private var confirmClose = false
     @Environment(\.paneFocused) private var paneFocused
 
@@ -115,6 +117,11 @@ struct ThreadFocusOverlay: View {
         }
         // Read again when something new is said in it.
         .onChange(of: reloadKey) { Task { await store.loadFocusedThread() } }
+        .toolbar {
+            if inToolbar {
+                ThreadFocusToolbar(store: store, focus: focus, onArchive: { confirmClose = true })
+            }
+        }
         .sheet(isPresented: $confirmClose) {
             if let row = store.row(focus.key) {
                 CloseThreadSheet(store: store, row: row, view: store.focusedThreadView)
@@ -136,12 +143,14 @@ struct ThreadFocusOverlay: View {
     private var focusedColumn: some View {
         let headerShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return VStack(spacing: Theme.Space.s) {
-            ThreadFocusHeader(store: store, focus: focus, onArchive: { confirmClose = true })
-                .background(.regularMaterial, in: headerShape)
-                .overlay { headerShape.strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5).allowsHitTesting(false) }
-                .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
-                .frame(maxWidth: Theme.composerWidth)
-                .padding(.horizontal, Theme.Space.s)
+            if !inToolbar {
+                ThreadFocusHeader(store: store, focus: focus, onArchive: { confirmClose = true })
+                    .background(.regularMaterial, in: headerShape)
+                    .overlay { headerShape.strokeBorder(Theme.outline.opacity(0.6), lineWidth: 0.5).allowsHitTesting(false) }
+                    .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+                    .frame(maxWidth: Theme.composerWidth)
+                    .padding(.horizontal, Theme.Space.s)
+            }
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             MessageComposer(
@@ -196,6 +205,91 @@ struct ThreadFocusOverlay: View {
                 store.input.setDraft(draft, for: key)
             }
         )
+    }
+}
+
+/// The focused thread's header placed in the main window's toolbar when
+/// the focus overlay belongs to the primary pane.
+private struct ThreadFocusToolbar: ToolbarContent {
+    let store: CoreStore
+    let focus: FocusedThread
+    let onArchive: () -> Void
+
+    var body: some ToolbarContent {
+        let row = store.row(focus.key)
+        let view = store.focusedThreadView
+        let listed = store.threads.threads(focus.committee).first { $0.root == focus.seq }
+        let summary = store.threads.summary(committee: focus.committee, root: focus.seq)
+            ?? view.map(ThreadSummary.init)
+        let title = row?.title ?? listed?.title ?? "#\(focus.seq)"
+        let state = row?.state ?? listed?.state ?? view?.state ?? "active"
+        let stateLabel = row?.stateLabel.nilIfEmpty ?? view?.stateLabel
+            ?? listed.map { ThreadStateMark.label($0.state, waiting: $0.waitsOn != nil) }
+        let awaiting = view?.awaitingAcceptance ?? (row?.awaitingAcceptance == true)
+        let needsYou = row?.forPerson == true || row?.escalated == true
+        let busy = store.isBusy(focus.key)
+
+        ToolbarItem(placement: .navigation) {
+            HStack(alignment: .center, spacing: Theme.Space.s) {
+                Image(systemName: "bubble.left.and.text.bubble.right")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.primary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 0) {
+                    MentionText(title)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    HStack(spacing: 4) {
+                        Button {
+                            store.place = .committee(focus.committee)
+                        } label: {
+                            Text(verbatim: focus.committee).foregroundStyle(Theme.committee)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("committees.open", focus.committee))
+                        Text(verbatim: "· #\(focus.seq)")
+                        if let replies = summary?.replies, replies > 0 {
+                            Text(verbatim: "· " + L("thread_focus.replies", Int64(replies)))
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Theme.onSurfaceVariant)
+                    .lineLimit(1)
+                }
+                if let stateLabel, !stateLabel.isEmpty {
+                    Chip(text: stateLabel, tone: needsYou ? .attention : state == "archived" ? .neutral : .accent)
+                        .fixedSize()
+                }
+                if awaiting {
+                    Chip(text: L("thread.pending_acceptance"), tone: .attention).fixedSize()
+                }
+            }
+            .padding(.horizontal, Theme.Space.xs)
+        }
+        .sharedBackgroundVisibility(.hidden)
+        ToolbarSpacer(.flexible)
+        ToolbarItemGroup(placement: .primaryAction) {
+            if busy { ProgressView().controlSize(.small) }
+            Button(action: onArchive) {
+                Label(L("thread_focus.archive"), systemImage: "archivebox")
+            }
+            .help(L("thread_focus.archive"))
+            .disabled(busy || !store.state.online || state == "archived" || row == nil)
+            Button {
+                store.expandThreadFocus()
+            } label: {
+                Label(L("thread_focus.open_full"), systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            .help(L("thread_focus.open_full"))
+            Button {
+                store.closeThreadFocus()
+            } label: {
+                Label(L("thread_focus.close"), systemImage: "xmark")
+            }
+            .help(L("thread_focus.close"))
+            .accessibilityIdentifier("thread-focus-close")
+        }
     }
 }
 

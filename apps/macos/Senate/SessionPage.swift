@@ -237,7 +237,7 @@ private struct SessionPageContent: View {
             }
         }
         .toolbar {
-            if pane == nil {
+            if pane == nil && store.focusedThread == nil {
                 SessionToolbar(
                     store: store,
                     session: session,

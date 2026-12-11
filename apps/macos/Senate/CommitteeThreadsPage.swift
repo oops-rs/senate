@@ -37,16 +37,18 @@ struct CommitteeThreadsPage: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(verbatim: L("threads.title")).font(.headline)
-                    Text(verbatim: committee).font(.caption).foregroundStyle(Theme.onSurfaceVariant)
+            if store.focusedThread == nil {
+                ToolbarItem(placement: .navigation) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(verbatim: L("threads.title")).font(.headline)
+                        Text(verbatim: committee).font(.caption).foregroundStyle(Theme.onSurfaceVariant)
+                    }
+                    .padding(.horizontal, Theme.Space.xs)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
                 }
-                .padding(.horizontal, Theme.Space.xs)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
+                .sharedBackgroundVisibility(.hidden)
             }
-            .sharedBackgroundVisibility(.hidden)
         }
     }
 }

@@ -265,45 +265,47 @@ struct CommitteePage: View {
         .navigationTitle(title)
         .navigationSubtitle(subtitle ?? "")
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                TitleBlock(title: title, subtitle: subtitle)
-            }
-            .sharedBackgroundVisibility(.hidden)
-            ToolbarSpacer(.flexible)
-            if let committeeName {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { spawn = SpawnTarget(committee: committeeName) } label: {
-                        Label(L("sidebar.new_session_menu"), systemImage: "plus")
-                    }
-                    .help(L("sidebar.new_session", committeeName))
-                    .disabled(!store.state.online)
-                    .accessibilityIdentifier("committee-spawn")
+            if store.focusedThread == nil {
+                ToolbarItem(placement: .navigation) {
+                    TitleBlock(title: title, subtitle: subtitle)
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
+                .sharedBackgroundVisibility(.hidden)
+                ToolbarSpacer(.flexible)
+                if let committeeName {
+                    ToolbarItem(placement: .primaryAction) {
                         Button { spawn = SpawnTarget(committee: committeeName) } label: {
-                            Label(L("sidebar.new_session_menu"), systemImage: "plus.circle")
+                            Label(L("sidebar.new_session_menu"), systemImage: "plus")
                         }
+                        .help(L("sidebar.new_session", committeeName))
                         .disabled(!store.state.online)
-                        Button { store.place = .threads(committeeName) } label: {
-                            Label(L("sidebar.threads_all"), systemImage: "text.bubble")
-                        }
-                        Divider()
-                        Toggle(isOn: $store.showInactive) {
-                            Label(L("roster.show_inactive"), systemImage: "eye")
-                        }
-                        if let chair = roster?.chairId {
-                            Divider()
-                            Button { Mentions.copyText("[senator::\(chair)]") } label: {
-                                Label(L("mention.copy", "[senator::\(chair)]"), systemImage: "doc.on.doc")
-                            }
-                        }
-                    } label: {
-                        Label(L("committees.menu"), systemImage: "ellipsis")
+                        .accessibilityIdentifier("committee-spawn")
                     }
-                    .menuIndicator(.hidden)
-                    .help(L("committees.menu"))
-                    .accessibilityIdentifier("committee-menu")
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            Button { spawn = SpawnTarget(committee: committeeName) } label: {
+                                Label(L("sidebar.new_session_menu"), systemImage: "plus.circle")
+                            }
+                            .disabled(!store.state.online)
+                            Button { store.place = .threads(committeeName) } label: {
+                                Label(L("sidebar.threads_all"), systemImage: "text.bubble")
+                            }
+                            Divider()
+                            Toggle(isOn: $store.showInactive) {
+                                Label(L("roster.show_inactive"), systemImage: "eye")
+                            }
+                            if let chair = roster?.chairId {
+                                Divider()
+                                Button { Mentions.copyText("[senator::\(chair)]") } label: {
+                                    Label(L("mention.copy", "[senator::\(chair)]"), systemImage: "doc.on.doc")
+                                }
+                            }
+                        } label: {
+                            Label(L("committees.menu"), systemImage: "ellipsis")
+                        }
+                        .menuIndicator(.hidden)
+                        .help(L("committees.menu"))
+                        .accessibilityIdentifier("committee-menu")
+                    }
                 }
             }
         }

@@ -210,7 +210,7 @@ struct SplitDetail<Main: View>: View {
             main
                 .blur(radius: store.focusedThread != nil ? 14 : 0)
                 .animation(.easeOut(duration: 0.2), value: store.focusedThread != nil)
-                .overlay { ThreadFocusLayer(store: store) }
+                .overlay { ThreadFocusLayer(store: store, inToolbar: true) }
                 .environment(\.paneFocused, split == nil || !store.splitFocused)
                 .background {
                     PaneClickReader { if store.split != nil { store.splitFocused = false } }
@@ -219,7 +219,7 @@ struct SplitDetail<Main: View>: View {
                 SplitPaneView(pane: split)
                     .blur(radius: split.store.focusedThread != nil ? 14 : 0)
                     .animation(.easeOut(duration: 0.2), value: split.store.focusedThread != nil)
-                    .overlay { ThreadFocusLayer(store: split.store) }
+                    .overlay { ThreadFocusLayer(store: split.store, inToolbar: false) }
                     .environment(\.paneFocused, store.splitFocused)
                     .background { PaneClickReader { store.splitFocused = true } }
                     .id(ObjectIdentifier(split))
