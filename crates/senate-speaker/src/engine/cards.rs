@@ -198,7 +198,8 @@ impl Engine {
     }
 
     /// After a restart: every card whose thread moved on since its last
-    /// landed update gets one, and the pinned cards one refresh.
+    /// landed update gets one, and the pinned cards and the presence card
+    /// one refresh.
     pub(super) async fn rearm_cards(&mut self, committee: &CommitteeId) {
         let Some(state) = self.committees.get(committee) else {
             return;
@@ -228,6 +229,7 @@ impl Engine {
             self.schedule_pinned(committee);
         }
         self.schedule_announcements(committee);
+        self.rearm_presence_card(committee);
     }
 
     // ----- the pinned cards ----------------------------------------------------

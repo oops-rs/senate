@@ -141,7 +141,8 @@ impl Engine {
             | SpeakerMsg::DigestDue { committee, .. }
             | SpeakerMsg::AgreementDue { committee, .. }
             | SpeakerMsg::CardDue { committee, .. }
-            | SpeakerMsg::AnnouncementDue { committee, .. } => Some(committee.clone()),
+            | SpeakerMsg::AnnouncementDue { committee, .. }
+            | SpeakerMsg::PresenceCardDue { committee, .. } => Some(committee.clone()),
             SpeakerMsg::Thought(thought) => thought.0.committee().cloned(),
             SpeakerMsg::Run(report) => Some(report.0.committee().clone()),
             SpeakerMsg::Unbound(_) | SpeakerMsg::Direct(_) => None,

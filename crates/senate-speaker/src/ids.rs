@@ -49,12 +49,53 @@ pub(crate) fn derived_event_id(parts: &[&str]) -> EventId {
 /// that of an event descended from a simulated message (`senate chat send`)
 /// is kept off the platform with the rest of that conversation.
 pub fn operation_id(epoch: &str, committee: &CommitteeId, seq: Seq, target: &str) -> String {
-    let full = format!("{OPERATION_PREFIX}{epoch}:{committee}:{seq}:{target}");
+    capped(format!(
+        "{OPERATION_PREFIX}{epoch}:{committee}:{seq}:{target}"
+    ))
+}
+
+/// `full` as a gateway takes it: itself within the cap, else `senate:` plus
+/// 48 hex digits of its SHA-256.
+fn capped(full: String) -> String {
     if full.len() <= OPERATION_ID_MAX {
         return full;
     }
     let digest = hex::encode(Sha256::digest(full.as_bytes()));
     format!("{OPERATION_PREFIX}{}", &digest[..OPERATION_HASH_HEX])
+}
+
+/// The key for a mirror group's presence card
+/// ([`engine::presence_card`](crate::engine)): no log event anchors it, so
+/// it is named by what the card is.
+///
+/// - The post of generation `g`:
+///   `senate:presence-card:<committee>:<group>:g<g>`. A post repeated
+///   after a crash reuses it, so the gateway answers with the card it
+///   already made.
+/// - Update `r` of that card carrying content `hash`: the same with
+///   `:r<r>:<hash>`. A retry reuses it; the revision keeps content the card
+///   showed before (online, away, online again) from replaying an old key.
+///
+/// Held to the same 64-byte cap as [`operation_id`].
+pub(crate) fn presence_card_operation_id(
+    committee: &CommitteeId,
+    group: &str,
+    generation: u64,
+    update: Option<(u64, &str)>,
+) -> String {
+    let mut full = format!("{OPERATION_PREFIX}presence-card:{committee}:{group}:g{generation}");
+    if let Some((revision, hash)) = update {
+        full.push_str(&format!(":r{revision}:{hash}"));
+    }
+    capped(full)
+}
+
+/// What a card shows, as the presence card's registry entry and its update
+/// keys name it: 16 hex digits of the SHA-256 of its JSON.
+pub(crate) fn card_hash(card: &senate_core::Card) -> String {
+    // Cannot fail: a card is plain strings and enums.
+    let bytes = serde_json::to_vec(card).unwrap_or_default();
+    hex::encode(Sha256::digest(&bytes))[..16].to_owned()
 }
 
 /// The key for an update that can repeat at the same `seq`: a card
@@ -106,6 +147,32 @@ mod tests {
             "the same content at a later seq is another update"
         );
         assert!(key("a").len() <= OPERATION_ID_MAX);
+    }
+
+    #[test]
+    fn a_presence_card_key_names_its_generation_and_each_update() {
+        let committee: CommitteeId = "refund-v2".parse().expect("id");
+        let post = |generation| presence_card_operation_id(&committee, "agents", generation, None);
+        assert_eq!(post(0), "senate:presence-card:refund-v2:agents:g0");
+        assert_ne!(post(0), post(1), "a fresh card is another post");
+        let update = |revision, hash| {
+            presence_card_operation_id(&committee, "agents", 0, Some((revision, hash)))
+        };
+        assert_eq!(
+            update(1, "aa"),
+            "senate:presence-card:refund-v2:agents:g0:r1:aa"
+        );
+        assert_ne!(
+            update(1, "aa"),
+            update(3, "aa"),
+            "content the card showed before is a new update"
+        );
+        // A real group id overruns the cap: hashed, and still one per card.
+        let long = "oc_0123456789abcdef0123456789abcdef";
+        let key = |generation| presence_card_operation_id(&committee, long, generation, None);
+        assert!(key(0).len() <= OPERATION_ID_MAX);
+        assert_eq!(key(0), key(0));
+        assert_ne!(key(0), key(1));
     }
 
     #[test]

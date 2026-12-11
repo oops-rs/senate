@@ -204,19 +204,20 @@ enum Check {
 impl Engine {
     // ----- offers ---------------------------------------------------------------
 
-    /// Whether bindings can be kept: the hub has a registry. Asked once.
-    async fn direct_store(&mut self) -> bool {
-        if let Some(known) = self.direct_store {
+    /// Whether the hub has a registry, where bindings (and the presence
+    /// card's ref) are kept. Asked once.
+    pub(super) async fn has_registry(&mut self) -> bool {
+        if let Some(known) = self.registry {
             return known;
         }
         let known = match self.hub.registry(REGISTRY_PREFIX).await {
             Ok(_) => true,
             Err(error) => {
-                debug!(%error, "no registry for direct approvals; none are offered");
+                debug!(%error, "the hub keeps no registry; no direct approvals are offered");
                 false
             }
         };
-        self.direct_store = Some(known);
+        self.registry = Some(known);
         known
     }
 
@@ -261,7 +262,7 @@ impl Engine {
         text: &str,
         operation_id: &str,
     ) -> Result<(), Stall> {
-        if !self.direct_store().await {
+        if !self.has_registry().await {
             return Ok(());
         }
         let Some(message_ref) = self.post_direct(&binding.user, text, operation_id).await else {
@@ -772,7 +773,7 @@ impl Engine {
     /// `accepted` binding, acknowledge every `committed` one that was not,
     /// and forget the ones long over.
     pub(crate) async fn reconcile_direct(&mut self) {
-        if !self.direct_store().await {
+        if !self.has_registry().await {
             return;
         }
         self.sync_roster().await;

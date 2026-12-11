@@ -1100,6 +1100,132 @@ fn duty_suffix(l: Locale, line: &mut String, duty: Option<&str>) {
     }
 }
 
+/// Seats one group of the presence card lists before `(N more)`: seats
+/// that left long ago stay absent forever and must not crowd the card.
+const PRESENCE_CARD_SEATS: usize = 12;
+/// Changes in the presence card's last line.
+const PRESENCE_CARD_CHANGES: usize = 3;
+
+/// The mirror group's presence card: every agent with a presence on the
+/// committee under online, disconnected or absent (one the Speaker took
+/// over or whose work is with another agent is absent, and says so), each
+/// group's latest change first, then the latest changes of all with when
+/// (`time` writes it; nothing on the card is relative to now, so the same
+/// presence renders the same card).
+///
+/// ```text
+/// **在线 · 2**
+/// - [senator::aider]
+/// - [senator::claude] · 职责：退款开发
+///
+/// **失联 · 0**
+///
+/// **缺席 · 1**
+/// - [senator::copilot] · 已暂停
+///
+/// 最近变化：[senator::copilot] 已暂停（恢复后回答） · 05-03 14:32
+/// ```
+pub(crate) fn presence_card(
+    l: Locale,
+    names: SeatNames<'_>,
+    committee: &CommitteeId,
+    agents: &[AgentPresence],
+    time: impl Fn(chrono::DateTime<chrono::Utc>) -> String,
+) -> Card {
+    let mut latest: Vec<&AgentPresence> = agents.iter().collect();
+    latest.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.agent.cmp(&b.agent)));
+    let shown = |agent: &SenatorName| names.local(committee, &Address::senator(agent));
+    let word = |p: &AgentPresence| {
+        let word = presence_word(l, p.state, p.paused, p.hosted, p.new_owner.as_ref());
+        names.display_bylines(&word, committee)
+    };
+    let mut markdown = String::new();
+    for (group, title) in [
+        l.pick("在线", "Online"),
+        l.pick("失联", "Disconnected"),
+        l.pick("缺席", "Absent"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seats: Vec<&&AgentPresence> = latest
+            .iter()
+            .filter(|p| presence_group(p.state) == group)
+            .collect();
+        let _ = writeln!(markdown, "**{title} · {}**", seats.len());
+        for p in seats.iter().take(PRESENCE_CARD_SEATS) {
+            let mut line = shown(&p.agent);
+            // What the group's name does not say already.
+            let note = match p.state {
+                PresenceState::Online if senate_core::manual_pull(p.state, p.hosted) => {
+                    Some(l.pick("手动拉取", "manual pull").to_owned())
+                }
+                PresenceState::Absent if p.paused => Some(l.pick("已暂停", "paused").to_owned()),
+                PresenceState::TakenOver | PresenceState::Reassigned => Some(word(p)),
+                _ => None,
+            };
+            if let Some(note) = note {
+                let _ = write!(line, " · {note}");
+            }
+            duty_suffix(l, &mut line, p.duty.as_deref());
+            let _ = writeln!(markdown, "- {line}");
+        }
+        if seats.len() > PRESENCE_CARD_SEATS {
+            let _ = writeln!(markdown, "{}", more(l, seats.len() - PRESENCE_CARD_SEATS));
+        }
+        markdown.push('\n');
+    }
+    let changes: Vec<String> = latest
+        .iter()
+        .take(PRESENCE_CARD_CHANGES)
+        .map(|p| format!("{} {} · {}", shown(&p.agent), word(p), time(p.since)))
+        .collect();
+    if !changes.is_empty() {
+        let _ = write!(
+            markdown,
+            "{}{}",
+            l.pick("最近变化：", "Latest changes: "),
+            changes.join(l.pick("；", "; "))
+        );
+    }
+    Card {
+        title: match l {
+            Locale::Zh => format!("席位在场状态 · {committee}"),
+            Locale::En => format!("Seats · {committee}"),
+        },
+        state: StatusState::Active,
+        markdown: markdown.trim_end().to_owned(),
+        steps: Vec::new(),
+        links: Vec::new(),
+    }
+}
+
+/// Which group of the presence card a state is listed under: online,
+/// disconnected, or absent for every other way of being away.
+fn presence_group(state: PresenceState) -> usize {
+    match state {
+        PresenceState::Online => 0,
+        PresenceState::Disconnected => 1,
+        PresenceState::Absent | PresenceState::TakenOver | PresenceState::Reassigned => 2,
+    }
+}
+
+/// Where the surface has no cards: the mirror group's one line for the
+/// presence transitions of a moment, oldest first. One is its own line
+/// ([`presence_line`]); several are
+/// `席位在场变化：[senator::claude] 失联；[senator::copilot] 在线` /
+/// `Presence changes: [senator::claude] disconnected; [senator::copilot] online`.
+pub(crate) fn presence_summary(l: Locale, lines: &[String]) -> String {
+    match lines {
+        [line] => line.clone(),
+        lines => format!(
+            "{}{}",
+            l.pick("席位在场变化：", "Presence changes: "),
+            lines.join(l.pick("；", "; "))
+        ),
+    }
+}
+
 /// The Agent group's line for a checkpoint:
 /// `[senator::claude] 检查点 · senate/x@a41f9c2（已推送）· seq 40` /
 /// `[senator::claude] checkpoint · senate/x@a41f9c2 (pushed) · seq 40`.
@@ -4142,6 +4268,134 @@ mod tests {
                 assert_senate_vocabulary(&text);
             }
         }
+    }
+
+    fn seat_at(agent: &str, state: PresenceState, minute: i64) -> AgentPresence {
+        AgentPresence {
+            agent: path(agent),
+            state,
+            since: chrono::DateTime::from_timestamp(1_800_000_000 + minute * 60, 0)
+                .expect("a time"),
+            since_seq: Seq(1),
+            seq: None,
+            last_seen: None,
+            cursor: None,
+            lag: None,
+            new_owner: None,
+            duty: None,
+            paused: false,
+            hosted: None,
+        }
+    }
+
+    /// The presence card: the three groups with their counts, each group's
+    /// latest change first, what a group's name does not say of a seat,
+    /// duties, and the latest changes of all with when.
+    #[test]
+    fn the_presence_card_groups_the_seats_and_ends_with_the_latest_changes() {
+        let mut agents = vec![
+            seat_at("claude", PresenceState::Online, 1),
+            seat_at("aider", PresenceState::Online, 2),
+            seat_at("copilot", PresenceState::Absent, 3),
+            seat_at("codex", PresenceState::TakenOver, 4),
+            seat_at("cline", PresenceState::Reassigned, 5),
+        ];
+        agents[0].duty = Some("退款开发".into());
+        agents[1].hosted = Some(false);
+        agents[2].paused = true;
+        agents[4].new_owner = Some(path("aider"));
+        let time = |ts: chrono::DateTime<Utc>| ts.format("%H:%M").to_string();
+        let zh = presence_card(Locale::Zh, no_names(), &committee(), &agents, time);
+        assert_eq!(zh.title, "席位在场状态 · refund-v2");
+        assert_eq!(zh.state, StatusState::Active);
+        assert_eq!(
+            zh.markdown,
+            "**在线 · 2**\n\
+             - [senator::aider] · 手动拉取\n\
+             - [senator::claude] · 职责：退款开发\n\
+             \n\
+             **失联 · 0**\n\
+             \n\
+             **缺席 · 3**\n\
+             - [senator::cline] · 已交给 [senator::aider]\n\
+             - [senator::codex] · 由 Speaker 接管\n\
+             - [senator::copilot] · 已暂停\n\
+             \n\
+             最近变化：[senator::cline] 已交给 [senator::aider] · 08:05；\
+             [senator::codex] 由 Speaker 接管 · 08:04；\
+             [senator::copilot] 已暂停（恢复后回答） · 08:03"
+        );
+        let en = presence_card(Locale::En, no_names(), &committee(), &agents, time);
+        assert_eq!(en.title, "Seats · refund-v2");
+        assert_eq!(
+            en.markdown,
+            "**Online · 2**\n\
+             - [senator::aider] · manual pull\n\
+             - [senator::claude] · duty: 退款开发\n\
+             \n\
+             **Disconnected · 0**\n\
+             \n\
+             **Absent · 3**\n\
+             - [senator::cline] · handed to [senator::aider]\n\
+             - [senator::codex] · taken over by the Speaker\n\
+             - [senator::copilot] · paused\n\
+             \n\
+             Latest changes: [senator::cline] handed to [senator::aider] · 08:05; \
+             [senator::codex] taken over by the Speaker · 08:04; \
+             [senator::copilot] paused (answers when resumed) · 08:03"
+        );
+        for card in [&zh, &en] {
+            assert_senate_vocabulary(&card.title);
+            assert_senate_vocabulary(&card.markdown);
+        }
+        // The same presence is the same card, whatever order it came in.
+        agents.reverse();
+        assert_eq!(
+            presence_card(Locale::Zh, no_names(), &committee(), &agents, time),
+            zh
+        );
+    }
+
+    /// Seats that left long ago stay absent: a group lists its latest and
+    /// counts the rest.
+    #[test]
+    fn a_long_group_of_the_presence_card_is_cut() {
+        let agents: Vec<AgentPresence> = (0..15)
+            .map(|n| seat_at(&format!("codex-{n:02}"), PresenceState::Absent, n))
+            .collect();
+        let time = |_| String::new();
+        let zh = presence_card(Locale::Zh, no_names(), &committee(), &agents, time).markdown;
+        assert!(
+            zh.contains("**缺席 · 15**\n- [senator::codex-14]\n"),
+            "{zh}"
+        );
+        assert!(
+            zh.contains("- [senator::codex-03]\n（还有 3 条）\n"),
+            "{zh}"
+        );
+        assert!(!zh.contains("- [senator::codex-02]"), "{zh}");
+        let en = presence_card(Locale::En, no_names(), &committee(), &agents, time).markdown;
+        assert!(en.contains("- [senator::codex-03]\n(3 more)\n"), "{en}");
+    }
+
+    /// Without cards: one transition is its own line, several are one.
+    #[test]
+    fn several_presence_transitions_are_one_line() {
+        let one = ["[senator::claude] 失联".to_owned()];
+        assert_eq!(presence_summary(Locale::Zh, &one), "[senator::claude] 失联");
+        let zh = [one[0].clone(), "[senator::copilot] 在线".to_owned()];
+        assert_eq!(
+            presence_summary(Locale::Zh, &zh),
+            "席位在场变化：[senator::claude] 失联；[senator::copilot] 在线"
+        );
+        let en = [
+            "[senator::claude] disconnected".to_owned(),
+            "[senator::copilot] online".to_owned(),
+        ];
+        assert_eq!(
+            presence_summary(Locale::En, &en),
+            "Presence changes: [senator::claude] disconnected; [senator::copilot] online"
+        );
     }
 
     /// An online agent nothing can wake reads `online (manual pull)` in

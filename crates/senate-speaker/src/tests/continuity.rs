@@ -142,9 +142,17 @@ async fn alice_away() -> Arc<MemoryHub> {
 }
 
 // ----- presence lines ---------------------------------------------------------
+//
+// These two asserted one line per transition (`失联`, `缺席`, …) before the
+// presence card: an agent going online, disconnected or absent now moves
+// the card (`presence_card`), or, on this surface without cards, is said in
+// one line a debounce later. Only the alerts are still lines at once.
 
-#[tokio::test]
-async fn presence_transitions_are_lines_in_the_agent_group() {
+/// The card debounce (2 s by default), and a little more.
+const DEBOUNCE: Duration = Duration::from_millis(2_100);
+
+#[tokio::test(start_paused = true)]
+async fn presence_alerts_are_lines_in_the_agent_group_and_the_rest_one_line_later() {
     let rig = Rig::start(agents_hub().await).await;
     for (state, n) in [
         (PresenceState::Disconnected, 0),
@@ -160,16 +168,21 @@ async fn presence_transitions_are_lines_in_the_agent_group() {
     .expect("payload");
     reassigned.new_owner = Some(agent_path("pm"));
     rig.append(presence_event(refund(), &reassigned)).await;
+    rig.append(presence("pm", PresenceState::Disconnected, 5))
+        .await;
     rig.settle().await;
+    // alice dropping out is not said once the takeover is: no stale line
+    // follows the alert.
+    let alerts = vec![
+        "[senator::claude] 由 Speaker 接管",
+        "[senator::claude] 在线",
+        "[senator::copilot] 的工作已交给 [senator::aider]",
+    ];
+    assert_eq!(rig.surface.texts(), alerts);
+    super::announcement::pass(&rig, DEBOUNCE).await;
     assert_eq!(
-        rig.surface.texts(),
-        vec![
-            "[senator::claude] 失联",
-            "[senator::claude] 缺席（租约过期）",
-            "[senator::claude] 由 Speaker 接管",
-            "[senator::claude] 在线",
-            "[senator::copilot] 的工作已交给 [senator::aider]",
-        ]
+        rig.surface.texts()[alerts.len()..].to_vec(),
+        vec!["[senator::aider] 失联"]
     );
     for text in rig.surface.texts() {
         assert_senate_vocabulary(&text);
@@ -187,11 +200,13 @@ async fn presence_transitions_are_lines_in_the_agent_group() {
         .await
         .expect("rewind");
     let again = Rig::start_with(hub, surface.clone(), ScriptedBrain::new()).await;
-    assert_eq!(surface.texts().len(), 5);
+    super::announcement::pass(&again, DEBOUNCE).await;
+    assert_eq!(surface.texts().len(), 4);
+    assert_eq!(surface.conflicts(), 0);
     again.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn at_answers_only_just_absent_taken_over_and_back_online_are_posted() {
     let rig = Rig::start(agents_hub().await).await;
     rig.append(mention("pm", "/output answers", "m_h1")).await;
@@ -206,6 +221,11 @@ async fn at_answers_only_just_absent_taken_over_and_back_online_are_posted() {
     ] {
         rig.append(presence("alice", state, n)).await;
     }
+    for (state, n) in [(PresenceState::Disconnected, 5), (PresenceState::Absent, 6)] {
+        rig.append(presence("bob", state, n)).await;
+    }
+    rig.append(presence("pm", PresenceState::Disconnected, 7))
+        .await;
     rig.append(checkpoint_by(
         "alice",
         "进度",
@@ -213,13 +233,13 @@ async fn at_answers_only_just_absent_taken_over_and_back_online_are_posted() {
         CheckpointTrigger::Handoff,
     ))
     .await;
-    rig.settle().await;
+    super::announcement::pass(&rig, DEBOUNCE).await;
     assert_eq!(
         rig.surface.texts()[before..].to_vec(),
         vec![
-            "[senator::claude] 缺席（租约过期）",
             "[senator::claude] 由 Speaker 接管",
             "[senator::claude] 在线",
+            "[senator::copilot] 缺席（租约过期）",
         ]
     );
 }

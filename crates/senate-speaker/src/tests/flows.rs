@@ -229,7 +229,7 @@ async fn a_relay_to_a_manual_pull_agent_tells_the_asker() {
         rig.settle().await;
         let relay = last_relay(&rig);
         assert_eq!(relay.kind, Kind::Question);
-        // The ack is the last post (the presence line came first).
+        // The ack is the last post.
         let posts = rig.surface.posts();
         let ack = match locale {
             Locale::Zh => format!("已转给 [senator::claude]（seq {}）", relay.seq),

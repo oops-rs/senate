@@ -68,8 +68,11 @@
 //!
 //! # Continuity
 //!
-//! `presence` and hand-off `checkpoint` events are lines in the mirror
-//! group; `/status` and the pinned "today" card show each agent's presence.
+//! `presence` transitions move the mirror group's one presence card
+//! (`engine::presence_card`), the alerts among them (a takeover, a
+//! reassignment, an agent back) being lines there too, as are hand-off
+//! `checkpoint` events; `/status` and the pinned "today" card show each
+//! agent's presence.
 //! A directed question to an agent that is `absent` (or already
 //! `taken_over`) is answered at once from *that agent's own* latest
 //! checkpoint, shown as the Speaker speaking for it with the takeover word,
@@ -186,6 +189,7 @@ pub(crate) use direct::REGISTRY_PREFIX as DIRECT_REGISTRY_PREFIX;
 mod gone;
 mod memory;
 mod offline;
+mod presence_card;
 mod reply_progress;
 mod route;
 mod takeover;
@@ -399,6 +403,8 @@ struct CommitteeState {
     pinned: Pinned,
     /// Each people group's announcement, by group id.
     announcements: HashMap<String, announcement::Announced>,
+    /// The mirror group's presence card, by group id ([`presence_card`]).
+    presence_boards: HashMap<String, presence_card::PresenceBoard>,
     /// People invited into the Agent group this run (because one of their
     /// agents showed up).
     invited: HashSet<Name>,
@@ -1203,9 +1209,10 @@ pub(crate) struct Engine {
     /// The configuration errors the Speaker was last told of (`None`: none
     /// outstanding).
     told_problems: Option<String>,
-    /// Whether the hub keeps direct-approval bindings (`None`: not asked
-    /// yet). Without it, no approval is offered privately.
-    direct_store: Option<bool>,
+    /// Whether the hub keeps a registry (`None`: not asked yet). Without
+    /// it, no approval is offered privately, and a presence card's ref is
+    /// kept for this run only.
+    registry: Option<bool>,
 }
 
 impl Engine {
@@ -1278,7 +1285,7 @@ impl Engine {
             children: Vec::new(),
             aliases: Default::default(),
             told_problems: None,
-            direct_store: None,
+            registry: None,
         }
     }
 
