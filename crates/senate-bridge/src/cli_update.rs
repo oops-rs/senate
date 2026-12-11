@@ -2,15 +2,16 @@
 //! this `senate` is. The work is [`crate::update`]'s; this is the command:
 //! its flags, what it prints, and the one question it asks.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::Args;
 use senate_core::Locale;
 use serde::Serialize;
 
-use crate::update::{self, Plan, Source, Target, Want};
+use crate::update::{self, DownloadProgress, Plan, Progress, Source, Target, Want};
 
 #[derive(Args)]
 pub(super) struct Update {
@@ -154,9 +155,15 @@ pub(super) fn run(args: Update, locale: Locale) -> anyhow::Result<()> {
     if let Some(dir) = exe.parent() {
         update::remove_aside(dir, target);
     }
-    let installed = rt.block_on(update::install(&plan, target, locale, &mut |line| {
-        eprintln!("senate update: {line}");
-    }))?;
+    let mut reporter = DownloadReporter::new(!args.json && std::io::stderr().is_terminal());
+    let result = rt.block_on(update::install_with_progress(
+        &plan,
+        target,
+        locale,
+        &mut |event| reporter.handle(event),
+    ));
+    reporter.finish_line();
+    let installed = result?;
     if args.json {
         return report("installed", installed);
     }
@@ -297,6 +304,143 @@ fn render_dry_run(plan: &Plan, locale: Locale) -> String {
     out
 }
 
+/// Renders live download progress on a TTY `stderr` (throttled single-line
+/// bar with percentage, bytes, and speed), and falls back to plain status
+/// lines when `stderr` is redirected or `--json` is requested.
+struct DownloadReporter {
+    interactive: bool,
+    started_at: Option<Instant>,
+    last_draw: Option<Instant>,
+    line_open: bool,
+}
+
+impl DownloadReporter {
+    const REDRAW_INTERVAL: Duration = Duration::from_millis(80);
+
+    fn new(interactive: bool) -> Self {
+        Self {
+            interactive,
+            started_at: None,
+            last_draw: None,
+            line_open: false,
+        }
+    }
+
+    fn handle(&mut self, event: Progress) {
+        match event {
+            Progress::Message(line) => {
+                self.finish_line();
+                eprintln!("senate update: {line}");
+            }
+            Progress::Download(progress) => {
+                if !self.interactive {
+                    return;
+                }
+                let now = Instant::now();
+                let started = *self.started_at.get_or_insert(now);
+                if let Some(last) = self.last_draw
+                    && now.saturating_duration_since(last) < Self::REDRAW_INTERVAL
+                {
+                    return;
+                }
+                self.last_draw = Some(now);
+                let line = format_progress(progress, now.saturating_duration_since(started));
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r\x1b[2Ksenate update: {line}");
+                let _ = err.flush();
+                self.line_open = true;
+            }
+            Progress::DownloadFinished(progress) => {
+                if !self.interactive {
+                    return;
+                }
+                let elapsed = self
+                    .started_at
+                    .map(|s| s.elapsed())
+                    .unwrap_or(Duration::ZERO);
+                let line = format_progress(progress, elapsed);
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(err, "\r\x1b[2Ksenate update: {line}");
+                let _ = err.flush();
+                self.line_open = false;
+                self.started_at = None;
+                self.last_draw = None;
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if self.line_open {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err);
+            let _ = err.flush();
+            self.line_open = false;
+        }
+    }
+}
+
+fn format_progress(progress: DownloadProgress, elapsed: Duration) -> String {
+    let speed = format_speed(progress.downloaded, elapsed);
+    match progress.total {
+        Some(total) if total > 0 => {
+            let ratio = (progress.downloaded as f64 / total as f64).clamp(0.0, 1.0);
+            let percent = (ratio * 100.0).round() as u8;
+            let bar = progress_bar(ratio, 24);
+            let done = format_bytes(progress.downloaded);
+            let all = format_bytes(total);
+            if speed.is_empty() {
+                format!("[{bar}] {percent:3}%  {done} / {all}")
+            } else {
+                format!("[{bar}] {percent:3}%  {done} / {all}  {speed}")
+            }
+        }
+        _ => {
+            let done = format_bytes(progress.downloaded);
+            if speed.is_empty() {
+                done
+            } else {
+                format!("{done}  {speed}")
+            }
+        }
+    }
+}
+
+fn progress_bar(ratio: f64, width: usize) -> String {
+    let filled = ((ratio * width as f64).round() as usize).min(width);
+    let mut bar = String::with_capacity(width * 3);
+    for _ in 0..filled {
+        bar.push('█');
+    }
+    for _ in filled..width {
+        bar.push('░');
+    }
+    bar
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_speed(downloaded: u64, elapsed: Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    if downloaded == 0 || secs < 0.05 {
+        return String::new();
+    }
+    format!("{}/s", format_bytes((downloaded as f64 / secs) as u64))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -356,5 +500,39 @@ mod tests {
         assert_eq!(json["tag"], "v0.18.0");
         assert_eq!(json["update_available"], true);
         assert!(json.get("installed").is_none());
+    }
+
+    #[test]
+    fn format_progress_renders_bar_percent_sizes_and_speed() {
+        let half = format_progress(
+            DownloadProgress {
+                downloaded: 10 * 1024 * 1024,
+                total: Some(20 * 1024 * 1024),
+            },
+            Duration::from_secs(2),
+        );
+        assert!(half.contains(" 50%"), "{half}");
+        assert!(half.contains("10.0 MB / 20.0 MB"), "{half}");
+        assert!(half.contains("5.0 MB/s"), "{half}");
+        assert!(half.contains('█') && half.contains('░'), "{half}");
+
+        let done = format_progress(
+            DownloadProgress {
+                downloaded: 20 * 1024 * 1024,
+                total: Some(20 * 1024 * 1024),
+            },
+            Duration::from_secs(2),
+        );
+        assert!(done.contains("100%"), "{done}");
+        assert!(!done.contains('░'), "{done}");
+
+        let unknown = format_progress(
+            DownloadProgress {
+                downloaded: 512 * 1024,
+                total: None,
+            },
+            Duration::from_secs(1),
+        );
+        assert_eq!(unknown, "512.0 KB  512.0 KB/s");
     }
 }

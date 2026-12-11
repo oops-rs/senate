@@ -626,6 +626,21 @@ pub fn remove_aside_beside_self() {
     }
 }
 
+/// Byte-level progress while downloading the release archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
+/// Status and byte-progress updates emitted by [`install_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Message(String),
+    Download(DownloadProgress),
+    DownloadFinished(DownloadProgress),
+}
+
 /// Download, check and install the plan's release. Progress goes to
 /// `progress`. Returns the paths written.
 pub async fn install(
@@ -634,43 +649,54 @@ pub async fn install(
     locale: Locale,
     progress: &mut dyn FnMut(String),
 ) -> anyhow::Result<Vec<PathBuf>> {
+    install_with_progress(plan, target, locale, &mut |event| {
+        if let Progress::Message(line) = event {
+            progress(line);
+        }
+    })
+    .await
+}
+
+/// Download, check and install the plan's release, streaming byte-level
+/// download progress to `progress`. Returns the paths written.
+pub async fn install_with_progress(
+    plan: &Plan,
+    target: Target,
+    locale: Locale,
+    progress: &mut dyn FnMut(Progress),
+) -> anyhow::Result<Vec<PathBuf>> {
     let name = plan.archive_name();
     let client = client(true)?;
-    let fetch = |url: String| {
-        let client = client.clone();
-        async move {
-            let bytes = client
-                .get(&url)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .with_context(|| format!("downloading {url}"))?
-                .bytes()
-                .await
-                .with_context(|| format!("downloading {url}"))?;
-            anyhow::Ok(bytes)
-        }
-    };
-    progress(locale.pick(
+    progress(Progress::Message(locale.pick(
         format!("正在下载 {name}（{}）…", plan.tag),
         format!("downloading {name} ({})...", plan.tag),
-    ));
-    let archive = fetch(plan.archive_url.clone()).await.map_err(|error| {
-        error.context(locale.pick(
-            format!("版本 {} 可能没有 {} 的预编译文件", plan.tag, plan.target),
-            format!(
-                "check that release {} has prebuilt binaries for {}",
-                plan.tag, plan.target
-            ),
-        ))
-    })?;
-    let sums = fetch(plan.checksums_url.clone()).await?;
+    )));
+    let archive = download_with_progress(&client, &plan.archive_url, progress)
+        .await
+        .map_err(|error| {
+            error.context(locale.pick(
+                format!("版本 {} 可能没有 {} 的预编译文件", plan.tag, plan.target),
+                format!(
+                    "check that release {} has prebuilt binaries for {}",
+                    plan.tag, plan.target
+                ),
+            ))
+        })?;
+    let sums = client
+        .get(&plan.checksums_url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(|| format!("downloading {}", plan.checksums_url))?
+        .bytes()
+        .await
+        .with_context(|| format!("downloading {}", plan.checksums_url))?;
     let sums = String::from_utf8_lossy(&sums);
     let digest = verify(&archive, &sums, &name, locale)?;
-    progress(locale.pick(
+    progress(Progress::Message(locale.pick(
         format!("SHA-256 校验通过（{digest}）"),
         format!("verified SHA-256 ({digest})"),
-    ));
+    )));
 
     let unpacked = tempfile::tempdir().context("creating a temporary directory")?;
     let mut names: Vec<String> = BINARIES.iter().map(|bin| target.exe(bin)).collect();
@@ -696,6 +722,41 @@ pub async fn install(
         .into_iter()
         .map(|(_, name)| plan.install_dir.join(name))
         .collect())
+}
+
+async fn download_with_progress(
+    client: &reqwest::Client,
+    url: &str,
+    progress: &mut dyn FnMut(Progress),
+) -> anyhow::Result<Vec<u8>> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(|| format!("downloading {url}"))?;
+    let total = response.content_length();
+    let capacity = total
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(256 * 1024 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut downloaded: u64 = 0;
+    progress(Progress::Download(DownloadProgress { downloaded, total }));
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("downloading {url}"))?
+    {
+        bytes.extend_from_slice(&chunk);
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        progress(Progress::Download(DownloadProgress { downloaded, total }));
+    }
+    progress(Progress::DownloadFinished(DownloadProgress {
+        downloaded,
+        total,
+    }));
+    Ok(bytes)
 }
 
 /// What to run after an install: the service picks up the new `senated`
@@ -1309,6 +1370,36 @@ mod tests {
             said.iter().any(|line| line.starts_with("verified SHA-256")),
             "{said:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn install_with_progress_reports_download_bytes_and_completion() {
+        let target = Target::MACOS_ARM;
+        let stem = format!("senate-v0.18.0-{}", target.triple);
+        let archive = tar_gz(
+            &stem,
+            &[("senate", b"new senate"), ("senated", b"new senated")],
+        );
+        let expected_len = archive.len() as u64;
+        let name = format!("{stem}.tar.gz");
+        let sums = sums_for(&name, &archive);
+        let server = release_with("v0.18.0", archive, sums, target).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = installed(dir.path());
+        let plan = plan_latest(&server, &exe, target).await;
+        let mut events = Vec::new();
+        install_with_progress(&plan, target, EN, &mut |event| events.push(event))
+            .await
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Progress::Download(DownloadProgress { downloaded: 0, total: Some(t) }) if *t == expected_len
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Progress::DownloadFinished(DownloadProgress { downloaded, total: Some(t) })
+                if *downloaded == expected_len && *t == expected_len
+        )));
     }
 
     #[tokio::test]
