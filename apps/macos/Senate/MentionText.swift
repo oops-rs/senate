@@ -190,3 +190,185 @@ struct CopySenator: View {
         Button(L("copy.senator_id")) { Mentions.copyText(Mentions.id(mention)) }
     }
 }
+
+/// Renders Markdown (headings, lists, blockquotes, fenced code blocks, and
+/// inline bold/italic/code/links) while preserving Senate mention styling,
+/// tooltips, and context-menu ID copy.
+struct MarkdownMentionText: View {
+    let text: String
+    @Environment(\.mentionCommittee) private var committee
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        let blocks = Self.parseBlocks(text)
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case let .heading(level, content):
+                    inlineView(content)
+                        .font(level <= 2 ? Theme.Fonts.heading : .headline)
+                        .fontWeight(.semibold)
+                        .padding(.top, Theme.Space.xs)
+                case let .code(content):
+                    CodeBlock(text: content)
+                case let .quote(content):
+                    HStack(alignment: .top, spacing: Theme.Space.s) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Theme.outline)
+                            .frame(width: 3)
+                        inlineView(content)
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                case let .listItem(indent, marker, content):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: marker)
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                            .monospacedDigit()
+                        inlineView(content)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, CGFloat(indent) * 14)
+                case let .paragraph(content):
+                    inlineView(content)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func inlineView(_ source: String) -> some View {
+        let parts = Mentions.shared.parts(source, committee: committee)
+        let ids = parts.compactMap(\.id)
+        let line = parts.reduce(Text(verbatim: "")) { sum, part in
+            Text("\(sum)\(styledPiece(part))")
+        }
+        if ids.isEmpty {
+            line
+        } else {
+            line
+                .help(ids.map { "[\($0)]" }.joined(separator: "\n"))
+                .contextMenu {
+                    ForEach(ids, id: \.self) { id in
+                        Button(L("mention.copy", "[\(id)]")) { Mentions.copy(id) }
+                    }
+                }
+                .accessibilityCustomContent(Text(verbatim: L("a11y.ids")), Text(verbatim: ids.joined(separator: ", ")))
+        }
+    }
+
+    private func styledPiece(_ part: TextPart) -> Text {
+        if let kind = part.mention {
+            return Text(verbatim: part.display ?? part.text)
+                .fontWeight(.medium)
+                .foregroundStyle(MentionText.color(kind))
+        }
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        guard var attributed = try? AttributedString(markdown: part.text, options: options) else {
+            return Text(verbatim: part.text)
+        }
+        for run in attributed.runs {
+            if let intent = run.inlinePresentationIntent, intent.contains(.code) {
+                attributed[run.range].font = Theme.Fonts.code
+                attributed[run.range].backgroundColor = Theme.containerHigh
+            }
+        }
+        return Text(attributed)
+    }
+
+    enum Block: Equatable {
+        case heading(Int, String)
+        case code(String)
+        case quote(String)
+        case listItem(Int, String, String)
+        case paragraph(String)
+    }
+
+    static func parseBlocks(_ raw: String) -> [Block] {
+        let lines = raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        var blocks: [Block] = []
+        var paragraphLines: [String] = []
+        var inCode = false
+        var codeLines: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphLines.isEmpty else { return }
+            blocks.append(.paragraph(paragraphLines.joined(separator: "\n")))
+            paragraphLines.removeAll(keepingCapacity: true)
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    blocks.append(.code(codeLines.joined(separator: "\n")))
+                    codeLines.removeAll(keepingCapacity: true)
+                    inCode = false
+                } else {
+                    flushParagraph()
+                    inCode = true
+                }
+                continue
+            }
+            if inCode {
+                codeLines.append(line)
+                continue
+            }
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+            if let heading = parseHeading(trimmed) {
+                flushParagraph()
+                blocks.append(.heading(heading.0, heading.1))
+                continue
+            }
+            if trimmed.hasPrefix("> ") || trimmed == ">" {
+                flushParagraph()
+                let content = trimmed.count > 2 ? String(trimmed.dropFirst(2)) : ""
+                blocks.append(.quote(content))
+                continue
+            }
+            if let item = parseListItem(line) {
+                flushParagraph()
+                blocks.append(.listItem(item.0, item.1, item.2))
+                continue
+            }
+            paragraphLines.append(line)
+        }
+
+        if inCode {
+            blocks.append(.code(codeLines.joined(separator: "\n")))
+        } else {
+            flushParagraph()
+        }
+        return blocks
+    }
+
+    private static func parseHeading(_ trimmed: String) -> (Int, String)? {
+        let hashes = trimmed.prefix { $0 == "#" }.count
+        guard (1...6).contains(hashes),
+              trimmed.dropFirst(hashes).first == " "
+        else { return nil }
+        return (hashes, String(trimmed.dropFirst(hashes + 1)))
+    }
+
+    private static func parseListItem(_ line: String) -> (Int, String, String)? {
+        let leadingSpaces = line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 2 : 1) }
+        let rest = line.drop { $0 == " " || $0 == "\t" }
+        let indent = leadingSpaces / 2
+        if rest.hasPrefix("- ") || rest.hasPrefix("* ") {
+            return (indent, "•", String(rest.dropFirst(2)))
+        }
+        let digits = rest.prefix { $0.isNumber }
+        if !digits.isEmpty, rest.dropFirst(digits.count).hasPrefix(". ") {
+            return (indent, "\(digits).", String(rest.dropFirst(digits.count + 2)))
+        }
+        return nil
+    }
+}

@@ -129,7 +129,7 @@ struct DeskEntryDetail: View {
                                 .font(Theme.Fonts.meta)
                                 .foregroundStyle(Theme.onSurfaceVariant)
                         }
-                        MentionText(event.body)
+                        MarkdownMentionText(event.body)
                             .font(Theme.Fonts.text)
                             .textSelection(.enabled)
                     }
