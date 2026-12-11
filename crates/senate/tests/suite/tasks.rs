@@ -1107,7 +1107,7 @@ async fn a_person_grants_lists_and_revokes_a_seat_grant_through_the_daemon() {
         target_seat: path("claude"),
         grantee: name("bob"),
         include_their_agents: true,
-        expires_at: chrono::Utc::now() + chrono::Duration::days(30),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::days(30)),
         note: Some("pair debugging".into()),
         id: grant_id.clone(),
     };
@@ -1200,7 +1200,7 @@ async fn a_person_grants_lists_and_revokes_a_seat_grant_through_the_daemon() {
         target_seat: path("claude"),
         grantee: name("bob"),
         include_their_agents: false,
-        expires_at: chrono::Utc::now() + chrono::Duration::days(91),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::days(91)),
         note: None,
         id: senate_core::EventId::new(),
     };
