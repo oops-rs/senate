@@ -42,7 +42,7 @@ fn working_set_at(groups: Vec<SessionGroup>, pinned: &[String], now: DateTime<Ut
             live: g
                 .sessions
                 .iter()
-                .any(|s| matches!(s.status, SessionStatus::Working | SessionStatus::Unread)),
+                .any(|s| !matches!(s.status, SessionStatus::Stopped | SessionStatus::Paused)),
             pinned: g.committee.as_ref().is_some_and(|c| pinned.contains(c)),
             touched: g
                 .sessions
@@ -57,13 +57,23 @@ fn working_set_at(groups: Vec<SessionGroup>, pinned: &[String], now: DateTime<Ut
         focus: Vec::new(),
         quiet: Vec::new(),
     };
+    let mut pinned_focus = Vec::new();
+    let mut other_focus = Vec::new();
     for (group, band) in groups.into_iter().zip(bands) {
         match band {
             Band::NeedsYou => set.needs_you.push(group),
-            Band::Focus => set.focus.push(group),
+            Band::Focus => {
+                if group.committee.as_ref().is_some_and(|c| pinned.contains(c)) {
+                    pinned_focus.push(group);
+                } else {
+                    other_focus.push(group);
+                }
+            }
             Band::Quiet => set.quiet.push(group),
         }
     }
+    pinned_focus.extend(other_focus);
+    set.focus = pinned_focus;
     set
 }
 
@@ -311,12 +321,13 @@ mod tests {
     #[test]
     fn groups_band_by_what_waits_what_is_pinned_and_what_was_touched() {
         let groups = vec![
-            group("alpha", 0, SessionStatus::Idle, 1),
+            group("alpha", 0, SessionStatus::Stopped, 1),
             group("beta", 2, SessionStatus::Idle, 500),
-            group("delta", 0, SessionStatus::Idle, 2),
-            group("epsilon", 0, SessionStatus::Idle, 300),
-            group("gamma", 0, SessionStatus::Idle, 3),
+            group("delta", 0, SessionStatus::Stopped, 2),
+            group("epsilon", 0, SessionStatus::Stopped, 300),
+            group("gamma", 0, SessionStatus::Stopped, 3),
             group("kappa", 0, SessionStatus::Stopped, 400),
+            group("live-idle", 0, SessionStatus::Idle, 800),
             group("omega", 0, SessionStatus::Working, 900),
         ];
         let set = working_set_at(groups, &["kappa".to_string()], Utc::now());
@@ -324,8 +335,8 @@ mod tests {
         assert_eq!(names(&set.needs_you), ["beta"]);
         assert_eq!(
             names(&set.focus),
-            ["alpha", "delta", "gamma", "kappa", "omega"],
-            "name order inside the band, so choosing one moves nothing"
+            ["kappa", "alpha", "delta", "gamma", "live-idle", "omega"],
+            "pinned committees sort to the top of Focus, live Idle stays in Focus, rest keep name order"
         );
         assert_eq!(names(&set.quiet), ["epsilon"]);
     }

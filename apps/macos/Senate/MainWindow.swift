@@ -482,16 +482,19 @@ private struct Sidebar: View {
                     }
                 }
                 // The working set: what waits on you (only when something
-                // does), the committees being worked in, and the rest folded
-                // into one quiet row. Each band keeps name order, so choosing
-                // a row never moves one.
+                // does), pinned and active committees, and the rest folded
+                // into one quiet row. Each band scopes its view IDs so
+                // NSOutlineView never leaks stale children across sections.
                 let set = workingSet
-                let needsYou = Set(set.needsYou.map(\.id))
-                let quiet = Set(set.quiet.map(\.id))
-                if !needsYou.isEmpty {
+                let byId = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+                let needsYouGroups = set.needsYou.compactMap { byId[$0.id] }
+                let focusGroups = set.focus.compactMap { byId[$0.id] }
+                let quietGroups = set.quiet.compactMap { byId[$0.id] }
+                if !needsYouGroups.isEmpty {
                     Section {
-                        ForEach(groups.filter { needsYou.contains($0.id) }) { group in
+                        ForEach(needsYouGroups) { group in
                             committeeGroup(group, brief: true)
+                                .id("needs:\(group.id)")
                         }
                     } header: {
                         Text(verbatim: L("sidebar.needs_you"))
@@ -499,10 +502,11 @@ private struct Sidebar: View {
                     }
                 }
                 Section {
-                    ForEach(groups.filter { !needsYou.contains($0.id) && !quiet.contains($0.id) }) { group in
+                    ForEach(focusGroups) { group in
                         committeeGroup(group, brief: true)
+                            .id("focus:\(group.id)")
                     }
-                    if set.needsYou.isEmpty && set.focus.isEmpty && set.quiet.isEmpty {
+                    if needsYouGroups.isEmpty && focusGroups.isEmpty && quietGroups.isEmpty {
                         Text(verbatim: store.query.isEmpty ? L("sidebar.no_sessions") : L("sidebar.no_matches"))
                             .font(Theme.Fonts.row)
                             .foregroundStyle(Theme.onSurfaceVariant)
@@ -515,16 +519,19 @@ private struct Sidebar: View {
                         SidebarFilter(store: store)
                     }
                 }
-                if !set.quiet.isEmpty {
+                if !quietGroups.isEmpty {
                     Section(isExpanded: Binding(
                         get: { quietShown },
                         set: { quietExpanded = $0 }
                     )) {
-                        ForEach(groups.filter { quiet.contains($0.id) }) { group in
-                            committeeGroup(group, brief: false)
+                        if quietShown {
+                            ForEach(quietGroups) { group in
+                                committeeGroup(group, brief: false)
+                                    .id("quiet:\(group.id)")
+                            }
                         }
                     } header: {
-                        Text(verbatim: L("sidebar.quiet", Int64(set.quiet.count)))
+                        Text(verbatim: L("sidebar.quiet", Int64(quietGroups.count)))
                     }
                 }
                 // Archived committees, when asked for: under their own
