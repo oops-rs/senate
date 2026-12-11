@@ -52,7 +52,7 @@ private struct ThreadPageContent: View {
     /// with the thread as a whole.
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         let busy = store.isBusy(row.key)
-        let awaiting = row.awaitingAcceptance || (store.threadView(for: row)?.awaitingAcceptance == true)
+        let awaiting = store.threadView(for: row)?.awaitingAcceptance ?? row.awaitingAcceptance
         ToolbarItem(placement: .navigation) {
             ThreadTitle(store: store, row: row, awaiting: awaiting, busy: busy)
         }
@@ -62,18 +62,27 @@ private struct ThreadPageContent: View {
         ToolbarItemGroup(placement: .primaryAction) {
             if awaiting {
                 Button { Task { await store.accept(row) } } label: {
-                    Label(L("commissions.accept_close"), systemImage: "checkmark.seal")
+                    Label(L("commissions.accept_close"), systemImage: "checkmark.circle")
                 }
                 .buttonStyle(.borderedProminent)
+                .help(L("commissions.accept_close"))
                 .disabled(busy || !store.state.online)
             }
-            Button { Task { await store.take(row) } } label: {
-                Label(L("inbox.take"), systemImage: "hand.raised")
-            }
+            if awaiting {
+                Button { Task { await store.take(row) } } label: {
+                    Label(L("inbox.take"), systemImage: "hand.raised")
+                }
+                .help(L("inbox.take_help"))
+                .disabled(row.takeover != nil || busy || !store.state.online)
+            } else {
+                Button { Task { await store.take(row) } } label: {
+                    Label(L("inbox.take"), systemImage: "hand.raised")
+                }
                 // The page's one decisive action when not awaiting acceptance: tinted.
                 .buttonStyle(.borderedProminent)
                 .help(L("inbox.take_help"))
                 .disabled(row.takeover != nil || busy || !store.state.online)
+            }
             Menu {
                 Button(role: .destructive) { confirmClose = true } label: {
                     Label(L("inbox.close"), systemImage: "xmark.circle")

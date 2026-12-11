@@ -1152,10 +1152,16 @@ final class CoreStore {
         await accept(committee: thread.committee, root: thread.root)
     }
 
-    func accept(committee: String, root: UInt64) async {
-        await run("\(committee):\(root)") { core in
+    @discardableResult
+    func accept(committee: String, root: UInt64) async -> Bool {
+        let ok = await run("\(committee):\(root)") { core in
             try await core.accept(committee: committee, thread: root)
         }
+        if ok {
+            await threads.refresh(committee)
+            await loadThread(committee: committee, root: root)
+        }
+        return ok
     }
 
     func loadConference(_ id: String) async {
