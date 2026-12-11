@@ -11,7 +11,7 @@ fn options(dir: &Path) -> InstallOptions {
         user_config: claude.join(".claude.json"),
         claude_dir: claude,
         config_dir_env: None,
-        claude_bin: "/nonexistent/claude".into(),
+        claude_bin: dir.join("nonexistent-claude"),
         codex_config: Some(dir.join("codex").join("config.toml")),
         gemini_dir: Some(dir.join("gemini")),
         locale: Locale::En,

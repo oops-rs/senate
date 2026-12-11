@@ -328,6 +328,11 @@ impl Shared {
                 let Some(duty) = record.duty.clone() else {
                     return Ok(l.pick("旧席位没有职责", "the old seat had no duty").into());
                 };
+                if self.seat_duty_policy().is_require() {
+                    // Already sent with `replace_spawn` so the new seat could
+                    // attach under `require`; do not write a duplicate note.
+                    return Ok(duty);
+                }
                 let new = record.new_seat()?.senator.clone();
                 let id = self.id_for(record, "duty".into())?;
                 let event = DutyPayload {
@@ -416,10 +421,14 @@ impl Shared {
             committee: record.committee.clone(),
             alias: None,
             default_alias: false,
-            // The old seat's, from the start: a Senate that requires a
-            // duty seats no new agent without one. The duty step sets it
-            // again, which changes nothing.
-            duty: record.duty.clone(),
+            // Under `require`, a Senate seats no new agent without a duty;
+            // otherwise `ReplaceStep::Duty` carries it over once the new seat
+            // connects, so a failed spawn leaves no duty note behind.
+            duty: self
+                .seat_duty_policy()
+                .is_require()
+                .then(|| record.duty.clone())
+                .flatten(),
             cwd: record.cwd.clone().into(),
             chair: false,
             secretary: false,

@@ -227,11 +227,20 @@ async fn presence_is_visible() {
         ],
         "the seat, then disconnected, then absent"
     );
-    let gone = agent_line(&world, "[senator::claude] 失联").await;
-    let absent = agent_line(&world, "[senator::claude] 缺席（租约过期）").await;
-    let posts = world.posts();
-    let at = |p: &Post| posts.iter().position(|q| q.message_ref == p.message_ref);
-    assert!(at(&gone) < at(&absent), "in order");
+    // Ordinary presence transitions coalesce onto one presence card in the
+    // Agent group, updated in place rather than posting a line per seat.
+    let presence_card = world
+        .wait_post("the presence card in the Agent group", |p| {
+            p.is_root_in(AGENTS) && p.markdown.contains("席位在场状态 ·")
+        })
+        .await;
+    eventually("the presence card shows claude absent", || {
+        let card = world.fake().card(&presence_card.message_ref)?;
+        (card.markdown.contains("**缺席 · 1**")
+            && card.markdown.contains("[senator::claude] 缺席（租约过期）"))
+        .then_some(())
+    })
+    .await;
 
     world
         .say(Message::mention(
@@ -275,7 +284,25 @@ async fn presence_is_visible() {
             })
     })
     .await;
-    agent_line(&world, "[senator::claude] 在线").await;
+    eventually(
+        "the same presence card updates to show claude online",
+        || {
+            let card = world.fake().card(&presence_card.message_ref)?;
+            (card.markdown.contains("**在线 · 1**")
+                && card.markdown.contains("[senator::claude] 在线"))
+            .then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        world
+            .posts()
+            .iter()
+            .filter(|p| p.is_root_in(AGENTS) && p.markdown.contains("席位在场状态 ·"))
+            .count(),
+        1,
+        "presence stays on one card updated in place"
+    );
     alice.close().await;
     world.stop().await;
 }
