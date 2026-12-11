@@ -38,6 +38,7 @@ pub(super) struct ChairOrder {
     pub(super) runtime: Option<HostedRuntime>,
     pub(super) profile: Option<SpawnProfile>,
     pub(super) alias: Option<SenatorName>,
+    pub(super) duty: Option<String>,
     pub(super) prompt: Option<String>,
     pub(super) model: HostedModel,
 }
@@ -65,6 +66,14 @@ impl Shared {
                 ),
             ));
         }
+        // Before the committee is opened: a chair the Senate's seat duty
+        // policy would refuse leaves no committee without one behind.
+        let duty = chair
+            .duty
+            .as_deref()
+            .map(senate_core::duty::normalize)
+            .filter(|d| !d.is_empty());
+        self.check_seat_duty(duty.as_deref())?;
         let me = self.api.me().await.map_err(server_error)?;
         if me.archived.contains(&committee) {
             return Err(IpcError::bad_request(super::archived_refusal(
@@ -129,7 +138,7 @@ impl Shared {
             profile: chair.profile,
             committee: committee.clone(),
             alias: chair.alias,
-            duty: None,
+            duty,
             cwd: chair.cwd.into(),
             chair: true,
             secretary: false,

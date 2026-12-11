@@ -860,6 +860,7 @@ impl Shared {
                 action: senate_core::CommitteeSeatAction::Unseat,
                 id: EventId::derived(stamp, &format!("cleanup:unseat:{committee}:{senator}")),
                 acted_by: None,
+                duty: None,
             };
             self.set_committee_seat(committee, &request).await?;
             report.committee(committee).unseated += 1;

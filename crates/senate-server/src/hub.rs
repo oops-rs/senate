@@ -90,6 +90,7 @@ pub(crate) struct HubParts {
     pub presence: Arc<Presence>,
     pub seats: Arc<Seats>,
     pub locale: Locale,
+    pub seat_duty_policy: senate_core::SeatDutyPolicy,
     pub speaker: Option<SpeakerSeat>,
     pub built_in: Option<SenatorName>,
     pub notes: Vec<String>,
@@ -108,6 +109,7 @@ pub struct ServerHub {
     presence: Arc<Presence>,
     seats: Arc<Seats>,
     locale: Locale,
+    seat_duty_policy: senate_core::SeatDutyPolicy,
     /// Who worked the desk first when the server started (the older
     /// single seat; [`ServerHub::office`] is the live view).
     speaker: Option<SpeakerSeat>,
@@ -284,6 +286,7 @@ impl ServerHub {
             presence,
             seats,
             locale,
+            seat_duty_policy,
             speaker,
             built_in,
             notes,
@@ -301,6 +304,7 @@ impl ServerHub {
             presence,
             seats,
             locale,
+            seat_duty_policy,
             speaker,
             built_in,
             notes,
@@ -1335,6 +1339,14 @@ impl ServerHub {
         self.locale
     }
 
+    /// Whether this Senate asks its agents' seats to declare a duty, from
+    /// its configuration ([`senate_core::SeatDutyPolicy`]). The server
+    /// enforces `require` on its API; the Speaker routes by it; `/v1/me`
+    /// tells every client.
+    pub fn seat_duty_policy(&self) -> senate_core::SeatDutyPolicy {
+        self.seat_duty_policy
+    }
+
     /// May `person`, authenticated, act as `senator` in this Senate? If it is
     /// an agent that is not yet seated, it is seated now: this is the first
     /// contact. `Ok(true)` when this call seated it. See
@@ -2013,6 +2025,17 @@ impl Hub for ServerHub {
 
     /// The writer's leases, `lag` measured against its head now, with each
     /// seat's duty from the log.
+    fn seat_duty_policy(&self) -> senate_core::SeatDutyPolicy {
+        self.seat_duty_policy
+    }
+
+    async fn committee_chair(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<Option<SenatorName>, HubError> {
+        Ok(self.chair(committee).await?.chair)
+    }
+
     async fn presence(&self, committee: &CommitteeId) -> Result<PresencePage, HubError> {
         let (head, mut agents): (Seq, Vec<AgentPresence>) =
             self.ask_writer(committee, CommitteeMsg::Presence).await?;

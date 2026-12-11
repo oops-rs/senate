@@ -8,6 +8,7 @@ mod discovery;
 mod error;
 mod joint;
 mod roles;
+mod seat_duty;
 mod secretary_work;
 mod sse;
 mod thread_ops;
@@ -621,6 +622,7 @@ async fn me(State(state): State<AppState>, person: Person) -> Result<Json<Me>, A
         archived,
         epoch: state.hub.epoch().await?,
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        seat_duty_policy: state.hub.seat_duty_policy(),
     }))
 }
 
@@ -1123,23 +1125,23 @@ async fn check_duty(
         ))
     })?;
     payload.check().map_err(ApiFailure::bad_request)?;
-    if from == &payload.senator || roster.owner_of(&payload.senator) == Some(from.name()) {
-        return Ok(());
+    let own = from == &payload.senator || roster.owner_of(&payload.senator) == Some(from.name());
+    if !own {
+        let chair = state
+            .hub
+            .chair(&event.committee)
+            .await
+            .map_err(ApiFailure::from)?
+            .chair;
+        if chair.as_ref() != Some(from) {
+            return Err(ApiFailure::forbidden(format!(
+                "{} may not set the duty of {}: only that senator, its owner or the committee's chair",
+                event.from,
+                Address::senator(&payload.senator)
+            )));
+        }
     }
-    let chair = state
-        .hub
-        .chair(&event.committee)
-        .await
-        .map_err(ApiFailure::from)?
-        .chair;
-    if chair.as_ref() == Some(from) {
-        return Ok(());
-    }
-    Err(ApiFailure::forbidden(format!(
-        "{} may not set the duty of {}: only that senator, its owner or the committee's chair",
-        event.from,
-        Address::senator(&payload.senator)
-    )))
+    seat_duty::check_note(state, roster, &event.committee, &payload).await
 }
 
 /// Person-scoped batch authorization ([`senate_core::batch_plan`]).
@@ -1531,6 +1533,9 @@ async fn stream(
         }
         None => None,
     };
+    if let Some(agent) = &agent {
+        seat_duty::check_seat(&state, &committee, agent, None).await?;
+    }
     let after = last_event_id(&headers)?.unwrap_or(params.after);
     // Before attaching, so a refused stream never counts toward presence.
     reject_cursor_ahead(&state, &committee, after).await?;
@@ -1578,6 +1583,7 @@ async fn get_cursor(
         owner
     } else {
         let owner = state.act_as_or_self(&person, params.senator).await?;
+        seat_duty::check_seat(&state, &committee, &owner, None).await?;
         state.hub.take_seat(&committee, &owner).await;
         owner
     };
@@ -1597,6 +1603,7 @@ async fn put_cursor(
         .act_as_or_self(&person, query(params)?.senator)
         .await?;
     let cursor = json_body(body)?;
+    seat_duty::check_seat(&state, &committee, &owner, None).await?;
     state.hub.take_seat(&committee, &owner).await;
     state
         .hub
@@ -1620,6 +1627,10 @@ async fn heartbeat(
         )));
     }
     state.connect_as(&person, &beat.agent).await?;
+    if !beat.left {
+        // Leaving takes no seat.
+        seat_duty::check_seat(&state, &committee, &beat.agent, None).await?;
+    }
     state.hub.record_heartbeat(&committee, beat).await?;
     Ok(StatusCode::NO_CONTENT)
 }

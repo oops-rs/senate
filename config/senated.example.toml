@@ -32,6 +32,20 @@ database_url = "memory:"
 # understood in both languages regardless. Default "en".
 locale = "en"
 
+# Whether an agent's seat on a committee declares a duty: one line saying
+# what it works on, written "<repo/module> + <specific work>" (e.g.
+# "commons / Feishu approval DM and restart reconciliation"). The Speaker
+# routes unaddressed questions by it.
+#   "off"     - nothing is asked (the default).
+#   "warn"    - `senate spawn` and `senate join` remind a seat with no duty,
+#               and the Speaker stops routing unaddressed questions to seats
+#               without one. Nothing is refused.
+#   "require" - also: a new agent seat is refused without a sound duty, and
+#               an active seat's duty cannot be cleared. Seats already on a
+#               committee reconnect as before. People, the Speaker and its
+#               secretaries are never asked.
+# seat_duty_policy = "off"
+
 # Local state for server-side components (the Speaker keeps its model
 # workspaces under <data_dir>/speaker/). Created at startup. Default "data".
 data_dir = "data"

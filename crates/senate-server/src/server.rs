@@ -285,6 +285,7 @@ impl ServerBuilder {
             presence,
             seats,
             locale: config.locale,
+            seat_duty_policy: config.seat_duty_policy,
             speaker,
             built_in,
             notes: said,

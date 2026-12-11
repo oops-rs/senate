@@ -45,6 +45,7 @@ impl Shared {
                 runtime,
                 profile,
                 alias,
+                duty,
                 prompt,
                 model,
             } => self.sessions_changed(wrap(
@@ -56,6 +57,7 @@ impl Shared {
                         runtime,
                         profile,
                         alias,
+                        duty,
                         prompt,
                         model,
                     },

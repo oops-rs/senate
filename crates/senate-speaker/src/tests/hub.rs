@@ -21,6 +21,7 @@ struct State {
     roster: Roster,
     children: Vec<senate_core::ChildSenate>,
     aliases: senate_core::alias::CommitteeAliases,
+    seat_duty_policy: senate_core::SeatDutyPolicy,
     last_ts: Option<DateTime<Utc>>,
     gets: usize,
     reads: usize,
@@ -102,6 +103,12 @@ impl MemoryHub {
             .roster
             .seat(agent.clone(), &owner)
             .expect("seatable");
+    }
+
+    /// What this Senate asks of its agent seats about a duty (`off` unless
+    /// a test says so).
+    pub(crate) fn set_seat_duty_policy(&self, policy: senate_core::SeatDutyPolicy) {
+        self.lock().seat_duty_policy = policy;
     }
 
     /// Replace the roster, e.g. with one that has guests' people missing.
@@ -369,6 +376,10 @@ impl Hub for MemoryHub {
 
     async fn aliases(&self) -> Result<senate_core::alias::CommitteeAliases, HubError> {
         Ok(self.lock().aliases.clone())
+    }
+
+    fn seat_duty_policy(&self) -> senate_core::SeatDutyPolicy {
+        self.lock().seat_duty_policy
     }
 
     /// The agents connected on `committee` or with a presence there, in

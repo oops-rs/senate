@@ -45,6 +45,7 @@ pub(super) async fn put_seat(
         action,
         id,
         acted_by,
+        duty,
     } = json_body(body)?;
     let senator = state.hub.primary_name(&senator, Some(&committee)).await?;
     let roster = state.hub.roster_now();
@@ -64,6 +65,12 @@ pub(super) async fn put_seat(
             person.0,
             Address::senator(&senator)
         )));
+    }
+    if action == senate_core::CommitteeSeatAction::Join {
+        // Only its owner says an agent's duty for it; the office seats one
+        // whose duty is already set.
+        let duty = duty.as_deref().filter(|_| owns);
+        super::seat_duty::check_seat(&state, &committee, &senator, duty).await?;
     }
     let change = CommitteeSeatChange {
         senator,

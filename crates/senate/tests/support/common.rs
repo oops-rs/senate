@@ -667,6 +667,7 @@ async fn me(State(st): St, headers: HeaderMap) -> Response {
         Ok(h) => {
             let inner = st.inner.lock().unwrap();
             Json(Me {
+                seat_duty_policy: Default::default(),
                 managed_senators: vec![],
                 person: name(&h),
                 senate: inner.senate.clone(),

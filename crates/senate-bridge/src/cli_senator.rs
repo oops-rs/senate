@@ -358,6 +358,7 @@ fn seat(action: CommitteeSeatAction, args: SeatArgs, output: Output) -> anyhow::
         action,
         id: args.id.unwrap_or_default(),
         acted_by: args.acted_by,
+        duty: None,
     };
     let reply: senate_core::api::CommitteeSeatInfo = runtime(false)?.block_on(daemon_call(
         &paths,

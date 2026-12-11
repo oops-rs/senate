@@ -387,6 +387,13 @@ impl Shared {
             return Err(IpcError::bad_request("choose either chair or secretary"));
         }
         auth.check_target(&committee, appoint_chair || appoint_secretary)?;
+        // The Senate's seat duty policy, before anything starts: a seat it
+        // would refuse is not launched. A desk secretary is never asked.
+        let duty_reminder = if appoint_secretary {
+            None
+        } else {
+            self.check_seat_duty(duty.as_deref())?
+        };
         let desk = appoint_secretary
             .then(|| {
                 auth.desk.as_ref().ok_or_else(|| {
@@ -499,6 +506,7 @@ impl Shared {
         };
         drop(_lifecycle);
         let mut reply = launch.finish();
+        reply.warnings.extend(duty_reminder);
         if let Some(attempt) = attempt.as_deref_mut() {
             attempt.record_created(&self.store, &reply)?;
         }
@@ -551,6 +559,7 @@ impl Shared {
                         ),
                     )
                 })?;
+            self.seat_duty_declared(&reply.senator, &reply.committee);
         }
         if let Some(prompt) = prompt {
             // The seat is published: an ordinary request reaches it through

@@ -346,6 +346,7 @@ impl Front {
             desk,
             alias,
             duty,
+            seat_duty_policy: me.seat_duty_policy,
         })
     }
 

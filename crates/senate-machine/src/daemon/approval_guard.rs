@@ -2331,6 +2331,7 @@ mod tests {
                 runtime: None,
                 profile: None,
                 alias: None,
+                duty: None,
                 prompt: None,
                 model: Default::default(),
             },
@@ -2486,6 +2487,7 @@ mod tests {
                     action: CommitteeSeatAction::Unseat,
                     id: Default::default(),
                     acted_by: None,
+                    duty: None,
                 },
             },
             Request::SetCard {
@@ -2699,6 +2701,7 @@ mod tests {
                     action: CommitteeSeatAction::Unseat,
                     id: Default::default(),
                     acted_by: None,
+                    duty: None,
                 },
             },
         ] {

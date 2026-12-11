@@ -142,7 +142,10 @@ pub use docket::{
     Awaiting, CheckpointFacts, DocketItem, DocketPage, PickPayload, SeatFacts, SpeakerDocket,
     awaits_speaker,
 };
-pub use duty::{DutyFold, DutyPayload};
+pub use duty::{
+    DutyFold, DutyPayload, DutyQualityError, DutyQualityReason, SeatDutyPolicy, check_duty_quality,
+    duty_template, normalize as normalize_duty, seat_duty_exempt,
+};
 pub use event::{
     BindingAction, BindingPayload, Carried, CarriedHow, Event, ExecutionAuthMode,
     ExecutionAuthPayload, GroupRole, Kind, Mirror, NewEvent, PROPOSAL_DECISION, Refs, Source,

@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use senate_core::api::SSE_PING_SECS;
 use senate_core::{
-    DEFAULT_SENATE_NAME, Locale, Name, Roster, RosterConfig, SenatePath, SenatorName,
+    DEFAULT_SENATE_NAME, Locale, Name, Roster, RosterConfig, SeatDutyPolicy, SenatePath,
+    SenatorName,
 };
 use serde::Deserialize;
 
@@ -59,6 +60,13 @@ pub struct ServerConfig {
     /// [`Locale::default`].
     #[serde(default)]
     pub locale: Locale,
+    /// Whether an agent's seat declares a duty ([`SeatDutyPolicy`]): `off`
+    /// (the default) asks for none, `warn` reminds a seat without one and
+    /// keeps the Speaker from routing unaddressed questions to it,
+    /// `require` also refuses a new agent seat without a sound duty and the
+    /// clearing of an active one. Told to every client by `/v1/me`.
+    #[serde(default, skip_serializing_if = "SeatDutyPolicy::is_off")]
+    pub seat_duty_policy: SeatDutyPolicy,
     /// Where server-side components keep local state (the Speaker's
     /// workspaces live under `<data_dir>/speaker/`).
     #[serde(default = "default_data_dir")]
@@ -159,6 +167,7 @@ impl ServerConfig {
             listen: "127.0.0.1:0".into(),
             database_url: senate_log::MEMORY_URL.into(),
             locale: Locale::default(),
+            seat_duty_policy: SeatDutyPolicy::default(),
             data_dir: default_data_dir(),
             sse_ping_secs: SSE_PING_SECS,
             presence_grace_secs: DEFAULT_PRESENCE_GRACE_SECS,
@@ -332,6 +341,7 @@ impl fmt::Debug for ServerConfig {
             )
             .field("lease_secs", &self.lease_secs)
             .field("locale", &self.locale)
+            .field("seat_duty_policy", &self.seat_duty_policy)
             .field("roster", &self.roster)
             .field("tokens", &self.tokens)
             .field("extra", &self.extra.keys().collect::<Vec<_>>())
