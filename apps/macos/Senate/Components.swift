@@ -132,24 +132,6 @@ struct SectionHeader: View {
     }
 }
 
-/// A command or a path, as typed.
-struct CodeBlock: View {
-    let text: String
-    var lines: Int? = nil
-
-    var body: some View {
-        Text(verbatim: text)
-            .font(Theme.Fonts.code)
-            .foregroundStyle(Theme.onSurface)
-            .lineLimit(lines)
-            .textSelection(.enabled)
-            .padding(.horizontal, Theme.Space.m)
-            .padding(.vertical, Theme.Space.s)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: Theme.Radius.code))
-    }
-}
-
 /// Online or not, with a label for VoiceOver.
 struct StatusDot: View {
     let online: Bool

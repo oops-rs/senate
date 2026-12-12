@@ -214,7 +214,8 @@ are no longer active are hidden until *Show inactive* (the menu on the
 sidebar's *Committees* header, and beside the lists that hide something);
 one setting, remembered. What counts as active is the core's roster rule, the same as the CLI's.
 
-**Design.** `Theme.swift` holds every colour, type size, gap and corner the
+**Design.** `Theme.swift` (shared with the iOS app, `../shared/swift`)
+holds every colour, type size, gap and corner the
 views use: near-neutral surfaces that step in tone instead of being divided
 by lines, the accent (a deep blue) spent sparingly, and separate
 colours for what a state means, each for light, dark and Increase Contrast.
@@ -310,9 +311,15 @@ SwiftUI views ─► CoreStore (@Observable, main actor) ─► AppCoreProtocol 
   the composer around it are native SwiftUI.
   - *What is where.* `ConversationRows.swift` folds a session's timeline
     into rows (reasoning into the call or reply it led to);
-    `SessionStore.swift` reads and follows it. `ConversationPage.swift`
-    diffs the rows the page has against the rows now (reset, prepend,
-    upsert) and sends them as data. A message's Markdown goes to the core:
+    `Timeline.swift` holds the timeline (paged as a tail, a sparse tail
+    filled) and `SessionStore.swift` reads and follows it.
+    `ConversationEngine.swift` diffs the rows the page has against the
+    rows now (reset, prepend, upsert), encodes them as data and holds the
+    page's plumbing (scheme, rule list, handler, theme);
+    `ConversationPage.swift` is the Mac's host around it (one web view for
+    the window, find, the turn scrubber). These, `Theme.swift`,
+    `MentionText.swift` and `Localized.swift` are in `../shared/swift` and
+    built by the iOS app too. A message's Markdown goes to the core:
     `MarkdownStore` (`crates/senate-app-core/src/markdown.rs`, over
     `senate-markdown`) keeps one document and render cache per message and
     returns the blocks and, on each update, which blocks changed; the page

@@ -13,46 +13,6 @@ struct FocusedThread: Hashable {
     var key: String { "\(committee):\(seq)" }
 }
 
-/// The pill under a Timeline message that belongs to a Senate thread:
-/// how many replies it has (when known here), how it stands, whether
-/// something was said since the person last opened it.
-struct ThreadPill: Equatable {
-    let committee: String
-    let root: UInt64
-    /// What its committee's list (or a whole read) says; nil when not
-    /// known here yet.
-    let summary: ThreadSummary?
-    let unread: Bool
-
-    var replies: Int? { summary?.replies }
-
-    /// `4 replies`, `Reply in thread` when none yet, `View thread` when the
-    /// count is not known here.
-    var label: String {
-        guard let replies else { return L("thread_focus.view_thread") }
-        return replies > 0 ? L("thread_focus.replies", Int64(replies)) : L("thread_focus.reply_in_thread")
-    }
-
-    /// What the page draws it from: text and numbers only.
-    var encoded: [String: Any] {
-        var out: [String: Any] = [
-            "committee": committee, "thread": root, "label": label, "count": replies ?? -1, "unread": unread,
-        ]
-        if let state = summary?.state { out["state"] = state }
-        if let at = summary?.lastAt {
-            out["title"] = L("thread_focus.last_activity", at.formatted(date: .abbreviated, time: .shortened))
-        }
-        return out
-    }
-}
-
-/// A session's row as the page last heard it, with its reply pill: a new
-/// count is a change to send.
-struct PilledRow: Equatable {
-    let row: ConversationRow
-    let pill: ThreadPill?
-}
-
 // MARK: - The overlay
 
 /// Where a pane shows its focused thread: over everything in the pane (its

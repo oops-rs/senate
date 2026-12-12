@@ -2,144 +2,10 @@ import Foundation
 import Observation
 import SenateCore
 
-/// The open session's conversation: the items read so far (oldest first,
-/// one per seq), whether more lie before them, and whether the runtime is
-/// at work. Read as a tail, paged back on demand, and kept current by the
-/// core's watch while the page is open.
-@Observable
-final class SessionTimeline {
-    let sessionId: String
-    private(set) var items: [TimelineEntry] = [] {
-        didSet { rows = ConversationRows.rows(items) }
-    }
-    /// The session's committee: its mentions are named for it.
-    var committee: String?
-    /// What the page draws: the items, reasoning folded into the rows it
-    /// led to.
-    private(set) var rows: [ConversationRow] = []
-    /// Full-session user turns (lightweight index from Tail read + live updates).
-    private(set) var turns: [TimelineTurn] = []
-    var available = true
-    /// Why there is nothing to read, when there is not.
-    var unavailable: String?
-    var hasOlder = false
-    var working = false
-    /// The first read has not come back yet.
-    var loading = true
-    var loadingOlder = false
-    var error: String?
-
-    init(sessionId: String) {
-        self.sessionId = sessionId
-    }
-
-    var lastSeq: UInt64? { items.last?.seq }
-    var firstSeq: UInt64? { items.first?.seq }
-
-    func replace(with page: TimelinePage) {
-        items = page.items
-        turns = page.turns
-        available = page.available
-        unavailable = page.unavailable
-        hasOlder = page.hasOlder
-        working = page.working
-        loading = false
-        error = nil
-    }
-
-    func prepend(_ page: TimelinePage) {
-        let known = Set(items.map(\.seq))
-        items = page.items.filter { !known.contains($0.seq) } + items
-        hasOlder = page.hasOlder
-    }
-
-    /// Merge what a watch said: an item with a known seq is replaced in
-    /// place (a tool call completing), a new one is appended in order.
-    func merge(_ delta: TimelineDelta, person: String? = nil) {
-        working = delta.working
-        for item in delta.items {
-            if let i = items.lastIndex(where: { $0.seq == item.seq }) {
-                items[i] = item
-            } else if let last = items.last, item.seq < last.seq {
-                let at = items.firstIndex { $0.seq > item.seq } ?? items.endIndex
-                items.insert(item, at: at)
-            } else {
-                items.append(item)
-            }
-            if !turns.isEmpty {
-                updateTurns(with: item, person: person)
-            }
-        }
-    }
-
-    private func updateTurns(with item: TimelineEntry, person: String?) {
-        switch item.body {
-        case let .user(text):
-            let prompt = TurnMarker.excerpt(text, lines: 1)
-            upsertTurn(seq: item.seq, prompt: prompt, at: item.at)
-        case let .senate(message) where message.isFromPerson(person):
-            let prompt = TurnMarker.excerpt(message.text, lines: 1)
-            upsertTurn(seq: item.seq, prompt: prompt, at: item.at)
-        case let .assistant(text):
-            guard let lastIndex = turns.indices.last,
-                  turns[lastIndex].replyPreview == nil,
-                  item.seq > turns[lastIndex].seq
-            else { return }
-            let preview = TurnMarker.excerpt(text, lines: 2)
-            if !preview.isEmpty {
-                turns[lastIndex].replyPreview = preview
-            }
-        default:
-            break
-        }
-    }
-
-    private func upsertTurn(seq: UInt64, prompt: String, at: Date?) {
-        if let idx = turns.lastIndex(where: { $0.seq == seq }) {
-            turns[idx].prompt = prompt
-            turns[idx].at = at
-        } else if let last = turns.last, seq < last.seq {
-            let idx = turns.firstIndex { $0.seq > seq } ?? turns.endIndex
-            turns.insert(TimelineTurn(seq: seq, prompt: prompt, replyPreview: nil, at: at), at: idx)
-        } else {
-            turns.append(TimelineTurn(seq: seq, prompt: prompt, replyPreview: nil, at: at))
-        }
-    }
-}
-
-/// What the core's timeline watch says, in order, on the main actor.
-enum TimelineEvent: Sendable {
-    case delta(TimelineDelta)
-    case end(String?)
-}
-
-/// The core's timeline listener: it only yields into a stream the store
-/// reads on the main actor.
-nonisolated final class TimelineEvents: TimelineListener {
-    private let continuation: AsyncStream<TimelineEvent>.Continuation
-
-    init(_ continuation: AsyncStream<TimelineEvent>.Continuation) {
-        self.continuation = continuation
-    }
-
-    func onDelta(delta: TimelineDelta) { continuation.yield(.delta(delta)) }
-    func onEnd(error: String?) {
-        continuation.yield(.end(error))
-        continuation.finish()
-    }
-}
-
 extension CoreStore {
-    /// How many items a page reads.
-    static let timelinePage: UInt32 = 60
-    /// Minimum folded visible rows after an initial tail read before we stop
-    /// pulling extra older pages (prevents a long run of tool calls that
-    /// collapses into one pill from leaving the initial viewport nearly empty).
-    static let minInitialVisibleRows = 8
-    /// Minimum net new folded rows when the user clicks "Show earlier".
-    static let minLoadOlderVisibleRows = 4
-    /// Hard cap on automatic extra pages per load so extreme tool loops stay fast.
-    static let maxAutoPages = 5
+    /// How many items a page reads (the shared paging policy,
+    /// `SessionTimeline`'s).
+    static var timelinePage: UInt32 { SessionTimeline.page }
 
     /// The session id whose conversation `place` shows, when any.
     private func timelineSessionId(for place: Place) -> String? {
@@ -184,24 +50,12 @@ extension CoreStore {
     /// Read the session's tail again and follow it from there.
     func readTail(_ t: SessionTimeline) async {
         guard let core else { return }
+        let sessionId = t.sessionId
         do {
-            let page = try await core.timeline(sessionId: t.sessionId, before: nil, limit: Self.timelinePage)
-            guard timeline === t else { return }
-            t.replace(with: page)
-            var extraPages = 0
-            while page.available,
-                  t.hasOlder,
-                  t.rows.count < Self.minInitialVisibleRows,
-                  extraPages < Self.maxAutoPages,
-                  let first = t.firstSeq
-            {
-                let older = try await core.timeline(sessionId: t.sessionId, before: first, limit: Self.timelinePage)
-                guard timeline === t else { return }
-                t.prepend(older)
-                extraPages += 1
-                if t.firstSeq == first { break }
-            }
-            if page.available { follow(t) }
+            let available = try await t.readTail({ before in
+                try await core.timeline(sessionId: sessionId, before: before, limit: Self.timelinePage)
+            }, current: { timeline === t })
+            if available == true { follow(t) }
         } catch {
             guard timeline === t else { return }
             t.loading = false
@@ -211,22 +65,12 @@ extension CoreStore {
 
     /// The page before the first item read.
     func loadOlder() async {
-        guard let core, let t = timeline, t.hasOlder, !t.loadingOlder, let first = t.firstSeq else { return }
-        t.loadingOlder = true
-        defer { t.loadingOlder = false }
-        let startRows = t.rows.count
-        var cursor = first
-        var pages = 0
+        guard let core, let t = timeline else { return }
+        let sessionId = t.sessionId
         do {
-            while t.hasOlder, pages < Self.maxAutoPages {
-                let page = try await core.timeline(sessionId: t.sessionId, before: cursor, limit: Self.timelinePage)
-                guard timeline === t else { return }
-                t.prepend(page)
-                pages += 1
-                guard let nextFirst = t.firstSeq, nextFirst != cursor else { break }
-                cursor = nextFirst
-                if t.rows.count - startRows >= Self.minLoadOlderVisibleRows { break }
-            }
+            try await t.loadOlder({ before in
+                try await core.timeline(sessionId: sessionId, before: before, limit: Self.timelinePage)
+            }, current: { timeline === t })
         } catch {
             t.error = describe(error)
         }
