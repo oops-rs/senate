@@ -26,7 +26,7 @@
       "children": [
         {
           "path": "<PRODUCTS>/SenateCore.framework",
-          "id": "B728A37830BECB30002ECBE5",
+          "id": "B7ECADC830CD4E2D006B856F",
           "type": "wrapper.framework",
           "index": false,
           "target-membership": [
@@ -34,8 +34,8 @@
             { "build-phase": "Senate/copy/Embed Frameworks", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" },
           ],
         },
-        { "path": "<PRODUCTS>/Senate.app", "id": "B7955C8B30BECB3900137533", "type": "wrapper.application", "index": false },
-        { "path": "<PRODUCTS>/SenateTests.xctest", "id": "B7EF063230BECB5000612B5C", "type": "wrapper.cfbundle", "index": false },
+        { "path": "<PRODUCTS>/Senate.app", "id": "B70A034130CD4E3500DEBF52", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/SenateTests.xctest", "id": "B785F7E230CD4E4B00BA3B6F", "type": "wrapper.cfbundle", "index": false },
       ],
     }, {
       "kind": "group",
@@ -72,13 +72,8 @@
             { "path": "conversation.js", "target-membership": [ "Senate/resources" ] },
             { "path": "style-senate.css", "target-membership": [ "Senate/resources" ] },
           ],
-        }, {
-          "kind": "group",
-          "path": "swift",
-          "children": [
-            { "path": "ConversationRows.swift", "target-membership": [ "Senate/compile-sources" ] },
-          ],
         },
+        { "kind": "folder", "path": "swift", "target-membership": [ "Senate" ] },
       ],
     },
     { "kind": "folder", "path": "SenateTests", "target-membership": [ "SenateTests" ] },
@@ -86,7 +81,7 @@
   "targets": [
     {
       "name": "RustCore",
-      "id": "B72444E130BECB2F00D20593",
+      "id": "B7E9E58830CD4E2C009CB54F",
       "kind": "aggregate",
       "build-phases": [
         {
@@ -102,7 +97,7 @@
       ],
     }, {
       "name": "SenateCore",
-      "id": "B728A37730BECB30002ECBE5",
+      "id": "B7ECADC730CD4E2D006B856F",
       "product": "Products/SenateCore.framework",
       "product-type": "framework",
       "dependencies": [
@@ -136,7 +131,7 @@
       },
     }, {
       "name": "Senate",
-      "id": "B7955C8A30BECB3800137533",
+      "id": "B70A034030CD4E3500DEBF52",
       "product": "Products/Senate.app",
       "product-type": "application",
       "dependencies": [
@@ -180,7 +175,7 @@
       },
     }, {
       "name": "SenateTests",
-      "id": "B7EF063130BECB5000612B5C",
+      "id": "B785F7E130CD4E4B00BA3B6F",
       "product": "Products/SenateTests.xctest",
       "product-type": "bundle.unit-test",
       "dependencies": [
@@ -215,7 +210,7 @@
     "GCC_OPTIMIZATION_LEVEL[config=Debug]": "0",
     "IPHONEOS_DEPLOYMENT_TARGET": "27.2",
     "LOCALIZATION_PREFERS_STRING_CATALOGS": "YES",
-    "MARKETING_VERSION": "0.17.2",
+    "MARKETING_VERSION": "0.31.1",
     "ONLY_ACTIVE_ARCH[config=Debug]": "YES",
     "SDKROOT": "iphoneos",
     "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator",

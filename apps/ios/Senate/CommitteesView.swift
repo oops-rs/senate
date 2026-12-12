@@ -333,7 +333,7 @@ private struct CommitteeThreadRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text(MentionText.plain(thread.title, committee: committee))
+                Text(Mentions.shared.plain(thread.title, committee: committee))
                     .font(.headline)
                     .foregroundStyle(thread.state == "archived" ? .secondary : .primary)
                     .lineLimit(2)
@@ -341,7 +341,7 @@ private struct CommitteeThreadRow: View {
             HStack(spacing: 6) {
                 Text("#\(thread.root)").font(.caption2.monospaced())
                 Text("·")
-                Text(MentionText.plain(thread.opener, committee: committee)).lineLimit(1)
+                Text(Mentions.shared.plain(thread.opener, committee: committee)).lineLimit(1)
                 if let lastAt = thread.lastAt {
                     Spacer()
                     Text(lastAt, style: .relative)
@@ -352,9 +352,9 @@ private struct CommitteeThreadRow: View {
             HStack(spacing: 6) {
                 Tag(thread.state, tint: stateTint)
                 if let escalated = thread.escalatedTo {
-                    Tag(MentionText.plain(escalated, committee: committee), tint: .orange)
+                    Tag(Mentions.shared.plain(escalated, committee: committee), tint: .orange)
                 } else if let waits = thread.waitsOn {
-                    Tag(MentionText.plain(waits, committee: committee), tint: .purple)
+                    Tag(Mentions.shared.plain(waits, committee: committee), tint: .purple)
                 }
             }
         }
@@ -362,80 +362,197 @@ private struct CommitteeThreadRow: View {
     }
 }
 
-/// Conference detail: compact header + info popover so the room messages fill
-/// vertical height, plus bottom composer when in session.
+/// Conference detail on the shared conversation page (Markdown as on the
+/// Mac), with a compact header + info popover, the convener's controls
+/// (Start while convening, Adjourn while active) and a bottom composer.
 struct ConferenceDetail: View {
     @Environment(CoreStore.self) private var store
     let id: String
     @State private var detail: ConferenceDetailView?
+    @State private var problem: String?
     @State private var text = ""
     @State private var showInfo = false
+    @State private var adjourning = false
+
+    private var state: String? { detail?.summary.state }
 
     var body: some View {
-        List {
-            if let detail {
-                ForEach(detail.events, id: \.seq) { EventRow(event: $0, committee: detail.summary.id) }
-                if let report = detail.summary.report {
-                    Section(String(localized: "Report")) { Text(report.summary) }
-                }
-            } else {
-                ProgressView()
-            }
-        }
-        .listStyle(.plain)
-        .safeAreaInset(edge: .bottom) {
-            if detail?.summary.state == "adjourned" {
-                Text(String(localized: "This conference is adjourned."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(.bar)
-            } else {
-                Composer(text: $text, placeholder: String(localized: "Post"), canSend: store.canControl) {
-                    let body = text
-                    var posted: ConferenceDetailView?
-                    let ok = await store.control("conference") { core in
-                        posted = try await core.postConferenceMessage(id: id, body: body)
-                    }
-                    if ok {
-                        text = ""
-                        detail = posted ?? detail
+        ConversationView(content: detail.map { .conference($0) }, person: store.state?.person)
+            .ignoresSafeArea(edges: .bottom)
+            .overlay {
+                if detail == nil {
+                    if let problem {
+                        ContentUnavailableView(String(localized: "Cannot read this conference"),
+                                               systemImage: "exclamationmark.bubble", description: Text(problem))
+                    } else {
+                        ProgressView()
                     }
                 }
             }
-        }
-        .navigationTitle(detail?.summary.topic ?? "")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
-                    Text(detail?.summary.topic ?? id)
-                        .font(.headline)
-                        .lineLimit(1)
-                    if let summary = detail?.summary {
-                        HStack(spacing: 4) {
-                            Tag(summary.stateLabel, tint: summary.state == "adjourned" ? .gray : .blue)
-                            Text(String(localized: "\(summary.seats.count) seats"))
-                                .font(.caption2)
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 0) {
+                    if state == "adjourned" {
+                        VStack(spacing: 4) {
+                            Text(String(localized: "This conference is adjourned."))
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if let report = detail?.summary.report {
+                                Text(Mentions.shared.plain(report.summary, committee: nil))
+                                    .font(.footnote)
+                                    .lineLimit(3)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                    } else {
+                        controls
+                        Composer(text: $text, placeholder: String(localized: "Post"), canSend: store.canControl) {
+                            let body = text
+                            var posted: ConferenceDetailView?
+                            let ok = await store.control("conference") { core in
+                                posted = try await core.postConferenceMessage(id: id, body: body)
+                            }
+                            if ok {
+                                text = ""
+                                detail = posted ?? detail
+                            }
                         }
                     }
                 }
+                .background(.bar)
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button(String(localized: "Info"), systemImage: "info.circle") { showInfo = true }
-                    .disabled(detail == nil)
-                    .popover(isPresented: $showInfo) {
+            .navigationTitle(detail?.summary.topic ?? "")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text(detail?.summary.topic ?? id)
+                            .font(.headline)
+                            .lineLimit(1)
                         if let summary = detail?.summary {
-                            ConferenceInfoPopover(summary: summary)
-                                .presentationCompactAdaptation(.popover)
+                            HStack(spacing: 4) {
+                                Tag(summary.stateLabel, tint: summary.state == "adjourned" ? .gray : .blue)
+                                Text(String(localized: "\(summary.seats.count) seats"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button(String(localized: "Info"), systemImage: "info.circle") { showInfo = true }
+                        .disabled(detail == nil)
+                        .popover(isPresented: $showInfo) {
+                            if let summary = detail?.summary {
+                                ConferenceInfoPopover(summary: summary)
+                                    .presentationCompactAdaptation(.popover)
+                            }
+                        }
+                    Button(String(localized: "Refresh"), systemImage: "arrow.clockwise") {
+                        Task { await load() }
+                    }
+                }
+            }
+            .sheet(isPresented: $adjourning) {
+                AdjournSheet { summary, decisions in
+                    let ok = await store.control("conference-adjourn") { core in
+                        _ = try await core.adjournConference(id: id, summary: summary, decisions: decisions)
+                    }
+                    if ok { await load() }
+                    return ok
+                }
+            }
+            .task(id: id) { await load() }
+    }
+
+    /// Start (while convening) and Adjourn (while convening or in session).
+    @ViewBuilder private var controls: some View {
+        if state == "convening" || state == "in_session" {
+            HStack(spacing: 8) {
+                if state == "convening" {
+                    Button(String(localized: "Start"), systemImage: "play.fill") {
+                        Task {
+                            let ok = await store.control("conference-start") { core in
+                                _ = try await core.startConference(id: id)
+                            }
+                            if ok { await load() }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Spacer(minLength: 0)
+                Button(String(localized: "Adjourn"), systemImage: "stop.circle") { adjourning = true }
+                    .buttonStyle(.bordered)
+            }
+            .controlSize(.small)
+            .disabled(!store.canControl || store.busy.contains { $0.hasPrefix("conference-") })
+            .padding(.horizontal)
+            .padding(.top, 8)
+        }
+    }
+
+    private func load() async {
+        guard let core = store.core else { return }
+        do {
+            detail = try await core.conferenceDetail(id: id)
+            problem = nil
+        } catch {
+            problem = store.describe(error)
+        }
+    }
+}
+
+/// Adjourning a conference: its summary and the decisions it reached, one
+/// per line.
+private struct AdjournSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let adjourn: (String, [String]) async -> Bool
+    @State private var summary = ""
+    @State private var decisions = ""
+    @State private var working = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(String(localized: "Summary")) {
+                    TextField(String(localized: "What the conference concluded"), text: $summary, axis: .vertical)
+                        .lineLimit(3...8)
+                }
+                Section {
+                    TextField(String(localized: "One decision per line"), text: $decisions, axis: .vertical)
+                        .lineLimit(2...8)
+                } header: {
+                    Text(String(localized: "Decisions"))
+                }
+            }
+            .navigationTitle(String(localized: "Adjourn"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "Cancel")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if working {
+                        ProgressView()
+                    } else {
+                        Button(String(localized: "Adjourn")) {
+                            let lines = decisions.split(whereSeparator: \.isNewline)
+                                .map { $0.trimmingCharacters(in: .whitespaces) }
+                                .filter { !$0.isEmpty }
+                            let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                            working = true
+                            Task {
+                                let ok = await adjourn(text, lines)
+                                working = false
+                                if ok { dismiss() }
+                            }
+                        }
+                        .disabled(summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
             }
         }
-        .task(id: id) { detail = try? await store.core?.conferenceDetail(id: id) }
-        .refreshable { detail = try? await store.core?.conferenceDetail(id: id) }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -447,8 +564,13 @@ private struct ConferenceInfoPopover: View {
             Text(summary.topic).font(.headline)
             LabeledContent(String(localized: "ID"), value: summary.id)
                 .font(.caption.monospaced())
-            LabeledContent(String(localized: "Convener"), value: MentionText.plain(summary.convener, committee: nil))
+            LabeledContent(String(localized: "Convener"), value: Mentions.shared.plain(summary.convener, committee: nil))
             LabeledContent(String(localized: "Round"), value: "\(summary.round)")
+            if let report = summary.report {
+                Divider()
+                Text(String(localized: "Report")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(Mentions.shared.plain(report.summary, committee: nil)).font(.caption)
+            }
             if !summary.seats.isEmpty {
                 Divider()
                 Text(String(localized: "Seats")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)

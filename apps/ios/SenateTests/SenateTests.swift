@@ -373,10 +373,10 @@ struct LinkTests {
     }
 
     @Test func blockIdsFromThePageAreChecked() {
-        #expect(ConversationPage.isBlockId("12:3"))
-        #expect(!ConversationPage.isBlockId("12:"))
-        #expect(!ConversationPage.isBlockId("a:3"))
-        #expect(!ConversationPage.isBlockId("1:2:3"))
+        #expect(ConversationMarkdown.isBlockId("12:3"))
+        #expect(!ConversationMarkdown.isBlockId("12:"))
+        #expect(!ConversationMarkdown.isBlockId("a:3"))
+        #expect(!ConversationMarkdown.isBlockId("1:2:3"))
     }
 }
 
@@ -504,5 +504,75 @@ struct ConversationRowsTests {
         } else {
             Issue.record("two calls back to back are one group")
         }
+    }
+}
+
+/// The layer shared with the Mac (apps/shared/swift), as iOS builds it.
+@MainActor
+struct SharedLayerTests {
+    private func rows(_ ids: [UInt64]) -> [ConversationDiff.Row] {
+        ids.map { id in ConversationDiff.Row(id: id, value: id) { ["id": id] } }
+    }
+
+    @Test func thePageHearsResetsPrependsAndUpserts() {
+        #expect(ConversationDiff.prepended([10, 11, 12], [1, 2, 10, 11, 12]) ?? (-1, -1) == (0, 2))
+        #expect(ConversationDiff.prepended([10, 11], [10, 11, 12]) == nil)
+
+        var diff = ConversationDiff()
+        #expect(diff.op(rows([10, 11]), firstScreen: { [] }).op["type"] as? String == "reset")
+        diff.commit(rows([10, 11]), state: ["hasOlder": true])
+        #expect(diff.shows(10) && !diff.shows(9))
+        #expect(diff.op(rows([8, 9, 10, 11]), firstScreen: { [] }).op["type"] as? String == "prepend")
+        let newer = diff.op(rows([10, 11, 12]), firstScreen: { [] })
+        #expect(newer.op["type"] as? String == "upsert")
+        #expect((newer.op["rows"] as? [[String: Any]])?.count == 1, "only the new row")
+        #expect(!diff.op(rows([10, 11]), firstScreen: { [] }).rowsChanged)
+        diff.clear()
+        #expect(diff.op(rows([10, 11]), firstScreen: { [] }).op["type"] as? String == "reset")
+    }
+
+    @Test func aSparseTailReadsOlderPagesUntilItFillsAScreen() async throws {
+        func page(before: UInt64?) -> TimelinePage {
+            let end = before ?? 101
+            let items = (end - 3..<end).map { TimelineEntry(seq: $0, at: nil, truncated: false, body: .user(text: "\($0)")) }
+            return TimelinePage(sessionId: "s", available: true, unavailable: nil, items: items, hasOlder: end - 3 > 1,
+                                firstSeq: items.first?.seq, lastSeq: items.last?.seq, working: false, turns: [])
+        }
+        let t = SessionTimeline(sessionId: "s")
+        var reads: [UInt64?] = []
+        let available = try await t.readTail({ before in
+            reads.append(before)
+            return page(before: before)
+        }, current: { true })
+        #expect(available == true)
+        #expect(reads == [nil, 98, 95])
+        #expect(t.rows.count == 9 && t.firstSeq == 92 && t.lastSeq == 100)
+
+        reads = []
+        try await t.loadOlder({ before in
+            reads.append(before)
+            return page(before: before)
+        }, current: { true })
+        #expect(reads == [92, 89], "until a few more rows show")
+        #expect(t.firstSeq == 86)
+
+        let abandoned = SessionTimeline(sessionId: "s")
+        #expect(try await abandoned.readTail({ page(before: $0) }, current: { false }) == nil)
+    }
+
+    @Test func aPersonsOwnSenateMessageIsTheirs() {
+        let mine = SenateLine(committee: "c", seq: 1, thread: 7, from: "[senator::wendell]", kind: "request",
+                              kindLabel: "request", text: "go")
+        #expect(mine.isFromPerson("wendell"))
+        #expect(!mine.isFromPerson("someone-else"))
+        #expect(!mine.isFromPerson(nil))
+    }
+
+    @Test func aReplyPillOfUnknownCountSaysViewThread() {
+        let pill = ThreadPill(committee: "c", root: 7, summary: nil, unread: false)
+        #expect(pill.encoded["count"] as? Int == -1)
+        #expect(pill.label == "View thread", "the key is in the iOS string catalog")
+        #expect(Theme.contentFont.contains("SF Pro"))
+        #expect(ConversationTheme.vars()["light-accent"] == "rgb(47 82 192)")
     }
 }

@@ -16,8 +16,8 @@ struct DocketRow: View {
                 Spacer()
                 Text(item.since, style: .relative).font(.caption2).foregroundStyle(.secondary)
             }
-            Text(MentionText.plain(item.body, committee: item.committee)).lineLimit(3)
-            Text(MentionText.plain(item.why, committee: item.committee))
+            Text(Mentions.shared.plain(item.body, committee: item.committee)).lineLimit(3)
+            Text(Mentions.shared.plain(item.why, committee: item.committee))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)

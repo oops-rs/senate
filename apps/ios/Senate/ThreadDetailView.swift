@@ -1,8 +1,11 @@
 import SenateCore
 import SwiftUI
 
-/// One thread, root first, read as the person (which marks it seen), with
-/// a compact header + info popover and a reply box.
+/// One thread, root first, read as the person (which marks it seen), on
+/// the shared conversation page (Markdown with code blocks, highlighting,
+/// tables, status blocks and copy buttons, as on the Mac), with a compact
+/// header + info popover, its actions (Take, Accept, Close with an
+/// optional decision) and a reply box.
 struct ThreadDetailView: View {
     @Environment(CoreStore.self) private var store
     let ref: Router.ThreadRef
@@ -11,94 +14,135 @@ struct ThreadDetailView: View {
     @State private var problem: String?
     @State private var reply = ""
     @State private var showInfo = false
+    @State private var closing = false
+    @State private var decision = ""
+
+    /// When the thread last changed, as the Inbox knows it: read again then.
+    private var revision: UInt64? {
+        store.state?.inboxFeed.items.lazy.compactMap { item -> UInt64? in
+            guard case let .thread(thread) = item.payload, thread.committee == ref.committee,
+                  thread.rootSeq == ref.root else { return nil }
+            return thread.updated
+        }.first
+    }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            List {
-                if let view {
-                    ForEach(view.events, id: \.seq) { event in
-                        EventRow(event: event, committee: view.committee).id(event.seq)
+        ConversationView(content: view.map { .thread($0) }, person: store.state?.person)
+            .ignoresSafeArea(edges: .bottom)
+            .overlay {
+                if view == nil {
+                    if let problem {
+                        ContentUnavailableView(String(localized: "Cannot read this thread"), systemImage: "exclamationmark.bubble",
+                                               description: Text(problem))
+                    } else {
+                        ProgressView()
                     }
-                } else if let problem {
-                    Text(problem).foregroundStyle(.red)
-                } else {
-                    ProgressView()
                 }
             }
-            .listStyle(.plain)
-            .onChange(of: view?.events.last?.seq) { _, last in
-                if let last { proxy.scrollTo(last, anchor: .bottom) }
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            Composer(text: $reply, placeholder: String(localized: "Reply"), canSend: store.canControl) {
-                let body = reply
-                let ok = await store.control("reply") { core in
-                    try await core.reply(committee: ref.committee, thread: ref.root, body: body)
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 0) {
+                    actionBar
+                    Composer(text: $reply, placeholder: String(localized: "Reply"), canSend: store.canControl) {
+                        let body = reply
+                        let ok = await store.control("reply") { core in
+                            try await core.reply(committee: ref.committee, thread: ref.root, body: body)
+                        }
+                        if ok {
+                            reply = ""
+                            await load()
+                        }
+                    }
                 }
-                if ok {
-                    reply = ""
+                .background(.bar)
+            }
+            .navigationTitle(view?.title ?? "")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text(view.map { Mentions.shared.plain($0.title, committee: $0.committee) } ?? "#\(ref.root)")
+                            .font(.headline)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(ref.committee).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            if let state = view?.stateLabel {
+                                Tag(state, tint: .gray)
+                            }
+                            if let phase = view?.phase {
+                                Tag(phase, tint: .blue)
+                            }
+                            if view?.awaitingAcceptance == true {
+                                Tag(String(localized: "to accept"), tint: .orange)
+                            }
+                        }
+                    }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let view {
+                        Button(String(localized: "Info"), systemImage: "info.circle") { showInfo = true }
+                            .popover(isPresented: $showInfo) {
+                                ThreadInfoPopover(view: view)
+                                    .presentationCompactAdaptation(.popover)
+                            }
+                    }
+                    Button(String(localized: "Refresh"), systemImage: "arrow.clockwise") {
+                        Task { await load() }
+                    }
+                }
+            }
+            .alert(String(localized: "Close this thread?"), isPresented: $closing) {
+                TextField(String(localized: "Decision (optional)"), text: $decision)
+                Button(String(localized: "Close"), role: .destructive) { Task { await close() } }
+                Button(String(localized: "Cancel"), role: .cancel) { decision = "" }
+            } message: {
+                Text("A decision, when written, is recorded in the thread in your name before it closes.")
+            }
+            .task(id: ref) { await load() }
+            .onChange(of: revision) { Task { await load() } }
+    }
+
+    /// Take, Accept and Close, over the reply box.
+    private var actionBar: some View {
+        let archived = view?.state == "archived"
+        return HStack(spacing: 8) {
+            Button(String(localized: "Take"), systemImage: "hand.raised") {
+                Task {
+                    await store.control("take") { try await $0.take(committee: ref.committee, thread: ref.root) }
                     await load()
                 }
             }
-        }
-        .navigationTitle(view?.title ?? "")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
-                    Text(view.map { MentionText.plain($0.title, committee: $0.committee) } ?? "#\(ref.root)")
-                        .font(.headline)
-                        .lineLimit(1)
-                    HStack(spacing: 4) {
-                        Text(ref.committee).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                        if let state = view?.stateLabel {
-                            Tag(state, tint: .gray)
-                        }
-                        if let phase = view?.phase {
-                            Tag(phase, tint: .blue)
-                        }
-                        if view?.awaitingAcceptance == true {
-                            Tag(String(localized: "to accept"), tint: .orange)
-                        }
+            if view?.awaitingAcceptance == true {
+                Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
+                    Task {
+                        await store.control("accept") { try await $0.accept(committee: ref.committee, thread: ref.root) }
+                        await load()
                     }
                 }
+                .tint(Theme.success)
             }
-            ToolbarItemGroup(placement: .primaryAction) {
-                if let view {
-                    Button(String(localized: "Info"), systemImage: "info.circle") { showInfo = true }
-                        .popover(isPresented: $showInfo) {
-                            ThreadInfoPopover(view: view)
-                                .presentationCompactAdaptation(.popover)
-                        }
-                }
-                Menu {
-                    Button(String(localized: "Take"), systemImage: "hand.raised") {
-                        Task {
-                            await store.control("take") { try await $0.take(committee: ref.committee, thread: ref.root) }
-                            await load()
-                        }
-                    }
-                    Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
-                        Task {
-                            await store.control("accept") { try await $0.accept(committee: ref.committee, thread: ref.root) }
-                            await load()
-                        }
-                    }
-                    Button(String(localized: "Close"), systemImage: "xmark.circle") {
-                        Task {
-                            await store.control("close") { try await $0.close(committee: ref.committee, thread: ref.root) }
-                            await load()
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .disabled(!store.canControl)
+            Spacer(minLength: 0)
+            Button(String(localized: "Close"), systemImage: "archivebox", role: .destructive) { closing = true }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(!store.canControl || view == nil || archived)
+        .padding(.horizontal)
+        .padding(.top, 8)
+    }
+
+    /// Close the thread, recording the decision written first (the
+    /// person's own, `closeThreadWithDecision`); with none, only close.
+    private func close() async {
+        let summary = decision.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = await store.control("close") { core in
+            if !summary.isEmpty, let app = core as? AppCore {
+                try await closeThreadWithDecision(core: app, committee: ref.committee, thread: ref.root, decision: summary)
+            } else {
+                try await core.close(committee: ref.committee, thread: ref.root)
             }
         }
-        .task(id: ref) { await load() }
-        .refreshable { await load() }
+        if ok { decision = "" }
+        await load()
     }
 
     private func load() async {
@@ -112,12 +156,36 @@ struct ThreadDetailView: View {
     }
 }
 
+/// A thread over the page that opened it (a reply pill, a Senate card):
+/// a sheet on iPhone (half height first), a sheet on iPad.
+struct ThreadSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let ref: Router.ThreadRef
+
+    var body: some View {
+        NavigationStack {
+            ThreadDetailView(ref: ref)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(String(localized: "Done")) { dismiss() }
+                    }
+                }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+extension Router.ThreadRef: Identifiable {
+    var id: String { "\(committee):\(root)" }
+}
+
 private struct ThreadInfoPopover: View {
     let view: ThreadView
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(MentionText.plain(view.title, committee: view.committee)).font(.headline)
+            Text(Mentions.shared.plain(view.title, committee: view.committee)).font(.headline)
             Divider()
             LabeledContent(String(localized: "Thread"), value: "#\(view.root)")
                 .font(.caption.monospaced())
@@ -134,7 +202,7 @@ private struct ThreadInfoPopover: View {
                     .font(.caption)
             }
             if let next = view.nextOwner {
-                LabeledContent(String(localized: "Next"), value: MentionText.plain(next, committee: view.committee))
+                LabeledContent(String(localized: "Next"), value: Mentions.shared.plain(next, committee: view.committee))
                     .font(.caption)
             }
             if !view.artifacts.isEmpty {
@@ -155,7 +223,8 @@ private struct ThreadInfoPopover: View {
     }
 }
 
-/// An event in a thread: who, what kind, when, its Markdown body.
+/// An event in a thread, natively (the desk's item): who, what kind,
+/// when, its Markdown body.
 struct EventRow: View {
     let event: ThreadEvent
     let committee: String
@@ -163,19 +232,19 @@ struct EventRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text(MentionText.plain(event.by, committee: committee)).font(.subheadline.weight(.semibold))
+                Text(Mentions.shared.plain(event.by, committee: committee)).font(.subheadline.weight(.semibold))
                 Text(event.kindLabel).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Text(event.at, style: .relative).font(.caption2).foregroundStyle(.secondary)
             }
             if let via = event.via {
-                Text(MentionText.plain(via, committee: committee)).font(.caption).foregroundStyle(.secondary)
+                Text(Mentions.shared.plain(via, committee: committee)).font(.caption).foregroundStyle(.secondary)
             }
             if let badge = event.executionAuthBadge { Tag(badge, tint: .purple) }
             if let status = event.status {
                 StatusBlock(status: status, committee: committee)
             } else {
-                Text(MentionText.markdown(event.body, committee: committee))
+                Text(Mentions.shared.markdown(event.body, committee: committee))
                     .font(.body)
                     .textSelection(.enabled)
             }
@@ -191,7 +260,7 @@ struct StatusBlock: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(MentionText.plain(status.line, committee: committee)).font(.subheadline)
+            Text(Mentions.shared.plain(status.line, committee: committee)).font(.subheadline)
             ForEach(Array(status.steps.enumerated()), id: \.offset) { _, step in
                 Label(step.label, systemImage: step.done ? "checkmark.circle.fill" : "circle")
                     .font(.caption)
@@ -203,26 +272,21 @@ struct StatusBlock: View {
                 }
             }
             if let reason = status.reason {
-                Text(MentionText.markdown(reason, committee: committee)).font(.callout)
+                Text(Mentions.shared.markdown(reason, committee: committee)).font(.callout)
             }
         }
     }
 }
 
-/// Names as the person reads them, and Markdown as attributed text. The
-/// core resolves `[senator::x]` mentions to the names people use.
-enum MentionText {
-    static func plain(_ text: String, committee: String?) -> String {
-        splitMentions(text: text, committee: committee).map { $0.display ?? $0.text }.joined()
-    }
-
-    static func markdown(_ text: String, committee: String?) -> AttributedString {
+extension Mentions {
+    /// Names as the person reads them, and inline Markdown as attributed
+    /// text (the desk's event rows); only web links open from here.
+    func markdown(_ text: String, committee: String?) -> AttributedString {
         let named = plain(text, committee: committee)
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         guard var attributed = try? AttributedString(markdown: named, options: options) else {
             return AttributedString(named)
         }
-        // Only web links open from here.
         for run in attributed.runs {
             if let url = run.link, !["http", "https", "mailto"].contains(url.scheme ?? "") {
                 attributed[run.range].link = nil

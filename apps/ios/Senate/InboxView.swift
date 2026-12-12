@@ -195,8 +195,8 @@ private struct InboxFilterBar: View {
             .font(.subheadline.weight(active ? .semibold : .regular))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(active ? Color.accentColor : Color.secondary.opacity(0.14), in: .capsule)
-            .foregroundStyle(active ? Color.white : .primary)
+            .background(active ? Theme.primary : Color.secondary.opacity(0.14), in: .capsule)
+            .foregroundStyle(active ? Theme.onPrimary : .primary)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -319,17 +319,17 @@ struct InboxThreadRow: View {
 
     private var tint: Color {
         switch thread.state {
-        case .needsAction: Color.orange
-        case .done: Color.accentColor
-        case .inProgress: Color.secondary
+        case .needsAction: Theme.attention
+        case .done: Theme.primary
+        case .inProgress: Theme.onSurfaceVariant
         }
     }
 
     private var detail: String? {
         let parts = [thread.summary ?? thread.originLabel,
-                     thread.nextOwner.map { String(localized: "Next: \(MentionText.plain($0, committee: thread.committee))") }]
+                     thread.nextOwner.map { String(localized: "Next: \(Mentions.shared.plain($0, committee: thread.committee))") }]
             .compactMap { $0 }.filter { !$0.isEmpty }
-        return parts.isEmpty ? nil : MentionText.plain(parts.joined(separator: " · "), committee: thread.committee)
+        return parts.isEmpty ? nil : Mentions.shared.plain(parts.joined(separator: " · "), committee: thread.committee)
     }
 
     var body: some View {
@@ -340,11 +340,11 @@ struct InboxThreadRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(MentionText.plain(thread.title, committee: thread.committee))
+                    Text(Mentions.shared.plain(thread.title, committee: thread.committee))
                         .font(.headline.weight(thread.unread ? .semibold : .regular))
                         .lineLimit(2)
                     if thread.unread {
-                        Circle().fill(Color.accentColor).frame(width: 8, height: 8)
+                        Circle().fill(Theme.primary).frame(width: 8, height: 8)
                             .accessibilityLabel(String(localized: "Unread"))
                     }
                 }
@@ -460,7 +460,7 @@ struct ApprovalRow: View {
                 try await core.approve(id: approval.id, decision: decision, userVerified: true)
             }
             .buttonStyle(.bordered)
-            .tint(action == .allow ? Color.accentColor : nil)
+            .tint(action == .allow ? Theme.primary : nil)
         }
     }
 }

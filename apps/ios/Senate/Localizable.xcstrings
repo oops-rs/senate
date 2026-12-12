@@ -81,6 +81,16 @@
         }
       }
     },
+    "A decision, when written, is recorded in the thread in your name before it closes.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果写了决定，会在关闭前以你的名义记录到话题中。"
+          }
+        }
+      }
+    },
     "A permission prompt%@ waits in its terminal.": {
       "localizations": {
         "zh-Hans": {
@@ -137,6 +147,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "地址"
+          }
+        }
+      }
+    },
+    "Adjourn": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "休会"
           }
         }
       }
@@ -381,6 +401,26 @@
         }
       }
     },
+    "Cannot read this conference": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取此会议"
+          }
+        }
+      }
+    },
+    "Cannot read this thread": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取此话题"
+          }
+        }
+      }
+    },
     "Chair": {
       "localizations": {
         "zh-Hans": {
@@ -417,6 +457,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "关闭"
+          }
+        }
+      }
+    },
+    "Close this thread?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭此话题？"
           }
         }
       }
@@ -551,6 +601,26 @@
         }
       }
     },
+    "Decision (optional)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "决定（可选）"
+          }
+        }
+      }
+    },
+    "Decisions": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "决定"
+          }
+        }
+      }
+    },
     "Deny": {
       "localizations": {
         "zh-Hans": {
@@ -567,6 +637,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "拒绝 %@"
+          }
+        }
+      }
+    },
+    "Deny and stop": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拒绝并停止"
           }
         }
       }
@@ -661,6 +741,16 @@
         }
       }
     },
+    "Gates": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "闸门"
+          }
+        }
+      }
+    },
     "Grant": {
       "localizations": {
         "zh-Hans": {
@@ -727,6 +817,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "忽略执行授权"
+          }
+        }
+      }
+    },
+    "In Progress": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进行中"
           }
         }
       }
@@ -891,6 +991,26 @@
         }
       }
     },
+    "Needs Me": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待我处理"
+          }
+        }
+      }
+    },
+    "Needs You": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要你"
+          }
+        }
+      }
+    },
     "New session": {
       "localizations": {
         "zh-Hans": {
@@ -1051,6 +1171,16 @@
         }
       }
     },
+    "Nothing needs you.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有需要你处理的事。"
+          }
+        }
+      }
+    },
     "Nothing waits for you.": {
       "localizations": {
         "zh-Hans": {
@@ -1087,6 +1217,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "此网络上"
+          }
+        }
+      }
+    },
+    "One decision per line": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每行一项决定"
+          }
+        }
+      }
+    },
+    "Open terminal": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开终端"
           }
         }
       }
@@ -1237,6 +1387,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "重新连接"
+          }
+        }
+      }
+    },
+    "Refresh": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新"
           }
         }
       }
@@ -1401,6 +1561,16 @@
         }
       }
     },
+    "Sent": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已发出"
+          }
+        }
+      }
+    },
     "Session ID": {
       "localizations": {
         "zh-Hans": {
@@ -1527,6 +1697,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "停止"
+          }
+        }
+      }
+    },
+    "Summary": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "总结"
           }
         }
       }
@@ -1841,6 +2021,16 @@
         }
       }
     },
+    "What the conference concluded": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会议得出的结论"
+          }
+        }
+      }
+    },
     "Where": {
       "localizations": {
         "zh-Hans": {
@@ -1911,6 +2101,23 @@
         }
       }
     },
+    "a11y.ids": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IDs"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ID"
+          }
+        }
+      }
+    },
     "attach": {
       "localizations": {
         "zh-Hans": {
@@ -1931,12 +2138,63 @@
         }
       }
     },
+    "copy.senator_alias": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Senator Alias"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝代理别名"
+          }
+        }
+      }
+    },
+    "copy.senator_id": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Senator ID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝代理 ID"
+          }
+        }
+      }
+    },
     "escalated": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "已升级"
+          }
+        }
+      }
+    },
+    "mention.copy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制 %@"
           }
         }
       }
@@ -1967,6 +2225,92 @@
           "stringUnit": {
             "state": "translated",
             "value": "读取"
+          }
+        }
+      }
+    },
+    "thread_focus.last_activity": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last activity %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近活动 %@"
+          }
+        }
+      }
+    },
+    "thread_focus.replies": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld reply"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld replies"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld 条回复"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "thread_focus.reply_in_thread": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reply in thread"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在话题中回复"
+          }
+        }
+      }
+    },
+    "thread_focus.view_thread": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View thread"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看话题"
           }
         }
       }

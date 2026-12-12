@@ -70,7 +70,9 @@ struct SessionDetailBody: View {
     var titleOverride: String? = nil
     var showsProfileButton = false
 
-    @State private var timeline = TimelineModel()
+    @State private var follower = TimelineFollower()
+    /// A thread opened from a reply pill or a Senate card, over the page.
+    @State private var focusedThread: Router.ThreadRef?
     @State private var text = ""
     @State private var asking = false
     @State private var terminal: TerminalMode?
@@ -86,10 +88,15 @@ struct SessionDetailBody: View {
     }
 
     var body: some View {
-        ConversationView(timeline: timeline, committee: line?.committee)
+        ConversationView(
+            content: follower.timeline.map { .session($0) },
+            person: store.state?.person,
+            openThread: { committee, root in focusedThread = Router.ThreadRef(committee: committee, root: root) },
+            loadOlder: { Task { await follower.loadOlder() } }
+        )
             .ignoresSafeArea(edges: .bottom)
             .overlay {
-                if let why = timeline.unavailable {
+                if let t = follower.timeline, !t.loading, let why = t.available ? t.error : (t.unavailable ?? "") {
                     ContentUnavailableView(
                         String(localized: "No conversation to show"),
                         systemImage: "text.bubble",
@@ -136,14 +143,17 @@ struct SessionDetailBody: View {
             .toolbar { toolbar }
             .task(id: sessionId) {
                 guard let core = store.core else { return }
-                await timeline.follow(sessionId, core: core)
+                await follower.follow(sessionId, committee: line?.committee, core: core) { [store] in store.state?.person }
             }
-            .onDisappear { timeline.stop() }
+            .onDisappear { follower.stop() }
             .onAppear {
                 if router.session == sessionId, let mode = router.terminal {
                     router.terminal = nil
                     terminal = mode
                 }
+            }
+            .sheet(item: $focusedThread) { ref in
+                ThreadSheet(ref: ref)
             }
             .sheet(item: $terminal) { mode in
                 TerminalSheet(sessionId: sessionId, title: shownTitle, mode: mode)
