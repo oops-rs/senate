@@ -23,7 +23,7 @@ lib=libsenate_app_core.a
 # targets for iOS that would also reach the host's build scripts and
 # proc-macros. The C in the dependencies (ring, sqlite) gets the app's
 # minimum through per-target CFLAGS instead.
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 unset SDKROOT SDK_DIR MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET
 min_ios=27.0
 # Each slice's C names its SDK itself: under Xcode the environment does

@@ -20,7 +20,7 @@ crate=senate-app-core
 lib=libsenate_app_core.a
 
 # Xcode's script environment has a minimal PATH.
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 # The app's deployment target. It cannot go in MACOSX_DEPLOYMENT_TARGET
 # (which Xcode exports): with rustc 1.97 on macOS 27 any value of it makes
 # release-mode proc-macro dylibs fail to load ("mis-aligned LINKEDIT string
