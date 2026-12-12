@@ -1,6 +1,10 @@
-import AppKit
-import SwiftUI
 import SenateCore
+import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// A text with its mentions shown as names: `[senator::claude-a956…]` reads
 /// `senate-chair`, `[speaker::copilot]` reads `copilot (Speaker)`, in the
@@ -121,8 +125,12 @@ final class Mentions {
     }
 
     static func copyText(_ text: String) {
+        #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
     }
 }
 
@@ -370,5 +378,23 @@ struct MarkdownMentionText: View {
             return (indent, "\(digits).", String(rest.dropFirst(digits.count + 2)))
         }
         return nil
+    }
+}
+
+/// A command or a path, as typed.
+struct CodeBlock: View {
+    let text: String
+    var lines: Int? = nil
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(Theme.Fonts.code)
+            .foregroundStyle(Theme.onSurface)
+            .lineLimit(lines)
+            .textSelection(.enabled)
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Space.s)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.containerHigh, in: RoundedRectangle(cornerRadius: Theme.Radius.code))
     }
 }

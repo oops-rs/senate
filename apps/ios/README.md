@@ -54,8 +54,15 @@ xcodebuild -project Senate.xcodeproj -scheme Senate \
 with `xcrun xcodeproj` and normalized with `xcrun xcprojformatter`; change
 the script and run it again rather than editing the JSON. The app's
 sources are a synchronized group (`Senate/`); files added there are built
-without touching the project. The conversation page and
-`ConversationRows.swift` are shared with the macOS app (`../shared`).
+without touching the project. The conversation page (`../shared/web`) and
+the Swift in `../shared/swift` (a synchronized group too) are shared with
+the macOS app: the design tokens (`Theme.swift`), mentions
+(`MentionText.swift`), the session timeline and its paging
+(`Timeline.swift`, `ConversationRows.swift`) and the conversation engine
+(`ConversationEngine.swift`); `Senate/ConversationPage.swift` is the
+iOS host around it, used by sessions, threads and conferences. Shared
+files that show text use `L("key")` (`Localized.swift`); their keys are in
+both apps' string catalogs.
 
 ## A live check
 

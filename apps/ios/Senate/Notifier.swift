@@ -27,7 +27,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     func approval(_ approval: ApprovalRequest) {
         post(id: "approval-\(approval.id)", title: String(localized: "Approval requested"),
-             body: approval.summary, link: "senate://approvals")
+             body: approval.summary, link: "senate://gates")
     }
 
     func prompt(_ session: HostedSession) {

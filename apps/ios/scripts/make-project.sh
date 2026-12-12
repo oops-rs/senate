@@ -8,7 +8,8 @@
 #                  the Swift bindings)
 #   SenateCore     the Rust core's Swift bindings over SenateCore.xcframework
 #   Senate         the app: Senate/ (synchronized), the shared conversation
-#                  page (../shared/web) and Swift (../shared/swift), SwiftTerm
+#                  page (../shared/web) and Swift (../shared/swift,
+#                  synchronized), SwiftTerm
 #   SenateTests    unit tests (Swift Testing), hosted by the app
 set -euo pipefail
 
@@ -118,13 +119,15 @@ x group include --group Senate --target Senate
 x group exclude Info.plist --group Senate --target Senate
 x group add Shared --path ../shared
 x group add web --parent Shared
-x group add swift --parent Shared
 for file in conversation.html conversation.css conversation.js style-senate.css; do
   x group add-file "$file" --group /Shared/web
   x group include "$file" --group /Shared/web --target Senate --phase 2
 done
-x group add-file ConversationRows.swift --group /Shared/swift
-x group include ConversationRows.swift --group /Shared/swift --target Senate --phase 1
+# The Swift shared with the macOS app (theme, mentions, the timeline, the
+# conversation engine): synchronized, so every file there is built, as
+# the macOS app's project.yml builds the whole folder.
+x group add swift --parent Shared --filesystem-path swift
+x group include --group /Shared/swift --target Senate
 x target add-dependency Senate SenateCore
 x group include SenateCore.framework --group Products --target Senate --phase 3
 x group include SenateCore.framework --group Products --target Senate --phase 4

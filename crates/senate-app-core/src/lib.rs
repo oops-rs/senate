@@ -44,10 +44,7 @@ pub mod app_link;
 pub mod config_edit;
 pub mod ffi;
 pub mod history;
-#[cfg(not(target_os = "ios"))]
 mod inbox;
-#[cfg(target_os = "ios")]
-mod ios_inbox;
 pub mod link;
 pub mod markdown;
 pub mod model;
@@ -82,8 +79,6 @@ pub use remote::{
     EnrollListener, EnrolledDevice, PairingOfferView, RemoteConfig, RemoteScopes, TerminalListener,
     TerminalStream, enroll_remote, parse_offer_code,
 };
-#[cfg(target_os = "ios")]
-pub use state::InboxCategory;
 pub use state::{
     AgentInfo, AppState, ApprovalRequest, ArtifactItem, ChairLine, ChildLine, ChildSeatLine,
     CodexThreadInfo, CommissionThread, CommitteeLine, ConferenceActionItemView,
@@ -92,7 +87,6 @@ pub use state::{
     InboxItemPayload, InboxThread, LinkedDownstreamView, MenuState, RosterCommittee, RosterMember,
     SeatLine, SenateInfo,
 };
-#[cfg(not(target_os = "ios"))]
 pub use state::{
     SessionGate, SessionGateAction, SessionGateKind, UnifiedThread, UnifiedThreadState,
 };

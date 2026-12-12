@@ -23,10 +23,7 @@ use serde::Serialize;
 use crate::model::{CommissionEntry, Model, Waiting, escalated_to_now, presider_of};
 use crate::text;
 
-#[cfg(not(target_os = "ios"))]
 pub use crate::inbox::*;
-#[cfg(target_os = "ios")]
-pub use crate::ios_inbox::*;
 
 /// The app's whole picture of the daemon.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]

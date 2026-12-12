@@ -53,7 +53,7 @@ enum ConversationSource: Hashable {
 /// - The website data store is not persistent; if the page's process
 ///   ends, the page is loaded again and sent everything.
 @MainActor
-final class ConversationPage: NSObject {
+final class ConversationPage: NSObject, ConversationMessageTarget {
     let web: PageWebView
     /// The view showing the web view now.
     weak var host: PageHost?
@@ -65,23 +65,17 @@ final class ConversationPage: NSObject {
     private var anchors: [ConversationSource: [String: Any]] = [:]
     /// The conversation just shown, still to be put back where it was.
     private var restoring: ConversationSource?
-    private let bridge = WKContentWorld.world(name: "senate")
+    private let bridge = ConversationWeb.bridge
     private weak var store: CoreStore?
     private(set) var source: ConversationSource?
     private var ready = false
 
     /// Messages' Markdown, parsed and rendered in the core.
-    nonisolated static let markdown: MarkdownStore = {
-        let store = MarkdownStore()
-        Task.detached(priority: .utility) { store.warm() }
-        return store
-    }()
-    private static let worker = MarkdownWorker()
+    nonisolated static var markdown: MarkdownStore { ConversationMarkdown.store }
+    private let renderer = ConversationRenderer()
 
     /// What the page shows now: rows by id, in order, and the state line.
-    private var sent: [UInt64: any Equatable] = [:]
-    private var order: [UInt64] = []
-    private var sentState: [String: Bool] = [:]
+    private var diff = ConversationDiff()
     /// What the page may name back: message keys, Senate cards' threads.
     private var keys: Set<String> = []
     private var cards: Set<String> = []
@@ -106,22 +100,11 @@ final class ConversationPage: NSObject {
 
     init(store: CoreStore?) {
         self.store = store
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.setURLSchemeHandler(BundleScheme(), forURLScheme: BundleScheme.scheme)
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        config.preferences.isElementFullscreenEnabled = false
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        BundleScheme.thumbnail = { Thumbnails.data(token: $0) }
+        let config = ConversationWeb.configuration()
         web = PageWebView(frame: .zero, configuration: config)
         super.init()
-        config.userContentController.add(WeakHandler(self), contentWorld: bridge, name: "senate")
-        if let url = Bundle.main.url(forResource: "conversation", withExtension: "js"),
-           let source = try? String(contentsOf: url, encoding: .utf8) {
-            config.userContentController.addUserScript(
-                WKUserScript(source: source + "\ndocument.documentElement.classList.add('macos');",
-                             injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: bridge)
-            )
-        }
+        ConversationWeb.install(self, platform: "macos", in: config.userContentController)
         web.page = self
         web.navigationDelegate = self
         web.uiDelegate = self
@@ -135,17 +118,7 @@ final class ConversationPage: NSObject {
     }
 
     private func load() {
-        Self.noNetwork { [weak self] list in
-            guard let self else { return }
-            guard let list else {
-                Log.app.error("conversation page: the no-network rule list did not compile; the page is not loaded")
-                return
-            }
-            let rules = web.configuration.userContentController
-            rules.removeAllContentRuleLists()
-            rules.add(list)
-            web.load(URLRequest(url: BundleScheme.page))
-        }
+        ConversationWeb.load(web) { Log.app.error("conversation page: \($0, privacy: .public)") }
     }
 
     // MARK: What to show
@@ -166,8 +139,7 @@ final class ConversationPage: NSObject {
         turns.source = source
         turns.markers = []
         turns.activeID = nil
-        sent = [:]
-        order = []
+        diff.clear()
         keys = []
         cards = []
         shownEvents = Self.eventPage
@@ -229,11 +201,7 @@ final class ConversationPage: NSObject {
     }
 
     /// One row: its id, what it is now (to tell a change), and its data.
-    private struct Row {
-        let id: UInt64
-        let value: any Equatable
-        let encode: () -> [String: Any]
-    }
+    private typealias Row = ConversationDiff.Row
 
     private func rows() -> (rows: [Row], state: [String: Bool])? {
         guard let source else { return nil }
@@ -308,32 +276,11 @@ final class ConversationPage: NSObject {
     /// everything again.
     private func push() {
         guard ready, let (rows, state) = rows() else { return }
-        let ids = rows.map(\.id)
-        let changed = { (r: Row) in self.sent[r.id].map { !Self.same($0, r.value) } ?? false }
-        var op: [String: Any]
-        var rowsChanged = true
-        if order.isEmpty || ids.isEmpty {
-            op = ["type": "reset", "rows": rows.map { $0.encode() }]
-            op["first"] = firstScreen()
-        } else if let (gone, at) = Self.prepended(order, ids) {
-            // Older rows above; the page's first row or two may have joined
-            // a new one among them (a run of commands that now starts in
-            // the older page): those go, the rest stay where they are.
-            let kept = order.count - gone
-            let added = rows.suffix(ids.count - at - kept)
-            op = ["type": "prepend", "rows": rows[..<at].map { $0.encode() },
-                  "remove": order.prefix(gone).map { String($0) },
-                  "changed": (rows[at...].filter(changed) + added).map { $0.encode() }]
-        } else if ids.count >= order.count, Array(ids.prefix(order.count)) == order {
-            let all = rows.filter(changed) + rows.suffix(ids.count - order.count)
-            rowsChanged = !all.isEmpty
-            op = ["type": "upsert", "rows": all.map { $0.encode() }]
-        } else {
-            op = ["type": "reset", "rows": rows.map { $0.encode() }]
-            op["first"] = firstScreen()
-        }
+        let next = diff.op(rows, firstScreen: firstScreen)
+        var op = next.op
+        let rowsChanged = next.rowsChanged
         let markers = turnMarkers()
-        if !rowsChanged && state == sentState && markers == turns.markers { return }
+        if !rowsChanged && state == diff.sentState && markers == turns.markers { return }
         if op["type"] as? String == "reset" || !markers.map(\.id).elementsEqual(turns.markers.map(\.id)) {
             op["turns"] = ["version": turnSourceVersion,
                            "ids": markers.count >= 2 ? markers.map { String($0.id) } : []]
@@ -342,9 +289,7 @@ final class ConversationPage: NSObject {
         if turns.markers != markers { turns.markers = markers }
         op["state"] = state
         if op["type"] as? String == "reset" { Perf.mark("reset encoded (\(rows.count) rows)") }
-        sent = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.value) })
-        order = ids
-        sentState = state
+        diff.commit(rows, state: state)
         call("window.senate.apply(op)", ["op": op])
         restore()
     }
@@ -447,24 +392,9 @@ final class ConversationPage: NSObject {
         if let source = host.source { show(source) }
     }
 
-    /// Whether `ids` is `order` with rows read above it: the page's rows
-    /// from the `gone`-th on (none or the first one or two absorbed into a
-    /// row above) follow, in order, at `at`.
+    /// Whether `ids` is `order` with rows read above it (`ConversationDiff`).
     static func prepended(_ order: [UInt64], _ ids: [UInt64]) -> (gone: Int, at: Int)? {
-        for gone in 0..<min(3, order.count) {
-            let kept = order[gone...]
-            guard let first = kept.first, let at = ids.firstIndex(of: first), at > 0,
-                  ids[at...].prefix(kept.count).elementsEqual(kept) else { continue }
-            // What went is no longer a row of its own.
-            guard order.prefix(gone).allSatisfy({ !ids.contains($0) }) else { return nil }
-            return (gone, at)
-        }
-        return nil
-    }
-
-    private static func same(_ a: any Equatable, _ b: any Equatable) -> Bool {
-        func equal<T: Equatable>(_ a: T, _ b: any Equatable) -> Bool { (b as? T) == a }
-        return equal(a, b)
+        ConversationDiff.prepended(order, ids)
     }
 
     // MARK: Rows as the page reads them
@@ -472,64 +402,23 @@ final class ConversationPage: NSObject {
     private func markdown(_ key: String, _ text: String) -> [String: Any] {
         keys.insert(key)
         if let source { keysBySource[source, default: []].insert(key) }
-        return Self.encode(key: key, Self.markdown.update(key: key, text: text))
+        return ConversationMarkdown.encode(key: key, Self.markdown.update(key: key, text: text))
+    }
+
+    /// How rows read on the page (`ConversationEncoder`), with the drops'
+    /// pictures and the cards this page may name back.
+    private func encoder(committee: String?) -> ConversationEncoder {
+        ConversationEncoder(
+            committee: committee, person: store?.state.person,
+            markdown: { [unowned self] in markdown($0, $1) },
+            card: { [unowned self] in cards.insert("\($0)#\($1)") },
+            images: { [unowned self] in extractImages(from: $0) },
+            thumbnails: { [unowned self] in thumbnails($0) }
+        )
     }
 
     private func encode(_ row: ConversationRow, session: String, committee: String?, pill: ThreadPill? = nil) -> [String: Any] {
-        let names = { (text: String) in Mentions.shared.plain(text, committee: committee) }
-        var out: [String: Any] = ["id": row.id, "thinking": row.thinking]
-        if let pill { out["pill"] = pill.encoded }
-        switch row.kind {
-        case let .user(text):
-            let extracted = extractImages(from: text)
-            out["id"] = String(row.id)
-            out["kind"] = "user"
-            out["text"] = extracted.text
-            if !extracted.images.isEmpty { out["images"] = extracted.images }
-        case let .assistant(text):
-            out["kind"] = "assistant"
-            out["md"] = markdown("s/\(session)/\(row.id)", names(text))
-        case let .tools(members):
-            out["kind"] = "group"
-            out["members"] = members.map { encode($0, session: session, committee: committee) }
-        case let .tool(call):
-            out["kind"] = "tool"
-            var tool: [String: Any] = ["callId": call.callId, "name": call.name, "kind": call.kind,
-                                       "status": call.status, "title": call.title]
-            if let o = call.output { tool["output"] = o }
-            if let d = call.diff { tool["diff"] = d }
-            if let e = call.exitCode { tool["exit"] = e }
-            if let m = call.mcp { tool["mcp"] = m }
-            out["tool"] = tool
-        case let .todo(items):
-            out["kind"] = "todo"
-            out["todo"] = items.map { ["text": $0.text, "status": $0.status] }
-        case let .notice(level, text): out["kind"] = "notice"; out["text"] = text; out["level"] = level
-        case let .senate(m) where m.isFromPerson(store?.state.person):
-            if let c = m.committee, let th = m.thread { cards.insert("\(c)#\(th)") }
-            let extracted = extractImages(from: names(m.text))
-            out["id"] = String(row.id)
-            out["kind"] = "user"
-            out["text"] = extracted.text
-            if !extracted.images.isEmpty { out["images"] = extracted.images }
-        case let .senate(m):
-            out["kind"] = "senate"
-            // Its body as Markdown, as every other message: the same
-            // blocks, rendered lazily, links only through the page's handler.
-            var s: [String: Any] = [:]
-            out["md"] = markdown("s/\(session)/\(row.id)", names(m.text))
-            if let f = m.from { s["from"] = names(f) }
-            if let k = m.kindLabel { s["kindLabel"] = k }
-            if let c = m.committee { s["committee"] = c }
-            let images = thumbnails(m.text)
-            if !images.isEmpty { s["images"] = images }
-            if let th = m.thread {
-                s["thread"] = th
-                if let c = m.committee { cards.insert("\(c)#\(th)") }
-            }
-            out["senate"] = s
-        }
-        return out
+        encoder(committee: committee).encode(row, session: session, pill: pill)
     }
 
     /// How many of the latest rows may have their threads read whole.
@@ -580,49 +469,7 @@ final class ConversationPage: NSObject {
     }
 
     private func encode(_ event: ThreadEvent, committee: String, root: UInt64) -> [String: Any] {
-        // A task status: one activity line, its checklist and links; why
-        // (an escalation's reason) in full under it, as Markdown like any
-        // message body: the same renderer, raw HTML as text, links only
-        // through the page's handler.
-        if let s = event.status {
-            var statusDict: [String: Any] = [
-                "state": s.state, "line": Mentions.shared.plain(s.line, committee: committee),
-                "steps": s.steps.map { ["label": $0.label, "done": $0.done] },
-                "links": s.links.map { ["label": $0.label, "url": $0.url] },
-                "artifacts": s.artifacts.map { ["label": $0.label, "value": $0.value] },
-                "awaitingAcceptance": s.awaitingAcceptance,
-            ]
-            if let phase = s.phase { statusDict["phase"] = phase }
-            if let nextOwner = s.nextOwner {
-                statusDict["nextOwner"] = Mentions.shared.plain(nextOwner, committee: committee)
-            }
-            var row: [String: Any] = [
-                "id": event.seq, "kind": "status",
-                "by": Mentions.shared.plain(event.by, committee: committee),
-                "when": event.at.formatted(.relative(presentation: .named)),
-                "status": statusDict,
-            ]
-            if let reason = s.reason {
-                row["md"] = markdown("t/\(committee)/\(root)/\(event.seq)", Mentions.shared.plain(reason, committee: committee))
-            }
-            return row
-        }
-        var row: [String: Any] = [
-            "id": String(event.seq), "kind": "event", "mine": event.mine,
-            "by": Mentions.shared.plain(event.by, committee: committee),
-            "kindLabel": event.kindLabel,
-            "when": event.at.formatted(.relative(presentation: .named)),
-            "md": markdown("t/\(committee)/\(root)/\(event.seq)", Mentions.shared.plain(event.body, committee: committee)),
-        ]
-        // Words the Speaker's office carried: how they came, and who acted.
-        if let via = event.via { row["via"] = Mentions.shared.plain(via, committee: committee) }
-        if let badge = event.executionAuthBadge {
-            row["executionAuthBadge"] = Mentions.shared.plain(badge, committee: committee)
-        }
-        if let mode = event.executionAuthMode {
-            row["executionAuthMode"] = mode
-        }
-        return row
+        encoder(committee: committee).encode(event, committee: committee, root: root)
     }
 
     /// What a reset shows first (it opens at the foot): the last messages'
@@ -650,62 +497,14 @@ final class ConversationPage: NSObject {
             return []
         #endif
         }
-        return ids.suffix(3).compactMap { id in
-            let key = prefix + String(id)
-            guard keys.contains(key) else { return nil }
-            let blocks = Self.markdown.blocks(key: key)
-            return ["key": key, "r": Self.result(Self.markdown.render(key: key, ids: blocks, full: true), full: true)]
-        }
-    }
-
-    private static func encode(key: String, _ u: MdUpdate) -> [String: Any] {
-        ["key": key,
-         "blocks": u.blocks.map { b -> [String: Any] in
-             var o: [String: Any] = ["id": b.id, "kind": b.kind, "len": b.sourceLen, "lines": b.lines]
-             if let l = b.language { o["lang"] = l }
-             return o
-         },
-         "replaced": u.replaced, "appended": u.appended, "inserted": u.inserted, "removed": u.removed,
-         "micros": u.micros]
-    }
-
-    private static func result(_ r: MdRender, full: Bool) -> [String: Any] {
-        let blocks = r.blocks.map { b -> [String: Any] in
-            var o: [String: Any] = ["id": b.id]
-            if let h = b.html { o["html"] = h }
-            if !b.code.isEmpty {
-                o["code"] = b.code.map { ["index": $0.index, "from": $0.fromLine, "lines": $0.lines] }
-            }
-            return o
-        }
-        return ["blocks": blocks, "full": full, "highlighted": r.highlightedLines,
-                "codeLines": r.codeLines, "micros": r.micros]
+        return ConversationMarkdown.firstScreen(ids.map { prefix + String($0) }, known: keys)
     }
 
     // MARK: Rendering, off the main thread, one request at a time
 
-    private var renders: [(String, [String], Bool)] = []
-    private var rendering = false
-
     private func render(key: String, ids: [String], full: Bool) {
-        renders.append((key, ids, full))
-        guard !rendering else { return }
-        rendering = true
-        Task { @MainActor in
-            while !renders.isEmpty {
-                let (key, ids, full) = renders.removeFirst()
-                let r = await Self.worker.render(key: key, ids: ids, full: full)
-                // A source shown since: its blocks are no longer wanted.
-                guard keys.contains(key) else { continue }
-                call("window.senate.blocks(key, r)", ["key": key, "r": Self.result(r, full: full)])
-            }
-            rendering = false
-        }
-    }
-
-    actor MarkdownWorker {
-        func render(key: String, ids: [String], full: Bool) -> MdRender {
-            ConversationPage.markdown.render(key: key, ids: ids, full: full)
+        renderer.render(key: key, ids: ids, full: full, wanted: { [weak self] in self?.keys.contains($0) == true }) { [weak self] key, r in
+            self?.call("window.senate.blocks(key, r)", ["key": key, "r": r])
         }
     }
 
@@ -717,34 +516,7 @@ final class ConversationPage: NSObject {
     }
 
     private func sendTheme() {
-        var vars: [String: String] = [:]
-        let colors: [(String, Color)] = [
-            ("fg", Theme.onSurface), ("dim", Theme.onSurfaceVariant), ("accent", Theme.primary),
-            ("agent", Theme.agent), ("surface", Theme.surface), ("container", Theme.container),
-            ("high", Theme.containerHigh), ("outline", Theme.outline), ("success", Theme.success),
-            ("danger", Theme.danger), ("success-bg", Theme.successContainer),
-            ("danger-bg", Theme.dangerContainer), ("committee", Theme.committee),
-            ("attention", Theme.attention), ("attention-bg", Theme.attentionContainer),
-            ("tok-keyword", Theme.Token.keyword), ("tok-string", Theme.Token.string),
-            ("tok-number", Theme.Token.number), ("tok-comment", Theme.Token.comment),
-            ("tok-type", Theme.Token.type), ("tok-name", Theme.Token.name),
-            ("tok-operator", Theme.Token.operator_),
-        ]
-        for (prefix, name) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-            NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
-                for (key, color) in colors {
-                    let c = NSColor(color).usingColorSpace(.sRGB) ?? .gray
-                    let r = Int((c.redComponent * 255).rounded())
-                    let g = Int((c.greenComponent * 255).rounded())
-                    let b = Int((c.blueComponent * 255).rounded())
-                    let a = c.alphaComponent
-                    vars["\(prefix)-\(key)"] = a >= 0.999
-                        ? "rgb(\(r) \(g) \(b))"
-                        : String(format: "rgb(%d %d %d / %.3f)", r, g, b, a)
-                }
-            }
-        }
-        vars["content-font"] = Theme.contentFont
+        let vars = ConversationTheme.vars()
         call("window.senate.theme(vars)", ["vars": vars])
         call("window.senate.labels(l)", ["l": [
             "thinking": L("session.reasoning"), "copy": L("message.copy_code"), "commands": L("session.commands"),
@@ -793,32 +565,15 @@ final class ConversationPage: NSObject {
 
     // MARK: From the page: a fixed set of actions, each checked
 
-    /// At most so many of each action in a second.
-    private static let rates: [String: Int] = [
-        "ready": 4, "older": 4, "render": 400, "expand": 30, "link": 4, "copy": 10, "thread": 4, "openThreadFocus": 4,
-        "found": 60,
-        "activeTurn": 240,
-    ]
-    private var counted: [String: (start: ContinuousClock.Instant, count: Int)] = [:]
+    private var rates = ConversationRates()
 
-    private func allowed(_ action: String) -> Bool {
-        guard let rate = Self.rates[action] else { return false }
-        let now = ContinuousClock.now
-        var c = counted[action] ?? (now, 0)
-        if now - c.start > .seconds(1) { c = (now, 0) }
-        c.count += 1
-        counted[action] = c
-        return c.count <= rate
-    }
-
-    fileprivate func handle(_ body: [String: Any]?, mainFrame: Bool) {
-        guard mainFrame, let body, let action = body["action"] as? String, allowed(action) else { return }
+    func handle(_ body: [String: Any]?, mainFrame: Bool) {
+        guard mainFrame, let body, let action = body["action"] as? String, rates.allowed(action) else { return }
         switch action {
         case "ready":
             Perf.mark("page ready")
             ready = true
-            sent = [:]
-            order = []
+            diff.clear()
             sendTheme()
             push()
         case "older":
@@ -842,11 +597,11 @@ final class ConversationPage: NSObject {
         case "render":
             guard let key = body["key"] as? String, keys.contains(key),
                   let ids = body["ids"] as? [String], !ids.isEmpty, ids.count <= 4000,
-                  ids.allSatisfy(Self.isBlockId), let full = body["full"] as? Bool else { return }
+                  ids.allSatisfy(ConversationMarkdown.isBlockId), let full = body["full"] as? Bool else { return }
             render(key: key, ids: ids, full: full)
         case "expand":
             // The page keeps what is open; the id must be a row shown now.
-            guard let id = (body["id"] as? NSNumber)?.uint64Value, sent[id] != nil else { return }
+            guard let id = (body["id"] as? NSNumber)?.uint64Value, diff.shows(id) else { return }
         case "link":
             guard let href = body["href"] as? String, href.utf8.count < 4096, let url = URL(string: href),
                   let scheme = url.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) else { return }
@@ -876,12 +631,6 @@ final class ConversationPage: NSObject {
         default:
             return
         }
-    }
-
-    private static func isBlockId(_ id: String) -> Bool {
-        guard id.utf8.count < 24, let colon = id.firstIndex(of: ":") else { return false }
-        return !id[..<colon].isEmpty && id[..<colon].allSatisfy(\.isASCII) && id[..<colon].allSatisfy(\.isNumber)
-            && !id[id.index(after: colon)...].isEmpty && id[id.index(after: colon)...].allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     // MARK: Tests, measurement and snapshots
@@ -937,25 +686,6 @@ final class ConversationPage: NSObject {
         return String(format: "page frames %.0f, over 25 ms %.0f, worst %.1f ms", n("frames"), n("slow"), n("worst"))
     }
 
-    // MARK: The rule list
-
-    private static var compiled: WKContentRuleList?
-    private static func noNetwork(_ done: @escaping @MainActor (WKContentRuleList?) -> Void) {
-        if let compiled { return done(compiled) }
-        // The rule language has no alternation: one rule per scheme.
-        let schemes = ["^https?:", "^wss?:", "^file:", "^ftp:", "^data:", "^blob:"]
-        let rules = "[" + schemes.map { #"{"trigger":{"url-filter":""# + $0 + #""},"action":{"type":"block"}}"# }
-            .joined(separator: ",") + "]"
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "senate-no-network",
-                                                                encodedContentRuleList: rules) { list, error in
-            if let error { Log.app.error("conversation page: rule list: \(error.localizedDescription, privacy: .public)") }
-            MainActor.assumeIsolated {
-                compiled = list
-                done(list)
-            }
-        }
-    }
-
     // MARK: Crash recovery
 
     private var crashes: [ContinuousClock.Instant] = []
@@ -978,15 +708,12 @@ final class ConversationPage: NSObject {
 extension ConversationPage: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-        let ok = action.request.url == BundleScheme.page && action.targetFrame?.isMainFrame == true
-            && !action.shouldPerformDownload
-        decisionHandler(ok ? .allow : .cancel)
+        decisionHandler(ConversationWeb.allows(action) ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
-        let ok = response.response.url == BundleScheme.page && response.isForMainFrame && response.canShowMIMEType
-        decisionHandler(ok ? .allow : .cancel)
+        decisionHandler(ConversationWeb.allows(response) ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
@@ -1103,67 +830,6 @@ final class PageHost: NSView {
 
 struct WeakHost {
     weak var host: PageHost?
-}
-
-/// The page's message handler, holding the page weakly (the user content
-/// controller would otherwise keep it alive).
-private final class WeakHandler: NSObject, WKScriptMessageHandler {
-    weak var target: ConversationPage?
-    init(_ target: ConversationPage) { self.target = target }
-    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
-        let body = message.body as? [String: Any]
-        let main = message.frameInfo.isMainFrame
-        MainActor.assumeIsolated { target?.handle(body, mainFrame: main) }
-    }
-}
-
-/// `senate-app://bundle/<name>`: the page's files from the app bundle,
-/// and nothing else; the page comes with its Content-Security-Policy.
-private final class BundleScheme: NSObject, WKURLSchemeHandler {
-    static let scheme = "senate-app"
-    static let page = URL(string: "senate-app://bundle/conversation.html")!
-    private static let files: [String: String] = [
-        "conversation.html": "text/html", "conversation.css": "text/css", "style-senate.css": "text/css",
-    ]
-    /// The page's world runs no script; styles only from here; nothing
-    /// else at all. The one HTML sink goes through the "senate" policy.
-    static let policy = [
-        "default-src 'none'", "script-src 'none'", "style-src senate-app:",
-        // Pictures only from the app itself: thumbnails it serves by token.
-        "img-src senate-app:",
-        "font-src 'none'", "connect-src 'none'", "media-src 'none'", "object-src 'none'",
-        "frame-src 'none'", "child-src 'none'", "worker-src 'none'", "manifest-src 'none'",
-        "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'",
-        "require-trusted-types-for 'script'", "trusted-types senate",
-    ].joined(separator: "; ")
-
-    func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
-        // `senate-app://thumb/<token>`: a thumbnail the app registered.
-        if let url = task.request.url, url.host == "thumb", url.pathComponents.count == 2,
-           let png = Thumbnails.data(token: url.lastPathComponent) {
-            let headers = ["Content-Type": "image/png", "X-Content-Type-Options": "nosniff"]
-            task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!)
-            task.didReceive(png)
-            task.didFinish()
-            return
-        }
-        guard let url = task.request.url, url.host == "bundle", url.pathComponents.count == 2,
-              let type = Self.files[url.lastPathComponent],
-              let file = Bundle.main.url(forResource: url.deletingPathExtension().lastPathComponent,
-                                         withExtension: url.pathExtension),
-              let data = try? Data(contentsOf: file)
-        else {
-            task.didFailWithError(URLError(.fileDoesNotExist))
-            return
-        }
-        var headers = ["Content-Type": "\(type); charset=utf-8", "X-Content-Type-Options": "nosniff"]
-        if type == "text/html" { headers["Content-Security-Policy"] = Self.policy }
-        task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!)
-        task.didReceive(data)
-        task.didFinish()
-    }
-
-    func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
 }
 
 /// The find bar over the conversation: what it looks for, how many it

@@ -102,20 +102,7 @@ func makeAppState(
     groups: [SessionGroup] = [],
     conferences: [ConferenceSummaryView] = []
 ) -> AppState {
-    let emptyFeed = InboxFeed(
-        items: [],
-        commissions: [],
-        working: [],
-        counts: InboxCounts(
-            all: 0,
-            approvals: 0,
-            threads: 0,
-            commissions: 0,
-            deduplicatedCommissions: 0,
-            actionableBadge: 0,
-            working: 0
-        )
-    )
+    let emptyFeed = InboxFeed(items: [], counts: InboxCounts(all: 0, needsMe: 0, sent: 0, gates: 0))
     var state = AppState(
         online: true, offlineReason: nil, person: "wendell", senates: [], agents: [],
         menu: MenuState(title: "", tooltip: "", pending: "", lines: [], docket: nil, prompts: nil, badge: nil),
@@ -241,6 +228,9 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func senateHome() -> String { "" }
     func sessionDrop(sessionId _: String, name _: String, bytes _: Data) async throws -> String { "" }
     func setProfileCard(document _: String) async throws {}
+    func setAlias(senator: String, alias: String, committee: String?) async throws {
+        record("alias \(senator)=\(alias)@\(committee ?? "-")")
+    }
     func setUnsafeIgnoreExecutionAuth(enabled _: Bool, userVerified _: Bool) async throws -> Bool { false }
     func spawnSession(committee _: String, profile _: String?, runtime _: String?, cwd _: String, alias _: String?, prompt _: String?) async throws -> SpawnedSession { fatalError() }
     func startConference(id _: String) async throws -> ConferenceSummaryView { fatalError() }
@@ -339,10 +329,13 @@ struct LinkTests {
         #expect(router.section == .secretary)
 
         router.open(URL(string: "senate://approvals")!)
-        #expect(router.section == .inbox && router.inboxFilter == .approvals)
+        #expect(router.section == .inbox && router.inboxFilter == .gates)
+
+        router.open(URL(string: "senate://docket")!)
+        #expect(router.section == .inbox && router.inboxFilter == .needsMe)
 
         router.open(URL(string: "senate://commissions")!)
-        #expect(router.section == .inbox && router.inboxFilter == .commissions)
+        #expect(router.section == .inbox && router.inboxFilter == .sent)
 
         router.open(URL(string: "senate://committee/commons")!)
         #expect(router.section == .committees && router.committee == Router.CommitteeRef(name: "commons"))
@@ -380,10 +373,10 @@ struct LinkTests {
     }
 
     @Test func blockIdsFromThePageAreChecked() {
-        #expect(ConversationPage.isBlockId("12:3"))
-        #expect(!ConversationPage.isBlockId("12:"))
-        #expect(!ConversationPage.isBlockId("a:3"))
-        #expect(!ConversationPage.isBlockId("1:2:3"))
+        #expect(ConversationMarkdown.isBlockId("12:3"))
+        #expect(!ConversationMarkdown.isBlockId("12:"))
+        #expect(!ConversationMarkdown.isBlockId("a:3"))
+        #expect(!ConversationMarkdown.isBlockId("1:2:3"))
     }
 }
 
@@ -441,25 +434,48 @@ struct RedesignModelTests {
             approvals: [approval]
         )
 
-        let all = InboxSections.build(state: state, filter: .all)
-        #expect(all.approvals.map(\.id) == ["ap-1"])
-        #expect(all.deskThreads.map(\.root) == [10])
-        #expect(all.waitingThreads.map(\.root) == [20])
-        #expect(all.commissions.map(\.root) == [40])
-        #expect(all.approvalsCount == 2)
-        #expect(all.threadsCount == 1)
-        #expect(all.commissionsCount == 2)
+        let feed = state.inboxFeed
+        // One gate (the approval); one row per thread, the commission on
+        // root 20 merged into its waiting thread; agent-only work is shown
+        // as the core projects it, never twice.
+        let all = InboxSections.build(feed: feed, filter: .all)
+        #expect(all.gates.map(\.gateKey) == ["approval:ap-1"])
+        let roots = all.threads.compactMap(\.rootSeq)
+        #expect(Set(roots).isSuperset(of: [10, 20, 40]))
+        #expect(roots.count == Set(roots).count, "a thread is one row")
+        #expect(all.threads.first?.rootSeq == 10, "what needs authorization comes first")
+        #expect(all.counts.all == UInt32(all.gates.count + all.threads.count))
+        #expect(all.counts.gates == 1)
 
-        let approvals = InboxSections.build(state: state, filter: .approvals)
-        #expect(approvals.approvals.count == 1 && approvals.deskThreads.count == 1)
-        #expect(approvals.waitingThreads.isEmpty && approvals.commissions.isEmpty)
+        let gates = InboxSections.build(feed: feed, filter: .gates)
+        #expect(gates.gates.count == 1 && gates.threads.isEmpty)
 
-        let threads = InboxSections.build(state: state, filter: .threads)
-        #expect(threads.isApprovalsEmpty && threads.waitingThreads.map(\.root) == [20] && threads.commissions.isEmpty)
+        let needsMe = InboxSections.build(feed: feed, filter: .needsMe)
+        #expect(needsMe.gates.count == 1, "a gate always needs the person")
+        let allNeedMe = needsMe.threads.allSatisfy { $0.needsMe }
+        #expect(allNeedMe)
+        #expect(needsMe.threads.contains { $0.rootSeq == 10 })
+        #expect(Int(feed.counts.needsMe) == needsMe.gates.count + needsMe.threads.count)
 
-        let commissions = InboxSections.build(state: state, filter: .commissions)
-        #expect(commissions.isApprovalsEmpty && commissions.waitingThreads.isEmpty)
-        #expect(commissions.commissions.map(\.root) == [40, 20])
+        let sent = InboxSections.build(feed: feed, filter: .sent)
+        let allMine = sent.threads.allSatisfy { $0.initiatedByMe }
+        #expect(sent.gates.isEmpty && allMine)
+        #expect(Set(sent.threads.compactMap(\.rootSeq)).isSuperset(of: [20, 40]))
+        #expect(Int(feed.counts.sent) == sent.threads.count)
+
+        // Desk items open the desk; others open their thread.
+        let deskRow = UnifiedThread(
+            id: "docket:s:commons:7", committee: "commons", rootSeq: nil, title: "Forward", since: .now,
+            updated: nil, needsMe: true, needsAuthorization: true, initiatedByMe: false, state: .needsAction,
+            unread: false, awaitingAcceptance: false, canTake: false, statusLabel: nil, summary: nil,
+            originLabel: nil, phase: nil, artifacts: [], nextOwner: nil, linkedDownstream: nil,
+            docket: DocketEntry(committee: "commons", seq: 7, rootSeq: nil, canDecide: true, canForward: true,
+                                kindLabel: "request", by: "[senator::main]", body: "Forward", awaiting: "",
+                                why: "", agents: [], targetCommittee: nil, targetSenator: nil, since: .now)
+        )
+        #expect(deskRow.destination == .desk(Router.DeskRef(committee: "commons", seq: 7)))
+        #expect(all.threads.first { $0.rootSeq == 20 }?.destination
+            == .thread(Router.ThreadRef(committee: "commons", root: 20)))
     }
 }
 
@@ -488,5 +504,75 @@ struct ConversationRowsTests {
         } else {
             Issue.record("two calls back to back are one group")
         }
+    }
+}
+
+/// The layer shared with the Mac (apps/shared/swift), as iOS builds it.
+@MainActor
+struct SharedLayerTests {
+    private func rows(_ ids: [UInt64]) -> [ConversationDiff.Row] {
+        ids.map { id in ConversationDiff.Row(id: id, value: id) { ["id": id] } }
+    }
+
+    @Test func thePageHearsResetsPrependsAndUpserts() {
+        #expect(ConversationDiff.prepended([10, 11, 12], [1, 2, 10, 11, 12]) ?? (-1, -1) == (0, 2))
+        #expect(ConversationDiff.prepended([10, 11], [10, 11, 12]) == nil)
+
+        var diff = ConversationDiff()
+        #expect(diff.op(rows([10, 11]), firstScreen: { [] }).op["type"] as? String == "reset")
+        diff.commit(rows([10, 11]), state: ["hasOlder": true])
+        #expect(diff.shows(10) && !diff.shows(9))
+        #expect(diff.op(rows([8, 9, 10, 11]), firstScreen: { [] }).op["type"] as? String == "prepend")
+        let newer = diff.op(rows([10, 11, 12]), firstScreen: { [] })
+        #expect(newer.op["type"] as? String == "upsert")
+        #expect((newer.op["rows"] as? [[String: Any]])?.count == 1, "only the new row")
+        #expect(!diff.op(rows([10, 11]), firstScreen: { [] }).rowsChanged)
+        diff.clear()
+        #expect(diff.op(rows([10, 11]), firstScreen: { [] }).op["type"] as? String == "reset")
+    }
+
+    @Test func aSparseTailReadsOlderPagesUntilItFillsAScreen() async throws {
+        func page(before: UInt64?) -> TimelinePage {
+            let end = before ?? 101
+            let items = (end - 3..<end).map { TimelineEntry(seq: $0, at: nil, truncated: false, body: .user(text: "\($0)")) }
+            return TimelinePage(sessionId: "s", available: true, unavailable: nil, items: items, hasOlder: end - 3 > 1,
+                                firstSeq: items.first?.seq, lastSeq: items.last?.seq, working: false, turns: [])
+        }
+        let t = SessionTimeline(sessionId: "s")
+        var reads: [UInt64?] = []
+        let available = try await t.readTail({ before in
+            reads.append(before)
+            return page(before: before)
+        }, current: { true })
+        #expect(available == true)
+        #expect(reads == [nil, 98, 95])
+        #expect(t.rows.count == 9 && t.firstSeq == 92 && t.lastSeq == 100)
+
+        reads = []
+        try await t.loadOlder({ before in
+            reads.append(before)
+            return page(before: before)
+        }, current: { true })
+        #expect(reads == [92, 89], "until a few more rows show")
+        #expect(t.firstSeq == 86)
+
+        let abandoned = SessionTimeline(sessionId: "s")
+        #expect(try await abandoned.readTail({ page(before: $0) }, current: { false }) == nil)
+    }
+
+    @Test func aPersonsOwnSenateMessageIsTheirs() {
+        let mine = SenateLine(committee: "c", seq: 1, thread: 7, from: "[senator::wendell]", kind: "request",
+                              kindLabel: "request", text: "go")
+        #expect(mine.isFromPerson("wendell"))
+        #expect(!mine.isFromPerson("someone-else"))
+        #expect(!mine.isFromPerson(nil))
+    }
+
+    @Test func aReplyPillOfUnknownCountSaysViewThread() {
+        let pill = ThreadPill(committee: "c", root: 7, summary: nil, unread: false)
+        #expect(pill.encoded["count"] as? Int == -1)
+        #expect(pill.label == "View thread", "the key is in the iOS string catalog")
+        #expect(Theme.contentFont.contains("SF Pro"))
+        #expect(ConversationTheme.vars()["light-accent"] == "rgb(47 82 192)")
     }
 }

@@ -166,13 +166,15 @@ final class CoreStore {
     private func receive(_ event: CoreEvent) {
         switch event {
         case let .state(s):
+            // Names may have changed: mentions are split afresh.
+            Mentions.shared.update()
             state = s
             let seat = secretaryLine(in: s).map { "\($0.sessionId) \($0.status)" } ?? "none"
             if s.online, seat != secretarySeat || secretary == nil {
                 secretarySeat = seat
                 Task { await refreshSecretary() }
             }
-            notifier?.setBadge(Int(s.inboxFeed.counts.actionableBadge))
+            notifier?.setBadge(Int(s.inboxFeed.counts.needsMe))
         case let .approval(a): notifier?.approval(a)
         case let .person(note): notifier?.person(note)
         case let .prompt(session): notifier?.prompt(session)

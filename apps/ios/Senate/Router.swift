@@ -12,8 +12,9 @@ final class Router {
         var id: String { rawValue }
     }
 
+    /// The Inbox's filter pills, as the core's `InboxFilter` (inbox.rs).
     enum InboxFilter: String, CaseIterable, Identifiable, Hashable {
-        case all, approvals, threads, commissions
+        case all, needsMe, sent, gates
 
         var id: String { rawValue }
     }
@@ -88,12 +89,15 @@ final class Router {
         case "inbox":
             section = .inbox
             inboxFilter = .all
-        case "approvals", "docket":
+        case "approvals", "gates":
             section = .inbox
-            inboxFilter = .approvals
-        case "commissions":
+            inboxFilter = .gates
+        case "docket", "needs-me":
             section = .inbox
-            inboxFilter = .commissions
+            inboxFilter = .needsMe
+        case "commissions", "sent":
+            section = .inbox
+            inboxFilter = .sent
         case "secretary":
             section = .secretary
         case "committees", "conferences", "sessions":

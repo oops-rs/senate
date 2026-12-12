@@ -214,36 +214,6 @@ final class ThreadsModel {
     }
 }
 
-/// What a thread's reply pill says: how many replies, how it stands, when
-/// it last moved.
-struct ThreadSummary: Equatable {
-    var replies: Int
-    var state: String
-    var lastSeq: UInt64
-    var lastAt: Date?
-
-    init(replies: Int, state: String, lastSeq: UInt64, lastAt: Date?) {
-        self.replies = replies
-        self.state = state
-        self.lastSeq = lastSeq
-        self.lastAt = lastAt
-    }
-
-    /// As its committee lists it: every message but the root is a reply.
-    init(_ t: CommitteeThread) {
-        self.init(replies: Int(max(t.messageCount ?? 1, 1) - 1), state: t.state, lastSeq: t.lastSeq, lastAt: t.lastAt)
-    }
-
-    /// As read whole: its messages (not its status updates) after the root.
-    init(_ view: ThreadView) {
-        let messages = view.events.filter { $0.status == nil && $0.seq != view.root }
-        self.init(
-            replies: messages.count, state: view.state ?? "active",
-            lastSeq: view.events.last?.seq ?? view.root, lastAt: view.events.last?.at
-        )
-    }
-}
-
 /// The core's activity callbacks, handed to the main actor.
 private final class ActivityEvents: ActivityListener, @unchecked Sendable {
     let batch: (ActivityBatch) -> Void

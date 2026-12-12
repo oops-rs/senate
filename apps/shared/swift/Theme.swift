@@ -1,19 +1,24 @@
-import AppKit
 import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// The app's design tokens: every colour, type size, gap and corner the
 /// views use comes from here, so the window reads as one thing in both
-/// appearances.
+/// appearances, on the Mac and on the phone.
 ///
-/// Surfaces, text, and hairlines come from native macOS semantic `NSColor`s so
-/// the window tracks Light, Dark, and Increase Contrast automatically. The
-/// accent (the blue of Senate's icon) is spent sparingly: the one filled button
-/// in a view, the unread dot, the caret. What a state means (something waits,
-/// something failed, something is live) has its own colours, apart from the
-/// accent.
+/// Surfaces, text, and hairlines come from the platform's semantic colours
+/// (`NSColor` on the Mac, `UIColor` on iOS) so they track Light, Dark, and
+/// Increase Contrast automatically. The accent (the blue of Senate's icon)
+/// is spent sparingly: the one filled button in a view, the unread dot, the
+/// caret. What a state means (something waits, something failed, something
+/// is live) has its own colours, apart from the accent.
 enum Theme {
     // MARK: Surfaces
 
+    #if os(macOS)
     /// The content column.
     static let surface = Color(nsColor: .textBackgroundColor)
     /// The sidebar: one step from the content.
@@ -26,13 +31,27 @@ enum Theme {
     static let selection = Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
     /// What floats over the content: the reply box.
     static let bright = Color(nsColor: .controlBackgroundColor)
+    #else
+    static let surface = Color(uiColor: .systemBackground)
+    static let sidebar = Color(uiColor: .secondarySystemBackground)
+    static let container = Color(uiColor: .tertiarySystemFill)
+    static let containerHigh = Color(uiColor: .secondarySystemFill)
+    static let selection = Color(uiColor: .systemFill)
+    static let bright = Color(uiColor: .secondarySystemGroupedBackground)
+    #endif
 
     // MARK: Text and lines
 
+    #if os(macOS)
     static let onSurface = Color(nsColor: .labelColor)
     static let onSurfaceVariant = Color(nsColor: .secondaryLabelColor)
     /// The rare hairline, where tone alone would not show an edge.
     static let outline = Color(nsColor: .separatorColor)
+    #else
+    static let onSurface = Color(uiColor: .label)
+    static let onSurfaceVariant = Color(uiColor: .secondaryLabel)
+    static let outline = Color(uiColor: .separator)
+    #endif
 
     // MARK: Accent
 
@@ -61,7 +80,8 @@ enum Theme {
 
     /// A colour for each appearance, and for each with Increase Contrast
     /// when that needs another value.
-    private static func dynamic(_ light: UInt32, _ dark: UInt32, contrast: (UInt32, UInt32)? = nil) -> Color {
+    fileprivate static func dynamic(_ light: UInt32, _ dark: UInt32, contrast: (UInt32, UInt32)? = nil) -> Color {
+        #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
             let names: [NSAppearance.Name] = [
                 .aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua,
@@ -73,8 +93,16 @@ enum Theme {
             default: return rgb(light)
             }
         })
+        #else
+        Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark ? dark : light
+            guard traits.accessibilityContrast == .high, let contrast else { return rgb(dark) }
+            return rgb(traits.userInterfaceStyle == .dark ? contrast.1 : contrast.0)
+        })
+        #endif
     }
 
+    #if os(macOS)
     private nonisolated static func rgb(_ hex: UInt32) -> NSColor {
         NSColor(
             srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
@@ -83,11 +111,24 @@ enum Theme {
             alpha: 1
         )
     }
+    #else
+    private nonisolated static func rgb(_ hex: UInt32) -> UIColor {
+        UIColor(
+            red: CGFloat((hex >> 16) & 0xFF) / 255,
+            green: CGFloat((hex >> 8) & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255,
+            alpha: 1
+        )
+    }
+    #endif
 
     // MARK: Type
 
-    /// The system face throughout; the monospaced one for commands and paths.
+    /// The system face throughout; the monospaced one for commands and
+    /// paths. On the Mac, fixed sizes after the macOS 26 scale; on iOS the
+    /// same roles as Dynamic Type styles, so the person's text size holds.
     enum Fonts {
+        #if os(macOS)
         /// The one large line of the home view.
         static let display = Font.system(size: 28)
         /// A thread's title.
@@ -106,6 +147,18 @@ enum Theme {
         static let meta = Font.system(size: 12)
         static let chip = Font.system(size: 11, weight: .medium)
         static let code = Font.system(size: 12.5, design: .monospaced)
+        #else
+        static let display = Font.largeTitle
+        static let title = Font.title3.weight(.semibold)
+        static let heading = Font.headline
+        static let reading = Font.body
+        static let text = Font.body
+        static let row = Font.body
+        static let label = Font.subheadline.weight(.medium)
+        static let meta = Font.caption
+        static let chip = Font.caption2.weight(.medium)
+        static let code = Font.footnote.monospaced()
+        #endif
     }
 
     // MARK: Space and shape
@@ -136,10 +189,10 @@ enum Theme {
     static let rowHeight: CGFloat = 32
 }
 
-// SPIKE (web-rust demo): the content's face and the code token colours.
+// The content's face and the code token colours (the conversation page).
 extension Theme {
-    /// Messages' Markdown and what people typed: native macOS SF Pro with
-    /// PingFang SC for Chinese (code blocks and commands keep SF Mono).
+    /// Messages' Markdown and what people typed: SF Pro with PingFang SC
+    /// for Chinese (code blocks and commands keep SF Mono).
     static let contentFont = #"-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif"#
 
     /// The renderer's token classes (`tok-*`), after Xcode's Default
