@@ -377,15 +377,6 @@ private struct Sidebar: View {
     let onInteraction: () -> Void
     @State private var searching = false
     @State private var conferencesExpanded = true
-    /// The committees as the list shows them: the store's, caught up with
-    /// at most one committee gaining rows per turn of the run loop. Rows
-    /// inserted under more than one item of the outline in one update
-    /// make AppKit re-enter its row-height bookkeeping ("reentrant
-    /// operation in its NSTableView delegate"); one at a time it does not.
-    @State private var shown: [SessionGroup] = []
-    /// The committees shown open (by id), caught up the same way: opening
-    /// one inserts its rows.
-    @State private var opened: Set<String> = []
     /// The committee a session is being started on (its header's `+`).
     @State private var spawnTarget: SpawnTarget?
     /// The committees pinned to Focus (`FocusPins`).
@@ -470,7 +461,6 @@ private struct Sidebar: View {
             }
             // Offline, nothing is known: say nothing rather than "no sessions".
             if store.state.online {
-                let groups = shown
                 let conferences = store.sidebarConferences
                 if !conferences.isEmpty {
                     Section(isExpanded: $conferencesExpanded) {
@@ -481,20 +471,18 @@ private struct Sidebar: View {
                         Text(verbatim: L("sidebar.conferences"))
                     }
                 }
-                // The working set: what waits on you (only when something
-                // does), pinned and active committees, and the rest folded
-                // into one quiet row. Each band scopes its view IDs so
-                // NSOutlineView never leaks stale children across sections.
+                // The working set: flat List rows (never nested DisclosureGroup
+                // with conflicting .id modifiers, which makes AppKit's
+                // NSOutlineView stack recycled cells on top of each other when
+                // sibling sections or rows change).
                 let set = workingSet
-                let byId = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
-                let needsYouGroups = set.needsYou.compactMap { byId[$0.id] }
-                let focusGroups = set.focus.compactMap { byId[$0.id] }
-                let quietGroups = set.quiet.compactMap { byId[$0.id] }
-                if !needsYouGroups.isEmpty {
+                let needsYouRows = flatRows(band: "needs", groups: set.needsYou, brief: true)
+                let focusRows = flatRows(band: "focus", groups: set.focus, brief: true)
+                let quietRows = quietShown ? flatRows(band: "quiet", groups: set.quiet, brief: false) : []
+                if !needsYouRows.isEmpty {
                     Section {
-                        ForEach(needsYouGroups) { group in
-                            committeeGroup(group, brief: true)
-                                .id("needs:\(group.id)")
+                        ForEach(needsYouRows) { item in
+                            committeeItemRow(item)
                         }
                     } header: {
                         Text(verbatim: L("sidebar.needs_you"))
@@ -502,11 +490,10 @@ private struct Sidebar: View {
                     }
                 }
                 Section {
-                    ForEach(focusGroups) { group in
-                        committeeGroup(group, brief: true)
-                            .id("focus:\(group.id)")
+                    ForEach(focusRows) { item in
+                        committeeItemRow(item)
                     }
-                    if needsYouGroups.isEmpty && focusGroups.isEmpty && quietGroups.isEmpty {
+                    if set.needsYou.isEmpty && set.focus.isEmpty && set.quiet.isEmpty {
                         Text(verbatim: store.query.isEmpty ? L("sidebar.no_sessions") : L("sidebar.no_matches"))
                             .font(Theme.Fonts.row)
                             .foregroundStyle(Theme.onSurfaceVariant)
@@ -519,19 +506,16 @@ private struct Sidebar: View {
                         SidebarFilter(store: store)
                     }
                 }
-                if !quietGroups.isEmpty {
+                if !set.quiet.isEmpty {
                     Section(isExpanded: Binding(
                         get: { quietShown },
                         set: { quietExpanded = $0 }
                     )) {
-                        if quietShown {
-                            ForEach(quietGroups) { group in
-                                committeeGroup(group, brief: false)
-                                    .id("quiet:\(group.id)")
-                            }
+                        ForEach(quietRows) { item in
+                            committeeItemRow(item)
                         }
                     } header: {
-                        Text(verbatim: L("sidebar.quiet", Int64(quietGroups.count)))
+                        Text(verbatim: L("sidebar.quiet", Int64(set.quiet.count)))
                     }
                 }
                 // Archived committees, when asked for: under their own
@@ -552,10 +536,6 @@ private struct Sidebar: View {
             if listFocused { onInteraction() }
             return .ignored
         }
-        .onChange(of: store.sidebarGroups, initial: true) { catchUp() }
-        .onChange(of: store.folded) { catchUp() }
-        .onChange(of: pins) { catchUp() }
-        .onChange(of: quietExpanded) { catchUp() }
         .onChange(of: selectedCommittee, initial: true) { _, committee in
             // Chosen from elsewhere: show where it is.
             if let committee, workingSet.quiet.contains(where: { $0.id == committee }) { quietExpanded = true }
@@ -570,8 +550,6 @@ private struct Sidebar: View {
                 try? await Task.sleep(for: .seconds(60))
             }
         }
-        .onChange(of: peekGroups) { catchUp() }
-        .onChange(of: store.query.isEmpty) { catchUp() }
         .environment(\.defaultMinListRowHeight, Theme.rowHeight)
         // The archived committees: read when asked for, and on reconnecting.
         .task(id: store.showArchived && store.state.online) { await store.loadArchived() }
@@ -589,11 +567,55 @@ private struct Sidebar: View {
         }
     }
 
-    private func committeeGroup(_ group: SessionGroup, brief: Bool) -> some View {
-        CommitteeGroup(store: store, group: group, open: opened.contains(group.id),
-                       arrivals: arrivals,
-                       searching: !store.query.isEmpty,
-                       showsBrief: brief) { spawnTarget = SpawnTarget(committee: $0) }
+    private func isGroupOpen(_ group: SessionGroup) -> Bool {
+        !store.query.isEmpty || peekGroups.contains(group.id) || !store.folded.contains(group.id)
+    }
+
+    private func flatRows(band: String, groups: [SessionGroup], brief: Bool) -> [SidebarCommitteeItem] {
+        var rows: [SidebarCommitteeItem] = []
+        rows.reserveCapacity(groups.count * 2)
+        for group in groups {
+            let open = isGroupOpen(group)
+            rows.append(.header(band: band, group: group, open: open, brief: brief))
+            if open {
+                for session in group.sessions {
+                    rows.append(.session(band: band, group: group, session: session))
+                }
+            }
+        }
+        return rows
+    }
+
+    @ViewBuilder
+    private func committeeItemRow(_ item: SidebarCommitteeItem) -> some View {
+        switch item {
+        case let .header(_, group, open, brief):
+            CommitteeHeaderRow(
+                store: store,
+                group: group,
+                open: open,
+                arrival: arrivals[.committee(group.id)],
+                searching: !store.query.isEmpty,
+                showsBrief: brief
+            ) { spawnTarget = SpawnTarget(committee: $0) }
+                .tag(CoreStore.Place.committee(group.id))
+        case let .session(_, group, session):
+            let brief = CommitteeBriefs.shared.brief(group.committee)
+            SessionRow(
+                session: session,
+                committee: group.committee,
+                arrival: arrivals[.session(session.sessionId)],
+                subtitle: committeeSessionSubtitle(store: store, group: group, session: session, brief: brief)
+            )
+            .padding(.leading, 18)
+            .tag(CoreStore.Place.session(session.sessionId))
+            .contextMenu { SessionMenu(store: store, session: session) }
+            // Dragged onto the content: open beside the main pane.
+            .draggable(SessionDragPayload(
+                sessionId: session.sessionId,
+                name: session.shortDisplayName(in: group.committee)
+            ))
+        }
     }
 
     /// The store's committees in their bands (`senate-app-core`'s rule,
@@ -620,17 +642,27 @@ private struct Sidebar: View {
         }
     }
 
-    private var visiblePeekTarget: CoreStore.Place? {
-        switch peekTarget {
-        case let .committee(id) where shown.contains(where: { $0.id == id }):
-            return peekTarget
-        case let .session(id) where shown.contains(where: { group in
-            opened.contains(group.id) && group.sessions.contains { $0.sessionId == id }
-        }):
-            return peekTarget
-        default:
-            return nil
+    private var visiblePeekTarget: String? {
+        guard let peekTarget else { return nil }
+        let set = workingSet
+        let bands: [(String, [SessionGroup])] = [
+            ("needs", set.needsYou),
+            ("focus", set.focus),
+            ("quiet", quietShown ? set.quiet : []),
+        ]
+        for (band, groups) in bands {
+            switch peekTarget {
+            case let .committee(id):
+                if groups.contains(where: { $0.id == id }) { return "\(band):c:\(id)" }
+            case let .session(id):
+                if let group = groups.first(where: { isGroupOpen($0) && $0.sessions.contains { $0.sessionId == id } }) {
+                    return "\(band):s:\(group.id):\(id)"
+                }
+            default:
+                return nil
+            }
         }
+        return nil
     }
 
     private var searchField: some View {
@@ -659,19 +691,6 @@ private struct Sidebar: View {
         .padding(.bottom, Theme.Space.s)
     }
 
-    /// Bring the list to the store's committees, a step a turn of the run
-    /// loop (`SidebarStaging`).
-    private func catchUp() {
-        let set = workingSet
-        let target = set.needsYou + set.focus + (quietShown ? set.quiet : [])
-        let searching = !store.query.isEmpty
-        let wantOpen = Set(target.map(\.id).filter { searching || peekGroups.contains($0) || !store.folded.contains($0) })
-        let (next, nextOpen) = SidebarStaging.step(shown: shown, opened: opened, target: target, wantOpen: wantOpen)
-        shown = next
-        opened = nextOpen
-        if next != target || nextOpen != wantOpen { DispatchQueue.main.async { catchUp() } }
-    }
-
     private func openSearch() {
         searching = true
         searchFocused = true
@@ -693,20 +712,51 @@ private struct Sidebar: View {
     }
 }
 
-/// One committee: its name (which opens its page) with what waits on you
-/// there, folding its sessions; folded, it shows its most urgent one's
-/// status.
-private struct CommitteeGroup: View {
+/// One flattened row in a committee sidebar band: either a committee header
+/// or one of its expanded sessions, each with a band-scoped identity.
+private enum SidebarCommitteeItem: Identifiable {
+    case header(band: String, group: SessionGroup, open: Bool, brief: Bool)
+    case session(band: String, group: SessionGroup, session: SessionLine)
+
+    var id: String {
+        switch self {
+        case let .header(band, group, _, _): "\(band):c:\(group.id)"
+        case let .session(band, group, session): "\(band):s:\(group.id):\(session.sessionId)"
+        }
+    }
+}
+
+private func committeeSessionSubtitle(
+    store: CoreStore, group: SessionGroup, session: SessionLine, brief: CommitteeBrief?
+) -> String? {
+    if let duty = store.duty(of: Mentions.id(session.mention), in: group.committee) {
+        return duty
+    }
+    if let summary = brief?.checkpoint(for: session.mention)?.summary
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+       !summary.isEmpty
+    {
+        return summary
+    }
+    if let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !title.isEmpty,
+       !title.hasPrefix("You are a senator in Senate"),
+       title.caseInsensitiveCompare("resume") != .orderedSame
+    {
+        return title
+    }
+    return nil
+}
+
+/// One committee header row with a disclosure button that toggles its
+/// sessions as flat sibling rows in the sidebar list.
+private struct CommitteeHeaderRow: View {
     @Bindable var store: CoreStore
     let group: SessionGroup
-    /// Shown open (the sidebar staggers opening; see `Sidebar.catchUp`).
     let open: Bool
-    let arrivals: [CoreStore.Place: ContinuousClock.Instant]
-    /// While searching every group is open.
+    let arrival: ContinuousClock.Instant?
     let searching: Bool
-    /// Its latest checkpoint's line under its name (Needs You and Focus).
     var showsBrief = true
-    /// Start a session on this committee (the header's `+`).
     var spawn: ((String) -> Void)?
     @AppStorage(FocusPins.key) private var pins = ""
     @State private var hovered = false
@@ -714,83 +764,52 @@ private struct CommitteeGroup: View {
     var body: some View {
         let brief = CommitteeBriefs.shared.brief(group.committee)
         let pinned = group.committee.map { FocusPins.list(pins).contains($0) } ?? false
-        DisclosureGroup(isExpanded: expanded) {
-            ForEach(group.sessions) { session in
-                SessionRow(session: session, committee: group.committee, arrival: arrivals[.session(session.sessionId)],
-                           subtitle: sessionSubtitle(for: session, brief: brief))
-                    .id(CoreStore.Place.session(session.sessionId))
-                    .tag(CoreStore.Place.session(session.sessionId))
-                    .contextMenu { SessionMenu(store: store, session: session) }
-                    // Dragged onto the content: open beside the main pane.
-                    .draggable(SessionDragPayload(
-                        sessionId: session.sessionId,
-                        name: session.shortDisplayName(in: group.committee)
-                    ))
+        HStack(spacing: 4) {
+            Button {
+                guard !searching, !group.sessions.isEmpty else { return }
+                if open { store.folded.insert(group.id) } else { store.folded.remove(group.id) }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .frame(width: 14, height: 18)
+                    .contentShape(Rectangle())
             }
-        } label: {
+            .buttonStyle(.plain)
+            .opacity(group.sessions.isEmpty ? 0 : 1)
+            .disabled(group.sessions.isEmpty || searching)
+            .accessibilityHidden(group.sessions.isEmpty)
             CommitteeHeaderLabel(
                 store: store,
                 group: group,
                 open: open,
-                expanded: expanded.wrappedValue,
-                arrival: arrivals[.committee(group.id)],
+                expanded: open,
+                arrival: arrival,
                 hovered: hovered,
                 headline: showsBrief ? brief?.checkpoints.first : nil,
                 pinned: pinned,
                 spawn: spawn
             )
-            .onHover { hovered = $0 }
-            .help(group.committee.map { L("committees.open", $0) } ?? "")
-            .contextMenu {
-                if let committee = group.committee {
-                    OpenInNewWindowButton(store: store, place: .committee(committee))
-                    Divider()
-                }
-                if let committee = group.committee, let spawn {
-                    Button(L("sidebar.new_session_menu")) { spawn(committee) }
-                        .disabled(!store.state.online)
-                }
-                if let committee = group.committee {
-                    Button(pinned ? L("sidebar.unpin_focus") : L("sidebar.pin_focus"),
-                           systemImage: pinned ? "pin.slash" : "pin") {
-                        pins = FocusPins.toggled(pins, committee)
-                    }
+        }
+        .onHover { hovered = $0 }
+        .help(group.committee.map { L("committees.open", $0) } ?? "")
+        .contextMenu {
+            if let committee = group.committee {
+                OpenInNewWindowButton(store: store, place: .committee(committee))
+                Divider()
+            }
+            if let committee = group.committee, let spawn {
+                Button(L("sidebar.new_session_menu")) { spawn(committee) }
+                    .disabled(!store.state.online)
+            }
+            if let committee = group.committee {
+                Button(pinned ? L("sidebar.unpin_focus") : L("sidebar.pin_focus"),
+                       systemImage: pinned ? "pin.slash" : "pin") {
+                    pins = FocusPins.toggled(pins, committee)
                 }
             }
         }
-        .id(CoreStore.Place.committee(group.id))
-        .tag(CoreStore.Place.committee(group.id))
-    }
-
-    private var expanded: Binding<Bool> {
-        Binding(
-            get: { open },
-            // The person's choice; the sidebar opens it in its own update.
-            set: { open in
-                guard !searching, store.folded.contains(group.id) == open else { return }
-                if open { store.folded.remove(group.id) } else { store.folded.insert(group.id) }
-            }
-        )
-    }
-
-    private func sessionSubtitle(for session: SessionLine, brief: CommitteeBrief?) -> String? {
-        if let duty = store.duty(of: Mentions.id(session.mention), in: group.committee) {
-            return duty
-        }
-        if let summary = brief?.checkpoint(for: session.mention)?.summary
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !summary.isEmpty
-        {
-            return summary
-        }
-        if let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !title.isEmpty,
-           !title.hasPrefix("You are a senator in Senate"),
-           title.caseInsensitiveCompare("resume") != .orderedSame
-        {
-            return title
-        }
-        return nil
     }
 }
 
