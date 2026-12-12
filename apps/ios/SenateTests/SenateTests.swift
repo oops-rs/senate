@@ -242,6 +242,29 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
     func threadPeek(committee _: String, thread _: UInt64) async throws -> ThreadView { fatalError() }
     func timeline(sessionId _: String, before _: UInt64?, limit _: UInt32?) async throws -> TimelinePage { fatalError() }
     func unarchiveCommittee(committee _: String) async throws {}
+    private var hiddenPrivate = false
+    func setHidePrivate(hide: Bool) { lock.withLock { hiddenPrivate = hide } }
+    func hidePrivate() -> Bool { lock.withLock { hiddenPrivate } }
+    func openCommittee(committee _: String, `private` _: Bool) async throws {}
+    func committeeVisibility(committee: String) async throws -> PrivateCommitteeInfo {
+        PrivateCommitteeInfo(committee: committee, private: false, owner: nil, members: [])
+    }
+    func makeCommitteePrivate(committee: String) async throws -> PrivateCommitteeInfo {
+        record("make_private \(committee)")
+        return PrivateCommitteeInfo(committee: committee, private: true, owner: "alice", members: ["alice"])
+    }
+    func makeCommitteePublic(committee: String, userVerified: Bool) async throws -> PrivateCommitteeInfo {
+        record("make_public \(committee) verified=\(userVerified)")
+        return PrivateCommitteeInfo(committee: committee, private: false, owner: "alice", members: [])
+    }
+    func addPrivateMember(committee: String, member: String, userVerified: Bool) async throws -> PrivateCommitteeInfo {
+        record("add_member \(committee) \(member) verified=\(userVerified)")
+        return PrivateCommitteeInfo(committee: committee, private: true, owner: "alice", members: ["alice", member])
+    }
+    func removePrivateMember(committee: String, member: String) async throws -> PrivateCommitteeInfo {
+        record("remove_member \(committee) \(member)")
+        return PrivateCommitteeInfo(committee: committee, private: true, owner: "alice", members: ["alice"])
+    }
     func watchActivity(committees _: [String]?, after _: [String: UInt64], listener _: ActivityListener) throws -> UInt64 { 0 }
     func watchTimeline(sessionId _: String, after _: UInt64, listener _: TimelineListener) throws {}
 }

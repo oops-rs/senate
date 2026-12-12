@@ -31,6 +31,7 @@ struct CommitteesView: View {
                                     CommitteeHeaderRow(
                                         committee: committee,
                                         waiting: group.waiting,
+                                        isPrivate: group.isPrivate || store.isPrivate(committee),
                                         roster: state.senates.first?.roster.first { $0.committee == committee }
                                     )
                                 }
@@ -79,6 +80,7 @@ struct CommitteesView: View {
 private struct CommitteeHeaderRow: View {
     let committee: String
     let waiting: UInt32
+    let isPrivate: Bool
     let roster: RosterCommittee?
 
     var body: some View {
@@ -89,6 +91,12 @@ private struct CommitteeHeaderRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(committee).font(.headline)
+                    if isPrivate {
+                        Image(systemName: "lock.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel(String(localized: "Private"))
+                    }
                     if waiting > 0 { Tag(String(localized: "\(waiting) waiting"), tint: .orange) }
                 }
                 if let roster {
@@ -147,6 +155,9 @@ struct CommitteeDetailView: View {
     @State private var brief: CommitteeBrief?
     @State private var recording = false
     @State private var decisionDraft = ""
+    @State private var showPrivateMembers = false
+
+    private var isPrivate: Bool { store.isPrivate(committee) }
 
     private var group: SessionGroup? {
         store.state?.groups.first { $0.committee == committee }
@@ -248,7 +259,14 @@ struct CommitteeDetailView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
-                    Text(committee).font(.headline).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(committee).font(.headline).lineLimit(1)
+                        if isPrivate {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if let roster {
                         HStack(spacing: 4) {
                             if let chair = roster.chairDisplayName {
@@ -275,6 +293,22 @@ struct CommitteeDetailView: View {
                         .disabled(!store.canControl || !store.online)
                     Button(String(localized: "Record decision"), systemImage: "checkmark.seal") { recording = true }
                         .disabled(!store.canControl || !store.online || !(store.core is AppCore))
+                    Divider()
+                    if isPrivate {
+                        Button(String(localized: "Private Members"), systemImage: "person.2") {
+                            showPrivateMembers = true
+                        }
+                        .disabled(!store.online)
+                        Button(String(localized: "Make Public"), systemImage: "lock.open") {
+                            Task { await store.makeCommitteePublic(committee) }
+                        }
+                        .disabled(!store.canSpeak || !store.online || store.busy.contains("privacy:\(committee)"))
+                    } else {
+                        Button(String(localized: "Make Private"), systemImage: "lock.fill") {
+                            Task { await store.makeCommitteePrivate(committee) }
+                        }
+                        .disabled(!store.canControl || !store.online || store.busy.contains("privacy:\(committee)"))
+                    }
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -282,6 +316,12 @@ struct CommitteeDetailView: View {
         }
         .sheet(isPresented: $spawning) {
             NavigationStack { SpawnView(initialCommittee: committee) }
+        }
+        .sheet(isPresented: $showPrivateMembers) {
+            NavigationStack {
+                IOSPrivateMembersSheet(committee: committee)
+            }
+            .presentationDetents([.medium, .large])
         }
         .alert(String(localized: "Record decision"), isPresented: $recording) {
             TextField(String(localized: "Decision"), text: $decisionDraft)
@@ -708,5 +748,64 @@ private struct ConferenceInfoPopover: View {
         .font(.subheadline)
         .padding()
         .frame(minWidth: 260)
+    }
+}
+
+private struct IOSPrivateMembersSheet: View {
+    @Environment(CoreStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let committee: String
+
+    private var info: PrivateCommitteeInfo? { store.privateInfo(committee) }
+    private var members: [String] { info?.members.sorted() ?? [] }
+    private var owner: String? { info?.owner }
+    private var candidates: [String] {
+        let current = Set(members)
+        return (store.state?.people ?? []).filter { !current.contains($0) }.sorted()
+    }
+
+    var body: some View {
+        List {
+            Section(String(localized: "Allowed Members")) {
+                ForEach(members, id: \.self) { member in
+                    HStack {
+                        Text(member)
+                        if member == owner {
+                            Spacer()
+                            Text(String(localized: "Owner"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if member != owner && store.canControl {
+                            Button(String(localized: "Remove"), role: .destructive) {
+                                Task { await store.removePrivateMember(committee, member: member) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !candidates.isEmpty && store.canSpeak {
+                Section(String(localized: "Add Member")) {
+                    ForEach(candidates, id: \.self) { person in
+                        Button {
+                            Task { await store.addPrivateMember(committee, member: person) }
+                        } label: {
+                            Label(person, systemImage: "person.badge.plus")
+                        }
+                        .disabled(store.busy.contains("privacy-member:\(committee):\(person)"))
+                    }
+                }
+            }
+        }
+        .navigationTitle(committee)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(String(localized: "Done")) { dismiss() }
+            }
+        }
     }
 }

@@ -38,6 +38,19 @@ final class AppModel {
         didSet { defaults.set(showInactive, forKey: Self.showInactiveKey) }
     }
     private static let showInactiveKey = "showInactive"
+    /// Per-device demo/privacy mode: hides all private committees from every
+    /// view, badge, and notification. Persisted across relaunches so nothing
+    /// flashes during a demo.
+    var hidePrivate = false {
+        didSet {
+            defaults.set(hidePrivate, forKey: Self.hidePrivateKey)
+            core?.setHidePrivate(hide: hidePrivate)
+            if hidePrivate {
+                for window in windows { window.redirectAwayFromHiddenPrivate() }
+            }
+        }
+    }
+    private static let hidePrivateKey = "hidePrivateCommittees"
     /// Show Senate in the Dock (a regular app with a main menu), or keep it
     /// in the menu bar only. On unless turned off; applies at once.
     var showInDock = true {
@@ -79,6 +92,7 @@ final class AppModel {
         self.scenes = scenes ?? CoreStore.defaultScenes()
         threads = ThreadsModel(defaults: defaults)
         showInactive = defaults.bool(forKey: Self.showInactiveKey)
+        hidePrivate = defaults.bool(forKey: Self.hidePrivateKey)
         showInDock = Dock.showsInDock(defaults)
         applyDock = notifications
         threads.app = self
@@ -113,6 +127,7 @@ final class AppModel {
         let (stream, continuation) = AsyncStream.makeStream(of: CoreEvent.self)
         do {
             let core = try makeCore()
+            core.setHidePrivate(hide: hidePrivate)
             state = core.snapshot()
             try core.start(listener: CoreEvents(continuation))
             self.core = core

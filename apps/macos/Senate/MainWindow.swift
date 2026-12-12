@@ -414,6 +414,12 @@ private struct Sidebar: View {
         .sheet(item: $spawnTarget) { target in
             SpawnSessionSheet(store: store, target: target)
         }
+        .sheet(item: Binding(
+            get: { store.privateMembersCommittee.map { PrivateMembersTarget(committee: $0) } },
+            set: { store.privateMembersCommittee = $0?.committee }
+        )) { target in
+            PrivateMembersSheet(store: store, committee: target.committee)
+        }
         .onChange(of: store.searchRequests) {
             if store.place != .section(.history) {
                 store.quickJumpShown = true
@@ -551,8 +557,8 @@ private struct Sidebar: View {
             }
         }
         .environment(\.defaultMinListRowHeight, Theme.rowHeight)
-        // The archived committees: read when asked for, and on reconnecting.
-        .task(id: store.showArchived && store.state.online) { await store.loadArchived() }
+        // The archived committees: read when asked for, and on reconnecting / privacy toggle.
+        .task(id: "\(store.showArchived) \(store.state.online) \(store.hidePrivate)") { await store.loadArchived() }
         // The committees' threads, followed while online (loaded for CommitteePage).
         .task(id: "\(store.state.online) \(store.showInactive) \(store.state.groups.compactMap(\.committee)) \(store.secretaryCommittee)") {
             if store.state.online {
@@ -808,6 +814,23 @@ private struct CommitteeHeaderRow: View {
                        systemImage: pinned ? "pin.slash" : "pin") {
                     pins = FocusPins.toggled(pins, committee)
                 }
+                Divider()
+                let isPrivate = group.isPrivate || store.isPrivate(committee)
+                if isPrivate {
+                    Button(L("privacy.members"), systemImage: "person.2") {
+                        store.privateMembersCommittee = committee
+                    }
+                    .disabled(!store.state.online)
+                    Button(L("privacy.make_public"), systemImage: "lock.open") {
+                        Task { await store.makeCommitteePublic(committee) }
+                    }
+                    .disabled(!store.state.online || store.isBusy("privacy:\(committee)"))
+                } else {
+                    Button(L("privacy.make_private"), systemImage: "lock.fill") {
+                        Task { await store.makeCommitteePrivate(committee) }
+                    }
+                    .disabled(!store.state.online || store.isBusy("privacy:\(committee)"))
+                }
             }
         }
     }
@@ -845,6 +868,12 @@ private struct CommitteeHeaderLabel: View {
                         .foregroundStyle(group.committee == nil ? .secondary : .primary)
                         .lineLimit(1)
                         .modifier(SidebarArrivalSweep(arrival: arrival))
+                    if group.isPrivate || group.committee.map({ store.isPrivate($0) }) == true {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel(L("privacy.private_badge"))
+                    }
                     if pinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 8))
@@ -1161,6 +1190,8 @@ private struct SidebarFilter: View {
         Menu {
             Toggle(L("roster.show_inactive"), isOn: $store.showInactive)
             Toggle(L("roster.show_archived"), isOn: $store.showArchived)
+            Divider()
+            Toggle(L("privacy.hide_private"), isOn: $store.hidePrivate)
         } label: {
             let on = store.showInactive || store.showArchived
             Image(systemName: on
@@ -1179,6 +1210,7 @@ private struct SidebarFilter: View {
         .accessibilityValue([
             store.showInactive ? L("roster.show_inactive") : nil,
             store.showArchived ? L("roster.show_archived") : nil,
+            store.hidePrivate ? L("privacy.hide_private") : nil,
         ].compactMap { $0 }.joined(separator: ", "))
     }
 }
@@ -1631,6 +1663,90 @@ enum SidebarStaging {
             if isOpen { nextOpen.insert(group.id) }
         }
         return (next, nextOpen)
+    }
+}
+
+/// Manage who may access a private committee.
+private struct PrivateMembersTarget: Identifiable {
+    let committee: String
+    var id: String { committee }
+}
+
+private struct PrivateMembersSheet: View {
+    let store: CoreStore
+    let committee: String
+    @Environment(\.dismiss) private var dismiss
+
+    private var info: PrivateCommitteeInfo? { store.privateInfo(committee) }
+    private var members: [String] { info?.members.sorted() ?? [] }
+    private var owner: String? { info?.owner }
+    private var candidates: [String] {
+        let current = Set(members)
+        return store.state.people.filter { !current.contains($0) }.sorted()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label(L("privacy.members_title", committee), systemImage: "lock.fill")
+                    .font(.headline)
+                Spacer()
+                Button(L("a11y.dismiss")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            List {
+                ForEach(members, id: \.self) { member in
+                    HStack {
+                        Text(verbatim: member)
+                        if member == owner {
+                            Text(verbatim: L("privacy.owner"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if member != owner {
+                            Button(role: .destructive) {
+                                Task { await store.removePrivateMember(committee, member: member) }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.plain)
+                            .help(L("privacy.remove_member"))
+                            .disabled(store.isBusy("privacy-member:\(committee):\(member)"))
+                        }
+                    }
+                }
+            }
+            .frame(minHeight: 150)
+
+            HStack {
+                if candidates.isEmpty {
+                    Text(verbatim: L("privacy.all_added"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Menu(L("privacy.add_member")) {
+                        ForEach(candidates, id: \.self) { person in
+                            Button(person) {
+                                Task { await store.addPrivateMember(committee, member: person) }
+                            }
+                        }
+                    }
+                }
+                Spacer()
+                Button(L("privacy.make_public")) {
+                    Task {
+                        if await store.makeCommitteePublic(committee) {
+                            dismiss()
+                        }
+                    }
+                }
+                .disabled(store.isBusy("privacy:\(committee)"))
+            }
+        }
+        .padding(18)
+        .frame(width: 380)
     }
 }
 

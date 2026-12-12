@@ -198,6 +198,11 @@ struct SenateCommands: Commands {
                 get: { store?.showArchived ?? false },
                 set: { next in inWindow { $0.showArchived = next } }
             ))
+            Toggle(L("privacy.hide_private"), isOn: Binding(
+                get: { app.hidePrivate },
+                set: { app.hidePrivate = $0 }
+            ))
+            .keyboardShortcut("p", modifiers: [.command, .shift])
             Divider()
             Button(L("nav.back")) { store?.back() }
                 .keyboardShortcut("[")

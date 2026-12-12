@@ -66,8 +66,39 @@ pub struct AppState {
     pub unsafe_ignore_execution_auth: bool,
     /// Cross-committee multi-party conferences visible to the user.
     pub conferences: Vec<ConferenceSummaryView>,
+    /// People handles in this Senate (for member pickers).
+    #[uniffi(default = [])]
+    pub people: Vec<String>,
+    /// Private committees accessible to this person (empty when hidden by
+    /// `hide_private` is NOT applied here; Swift uses this to render lock
+    /// badges, member popovers, and auto-redirect away when `hide_private` turns on).
+    #[uniffi(default = [])]
+    pub private_committees: Vec<PrivateCommitteeInfo>,
+    /// Whether this device currently hides private committees (demo/privacy mode).
+    #[uniffi(default = false)]
+    pub hide_private: bool,
     /// The last failed action or read.
     pub last_error: Option<String>,
+}
+
+/// Visibility metadata for one private committee visible to the signed-in person.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PrivateCommitteeInfo {
+    pub committee: String,
+    pub private: bool,
+    pub owner: Option<String>,
+    pub members: Vec<String>,
+}
+
+impl From<senate_core::api::CommitteeVisibilityInfo> for PrivateCommitteeInfo {
+    fn from(info: senate_core::api::CommitteeVisibilityInfo) -> Self {
+        Self {
+            committee: info.committee.to_string(),
+            private: info.private,
+            owner: info.owner.map(|n| n.to_string()),
+            members: info.members.into_iter().map(|n| n.to_string()).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -443,6 +474,9 @@ pub struct RosterCommittee {
     pub pending: u32,
     /// Every recorded member, with the same active flag as the CLI.
     pub members: Vec<RosterMember>,
+    /// Whether this committee is private.
+    #[uniffi(default = false)]
+    pub is_private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -748,32 +782,121 @@ pub struct SeatLine {
 
 impl AppState {
     pub fn from_model(model: &Model, now: DateTime<Utc>) -> Self {
+        Self::from_model_with_privacy(model, now, false)
+    }
+
+    /// Build the app snapshot, centrally stripping every trace of private
+    /// committees (sidebar, inbox, gates, approvals, docket, sessions, roster,
+    /// conferences, counts, and menu) when `hide_private` is enabled.
+    pub fn from_model_with_privacy(model: &Model, now: DateTime<Utc>, hide_private: bool) -> Self {
         let locale = model.locale;
         let status = model.status.as_ref().filter(|_| model.online);
+
+        let private_committees: Vec<PrivateCommitteeInfo> = if model.online {
+            status
+                .map(|s| {
+                    s.private_committees
+                        .iter()
+                        .cloned()
+                        .map(PrivateCommitteeInfo::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let private_set: std::collections::BTreeSet<String> = private_committees
+            .iter()
+            .filter(|p| p.private)
+            .map(|p| p.committee.clone())
+            .chain(
+                model
+                    .roster
+                    .iter()
+                    .filter(|r| r.private)
+                    .map(|r| r.committee.to_string()),
+            )
+            .collect();
+        let is_hidden = |committee: &str| hide_private && private_set.contains(committee);
+
+        // Track session ids & codex thread ids belonging to private committees
+        // so tool approvals and hosted prompts from private committees vanish too.
+        let hidden_sessions: std::collections::BTreeSet<String> =
+            if hide_private && !private_set.is_empty() {
+                let mut ids = std::collections::BTreeSet::new();
+                for row in model.sessions.iter().flat_map(|s| &s.rows) {
+                    if row
+                        .committee
+                        .as_ref()
+                        .is_some_and(|c| private_set.contains(c.as_str()))
+                    {
+                        ids.insert(row.session_id.clone());
+                    }
+                }
+                if let Some(st) = status {
+                    for s in &st.sessions {
+                        if s.committee()
+                            .is_some_and(|c| private_set.contains(c.as_str()))
+                        {
+                            ids.insert(s.session_id.clone());
+                        }
+                    }
+                }
+                ids
+            } else {
+                std::collections::BTreeSet::new()
+            };
+
         // Offline, nothing is claimed to wait: what the model still holds
         // is the last picture, not the present.
-        let waiting = if model.online {
-            model.waiting()
+        let waiting: Vec<Waiting> = if model.online {
+            model
+                .waiting()
+                .into_iter()
+                .filter(|w| !is_hidden(w.committee.as_str()))
+                .collect()
         } else {
             Vec::new()
         };
         let approvals: Vec<&Approval> = {
-            let mut a: Vec<&Approval> = model.approvals.values().collect();
+            let mut a: Vec<&Approval> = model
+                .approvals
+                .values()
+                .filter(|a| !hidden_sessions.contains(&a.session_id))
+                .collect();
             a.sort_by_key(|a| a.received_at);
             a
         };
-        let codex = if model.online {
+        let codex: Vec<CodexThreadInfo> = if model.online {
             codex_threads(model, &approvals)
+                .into_iter()
+                .filter(|c| {
+                    !hidden_sessions.contains(&c.thread)
+                        && !c.committee.as_deref().is_some_and(&is_hidden)
+                })
+                .collect()
         } else {
             Vec::new()
         };
-        let docket = docket(model);
-        let docket_items = if model.online {
-            model.docket_items()
+        let mut docket = docket(model);
+        if hide_private && !private_set.is_empty() {
+            for senate in &mut docket {
+                senate
+                    .committees
+                    .retain(|c| !private_set.contains(&c.committee));
+            }
+            docket.retain(|s| !s.committees.is_empty());
+        }
+        let docket_items: usize = if model.online {
+            docket
+                .iter()
+                .flat_map(|s| &s.committees)
+                .map(|c| c.items.len())
+                .sum()
         } else {
             0
         };
-        let senates: Vec<SenateInfo> = if model.online {
+        let mut senates: Vec<SenateInfo> = if model.online {
             model
                 .senates()
                 .enumerate()
@@ -788,23 +911,49 @@ impl AppState {
         } else {
             Vec::new()
         };
-        let agents = if model.online {
+        if hide_private && !private_set.is_empty() {
+            for senate in &mut senates {
+                senate
+                    .roster
+                    .retain(|r| !private_set.contains(&r.committee));
+                senate
+                    .committees
+                    .retain(|c| !private_set.contains(&c.committee));
+                senate
+                    .chairs
+                    .retain(|c| !private_set.contains(&c.committee));
+            }
+        }
+        let mut agents = if model.online {
             agents(model, &waiting)
         } else {
             Vec::new()
         };
+        if hide_private && !private_set.is_empty() {
+            let visible_agents: std::collections::BTreeSet<&str> = senates
+                .iter()
+                .flat_map(|s| s.committees.iter().map(|c| c.agent.as_str()))
+                .collect();
+            agents.retain(|a| {
+                a.presiding || visible_agents.is_empty() || visible_agents.contains(a.path.as_str())
+            });
+        }
         let sessions: Vec<HostedSession> = if model.online {
             model
                 .sessions
                 .iter()
                 .flat_map(|s| &s.rows)
+                .filter(|r| !r.committee.as_ref().is_some_and(|c| is_hidden(c.as_str())))
                 .map(|r| HostedSession::of(r, model.status.as_ref()))
                 .collect()
         } else {
             Vec::new()
         };
         let prompts = if model.online {
-            model.waiting_prompts()
+            sessions
+                .iter()
+                .filter(|s| s.running && s.prompt_since.is_some())
+                .count()
         } else {
             0
         };
@@ -833,6 +982,7 @@ impl AppState {
             model
                 .commissions()
                 .into_iter()
+                .filter(|c| !is_hidden(c.committee.as_str()))
                 .map(|c| commission_thread(&c, locale))
                 .collect()
         } else {
@@ -840,6 +990,39 @@ impl AppState {
         };
         let approval_requests: Vec<ApprovalRequest> =
             approvals.into_iter().map(Into::into).collect();
+        let mut groups = if model.online {
+            crate::tree::groups(model, &waiting)
+        } else {
+            Vec::new()
+        };
+        if hide_private && !private_set.is_empty() {
+            groups.retain(|g| {
+                !g.committee
+                    .as_deref()
+                    .is_some_and(|c| private_set.contains(c))
+            });
+        }
+        let mut conferences: Vec<ConferenceSummaryView> = if model.online {
+            model
+                .conferences
+                .iter()
+                .map(|c| conference_summary_view(c, locale))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if hide_private && !private_set.is_empty() {
+            conferences.retain(|conf| {
+                !conf.seats.iter().any(|seat| {
+                    seat.committee
+                        .as_deref()
+                        .is_some_and(|c| private_set.contains(c))
+                })
+            });
+        }
+        let people: Vec<String> = status
+            .map(|s| s.people.handles().map(|n| n.to_string()).collect())
+            .unwrap_or_default();
         let mut state = Self {
             online: model.online,
             offline_reason,
@@ -854,22 +1037,13 @@ impl AppState {
             codex,
             docket,
             sessions,
-            groups: if model.online {
-                crate::tree::groups(model, &waiting)
-            } else {
-                Vec::new()
-            },
+            groups,
             counts,
             unsafe_ignore_execution_auth: status.is_some_and(|s| s.unsafe_ignore_execution_auth),
-            conferences: if model.online {
-                model
-                    .conferences
-                    .iter()
-                    .map(|c| conference_summary_view(c, locale))
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            conferences,
+            people,
+            private_committees,
+            hide_private,
             last_error: model.last_error.as_ref().map(|f| f.text(locale)),
         };
         state.inbox_feed = state.project_inbox(None, None);
@@ -999,6 +1173,7 @@ fn roster_committee(c: &senate_machine::ipc::RosterCommittee) -> RosterCommittee
                 session_id: member.session_id.clone(),
             })
             .collect(),
+        is_private: c.private,
     }
 }
 
@@ -1735,5 +1910,91 @@ pub(crate) mod inbox_fixtures {
             steps_done: 0,
             steps_total: 0,
         }
+    }
+
+    #[test]
+    fn hide_private_strips_private_committees_from_every_surface_and_recomputes_counts() {
+        use senate_core::api::CommitteeVisibilityInfo;
+        use senate_core::{CommitteeId, Name, Seq};
+        use senate_machine::ipc::RosterCommittee as MachineRoster;
+
+        let mut model = crate::model::Model::default();
+        model.online = true;
+        let mut st: senate_machine::ipc::StatusReply = serde_json::from_value(serde_json::json!({
+            "pid": 1,
+            "version": "0.31.1",
+            "person": "alice",
+            "locale": "en",
+            "server_url": "http://127.0.0.1:7001",
+            "committees": [],
+            "sessions": [],
+            "queue": serde_json::to_value(senate_machine::state::QueueCounts::default()).unwrap(),
+        }))
+        .unwrap();
+        st.private_committees = vec![CommitteeVisibilityInfo {
+            committee: CommitteeId::new("stealth").unwrap(),
+            private: true,
+            owner: Some(Name::new("alice").unwrap()),
+            members: vec![Name::new("alice").unwrap()],
+            seq: Some(Seq(1)),
+        }];
+        model.status = Some(st);
+        model.roster = vec![
+            MachineRoster {
+                committee: CommitteeId::new("stealth").unwrap(),
+                chair: None,
+                chair_display_name: None,
+                chair_live: false,
+                members: Vec::new(),
+                pending: 1,
+                private: true,
+            },
+            MachineRoster {
+                committee: CommitteeId::new("commons").unwrap(),
+                chair: None,
+                chair_display_name: None,
+                chair_live: false,
+                members: Vec::new(),
+                pending: 0,
+                private: false,
+            },
+        ];
+
+        let shown = AppState::from_model_with_privacy(&model, Utc::now(), false);
+        assert!(!shown.hide_private);
+        assert_eq!(shown.private_committees.len(), 1);
+        assert!(
+            shown
+                .groups
+                .iter()
+                .any(|g| g.committee.as_deref() == Some("stealth") && g.is_private)
+        );
+        assert!(
+            shown
+                .groups
+                .iter()
+                .any(|g| g.committee.as_deref() == Some("commons") && !g.is_private)
+        );
+
+        let hidden = AppState::from_model_with_privacy(&model, Utc::now(), true);
+        assert!(hidden.hide_private);
+        assert!(
+            !hidden
+                .groups
+                .iter()
+                .any(|g| g.committee.as_deref() == Some("stealth"))
+        );
+        assert!(
+            hidden
+                .groups
+                .iter()
+                .any(|g| g.committee.as_deref() == Some("commons"))
+        );
+        assert!(
+            hidden
+                .senates
+                .iter()
+                .all(|s| !s.roster.iter().any(|r| r.committee == "stealth"))
+        );
     }
 }

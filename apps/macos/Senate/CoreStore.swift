@@ -155,6 +155,14 @@ final class CoreStore {
         get { app.showInactive }
         set { app.showInactive = newValue }
     }
+    /// Per-device demo/privacy mode (`⇧⌘P`): hides every private committee from
+    /// this device's UI, counts, and notifications.
+    var hidePrivate: Bool {
+        get { app.hidePrivate }
+        set { app.hidePrivate = newValue }
+    }
+    /// When set, presents the Private Members management sheet for this committee.
+    var privateMembersCommittee: String?
     /// List the archived committees in this window's sidebar, dimmed, each
     /// with Unarchive. Off by default; the last choice is a new window's.
     /// The roster leaves them out.
@@ -784,6 +792,65 @@ final class CoreStore {
         if case .secretary = place { syncTimeline() }
         if case let .conference(id) = place {
             Task { await loadConference(id) }
+        }
+        if hidePrivate { redirectAwayFromHiddenPrivate() }
+    }
+
+    /// Names of private committees known to this person (used for lock badges,
+    /// member management, and auto-redirecting when `hidePrivate` is enabled).
+    var privateCommitteeNames: Set<String> {
+        Set(state.privateCommittees.filter(\.private).map(\.committee))
+    }
+
+    func isPrivate(_ committee: String) -> Bool {
+        privateCommitteeNames.contains(committee)
+            || state.groups.first(where: { $0.committee == committee })?.isPrivate == true
+            || roster.first(where: { $0.committee == committee })?.isPrivate == true
+    }
+
+    func privateInfo(_ committee: String) -> PrivateCommitteeInfo? {
+        state.privateCommittees.first(where: { $0.committee == committee })
+    }
+
+    /// If `hidePrivate` is active and this window (main pane, split pane, or
+    /// focused thread) is showing something from a private committee, leave it
+    /// immediately so nothing leaks on screen.
+    func redirectAwayFromHiddenPrivate() {
+        guard hidePrivate else { return }
+        let hidden = privateCommitteeNames
+        guard !hidden.isEmpty else { return }
+        if isPlacePrivate(place, hidden: hidden) {
+            select(.section(.inbox))
+        }
+        if let split, isPlacePrivate(split.store.place, hidden: hidden) {
+            closeSplit()
+        }
+        if let focused = focusedThread, hidden.contains(focused.committee) {
+            focusedThread = nil
+        }
+        if let modal = privateMembersCommittee, hidden.contains(modal) {
+            privateMembersCommittee = nil
+        }
+    }
+
+    private func isPlacePrivate(_ target: Place, hidden: Set<String>) -> Bool {
+        switch target {
+        case let .committee(name), let .threads(name):
+            return hidden.contains(name)
+        case let .thread(key):
+            if let colon = key.firstIndex(of: ":") {
+                return hidden.contains(String(key[..<colon]))
+            }
+            return false
+        case let .session(sessionId):
+            // If the session is no longer in visible state (filtered out by hidePrivate),
+            // or explicitly belongs to a hidden committee, leave it.
+            if let line = session(sessionId) {
+                return line.committee.map { hidden.contains($0) } ?? false
+            }
+            return state.online
+        default:
+            return false
         }
     }
 
@@ -1445,6 +1512,34 @@ final class CoreStore {
         if ok { archived.removeAll { $0 == committee } }
         await loadArchived()
         return ok
+    }
+
+    @discardableResult
+    func makeCommitteePrivate(_ committee: String) async -> Bool {
+        await run("privacy:\(committee)") { core in
+            _ = try await core.makeCommitteePrivate(committee: committee)
+        }
+    }
+
+    @discardableResult
+    func makeCommitteePublic(_ committee: String) async -> Bool {
+        await run("privacy:\(committee)") { core in
+            _ = try await core.makeCommitteePublic(committee: committee, userVerified: false)
+        }
+    }
+
+    @discardableResult
+    func addPrivateMember(_ committee: String, member: String) async -> Bool {
+        await run("privacy-member:\(committee):\(member)") { core in
+            _ = try await core.addPrivateMember(committee: committee, member: member, userVerified: false)
+        }
+    }
+
+    @discardableResult
+    func removePrivateMember(_ committee: String, member: String) async -> Bool {
+        await run("privacy-member:\(committee):\(member)") { core in
+            _ = try await core.removePrivateMember(committee: committee, member: member)
+        }
     }
 
     /// Run an action on the core, its error shown in this window.

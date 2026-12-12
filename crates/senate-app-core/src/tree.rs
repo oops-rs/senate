@@ -172,6 +172,9 @@ pub struct SessionGroup {
     /// Worth showing without *Show inactive*: an active session or
     /// member, a live chair, or something waiting on the person there.
     pub active: bool,
+    /// Whether this committee is private.
+    #[uniffi(default = false)]
+    pub is_private: bool,
     /// Its sessions on this machine, the chair first.
     pub sessions: Vec<SessionLine>,
 }
@@ -336,14 +339,30 @@ pub fn groups(model: &Model, waiting: &[Waiting]) -> Vec<SessionGroup> {
         g.sessions.push(line);
     }
 
+    let private_set: std::collections::BTreeSet<String> = model
+        .status
+        .iter()
+        .flat_map(|s| s.private_committees.iter().map(|p| p.committee.to_string()))
+        .chain(
+            model
+                .roster
+                .iter()
+                .filter(|r| r.private)
+                .map(|r| r.committee.to_string()),
+        )
+        .collect();
     by.into_iter()
-        .map(|(committee, g)| SessionGroup {
-            title: committee.clone(),
-            committee: Some(committee),
-            waiting: u32::try_from(g.waiting).unwrap_or(u32::MAX),
-            status: g.sessions.iter().map(|s| s.status).min(),
-            active: g.active || g.waiting > 0,
-            sessions: g.sessions,
+        .map(|(committee, g)| {
+            let is_private = private_set.contains(&committee);
+            SessionGroup {
+                title: committee.clone(),
+                committee: Some(committee),
+                waiting: u32::try_from(g.waiting).unwrap_or(u32::MAX),
+                status: g.sessions.iter().map(|s| s.status).min(),
+                active: g.active || g.waiting > 0,
+                is_private,
+                sessions: g.sessions,
+            }
         })
         .collect()
 }
@@ -810,6 +829,7 @@ mod tests {
                 waiting: 0,
                 status: Some(SessionStatus::Idle),
                 active: true,
+                is_private: false,
                 sessions: vec![session("sec", "office::secretary", Some("office"), true)],
             },
             SessionGroup {
@@ -818,6 +838,7 @@ mod tests {
                 waiting: 0,
                 status: Some(SessionStatus::Idle),
                 active: true,
+                is_private: false,
                 sessions: vec![
                     session("s1", "commons::main", Some("commons"), true),
                     session("s2", "commons::old", Some("commons"), false),
@@ -829,6 +850,7 @@ mod tests {
                 waiting: 0,
                 status: Some(SessionStatus::Stopped),
                 active: false,
+                is_private: false,
                 sessions: vec![session("s3", "dormant::bot", Some("dormant"), false)],
             },
             SessionGroup {
@@ -837,6 +859,7 @@ mod tests {
                 waiting: 0,
                 status: Some(SessionStatus::Stopped),
                 active: false,
+                is_private: false,
                 sessions: vec![session("s4", "scratch", None, false)],
             },
         ];

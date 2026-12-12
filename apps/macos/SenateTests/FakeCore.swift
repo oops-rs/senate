@@ -182,6 +182,32 @@ nonisolated final class FakeCore: AppCoreProtocol, @unchecked Sendable {
         try record("unarchive:\(committee)")
         lock.withLock { archived.removeAll { $0 == committee } }
     }
+    private var hiddenPrivate = false
+    func setHidePrivate(hide: Bool) { lock.withLock { hiddenPrivate = hide } }
+    func hidePrivate() -> Bool { lock.withLock { hiddenPrivate } }
+    func openCommittee(committee: String, `private`: Bool) async throws {
+        try record("open:\(committee):\(`private`)")
+    }
+    func committeeVisibility(committee: String) async throws -> PrivateCommitteeInfo {
+        try record("visibility:\(committee)")
+        return PrivateCommitteeInfo(committee: committee, private: false, owner: nil, members: [])
+    }
+    func makeCommitteePrivate(committee: String) async throws -> PrivateCommitteeInfo {
+        try record("make_private:\(committee)")
+        return PrivateCommitteeInfo(committee: committee, private: true, owner: "alice", members: ["alice"])
+    }
+    func makeCommitteePublic(committee: String, userVerified: Bool) async throws -> PrivateCommitteeInfo {
+        try record("make_public:\(committee):\(userVerified)")
+        return PrivateCommitteeInfo(committee: committee, private: false, owner: "alice", members: [])
+    }
+    func addPrivateMember(committee: String, member: String, userVerified: Bool) async throws -> PrivateCommitteeInfo {
+        try record("add_private_member:\(committee):\(member):\(userVerified)")
+        return PrivateCommitteeInfo(committee: committee, private: true, owner: "alice", members: ["alice", member])
+    }
+    func removePrivateMember(committee: String, member: String) async throws -> PrivateCommitteeInfo {
+        try record("remove_private_member:\(committee):\(member)")
+        return PrivateCommitteeInfo(committee: committee, private: true, owner: "alice", members: ["alice"])
+    }
     func reply(committee: String, thread: UInt64, body: String) async throws {
         await hold()
         try record("reply \(committee) \(thread) \(body)")

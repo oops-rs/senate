@@ -805,6 +805,13 @@ impl<S: Sink> Driver<S> {
                 if let Ok(roster) = self.link.call(&Request::Roster).await {
                     self.model().roster = roster;
                 }
+                if let Ok(status) = self
+                    .link
+                    .call::<senate_machine::ipc::StatusReply>(&Request::Status)
+                    .await
+                {
+                    self.model().status = Some(status);
+                }
             }
             Refresh::Docket => self.refresh_docket().await,
             Refresh::Conferences => self.refresh_conferences().await,

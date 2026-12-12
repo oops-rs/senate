@@ -84,8 +84,8 @@ pub use state::{
     CodexThreadInfo, CommissionThread, CommitteeLine, ConferenceActionItemView,
     ConferenceReportView, ConferenceSeatView, ConferenceSummaryView, Counts, DocketCommittee,
     DocketEntry, DocketSenate, HostedSession, InboxCounts, InboxFeed, InboxFilter, InboxItem,
-    InboxItemPayload, InboxThread, LinkedDownstreamView, MenuState, RosterCommittee, RosterMember,
-    SeatLine, SenateInfo,
+    InboxItemPayload, InboxThread, LinkedDownstreamView, MenuState, PrivateCommitteeInfo,
+    RosterCommittee, RosterMember, SeatLine, SenateInfo,
 };
 pub use state::{
     SessionGate, SessionGateAction, SessionGateKind, UnifiedThread, UnifiedThreadState,

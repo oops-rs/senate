@@ -1006,6 +1006,7 @@ mod tests {
                     duty: None,
                 })
                 .collect(),
+            private_committees: Vec::new(),
             sessions: Vec::new(),
             hosted: Default::default(),
             hosted_unbound: Default::default(),

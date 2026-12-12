@@ -88,6 +88,7 @@ pub fn status(sessions: Vec<Session>) -> StatusReply {
             stream("refund-v2", "claude", 1),
             stream("refund-v2", "codex", sessions.len()),
         ],
+        private_committees: Vec::new(),
         sessions: {
             let mut all = vec![claude_session("cl-1", "claude")];
             all.extend(sessions);
@@ -1916,6 +1917,7 @@ pub fn busy_senate(w: &mut World) {
             chair_live: chair.is_some_and(|(_, _, live)| live),
             members,
             pending,
+            private: false,
         }
     };
     w.roster = vec![

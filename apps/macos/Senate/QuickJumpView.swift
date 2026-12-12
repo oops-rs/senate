@@ -62,8 +62,9 @@ enum QuickJump {
         let waiting = store.state.inbox.filter(\.forPerson).map {
             ($0.key, $0.title, $0.committee, $0.stateLabel)
         }
+        let hiddenPrivate = store.hidePrivate ? store.privateCommitteeNames : []
         let listed = store.threads.rows.values.flatMap { $0 }
-            .filter { $0.state != "archived" }
+            .filter { $0.state != "archived" && !hiddenPrivate.contains($0.committee) }
             .sorted { $0.lastSeq > $1.lastSeq }
             .map { (ThreadsModel.key($0), $0.title, $0.committee, ThreadStateMark.label($0.state, waiting: $0.waitsOn != nil)) }
         for (key, title, committee, state) in waiting + listed where seen.insert(key).inserted {

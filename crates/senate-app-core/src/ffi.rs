@@ -331,6 +331,53 @@ pub struct AppCore {
     watches: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     activity_watches: Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>,
     next_activity_watch: AtomicU64,
+    /// Per-device demo/privacy mode: hides every private committee from state,
+    /// read queries, and notifications.
+    hide_private: Arc<std::sync::atomic::AtomicBool>,
+    /// Latest private committee and session index for suppressing notifications
+    /// and filtering on-demand reads while `hide_private` is enabled.
+    privacy: Arc<Mutex<PrivacyIndex>>,
+}
+
+#[derive(Default)]
+struct PrivacyIndex {
+    committees: std::collections::BTreeSet<String>,
+    sessions: std::collections::BTreeSet<String>,
+}
+
+impl PrivacyIndex {
+    fn update_from_model(&mut self, model: &Model) {
+        self.committees.clear();
+        self.sessions.clear();
+        if let Some(status) = model.status.as_ref().filter(|_| model.online) {
+            for p in &status.private_committees {
+                if p.private {
+                    self.committees.insert(p.committee.to_string());
+                }
+            }
+            for s in &status.sessions {
+                if s.committee()
+                    .is_some_and(|c| self.committees.contains(c.as_str()))
+                {
+                    self.sessions.insert(s.session_id.clone());
+                }
+            }
+        }
+        for r in &model.roster {
+            if r.private {
+                self.committees.insert(r.committee.to_string());
+            }
+        }
+        for row in model.sessions.iter().flat_map(|s| &s.rows) {
+            if row
+                .committee
+                .as_ref()
+                .is_some_and(|c| self.committees.contains(c.as_str()))
+            {
+                self.sessions.insert(row.session_id.clone());
+            }
+        }
+    }
 }
 
 impl AppCore {
@@ -363,6 +410,8 @@ impl AppCore {
             watches: Mutex::default(),
             activity_watches: Mutex::default(),
             next_activity_watch: AtomicU64::new(1),
+            hide_private: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            privacy: Arc::new(Mutex::new(PrivacyIndex::default())),
         }))
     }
 }
@@ -404,7 +453,11 @@ impl AppCore {
     pub fn start(&self, listener: Arc<dyn CoreListener>) -> Result<(), CoreError> {
         let driver = Driver::new(
             self.link.clone(),
-            ListenerSink::new(listener),
+            ListenerSink::new(
+                listener,
+                Arc::clone(&self.hide_private),
+                Arc::clone(&self.privacy),
+            ),
             Backoff::default(),
             self.locale(),
         );
@@ -415,11 +468,27 @@ impl AppCore {
         Ok(())
     }
 
+    /// Enable or disable per-device demo/privacy mode (`Hide Private`).
+    /// Immediately re-projects and pushes state to the listener when started.
+    pub fn set_hide_private(&self, hide: bool) {
+        self.hide_private
+            .store(hide, std::sync::atomic::Ordering::Relaxed);
+        if let Some(driver) = self.driver.get() {
+            driver.changed();
+        }
+    }
+
+    /// Whether per-device demo/privacy mode (`Hide Private`) is currently on.
+    pub fn hide_private(&self) -> bool {
+        self.hide_private.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The current state, without waiting for the listener.
     pub fn snapshot(&self) -> AppState {
+        let hide = self.hide_private();
         match self.driver.get() {
-            Some(d) => AppState::from_model(&d.model(), Utc::now()),
-            None => AppState::from_model(&Model::new(self.locale()), Utc::now()),
+            Some(d) => AppState::from_model_with_privacy(&d.model(), Utc::now(), hide),
+            None => AppState::from_model_with_privacy(&Model::new(self.locale()), Utc::now(), hide),
         }
     }
 
@@ -820,7 +889,147 @@ impl AppCore {
         let list: Vec<senate_core::CommitteeId> = self
             .on_runtime(|driver| async move { driver.read(&Request::ArchivedCommittees).await })
             .await?;
-        Ok(list.into_iter().map(|c| c.to_string()).collect())
+        let hide = self.hide_private();
+        let hidden = self
+            .privacy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .committees
+            .clone();
+        Ok(list
+            .into_iter()
+            .map(|c| c.to_string())
+            .filter(|c| !(hide && hidden.contains(c)))
+            .collect())
+    }
+
+    /// Open a committee on the server (optionally directly as private).
+    pub async fn open_committee(&self, committee: String, private: bool) -> Result<(), CoreError> {
+        let committee = self.committee_id(&committee)?;
+        self.on_runtime(move |driver| async move {
+            let _: serde_json::Value = driver
+                .read(&Request::OpenCommittee { committee, private })
+                .await?;
+            driver.refresh(crate::model::Refresh::Roster).await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Read a committee's visibility (public vs private, owner, members).
+    pub async fn committee_visibility(
+        &self,
+        committee: String,
+    ) -> Result<crate::state::PrivateCommitteeInfo, CoreError> {
+        let committee = self.committee_id(&committee)?;
+        let info: senate_core::api::CommitteeVisibilityInfo = self
+            .on_runtime(move |driver| async move {
+                driver
+                    .read(&Request::CommitteeVisibility { committee })
+                    .await
+            })
+            .await?;
+        Ok(info.into())
+    }
+
+    /// Make a committee private (tightening: immediate `Operator` level).
+    pub async fn make_committee_private(
+        &self,
+        committee: String,
+    ) -> Result<crate::state::PrivateCommitteeInfo, CoreError> {
+        let committee = self.committee_id(&committee)?;
+        let info: senate_core::api::CommitteeVisibilityInfo = self
+            .on_runtime(move |driver| async move {
+                let info = driver
+                    .read(&Request::SetCommitteeVisibility {
+                        committee,
+                        action: senate_machine::ipc::CommitteeVisibilityOp::MakePrivate,
+                        id: None,
+                    })
+                    .await?;
+                driver.refresh(crate::model::Refresh::Roster).await;
+                Ok(info)
+            })
+            .await?;
+        Ok(info.into())
+    }
+
+    /// Make a private committee public (widening: `Presence` level, Touch ID / Face ID).
+    #[uniffi::method(default(user_verified = false))]
+    pub async fn make_committee_public(
+        &self,
+        committee: String,
+        user_verified: bool,
+    ) -> Result<crate::state::PrivateCommitteeInfo, CoreError> {
+        let committee = self.committee_id(&committee)?;
+        let info: senate_core::api::CommitteeVisibilityInfo = self
+            .on_runtime_as(user_verified, move |driver| async move {
+                let info = driver
+                    .read(&Request::SetCommitteeVisibility {
+                        committee,
+                        action: senate_machine::ipc::CommitteeVisibilityOp::MakePublic,
+                        id: None,
+                    })
+                    .await?;
+                driver.refresh(crate::model::Refresh::Roster).await;
+                Ok(info)
+            })
+            .await?;
+        Ok(info.into())
+    }
+
+    /// Add a person to a private committee's allowlist (widening: `Presence` level).
+    #[uniffi::method(default(user_verified = false))]
+    pub async fn add_private_member(
+        &self,
+        committee: String,
+        member: String,
+        user_verified: bool,
+    ) -> Result<crate::state::PrivateCommitteeInfo, CoreError> {
+        let committee = self.committee_id(&committee)?;
+        let member = senate_core::Name::new(member.trim()).map_err(|e| CoreError::Invalid {
+            message: e.to_string(),
+        })?;
+        let info: senate_core::api::CommitteeVisibilityInfo = self
+            .on_runtime_as(user_verified, move |driver| async move {
+                let info = driver
+                    .read(&Request::SetCommitteeVisibility {
+                        committee,
+                        action: senate_machine::ipc::CommitteeVisibilityOp::AddMember { member },
+                        id: None,
+                    })
+                    .await?;
+                driver.refresh(crate::model::Refresh::Roster).await;
+                Ok(info)
+            })
+            .await?;
+        Ok(info.into())
+    }
+
+    /// Remove a person from a private committee's allowlist (tightening: `Operator` level).
+    pub async fn remove_private_member(
+        &self,
+        committee: String,
+        member: String,
+    ) -> Result<crate::state::PrivateCommitteeInfo, CoreError> {
+        let committee = self.committee_id(&committee)?;
+        let member = senate_core::Name::new(member.trim()).map_err(|e| CoreError::Invalid {
+            message: e.to_string(),
+        })?;
+        let info: senate_core::api::CommitteeVisibilityInfo = self
+            .on_runtime(move |driver| async move {
+                let info = driver
+                    .read(&Request::SetCommitteeVisibility {
+                        committee,
+                        action: senate_machine::ipc::CommitteeVisibilityOp::RemoveMember { member },
+                        id: None,
+                    })
+                    .await?;
+                driver.refresh(crate::model::Refresh::Roster).await;
+                Ok(info)
+            })
+            .await?;
+        Ok(info.into())
     }
 
     /// Unarchive a committee, as the person (`senate committees unarchive
@@ -1265,7 +1474,19 @@ impl AppCore {
         let data: senate_machine::stats::StatsReply = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
-        Ok(data.into())
+        let mut report: crate::stats::StatsReport = data.into();
+        if self.hide_private() {
+            let hidden = self
+                .privacy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .committees
+                .clone();
+            report
+                .top_committees
+                .retain(|rank| !hidden.contains(&rank.name));
+        }
+        Ok(report)
     }
 
     /// A page of ended and stopped sessions, newest first, on `committee`
@@ -1276,6 +1497,22 @@ impl AppCore {
         before: Option<String>,
         limit: u32,
     ) -> Result<crate::history::HistoryPage, CoreError> {
+        let hide = self.hide_private();
+        let hidden = if hide {
+            self.privacy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .committees
+                .clone()
+        } else {
+            Default::default()
+        };
+        if hide && committee.as_deref().is_some_and(|c| hidden.contains(c)) {
+            return Ok(crate::history::HistoryPage {
+                rows: Vec::new(),
+                next: None,
+            });
+        }
         let committee =
             committee
                 .map(CommitteeId::new)
@@ -1292,7 +1529,14 @@ impl AppCore {
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
         Ok(crate::history::HistoryPage {
-            rows: reply.rows.into_iter().map(Into::into).collect(),
+            rows: reply
+                .rows
+                .into_iter()
+                .map(Into::into)
+                .filter(|r: &crate::history::HistoryRow| {
+                    !(hide && r.committee.as_deref().is_some_and(|c| hidden.contains(c)))
+                })
+                .collect(),
             next: reply.next_before,
         })
     }
@@ -1305,6 +1549,25 @@ impl AppCore {
         cursor: Option<String>,
         limit: u32,
     ) -> Result<crate::history::SearchPage, CoreError> {
+        let hide = self.hide_private();
+        let hidden = if hide {
+            self.privacy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .committees
+                .clone()
+        } else {
+            Default::default()
+        };
+        if hide && committee.as_deref().is_some_and(|c| hidden.contains(c)) {
+            return Ok(crate::history::SearchPage {
+                hits: Vec::new(),
+                next: None,
+                indexing: false,
+                indexed: None,
+                total: None,
+            });
+        }
         let committee =
             committee
                 .map(CommitteeId::new)
@@ -1321,8 +1584,22 @@ impl AppCore {
         let reply: senate_machine::ipc::SessionSearchReply = self
             .on_runtime(move |driver| async move { driver.read(&request).await })
             .await?;
+        let hidden_sessions = if hide {
+            self.privacy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .clone()
+        } else {
+            Default::default()
+        };
         Ok(crate::history::SearchPage {
-            hits: reply.hits.into_iter().map(Into::into).collect(),
+            hits: reply
+                .hits
+                .into_iter()
+                .filter(|h| !(hide && hidden_sessions.contains(&h.session_id)))
+                .map(Into::into)
+                .collect(),
             next: reply.next_cursor,
             indexing: reply.indexing,
             indexed: reply.progress.map(|p| p.indexed as u64),
@@ -1590,17 +1867,29 @@ fn locale_of(language: Option<&str>) -> Locale {
 /// The driver's [`Sink`]: snapshots to the foreign listener.
 pub(crate) struct ListenerSink {
     listener: Arc<dyn CoreListener>,
+    hide_private: Arc<std::sync::atomic::AtomicBool>,
+    privacy: Arc<Mutex<PrivacyIndex>>,
     /// The snapshot the listener has, and the version of the names
     /// ([`names::version`]) it was given under.
     last: Mutex<Option<(u64, AppState)>>,
 }
 
 impl ListenerSink {
-    fn new(listener: Arc<dyn CoreListener>) -> Self {
+    fn new(
+        listener: Arc<dyn CoreListener>,
+        hide_private: Arc<std::sync::atomic::AtomicBool>,
+        privacy: Arc<Mutex<PrivacyIndex>>,
+    ) -> Self {
         Self {
             listener,
+            hide_private,
+            privacy,
             last: Mutex::new(None),
         }
+    }
+
+    fn hiding_private(&self) -> bool {
+        self.hide_private.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1612,7 +1901,13 @@ impl Sink for ListenerSink {
     /// thousand threads). The names count as part of it: the app drops its
     /// split mentions on the state after they change.
     fn changed(&self, model: &Model) {
-        let state = crate::perf::BUILD.time(|| AppState::from_model(model, Utc::now()));
+        self.privacy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_from_model(model);
+        let hide = self.hiding_private();
+        let state =
+            crate::perf::BUILD.time(|| AppState::from_model_with_privacy(model, Utc::now(), hide));
         let online = state.online;
         // Held to the end: what the listener has is what was kept.
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
@@ -1632,14 +1927,45 @@ impl Sink for ListenerSink {
     }
 
     fn approval_arrived(&self, approval: &Approval) {
+        if self.hiding_private()
+            && self
+                .privacy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .contains(&approval.session_id)
+        {
+            return;
+        }
         self.listener.on_approval_requested(approval.into());
     }
 
     fn prompt_waiting(&self, row: &SessionRow) {
+        if self.hiding_private()
+            && row.committee.as_ref().is_some_and(|c| {
+                self.privacy
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .committees
+                    .contains(c.as_str())
+            })
+        {
+            return;
+        }
         self.listener.on_prompt_waiting(row.into());
     }
 
     fn for_person(&self, committee: &str, thread: u64, title: &str, body: &str) {
+        if self.hiding_private()
+            && self
+                .privacy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .committees
+                .contains(committee)
+        {
+            return;
+        }
         self.listener.on_for_person(PersonNote {
             committee: committee.to_string(),
             thread,

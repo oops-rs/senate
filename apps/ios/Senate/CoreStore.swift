@@ -46,6 +46,16 @@ final class CoreStore {
     }
     private static let showInactiveKey = "showInactive"
 
+    /// Per-device demo/privacy mode: hides all private committees from UI,
+    /// counts, and notifications on this iPhone/iPad (independent of Mac).
+    var hidePrivate: Bool {
+        didSet {
+            defaults.set(hidePrivate, forKey: Self.hidePrivateKey)
+            core?.setHidePrivate(hide: hidePrivate)
+        }
+    }
+    private static let hidePrivateKey = "hidePrivateCommittees"
+
     // MARK: Default Secretary
     private(set) var secretary: SecretaryView?
     private(set) var secretaryStarting = false
@@ -71,6 +81,7 @@ final class CoreStore {
         self.notifier = notifier
         self.defaults = defaults
         self.showInactive = defaults.bool(forKey: Self.showInactiveKey)
+        self.hidePrivate = defaults.bool(forKey: Self.hidePrivateKey)
     }
 
     nonisolated static func remoteCore(_ machine: Machine) throws -> any AppCoreProtocol {
@@ -120,6 +131,7 @@ final class CoreStore {
         self.machine = machine
         do {
             let core = try makeCore(machine)
+            core.setHidePrivate(hide: hidePrivate)
             let (stream, continuation) = AsyncStream<CoreEvent>.makeStream()
             try core.start(listener: CoreEvents(continuation))
             self.core = core
@@ -187,6 +199,49 @@ final class CoreStore {
         guard let core, online else { return }
         if let read = try? await core.defaultSecretary() {
             secretary = read
+        }
+    }
+
+    // MARK: Private Committees
+
+    func isPrivate(_ committee: String) -> Bool {
+        state?.privateCommittees.contains(where: { $0.committee == committee && $0.private }) == true
+            || state?.groups.first(where: { $0.committee == committee })?.isPrivate == true
+            || state?.senates.first?.roster.first(where: { $0.committee == committee })?.isPrivate == true
+    }
+
+    func privateInfo(_ committee: String) -> PrivateCommitteeInfo? {
+        state?.privateCommittees.first(where: { $0.committee == committee })
+    }
+
+    @discardableResult
+    func makeCommitteePrivate(_ committee: String) async -> Bool {
+        await control("privacy:\(committee)") { core in
+            _ = try await core.makeCommitteePrivate(committee: committee)
+        }
+    }
+
+    @discardableResult
+    func makeCommitteePublic(_ committee: String) async -> Bool {
+        await speaker("privacy:\(committee)", reason: String(localized: "Make \(committee) public")) { core in
+            _ = try await core.makeCommitteePublic(committee: committee, userVerified: true)
+        }
+    }
+
+    @discardableResult
+    func addPrivateMember(_ committee: String, member: String) async -> Bool {
+        await speaker(
+            "privacy-member:\(committee):\(member)",
+            reason: String(localized: "Allow \(member) into \(committee)")
+        ) { core in
+            _ = try await core.addPrivateMember(committee: committee, member: member, userVerified: true)
+        }
+    }
+
+    @discardableResult
+    func removePrivateMember(_ committee: String, member: String) async -> Bool {
+        await control("privacy-member:\(committee):\(member)") { core in
+            _ = try await core.removePrivateMember(committee: committee, member: member)
         }
     }
 

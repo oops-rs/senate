@@ -81,6 +81,7 @@ struct AccountSheet: View {
 
             Section(String(localized: "Settings")) {
                 Toggle(String(localized: "Show inactive sessions & committees"), isOn: $store.showInactive)
+                Toggle(String(localized: "Hide private committees"), isOn: $store.hidePrivate)
                 if store.online {
                     UnsafeModeToggle()
                 }

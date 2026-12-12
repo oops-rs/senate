@@ -30,6 +30,27 @@ struct RootView: View {
             NavigationStack { AccountSheet() }
         }
         .overlay(alignment: .top) { Banner() }
+        .onChange(of: store.hidePrivate) { _, hidden in
+            if hidden { redirectAwayFromHiddenPrivate() }
+        }
+        .onChange(of: store.state?.privateCommittees) { _, _ in
+            if store.hidePrivate { redirectAwayFromHiddenPrivate() }
+        }
+    }
+
+    private func redirectAwayFromHiddenPrivate() {
+        let hidden = Set((store.state?.privateCommittees ?? []).filter(\.private).map(\.committee))
+        guard !hidden.isEmpty else { return }
+        if let c = router.committee, hidden.contains(c.name) {
+            router.committee = nil
+        }
+        if let t = router.thread, hidden.contains(t.committee) {
+            router.thread = nil
+        }
+        if let sid = router.session {
+            let visible = store.state?.groups.flatMap(\.sessions).contains(where: { $0.sessionId == sid }) ?? false
+            if !visible { router.session = nil }
+        }
     }
 }
 
@@ -128,6 +149,11 @@ struct SplitShell: View {
                             if let committee = group.committee {
                                 HStack {
                                     Label(committee, systemImage: "person.3")
+                                    if group.isPrivate || store.isPrivate(committee) {
+                                        Image(systemName: "lock.fill")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
                                     Spacer()
                                     if group.waiting > 0 {
                                         Tag("\(group.waiting)", tint: .orange)

@@ -285,6 +285,7 @@ mod tests {
             waiting,
             status: Some(status),
             active: true,
+            is_private: false,
             sessions: vec![SessionLine {
                 attention_tier: None,
                 attention_since: None,
