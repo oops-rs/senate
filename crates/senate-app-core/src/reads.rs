@@ -283,7 +283,10 @@ pub(crate) fn desk_item_view(
             person,
             locale,
         ),
-        origin: detail.origin,
+        origin: detail
+            .origin
+            .as_deref()
+            .map(|raw| crate::names::current().desk_origin(raw, locale)),
         destination_label: detail
             .destination
             .as_deref()

@@ -213,29 +213,34 @@ fn read_word(bytes: &[u8], at: &mut usize) -> Option<Word> {
 }
 
 fn rewrite(bytes: &[u8], drops: &Path) -> Vec<u8> {
+    struct Candidate {
+        start: usize,
+        prefix: Quote,
+        end: usize,
+        suffix: Quote,
+        source: PathBuf,
+    }
+
+    // All-or-nothing: only rewrite when the entire paste consists exclusively
+    // of existing regular file paths (e.g. files dragged from Finder). Any
+    // mixed prose, shell command, flag, log line or non-existent path passes
+    // through byte-for-byte without copying anything into `drops`.
     let mut at = 0;
-    let mut copied = 0;
-    let mut output = Vec::new();
+    let mut candidates = Vec::new();
     while at < bytes.len() {
         if bytes[at].is_ascii_whitespace() {
             at += 1;
             continue;
         }
         if !b"/.~'\"\\".contains(&bytes[at]) {
-            at += bytes[at..]
-                .iter()
-                .take_while(|byte| !byte.is_ascii_whitespace())
-                .count();
-            continue;
+            return bytes.to_vec();
         }
         let Some(word) = read_word(bytes, &mut at) else {
-            break;
+            return bytes.to_vec();
         };
         let (Some((start, prefix)), Some((end, suffix))) = (word.first, word.after_slash) else {
-            continue;
+            return bytes.to_vec();
         };
-        // These are file references even in prose. Avoid interpreting
-        // arbitrary words or expanding shell expressions.
         let source = match word.decoded.as_slice() {
             path if path.starts_with(b"/")
                 || path.starts_with(b"./")
@@ -245,22 +250,42 @@ fn rewrite(bytes: &[u8], drops: &Path) -> Vec<u8> {
             }
             path if path.starts_with(b"~/") && prefix == Quote::Bare => match dirs::home_dir() {
                 Some(home) => home.join(OsStr::from_bytes(&path[2..])),
-                None => continue,
+                None => return bytes.to_vec(),
             },
-            _ => continue,
+            _ => return bytes.to_vec(),
         };
-        let Ok(directory) = copy(&source, drops) else {
+        if !fs::metadata(&source).is_ok_and(|meta| meta.is_file()) {
+            return bytes.to_vec();
+        }
+        candidates.push(Candidate {
+            start,
+            prefix,
+            end,
+            suffix,
+            source,
+        });
+    }
+    if candidates.is_empty() {
+        return bytes.to_vec();
+    }
+
+    let mut copied = 0;
+    let mut output = Vec::new();
+    for candidate in candidates {
+        let Ok(directory) = copy(&candidate.source, drops) else {
             continue;
         };
-        output.extend_from_slice(&bytes[copied..start]);
-        prefix.encode(directory.as_os_str().as_bytes(), &mut output);
+        output.extend_from_slice(&bytes[copied..candidate.start]);
+        candidate
+            .prefix
+            .encode(directory.as_os_str().as_bytes(), &mut output);
         output.push(b'/');
-        if prefix != suffix {
-            output.extend_from_slice(prefix.delimiter());
-            output.extend_from_slice(suffix.delimiter());
+        if candidate.prefix != candidate.suffix {
+            output.extend_from_slice(candidate.prefix.delimiter());
+            output.extend_from_slice(candidate.suffix.delimiter());
         }
         // Leave the filename, quotes, escaping and whitespace byte-for-byte.
-        copied = end;
+        copied = candidate.end;
     }
     output.extend_from_slice(&bytes[copied..]);
     output
@@ -638,27 +663,51 @@ mod tests {
         fs::write(&first, b"first bytes").unwrap();
         fs::write(&second, b"second bytes").unwrap();
         let paste = format!(
-            "don't edit  '{}'	{}/second\\ image.png  /no-such-senate-test/file",
+            "'{}'\t{}/second\\ image.png\n",
             first.display(),
             root.path().display()
         );
         let output = rewrite(paste.as_bytes(), &drops);
         let output = std::str::from_utf8(&output).unwrap();
-        let words = output.strip_prefix("don't edit  ").unwrap();
-        let (first, rest) = words.split_once('\t').unwrap();
-        let (second, rest) = rest.split_once("  ").unwrap();
-        assert_eq!(rest, "/no-such-senate-test/file");
-        assert!(first.ends_with("/first image.png'"));
-        assert!(second.ends_with("/second\\ image.png"));
-        let first = first
+        let (first_out, rest) = output.split_once('\t').unwrap();
+        let second_out = rest.strip_suffix('\n').unwrap();
+        assert!(first_out.ends_with("/first image.png'"), "{first_out}");
+        assert!(second_out.ends_with("/second\\ image.png"), "{second_out}");
+        let first_path = first_out
             .strip_prefix('\'')
             .unwrap()
             .strip_suffix('\'')
             .unwrap();
-        assert_eq!(fs::read(first).unwrap(), b"first bytes");
+        assert_eq!(fs::read(first_path).unwrap(), b"first bytes");
         assert_eq!(
-            fs::read(second.replace("\\ ", " ")).unwrap(),
+            fs::read(second_out.replace("\\ ", " ")).unwrap(),
             b"second bytes"
         );
+    }
+
+    #[test]
+    fn mixed_commands_prose_and_nonexistent_paths_are_not_rewritten_or_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let drops = root.path().join("drops");
+        let first = root.path().join("webway");
+        let second = root.path().join("webway-link");
+        fs::write(&first, b"binary").unwrap();
+        fs::write(&second, b"binary2").unwrap();
+
+        for paste in [
+            format!(
+                "sudo install -m 0755 {} {}",
+                first.display(),
+                second.display()
+            ),
+            format!("sudo ln -sf {} {}", first.display(), second.display()),
+            format!("don't edit '{}'", first.display()),
+            format!("'{}' /no-such-senate-test/file", first.display()),
+            format!("{} {}", first.display(), root.path().display()),
+        ] {
+            let output = rewrite(paste.as_bytes(), &drops);
+            assert_eq!(output, paste.as_bytes(), "must stay verbatim: {paste}");
+            assert!(!drops.exists(), "must not stage drops for: {paste}");
+        }
     }
 }

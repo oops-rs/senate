@@ -101,12 +101,34 @@ impl Names {
         }
     }
 
+    /// A desk item's origin (`<locator> #<seq>`) rendered with the seat's
+    /// committee alias or short name instead of a raw internal locator UUID.
+    pub(crate) fn desk_origin(&self, raw: &str, locale: Locale) -> String {
+        let (head, seq) = match raw.rsplit_once(" #") {
+            Some((head, seq)) if !seq.is_empty() && seq.chars().all(|c| c.is_ascii_digit()) => {
+                (head, Some(seq))
+            }
+            _ => (raw, None),
+        };
+        let Ok(locator) = head.parse::<Locator>() else {
+            return raw.to_owned();
+        };
+        let shown = self.locator_in_locale(&locator, locale);
+        match seq {
+            Some(seq) => format!("{shown} #{seq}"),
+            None => shown,
+        }
+    }
+
     fn senator(&self, p: &SenatorName, committee: Option<&CommitteeId>) -> String {
         senate_core::alias::display_name(self.aliases.as_ref(), committee, p)
     }
 
     fn locator(&self, loc: &Locator) -> String {
-        let l = self.locale;
+        self.locator_in_locale(loc, self.locale)
+    }
+
+    fn locator_in_locale(&self, loc: &Locator, l: Locale) -> String {
         let committee = loc.committee();
         let inner = match Mention::of(loc.address()) {
             Some(Mention::Senator(p)) => p,
@@ -344,6 +366,20 @@ mod tests {
                 Some("senate"),
             ),
             "main (commons)"
+        );
+        assert_eq!(
+            n.desk_origin(
+                "/senate/dark-conclave::commons::senator::agy-442df79f-a565-400b-a774-dbeece66f1e6 #1095",
+                Locale::En,
+            ),
+            "main (commons) #1095"
+        );
+        assert_eq!(
+            n.desk_origin(
+                "/senate/dark-conclave::commons::senator::agy-442df79f-a565-400b-a774-dbeece66f1e6 #1095",
+                Locale::Zh,
+            ),
+            "main（commons） #1095"
         );
     }
 }
