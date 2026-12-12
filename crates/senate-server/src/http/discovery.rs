@@ -12,7 +12,7 @@ use senate_core::{Address, CommitteeId, Hub, PresenceState, SenatorName};
 use senate_observe::CardKey;
 use serde_json::{Map, Value};
 
-use super::{ApiFailure, AppState, Person, query};
+use super::{ApiFailure, AppState, CallerCommittee, Person, query};
 
 fn card(state: &AppState, key: CardKey) -> Option<Map<String, Value>> {
     state.cards.as_ref()?.card(&key).map(|card| card.value)
@@ -30,6 +30,7 @@ fn card_matches(card: &Option<Map<String, Value>>, term: &str) -> bool {
 pub(super) async fn directory(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     params: Result<Query<DirectoryQuery>, QueryRejection>,
 ) -> Result<Json<DirectoryReply>, ApiFailure> {
     let params = query(params)?;
@@ -42,14 +43,29 @@ pub(super) async fn directory(
     let hub = &state.hub;
     let (open, archived) = hub.committees_by_archive().await?;
     let roster = hub.roster_now();
-    let in_scope = |id: &CommitteeId| {
-        roster.can_read_committee(&person.0, id)
-            && params.committee.as_ref().is_none_or(|c| c == id)
+    let caller_is_private = match &caller.0 {
+        Some(c) => hub.is_committee_private(c).await?,
+        None => false,
     };
+    let mut visible_open = Vec::new();
+    for id in open {
+        if params.committee.as_ref().is_some_and(|c| c != &id) {
+            continue;
+        }
+        if caller_is_private && caller.0.as_ref() != Some(&id) {
+            continue;
+        }
+        if hub
+            .can_access_committee(&person.0, &id, caller.0.as_ref())
+            .await?
+        {
+            visible_open.push(id);
+        }
+    }
     let secretaries: BTreeSet<&SenatorName> = roster.secretaries().values().flatten().collect();
     let aliases = hub.aliases().await;
     let mut committees = Vec::new();
-    for id in open.into_iter().filter(&in_scope) {
+    for id in visible_open {
         let chair = hub.chair(&id).await?.chair;
         let page = hub.presence(&id).await?;
         let mut seated: BTreeSet<_> = hub
@@ -142,25 +158,47 @@ pub(super) async fn directory(
             });
         }
     }
-    let mut children = hub.children();
-    children.retain_mut(|child| {
+    let mut children = if caller_is_private {
+        Vec::new()
+    } else {
+        hub.children()
+    };
+    let mut kept_children = Vec::new();
+    for mut child in children.drain(..) {
         let named = contains(child.name.as_str(), &term) || contains(child.speaker.as_str(), &term);
-        child.seats.retain(|s| {
-            in_scope(&s.committee)
-                && !archived.contains(&s.committee)
-                && (named
-                    || contains(s.committee.as_str(), &term)
-                    || contains(s.senator.as_str(), &term)
-                    || s.alias
-                        .as_ref()
-                        .is_some_and(|a| contains(a.as_str(), &term))
-                    || s.duty.as_deref().is_some_and(|d| contains(d, &term)))
-        });
-        (params.committee.is_none() && named) || !child.seats.is_empty()
-    });
-    let parent = hub
-        .parent()
-        .filter(|p| params.committee.is_none() && contains(&p.to_string(), &term));
+        let mut kept_seats = Vec::new();
+        for s in child.seats.drain(..) {
+            if params.committee.as_ref().is_some_and(|c| c != &s.committee)
+                || archived.contains(&s.committee)
+                || !hub
+                    .can_access_committee(&person.0, &s.committee, caller.0.as_ref())
+                    .await?
+            {
+                continue;
+            }
+            if named
+                || contains(s.committee.as_str(), &term)
+                || contains(s.senator.as_str(), &term)
+                || s.alias
+                    .as_ref()
+                    .is_some_and(|a| contains(a.as_str(), &term))
+                || s.duty.as_deref().is_some_and(|d| contains(d, &term))
+            {
+                kept_seats.push(s);
+            }
+        }
+        child.seats = kept_seats;
+        if (params.committee.is_none() && named) || !child.seats.is_empty() {
+            kept_children.push(child);
+        }
+    }
+    let children = kept_children;
+    let parent = if caller_is_private {
+        None
+    } else {
+        hub.parent()
+            .filter(|p| params.committee.is_none() && contains(&p.to_string(), &term))
+    };
     Ok(Json(DirectoryReply {
         senate: hub.senate_name().clone(),
         committees,
@@ -172,6 +210,7 @@ pub(super) async fn directory(
 pub(super) async fn memory(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     params: Result<Query<FederationMemoryQuery>, QueryRejection>,
 ) -> Result<Json<FederationMemoryReply>, ApiFailure> {
     let params = query(params)?;
@@ -189,9 +228,19 @@ pub(super) async fn memory(
     let limit = params.limit.unwrap_or(DEFAULT_SEARCH).clamp(1, MAX_SEARCH);
     let terms = senate_core::memory::terms(&params.q).into_iter().collect();
     let mut ranked = Vec::new();
-    let roster = state.hub.roster_now();
+    let caller_is_private = match &caller.0 {
+        Some(c) => state.hub.is_committee_private(c).await?,
+        None => false,
+    };
     for committee in state.hub.committees_by_archive().await?.0 {
-        if !roster.can_read_committee(&person.0, &committee) {
+        if caller_is_private && caller.0.as_ref() != Some(&committee) {
+            continue;
+        }
+        if !state
+            .hub
+            .can_access_committee(&person.0, &committee, caller.0.as_ref())
+            .await?
+        {
             continue;
         }
         if subset.as_ref().is_some_and(|ids| !ids.contains(&committee)) {

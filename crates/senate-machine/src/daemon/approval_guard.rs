@@ -175,6 +175,22 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         Request::SeatGrant { .. } => Presence,
         Request::SeatGrantRevoke { .. } => Operator,
 
+        // Tightening committee visibility (`MakePrivate`, `RemoveMember`) is
+        // immediate person-only (`Operator`); widening (`MakePublic`,
+        // `AddMember`) requires local biometric/app confirmation (`Presence`).
+        Request::SetCommitteeVisibility {
+            action:
+                ipc::CommitteeVisibilityOp::MakePrivate
+                | ipc::CommitteeVisibilityOp::RemoveMember { .. },
+            ..
+        } => Operator,
+        Request::SetCommitteeVisibility {
+            action:
+                ipc::CommitteeVisibilityOp::MakePublic | ipc::CommitteeVisibilityOp::AddMember { .. },
+            ..
+        } => Presence,
+        Request::CommitteeVisibility { .. } => SessionOrRead,
+
         Request::VerifyHostOperator
         | Request::OpenCommittee { .. }
         | Request::Seen { .. }
@@ -631,6 +647,10 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::ArchiveCommittee { .. } => {
             "Archiving a committee is the Speaker's own act: use your Senate MCP tools or ask the person to run `senate committees archive` from their own terminal"
         }
+        Request::SetCommitteeVisibility { .. } => locale.pick(
+            "私密委员会的可见性与白名单只能由本人在终端或 Senate App 中修改，Agent 无权更改",
+            "Committee visibility and private members can only be changed in person from your terminal or the Senate app; agents cannot change visibility",
+        ),
         // The plan is a read, and the person's: it names every committee's
         // senators and open threads.
         Request::CleanupPlan { .. } | Request::CleanupApply { .. } => {

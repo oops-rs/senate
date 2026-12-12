@@ -350,6 +350,11 @@ struct CommitteeState {
     /// The language this committee's people read.
     locale: Locale,
     cursor: Seq,
+    /// Public vs private visibility folded from the committee's log.
+    /// While private, the Speaker pauses all mirroring, triage, and outbound
+    /// messaging and silently advances the cursor so private-era events are
+    /// never backfilled if the committee later returns to public.
+    visibility: senate_core::VisibilityFold,
     /// Bound groups in bind order. The mirror group is the latest `agents`
     /// group, else the first people group.
     groups: Vec<BoundGroup>,
@@ -483,6 +488,7 @@ struct Covered {
 impl CommitteeState {
     /// Observing is idempotent: a repeated step observes its event again.
     fn observe(&mut self, platform: &str, event: &Event) {
+        self.visibility.observe(event);
         self.board.observe(event);
         if let Some(chat) = relayed_from(event)
             && event.to.iter().any(|a| a.as_child().is_some())
@@ -1419,14 +1425,43 @@ impl Engine {
         self.sync_roster().await;
         let platform = self.surface.platform().to_owned();
         let committee = event.committee.clone();
-        {
+        let (skip_private, is_visibility_event) = {
             let Some(state) = self.committees.get_mut(&committee) else {
                 return false;
             };
             if event.seq <= state.cursor {
                 return true;
             }
+            let was_private = state.visibility.is_private();
+            let vis_event = senate_core::CommitteeVisibility::of(&event).is_some();
             state.observe(&platform, &event);
+            let now_private = state.visibility.is_private();
+            if now_private || was_private || vis_event {
+                state.cursor = event.seq;
+                state.decisions.remove(&event.seq);
+                state.triage.remove(&event.seq);
+                state.crossings.remove(&event.seq);
+                state.offline.remove(&event.seq);
+                state.picks.retain(|(seq, _, _), _| *seq != event.seq);
+                state.seat_picks.retain(|(seq, _, _), _| *seq != event.seq);
+                if now_private {
+                    // Pause any pending open-question timers/followups while private.
+                    state.open.clear();
+                }
+                self.agent_progress.remove(&(committee.clone(), event.seq));
+                (true, vis_event)
+            } else {
+                (false, false)
+            }
+        };
+        if skip_private {
+            if is_visibility_event {
+                debug!(%committee, seq = %event.seq, "speaker observed visibility transition");
+            }
+            if let Err(error) = self.hub.set_cursor(&committee, CURSOR, event.seq).await {
+                warn!(%committee, %error, "cannot persist the speaker cursor");
+            }
+            return true;
         }
         let flow = match self.ensure_epoch().await {
             Ok(()) => self.act(&event).await,
@@ -1637,17 +1672,20 @@ impl Engine {
         }
         match self.load(committee).await {
             Ok(state) => {
-                let stale = state.top_stale();
+                let is_private = state.visibility.is_private();
+                let stale = !is_private && state.top_stale();
                 self.committees.insert(committee.clone(), state);
-                self.rearm(committee);
-                self.arm_digests(committee);
-                self.rearm_cards(committee).await;
-                self.interrupt_runs(committee).await;
-                if stale {
-                    // A decision before the cursor never got its top (a
-                    // crash, or the model was down): one refresh, not one
-                    // per decision replayed.
-                    self.schedule_top(committee);
+                if !is_private {
+                    self.rearm(committee);
+                    self.arm_digests(committee);
+                    self.rearm_cards(committee).await;
+                    self.interrupt_runs(committee).await;
+                    if stale {
+                        // A decision before the cursor never got its top (a
+                        // crash, or the model was down): one refresh, not one
+                        // per decision replayed.
+                        self.schedule_top(committee);
+                    }
                 }
                 true
             }
@@ -1681,6 +1719,47 @@ impl Engine {
             after = last.seq;
             for event in page.iter().filter(|e| e.seq <= cursor) {
                 state.observe(&platform, event);
+            }
+        }
+        // Look ahead past `cursor` for visibility transitions: if the committee
+        // was private after `cursor` and later returned to public (or is still
+        // private), advance the cursor past the private window so restarting
+        // the Speaker never backfills private-era events to external groups.
+        let mut scan_after = cursor;
+        let mut skip_to: Option<Seq> = None;
+        let mut scan_vis = state.visibility.clone();
+        loop {
+            let page = self.hub.read(committee, scan_after, PAGE).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            scan_after = last.seq;
+            for event in &page {
+                let was_private = scan_vis.is_private();
+                let is_vis = senate_core::CommitteeVisibility::of(event).is_some();
+                scan_vis.observe(event);
+                if was_private || scan_vis.is_private() || is_vis {
+                    skip_to = Some(event.seq);
+                }
+            }
+        }
+        if let Some(target) = skip_to
+            && target > state.cursor
+        {
+            let mut replay_after = state.cursor;
+            while replay_after < target {
+                let page = self.hub.read(committee, replay_after, PAGE).await?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                replay_after = last.seq;
+                for event in page.iter().filter(|e| e.seq <= target) {
+                    state.observe(&platform, event);
+                }
+            }
+            state.cursor = target;
+            if state.visibility.is_private() {
+                state.open.clear();
             }
         }
         Ok(state)

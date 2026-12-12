@@ -58,7 +58,7 @@ fn pinned_chair(root: &Event) -> Option<Locator> {
 }
 
 pub(super) struct ReplyPeer {
-    committee: CommitteeId,
+    pub(super) committee: CommitteeId,
     recipient: Address,
     thread: Seq,
 }

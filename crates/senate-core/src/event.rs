@@ -781,6 +781,9 @@ pub mod meta {
     /// A committee archived or unarchived ([`crate::CommitteeArchive`]).
     /// Server only.
     pub const COMMITTEE_ARCHIVE: &str = "committee_archive";
+    /// A committee's visibility (public vs private) and allowlisted members
+    /// ([`crate::CommitteeVisibility`]). Server only.
+    pub const COMMITTEE_VISIBILITY: &str = "committee_visibility";
     /// `answer` from an agent: `true` when its bridge's companion session (a
     /// headless fork of the developer's last session) wrote it rather than
     /// an interactive session. Shown as a word after the author's label

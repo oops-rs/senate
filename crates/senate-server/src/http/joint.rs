@@ -1,4 +1,4 @@
-use super::{ApiFailure, AppState, LocalPerson, Person};
+use super::{ApiFailure, AppState, CallerCommittee, LocalPerson, Person};
 use crate::hub::ServerHub;
 use axum::{
     Extension, Json,
@@ -41,18 +41,28 @@ fn person_at_desk(
 
 pub(super) async fn list(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
+    caller: CallerCommittee,
 ) -> Result<Json<Vec<JointInfo>>, ApiFailure> {
     let now = Utc::now();
-    Ok(Json(
-        state
-            .hub
-            .joints()
-            .await?
-            .into_iter()
-            .map(|joint| joint.info(now))
-            .collect(),
-    ))
+    let mut visible = Vec::new();
+    for joint in state.hub.joints().await? {
+        let mut allowed = true;
+        for c in &joint.mandate.committees {
+            if !state
+                .hub
+                .can_access_committee(&person.0, c, caller.0.as_ref())
+                .await?
+            {
+                allowed = false;
+                break;
+            }
+        }
+        if allowed {
+            visible.push(joint.info(now));
+        }
+    }
+    Ok(Json(visible))
 }
 
 pub(super) async fn open(
@@ -74,6 +84,14 @@ pub(super) async fn open(
             "只能指定已存在且未归档的委员会。",
             "Every named committee must exist and be open.",
         )));
+    }
+    for c in &mandate.committees {
+        if hub.is_committee_private(c).await? {
+            return Err(ApiFailure::forbidden(hub.locale().pick(
+                "私密委员会不能参与联席委员会。",
+                "Private committees cannot join a joint committee.",
+            )));
+        }
     }
     let joint = JointCommittee {
         mandate,

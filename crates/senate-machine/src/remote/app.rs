@@ -116,6 +116,7 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::ChatThread { .. }
         | Request::Desk { set: None }
         | Request::SeatGrants { .. }
+        | Request::CommitteeVisibility { .. }
         | Request::Directory { .. }
         | Request::Memory { .. }
         | Request::Joint(crate::ipc::JointRequest::List { .. })
@@ -170,6 +171,12 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         | Request::SessionForget { .. }
         | Request::Replace { .. }
         | Request::OpenCommittee { .. }
+        | Request::SetCommitteeVisibility {
+            action:
+                crate::ipc::CommitteeVisibilityOp::MakePrivate
+                | crate::ipc::CommitteeVisibilityOp::RemoveMember { .. },
+            ..
+        }
         | Request::RestartHost { .. }
         | Request::Joint(crate::ipc::JointRequest::Propose { .. }) => Control,
 
@@ -190,6 +197,12 @@ pub(crate) fn required_scope(request: &Request) -> Option<AppScope> {
         // authority: seat and batch grants and their revocation, review
         // modes, joint mandates, secretaries and seats.
         | Request::ArchiveCommittee { .. }
+        | Request::SetCommitteeVisibility {
+            action:
+                crate::ipc::CommitteeVisibilityOp::MakePublic
+                | crate::ipc::CommitteeVisibilityOp::AddMember { .. },
+            ..
+        }
         | Request::SeatGrant { .. }
         | Request::SeatGrantRevoke { .. }
         | Request::BatchGrant { .. }

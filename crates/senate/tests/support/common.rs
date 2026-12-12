@@ -669,6 +669,7 @@ async fn me(State(st): St, headers: HeaderMap) -> Response {
             Json(Me {
                 seat_duty_policy: Default::default(),
                 managed_senators: vec![],
+                private: vec![],
                 person: name(&h),
                 senate: inner.senate.clone(),
                 parent: inner.parent.clone(),

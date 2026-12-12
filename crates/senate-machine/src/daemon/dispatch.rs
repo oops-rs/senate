@@ -61,7 +61,9 @@ impl Shared {
                 }
                 wrap(result)
             }
-            Request::OpenCommittee { committee } => wrap(on_heap(|| self.on_open_committee(committee)).await),
+            Request::OpenCommittee { committee, private } => {
+                wrap(on_heap(|| self.on_open_committee(committee, private)).await)
+            }
             Request::DeskOpenCommittee {
                 session,
                 committee,
@@ -100,6 +102,14 @@ impl Shared {
                 archived,
                 id,
             } => wrap(on_heap(|| self.on_archive_committee(committee, archived, id)).await),
+            Request::CommitteeVisibility { committee } => {
+                wrap(on_heap(|| self.on_committee_visibility(committee)).await)
+            }
+            Request::SetCommitteeVisibility {
+                committee,
+                action,
+                id,
+            } => wrap(on_heap(|| self.on_set_committee_visibility(committee, action, id)).await),
             Request::Joint(joint) => match joint {
                 ipc::JointRequest::Open { mandate } => {
                     wrap(on_heap(|| self.api.open_joint(&mandate)).await.map_err(server_error))
@@ -537,12 +547,38 @@ impl Shared {
                 limit,
                 committee,
             } => wrap(on_heap(|| self.on_search(&session, committee, query, limit)).await),
-            Request::Directory { query, committee, .. } => wrap(on_heap(|| async {
-                self.api.directory(&api::DirectoryQuery { query, committee }).await.map_err(server_error)
+            Request::Directory {
+                session,
+                query,
+                committee,
+            } => wrap(on_heap(|| async {
+                self.api_for(&session)
+                    .directory(&api::DirectoryQuery { query, committee })
+                    .await
+                    .map_err(server_error)
             }).await),
-            Request::FederationMemory { query, limit, all, committees, .. } => wrap(on_heap(|| async {
-                let committees = committees.map(|ids| ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(","));
-                self.api.federation_memory(&api::FederationMemoryQuery { q: query, limit, all, committees }).await.map_err(server_error)
+            Request::FederationMemory {
+                session,
+                query,
+                limit,
+                all,
+                committees,
+            } => wrap(on_heap(|| async {
+                let committees = committees.map(|ids| {
+                    ids.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                });
+                self.api_for(&session)
+                    .federation_memory(&api::FederationMemoryQuery {
+                        q: query,
+                        limit,
+                        all,
+                        committees,
+                    })
+                    .await
+                    .map_err(server_error)
             }).await),
             Request::Memory {
                 session,

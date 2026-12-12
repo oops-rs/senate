@@ -122,6 +122,10 @@ impl CommitteeAliases {
         self.0.values().all(BTreeMap::is_empty)
     }
 
+    pub fn retain_committees(&mut self, mut keep: impl FnMut(&CommitteeId) -> bool) {
+        self.0.retain(|c, _| keep(c));
+    }
+
     /// Every alias, by committee then alias.
     pub fn iter(&self) -> impl Iterator<Item = QualifiedAlias> + '_ {
         self.0.iter().flat_map(|(committee, aliases)| {

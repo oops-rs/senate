@@ -103,6 +103,10 @@ pub(crate) fn router(state: AppState) -> Router {
             axum::routing::put(committee_seat::put_archive),
         )
         .route(
+            "/v1/committees/{committee}/visibility",
+            get(committee_seat::get_visibility).put(committee_seat::put_visibility),
+        )
+        .route(
             "/v1/committees/{committee}/seat",
             get(committee_seat::get_seat).put(committee_seat::put_seat),
         )
@@ -237,6 +241,34 @@ impl FromRequestParts<AppState> for Person {
     }
 }
 
+/// Optional caller committee id sent via `X-Senate-Caller-Committee` by agent
+/// sessions so private committees stay isolated from outside-committee agents
+/// owned by the same person.
+pub(crate) struct CallerCommittee(pub(crate) Option<CommitteeId>);
+
+impl FromRequestParts<AppState> for CallerCommittee {
+    type Rejection = ApiFailure;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(raw) = parts.headers.get(senate_core::api::CALLER_COMMITTEE_HEADER) else {
+            return Ok(Self(None));
+        };
+        let text = raw
+            .to_str()
+            .map_err(|_| ApiFailure::bad_request("X-Senate-Caller-Committee is not ASCII"))?
+            .trim();
+        if text.is_empty() {
+            return Ok(Self(None));
+        }
+        CommitteeId::new(text)
+            .map(|c| Self(Some(c)))
+            .map_err(|e| ApiFailure::bad_request(format!("X-Senate-Caller-Committee: {e}")))
+    }
+}
+
 impl AppState {
     /// `person` acts as `senator`: themselves, or an agent under their own
     /// name that could sit in this Senate, which is seated if this is its
@@ -259,6 +291,53 @@ impl AppState {
             "{} may not read committee {committee}",
             person.0
         )))
+    }
+
+    async fn require_committee_access(
+        &self,
+        person: &Person,
+        committee: &CommitteeId,
+        caller: Option<&CommitteeId>,
+    ) -> Result<(), ApiFailure> {
+        if self
+            .hub
+            .can_access_committee(&person.0, committee, caller)
+            .await?
+        {
+            return Ok(());
+        }
+        // Anti-enumeration: unauthorized private committees respond 404.
+        if self.hub.is_committee_private(committee).await? {
+            return Err(ApiFailure::not_found(format!(
+                "unknown committee {committee}"
+            )));
+        }
+        Err(ApiFailure::forbidden(format!(
+            "{} may not read committee {committee}",
+            person.0
+        )))
+    }
+
+    /// Enforce strict bidirectional cross-committee isolation for private
+    /// committees: neither inbound nor outbound cross-committee routing is
+    /// allowed when either endpoint is private.
+    async fn check_cross_committee_privacy(
+        &self,
+        source: &CommitteeId,
+        dest: &CommitteeId,
+    ) -> Result<(), ApiFailure> {
+        if source == dest {
+            return Ok(());
+        }
+        if self.hub.is_committee_private(dest).await? {
+            return Err(ApiFailure::not_found(format!("unknown committee {dest}")));
+        }
+        if self.hub.is_committee_private(source).await? {
+            return Err(ApiFailure::forbidden(
+                "private committees cannot communicate across committees",
+            ));
+        }
+        Ok(())
     }
 
     async fn act_as(&self, person: &Person, senator: &SenatorName) -> Result<(), ApiFailure> {
@@ -523,17 +602,48 @@ fn query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiFailure> {
 /// one agent ([`CommitteeAliases::flat`]).
 async fn list_aliases(
     State(state): State<AppState>,
-    _person: Person,
-) -> Json<senate_core::api::SenatorAliases> {
-    Json(state.hub.aliases().await.flat())
+    person: Person,
+    caller: CallerCommittee,
+) -> Result<Json<senate_core::api::SenatorAliases>, ApiFailure> {
+    let aliases = filtered_aliases(&state, &person, caller.0.as_ref()).await?;
+    Ok(Json(aliases.flat()))
 }
 
-/// Every committee's aliases.
+/// Every committee's aliases visible to the caller.
 async fn committee_aliases(
     State(state): State<AppState>,
-    _person: Person,
-) -> Json<CommitteeAliases> {
-    Json(state.hub.aliases().await)
+    person: Person,
+    caller: CallerCommittee,
+) -> Result<Json<CommitteeAliases>, ApiFailure> {
+    Ok(Json(
+        filtered_aliases(&state, &person, caller.0.as_ref()).await?,
+    ))
+}
+
+async fn filtered_aliases(
+    state: &AppState,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+) -> Result<CommitteeAliases, ApiFailure> {
+    let mut aliases = state.hub.aliases().await;
+    let committees: Vec<CommitteeId> = aliases
+        .iter()
+        .map(|q| q.committee)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut allowed = std::collections::BTreeSet::new();
+    for committee in committees {
+        if state
+            .hub
+            .can_access_committee(&person.0, &committee, caller)
+            .await?
+        {
+            allowed.insert(committee);
+        }
+    }
+    aliases.retain_committees(|c| allowed.contains(c));
+    Ok(aliases)
 }
 
 async fn set_alias(
@@ -596,18 +706,73 @@ async fn remove_alias(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn me(State(state): State<AppState>, person: Person) -> Result<Json<Me>, ApiFailure> {
-    // Every person can join every committee in the log that is not archived.
-    let (committees, archived) = state.hub.committees_by_archive().await?;
+async fn me(
+    State(state): State<AppState>,
+    person: Person,
+    caller: CallerCommittee,
+) -> Result<Json<Me>, ApiFailure> {
+    // Every person can join every committee in the log that is not archived
+    // and that they have access to.
+    let (all_committees, all_archived) = state.hub.committees_by_archive().await?;
+    let mut committees = Vec::new();
+    let mut archived = Vec::new();
+    let mut private = Vec::new();
+    for committee in all_committees {
+        if !state
+            .hub
+            .can_access_committee(&person.0, &committee, caller.0.as_ref())
+            .await?
+        {
+            continue;
+        }
+        let vis = state.hub.committee_visibility(&committee).await?;
+        if vis.private {
+            private.push(vis);
+        }
+        committees.push(committee);
+    }
+    for committee in all_archived {
+        if !state
+            .hub
+            .can_access_committee(&person.0, &committee, caller.0.as_ref())
+            .await?
+        {
+            continue;
+        }
+        let vis = state.hub.committee_visibility(&committee).await?;
+        if vis.private {
+            private.push(vis);
+        }
+        archived.push(committee);
+    }
     let roster = state.hub.roster().await?;
     let office = roster.office();
+    let mut managed_senators = Vec::new();
+    for s in state.managed.snapshot() {
+        if state
+            .hub
+            .can_access_committee(&person.0, &s.committee, caller.0.as_ref())
+            .await?
+        {
+            managed_senators.push(s);
+        }
+    }
+    let mut children = state.hub.children();
+    for child in &mut children {
+        let mut kept = Vec::new();
+        for seat in child.seats.drain(..) {
+            if state
+                .hub
+                .can_access_committee(&person.0, &seat.committee, caller.0.as_ref())
+                .await?
+            {
+                kept.push(seat);
+            }
+        }
+        child.seats = kept;
+    }
     Ok(Json(Me {
-        managed_senators: state
-            .managed
-            .snapshot()
-            .into_iter()
-            .filter(|s| roster.can_read_committee(&person.0, &s.committee))
-            .collect(),
+        managed_senators,
         agents: roster.agents_of(&person.0).into_iter().cloned().collect(),
         senate: state.hub.senate_name().clone(),
         parent: state.hub.parent(),
@@ -617,10 +782,11 @@ async fn me(State(state): State<AppState>, person: Person) -> Result<Json<Me>, A
         // Roots are judged where the built-in session works the desk.
         triaged: state.triaged || office.as_ref().is_some_and(|o| o.triages()),
         office,
-        children: state.hub.children(),
+        children,
         person: person.0,
         committees,
         archived,
+        private,
         epoch: state.hub.epoch().await?,
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         seat_duty_policy: state.hub.seat_duty_policy(),
@@ -630,6 +796,7 @@ async fn me(State(state): State<AppState>, person: Person) -> Result<Json<Me>, A
 async fn append(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     local: Option<axum::Extension<LocalPerson>>,
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<NewEvent>, JsonRejection>,
@@ -643,11 +810,31 @@ async fn append(
             event.committee
         )));
     }
+    if state.hub.committee_exists(&committee).await? {
+        state
+            .require_committee_access(&person, &committee, caller.0.as_ref())
+            .await?;
+    }
+    if let Some(src) = caller.0.as_ref()
+        && src != &committee
+    {
+        state.check_cross_committee_privacy(src, &committee).await?;
+    }
+    if let Some(origin) = senate_core::Origin::of_new(&event)
+        && let Some(origin_committee) = origin.locator.committee()
+        && origin_committee != &committee
+    {
+        state
+            .check_cross_committee_privacy(origin_committee, &committee)
+            .await?;
+    }
     if event
         .meta
         .contains_key(senate_core::api::ThreadOperation::META_KEY)
     {
-        return thread_ops::execute(&state, &person, event).await.map(Json);
+        return thread_ops::execute(&state, &person, caller.0.as_ref(), event)
+            .await
+            .map(Json);
     }
     // Decoding keeps unknown address forms (`Address::Other`) so stored
     // events always read back; as input they are invalid.
@@ -885,6 +1072,12 @@ fn reject_server_provenance(event: &NewEvent, as_speaker: bool) -> Result<(), Ap
         return Err(ApiFailure::forbidden(format!(
             "meta.{} is set by the server when the Speaker archives a committee",
             meta::COMMITTEE_ARCHIVE
+        )));
+    }
+    if event.meta.contains_key(meta::COMMITTEE_VISIBILITY) {
+        return Err(ApiFailure::forbidden(format!(
+            "meta.{} is set by the server when committee visibility changes",
+            meta::COMMITTEE_VISIBILITY
         )));
     }
     if event.meta.contains_key(meta::COMMITTEE_SEAT) {
@@ -1307,11 +1500,14 @@ async fn check_batch_plan(
 async fn batch_context(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<senate_core::BatchContextQuery>, QueryRejection>,
 ) -> Result<Json<senate_core::BatchContext>, ApiFailure> {
     let committee = committee_path(path)?;
-    state.require_read_committee(&person, &committee)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let params = query(params)?;
     let roster = state.hub.roster().await?;
     Ok(Json(senate_core::BatchContext {
@@ -1472,10 +1668,13 @@ async fn check_seat_grant(
 async fn seat_grants(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<senate_core::SeatGrantsPage>, ApiFailure> {
     let committee = committee_path(path)?;
-    state.require_read_committee(&person, &committee)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let roster = state.hub.roster().await?;
     let fold = state.hub.seat_grants(&committee).await?;
     Ok(Json(senate_core::SeatGrantsPage {
@@ -1688,11 +1887,14 @@ fn asker_archive(payload: &StatusPayload, asker: &Address) -> Result<(), ApiFail
 async fn events(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<EventsQuery>, QueryRejection>,
 ) -> Result<Json<EventsPage>, ApiFailure> {
     let committee = committee_path(path)?;
-    state.require_read_committee(&person, &committee)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let params = query(params)?;
     let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let mut events = state.hub.read(&committee, params.after, limit + 1).await?;
@@ -1745,11 +1947,15 @@ fn last_event_id(headers: &HeaderMap) -> Result<Option<Seq>, ApiFailure> {
 async fn stream(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<StreamQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, ApiFailure> {
     let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let params = query(params)?;
     // The agent this stream is the connection of: its presence follows. A
     // stream naming a person, or nobody, only reads.
@@ -1768,7 +1974,10 @@ async fn stream(
     // Before attaching, so a refused stream never counts toward presence.
     reject_cursor_ahead(&state, &committee, after).await?;
     // Live first, so the backlog read cannot miss a commit.
-    let live = state.hub.open_stream(&committee, agent.as_ref()).await?;
+    let live = state
+        .hub
+        .open_stream(&committee, agent.as_ref(), Some(&person.0))
+        .await?;
     let watch_conferences = headers
         .get(senate_core::api::WATCH_CONFERENCES_HEADER)
         .is_some_and(|value| value == "1");
@@ -1794,10 +2003,14 @@ async fn stream(
 async fn get_cursor(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<(String, String)>, PathRejection>,
     params: Result<Query<CursorQuery>, QueryRejection>,
 ) -> Result<Json<Cursor>, ApiFailure> {
     let (committee, name) = cursor_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let params = query(params)?;
     let owner = if params.peek {
         let owner = params.senator.unwrap_or(
@@ -1822,11 +2035,15 @@ async fn get_cursor(
 async fn put_cursor(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<(String, String)>, PathRejection>,
     params: Result<Query<CursorQuery>, QueryRejection>,
     body: Result<Json<Cursor>, JsonRejection>,
 ) -> Result<Json<Cursor>, ApiFailure> {
     let (committee, name) = cursor_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let owner = state
         .act_as_or_self(&person, query(params)?.senator)
         .await?;
@@ -1843,10 +2060,14 @@ async fn put_cursor(
 async fn heartbeat(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<Heartbeat>, JsonRejection>,
 ) -> Result<StatusCode, ApiFailure> {
     let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let beat = json_body(body)?;
     if state.hub.roster_now().is_person(&beat.agent) {
         return Err(ApiFailure::bad_request(format!(
@@ -1865,11 +2086,15 @@ async fn heartbeat(
 
 async fn search(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<SearchQuery>, QueryRejection>,
 ) -> Result<Json<SearchResults>, ApiFailure> {
     let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let params = query(params)?;
     if params.q.trim().is_empty() {
         return Err(ApiFailure::bad_request("q must name at least one term"));
@@ -1882,11 +2107,14 @@ async fn search(
 async fn memory(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<MemoryQuery>, QueryRejection>,
 ) -> Result<Json<MemoryResults>, ApiFailure> {
     let committee = committee_path(path)?;
-    state.require_read_committee(&person, &committee)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let params = query(params)?;
     let limit = params.limit.unwrap_or(DEFAULT_SEARCH).clamp(1, MAX_SEARCH);
     let points = state
@@ -1898,29 +2126,41 @@ async fn memory(
 
 async fn brief(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Brief>, ApiFailure> {
     let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     Ok(Json(state.hub.brief(&committee).await?))
 }
 
 async fn presence(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<PresencePage>, ApiFailure> {
     let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     Ok(Json(state.hub.presence(&committee).await?))
 }
 
 async fn latest_checkpoint(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<CheckpointQuery>, QueryRejection>,
 ) -> Result<Json<CheckpointRecord>, ApiFailure> {
     let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let agent = state
         .hub
         .primary_name(&query(params)?.agent, Some(&committee))
@@ -1941,19 +2181,30 @@ async fn latest_checkpoint(
 async fn threads(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<ThreadsQuery>, QueryRejection>,
 ) -> Result<Json<ThreadsPage>, ApiFailure> {
     let committee = committee_path(path)?;
-    state.require_read_committee(&person, &committee)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
+    let mut readable = std::collections::BTreeSet::new();
+    for c in state.hub.committees().await? {
+        if state
+            .hub
+            .can_access_committee(&person.0, &c, caller.0.as_ref())
+            .await?
+        {
+            readable.insert(c);
+        }
+    }
     let params = query(params)?;
     if params.include_discussions && params.agent.is_none() {
         return Ok(Json(
             state
                 .hub
-                .committee_threads(&committee, &params, |dst| {
-                    state.can_read_committee(&person, dst)
-                })
+                .committee_threads(&committee, &params, |dst| readable.contains(dst))
                 .await?,
         ));
     }
@@ -1971,9 +2222,7 @@ async fn threads(
     };
     state
         .hub
-        .project_linked_downstream(&board, &mut threads, |dst| {
-            state.can_read_committee(&person, dst)
-        })
+        .project_linked_downstream(&board, &mut threads, |dst| readable.contains(dst))
         .await;
     Ok(Json(ThreadsPage {
         threads,
@@ -1985,7 +2234,8 @@ async fn threads(
 /// for this Senate alone ([`ServerHub::resolve`]).
 async fn resolve(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
+    caller: CallerCommittee,
     params: Result<Query<ResolveQuery>, QueryRejection>,
 ) -> Result<Json<Resolved>, ApiFailure> {
     let params = query(params)?;
@@ -1993,5 +2243,18 @@ async fn resolve(
         .hub
         .resolve(&params.name, params.committee.as_ref())
         .await?;
+    let resolved = match resolved {
+        Resolved::Here { ref committee, .. }
+            if !state
+                .hub
+                .can_access_committee(&person.0, committee, caller.0.as_ref())
+                .await? =>
+        {
+            Resolved::Unknown {
+                reason: format!("unknown committee {committee}"),
+            }
+        }
+        other => other,
+    };
     Ok(Json(resolved))
 }

@@ -729,6 +729,26 @@ pub(crate) fn request_reason(
                 )
             }
         }
+        Request::SetCommitteeVisibility {
+            committee, action, ..
+        } => match action {
+            crate::ipc::CommitteeVisibilityOp::MakePrivate => locale.pick(
+                format!("将委员会 {committee} 设为私密"),
+                format!("Make committee {committee} private"),
+            ),
+            crate::ipc::CommitteeVisibilityOp::MakePublic => locale.pick(
+                format!("将私密委员会 {committee} 恢复为公开"),
+                format!("Make private committee {committee} public"),
+            ),
+            crate::ipc::CommitteeVisibilityOp::AddMember { member } => locale.pick(
+                format!("允许 {member} 访问私密委员会 {committee}"),
+                format!("Allow {member} into private committee {committee}"),
+            ),
+            crate::ipc::CommitteeVisibilityOp::RemoveMember { member } => locale.pick(
+                format!("从私密委员会 {committee} 移除 {member}"),
+                format!("Remove {member} from private committee {committee}"),
+            ),
+        },
         Request::RemoteControl { command } => match command {
             crate::remote::Control::PrepareEnable { listen } => locale.pick(
                 format!("在 {listen} 上准备远程机器访问"),

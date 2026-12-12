@@ -1856,9 +1856,12 @@ pub enum Request {
     },
     /// `senate join` on a committee the server has no event of yet: open
     /// it there with one note from the person, so `spawn` (which never
-    /// creates a committee) can start sessions on it.
+    /// creates a committee) can start sessions on it. When `private` is true,
+    /// creates the committee atomically as private owned by the person.
     OpenCommittee {
         committee: CommitteeId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        private: bool,
     },
     /// The Speaker's office opens a new committee for a project and starts
     /// its chair there (the `open_committee` tool). Only a session working
@@ -1892,6 +1895,19 @@ pub enum Request {
     ArchiveCommittee {
         committee: CommitteeId,
         archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<EventId>,
+    },
+    /// Read a committee's visibility (public vs private, owner, members).
+    CommitteeVisibility {
+        committee: CommitteeId,
+    },
+    /// Change a committee's visibility or private member allowlist.
+    /// Tightening (`MakePrivate`, `RemoveMember`) is `Operator`-level;
+    /// widening (`MakePublic`, `AddMember`) is `Presence`-level (Touch ID / Face ID).
+    SetCommitteeVisibility {
+        committee: CommitteeId,
+        action: CommitteeVisibilityOp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<EventId>,
     },
@@ -3866,6 +3882,21 @@ pub struct ActivityEntry {
     pub state: Option<String>,
 }
 
+/// Explicit visibility mutation intent so daemon guards can classify
+/// tightening (`Operator`) vs widening (`Presence`) purely from the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitteeVisibilityOp {
+    /// Make a committee private (owned by the caller alone). Tightening.
+    MakePrivate,
+    /// Remove a person from a private committee's allowlist. Tightening.
+    RemoveMember { member: Name },
+    /// Add a person to a private committee's allowlist. Widening (Presence).
+    AddMember { member: Name },
+    /// Restore a private committee to public. Widening (Presence).
+    MakePublic,
+}
+
 /// A committee as shown in the Senate roster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterCommittee {
@@ -3875,6 +3906,8 @@ pub struct RosterCommittee {
     pub chair_live: bool,
     pub members: Vec<RosterMember>,
     pub pending: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4059,6 +4092,8 @@ pub struct StatusReply {
     pub locale: Locale,
     pub server_url: String,
     pub committees: Vec<CommitteeStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_committees: Vec<senate_core::api::CommitteeVisibilityInfo>,
     pub sessions: Vec<Session>,
     /// Agents whose hosted session is recorded paused (`senate session
     /// pause`).

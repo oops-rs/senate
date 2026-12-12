@@ -600,6 +600,7 @@ pub(crate) struct Shared {
     managed_health: senate_core::managed::Health,
     pub(super) managed_acp: Arc<managed_acp::Registry>,
     server_managed: Mutex<Vec<senate_core::managed::Status>>,
+    private_committees: Mutex<Vec<senate_core::api::CommitteeVisibilityInfo>>,
     /// What the daemon learned of each `[[a2a_secretaries]]` agent.
     pub(super) a2a_live: crate::a2a_secretary::Live,
     scope_fixture: bool,
@@ -1394,6 +1395,7 @@ impl Shared {
             managed_health: Default::default(),
             managed_acp: Default::default(),
             server_managed: Default::default(),
+            private_committees: Default::default(),
             a2a_live: Default::default(),
             scope_fixture: common.scope_fixture,
             #[cfg(target_os = "macos")]
@@ -1868,6 +1870,18 @@ impl Shared {
     pub(crate) fn note_senate(&self, me: &senate_core::api::Me) {
         self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);
+        let private_changed = {
+            let mut cur = lock(&self.private_committees);
+            if *cur != me.private {
+                *cur = me.private.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if private_changed {
+            self.publish(WatchEvent::Roles);
+        }
         lock(&self.person_names).clone_from(&me.person_names);
         let mut people = me.people.clone();
         if people.handles().next().is_none() {
@@ -1894,6 +1908,24 @@ impl Shared {
         }
         // With a Senate that names no office, the seat says who presides.
         self.publish(WatchEvent::Roles);
+    }
+
+    /// Private committees visible to this machine's person, as `/v1/me` last said.
+    pub(crate) fn private_committees(&self) -> Vec<senate_core::api::CommitteeVisibilityInfo> {
+        lock(&self.private_committees).clone()
+    }
+
+    /// Return an API client scoped to the calling session's committee (when a
+    /// session selector names a bound session), so the server isolates private
+    /// committees from outside-committee agents owned by the same person.
+    pub(crate) fn api_for(&self, selector: &SessionSelector) -> ApiClient {
+        if selector != &SessionSelector::default()
+            && let Ok(session) = self.resolve(selector)
+            && let Ok(committee) = self.bound(&session)
+        {
+            return self.api.for_committee(committee);
+        }
+        self.api.clone()
     }
 
     /// The Speaker's seat of this Senate, as last heard.

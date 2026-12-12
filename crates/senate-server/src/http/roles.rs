@@ -15,7 +15,8 @@ use senate_core::{
 use serde::Deserialize;
 
 use super::{
-    ApiFailure, AppState, Person, Sender, chair_discussion, committee_path, json_body, query,
+    ApiFailure, AppState, CallerCommittee, Person, Sender, chair_discussion, committee_path,
+    json_body, query,
 };
 
 /// Keys only the Speaker's office (or a child's) writes: who acted for it,
@@ -168,6 +169,9 @@ pub(super) async fn append_routed(
         if sender == Sender::Senator
             && let Some(peer) = chair_discussion::reply_peer(&state.hub, &event).await?
         {
+            state
+                .check_cross_committee_privacy(&event.committee, &peer.committee)
+                .await?;
             return chair_discussion::reply(&state.hub, event, peer).await;
         }
         return append_local(state, roster, event).await;
@@ -207,6 +211,11 @@ pub(super) async fn append_routed(
     };
 
     if let Some(child) = child_named(state, &path, &intended) {
+        if state.hub.is_committee_private(&event.committee).await? {
+            return Err(ApiFailure::forbidden(
+                "private committees cannot communicate with other committees or child Senates",
+            ));
+        }
         let committee = intended
             .committee()
             .cloned()
@@ -230,32 +239,44 @@ pub(super) async fn append_routed(
                 event.to = vec![address];
                 set_intended(&mut event, &locator);
                 Ok(event)
-            } else if direct {
-                event.committee = committee;
-                // A thread is a root's on its own committee: on another
-                // one the message is a new root.
-                event.thread = None;
-                event.to = vec![address];
-                set_intended(&mut event, &locator);
-                Ok(event)
             } else {
-                set_intended(&mut event, &locator);
-                if let Some(receipt) =
-                    super::joint::route(&state.hub, &event, &committee, &address).await?
-                {
-                    return Ok(receipt);
+                state
+                    .check_cross_committee_privacy(&event.committee, &committee)
+                    .await?;
+                if direct {
+                    event.committee = committee;
+                    // A thread is a root's on its own committee: on another
+                    // one the message is a new root.
+                    event.thread = None;
+                    event.to = vec![address];
+                    set_intended(&mut event, &locator);
+                    Ok(event)
+                } else {
+                    set_intended(&mut event, &locator);
+                    if let Some(receipt) =
+                        super::joint::route(&state.hub, &event, &committee, &address).await?
+                    {
+                        return Ok(receipt);
+                    }
+                    if address == Address::Chair && chair_discussion::can_start(roster, &event) {
+                        return chair_discussion::start(&state.hub, event, committee).await;
+                    }
+                    to_desk(event, &locator)
                 }
-                if address == Address::Chair && chair_discussion::can_start(roster, &event) {
-                    return chair_discussion::start(&state.hub, event, committee).await;
-                }
-                to_desk(event, &locator)
             }
         }
         Resolved::Elsewhere if direct => Err(ApiFailure::elsewhere(format!(
             "{} is not in {path} nor in a child Senate registered here: a person's message for it is posted to the Senate above by their own machine",
             intended.in_text()
         ))),
-        Resolved::Elsewhere => to_desk(event, &intended),
+        Resolved::Elsewhere => {
+            if state.hub.is_committee_private(&event.committee).await? {
+                return Err(ApiFailure::forbidden(
+                    "private committees cannot communicate outside their committee",
+                ));
+            }
+            to_desk(event, &intended)
+        }
         Resolved::Ambiguous { candidates } => Err(ApiFailure::ambiguous_name(
             format!("{} names several seats here", intended.in_text()),
             candidates,
@@ -346,11 +367,15 @@ pub(super) struct DocketQuery {
 
 pub(super) async fn docket(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<DocketQuery>, QueryRejection>,
 ) -> Result<Json<DocketPage>, ApiFailure> {
     let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     match query(params)?.role.as_deref() {
         None | Some("speaker") => Ok(Json(state.hub.docket(&committee).await?)),
         Some("chair") => Ok(Json(state.hub.chair_docket(&committee).await?)),
@@ -362,10 +387,14 @@ pub(super) async fn docket(
 
 pub(super) async fn get_chair(
     State(state): State<AppState>,
-    _person: Person,
+    person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<ChairInfo>, ApiFailure> {
     let committee = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     Ok(Json(state.hub.chair(&committee).await?))
 }
 
@@ -374,11 +403,15 @@ pub(super) async fn get_chair(
 pub(super) async fn put_chair(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     path: Result<Path<String>, PathRejection>,
     params: Result<Query<ChairAuthority>, QueryRejection>,
     body: Result<Json<SetChair>, JsonRejection>,
 ) -> Result<Json<ChairInfo>, ApiFailure> {
     let committee: CommitteeId = committee_path(path)?;
+    state
+        .require_committee_access(&person, &committee, caller.0.as_ref())
+        .await?;
     let SetChair { senator } = json_body(body)?;
     let roster = state.hub.roster_now();
     let Some(principal) = roster.principal(&person.0) else {

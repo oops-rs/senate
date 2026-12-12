@@ -56,7 +56,10 @@ async fn unseating_an_alias_retires_one_seat_until_an_explicit_join() {
     let committee = committee();
     let payments = CommitteeId::new("payments").unwrap();
     let mut stream = server.stream_as(ALICE, Some(PRIMARY), Some(0), None).await;
-    let payments_stream = hub.open_stream(&payments, Some(&primary)).await.unwrap();
+    let payments_stream = hub
+        .open_stream(&payments, Some(&primary), None)
+        .await
+        .unwrap();
     eventually("payments chair", || async {
         hub.chair(&payments).await.unwrap().chair.as_ref() == Some(&primary)
     })

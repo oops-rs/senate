@@ -227,6 +227,10 @@ enum Cmd {
         /// joining, e.g. 'reviews the server crate'. Needs a coding session.
         #[arg(long, value_name = "TEXT")]
         duty: Option<String>,
+        /// Open a brand-new committee directly as private (visible only to
+        /// you and members you explicitly add).
+        #[arg(long)]
+        private: bool,
     },
     /// List, stop or resume this machine's hosted sessions.
     Session {
@@ -814,7 +818,10 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             output,
         ),
         Cmd::Committee { action } => run_committee(
-            action.unwrap_or(CommitteeCmd::List { archived: false }),
+            action.unwrap_or(CommitteeCmd::List {
+                archived: false,
+                public: false,
+            }),
             output,
         ),
         Cmd::Hook { .. } => Ok(()),
@@ -840,7 +847,8 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             committee,
             alias,
             duty,
-        } => run_join(committee, alias, duty, output),
+            private,
+        } => run_join(committee, alias, duty, private, output),
         Cmd::Inbox {
             action,
             committee,

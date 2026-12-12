@@ -14,7 +14,8 @@ use senate_core::conference::{
 use senate_core::{Hub, SenatorName, Seq};
 
 use super::{
-    ApiFailure, AppState, Person, json_body, last_event_id, query, reject_cursor_ahead, sse,
+    ApiFailure, AppState, CallerCommittee, Person, json_body, last_event_id, query,
+    reject_cursor_ahead, sse,
 };
 use crate::hub::ConferenceError;
 
@@ -38,8 +39,17 @@ fn conference_id(path: Result<Path<String>, PathRejection>) -> Result<Conference
 pub(super) async fn create(
     State(state): State<AppState>,
     person: Person,
+    caller: CallerCommittee,
     body: Result<Json<CreateConferenceRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ConferenceSummary>), ApiFailure> {
+    if let Some(src) = &caller.0
+        && state.hub.is_committee_private(src).await?
+    {
+        return Err(ApiFailure::forbidden(state.hub.locale().pick(
+            "私密委员会不能发起跨委员会会议。",
+            "Private committees cannot convene conferences.",
+        )));
+    }
     let summary = state
         .hub
         .convene_conference(&person.0, json_body(body)?)
@@ -182,7 +192,10 @@ pub(super) async fn stream(
     let after = last_event_id(&headers)?.unwrap_or(params.after);
     reject_cursor_ahead(&state, &stream_id, after).await?;
     // Conference seats are independent of committee presence.
-    let live = state.hub.open_stream(&stream_id, None).await?;
+    let live = state
+        .hub
+        .open_stream(&stream_id, None, Some(&person.0))
+        .await?;
     let feed = sse::feed(
         state.hub.clone(),
         stream_id,

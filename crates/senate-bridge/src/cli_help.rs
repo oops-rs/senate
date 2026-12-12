@@ -274,10 +274,12 @@ mod tests {
             committee,
             alias,
             duty,
+            private,
         }) = join.command
         else {
             panic!("not a join");
         };
+        assert!(!private);
         assert_eq!(committee.unwrap().as_str(), "refund-v2");
         assert_eq!(alias.as_deref(), Some("reviewer"));
         assert_eq!(duty.as_deref(), Some("reviews the server crate"));
@@ -288,7 +290,8 @@ mod tests {
             Some(Cmd::Join {
                 committee: None,
                 alias: None,
-                duty: None
+                duty: None,
+                private: false,
             })
         ));
         assert_eq!(

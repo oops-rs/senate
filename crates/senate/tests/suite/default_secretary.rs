@@ -452,6 +452,7 @@ async fn another_seat_aliased_secretary_is_never_taken_over() {
         &h,
         &Request::OpenCommittee {
             committee: office(),
+            private: false,
         },
     )
     .await;

@@ -123,6 +123,7 @@ pub use brief::{Brief, BriefBuilder};
 pub use chair::{ChairFold, ChairPayload, ChairSource};
 pub use committee_seat::{
     ArchiveFold, CommitteeArchive, CommitteeSeatAction, CommitteeSeatChange, CommitteeSeats,
+    CommitteeVisibility, CommitteeVisibilityState, VisibilityFold,
 };
 pub use conference::{
     AdjournConferenceRequest, CONFERENCE_PREFIX, ConferenceActionItem, ConferenceDetail,

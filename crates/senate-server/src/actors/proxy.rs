@@ -24,6 +24,9 @@ pub(crate) enum ProxyMsg {
     Deliver(Arc<Event>),
     /// Deliver a seat's last event and close its streams.
     Retire(Arc<Event>),
+    /// Immediately close every stream without delivering an event (used when
+    /// a committee becomes private and evicts non-member agents).
+    Disconnect,
 }
 
 pub(crate) struct ProxyArgs {
@@ -101,6 +104,9 @@ impl Actor for AgentProxy {
                 for (_, sender) in &state.senders {
                     let _ = sender.try_send(event.clone());
                 }
+                myself.stop(None);
+            }
+            ProxyMsg::Disconnect => {
                 myself.stop(None);
             }
             ProxyMsg::Deliver(event) => {

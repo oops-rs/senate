@@ -228,7 +228,7 @@ impl Shared {
 
     async fn start_default_secretary(&self) -> Result<DefaultSecretary, IpcError> {
         let committee = committee();
-        self.on_open_committee(committee.clone()).await?;
+        self.on_open_committee(committee.clone(), false).await?;
         self.refresh_me().await;
         let dir = Paths::new(&self.home).home().join(ALIAS);
         std::fs::create_dir_all(&dir).map_err(IpcError::internal)?;

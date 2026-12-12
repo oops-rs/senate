@@ -172,6 +172,10 @@ pub struct ApiClient {
     /// the stream loop's keepalive deadline instead.
     streaming: Client,
     local: Option<LocalTransport>,
+    /// When set, every request carries `X-Senate-Caller-Committee` so the
+    /// server enforces private-committee isolation against outside-committee
+    /// agents owned by the same person.
+    caller_committee: Option<CommitteeId>,
 }
 
 /// The machine server's in-memory request capability.
@@ -277,7 +281,15 @@ impl ApiClient {
             short: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
             streaming,
             local: None,
+            caller_committee: None,
         })
+    }
+
+    /// Return a clone scoped to an agent session seated on `committee`.
+    pub fn for_committee(&self, committee: CommitteeId) -> Self {
+        let mut scoped = self.clone();
+        scoped.caller_committee = Some(committee);
+        scoped
     }
 
     pub fn base_url(&self) -> &str {
@@ -293,12 +305,16 @@ impl ApiClient {
     }
 
     fn prepare(&self, req: RequestBuilder) -> Prepared<'_> {
+        let mut request = if self.local.is_some() {
+            req
+        } else {
+            req.bearer_auth(&self.token)
+        };
+        if let Some(committee) = &self.caller_committee {
+            request = request.header(api::CALLER_COMMITTEE_HEADER, committee.as_str());
+        }
         Prepared {
-            request: if self.local.is_some() {
-                req
-            } else {
-                req.bearer_auth(&self.token)
-            },
+            request,
             local: self.local.as_ref(),
         }
     }
@@ -877,6 +893,29 @@ impl ApiClient {
     ) -> Result<api::CommitteeArchiveInfo, ApiClientError> {
         let _permit = self.short_request().await;
         let url = self.url(&api::committee_archive_path(committee));
+        let resp = self.authed(self.http.put(url)).json(request).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// Read a committee's visibility (public vs private, owner, members).
+    pub async fn committee_visibility(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<api::CommitteeVisibilityInfo, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&api::committee_visibility_path(committee));
+        let resp = self.authed(self.http.get(url)).send().await?;
+        Ok(checked(resp).await?.json().await?)
+    }
+
+    /// Set a committee's visibility (public vs private, allowlisted members).
+    pub async fn set_committee_visibility(
+        &self,
+        committee: &CommitteeId,
+        request: &api::SetCommitteeVisibility,
+    ) -> Result<api::CommitteeVisibilityInfo, ApiClientError> {
+        let _permit = self.short_request().await;
+        let url = self.url(&api::committee_visibility_path(committee));
         let resp = self.authed(self.http.put(url)).json(request).send().await?;
         Ok(checked(resp).await?.json().await?)
     }

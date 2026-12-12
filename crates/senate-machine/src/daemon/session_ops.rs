@@ -388,6 +388,7 @@ impl Shared {
             locale: self.locale,
             server_url: self.api.base_url().to_string(),
             committees,
+            private_committees: self.private_committees(),
             hosted: host_status.hosted,
             hosted_unbound: host_status.unbound,
             hosted_viewer_unavailable: host_status.viewer_unavailable,

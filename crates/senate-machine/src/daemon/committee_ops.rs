@@ -1120,10 +1120,13 @@ impl Shared {
 
     /// Open `committee` on the server when it has no event there yet: one
     /// note from the person, with an id derived from the committee and the
-    /// person, so a repeated join never posts it twice.
+    /// person, so a repeated join never posts it twice. When `private` is
+    /// true, atomically creates the committee via `PUT .../visibility` so it
+    /// is never briefly public.
     pub(super) async fn on_open_committee(
         &self,
         committee: CommitteeId,
+        private: bool,
     ) -> Result<ipc::OpenCommitteeReply, IpcError> {
         let me = self.api.me().await.map_err(server_error)?;
         if me.committees.contains(&committee) {
@@ -1134,6 +1137,33 @@ impl Shared {
                 &committee,
                 self.locale,
             )));
+        }
+        if private {
+            let id = EventId::derived(
+                0,
+                &format!(
+                    "open-private-committee\0{committee}\0{}",
+                    self.config.person
+                ),
+            );
+            let request = senate_core::api::SetCommitteeVisibility {
+                private: true,
+                members: None,
+                id,
+            };
+            let info = self
+                .api
+                .set_committee_visibility(&committee, &request)
+                .await
+                .map_err(|error| match error.status() {
+                    Some(404 | 405) => IpcError::bad_request(self.locale.pick(
+                        "这个 Senate 的服务器版本太旧，不支持私密委员会；请先升级它。",
+                        "This Senate's server is too old to support private committees; upgrade it first.",
+                    )),
+                    _ => self.refusal(error),
+                })?;
+            self.refresh_me().await;
+            return Ok(ipc::OpenCommitteeReply { opened: info.seq });
         }
         let person = &self.config.person;
         let body = self.locale.pick(
@@ -1193,6 +1223,100 @@ impl Shared {
                 Some(404 | 405) => IpcError::bad_request(self.locale.pick(
                     "这个 Senate 的服务器版本太旧，不支持归档委员会；请先升级它。",
                     "This Senate's server is too old to archive committees; upgrade it first.",
+                )),
+                _ => self.refusal(error),
+            })?;
+        self.refresh_me().await;
+        Ok(info)
+    }
+
+    pub(super) async fn on_committee_visibility(
+        &self,
+        committee: CommitteeId,
+    ) -> Result<senate_core::api::CommitteeVisibilityInfo, IpcError> {
+        self.api
+            .committee_visibility(&committee)
+            .await
+            .map_err(|error| self.refusal(error))
+    }
+
+    pub(super) async fn on_set_committee_visibility(
+        &self,
+        committee: CommitteeId,
+        op: ipc::CommitteeVisibilityOp,
+        id: Option<EventId>,
+    ) -> Result<senate_core::api::CommitteeVisibilityInfo, IpcError> {
+        let request = match op {
+            ipc::CommitteeVisibilityOp::MakePrivate => senate_core::api::SetCommitteeVisibility {
+                private: true,
+                members: None,
+                id: id.unwrap_or_default(),
+            },
+            ipc::CommitteeVisibilityOp::MakePublic => senate_core::api::SetCommitteeVisibility {
+                private: false,
+                members: None,
+                id: id.unwrap_or_default(),
+            },
+            ipc::CommitteeVisibilityOp::AddMember { member } => {
+                let current = self
+                    .api
+                    .committee_visibility(&committee)
+                    .await
+                    .map_err(|error| self.refusal(error))?;
+                if !current.private {
+                    return Err(IpcError::bad_request(self.locale.pick(
+                        format!("委员会 {committee} 目前是公开的，请先设为私密再管理成员。"),
+                        format!("Committee {committee} is currently public; make it private before managing members."),
+                    )));
+                }
+                let mut members = current.members;
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+                senate_core::api::SetCommitteeVisibility {
+                    private: true,
+                    members: Some(members),
+                    id: id.unwrap_or_default(),
+                }
+            }
+            ipc::CommitteeVisibilityOp::RemoveMember { member } => {
+                let current = self
+                    .api
+                    .committee_visibility(&committee)
+                    .await
+                    .map_err(|error| self.refusal(error))?;
+                if !current.private {
+                    return Err(IpcError::bad_request(self.locale.pick(
+                        format!("委员会 {committee} 目前是公开的。"),
+                        format!("Committee {committee} is currently public."),
+                    )));
+                }
+                if current.owner.as_ref() == Some(&member) {
+                    return Err(IpcError::bad_request(self.locale.pick(
+                        format!("不能移除私密委员会 {committee} 的所有者 {member}。"),
+                        format!("Cannot remove owner {member} from private committee {committee}."),
+                    )));
+                }
+                let members: Vec<Name> = current
+                    .members
+                    .into_iter()
+                    .filter(|m| m != &member)
+                    .collect();
+                senate_core::api::SetCommitteeVisibility {
+                    private: true,
+                    members: Some(members),
+                    id: id.unwrap_or_default(),
+                }
+            }
+        };
+        let info = self
+            .api
+            .set_committee_visibility(&committee, &request)
+            .await
+            .map_err(|error| match error.status() {
+                Some(405) => IpcError::bad_request(self.locale.pick(
+                    "这个 Senate 的服务器版本太旧，不支持私密委员会；请先升级它。",
+                    "This Senate's server is too old to support private committees; upgrade it first.",
                 )),
                 _ => self.refusal(error),
             })?;

@@ -436,6 +436,8 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::HostedClaudeApproval { .. }
         | Request::AcpPermission { .. }
         | Request::ArchiveCommittee { .. }
+        | Request::CommitteeVisibility { .. }
+        | Request::SetCommitteeVisibility { .. }
         | Request::ArchivedCommittees
         | Request::FindSession { .. }
         | Request::DefaultSecretary
@@ -762,6 +764,7 @@ mod tests {
         assert!(
             approval_guard::person_only(&Request::OpenCommittee {
                 committee: "new-comm".parse().unwrap(),
+                private: false,
             })
             .is_some()
         );

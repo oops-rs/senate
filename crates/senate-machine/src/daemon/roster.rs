@@ -9,10 +9,15 @@ impl Shared {
     pub(super) async fn on_roster(&self) -> Result<Vec<RosterCommittee>, IpcError> {
         let (me, aliases) =
             tokio::try_join!(self.api.me(), self.api.aliases()).map_err(server_error)?;
+        let private_set: std::collections::BTreeSet<CommitteeId> =
+            me.private.iter().map(|v| v.committee.clone()).collect();
         let local = self.on_status()?;
         let paused = self.store.all_paused().map_err(internal)?;
         futures::stream::iter(me.committees)
-            .map(|committee| self.roster_committee(committee, &aliases, &local, &paused))
+            .map(|committee| {
+                let is_private = private_set.contains(&committee);
+                self.roster_committee(committee, is_private, &aliases, &local, &paused)
+            })
             .buffered(8)
             .try_collect()
             .await
@@ -21,6 +26,7 @@ impl Shared {
     async fn roster_committee(
         &self,
         committee: CommitteeId,
+        private: bool,
         aliases: &KnownAliases,
         local: &StatusReply,
         paused: &[crate::state::Paused],
@@ -132,6 +138,7 @@ impl Shared {
             chair_live,
             members,
             pending,
+            private,
         })
     }
 

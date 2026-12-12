@@ -594,6 +594,21 @@ impl ServerHub {
             let (seat, notify_recipient) = self
                 .resolve_seat_initial(&input.target, &convener, &roster)
                 .await?;
+            if let Some(committee) = &seat.committee
+                && self
+                    .is_committee_private(committee)
+                    .await
+                    .map_err(ConferenceError::Hub)?
+            {
+                return Err(ConferenceError::Forbidden(
+                    self.locale
+                        .pick(
+                            "私密委员会不能参与跨委员会会议。",
+                            "Private committees cannot participate in conferences.",
+                        )
+                        .to_string(),
+                ));
+            }
             let idx = seats.len();
             if matches!(seat.status, SeatStatus::Pending)
                 && let (Some(committee), Some(recipient)) =

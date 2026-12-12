@@ -1,6 +1,6 @@
 //! An explicit change to one agent's seat on a committee.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -144,6 +144,132 @@ impl ArchiveFold {
     }
 }
 
+/// A committee's visibility (public vs private), recorded as an event in its
+/// own log. While `private` is `true`, only `members` (which always includes
+/// `owner`) and agents seated inside this committee whose owner is in `members`
+/// may discover, read, or write it. Outside agents (including agents owned by a
+/// member but seated in another committee, or the default Secretary),
+/// `senate-speaker` mirroring, and `senate-observe` never see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitteeVisibility {
+    pub private: bool,
+    /// Human owner of the privacy policy (set when made private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Name>,
+    /// Allowlisted people while `private` is `true` (always includes `owner`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Name>,
+    /// The person who authored this visibility change.
+    pub by: Name,
+}
+
+impl CommitteeVisibility {
+    pub fn event(&self, committee: CommitteeId, id: EventId, body: String) -> NewEvent {
+        NewEvent::new(committee, Kind::Note, Address::Committee, body)
+            .with_id(id)
+            .with_meta(
+                meta::COMMITTEE_VISIBILITY,
+                serde_json::to_value(self).unwrap_or_default(),
+            )
+    }
+
+    pub fn of(event: &Event) -> Option<Self> {
+        if event.from != Address::Committee {
+            return None;
+        }
+        serde_json::from_value(event.meta.get(meta::COMMITTEE_VISIBILITY)?.clone()).ok()
+    }
+}
+
+/// Folded visibility state of a committee, derived from the latest
+/// [`CommitteeVisibility`] event in its log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitteeVisibilityState {
+    pub seq: Seq,
+    pub private: bool,
+    pub owner: Option<Name>,
+    pub members: BTreeSet<Name>,
+}
+
+/// Whether a committee is private and who may read it, folded from its log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VisibilityFold {
+    state: Option<CommitteeVisibilityState>,
+}
+
+impl VisibilityFold {
+    pub fn observe(&mut self, event: &Event) {
+        if let Some(change) = CommitteeVisibility::of(event) {
+            let mut members: BTreeSet<Name> = change.members.into_iter().collect();
+            if change.private {
+                if let Some(owner) = &change.owner {
+                    members.insert(owner.clone());
+                }
+            } else {
+                members.clear();
+            }
+            self.state = Some(CommitteeVisibilityState {
+                seq: event.seq,
+                private: change.private,
+                owner: change.owner,
+                members,
+            });
+        }
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| s.private)
+    }
+
+    pub fn owner(&self) -> Option<&Name> {
+        self.state.as_ref().and_then(|s| s.owner.as_ref())
+    }
+
+    pub fn members(&self) -> impl Iterator<Item = &Name> {
+        self.state.iter().flat_map(|s| s.members.iter())
+    }
+
+    pub fn member_list(&self) -> Vec<Name> {
+        self.members().cloned().collect()
+    }
+
+    /// The seq of the latest visibility transition, if any.
+    pub fn changed_at(&self) -> Option<Seq> {
+        self.state.as_ref().map(|s| s.seq)
+    }
+
+    /// Whether `person` is allowed to see and read this committee under its
+    /// privacy policy (public committees allow everyone; private committees
+    /// allow `owner` and `members`).
+    pub fn allows_person(&self, person: &Name) -> bool {
+        match &self.state {
+            Some(state) if state.private => {
+                state.members.contains(person) || state.owner.as_ref() == Some(person)
+            }
+            _ => true,
+        }
+    }
+
+    pub fn info(&self, committee: CommitteeId) -> crate::api::CommitteeVisibilityInfo {
+        match &self.state {
+            Some(state) => crate::api::CommitteeVisibilityInfo {
+                committee,
+                private: state.private,
+                owner: state.owner.clone(),
+                members: state.members.iter().cloned().collect(),
+                seq: Some(state.seq),
+            },
+            None => crate::api::CommitteeVisibilityInfo {
+                committee,
+                private: false,
+                owner: None,
+                members: Vec::new(),
+                seq: None,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod archive_tests {
     use super::*;
@@ -170,5 +296,48 @@ mod archive_tests {
         forged.from = Address::Speaker;
         fold.observe(&forged);
         assert_eq!(fold.archived(), None);
+    }
+
+    #[test]
+    fn visibility_fold_tracks_private_owner_members_and_ignores_forgeries() {
+        let committee = CommitteeId::new("stealth").unwrap();
+        let wendell = Name::new("wendell").unwrap();
+        let alice = Name::new("alice").unwrap();
+        let bob = Name::new("bob").unwrap();
+
+        let make = |private, owner, members: Vec<Name>, seq| {
+            CommitteeVisibility {
+                private,
+                owner,
+                members,
+                by: wendell.clone(),
+            }
+            .event(committee.clone(), EventId::new(), String::new())
+            .into_event(Seq(seq), chrono::Utc::now())
+        };
+
+        let mut fold = VisibilityFold::default();
+        assert!(!fold.is_private());
+        assert!(fold.allows_person(&bob));
+
+        fold.observe(&make(true, Some(wendell.clone()), vec![alice.clone()], 1));
+        assert!(fold.is_private());
+        assert_eq!(fold.owner(), Some(&wendell));
+        assert!(fold.allows_person(&wendell), "owner is always allowed");
+        assert!(fold.allows_person(&alice));
+        assert!(!fold.allows_person(&bob));
+        assert_eq!(fold.changed_at(), Some(Seq(1)));
+
+        // Forged visibility event from non-committee sender is ignored.
+        let mut forged = make(false, None, vec![], 2);
+        forged.from = Address::Speaker;
+        fold.observe(&forged);
+        assert!(fold.is_private());
+
+        // Switching back to public restores open access and clears members.
+        fold.observe(&make(false, Some(wendell.clone()), vec![], 3));
+        assert!(!fold.is_private());
+        assert!(fold.allows_person(&bob));
+        assert_eq!(fold.changed_at(), Some(Seq(3)));
     }
 }

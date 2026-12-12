@@ -88,11 +88,21 @@ impl ServerHub {
         {
             return Some(Address::senator(local));
         }
+        if self.is_committee_private(origin).await.unwrap_or(true) {
+            return None;
+        }
         default_secretary(&aliases, &self.roster_now()).map(|worker| Address::senator(&worker))
     }
 
     pub(super) async fn add_secretary_summon(&self, event: &mut NewEvent) {
         if !message(&event.kind) || event.from == Address::Committee {
+            return;
+        }
+        if self
+            .is_committee_private(&event.committee)
+            .await
+            .unwrap_or(true)
+        {
             return;
         }
         let roster = self.roster_now();

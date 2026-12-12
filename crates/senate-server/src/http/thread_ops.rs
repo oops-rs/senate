@@ -11,6 +11,7 @@ use super::{ApiFailure, AppState, Person, asked_it};
 pub(super) async fn execute(
     state: &AppState,
     person: &Person,
+    caller: Option<&CommitteeId>,
     command: NewEvent,
 ) -> Result<AppendResponse, ApiFailure> {
     let actor = command
@@ -35,7 +36,9 @@ pub(super) async fn execute(
     let operation: ThreadOperation =
         serde_json::from_value(command.meta[ThreadOperation::META_KEY].clone())
             .map_err(|e| ApiFailure::bad_request(format!("invalid thread operation: {e}")))?;
-    state.require_read_committee(person, &command.committee)?;
+    state
+        .require_committee_access(person, &command.committee, caller)
+        .await?;
     state.act_as(person, actor).await?;
     let roster = state.hub.roster().await?;
     let human = actor.name() == &person.0
@@ -64,10 +67,20 @@ pub(super) async fn execute(
     let result = match operation {
         ThreadOperation::Forward { to, note, .. } => {
             if let Some(there) = to.committee() {
-                state.require_read_committee(person, there)?;
+                state
+                    .require_committee_access(person, there, caller)
+                    .await?;
+                state
+                    .check_cross_committee_privacy(&root.committee, there)
+                    .await?;
             }
             let (there, to) = resolve_forward(state, &root.committee, &to).await?;
-            state.require_read_committee(person, &there)?;
+            state
+                .require_committee_access(person, &there, caller)
+                .await?;
+            state
+                .check_cross_committee_privacy(&root.committee, &there)
+                .await?;
             forward(state, &root, command.id, from, (there, to), auth, note).await?
         }
         ThreadOperation::Authorize { refuse } => {

@@ -183,6 +183,10 @@ use crate::task::ThreadSummary;
 
 /// Response header naming the log's epoch (see the module docs).
 pub const EPOCH_HEADER: &str = "x-senate-epoch";
+/// Optional request header carrying the calling agent session's committee id,
+/// used by the server to isolate private committees from outside-committee
+/// agents owned by the same person.
+pub const CALLER_COMMITTEE_HEADER: &str = "x-senate-caller-committee";
 
 pub const SSE_EVENT: &str = "event";
 pub const SSE_PING: &str = "ping";
@@ -284,6 +288,10 @@ pub fn committee_archive_path(committee: &CommitteeId) -> String {
     format!("/v1/committees/{committee}/archive")
 }
 
+pub fn committee_visibility_path(committee: &CommitteeId) -> String {
+    format!("/v1/committees/{committee}/visibility")
+}
+
 pub fn secretaries_of_path(senator: &SenatorName) -> String {
     format!("{SECRETARIES_PATH}/{senator}")
 }
@@ -367,6 +375,34 @@ pub struct CommitteeArchiveInfo {
     pub committee: CommitteeId,
     pub archived: bool,
     /// The event that changed it; `None` when it already was so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<Seq>,
+}
+
+/// `PUT /v1/committees/{committee}/visibility`: set a committee's public vs
+/// private visibility and allowlisted members.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCommitteeVisibility {
+    pub private: bool,
+    /// Full allowlist while `private` is `true` (the owner is always kept).
+    /// When `None` and already private, preserves the existing allowlist; when
+    /// newly made private with `None`, defaults to `[caller]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<Name>>,
+    /// Reuse the id when retrying the operation.
+    pub id: crate::EventId,
+}
+
+/// A committee's visibility state (public vs private, owner, and allowlist).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitteeVisibilityInfo {
+    pub committee: CommitteeId,
+    pub private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Name>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Name>,
+    /// The event that set this state; `None` when default public or unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<Seq>,
 }
@@ -764,6 +800,10 @@ pub struct Me {
     /// An older server says none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub archived: Vec<CommitteeId>,
+    /// Private committees visible to this caller, with their owner and
+    /// allowlisted members. An older server says none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private: Vec<CommitteeVisibilityInfo>,
     /// The log's epoch; see the module docs.
     #[serde(default)]
     pub epoch: String,
@@ -1012,6 +1052,7 @@ mod tests {
             agents: vec![path("claude"), path("codex")],
             committees: vec![c()],
             archived: Vec::new(),
+            private: Vec::new(),
             epoch: "e1".into(),
             triaged: false,
             version: Some("0.4.0".into()),

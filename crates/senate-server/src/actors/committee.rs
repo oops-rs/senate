@@ -37,13 +37,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, MessagingErr, RpcReplyPort, SupervisionEvent};
-use senate_core::api::{CommitteeArchiveInfo, CommitteeSeatInfo, Heartbeat};
+use senate_core::api::{
+    CommitteeArchiveInfo, CommitteeSeatInfo, CommitteeVisibilityInfo, Heartbeat,
+};
 use senate_core::hub::SCAN_PAGE;
 use senate_core::{
     Address, AgentPresence, Appended, ArchiveFold, ChairPayload, CommitteeArchive, CommitteeId,
-    CommitteeSeatAction, CommitteeSeatChange, CommitteeSeats, Event, EventId, HubError, Kind,
-    Locale, Name, NewEvent, People, PresenceBoard, PresencePayload, SenatorName, Seq,
-    presence_event, reassign_event,
+    CommitteeSeatAction, CommitteeSeatChange, CommitteeSeats, CommitteeVisibility, Event, EventId,
+    HubError, Kind, Locale, Name, NewEvent, People, PresenceBoard, PresencePayload, SenatorName,
+    Seq, VisibilityFold, presence_event, reassign_event,
 };
 use senate_log::{LogError, LogStore};
 use tokio::sync::{broadcast, mpsc};
@@ -75,6 +77,7 @@ pub(crate) enum CommitteeMsg {
     /// follows from it. Replies once every later commit reaches `sender`.
     Watch {
         conn: ConnId,
+        person: Option<Name>,
         sender: mpsc::Sender<Arc<Event>>,
         reply: RpcReplyPort<()>,
     },
@@ -97,6 +100,16 @@ pub(crate) enum CommitteeMsg {
         id: EventId,
         locale: Locale,
         reply: RpcReplyPort<Result<CommitteeArchiveInfo, LogError>>,
+    },
+    /// Current visibility (public vs private, owner, members).
+    Visibility(RpcReplyPort<CommitteeVisibilityInfo>),
+    /// Change visibility (public vs private, owner, members); evicts
+    /// unauthorized streams before writing the event.
+    SetVisibility {
+        change: CommitteeVisibility,
+        id: EventId,
+        locale: Locale,
+        reply: RpcReplyPort<Result<CommitteeVisibilityInfo, LogError>>,
     },
     SetSeat {
         change: CommitteeSeatChange,
@@ -136,13 +149,15 @@ pub(crate) struct CommitteeState {
     /// Highest seq fanned out, or the store's head when this writer started.
     fanned: Seq,
     proxies: HashMap<SenatorName, ActorRef<ProxyMsg>>,
-    /// Streams of people who are only reading.
-    watchers: Vec<(ConnId, mpsc::Sender<Arc<Event>>)>,
+    /// Streams of people who are only reading (carrying who opened each).
+    watchers: Vec<(ConnId, Option<Name>, mpsc::Sender<Arc<Event>>)>,
     leases: Leases,
     seats: CommitteeSeats,
     chair: ChairView,
     /// Whether the committee is archived ([`CommitteeArchive`]).
     archive: ArchiveFold,
+    /// Whether the committee is private and who may access it ([`CommitteeVisibility`]).
+    visibility: VisibilityFold,
     ticker: Option<JoinHandle<()>>,
     /// Whether the log already shows an agent's seat (a `presence`, or an
     /// event written as an agent). The first agent's seat makes it the
@@ -207,7 +222,7 @@ impl CommitteeState {
         // A watcher that is full or gone is dropped; a full one replays from
         // its `Last-Event-ID` like a slow agent stream.
         self.watchers
-            .retain(|(_, sender)| sender.try_send(shared.clone()).is_ok());
+            .retain(|(_, _, sender)| sender.try_send(shared.clone()).is_ok());
         // `send` only fails when nobody subscribed, which is not an error.
         if self.args.events.send(event.clone()).is_err() {
             tracing::trace!(committee = %self.args.committee, "no hub subscribers");
@@ -228,6 +243,7 @@ impl CommitteeState {
             self.observe_seat(&appended.event);
             self.chair.observe(&appended.event);
             self.archive.observe(&appended.event);
+            self.visibility.observe(&appended.event);
             if !appended.duplicate && seq != self.fanned.next() {
                 tracing::warn!(
                     committee = %self.args.committee,
@@ -308,6 +324,73 @@ impl CommitteeState {
             archived,
             seq: Some(appended.event.seq),
         })
+    }
+
+    async fn set_visibility(
+        &mut self,
+        mut change: CommitteeVisibility,
+        id: EventId,
+        locale: Locale,
+    ) -> Result<CommitteeVisibilityInfo, LogError> {
+        let committee = self.args.committee.clone();
+        let mut normalized: BTreeSet<Name> = change.members.iter().cloned().collect();
+        if change.private {
+            if let Some(owner) = &change.owner {
+                normalized.insert(owner.clone());
+            }
+        } else {
+            normalized.clear();
+        }
+        change.members = normalized.iter().cloned().collect();
+
+        let current = self.visibility.info(committee.clone());
+        if current.private == change.private
+            && current.owner == change.owner
+            && current.members == change.members
+            && self.visibility.changed_at().is_some()
+        {
+            return Ok(CommitteeVisibilityInfo {
+                seq: None,
+                ..current
+            });
+        }
+
+        // Before committing the visibility event, sever any live watcher or
+        // agent stream that is no longer authorized so evicted clients do not
+        // receive the visibility event or anything that follows.
+        if change.private {
+            let allowed = |person: &Name| {
+                normalized.contains(person) || change.owner.as_ref() == Some(person)
+            };
+            self.watchers
+                .retain(|(_, person, _)| person.as_ref().is_some_and(allowed));
+            let roster = self.args.seats.snapshot();
+            let evicted: Vec<SenatorName> = self
+                .proxies
+                .keys()
+                .filter(|agent| !roster.owner_of(agent).is_some_and(allowed))
+                .cloned()
+                .collect();
+            for agent in evicted {
+                if let Some(proxy) = self.proxies.remove(&agent) {
+                    let _ = proxy.cast(ProxyMsg::Disconnect);
+                }
+            }
+        }
+
+        let by = &change.by;
+        let body = match (change.private, locale) {
+            (true, Locale::Zh) => format!("{by} 将委员会 `{committee}` 设为私密。"),
+            (true, Locale::En) => format!("{by} made committee `{committee}` private."),
+            (false, Locale::Zh) => format!("{by} 将委员会 `{committee}` 恢复为公开。"),
+            (false, Locale::En) => format!("{by} made committee `{committee}` public."),
+        };
+        let appended = self
+            .commit(change.event(committee.clone(), id, body))
+            .await?;
+        let mut info = self.visibility.info(committee);
+        info.seq = Some(appended.event.seq);
+        Ok(info)
     }
 
     async fn set_chair(
@@ -565,11 +648,21 @@ async fn restore_views(
     store: &dyn LogStore,
     committee: &CommitteeId,
     people: &People,
-) -> Result<(PresenceBoard, BTreeSet<SenatorName>, ChairView, ArchiveFold), LogError> {
+) -> Result<
+    (
+        PresenceBoard,
+        BTreeSet<SenatorName>,
+        ChairView,
+        ArchiveFold,
+        VisibilityFold,
+    ),
+    LogError,
+> {
     let mut board = PresenceBoard::new();
     let mut authors = BTreeSet::new();
     let mut chair = ChairView::new(people.clone());
     let mut archive = ArchiveFold::default();
+    let mut visibility = VisibilityFold::default();
     let mut after = Seq::ZERO;
     loop {
         let page = store.read(committee, after, SCAN_PAGE).await?;
@@ -584,9 +677,10 @@ async fn restore_views(
             }
             chair.observe(event);
             archive.observe(event);
+            visibility.observe(event);
         }
     }
-    Ok((board, authors, chair, archive))
+    Ok((board, authors, chair, archive, visibility))
 }
 
 impl Actor for CommitteeActor {
@@ -602,7 +696,7 @@ impl Actor for CommitteeActor {
         let head = args.store.head(&args.committee).await?;
         let mut leases = Leases::new(args.leases);
         let people = args.seats.snapshot().people();
-        let (board, authors, chair, archive) =
+        let (board, authors, chair, archive, visibility) =
             restore_views(args.store.as_ref(), &args.committee, &people).await?;
         let seats = board.seats().clone();
         let active = board.agents();
@@ -655,6 +749,7 @@ impl Actor for CommitteeActor {
             seats,
             chair,
             archive,
+            visibility,
             ticker: None,
             seat_logged,
         })
@@ -787,10 +882,11 @@ impl Actor for CommitteeActor {
             }
             CommitteeMsg::Watch {
                 conn,
+                person,
                 sender,
                 reply,
             } => {
-                state.watchers.push((conn, sender));
+                state.watchers.push((conn, person, sender));
                 reply_or_log(reply, ());
             }
             CommitteeMsg::PresenceTick => state.check_leases().await,
@@ -825,6 +921,19 @@ impl Actor for CommitteeActor {
                 reply,
             } => {
                 let result = state.set_archive(change, id, locale).await;
+                reply_or_log(reply, result);
+            }
+            CommitteeMsg::Visibility(reply) => {
+                let info = state.visibility.info(state.args.committee.clone());
+                reply_or_log(reply, info);
+            }
+            CommitteeMsg::SetVisibility {
+                change,
+                id,
+                locale,
+                reply,
+            } => {
+                let result = state.set_visibility(change, id, locale).await;
                 reply_or_log(reply, result);
             }
             CommitteeMsg::SetSeat {

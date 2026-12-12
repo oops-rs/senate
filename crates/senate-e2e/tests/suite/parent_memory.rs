@@ -362,6 +362,7 @@ async fn a_local_agent_reads_the_parents_brief_and_memory_read_only_with_stable_
     desk.session_start("s-other", &other).await.unwrap();
     desk.ipc::<serde_json::Value>(Request::OpenCommittee {
         committee: local.clone(),
+        private: false,
     })
     .await;
     desk.ipc::<serde_json::Value>(Request::Join {

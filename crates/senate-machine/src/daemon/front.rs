@@ -1311,6 +1311,8 @@ macro_rules! request_selector {
             | Request::OpenCommittee { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })
             | Request::ArchiveCommittee { .. }
+            | Request::CommitteeVisibility { .. }
+            | Request::SetCommitteeVisibility { .. }
             | Request::ArchivedCommittees
             | Request::FindSession { .. }
             | Request::DefaultSecretary

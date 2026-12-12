@@ -135,7 +135,7 @@ impl Shared {
             (None, None) => self.agents_on(&committee),
         };
         let page = self
-            .api
+            .api_for(selector)
             .threads(&committee, None)
             .await
             .map_err(server_error)?;
@@ -478,7 +478,7 @@ impl Shared {
             ),
             all,
         };
-        let results = match self.api.memory(&committee, &ask).await {
+        let results = match self.api_for(selector).memory(&committee, &ask).await {
             Ok(results) => results,
             Err(e) => return Err(self.page_error(e).await),
         };
@@ -571,7 +571,11 @@ impl Shared {
         let limit = limit
             .unwrap_or(api::DEFAULT_SEARCH)
             .clamp(1, api::MAX_SEARCH);
-        let page = match self.api.search(&committee, &query, Some(limit)).await {
+        let page = match self
+            .api_for(selector)
+            .search(&committee, &query, Some(limit))
+            .await
+        {
             Ok(page) => page,
             Err(e) => return Err(self.page_error(e).await),
         };
@@ -719,7 +723,10 @@ impl Shared {
         committee: Option<CommitteeId>,
     ) -> Result<Brief, IpcError> {
         let committee = self.target(selector, committee)?;
-        self.api.brief(&committee).await.map_err(server_error)
+        self.api_for(selector)
+            .brief(&committee)
+            .await
+            .map_err(server_error)
     }
 
     fn conference_actor(&self, selector: &SessionSelector) -> Result<Address, IpcError> {

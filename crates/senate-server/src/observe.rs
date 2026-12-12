@@ -100,17 +100,24 @@ impl SenateSource for Source {
             .installation_id()
             .map_err(|_| ProjectionError::NotReady)?;
         let (open, archived) = hub.committees_by_archive().await.map_err(not_ready)?;
-        let eligible: BTreeMap<CommitteeId, bool> = open
+        let mut eligible: BTreeMap<CommitteeId, bool> = BTreeMap::new();
+        for (id, is_archived) in open
             .into_iter()
             .map(|c| (c, false))
             .chain(archived.into_iter().map(|c| (c, true)))
-            .filter(|(id, _)| {
-                grant
-                    .committees
-                    .as_ref()
-                    .is_none_or(|allow| allow.contains(id))
-            })
-            .collect();
+        {
+            if !grant
+                .committees
+                .as_ref()
+                .is_none_or(|allow| allow.contains(&id))
+            {
+                continue;
+            }
+            if hub.is_committee_private(&id).await.map_err(not_ready)? {
+                continue;
+            }
+            eligible.insert(id, is_archived);
+        }
         if eligible.len() > 256 {
             return Err(ProjectionError::TooLarge);
         }
@@ -313,10 +320,15 @@ impl SenateSource for Source {
         after: Seq,
         limit: usize,
     ) -> Result<Vec<senate_core::Event>, ProjectionError> {
-        self.hub()?
-            .read(committee, after, limit)
+        let hub = self.hub()?;
+        if hub
+            .is_committee_private(committee)
             .await
-            .map_err(not_ready)
+            .map_err(not_ready)?
+        {
+            return Ok(Vec::new());
+        }
+        hub.read(committee, after, limit).await.map_err(not_ready)
     }
 
     async fn hint(
@@ -325,6 +337,14 @@ impl SenateSource for Source {
         event: &senate_core::Event,
         state: &public::Snapshot,
     ) -> Result<Option<Hint>, ProjectionError> {
+        if self
+            .hub()?
+            .is_committee_private(&event.committee)
+            .await
+            .map_err(not_ready)?
+        {
+            return Ok(None);
+        }
         let committee = event.committee.as_str();
         if let Some(change) = senate_core::CommitteeSeatChange::of(event) {
             let id = change.senator.to_string();
@@ -399,7 +419,11 @@ impl SenateSource for Source {
         }))
     }
     async fn preview(&self, committee: &CommitteeId, seq: Seq) -> Option<Preview> {
-        let event = self.hub().ok()?.get(committee, seq).await.ok().flatten()?;
+        let hub = self.hub().ok()?;
+        if hub.is_committee_private(committee).await.unwrap_or(true) {
+            return None;
+        }
+        let event = hub.get(committee, seq).await.ok().flatten()?;
         eligible(&event)?;
         if let Some(root) = event.thread {
             let root = self.hub().ok()?.get(committee, root).await.ok().flatten()?;

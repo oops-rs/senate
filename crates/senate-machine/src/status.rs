@@ -549,8 +549,13 @@ pub fn render_committees(
             } else {
                 row.chair_display_name.clone()
             };
+            let label = if row.private {
+                format!("{} ({})", row.committee, locale.pick("私密", "private"))
+            } else {
+                row.committee.to_string()
+            };
             vec![
-                row.committee.to_string(),
+                label,
                 chair.unwrap_or_else(|| "—".to_owned()),
                 if row.chair.is_none() {
                     "—"

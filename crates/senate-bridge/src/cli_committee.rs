@@ -17,6 +17,8 @@ pub(super) enum CommitteeCmd {
     List {
         #[arg(long, help = cli_help::locale().pick("列出已归档的委员会。", "List archived committees."))]
         archived: bool,
+        #[arg(long, help = cli_help::locale().pick("隐藏私密委员会（等同于 SENATE_HIDE_PRIVATE=1）。", "Hide private committees (same as SENATE_HIDE_PRIVATE=1)."))]
+        public: bool,
     },
     /// Remove this worktree's committee binding on the current branch.
     ///
@@ -97,6 +99,31 @@ pub(super) enum CommitteeCmd {
         #[arg(required = true, add = ArgValueCandidates::new(completion::archived))]
         committees: Vec<CommitteeId>,
     },
+    /// Make a committee private: hidden from other people, external channels,
+    /// and agents outside the committee.
+    Private {
+        /// The committee.
+        #[arg(add = ArgValueCandidates::new(completion::committees))]
+        committee: CommitteeId,
+    },
+    /// Restore a private committee to public (requires biometric / app confirmation).
+    Public {
+        /// The committee.
+        #[arg(add = ArgValueCandidates::new(completion::committees))]
+        committee: CommitteeId,
+    },
+    /// View or edit the allowlisted people on a private committee.
+    Members {
+        /// The committee.
+        #[arg(add = ArgValueCandidates::new(completion::committees))]
+        committee: CommitteeId,
+        /// Add one or more people (requires biometric / app confirmation).
+        #[arg(long)]
+        add: Vec<senate_core::Name>,
+        /// Remove one or more people (immediate).
+        #[arg(long)]
+        remove: Vec<senate_core::Name>,
+    },
 }
 
 #[derive(Args)]
@@ -145,10 +172,12 @@ pub(super) enum MemoryCmd {
 pub(super) async fn open_committee(
     paths: &Paths,
     committee: CommitteeId,
+    private: bool,
     locale: Locale,
 ) -> String {
     let request = Request::OpenCommittee {
         committee: committee.clone(),
+        private,
     };
     let opened = tokio::time::timeout(
         Duration::from_secs(10),
@@ -616,7 +645,122 @@ pub(super) fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Re
             }
             Ok(())
         }
-        CommitteeCmd::List { archived: true } => {
+        CommitteeCmd::Private { committee } => {
+            let info: senate_core::api::CommitteeVisibilityInfo =
+                runtime(false)?.block_on(daemon_call(
+                    &paths,
+                    &Request::SetCommitteeVisibility {
+                        committee: committee.clone(),
+                        action: ipc::CommitteeVisibilityOp::MakePrivate,
+                        id: None,
+                    },
+                ))?;
+            println!(
+                "{}",
+                locale.pick(
+                    format!("委员会 {} 已设为私密。", info.committee),
+                    format!("Committee {} is now private.", info.committee),
+                )
+            );
+            Ok(())
+        }
+        CommitteeCmd::Public { committee } => {
+            let info: senate_core::api::CommitteeVisibilityInfo =
+                runtime(false)?.block_on(daemon_call(
+                    &paths,
+                    &Request::SetCommitteeVisibility {
+                        committee: committee.clone(),
+                        action: ipc::CommitteeVisibilityOp::MakePublic,
+                        id: None,
+                    },
+                ))?;
+            println!(
+                "{}",
+                locale.pick(
+                    format!("委员会 {} 已恢复为公开。", info.committee),
+                    format!("Committee {} is now public.", info.committee),
+                )
+            );
+            Ok(())
+        }
+        CommitteeCmd::Members {
+            committee,
+            add,
+            remove,
+        } => {
+            let rt = runtime(false)?;
+            let mut info: senate_core::api::CommitteeVisibilityInfo =
+                if add.is_empty() && remove.is_empty() {
+                    rt.block_on(daemon_call(
+                        &paths,
+                        &Request::CommitteeVisibility {
+                            committee: committee.clone(),
+                        },
+                    ))?
+                } else {
+                    let mut latest = None;
+                    for member in add {
+                        latest = Some(rt.block_on(daemon_call(
+                            &paths,
+                            &Request::SetCommitteeVisibility {
+                                committee: committee.clone(),
+                                action: ipc::CommitteeVisibilityOp::AddMember { member },
+                                id: None,
+                            },
+                        ))?);
+                    }
+                    for member in remove {
+                        latest = Some(rt.block_on(daemon_call(
+                            &paths,
+                            &Request::SetCommitteeVisibility {
+                                committee: committee.clone(),
+                                action: ipc::CommitteeVisibilityOp::RemoveMember { member },
+                                id: None,
+                            },
+                        ))?);
+                    }
+                    match latest {
+                        Some(info) => info,
+                        None => rt.block_on(daemon_call(
+                            &paths,
+                            &Request::CommitteeVisibility {
+                                committee: committee.clone(),
+                            },
+                        ))?,
+                    }
+                };
+            if !info.private {
+                println!(
+                    "{}",
+                    locale.pick(
+                        format!("{} 是公开委员会。", info.committee),
+                        format!("{} is a public committee.", info.committee),
+                    )
+                );
+            } else {
+                info.members.sort();
+                let list = info
+                    .members
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let owner = info
+                    .owner
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "—".to_string());
+                println!(
+                    "{}",
+                    locale.pick(
+                        format!("{}（私密，所有者：{owner}）：{list}", info.committee),
+                        format!("{} (private, owner: {owner}): {list}", info.committee),
+                    )
+                );
+            }
+            Ok(())
+        }
+        CommitteeCmd::List { archived: true, .. } => {
             let list: Vec<CommitteeId> =
                 runtime(false)?.block_on(daemon_call(&paths, &Request::ArchivedCommittees))?;
             if list.is_empty() {
@@ -630,9 +774,19 @@ pub(super) fn run_committee(command: CommitteeCmd, output: Output) -> anyhow::Re
             }
             Ok(())
         }
-        CommitteeCmd::List { archived: false } => {
-            let roster: Vec<ipc::RosterCommittee> =
+        CommitteeCmd::List {
+            archived: false,
+            public,
+        } => {
+            let mut roster: Vec<ipc::RosterCommittee> =
                 runtime(false)?.block_on(daemon_call(&paths, &Request::Roster))?;
+            let hide_private = public
+                || std::env::var("SENATE_HIDE_PRIVATE")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if hide_private {
+                roster.retain(|c| !c.private);
+            }
             println!("{}", status::render_committees(&roster, locale, verbose));
             Ok(())
         }
@@ -643,6 +797,7 @@ pub(super) fn run_join(
     committee: Option<CommitteeId>,
     alias: Option<String>,
     duty: Option<String>,
+    private: bool,
     output: Output,
 ) -> anyhow::Result<()> {
     let (paths, settings) = settings_here();
@@ -716,7 +871,12 @@ pub(super) fn run_join(
             if let Some(committee) = &committee {
                 println!(
                     "{}",
-                    rt.block_on(open_committee(&paths, committee.clone(), settings.locale))
+                    rt.block_on(open_committee(
+                        &paths,
+                        committee.clone(),
+                        private,
+                        settings.locale,
+                    ))
                 );
             }
             committee

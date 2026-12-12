@@ -1447,12 +1447,14 @@ impl ServerHub {
         &self,
         committee: &CommitteeId,
         agent: Option<&SenatorName>,
+        person: Option<&Name>,
     ) -> Result<LiveStream, HubError> {
         let (sender, events) = mpsc::channel(STREAM_BUFFER);
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let Some(agent) = agent else {
             self.ask_writer(committee, |reply| CommitteeMsg::Watch {
                 conn,
+                person: person.cloned(),
                 sender: sender.clone(),
                 reply,
             })
@@ -1609,6 +1611,78 @@ impl ServerHub {
         })
         .await?
         .map_err(log_error)
+    }
+
+    /// Whether `committee` has at least one stored event in the log.
+    pub async fn committee_exists(&self, committee: &CommitteeId) -> Result<bool, HubError> {
+        Ok(self.store.head(committee).await.map_err(log_error)? > Seq::ZERO)
+    }
+
+    /// Current visibility of `committee`. Returns default public without
+    /// spawning an actor if the committee has no log yet.
+    pub async fn committee_visibility(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<senate_core::api::CommitteeVisibilityInfo, HubError> {
+        if !self.committee_exists(committee).await? {
+            return Ok(senate_core::api::CommitteeVisibilityInfo {
+                committee: committee.clone(),
+                private: false,
+                owner: None,
+                members: Vec::new(),
+                seq: None,
+            });
+        }
+        self.ask_writer(committee, CommitteeMsg::Visibility).await
+    }
+
+    pub async fn is_committee_private(&self, committee: &CommitteeId) -> Result<bool, HubError> {
+        Ok(self.committee_visibility(committee).await?.private)
+    }
+
+    /// Update visibility for `committee` (creating the committee's first event
+    /// atomically when making a brand-new committee private).
+    pub(crate) async fn set_committee_visibility(
+        &self,
+        committee: &CommitteeId,
+        change: senate_core::CommitteeVisibility,
+        id: EventId,
+    ) -> Result<senate_core::api::CommitteeVisibilityInfo, HubError> {
+        self.ask_writer(committee, |reply| CommitteeMsg::SetVisibility {
+            change: change.clone(),
+            id: id.clone(),
+            locale: self.locale,
+            reply,
+        })
+        .await?
+        .map_err(log_error)
+    }
+
+    /// Check whether `person` (optionally acting from an agent session seated
+    /// on `caller_committee`) may discover and read `committee`.
+    pub async fn can_access_committee(
+        &self,
+        person: &Name,
+        committee: &CommitteeId,
+        caller_committee: Option<&CommitteeId>,
+    ) -> Result<bool, HubError> {
+        if !self.roster_now().can_read_committee(person, committee) {
+            return Ok(false);
+        }
+        let vis = self.committee_visibility(committee).await?;
+        if !vis.private {
+            return Ok(true);
+        }
+        let person_allowed = vis.members.contains(person) || vis.owner.as_ref() == Some(person);
+        if !person_allowed {
+            return Ok(false);
+        }
+        if let Some(caller) = caller_committee
+            && caller != committee
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub(crate) async fn set_committee_seat(
