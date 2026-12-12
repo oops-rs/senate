@@ -172,7 +172,7 @@ final class CoreStore {
                 secretarySeat = seat
                 Task { await refreshSecretary() }
             }
-            notifier?.setBadge(Int(s.inboxFeed.counts.actionableBadge))
+            notifier?.setBadge(Int(s.inboxFeed.counts.needsMe))
         case let .approval(a): notifier?.approval(a)
         case let .person(note): notifier?.person(note)
         case let .prompt(session): notifier?.prompt(session)

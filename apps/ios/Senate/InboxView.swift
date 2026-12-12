@@ -1,80 +1,98 @@
 import SenateCore
 import SwiftUI
 
-/// Pure projection of `senate-app-core`'s canonical `InboxFeed` for iOS.
+/// The iOS Inbox, grouped for a phone: the unified `InboxFeed` the Mac
+/// renders (`senate-app-core`'s `inbox.rs`), narrowed by the core's own
+/// filter, then split into what holds an agent at a permission (gates) and
+/// the committee threads by how they stand.
 struct InboxSections {
-    struct DocketItem: Identifiable {
-        let senateTitle: String
-        let entry: DocketEntry
-        var id: String { "\(entry.committee):\(entry.seq)" }
+    let gates: [SessionGate]
+    let needsAction: [UnifiedThread]
+    let inProgress: [UnifiedThread]
+    let done: [UnifiedThread]
+    let counts: InboxCounts
+
+    var isEmpty: Bool {
+        gates.isEmpty && needsAction.isEmpty && inProgress.isEmpty && done.isEmpty
     }
 
-    let approvals: [ApprovalRequest]
-    let prompts: [HostedSession]
-    let deskThreads: [InboxThread]
-    let docketItems: [DocketItem]
-    let waitingThreads: [InboxThread]
-    let commissions: [CommissionThread]
+    /// Every thread, in the core's order (authorization first, then what
+    /// needs the person, then what they sent).
+    var threads: [UnifiedThread] { needsAction + inProgress + done }
 
-    let allCount: Int
-    let approvalsCount: Int
-    let threadsCount: Int
-    let commissionsCount: Int
-
-    var isApprovalsEmpty: Bool {
-        approvals.isEmpty && prompts.isEmpty && deskThreads.isEmpty && docketItems.isEmpty
-    }
-
-    var isAllEmpty: Bool {
-        isApprovalsEmpty && waitingThreads.isEmpty && commissions.isEmpty
-    }
-
-    static func build(state: AppState, filter: Router.InboxFilter) -> InboxSections {
-        let feed = state.inboxFeed
-        let coreFilter: InboxFilter = switch filter {
-        case .all: .all
-        case .approvals: .approvals
-        case .threads: .threads
-        case .commissions: .commissions
-        }
-        let items = filterInboxItems(feed: feed, filter: coreFilter)
-
-        var approvals: [ApprovalRequest] = []
-        var prompts: [HostedSession] = []
-        var deskThreads: [InboxThread] = []
-        var docketItems: [DocketItem] = []
-        var waitingThreads: [InboxThread] = []
-        var commissions: [CommissionThread] = []
-
-        for item in items {
+    static func build(feed: InboxFeed, filter: Router.InboxFilter) -> InboxSections {
+        var gates: [SessionGate] = []
+        var needsAction: [UnifiedThread] = []
+        var inProgress: [UnifiedThread] = []
+        var done: [UnifiedThread] = []
+        for item in filterInboxItems(feed: feed, filter: filter.core) {
             switch item.payload {
-            case let .prompt(session): prompts.append(session)
-            case let .approval(approval): approvals.append(approval)
-            case let .deskThread(thread): deskThreads.append(thread)
-            case let .docket(senateTitle, entry):
-                docketItems.append(DocketItem(senateTitle: senateTitle, entry: entry))
-            case let .waitingThread(thread): waitingThreads.append(thread)
-            case let .commission(commission): commissions.append(commission)
+            case let .gate(gate):
+                gates.append(gate)
+            case let .thread(thread):
+                switch thread.state {
+                case .needsAction: needsAction.append(thread)
+                case .inProgress: inProgress.append(thread)
+                case .done: done.append(thread)
+                }
             }
         }
-
-        return InboxSections(
-            approvals: approvals,
-            prompts: prompts,
-            deskThreads: deskThreads,
-            docketItems: docketItems,
-            waitingThreads: waitingThreads,
-            commissions: commissions,
-            allCount: Int(feed.counts.all),
-            approvalsCount: Int(feed.counts.approvals),
-            threadsCount: Int(feed.counts.threads),
-            commissionsCount: Int(feed.counts.commissions)
-        )
+        return InboxSections(gates: gates, needsAction: needsAction, inProgress: inProgress, done: done,
+                             counts: feed.counts)
     }
 }
 
-/// Merged Inbox: Approvals & Prompts (including Speaker Desk/Docket),
-/// Waiting Threads, and My Commissions with in-page filter pills and deduplication.
+extension Router.InboxFilter {
+    /// The core's filter (`inbox.rs`'s `InboxFilter`).
+    var core: InboxFilter {
+        switch self {
+        case .all: .all
+        case .needsMe: .needsMe
+        case .sent: .sent
+        case .gates: .gates
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .all: String(localized: "All")
+        case .needsMe: String(localized: "Needs Me")
+        case .sent: String(localized: "Sent")
+        case .gates: String(localized: "Gates")
+        }
+    }
+
+    func count(_ counts: InboxCounts) -> Int {
+        switch self {
+        case .all: Int(counts.all)
+        case .needsMe: Int(counts.needsMe)
+        case .sent: Int(counts.sent)
+        case .gates: Int(counts.gates)
+        }
+    }
+
+    var emptyTitle: String {
+        switch self {
+        case .all: String(localized: "Nothing waits for you.")
+        case .needsMe: String(localized: "Nothing needs you.")
+        case .sent: String(localized: "No commissioned work.")
+        case .gates: String(localized: "No approval waits.")
+        }
+    }
+
+    var emptySymbol: String {
+        switch self {
+        case .all: "tray"
+        case .needsMe: "person.crop.circle.badge.checkmark"
+        case .sent: "paperplane"
+        case .gates: "checkmark.shield"
+        }
+    }
+}
+
+/// Merged Inbox: permission gates (Face ID for Speaker acts), then the
+/// committee threads that need the person, are in progress, or are done;
+/// filter pills on top, swipe and context actions on each thread.
 struct InboxView: View {
     @Environment(CoreStore.self) private var store
     @Environment(Router.self) private var router
@@ -84,65 +102,29 @@ struct InboxView: View {
         @Bindable var router = router
         Group {
             if let state = store.state, state.online {
-                let sections = InboxSections.build(state: state, filter: router.inboxFilter)
+                let sections = InboxSections.build(feed: state.inboxFeed, filter: router.inboxFilter)
                 List {
                     Section {
-                        InboxFilterBar(
-                            selection: $router.inboxFilter,
-                            sections: sections
-                        )
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    }
-
-                    if !sections.isApprovalsEmpty {
-                        Section(String(localized: "Approvals & Prompts")) {
-                            ForEach(sections.prompts, id: \.sessionId) { PromptRow(session: $0) }
-                            ForEach(sections.approvals, id: \.id) { ApprovalRow(approval: $0) }
-                            ForEach(sections.deskThreads, id: \.inboxKey) { thread in
-                                NavigationLink(value: Router.ThreadRef(committee: thread.committee, root: thread.root)) {
-                                    InboxRow(thread: thread)
-                                }
-                                .inboxThreadActions(thread: thread, store: store)
-                            }
-                            ForEach(sections.docketItems) { item in
-                                NavigationLink(value: Router.DeskRef(committee: item.entry.committee, seq: item.entry.seq)) {
-                                    DocketRow(item: item.entry, senateTitle: item.senateTitle)
-                                }
-                            }
-                        }
-                    }
-
-                    if !sections.waitingThreads.isEmpty {
-                        Section(String(localized: "Waiting Threads")) {
-                            ForEach(sections.waitingThreads, id: \.inboxKey) { thread in
-                                NavigationLink(value: Router.ThreadRef(committee: thread.committee, root: thread.root)) {
-                                    InboxRow(thread: thread)
-                                }
-                                .inboxThreadActions(thread: thread, store: store)
-                            }
-                        }
-                    }
-
-                    if !sections.commissions.isEmpty {
-                        Section(String(localized: "My Commissions")) {
-                            ForEach(sections.commissions, id: \.commissionKey) { commission in
-                                NavigationLink(value: Router.ThreadRef(committee: commission.committee, root: commission.root)) {
-                                    CommissionRow(commission: commission)
-                                }
-                                .commissionActions(commission: commission, store: store)
-                            }
-                        }
-                    }
-
-                    if sections.isAllEmpty {
-                        Section {
-                            ContentUnavailableView(
-                                emptyTitle(for: router.inboxFilter),
-                                systemImage: emptySymbol(for: router.inboxFilter)
-                            )
+                        InboxFilterBar(selection: $router.inboxFilter, counts: sections.counts)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                             .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+
+                    if !sections.gates.isEmpty {
+                        Section(String(localized: "Approvals & Prompts")) {
+                            ForEach(sections.gates, id: \.gateKey) { GateRow(gate: $0) }
+                        }
+                    }
+                    threadSection(String(localized: "Needs You"), sections.needsAction)
+                    threadSection(String(localized: "In Progress"), sections.inProgress)
+                    threadSection(String(localized: "Done"), sections.done)
+
+                    if sections.isEmpty {
+                        Section {
+                            ContentUnavailableView(router.inboxFilter.emptyTitle,
+                                                   systemImage: router.inboxFilter.emptySymbol)
+                                .listRowBackground(Color.clear)
                         }
                     }
                 }
@@ -159,48 +141,50 @@ struct InboxView: View {
         }
     }
 
-    private func emptyTitle(for filter: Router.InboxFilter) -> String {
-        switch filter {
-        case .all: String(localized: "Nothing waits for you.")
-        case .approvals: String(localized: "No approval waits.")
-        case .threads: String(localized: "No threads waiting.")
-        case .commissions: String(localized: "No commissioned work.")
+    @ViewBuilder
+    private func link(_ thread: UnifiedThread) -> some View {
+        switch thread.destination {
+        case let .desk(ref): NavigationLink(value: ref) { InboxThreadRow(thread: thread) }
+        case let .thread(ref): NavigationLink(value: ref) { InboxThreadRow(thread: thread) }
         }
     }
 
-    private func emptySymbol(for filter: Router.InboxFilter) -> String {
-        switch filter {
-        case .all: "tray"
-        case .approvals: "checkmark.shield"
-        case .threads: "bubble.left.and.bubble.right"
-        case .commissions: "briefcase"
+    @ViewBuilder
+    private func threadSection(_ title: String, _ threads: [UnifiedThread]) -> some View {
+        if !threads.isEmpty {
+            Section(title) {
+                ForEach(threads, id: \.id) { thread in
+                    link(thread)
+                        .inboxThreadActions(thread: thread, store: store)
+                }
+            }
         }
     }
 }
 
 private struct InboxFilterBar: View {
     @Binding var selection: Router.InboxFilter
-    let sections: InboxSections
+    let counts: InboxCounts
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                pill(.all, title: String(localized: "All"), count: sections.allCount > 0 ? sections.allCount : nil)
-                pill(.approvals, title: String(localized: "Approvals"), count: sections.approvalsCount)
-                pill(.threads, title: String(localized: "Threads"), count: sections.threadsCount)
-                pill(.commissions, title: String(localized: "Commissions"), count: sections.commissionsCount)
+                ForEach(Router.InboxFilter.allCases) { filter in
+                    pill(filter)
+                }
             }
         }
     }
 
-    private func pill(_ filter: Router.InboxFilter, title: String, count: Int?) -> some View {
+    private func pill(_ filter: Router.InboxFilter) -> some View {
         let active = selection == filter
+        let count = filter.count(counts)
         return Button {
             selection = filter
         } label: {
             HStack(spacing: 5) {
-                Text(title)
-                if let count, count > 0 {
+                Text(filter.title)
+                if count > 0 {
                     Text("\(count)")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 5)
@@ -212,210 +196,180 @@ private struct InboxFilterBar: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(active ? Color.accentColor : Color.secondary.opacity(0.14), in: .capsule)
-            .foregroundStyle(active ? .white : .primary)
+            .foregroundStyle(active ? Color.white : .primary)
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
-private extension InboxThread {
-    var inboxKey: String { "\(committee):\(root)" }
+extension SessionGate {
+    /// Stable within the feed: one gate per prompt or approval.
+    var gateKey: String {
+        switch kind {
+        case let .prompt(hosted): "prompt:\(hosted.sessionId)"
+        case let .toolApproval(approval): "approval:\(approval.id)"
+        }
+    }
 }
 
-private extension CommissionThread {
-    var commissionKey: String { "\(committee):\(root)" }
+extension UnifiedThread {
+    /// Where the row opens: an item on the Speaker's desk opens the desk,
+    /// as on the Mac; any other thread, the thread.
+    var destination: InboxDestination {
+        if let entry = docket { return .desk(Router.DeskRef(committee: entry.committee, seq: entry.seq)) }
+        return .thread(Router.ThreadRef(committee: committee, root: rootSeq ?? 0))
+    }
+
+    /// `committee:root`, as a busy key.
+    var busyKey: String { "\(committee):\(rootSeq ?? 0)" }
+}
+
+/// A row's navigation value: a desk item or a thread.
+enum InboxDestination: Hashable {
+    case desk(Router.DeskRef)
+    case thread(Router.ThreadRef)
 }
 
 private extension View {
-    func inboxThreadActions(thread: InboxThread, store: CoreStore) -> some View {
-        let key = "\(thread.committee):\(thread.root)"
+    /// Swipe and context actions on a thread with a root: Accept (when it
+    /// waits on that), Take, Mark Done, Close. Desk decisions stay behind
+    /// Face ID on the desk page.
+    func inboxThreadActions(thread: UnifiedThread, store: CoreStore) -> some View {
+        let root = thread.rootSeq
+        let key = thread.busyKey
+        let committee = thread.committee
+        func run(_ what: String, _ op: @escaping (any AppCoreProtocol, UInt64) async throws -> Void) {
+            guard let root else { return }
+            Task { await store.control("\(what):\(key)") { try await op($0, root) } }
+        }
+        let disabled = !store.canControl || store.busy.contains(where: { $0.hasSuffix(key) })
         return self
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button(String(localized: "Close"), systemImage: "archivebox", role: .destructive) {
-                    Task {
-                        await store.control("close:\(key)") {
-                            try await $0.close(committee: thread.committee, thread: thread.root)
+                if root != nil {
+                    Button(String(localized: "Close"), systemImage: "archivebox", role: .destructive) {
+                        run("close") { try await $0.close(committee: committee, thread: $1) }
+                    }
+                    .disabled(disabled)
+                    if thread.awaitingAcceptance {
+                        Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
+                            run("accept") { try await $0.accept(committee: committee, thread: $1) }
                         }
+                        .tint(.green)
+                        .disabled(disabled)
+                    } else if thread.canTake {
+                        Button(String(localized: "Take"), systemImage: "hand.raised") {
+                            run("take") { try await $0.take(committee: committee, thread: $1) }
+                        }
+                        .tint(.blue)
+                        .disabled(disabled)
                     }
                 }
-                .disabled(!store.canControl)
-
-                if thread.awaitingAcceptance {
-                    Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
-                        Task {
-                            await store.control("accept:\(key)") {
-                                try await $0.accept(committee: thread.committee, thread: thread.root)
-                            }
-                        }
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                if root != nil, thread.unread, let seen = thread.updated {
+                    Button(String(localized: "Done"), systemImage: "checkmark.circle") {
+                        run("read") { try await $0.markRead(committee: committee, thread: $1, seen: seen) }
                     }
-                    .tint(.green)
-                    .disabled(!store.canControl)
-                } else if thread.takeover == nil {
-                    Button(String(localized: "Take"), systemImage: "hand.raised") {
-                        Task {
-                            await store.control("take:\(key)") {
-                                try await $0.take(committee: thread.committee, thread: thread.root)
-                            }
-                        }
-                    }
-                    .tint(.blue)
-                    .disabled(!store.canControl)
+                    .tint(.indigo)
+                    .disabled(disabled)
                 }
             }
             .contextMenu {
-                if thread.awaitingAcceptance {
-                    Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
-                        Task {
-                            await store.control("accept:\(key)") {
-                                try await $0.accept(committee: thread.committee, thread: thread.root)
-                            }
+                if root != nil {
+                    if thread.awaitingAcceptance {
+                        Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
+                            run("accept") { try await $0.accept(committee: committee, thread: $1) }
                         }
+                        .disabled(disabled)
                     }
-                    .disabled(!store.canControl)
-                }
-                if thread.takeover == nil {
-                    Button(String(localized: "Take"), systemImage: "hand.raised") {
-                        Task {
-                            await store.control("take:\(key)") {
-                                try await $0.take(committee: thread.committee, thread: thread.root)
-                            }
+                    if thread.unread, let seen = thread.updated {
+                        Button(String(localized: "Done"), systemImage: "checkmark.circle") {
+                            run("read") { try await $0.markRead(committee: committee, thread: $1, seen: seen) }
                         }
+                        .disabled(disabled)
                     }
-                    .disabled(!store.canControl)
-                }
-                Button(String(localized: "Close"), systemImage: "archivebox", role: .destructive) {
-                    Task {
-                        await store.control("close:\(key)") {
-                            try await $0.close(committee: thread.committee, thread: thread.root)
+                    if thread.canTake {
+                        Button(String(localized: "Take"), systemImage: "hand.raised") {
+                            run("take") { try await $0.take(committee: committee, thread: $1) }
                         }
+                        .disabled(disabled)
                     }
-                }
-                .disabled(!store.canControl)
-            }
-    }
-
-    func commissionActions(commission: CommissionThread, store: CoreStore) -> some View {
-        let key = "\(commission.committee):\(commission.root)"
-        return self
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button(String(localized: "Close"), systemImage: "archivebox", role: .destructive) {
-                    Task {
-                        await store.control("close:\(key)") {
-                            try await $0.close(committee: commission.committee, thread: commission.root)
-                        }
+                    Button(String(localized: "Close"), systemImage: "archivebox", role: .destructive) {
+                        run("close") { try await $0.close(committee: committee, thread: $1) }
                     }
+                    .disabled(disabled)
                 }
-                .disabled(!store.canControl)
-
-                if commission.awaitingAcceptance {
-                    Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
-                        Task {
-                            await store.control("accept:\(key)") {
-                                try await $0.accept(committee: commission.committee, thread: commission.root)
-                            }
-                        }
-                    }
-                    .tint(.green)
-                    .disabled(!store.canControl)
-                }
-            }
-            .contextMenu {
-                if commission.awaitingAcceptance {
-                    Button(String(localized: "Accept"), systemImage: "checkmark.seal") {
-                        Task {
-                            await store.control("accept:\(key)") {
-                                try await $0.accept(committee: commission.committee, thread: commission.root)
-                            }
-                        }
-                    }
-                    .disabled(!store.canControl)
-                }
-                Button(String(localized: "Close"), systemImage: "archivebox", role: .destructive) {
-                    Task {
-                        await store.control("close:\(key)") {
-                            try await $0.close(committee: commission.committee, thread: commission.root)
-                        }
-                    }
-                }
-                .disabled(!store.canControl)
             }
     }
 }
 
-struct InboxRow: View {
-    let thread: InboxThread
+/// One committee thread: what it is, where and how it stands, what was
+/// last said; a dot when unread.
+struct InboxThreadRow: View {
+    let thread: UnifiedThread
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                if thread.unread {
-                    Circle().fill(.tint).frame(width: 8, height: 8).accessibilityLabel(String(localized: "Unread"))
-                }
-                Text(MentionText.plain(thread.title, committee: thread.committee))
-                    .font(.headline)
-                    .lineLimit(2)
-            }
-            HStack(spacing: 6) {
-                Text(thread.kindLabel)
-                Text("·")
-                Text(MentionText.plain(thread.from, committee: thread.committee)).lineLimit(1)
-                Spacer()
-                Text(thread.since, style: .relative)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            if let line = thread.newsLine ?? thread.reason {
-                Text(MentionText.plain(line, committee: thread.committee))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            HStack(spacing: 6) {
-                Text(thread.committee).font(.caption2.monospaced())
-                if thread.escalated { Tag(String(localized: "escalated"), tint: .orange) }
-                if thread.toDecide { Tag(String(localized: "to decide"), tint: .purple) }
-                if thread.awaitingAcceptance { Tag(String(localized: "to accept"), tint: .orange) }
-                Tag(thread.stateLabel, tint: .gray)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-}
-
-struct CommissionRow: View {
-    let commission: CommissionThread
-
-    private var bucketTint: Color {
-        switch commission.bucket {
-        case "blocked", "pending_acceptance": .orange
-        case "completed_unread": .blue
-        default: .gray
+    private var symbol: String {
+        switch thread.state {
+        case .needsAction: thread.needsAuthorization ? "hand.raised" : "exclamationmark.circle"
+        case .done: "checkmark.circle"
+        case .inProgress: "arrow.triangle.2.circlepath"
         }
     }
 
+    private var tint: Color {
+        switch thread.state {
+        case .needsAction: Color.orange
+        case .done: Color.accentColor
+        case .inProgress: Color.secondary
+        }
+    }
+
+    private var detail: String? {
+        let parts = [thread.summary ?? thread.originLabel,
+                     thread.nextOwner.map { String(localized: "Next: \(MentionText.plain($0, committee: thread.committee))") }]
+            .compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : MentionText.plain(parts.joined(separator: " · "), committee: thread.committee)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                if commission.unread {
-                    Circle().fill(.tint).frame(width: 8, height: 8).accessibilityLabel(String(localized: "Unread"))
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(MentionText.plain(thread.title, committee: thread.committee))
+                        .font(.headline.weight(thread.unread ? .semibold : .regular))
+                        .lineLimit(2)
+                    if thread.unread {
+                        Circle().fill(Color.accentColor).frame(width: 8, height: 8)
+                            .accessibilityLabel(String(localized: "Unread"))
+                    }
                 }
-                Text(MentionText.plain(commission.title, committee: commission.committee))
-                    .font(.headline)
-                    .lineLimit(2)
-            }
-            if let line = commission.summaryLine ?? commission.originLabel {
-                Text(MentionText.plain(line, committee: commission.committee))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            HStack(spacing: 6) {
-                Text(commission.committee).font(.caption2.monospaced())
-                Tag(commission.bucketLabel, tint: bucketTint)
-                if let phase = commission.phase { Tag(phase, tint: .blue) }
-                if commission.awaitingAcceptance { Tag(String(localized: "to accept"), tint: .orange) }
-                Spacer()
-                Text(commission.since, style: .relative).font(.caption2).foregroundStyle(.secondary)
+                if let detail {
+                    Text(detail)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 6) {
+                    Text(thread.committee).font(.caption2.monospaced())
+                    if let seq = thread.rootSeq ?? thread.docket?.seq {
+                        Text("#\(seq)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    }
+                    if let entry = thread.docket { Tag(entry.kindLabel, tint: .purple) }
+                    if thread.needsAuthorization { Tag(String(localized: "to decide"), tint: .purple) }
+                    if thread.awaitingAcceptance { Tag(String(localized: "to accept"), tint: .orange) }
+                    if let status = thread.statusLabel { Tag(status, tint: .gray) }
+                    if let phase = thread.phase { Tag(phase, tint: .blue) }
+                    Spacer(minLength: 0)
+                    Text(thread.since, style: .relative)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
             }
         }
         .padding(.vertical, 2)
@@ -441,10 +395,46 @@ struct Tag: View {
     }
 }
 
-/// A Codex approval: allow or deny, after Face ID.
+/// A gate: a permission prompt in a hosted terminal, or a Codex approval.
+struct GateRow: View {
+    let gate: SessionGate
+
+    var body: some View {
+        switch gate.kind {
+        case let .prompt(hosted): PromptRow(session: hosted, actions: gate.actions)
+        case let .toolApproval(approval): ApprovalRow(approval: approval, actions: gate.actions)
+        }
+    }
+}
+
+extension SessionGateAction {
+    /// The decision an answer button sends; nil for Open Terminal.
+    var decision: ApprovalDecision? {
+        switch self {
+        case .allow: .allow
+        case .allowForSession: .allowForSession
+        case .deny: .deny
+        case .denyAndStop: .denyAndStop
+        case .openTerminal: nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .allow: String(localized: "Allow once")
+        case .allowForSession: String(localized: "Always")
+        case .deny: String(localized: "Deny")
+        case .denyAndStop: String(localized: "Deny and stop")
+        case .openTerminal: String(localized: "Terminal")
+        }
+    }
+}
+
+/// A Codex approval: the gate's answers, each after Face ID.
 struct ApprovalRow: View {
     @Environment(CoreStore.self) private var store
     let approval: ApprovalRequest
+    var actions: [SessionGateAction] = [.allow, .deny]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -455,20 +445,23 @@ struct ApprovalRow: View {
             }
             if let cwd = approval.cwd { Text(cwd).font(.caption.monospaced()).foregroundStyle(.secondary) }
             if let reason = approval.reason { Text(reason).font(.subheadline) }
-            HStack {
-                SpeakerButton(String(localized: "Allow"), systemImage: "checkmark", key: approval.id,
-                              reason: String(localized: "Allow \(approval.summary)")) { core in
-                    try await core.approve(id: approval.id, decision: .allow, userVerified: true)
-                }
-                .buttonStyle(.borderedProminent)
-                SpeakerButton(String(localized: "Deny"), systemImage: "xmark", key: approval.id,
-                              reason: String(localized: "Deny \(approval.summary)")) { core in
-                    try await core.approve(id: approval.id, decision: .deny, userVerified: true)
-                }
-                .buttonStyle(.bordered)
+            ViewThatFits(in: .horizontal) {
+                HStack { buttons }
+                VStack(alignment: .leading) { buttons }
             }
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder private var buttons: some View {
+        ForEach(actions.compactMap { action in action.decision.map { (action, $0) } }, id: \.0) { action, decision in
+            SpeakerButton(action.title, key: approval.id,
+                          reason: String(localized: "\(action.title) for \(approval.summary)")) { core in
+                try await core.approve(id: approval.id, decision: decision, userVerified: true)
+            }
+            .buttonStyle(.bordered)
+            .tint(action == .allow ? Color.accentColor : nil)
+        }
     }
 }
 
@@ -476,7 +469,14 @@ struct ApprovalRow: View {
 /// at the terminal.
 struct PromptRow: View {
     @Environment(CoreStore.self) private var store
+    @Environment(Router.self) private var router
     let session: HostedSession
+    var actions: [SessionGateAction]? = nil
+
+    private var answers: [(SessionGateAction, ApprovalDecision)] {
+        let actions = actions ?? (session.promptAnswerable ? [.allow, .allowForSession, .deny] : [])
+        return actions.compactMap { action in action.decision.map { (action, $0) } }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -486,13 +486,11 @@ struct PromptRow: View {
             if let since = session.promptSince {
                 Text(since, style: .relative).font(.caption).foregroundStyle(.secondary)
             }
-            if session.promptAnswerable {
+            if !answers.isEmpty {
                 HStack {
-                    ForEach([(ApprovalDecision.allow, String(localized: "Allow once")),
-                             (.allowForSession, String(localized: "Always")),
-                             (.deny, String(localized: "Deny"))], id: \.1) { decision, title in
-                        SpeakerButton(title, key: session.sessionId,
-                                      reason: String(localized: "\(title) for \(session.displayName)")) { core in
+                    ForEach(answers, id: \.0) { action, decision in
+                        SpeakerButton(action.title, key: session.sessionId,
+                                      reason: String(localized: "\(action.title) for \(session.displayName)")) { core in
                             try await core.approveSession(label: session.label, decision: decision, userVerified: true)
                         }
                         .buttonStyle(.bordered)
@@ -502,6 +500,13 @@ struct PromptRow: View {
                 Text("Attach on Mac to answer this prompt.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            if actions?.contains(.openTerminal) == true, store.canWatch, session.running {
+                Button(String(localized: "Open terminal"), systemImage: "terminal") {
+                    router.open(URL(string: "senate://session/\(session.sessionId)?terminal=watch")!)
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
             }
         }
     }

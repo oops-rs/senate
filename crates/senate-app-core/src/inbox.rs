@@ -1,4 +1,4 @@
-//! The desktop Inbox projects runtime gates and committee threads from the same snapshot.
+//! The Inbox (macOS and iOS) projects runtime gates and committee threads from the same snapshot.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
