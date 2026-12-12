@@ -131,8 +131,10 @@ private struct ConferenceRow: View {
     }
 }
 
-/// Committee detail: sessions on this committee, committee threads with quick
-/// Archive/Close on stale threads, and members.
+/// Committee detail: its brief (what it decided, where its work stands,
+/// what is still open) with the person's gavel (Record decision), sessions
+/// on this committee, committee threads with quick Archive/Close on stale
+/// threads, and members.
 struct CommitteeDetailView: View {
     @Environment(CoreStore.self) private var store
     let committee: String
@@ -142,6 +144,9 @@ struct CommitteeDetailView: View {
     @State private var loadingError: String?
     @State private var spawning = false
     @State private var showInfo = false
+    @State private var brief: CommitteeBrief?
+    @State private var recording = false
+    @State private var decisionDraft = ""
 
     private var group: SessionGroup? {
         store.state?.groups.first { $0.committee == committee }
@@ -158,6 +163,10 @@ struct CommitteeDetailView: View {
 
     var body: some View {
         List {
+            if let brief {
+                BriefSection(brief: brief, committee: committee)
+            }
+
             if !shownSessions.isEmpty {
                 Section(String(localized: "Sessions")) {
                     ForEach(shownSessions, id: \.sessionId) { line in
@@ -261,15 +270,55 @@ struct CommitteeDetailView: View {
                                 .presentationCompactAdaptation(.popover)
                         }
                 }
-                Button(String(localized: "New session"), systemImage: "plus") { spawning = true }
-                    .disabled(!store.canControl || !store.online)
+                Menu {
+                    Button(String(localized: "New session"), systemImage: "plus") { spawning = true }
+                        .disabled(!store.canControl || !store.online)
+                    Button(String(localized: "Record decision"), systemImage: "checkmark.seal") { recording = true }
+                        .disabled(!store.canControl || !store.online || !(store.core is AppCore))
+                } label: {
+                    Image(systemName: "plus")
+                }
             }
         }
         .sheet(isPresented: $spawning) {
             NavigationStack { SpawnView(initialCommittee: committee) }
         }
+        .alert(String(localized: "Record decision"), isPresented: $recording) {
+            TextField(String(localized: "Decision"), text: $decisionDraft)
+            Button(String(localized: "Record")) { Task { await recordDecision() } }
+                .disabled(decisionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button(String(localized: "Cancel"), role: .cancel) { decisionDraft = "" }
+        } message: {
+            Text("Recorded in \(committee)'s log in your name, as the person's decision.")
+        }
         .task(id: "\(committee):\(includeArchived)") { await loadThreads() }
-        .refreshable { await loadThreads() }
+        .task(id: committee) { await loadBrief() }
+        .refreshable {
+            await loadThreads()
+            await loadBrief()
+        }
+    }
+
+    /// The committee's brief, read from its log (`committeeBrief`).
+    private func loadBrief() async {
+        guard let core = store.core as? AppCore else { return }
+        brief = try? await committeeBrief(core: core, committee: committee)
+    }
+
+    /// The person's decision on the committee (`recordDecision`), then its
+    /// brief again.
+    private func recordDecision() async {
+        let summary = decisionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !summary.isEmpty else { return }
+        let committee = committee
+        let ok = await store.control("decision:\(committee)") { core in
+            guard let app = core as? AppCore else { return }
+            try await SenateCore.recordDecision(core: app, committee: committee, thread: nil, summary: summary)
+        }
+        if ok {
+            decisionDraft = ""
+            await loadBrief()
+        }
     }
 
     private func loadThreads() async {
@@ -293,6 +342,79 @@ struct CommitteeDetailView: View {
             try await core.close(committee: committee, thread: thread.root)
         }
         if ok { await loadThreads() }
+    }
+}
+
+/// A committee's brief: its top line, the latest decisions, where each
+/// seat's work stands (its checkpoints, stale when a question came after
+/// them unanswered), and what is still open.
+private struct BriefSection: View {
+    let brief: CommitteeBrief
+    let committee: String
+
+    var body: some View {
+        if brief.top != nil || !brief.decisions.isEmpty || !brief.checkpoints.isEmpty || !brief.openQuestions.isEmpty {
+            Section(String(localized: "Brief")) {
+                if let top = brief.top, !top.isEmpty {
+                    Text(Mentions.shared.markdown(top, committee: committee))
+                        .font(.subheadline)
+                        .lineLimit(6)
+                }
+                ForEach(brief.decisions.prefix(3), id: \.seq) { line in
+                    BriefLineRow(line: line, committee: committee, symbol: "checkmark.seal", tint: Theme.success)
+                }
+                ForEach(brief.checkpoints, id: \.seq) { checkpoint in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "flag").foregroundStyle(checkpoint.stale ? Theme.attention : Theme.onSurfaceVariant)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(Mentions.shared.plain(checkpoint.summary, committee: committee))
+                                .font(.subheadline)
+                                .lineLimit(3)
+                            HStack(spacing: 6) {
+                                Text(Mentions.shared.plain(checkpoint.agent, committee: committee))
+                                if let branch = checkpoint.branch { Text(branch).monospaced() }
+                                if checkpoint.stale { Tag(String(localized: "stale"), tint: .orange) }
+                                Spacer(minLength: 0)
+                                Text(checkpoint.at, style: .relative)
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        }
+                    }
+                }
+                ForEach(brief.openQuestions.prefix(3), id: \.seq) { line in
+                    BriefLineRow(line: line, committee: committee, symbol: "questionmark.circle", tint: Theme.attention)
+                }
+            }
+        }
+    }
+}
+
+private struct BriefLineRow: View {
+    let line: BriefLine
+    let committee: String
+    let symbol: String
+    let tint: Color
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(tint).frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(Mentions.shared.plain(line.text, committee: committee))
+                    .font(.subheadline)
+                    .lineLimit(3)
+                HStack(spacing: 6) {
+                    Text(Mentions.shared.plain(line.by, committee: committee))
+                    Spacer(minLength: 0)
+                    Text(line.at, style: .relative)
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+        }
     }
 }
 
