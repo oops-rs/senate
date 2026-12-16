@@ -474,6 +474,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::SessionEnd { .. }
         | Request::HostedSessionEnd { .. }
         | Request::HostedClaudeApproval { .. }
+        | Request::AcpVerify { .. }
         | Request::AcpUsage { .. }
         | Request::AcpPermission { .. }
         | Request::ArchiveCommittee { .. }

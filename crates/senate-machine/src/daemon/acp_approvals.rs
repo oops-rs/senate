@@ -7,6 +7,33 @@ use super::*;
 use crate::ipc::AcpPermissionChange;
 
 impl Front {
+    // Delivery can already hold a binding read lock while waiting for the
+    // adapter. Check the current store snapshot without queuing behind a writer.
+    pub(super) fn verify_acp_adapter(
+        &self,
+        peer: Option<u32>,
+        id: &str,
+        incarnation: u64,
+        socket: &Path,
+    ) -> Result<(), IpcError> {
+        let shared = self.primary();
+        let session = shared
+            .store
+            .session(id)
+            .map_err(internal)?
+            .filter(|s| {
+                s.runtime == Runtime::Acp
+                    && s.is_live()
+                    && peer.is_some()
+                    && s.claude_pid == peer
+                    && !shared.hosts.unpublished(id)
+                    && s.incarnation == incarnation
+                    && s.socket.as_deref() == Some(socket)
+            })
+            .ok_or_else(|| IpcError::bad_request("invalid ACP adapter binding"))?;
+        self.verify_session_instance(peer, &session)
+    }
+
     pub(super) async fn on_acp_permission(
         self: &Arc<Self>,
         peer: Option<u32>,
@@ -26,17 +53,9 @@ impl Front {
                 let Some(front) = front.upgrade() else {
                     return false;
                 };
-                let shared = front.primary();
-                shared.store.session(&id).ok().flatten().is_some_and(|s| {
-                    s.runtime == Runtime::Acp
-                        && s.is_live()
-                        && peer.is_some()
-                        && s.claude_pid == peer
-                        && !shared.hosts.unpublished(&id)
-                        && s.incarnation == incarnation
-                        && s.socket.as_deref() == Some(socket.as_path())
-                        && front.verify_session_instance(peer, &s).is_ok()
-                })
+                front
+                    .verify_acp_adapter(peer, &id, incarnation, &socket)
+                    .is_ok()
             }
         };
         if !check() {

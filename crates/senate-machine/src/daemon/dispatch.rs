@@ -578,7 +578,7 @@ impl Shared {
                 session_id,
                 host_id,
             } => wrap(on_heap(|| self.on_session_end(&session_id, Some(&host_id))).await),
-            Request::AcpPermission { ..             } => Reply::err(IpcError::bad_request("local ACP socket only")),
+            Request::AcpVerify { .. } | Request::AcpPermission { .. } => Reply::err(IpcError::bad_request("local ACP socket only")),
             Request::HostedClaudeApproval {
                 session_id,
                 host_id,
@@ -1261,7 +1261,9 @@ pub(super) async fn serve_connection(
                 } else if fixture
                     || matches!(
                         decoded,
-                        Ok(Request::SessionContext { .. } | Request::AcpUsage { .. })
+                        Ok(Request::AcpVerify { .. }
+                            | Request::SessionContext { .. }
+                            | Request::AcpUsage { .. })
                     )
                 {
                     // Context verifies a live owner in its local-only arm below.
@@ -1647,6 +1649,9 @@ pub(super) async fn serve_connection(
                     // The person's own acts (see approval_guard::person_only):
                     // refused from inside a coding session's process tree. One
                     // boxed arm keeps this connection's future small.
+                    Ok(Request::AcpVerify {session_id, incarnation, socket}) => (
+                        wrap(shared.verify_acp_adapter(session_peer, &session_id, incarnation, &socket)
+                            .map(|()| std::process::id())), false),
                     Ok(Request::AcpPermission {session_id, permission, incarnation, socket, change}) => (
                         wrap(Box::pin(shared.on_acp_permission(session_peer,&session_id,permission,incarnation,&socket,change)).await),false),
                     Ok(Request::AcpUsage {session_id,native_id,incarnation,size,used}) => (

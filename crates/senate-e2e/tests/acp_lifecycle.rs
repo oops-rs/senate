@@ -199,3 +199,159 @@ async fn acp_busy_and_dropped_receiver_end_the_pending_peer() {
         Err(PromptRefused::Closed)
     );
 }
+
+// Re-enter this test as a replacement bridge and as an unrelated sender.
+// Each endpoint has a real, distinct kernel PID. No keyboard input or polling.
+#[tokio::test]
+async fn acp_idle_replacement() {
+    use senate_bridge::testenv;
+    use serde_json::{Value, json};
+    use std::{
+        path::Path,
+        process::{Stdio, id},
+    };
+    use tokio::{
+        net::{UnixListener, UnixStream},
+        process::Command,
+    };
+
+    fn child(home: &Path, role: &str, data: Value) -> tokio::process::Child {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        testenv::isolate_async(&mut cmd, home)
+            .current_dir(home)
+            .env("ACP_TEST_ROLE", role)
+            .env("ACP_TEST_DATA", data.to_string())
+            .args(["--exact", "acp_idle_replacement", "--nocapture"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    async fn rpc(server: &UnixListener, op: &str, result: Value) -> Value {
+        let (socket, _) = server.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["op"], op);
+        let reply = if op == "session_hook" {
+            json!({"acp_daemon_pid":id(),"delivered":0,"session":{
+                "session_id":req["session_id"],"agent":"test","agent_source":"session",
+                "runtime":"acp","incarnation":7,"cwd":req["cwd"],"state":"live",
+                "started_at":"2026-01-01T00:00:00Z","last_seen":"2026-01-01T00:00:00Z"}})
+        } else {
+            result
+        };
+        let line = json!({"ok":true,"result":reply}).to_string() + "\n";
+        stream.write_all(line.as_bytes()).await.unwrap();
+        req
+    }
+
+    async fn send(hook: &Value, body: Value) -> Option<Value> {
+        let socket = UnixStream::connect(hook["socket"].as_str().unwrap())
+            .await
+            .unwrap();
+        let mut stream = BufReader::new(socket);
+        stream
+            .write_all((body.to_string() + "\n").as_bytes())
+            .await
+            .ok()?;
+        let mut line = String::new();
+        stream.read_line(&mut line).await.ok()?;
+        (!line.is_empty()).then(|| serde_json::from_str(&line).unwrap())
+    }
+
+    async fn exercise() {
+        let role = std::env::var("ACP_TEST_ROLE").unwrap_or_default();
+        let data: Value = std::env::var("ACP_TEST_DATA")
+            .map(|s| serde_json::from_str(&s).unwrap())
+            .unwrap_or_default();
+        if role == "C" {
+            assert_eq!(send(&data["hook"], data["answer"].clone()).await, None);
+            return;
+        }
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let home = if role == "B" {
+            Path::new(".")
+        } else {
+            root.path()
+        };
+        let bridge = Paths::new(home).socket();
+        let server = UnixListener::bind(&bridge).unwrap();
+        if role == "B" {
+            let hook = &data["hook"];
+            assert_ne!(data["old"], id());
+            let push = json!({"session_id":hook["session_id"],"expires_at_ms":i64::MAX,"text":"permit edit"});
+            let verify = json!({"op":"acp_verify","session_id":hook["session_id"],"socket":hook["socket"],"incarnation":7});
+            let (receipt, check) =
+                tokio::join!(send(hook, push), rpc(&server, "acp_verify", json!(id())));
+            assert_eq!(check, verify);
+            assert_eq!(receipt, Some(json!("accepted")));
+            let opened = rpc(&server, "acp_permission", json!({})).await;
+            let answer = json!({"answer":{"session_id":hook["session_id"],"permission":opened["permission"],"decision":"allow"}});
+            assert!(
+                child(home, "C", json!({"hook":hook,"answer":answer}))
+                    .wait()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            // C's mismatched bridge connection closes before sending any request.
+            let (mut rejected, _) = server.accept().await.unwrap();
+            assert_eq!(
+                tokio::io::AsyncReadExt::read(&mut rejected, &mut [0])
+                    .await
+                    .unwrap(),
+                0
+            );
+            let (receipt, check) = tokio::join!(
+                send(hook, answer.clone()),
+                rpc(&server, "acp_verify", data["old"].clone())
+            );
+            assert_eq!(check, verify);
+            assert_eq!(receipt, None);
+            let (receipt, _) =
+                tokio::join!(send(hook, answer), rpc(&server, "acp_verify", json!(id())));
+            assert_eq!(receipt, Some(json!({"answered":"allow"})));
+            let closed = rpc(&server, "acp_permission", json!({})).await;
+            assert_eq!(closed["permission"], opened["permission"]);
+            rpc(&server, "session_hook", Value::Null).await;
+            return;
+        }
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_senate-e2e-cli"));
+        let mut cli = testenv::isolate_async(&mut cmd, home)
+            .env("HOME", home)
+            .env("SENATE_HOME", home)
+            .env("TMPDIR", home)
+            .current_dir(home)
+            .args([
+                "acp",
+                "--permission-mode",
+                "ask",
+                "--",
+                env!("CARGO_BIN_EXE_senate-e2e-fake-acp"),
+            ])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let hook = rpc(&server, "session_hook", Value::Null).await;
+        let push = json!({"session_id":hook["session_id"],"expires_at_ms":i64::MAX,"text":"hello"});
+        let (receipt, _) = tokio::join!(send(&hook, push), rpc(&server, "acp_verify", json!(id())));
+        assert_eq!(receipt, Some(json!("accepted")));
+        rpc(&server, "session_hook", Value::Null).await;
+        drop(server);
+        fs::remove_file(bridge).unwrap();
+        assert!(
+            child(home, "B", json!({"old":id(),"hook":hook}))
+                .wait()
+                .await
+                .unwrap()
+                .success()
+        );
+        cli.kill().await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(15), exercise())
+        .await
+        .unwrap();
+}
