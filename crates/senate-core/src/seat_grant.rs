@@ -312,6 +312,56 @@ pub struct SeatGrantsPage {
     pub grants: Vec<SeatGrantRecord>,
 }
 
+impl SeatGrantsPage {
+    /// Recheck a collaborator request against a fresh grant page. For agents
+    /// the receiver cannot infer the caller's owner. Only the exact grant
+    /// named by the Speaker's deterministic triage can authorize that seat.
+    /// Callers must supply the Speaker note for this root, never caller metadata.
+    pub fn allows_delivery(
+        &self,
+        event: &Event,
+        seat: &SenatorName,
+        owner: &Name,
+        people: &People,
+        triage: Option<&TriagePayload>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if self.committee != event.committee
+            || event.kind != Kind::Request
+            || event.thread.is_some()
+        {
+            return false;
+        }
+        let Some(caller) = event
+            .on_behalf_of
+            .as_ref()
+            .unwrap_or(&event.from)
+            .as_senator()
+        else {
+            return false;
+        };
+        let person = people.is_person(caller);
+        let reason = triage
+            .filter(|t| {
+                t.verdict == TriageVerdict::Agent && t.rule.as_deref() == Some(RULE_SEAT_GRANT)
+            })
+            .and_then(|t| t.reason.as_deref());
+        self.grants.iter().any(|record| {
+            let grant = &record.grant;
+            record.is_active(now)
+                && grant.committee == self.committee
+                && &grant.target_seat == seat
+                && &grant.granted_by == owner
+                && if person {
+                    caller.name() == &grant.grantee
+                } else {
+                    grant.include_their_agents
+                        && reason.is_some_and(|why| why.contains(&record.grant_id.to_string()))
+                }
+        })
+    }
+}
+
 /// Pure incremental fold of a committee's [`SeatGrant`] and
 /// [`SeatGrantRevocation`] notes.
 ///
@@ -1147,7 +1197,23 @@ mod tests {
         let g_with_agents = make_grant("claude", "alice", "bob", true, t0 + Duration::hours(1));
         let e_grant2 = grant_event(10, "senator::alice", &g_with_agents, t0);
         let fold2 = SeatGrantFold::fold([&e_grant2], people.clone());
-        assert!(authorize_event(&from_agent, &fold2, &roster, &seated, now).is_some());
+        let matched = authorize_event(&from_agent, &fold2, &roster, &seated, now).unwrap();
+        let page = SeatGrantsPage {
+            committee: committee("senate"),
+            head: e_grant2.seq,
+            grants: fold2.records(),
+        };
+        let allows = |event, triage: Option<&TriagePayload>| {
+            page.allows_delivery(event, &seat("claude"), &name("alice"), &people, triage, now)
+        };
+        assert!(allows(&direct, None));
+        assert!(!allows(&from_agent, None));
+        for locale in Locale::ALL {
+            let mut note = seat_grant_triage(&matched, locale);
+            assert!(allows(&from_agent, Some(&note)));
+            note.rule = None;
+            assert!(!allows(&from_agent, Some(&note)));
+        }
 
         // Agent copilot CANNOT combine own_agent for bob-2 with seat_grant for claude!
         let agent_mixed = NewEvent::new(

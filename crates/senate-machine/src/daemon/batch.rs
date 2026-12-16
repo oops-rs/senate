@@ -135,18 +135,20 @@ impl Shared {
         &self,
         items: Vec<QueueItem>,
     ) -> Result<Vec<QueueItem>, StoreError> {
-        let now = chrono::Utc::now();
         let mut kept = Vec::with_capacity(items.len());
         for item in items {
             let outcome = if senate_core::is_dispatch(&item.event) && item.event.thread.is_none() {
                 self.recheck_batch(&item).await?
             } else {
-                self.recheck_delivery_authorization(&item, now).await?
+                self.recheck_delivery_authorization(&item).await?
             };
             if outcome == Recheck::Deliver {
                 kept.push(item);
             }
         }
+        // Office notices can arrive during any of the checks above. Both
+        // hook and push handover must drop revoked desk copies.
+        kept.retain(|item| !self.cancel_revoked_desk_item(item));
         Ok(kept)
     }
 
@@ -155,13 +157,12 @@ impl Shared {
     async fn recheck_delivery_authorization(
         &self,
         item: &QueueItem,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Recheck, StoreError> {
         let event = &item.event;
 
         // a) ActionDispatchPayload expiry.
         if let Some(dispatch) = senate_core::ActionDispatchPayload::of(event)
-            && dispatch.spec.expired(now)
+            && dispatch.spec.expired(chrono::Utc::now())
         {
             return self.cancel_batch(item, ACTION_DISPATCH_EXPIRED, "action dispatch expired");
         }
@@ -170,6 +171,33 @@ impl Shared {
         // non-own-person/non-own-agent root request, regardless of whether a
         // triage note arrived before wait expiry.
         if self.is_non_own_person_seat_request(event) && !self.is_known_own_agent_request(event) {
+            // The persisted verdict outlives the bounded triage cache. Recover
+            // the Speaker note before fetching current grants after a restart.
+            let people = self.people();
+            let mut triage = lock(&self.triage_notes)
+                .get(&(event.committee.clone(), event.seq))
+                .cloned();
+            if triage.is_none()
+                && !people.is_person_address(event.on_behalf_of.as_ref().unwrap_or(&event.from))
+            {
+                triage = match self
+                    .find_thread_note(&event.committee, event.seq, |note| {
+                        if note.from == Address::Speaker {
+                            TriagePayload::of(note)
+                        } else {
+                            None
+                        }
+                    })
+                    .await
+                {
+                    Ok(note) => note,
+                    Err(error) => {
+                        tracing::warn!(committee = %event.committee, seq = %event.seq, %error, "could not reload seat grant triage before delivery");
+                        self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
+                        return Ok(Recheck::Unchecked);
+                    }
+                };
+            }
             let page = match self.api.seat_grants(&event.committee).await {
                 Ok(page) => page,
                 Err(error) => {
@@ -183,7 +211,14 @@ impl Shared {
                     return Ok(Recheck::Unchecked);
                 }
             };
-            if !self.seat_grant_allows_item(item, &page, now) {
+            if !page.allows_delivery(
+                event,
+                &item.agent,
+                &self.config.person,
+                &people,
+                triage.as_ref(),
+                chrono::Utc::now(),
+            ) {
                 return self.cancel_batch(
                     item,
                     SEAT_GRANT_REFUSED,
@@ -223,7 +258,7 @@ impl Shared {
             let proxy_active = me
                 .office
                 .as_ref()
-                .is_some_and(|o| o.has_active_execution_proxy(secretary, now));
+                .is_some_and(|o| o.has_active_execution_proxy(secretary, chrono::Utc::now()));
             if !proxy_active {
                 let root_seq = event.thread.unwrap_or(event.seq);
                 match self
@@ -255,76 +290,50 @@ impl Shared {
         Ok(Recheck::Deliver)
     }
 
-    fn seat_grant_allows_item(
-        &self,
-        item: &QueueItem,
-        page: &senate_core::SeatGrantsPage,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> bool {
-        let event = &item.event;
-        let Some(caller) = event
-            .on_behalf_of
-            .as_ref()
-            .unwrap_or(&event.from)
-            .as_senator()
-        else {
-            return false;
-        };
-        let people = self.people();
-        let caller_is_person = people.is_person(caller);
-        let pinned_grantee = lock(&self.triage_notes)
-            .get(&(event.committee.clone(), event.seq))
-            .and_then(|t| t.reason.as_deref())
-            .and_then(|why| {
-                page.grants
-                    .iter()
-                    .find(|r| why.contains(&r.grant_id.to_string()))
-                    .map(|r| r.grant.grantee.clone())
-            });
-        page.grants.iter().any(|record| {
-            record.status(now) == senate_core::SeatGrantStatus::Active
-                && record.grant.target_seat == item.agent
-                && record.grant.granted_by == self.config.person
-                && record.grant.expires_at.is_none_or(|exp| now < exp)
-                && pinned_grantee
-                    .as_ref()
-                    .is_none_or(|grantee| &record.grant.grantee == grantee)
-                && if caller_is_person {
-                    caller.name() == &record.grant.grantee
-                } else {
-                    record.grant.include_their_agents
-                }
-        })
-    }
-
     async fn has_direct_execution_grant(
         &self,
         committee: &CommitteeId,
         root_seq: Seq,
     ) -> Result<bool, ApiClientError> {
+        Ok(self
+            .find_thread_note(committee, root_seq, |e| {
+                senate_core::ExecutionAuthPayload::grant_of(e)
+                    .filter(|g| matches!(g.mode, senate_core::ExecutionAuthMode::Direct))
+            })
+            .await?
+            .is_some())
+    }
+
+    async fn find_thread_note<T>(
+        &self,
+        committee: &CommitteeId,
+        root_seq: Seq,
+        select: impl Fn(&Event) -> Option<T>,
+    ) -> Result<Option<T>, ApiClientError> {
         let mut after = root_seq;
         loop {
             let page = match self.api.events(committee, after, Some(api::MAX_PAGE)).await {
                 Ok(page) => page,
-                Err(e) if e.is_cursor_ahead() => return Ok(false),
+                Err(e) if e.is_cursor_ahead() => return Ok(None),
                 Err(e) => return Err(e),
             };
             let Some(last) = page.events.iter().filter_map(client::seq_of).max() else {
-                return Ok(false);
+                return Ok(None);
             };
             for value in page.events {
                 let Decoded::Event(e) = client::decode_event(value) else {
                     continue;
                 };
                 if e.thread == Some(root_seq)
-                    && senate_core::ExecutionAuthPayload::grant_of(&e)
-                        .is_some_and(|g| matches!(g.mode, senate_core::ExecutionAuthMode::Direct))
+                    && e.kind == Kind::Note
+                    && e.committee == *committee
+                    && let Some(value) = select(&e)
                 {
-                    return Ok(true);
+                    return Ok(Some(value));
                 }
             }
             if !page.has_more || last <= after {
-                return Ok(false);
+                return Ok(None);
             }
             after = last;
         }

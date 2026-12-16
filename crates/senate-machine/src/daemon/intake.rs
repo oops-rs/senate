@@ -2923,6 +2923,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_seat_grant_reloads_speaker_evidence_after_cache_loss() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let worker: SenatorName = "worker".parse()?;
+        let project = "project".parse::<CommitteeId>()?;
+        let now = chrono::Utc::now();
+        let grant = senate_core::MatchedSeatGrant {
+            grant_id: EventId::new(),
+            target_seat: worker.clone(),
+            granted_by: "alice".parse()?,
+            grantee: "bob".parse()?,
+        };
+        let triage = senate_core::seat_grant_triage(std::slice::from_ref(&grant), Locale::En);
+        let mut page = serde_json::json!({
+            "committee": project, "head": 10,
+            "grants": [{
+                "grant_id": grant.grant_id, "seq": 1, "issued_at": now,
+                "grant": {"committee": project, "target_seat": worker, "granted_by": "alice",
+                          "grantee": "bob", "include_their_agents": true}
+            }]
+        });
+        *lock(&mock.seat_grants) = page.clone();
+        for (seq, expected) in [(2, true), (4, false), (6, false)] {
+            let req = NewEvent::new(
+                project.clone(),
+                Kind::Request,
+                Address::senator(&"bob-agent".parse()?),
+                "agent work",
+            )
+            .to(Address::senator(&worker))
+            .into_event(Seq(seq), now);
+            shared.store.enqueue(&worker, &req)?;
+            shared
+                .store
+                .record_verdict(&project, req.seq, TriageVerdict::Agent)?;
+            let item = shared.store.item(&worker, &project, req.seq)?.unwrap();
+            // Only the first two roots have a Speaker verdict in the log.
+            if seq != 6 {
+                lock(&mock.events).push(
+                    NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "grant")
+                        .in_thread(req.seq)
+                        .with_meta(meta::TRIAGE, triage.value())
+                        .into_event(Seq(seq + 1), now),
+                );
+            }
+            if seq == 4 {
+                // A different collaborator still has an active grant for the same seat.
+                let mut unrelated = page["grants"][0].clone();
+                unrelated["grant_id"] = serde_json::json!(EventId::new());
+                unrelated["grant"]["grantee"] = serde_json::json!("carol");
+                page["grants"][0]["revoked"] =
+                    serde_json::json!({"by":"alice", "seq": 9, "ts":now});
+                page["grants"].as_array_mut().unwrap().push(unrelated);
+                *lock(&mock.seat_grants) = page.clone();
+            }
+            assert_eq!(
+                shared.recheck_batches(vec![item]).await?.len(),
+                usize::from(expected),
+                "root {seq}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn secretary_proxy_revoked_cancels_at_delivery_unless_direct_grant_posted()
     -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
@@ -3211,6 +3276,7 @@ mod tests {
         // 2. Wake of sec1 fails -> transitions Waking -> Failed.
         assert!(shared.store.transition_sleep(&paused1, Some(Waking))?);
         let waking1 = shared.store.paused(&sec1)?.unwrap();
+        assert_eq!(shared.desk_pusher().as_ref(), Some(&sec1));
         assert!(shared.store.transition_sleep(&waking1, Some(Failed))?);
         shared.reconcile_desk_items();
 
@@ -3246,6 +3312,8 @@ mod tests {
         // stale SPEAKER_META item is withdrawn ("desk-revoked") and never delivered.
         let revoked_ev = desk_item(12, "before revocation");
         shared.store.enqueue(&sec2, &revoked_ev)?;
+        // A hook read the item before the office notice, but hasn't handed it over yet.
+        let hook_snapshot = shared.store.item(&sec2, &project, Seq(12))?.unwrap();
         shared.set_office(Some(senate_core::Office {
             speaker: "senator::alice".parse()?,
             kind: senate_core::SenatorKind::Person,
@@ -3254,6 +3322,12 @@ mod tests {
             execution_proxies: Vec::new(),
         }));
         assert_eq!(shared.desk_pusher(), None);
+        assert!(
+            shared
+                .recheck_batches(vec![hook_snapshot])
+                .await?
+                .is_empty()
+        );
         let item12 = shared.store.item(&sec2, &project, Seq(12))?.unwrap();
         assert_eq!(item12.status, ItemStatus::Cancelled);
         assert_eq!(
