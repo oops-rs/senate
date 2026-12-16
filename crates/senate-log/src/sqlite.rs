@@ -258,11 +258,20 @@ fn recognize(
         // existed (or a still-empty file while assembling that pair).
         let current = check_files(file)?;
         let pair = current[1..].iter().all(|f| f.before.is_some());
-        for (old, now) in original[1..].iter().zip(&current[1..]) {
+        // The bundled SQLite uses a 32-byte WAL header and 32 KiB
+        // wal-index regions. Reject impossible new files without opening
+        // extra descriptors (closing one would release POSIX locks).
+        const WAL_HEADER: u64 = 32;
+        const SHM_REGION: u64 = 32 * 1024;
+        for ((old, now), minimum) in original[1..]
+            .iter()
+            .zip(&current[1..])
+            .zip([WAL_HEADER, SHM_REGION])
+        {
             if !old.same_file(now)
                 && let Some(meta) = &now.before
             {
-                if old.before.is_some() || (!pair && meta.len() != 0) {
+                if old.before.is_some() || (meta.len() != 0 && (!pair || meta.len() < minimum)) {
                     return Err(
                         io::Error::other("unexpected SQLite sidecar before first read").into(),
                     );
@@ -1453,6 +1462,39 @@ mod file_tests {
                 ));
                 assert_eq!(fs::read(&sidecar)?, b"unrelated");
                 assert_eq!(fs::metadata(&sidecar)?.permissions().mode() & 0o777, mode);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn distinguish_new_peer_sidecars_from_invalid_private_files() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        SqliteStore::open(&path).await?.close().await?;
+        let original = check_files(&path)?;
+        let peer = SqliteStore::open(&path).await?;
+        let concurrent = open_reserved(&path, &original)?;
+        peer.close().await?;
+        drop(concurrent);
+        for (wal, shm) in [(9, 9), (9, 32768), (32, 9)] {
+            let original = check_files(&path)?;
+            let files = [
+                (dir.path().join("log-wal"), wal),
+                (dir.path().join("log-shm"), shm),
+            ];
+            for (file, size) in &files {
+                assert!(reserve(file)?);
+                fs::write(file, vec![b'x'; *size])?;
+            }
+            assert!(matches!(
+                open_reserved(&path, &original),
+                Err(LogError::Io(_))
+            ));
+            for (file, size) in files {
+                assert_eq!(fs::read(&file)?, vec![b'x'; size]);
+                assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+                fs::remove_file(file)?;
             }
         }
         Ok(())
