@@ -76,7 +76,11 @@ pub(crate) const PROPOSAL_CONFLICT: &str = "proposal conflict: ";
 pub(crate) enum CommitteeMsg {
     Append(
         Box<NewEvent>,
-        Option<(Seq, crate::hub::DecisionGuard)>,
+        Option<(
+            Seq,
+            chrono::DateTime<chrono::Utc>,
+            crate::hub::DecisionGuard,
+        )>,
         RpcReplyPort<Result<Appended, LogError>>,
     ),
     SetChair {
@@ -1099,8 +1103,11 @@ impl Actor for CommitteeActor {
             CommitteeMsg::Append(event, expected, reply) => {
                 // Serialized with all committee appends. A lost store reply can
                 // leave the fan-out watermark behind the durable head.
-                if let Some((expected, _)) = &expected {
+                if let Some((expected, lease_until, _)) = &expected {
                     let check = match state.args.store.head(&state.args.committee).await {
+                        Ok(_) if senate_log::now() >= *lease_until => Err(LogError::Invalid(
+                            "task lease expired while waiting for the writer".into(),
+                        )),
                         Ok(head) if head != *expected => Err(LogError::Invalid(
                             "committee changed during decision validation".into(),
                         )),

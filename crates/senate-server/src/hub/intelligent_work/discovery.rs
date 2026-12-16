@@ -320,6 +320,95 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
+    async fn memory_submission_requires_current_head_and_live_lease() {
+        let person = Name::new("alice").unwrap();
+        let actor = SenatorName::new(person.clone()).unwrap();
+        let roster = RosterConfig {
+            principals: vec![Principal::new(person.clone())],
+            speaker: Some("senator::alice".parse().unwrap()),
+            ..Default::default()
+        };
+        let running = Server::start(
+            ServerConfig::new(roster, Vec::new()),
+            Arc::new(MemoryStore::new()),
+        )
+        .await
+        .unwrap();
+        let hub = &running.hub;
+        let committee = CommitteeId::new("test").unwrap();
+        hub.append(NewEvent::new(
+            committee.clone(),
+            Kind::Decision,
+            Address::senator(&actor),
+            "use SQLite",
+        ))
+        .await
+        .unwrap();
+        let tasks = hub
+            .scan_due_memory_tasks(Some(&committee), DigestTrigger::Quiet)
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 2);
+        let guard = Arc::new(hub.secretary_gate.clone().lock_owned().await);
+        for task in tasks {
+            let mut record = hub.load_task_record(&task.id).await.unwrap().unwrap();
+            let now = senate_log::now();
+            record.item.state = IntelligentTaskState::Claimed;
+            record.item.claim = Some(IntelligentTaskClaim {
+                worker: actor.clone(),
+                attempt: 1,
+                claimed_at: now,
+                lease_until: now + ChronoDuration::minutes(1),
+            });
+            let submission = match task.kind {
+                Task::MemoryDigest => IntelligentTaskSubmission::MemoryDigest {
+                    points: vec![],
+                    memory: vec![],
+                },
+                Task::BriefTop => IntelligentTaskSubmission::BriefTop {
+                    text: "use SQLite".into(),
+                },
+                _ => unreachable!(),
+            };
+            let head = hub.head(&committee).await.unwrap();
+            // Model a committee append between the snapshot and the writer.
+            hub.append(NewEvent::new(
+                committee.clone(),
+                Kind::Note,
+                Address::Speaker,
+                "intervening change",
+            ))
+            .await
+            .unwrap();
+            let op = EventId::new();
+            let apply = async |record: &IntelligentTaskRecord, expected| {
+                hub.validate_and_apply_submission(
+                    record,
+                    &person,
+                    &actor,
+                    submission.clone(),
+                    expected,
+                    (&op, &guard),
+                )
+                .await
+            };
+            assert!(matches!(
+                apply(&record, head).await,
+                Err(SecretaryWorkError::Hub(HubError::Rejected(_)))
+            ));
+            record.item.claim.as_mut().unwrap().lease_until = now;
+            assert!(matches!(
+                apply(&record, head.next()).await,
+                Err(SecretaryWorkError::Conflict(_))
+            ));
+            assert_eq!(hub.head(&committee).await.unwrap(), head.next());
+        }
+        drop(guard);
+        running.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
     async fn returning_child_cannot_change_presence_mid_submission() {
         let alice = Name::new("alice").unwrap();
         let roster = RosterConfig {
@@ -374,20 +463,30 @@ mod tests {
             .event
             .seq;
         let result = note("validated result");
+        let deadline = senate_log::now() + ChronoDuration::minutes(1);
         let guard = Arc::new(hub.secretary_gate.clone().lock_owned().await);
         assert!(matches!(
-            hub.commit_if_head(result.clone(), before, &guard).await,
+            hub.commit_if_head(result.clone(), before, deadline, &guard)
+                .await,
             Err(HubError::Rejected(_))
         ));
         assert_eq!(hub.head(&committee).await.unwrap(), latest);
-        let written = hub.commit_if_head(result, latest, &guard).await.unwrap();
+        assert!(matches!(
+            hub.commit_if_head(result.clone(), latest, senate_log::now(), &guard)
+                .await,
+            Err(HubError::Rejected(_))
+        ));
+        let written = hub
+            .commit_if_head(result, latest, deadline, &guard)
+            .await
+            .unwrap();
         assert!(!written.duplicate);
         let latest = written.event.seq;
         let result = note("queued result");
         // The first poll enqueues on the live writer. Cancel the RPC before
         // the current-thread runtime can schedule that writer.
         {
-            let call = hub.commit_if_head(result, latest, &guard);
+            let call = hub.commit_if_head(result, latest, deadline, &guard);
             tokio::pin!(call);
             assert!(futures::poll!(&mut call).is_pending());
         }

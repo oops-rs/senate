@@ -2148,11 +2148,16 @@ impl ServerHub {
         &self,
         event: NewEvent,
         head: Seq,
+        lease_until: chrono::DateTime<chrono::Utc>,
         guard: &DecisionGuard,
     ) -> Result<Appended, HubError> {
         let committee = event.committee.clone();
         self.ask_writer(&committee, |reply| {
-            CommitteeMsg::Append(Box::new(event.clone()), Some((head, guard.clone())), reply)
+            CommitteeMsg::Append(
+                Box::new(event.clone()),
+                Some((head, lease_until, guard.clone())),
+                reply,
+            )
         })
         .await?
         .map_err(log_error)

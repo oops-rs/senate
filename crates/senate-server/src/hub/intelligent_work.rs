@@ -1084,14 +1084,9 @@ impl ServerHub {
     ) -> Result<Option<Seq>, SecretaryWorkError> {
         let item = &record.item;
         let discovered = record.discovery_key().is_some();
-        let commit = async |event: NewEvent| {
-            let mut intent = record.clone();
-            intent.pending_effect = Some(PendingEffect {
-                seq: head.next(),
-                event: event.id.clone(),
-                operation: operation.clone(),
-            });
-            self.save_task_record(&intent).await?;
+        // Fence each write, including the individual steps of an idempotent
+        // digest replay. Never advance the expected head over a foreign edit.
+        let write = async |event: NewEvent, expected: Seq| {
             if !self
                 .worker_authorized_for_task(person, actor, &item.committee, Some(item.kind))
                 .await?
@@ -1100,16 +1095,28 @@ impl ServerHub {
                     "task authority changed during validation".into(),
                 ));
             }
-            if !item
+            let Some(claim) = item
                 .claim
                 .as_ref()
-                .is_some_and(|claim| claim.is_active(senate_log::now()))
-            {
+                .filter(|c| c.is_active(senate_log::now()))
+            else {
                 return Err(SecretaryWorkError::Conflict(
                     "task lease expired during validation".into(),
                 ));
-            }
-            let appended = self.commit_if_head(event, head, guard).await?;
+            };
+            Ok(self
+                .commit_if_head(event, expected, claim.lease_until, guard)
+                .await?)
+        };
+        let commit = async |event: NewEvent| {
+            let mut intent = record.clone();
+            intent.pending_effect = Some(PendingEffect {
+                seq: head.next(),
+                event: event.id.clone(),
+                operation: operation.clone(),
+            });
+            self.save_task_record(&intent).await?;
+            let appended = write(event, head).await?;
             if appended.duplicate {
                 return Err(SecretaryWorkError::Conflict(
                     "a prior decision already occupies this effect".into(),
@@ -1293,7 +1300,9 @@ impl ServerHub {
                 .with_id(derived_event_id(&["digest", item.committee.as_str(), &key]))
                 .with_meta(meta::DIGEST, payload.to_value())
                 .with_meta(meta::ACTED_BY, serde_json::json!(actor));
-                let digest_seq = self.commit(digest_note).await?.event.seq;
+                let digest_seq = write(digest_note, head).await?.event.seq;
+                // Replaying an existing note returns its original sequence.
+                let mut expected = head.max(digest_seq);
                 for (i, draft) in checked_drafts.into_iter().enumerate() {
                     let point_note = NewEvent::new(
                         item.committee.clone(),
@@ -1317,7 +1326,7 @@ impl ServerHub {
                         .to_value(),
                     )
                     .with_meta(meta::ACTED_BY, serde_json::json!(actor));
-                    self.commit(point_note).await?;
+                    expected = expected.max(write(point_note, expected).await?.event.seq);
                 }
                 Ok(Some(digest_seq))
             }
@@ -1357,7 +1366,7 @@ impl ServerHub {
                         )
                         .with_meta("brief_top_through", serde_json::json!(item.through_seq.0))
                         .with_meta(meta::ACTED_BY, serde_json::json!(actor));
-                let appended = self.commit(note).await?;
+                let appended = write(note, head).await?;
                 Ok(Some(appended.event.seq))
             }
             IntelligentTaskSubmission::AgreementCheck { summary, refs } => {
