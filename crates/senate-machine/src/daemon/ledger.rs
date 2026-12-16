@@ -158,12 +158,13 @@ impl Shared {
     /// The `↳` ledger hint for answers among `events` that reach `agent` as
     /// its committee's chair, with the ledger on. Off, or for anyone else,
     /// nothing is asked of the server or git.
-    pub(super) async fn with_ledger_hint(&self, agent: &SenatorName, events: &mut [Event]) {
+    pub(super) async fn with_ledger_hint(&self, agent: &SenatorName, items: &mut [QueueItem]) {
         if !self.ledger_on() {
             return;
         }
         let mut hints: BTreeMap<CommitteeId, Option<String>> = BTreeMap::new();
-        for event in events.iter_mut() {
+        for item in items {
+            let event = &mut item.event;
             if event.kind != Kind::Answer
                 || event.from == Address::senator(agent)
                 || self.chair_of(&event.committee).as_ref() != Some(agent)
