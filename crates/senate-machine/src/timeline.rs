@@ -575,5 +575,90 @@ impl Reducer {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LegacyTranscriptStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub token_points: u64,
+    pub compaction_notices: u64,
+}
+
+/// Run the existing timeline + `stats::Scan` path into an isolated in-memory
+/// SQLite database for shadow differential comparison without touching live
+/// persistence.
+pub(crate) fn legacy_stats_and_notices(
+    runtime: Runtime,
+    path: &Path,
+) -> anyhow::Result<LegacyTranscriptStats> {
+    let conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch(crate::stats::SCHEMA)?;
+    let session_id = "shadow-compare";
+    let mut scan = crate::stats::Scan::default();
+    let mut compaction_notices = 0u64;
+
+    if runtime == Runtime::Agy {
+        let mut watch = agy::Watch::open(path.to_path_buf(), 0)
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        loop {
+            let (items, more) = watch
+                .index_batch(path)
+                .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+            for item in items {
+                if matches!(
+                    &item.kind,
+                    TimelineKind::Notice { text, .. }
+                        if matches!(text.as_str(), "Context compacted" | "Conversation compacted")
+                ) {
+                    compaction_notices += 1;
+                }
+                scan.timeline(&conn, session_id, &item)?;
+            }
+            if !more {
+                break;
+            }
+        }
+        let usages = agy::stats_usage(path, &mut scan.generation_high)
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        for usage in usages {
+            scan.usage(&conn, session_id, usage)?;
+        }
+    } else {
+        let mut transcript = Transcript::open(path.to_path_buf(), runtime)?;
+        transcript.usage = Some(Vec::new());
+        let end = transcript.snapshot_len()?;
+        while let Some(change) = transcript.next(end)? {
+            if !change.replacement
+                && matches!(
+                    &change.item.kind,
+                    TimelineKind::Notice { text, .. }
+                        if matches!(text.as_str(), "Context compacted" | "Conversation compacted")
+                )
+            {
+                compaction_notices += 1;
+            }
+            scan.timeline(&conn, session_id, &change.item)?;
+        }
+        if let Some(usages) = transcript.usage.as_mut() {
+            for usage in usages.drain(..) {
+                scan.usage(&conn, session_id, usage)?;
+            }
+        }
+    }
+
+    let (input_tokens, output_tokens, token_points): (i64, i64, i64) = conn.query_row(
+        "SELECT coalesce(sum(input), 0), coalesce(sum(output), 0), count(*)
+         FROM stat_points WHERE session = ?1 AND kind = 'tokens'",
+        [session_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+
+    Ok(LegacyTranscriptStats {
+        input_tokens: u64::try_from(input_tokens).unwrap_or(0),
+        output_tokens: u64::try_from(output_tokens).unwrap_or(0),
+        token_points: u64::try_from(token_points).unwrap_or(0),
+        compaction_notices,
+    })
+}
+
 #[cfg(test)]
 mod tests;
