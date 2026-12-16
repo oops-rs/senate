@@ -176,7 +176,7 @@ impl ServerHub {
     ) -> Result<SecretaryWorkReply, SecretaryWorkError> {
         // Membership, the current owner and the durable operation are read
         // together. A later writer observes the stored result of this one.
-        let _guard = self.secretary_gate.lock().await;
+        let guard = self.secretary_gate.clone().lock_owned().await;
         let actor = request.actor;
         match request.operation {
             SecretaryWorkOp::ListIntelligentTasks {
@@ -212,7 +212,14 @@ impl ServerHub {
                 submission,
             } => {
                 let (task, duplicate) = self
-                    .submit_intelligent_task_locked(person, &actor, &task, id, attempt, submission)
+                    .submit_intelligent_task_locked(
+                        person,
+                        &actor,
+                        &task,
+                        (id, std::sync::Arc::new(guard)),
+                        attempt,
+                        submission,
+                    )
                     .await?;
                 return Ok(SecretaryWorkReply::IntelligentTaskSaved { task, duplicate });
             }

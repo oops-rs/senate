@@ -112,6 +112,10 @@ pub(crate) struct HubParts {
     pub parent: Option<SenatePath>,
 }
 
+// A queued decision must keep child presence and secretary authority stable
+// even if the requesting future times out or is cancelled before commit.
+pub(crate) type DecisionGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 pub struct ServerHub {
     store: Arc<dyn LogStore>,
     epoch: String,
@@ -139,7 +143,7 @@ pub struct ServerHub {
     conference_gate: tokio::sync::Mutex<()>,
     conference_changes: tokio::sync::watch::Sender<()>,
     secretary_updates: tokio::sync::Mutex<()>,
-    secretary_gate: tokio::sync::Mutex<()>,
+    secretary_gate: Arc<tokio::sync::Mutex<()>>,
     senate: Name,
     parent: RwLock<Option<SenatePath>>,
     next_conn: AtomicU64,
@@ -373,7 +377,7 @@ impl ServerHub {
             conference_gate: tokio::sync::Mutex::new(()),
             conference_changes: tokio::sync::watch::channel(()).0,
             secretary_updates: tokio::sync::Mutex::new(()),
-            secretary_gate: tokio::sync::Mutex::new(()),
+            secretary_gate: Arc::default(),
             senate,
             parent: RwLock::new(parent),
             next_conn: AtomicU64::new(1),
@@ -2140,10 +2144,15 @@ impl ServerHub {
     }
 
     /// Apply a decision only against the snapshot validated by its caller.
-    async fn commit_if_head(&self, event: NewEvent, head: Seq) -> Result<Appended, HubError> {
+    async fn commit_if_head(
+        &self,
+        event: NewEvent,
+        head: Seq,
+        guard: &DecisionGuard,
+    ) -> Result<Appended, HubError> {
         let committee = event.committee.clone();
         self.ask_writer(&committee, |reply| {
-            CommitteeMsg::Append(Box::new(event.clone()), Some(head), reply)
+            CommitteeMsg::Append(Box::new(event.clone()), Some((head, guard.clone())), reply)
         })
         .await?
         .map_err(log_error)

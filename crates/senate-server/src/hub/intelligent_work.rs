@@ -932,7 +932,7 @@ impl ServerHub {
         person: &Name,
         actor: &senate_core::SenatorName,
         task_id: &EventId,
-        op_id: EventId,
+        (op_id, guard): (EventId, super::DecisionGuard),
         attempt: u32,
         submission: IntelligentTaskSubmission,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
@@ -997,7 +997,14 @@ impl ServerHub {
         }
         self.check_discovery(&record).await?;
         let result_seq = self
-            .validate_and_apply_submission(&record, person, actor, submission, head, &op_id)
+            .validate_and_apply_submission(
+                &record,
+                person,
+                actor,
+                submission,
+                head,
+                (&op_id, &guard),
+            )
             .await?;
         let completed_kind = record.item.kind;
         let completed_committee = record.item.committee.clone();
@@ -1051,7 +1058,7 @@ impl ServerHub {
         actor: &senate_core::SenatorName,
         submission: IntelligentTaskSubmission,
         head: Seq,
-        operation: &EventId,
+        (operation, guard): (&EventId, &super::DecisionGuard),
     ) -> Result<Option<Seq>, SecretaryWorkError> {
         let item = &record.item;
         let discovered = record.discovery_key().is_some();
@@ -1080,7 +1087,7 @@ impl ServerHub {
                     "task lease expired during validation".into(),
                 ));
             }
-            let appended = self.commit_if_head(event, head).await?;
+            let appended = self.commit_if_head(event, head, guard).await?;
             if appended.duplicate {
                 return Err(SecretaryWorkError::Conflict(
                     "a prior decision already occupies this effect".into(),

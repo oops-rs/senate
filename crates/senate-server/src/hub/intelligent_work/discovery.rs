@@ -374,12 +374,28 @@ mod tests {
             .event
             .seq;
         let result = note("validated result");
+        let guard = Arc::new(hub.secretary_gate.clone().lock_owned().await);
         assert!(matches!(
-            hub.commit_if_head(result.clone(), before).await,
+            hub.commit_if_head(result.clone(), before, &guard).await,
             Err(HubError::Rejected(_))
         ));
         assert_eq!(hub.head(&committee).await.unwrap(), latest);
-        assert!(!hub.commit_if_head(result, latest).await.unwrap().duplicate);
+        let written = hub.commit_if_head(result, latest, &guard).await.unwrap();
+        assert!(!written.duplicate);
+        let latest = written.event.seq;
+        let result = note("queued result");
+        // The first poll enqueues on the live writer. Cancel the RPC before
+        // the current-thread runtime can schedule that writer.
+        {
+            let call = hub.commit_if_head(result, latest, &guard);
+            tokio::pin!(call);
+            assert!(futures::poll!(&mut call).is_pending());
+        }
+        drop(guard);
+        assert!(hub.secretary_gate.try_lock().is_err());
+        let _next = hub.secretary_gate.lock().await;
+        assert_eq!(hub.head(&committee).await.unwrap().0, latest.0 + 1);
+        drop(_next);
         running.shutdown().await.unwrap();
     }
 }
