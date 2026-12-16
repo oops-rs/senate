@@ -10,7 +10,7 @@ Senate is a long-lived deliberation and governance system for people and autonom
 
 - the in-process Built-in Session (`senate-speaker`) is disabled in configuration or compiled out of `senated` (`--no-default-features`),
 - a model provider is unreachable, rate-limited, or unconfigured (zero model API keys on the server),
-- an external native coding agent (`codex`, `claude`, `agy`), ACP worker, or A2A agent serves as Speaker or desk secretary instead of `BasisBrain`,
+- an external Secretary handles work while native, ACP and A2A participants retain their existing permissions,
 - an appointed secretary hibernates, fails to wake, or has its appointment revoked mid-flight, or
 - `senated` restarts after a crash.
 
@@ -553,7 +553,8 @@ The following items are intentionally **not** part of this refactoring and remai
 1. **Extended Chat Cards & Multi-Turn Conversational Mode (`builtin-speaker` optional):** When `senated` runs without the in-process `senate-speaker` actor, `ChatCoordinator` handles `/bind`, `/unbind`, core slash commands (`/status`, `/brief`, `/memory`, `/forget`, `/correct`, `/decide`, `/tell`), `@bot` desk delegation, and text mirroring, whereas companion `[Agents]` group management, live debounced presence/pinned task cards, interactive v1 proposal voting cards in chat, 1:1 DM approval cards, and multi-turn `SpeakerMode::Agent` remain in the optional `senate-speaker` component. (All underlying governance proposals, agendas, standing orders, and approvals remain available via CLI, HTTP, MCP, and `Senate.app`.)
 2. **Containerized `/work` Runs (`senate-work`):** Headless container coding runs configured via `[work]` remain gated on the `builtin-speaker` compile-time feature; standard hosted native sessions (`senate spawn`) are unaffected.
 3. **Polling without Built-in.** No idle timer wakes an external Secretary. Work appears when an authorized worker requests `list_tasks`. A poll does not register a triager or delay deterministic dispatch. Explicit enqueue and `set_external_triager` remain available to embedding hosts. The memory scan API covers memory tasks only.
-4. **Explicitly Deferred Future Features (Not Shipped):**
+4. **Transport and authority.** The public work endpoint checks the authenticated principal, actor and appointment or task grant. A live, published coding session must also pass local IPC checks. Managed ACP explicitly refuses `SecretaryWork`, even for a name appearing in the office roster. An A2A endpoint name alone cannot prove a local session. Use an authenticated worker for polling. Delivery to an adapter does not establish that it can act as an operator.
+5. **Explicitly Deferred Future Features (Not Shipped):**
    - Automatic background "Dreaming" or autonomous cross-committee experience synthesis.
    - Vector database indexing, automatic wiki generation, or automatic edits to repository `AGENTS.md` files.
    - Automatic long-running Chair context rotation (native conversation compaction tracking remains observational).
