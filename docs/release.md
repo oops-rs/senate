@@ -33,6 +33,17 @@ missing agy executable skips those tests on unprovisioned runners.
 SENATE_REQUIRE_REAL_HARNESSES=1 cargo test --locked -p senate --test real_harnesses --test multi_instance_and_upgrades --test agy_zero_global --test agy_review_regressions
 ```
 
+On macOS, use isolated temporary homes, installed tools and the loopback
+providers for the context and strict ACP checks. These tests require Python 3
+and `sandbox-exec`. Keep the Cargo registry available for the offline probe.
+
+```sh
+SENATE_REQUIRE_REAL_HARNESSES=1 cargo test --locked -p senate-machine --test context_real
+SENATE_REQUIRE_REAL_HARNESSES=1 cargo test --locked -p senate-e2e --test suite acp::real::isolated_agy_round_trip -- --ignored --exact
+```
+
+Review [ACP source compatibility](acp-migration.md) when preparing packages.
+
 ### Retiring a PostgreSQL log
 
 Senate refuses `postgres://` and `postgresql://` URLs with an invalid

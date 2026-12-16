@@ -113,9 +113,14 @@ See [Setup & Deployment — Uninstall](docs/setup.md#uninstall) for exactly what
 - **[Native macOS Companion App](apps/macos/README.md)** — SwiftUI menu-bar app for live inboxes, approvals, Speaker's desk, and history.
 - **Specialized guides:** [Observe a Senate](docs/observe.md) · [Build your own scene](docs/observe/build-your-own-scene.md) · [Chat Gateway IPC](docs/chat-gateway-ipc.md) · [Person Guard](docs/person-guard.md) · [Worker Credentials](docs/worker-credentials.md) · [Release Process](docs/release.md)
 
-The oops-rs stack uses [agentamer](https://github.com/oops-rs/agentamer) as its
-standalone native-agent hosting library. Senate supplies the session, approval
-and delivery policies described in [Local agent hosting](docs/host-runtime.md).
+[Agentamer 0.2.0](https://github.com/oops-rs/agentamer) hosts native agents,
+runs the ACP client and reads native transcript metadata. Senate controls
+[session ownership and delivery](docs/host-runtime.md) and
+[ACP permissions and restoration](docs/acp-migration.md).
+
+Run `senate context demo --history` to inspect a local session named `demo`.
+The [context report](docs/context.md) separates current occupancy from
+observed usage and shows compaction evidence when available.
 
 <details>
 <summary>Workspace Crates</summary>

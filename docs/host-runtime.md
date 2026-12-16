@@ -9,8 +9,10 @@ the process. These distinctions determine the library boundary.
 ## External dependency
 
 Senate uses the published [Agentamer](https://github.com/oops-rs/agentamer)
-0.2.0 crate with default features disabled. Machine enables `runtime` and
-`acp`. Bridge uses `acp` for CLI types. Tests can enable `test-support`
+0.2.0 crate with default features disabled. Machine enables `runtime`, `acp` and
+the three [native transcript readers](context.md). Bridge requests only
+`acp` directly for CLI types. Cargo unifies these features in builds that
+include Machine. Tests can enable `test-support`
 and `acp-test-support`. IPC uses only the Windows primitives on Windows.
 See [release order](release.md#native-host-dependency) and
 [ACP migration](acp-migration.md) for the package and permission changes.
@@ -40,7 +42,7 @@ senate -> senate-bridge -> senate-machine
 senated                 -> senate-machine
 senate-app-core (UniFFI) -> senate-machine
 senate-machine -> senate-ipc -> senate-a2a, senate-core, HTTP/SSE
-               -> agentamer (runtime, acp) -> third-party crates only
+               -> agentamer (runtime, acp, transcript-codex/claude/agy) -> third-party crates only
 senate-ipc     -> agentamer (Windows only, default features off)
 independent-consumer -> agentamer (runtime)
 ```
@@ -52,7 +54,8 @@ policy. The machine adapter translates native choices, times and evidence
 into domain types. Rust types shared with the old API use re-exports, including
 the Windows helpers, Claude permission observations, Codex WebSocket module,
 trust functions and terminal program status. Existing `senate_machine::host`
-and bridge re-exports remain. There is no new wire format or SQLite migration.
+and bridge re-exports remain. The local context operations and history
+index table are additive. The committee log format stays unchanged.
 
 ## What moved and who owns it
 

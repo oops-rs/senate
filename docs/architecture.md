@@ -762,6 +762,13 @@ the three native transcript readers for [session context](context.md). On Window
 IPC uses the library's Windows primitives with default features disabled.
 The machine adapter owns the detached helper protocol, admission, recovery,
 approvals, delivery, hook ownership checks and localized diagnostics.
+For interactive and hosted ACP, the daemon requests live occupancy at
+registration. Only the registered client process may send snapshots over
+local IPC. The daemon rechecks the live session, native ID and incarnation
+under the history lock shared with deletion. Native accounting and ACP
+occupancy have separate encrypted fields in the search index. Neither
+can acknowledge a delivery or amend the committee log.
+
 See the [release order](release.md#native-host-dependency) for dependency updates.
 The daemon and apps never build the command line.
 

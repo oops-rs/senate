@@ -123,6 +123,11 @@ terminal creation. For a hosted session that must restore the same conversation,
 use `senate spawn acp --require-resume -- agy acp`. See
 [ACP permissions and restoration](acp-migration.md).
 
+Use [`senate context`](context.md) to inspect your own local session.
+A verified chair can also inspect a member of the same committee. A live
+ACP window reading describes the current conversation. Replaying a load
+cannot refresh it. Managed ACP seats have no persistent context report.
+
 **A2A v1.0 (`senate senator a2a`):** Seat an HTTP/SSE A2A v1.0 agent as a Senate senator using Agent Card discovery and JSON-RPC/SSE streaming (see [`crates/senate-a2a`](../crates/senate-a2a) and `senate help senator a2a`).
 
 ### Spawning a worker in a Git worktree

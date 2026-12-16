@@ -77,7 +77,10 @@ registration. New and restored sessions receive current MCP configuration.
 Senate keeps its JSON record and append-only JSONL under `$SENATE_HOME/acp`.
 Replay is display-only. Timeline continues to fold tool results by ID and
 read existing messages and reasoning under the same access rules. Usage
-updates feed the UI. Neither usage events nor raw capabilities enter JSONL.
+updates feed the UI. With [context observation](context.md) enabled, a new
+daemon also sets `observe_acp` on registration. The client sends the latest
+live snapshot via local `acp_usage` IPC. Older replies omit the flag and
+leave reporting off. Neither usage events nor raw capabilities enter JSONL.
 A delivery receipt confirms local acceptance of a prompt. Completion of a
 Senate task requires separate application evidence.
 

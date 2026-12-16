@@ -33,7 +33,20 @@ is separate from the sum of observed requests. Neither is a billing ledger.
 | Codex | Thread-bound JSONL, observed requests, cumulative counters, model and available capacity | Full compaction with matching presentation notices collapsed |
 | Claude Code | Primary session JSONL, streaming corrections and cache components, excluding sidechains | Full compaction and microcompaction counted separately |
 | agy | Root UUID SQLite database and live WAL, supported generation rows and tool steps | Step 23 is a checkpoint. Its presence alone does not establish semantic compaction. |
-| ACP | No native transcript reader. The `record_acp_occupancy` adapter accepts live used and capacity values for the matching logical session, native ID and incarnation. | Replay is ignored. The runtime must feed the adapter for live occupancy to appear. |
+| ACP | Interactive and hosted clients report live used tokens and capacity after registration. | Replay provides no fresh measurement. ACP has no native transcript reader. |
+
+For example, in the synthetic Codex fixture, `senate context demo --history`
+shows a last input of 50 tokens, five output tokens and one compaction.
+Current occupancy remains unknown. An ACP agent reporting 37 used out of
+4,096 instead supplies a window measurement. This adds no observed request.
+
+Live ACP readings take precedence for occupancy only. The daemon accepts
+updates from the adapter process for the same logical session, native
+conversation and incarnation. It timestamps receipt. A slow or unavailable
+daemon can miss intermediate updates. Check the timestamp and live flag
+before acting on a saved reading. Senate never pairs conversations by
+similar names, directories or timestamps. Managed ACP registrations exist
+only in memory and have no durable observation target.
 
 Use `--history` for up to 128 recent boundaries and comparisons over 10, 20
 and 40 observed requests. Repeat `--window N` to choose sizes from 1 to 128.
@@ -62,7 +75,8 @@ enabled = true
 fingerprints = false
 ```
 
-Setting `enabled = false` stops background and on-demand context polling.
+Setting `enabled = false` stops background and on-demand context polling
+and disables ACP storage. New ACP registrations then start no reporter.
 History, search and activity statistics retain their own readers. The
 existing low-priority history worker coalesces file metadata changes on its
 five-second tick, including changes to the agy WAL. It skips context reads

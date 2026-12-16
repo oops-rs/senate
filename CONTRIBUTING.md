@@ -31,6 +31,20 @@ cargo test --locked --workspace --no-fail-fast -- --test-threads=4
 
 For tests that launch subprocesses, use temporary homes and the [test environment helpers](crates/senate-machine/src/testenv.rs). An inherited hook or socket can send test traffic to a real session. The [release guide](docs/release.md) lists additional checks that require installed harnesses. Report which ran and which skipped.
 
+For [ACP](docs/acp-migration.md) or [context](docs/context.md) changes, check the
+local adapter, replay and storage together in the isolated environment above.
+
+```sh
+cargo test --locked -p senate-machine --lib context
+cargo test --locked -p senate-e2e --test acp_lifecycle
+cargo test --locked -p senate-e2e --test suite acp
+cargo test --locked -p senate --test context_cli
+```
+
+The [integration measurements](docs/agentamer-validation.md) include synthetic
+workloads. Select ignored tests by exact name. The separate live ACP smoke test
+requires an account and may incur charges.
+
 For native app changes, see the [macOS](apps/macos/README.md) and [iOS](apps/ios/README.md) guides. For documentation changes, check links and examples against the current implementation.
 
 ## Open a pull request
