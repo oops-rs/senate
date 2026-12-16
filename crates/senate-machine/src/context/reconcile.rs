@@ -125,7 +125,7 @@ pub fn reconcile_report(input: ReconcileInput<'_>) -> SessionContextReport {
     if !input.config.enabled {
         return SessionContextReport {
             session_id: identity.logical_session_id.clone(),
-            native_session_id: identity.native_session_id.clone(),
+            native_session_id: None,
             incarnation: identity.incarnation,
             runtime: identity.runtime,
             senator: input.seat.senator,
@@ -160,13 +160,19 @@ pub fn reconcile_report(input: ReconcileInput<'_>) -> SessionContextReport {
                 .is_none_or(|(native_id, acp_id)| native_id == acp_id)
     });
 
-    let native_session_id = identity
-        .native_session_id
-        .clone()
-        .or_else(|| input.native.and_then(|n| n.snapshot.session_id.clone()))
-        .or_else(|| valid_acp.and_then(|a| a.native_session_id.clone()));
-
-    let context = build_context_window(input.native, valid_acp);
+    let native_session_id = if identity.runtime == Runtime::Acp {
+        None
+    } else {
+        identity.native_session_id.clone()
+    };
+    let historical = valid_acp
+        .filter(|_| !input.seat.live)
+        .map(|a| a.observed_at);
+    let valid_acp = valid_acp.filter(|_| input.seat.live);
+    let mut context = build_context_window(input.native, valid_acp);
+    if context.observed_at.is_none() {
+        context.observed_at = historical;
+    }
     let requests = build_request_activity(input.native, valid_acp);
     let compaction = build_compaction_summary(input.native, input.include_history);
     let tools = build_tool_activity(input.native, input.config.fingerprints);
@@ -180,7 +186,7 @@ pub fn reconcile_report(input: ReconcileInput<'_>) -> SessionContextReport {
         _ => (Vec::new(), Vec::new()),
     };
 
-    let quality = build_quality(
+    let mut quality = build_quality(
         input.native,
         valid_acp,
         input.unavailable_reason,
@@ -188,6 +194,7 @@ pub fn reconcile_report(input: ReconcileInput<'_>) -> SessionContextReport {
         input.last_discontinuity_at,
     );
 
+    quality.last_observed_at = quality.last_observed_at.max(historical);
     SessionContextReport {
         session_id: identity.logical_session_id.clone(),
         native_session_id,
@@ -206,6 +213,24 @@ pub fn reconcile_report(input: ReconcileInput<'_>) -> SessionContextReport {
         quality,
         recent_windows,
         boundary_comparisons,
+    }
+}
+
+impl SessionContextReport {
+    /// Also protect the CLI when an older daemon sends unfiltered labels.
+    pub fn redact_private_labels(&mut self) {
+        if self.runtime == Runtime::Acp {
+            self.native_session_id = None;
+            for b in self
+                .compaction
+                .last_boundary
+                .iter_mut()
+                .chain(&mut self.compaction.boundaries)
+            {
+                b.native_session_id = None;
+            }
+        }
+        self.requests.model = self.requests.model.as_deref().and_then(safe_model);
     }
 }
 
@@ -241,11 +266,34 @@ fn build_context_window(
 }
 
 fn safe_model(model: &str) -> Option<String> {
+    let lower = model.to_ascii_lowercase();
+    let reserved = [
+        "secret",
+        "token",
+        "password",
+        "credential",
+        "bearer",
+        "api_key",
+        "api-key",
+        "apikey",
+        "http",
+        "sk-",
+        "sk_",
+        "ghp_",
+        "github_pat",
+        "xox",
+        "akia",
+        "eyj",
+        "private",
+        "sentinel",
+    ];
     (!model.is_empty()
+        && !reserved.iter().any(|s| lower.contains(s))
+        && !model.split(['.', '_', '-']).any(|s| s.len() > 24)
         && model.len() <= 100
         && model
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-:".contains(&c)))
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
     .then(|| model.to_owned())
 }
 
@@ -300,7 +348,8 @@ fn build_compaction_summary(
         } else {
             native.usage_since_last_boundary
         },
-        requests_since_last_boundary: native.requests_since_last_boundary,
+        requests_since_last_boundary: (!native.snapshot.order_uncertain)
+            .then_some(native.requests_since_last_boundary),
         tool_calls_since_last_boundary: native.tool_calls_since_last_boundary,
         tool_output_bytes_since_last_boundary: native.tool_output_bytes_since_last_boundary,
         last_boundary: native.boundaries.back().cloned(),
@@ -379,9 +428,11 @@ fn build_quality(
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
+            let missing_usage = native.missing_usage || !native.unresolved.is_empty();
             let partial = unavailable_reason.is_some()
+                || native.dedup_limited
                 || native.missing_timestamp
-                || native.missing_usage
+                || missing_usage
                 || snap.requests == 0
                 || snap.incomplete_requests > 0
                 || snap.diagnostics > 0
@@ -407,9 +458,8 @@ fn build_quality(
                 order_uncertain: snap.order_uncertain,
                 diagnostics_count: snap.diagnostics,
                 missing_timestamp: native.missing_timestamp,
-                missing_usage: native.missing_usage
-                    || snap.requests == 0
-                    || snap.incomplete_requests > 0,
+                dedup_limited: native.dedup_limited,
+                missing_usage: missing_usage || snap.requests == 0 || snap.incomplete_requests > 0,
                 sidechain_excluded: snap.excluded,
                 missing_volume_events: snap.volume.missing,
                 acp_live_present,

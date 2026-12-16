@@ -157,6 +157,17 @@ impl ResolvedSessionSource {
     }
 }
 
+/// Private occupancy updates compare a session-scoped digest. Never put
+/// the opaque resume credential in the daemon socket message.
+pub(crate) fn acp_reference(session: &str, native: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(session.as_bytes());
+    digest.update([0]);
+    digest.update(native.as_bytes());
+    hex::encode(digest.finalize())
+}
+
 fn valid_native_token_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -201,7 +212,7 @@ pub fn resolve_identity(home: &Path, session: &Session) -> SessionIdentityBindin
             let paths = Paths::new(home);
             crate::acp::state::load(&paths, &session.session_id)
                 .and_then(|record| record.agent_session)
-                .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+                .filter(|id| !id.is_empty() && id.len() <= 4096)
         }
     };
     SessionIdentityBinding {

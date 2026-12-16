@@ -228,12 +228,13 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
     assert_eq!(report.context.capacity_tokens, Some(4096));
     assert_eq!(report.requests.observed_requests, 0);
     assert!(!bench.laptop().work.join("notes.txt").exists());
-    // A different local process cannot report usage, even with all three IDs.
+    assert!(report.native_session_id.is_none());
+    // A different local process cannot report usage.
     let accepted: bool = bench
         .laptop()
         .ipc(Request::AcpUsage {
             session_id: seat.session_id.clone(),
-            native_id: report.native_session_id.unwrap(),
+            native_id: "unverified".into(),
             incarnation: report.incarnation,
             size: 4096,
             used: 99,

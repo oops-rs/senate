@@ -10,6 +10,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShadowAccountingDifference {
+    MissingUsageCoverage,
     /// Codex total-only `token_count` snapshot charged in legacy `stats::Scan`
     /// while `agentamer` records `reported` totals with 0 observed requests.
     CodexTotalOnlySnapshot,
@@ -114,8 +115,11 @@ pub fn shadow_compare_stats(
         differences.push(ShadowAccountingDifference::CompactionNoticesDeduplicated);
     }
 
-    let input_matches = rec_in.unwrap_or(0) == legacy.input_tokens;
-    let output_matches = rec_out.unwrap_or(0) == legacy.output_tokens;
+    if rec_in.is_none() || rec_out.is_none() {
+        differences.push(ShadowAccountingDifference::MissingUsageCoverage);
+    }
+    let input_matches = rec_in == Some(legacy.input_tokens);
+    let output_matches = rec_out == Some(legacy.output_tokens);
     if !input_matches || !output_matches {
         match runtime {
             Runtime::Codex => {

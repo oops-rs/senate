@@ -967,7 +967,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             json,
         } => {
             let paths = Paths::from_env()?;
-            let report: ipc::SessionContextReport = runtime(false)?.block_on(async {
+            let mut report: ipc::SessionContextReport = runtime(false)?.block_on(async {
                 let session = ipc::caller_selector(&paths.socket()).await?;
                 if target.as_deref() == Some("chair") && session == ipc::SessionSelector::default()
                 {
@@ -984,6 +984,7 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
                 )
                 .await
             })?;
+            report.redact_private_labels();
             if json {
                 print_json(&report)
             } else {

@@ -56,7 +56,10 @@ fn fixture(runtime: Runtime) -> (tempfile::TempDir, Session, PathBuf) {
 fn opts() -> RefreshOptions<'static> {
     RefreshOptions {
         config: Default::default(),
-        seat: Default::default(),
+        seat: SessionSeatMetadata {
+            live: true,
+            ..Default::default()
+        },
         limits: Default::default(),
         max_batches: 4,
         include_history: true,
@@ -178,7 +181,7 @@ fn codex_duplicates_compactions_windows_and_model_change() {
     let r = report(home.path(), &s);
     assert_eq!(r.context.capacity_tokens, None);
     assert_eq!(r.compaction.semantic_compactions, 2);
-    assert_eq!(r.compaction.requests_since_last_boundary, 0);
+    assert_eq!(r.compaction.requests_since_last_boundary, Some(0));
     assert_eq!(r.requests.model.as_deref(), Some("two"));
     assert!(r.compaction.usage_since_last_boundary.is_empty());
 }
@@ -205,7 +208,7 @@ fn bounded_windows_compare_last_before_first_after_and_trailing_requests() {
     )
     .unwrap();
     assert_eq!(r.requests.observed_requests, 600);
-    assert_eq!(r.compaction.requests_since_last_boundary, 300);
+    assert_eq!(r.compaction.requests_since_last_boundary, Some(300));
     assert_eq!(r.compaction.usage_since_last_boundary.input, Some(135150));
     assert_eq!(r.boundary_comparisons.len(), 3);
     assert_eq!(r.boundary_comparisons[0].before.input_tokens, Some(300));
@@ -429,7 +432,7 @@ fn agy_wal_correction_resume_checkpoint_and_unsupported_schema() {
     let r = report(home.path(), &s);
     assert_eq!(r.requests.recorded_cumulative.input, Some(92));
     assert_eq!(r.compaction.usage_since_last_boundary.input, Some(36));
-    assert_eq!(r.compaction.requests_since_last_boundary, 1);
+    assert_eq!(r.compaction.requests_since_last_boundary, Some(1));
     s.incarnation += 1;
     generation(&db, 1, 20, Some(2), 24);
     let r = report(home.path(), &s);
@@ -459,6 +462,16 @@ fn agy_unknown_order_suppresses_boundary_sizes() {
     generation(&db, 0, 50, None, 24);
     let r = report(home.path(), &s);
     assert!(r.quality.order_uncertain);
+    let data = serde_json::to_value(&r).unwrap();
+    assert!(data["compaction"]["requests_since_last_boundary"].is_null());
+    assert!(data["compaction"]["last_boundary"]["requests_before"].is_null());
+    for (locale, label) in [
+        (senate_core::Locale::En, "Unknown since last boundary"),
+        (senate_core::Locale::Zh, "距上次边界 未知"),
+    ] {
+        let text = format_context_report(&r, true, None, Utc::now(), locale);
+        assert!(text.contains(label), "{text}");
+    }
     let b = r.compaction.last_boundary.unwrap();
     assert!(
         b.order_uncertain
@@ -1366,4 +1379,114 @@ async fn context_acp_costs() {
         peer.await.unwrap().unwrap();
     }
     eprintln!("100 joined {:?}", start_time.elapsed());
+}
+
+#[test]
+fn opaque_ids_and_models_are_private_and_ended_occupancy_is_unknown() {
+    let (home, s, _) = fixture(Runtime::Acp);
+    for (len, model) in [
+        (90, "sk-SENTINEL"),
+        (257, "https://token"),
+        (4096, "TOKEN_SECRET"),
+    ] {
+        let mut session = s.clone();
+        session.incarnation = len as u64;
+        let native = format!("SECRET{}", "a".repeat(len - 6));
+        crate::acp::state::save(
+            &crate::paths::Paths::new(home.path()),
+            &s.session_id,
+            &crate::acp::state::Record {
+                agent_session: Some(native.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let now = Utc::now();
+        let rec = AcpOccupancyRecord {
+            logical_session_id: s.session_id.clone(),
+            incarnation: session.incarnation,
+            native_session_id: Some(native),
+            used_tokens: 11,
+            window_size_tokens: 30,
+            model: Some(model.into()),
+            observed_at: now,
+        };
+        assert!(record_acp_occupancy(home.path(), rec, Default::default(), false).unwrap());
+        let live = report(home.path(), &session);
+        assert_eq!(live.context.occupancy_tokens, Some(11));
+        assert!(live.native_session_id.is_none() && live.requests.model.is_none());
+        assert!(!serde_json::to_string(&live).unwrap().contains("SECRET"));
+        let past = observe_session(
+            home.path(),
+            &session,
+            RefreshOptions {
+                seat: Default::default(),
+                ..opts()
+            },
+            || false,
+        )
+        .unwrap();
+        assert!(!past.quality.acp_live_present);
+        assert_eq!(past.context.occupancy_tokens, None);
+        assert_eq!(past.quality.last_observed_at, Some(now));
+        for locale in [senate_core::Locale::En, senate_core::Locale::Zh] {
+            let text = format_context_report(&past, false, None, now, locale);
+            assert!(!text.contains("[ACP"));
+        }
+    }
+}
+
+#[test]
+fn dated_claude_missing_usage_and_late_corrections() {
+    let (home, s, path) = fixture(Runtime::Claude);
+    let mut missing = assistant("b", 3);
+    missing["message"]["id"] = json!("second");
+    missing["message"]["usage"] = Value::Null;
+    let boundary = json!({"type":"system","sessionId":ID,"subtype":"compact_boundary"});
+    append(&path, &[assistant("a", 2), boundary.clone(), missing]);
+    let partial = report(home.path(), &s);
+    assert!(partial.quality.missing_usage);
+    assert_eq!(partial.quality.coverage, CoverageState::Partial);
+    let mut corrected = assistant("c", 3);
+    corrected["message"]["id"] = json!("second");
+    append(&path, &[corrected, boundary]);
+    assert!(!report(home.path(), &s).quality.missing_usage);
+    let mut first = assistant("d", 4);
+    first["message"]["usage"]["input_tokens"] = json!(999);
+    append(&path, &[first]);
+    let r = report(home.path(), &s);
+    assert_eq!(r.compaction.boundaries.len(), 2);
+    assert_eq!(r.compaction.boundaries[0].before_input_tokens, None);
+}
+
+#[test]
+fn distant_duplicates_qualify_coverage_and_zero_is_not_missing() {
+    let (home, s, path) = fixture(Runtime::Claude);
+    append(
+        &path,
+        &[json!({"type":"user","sessionId":ID,"message":{"content":"hi"}})],
+    );
+    let diff = shadow_compare_stats(s.runtime, &path, Some(ID)).unwrap();
+    assert_eq!(diff.legacy_input_tokens, 0);
+    assert!(
+        diff.differences
+            .contains(&shadow::ShadowAccountingDifference::MissingUsageCoverage)
+    );
+    for n in (0..260).chain([0]) {
+        let mut row = assistant(&format!("a{n}"), 3);
+        row["message"]["id"] = json!(format!("m{n}"));
+        append(&path, &[row]);
+    }
+    let r = report(home.path(), &s);
+    assert!(r.quality.dedup_limited);
+    assert_eq!(r.quality.coverage, CoverageState::Partial);
+    let (home, s, path) = fixture(Runtime::Codex);
+    append(&path, &[meta()]);
+    for n in (0..130).chain([0]) {
+        append(
+            &path,
+            &[compact(&format!("w{n}")), count(n + 1, n + 1, 1, 1)],
+        );
+    }
+    assert!(report(home.path(), &s).quality.dedup_limited);
 }

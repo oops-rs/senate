@@ -528,7 +528,8 @@ impl Front {
             Some(process)
         } else {
             let ancestry = kernel_process::ancestors(peer, 64).map_err(|_| no_owner())?;
-            let candidate = if privileged {
+            // A waking seat needs its configured runtime, even when an unrelated ancestor shares its process name.
+            let candidate = if privileged || sleeping {
                 let expected = self
                     .native_runtime_path(report.runtime)
                     .ok_or_else(no_owner)?;

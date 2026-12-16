@@ -11,7 +11,7 @@ impl Front {
     pub(super) async fn acp_usage(
         self: &Arc<Self>,
         peer: Option<u32>,
-        record: context::AcpOccupancyRecord,
+        mut record: context::AcpOccupancyRecord,
     ) -> Result<bool, IpcError> {
         if !self.primary().config.context.enabled || peer.is_none() {
             return Ok(false);
@@ -28,11 +28,21 @@ impl Front {
                 || !session.is_live()
                 || session.claude_pid != peer
                 || shared.hosts.unpublished(id)
-                || !record.matches_identity(&context::resolve_identity(&shared.home, &session))
+                || session.incarnation != record.incarnation
             {
                 return Ok(false);
             }
             front.verify_session_instance(peer, &session)?;
+            let Some(native) = context::resolve_identity(&shared.home, &session).native_session_id
+            else {
+                return Ok(false);
+            };
+            if record.native_session_id.as_deref()
+                != Some(&context::source::acp_reference(id, &native))
+            {
+                return Ok(false);
+            }
+            record.native_session_id = Some(native);
             context::record_acp_occupancy(&shared.home, record, shared.config.context, false)
                 .map_err(|_| IpcError::bad_request("ACP context unavailable"))
         })
@@ -299,6 +309,7 @@ mod tests {
         use ipc::AcpPermissionChange::*;
         let home = tempfile::tempdir()?;
         let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+        let front = Arc::new(front);
         let mut reg = registration(home.path(), "adapter");
         let pid = std::process::id();
         reg.session_id = "acp:test".into();

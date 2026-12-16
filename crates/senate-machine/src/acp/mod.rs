@@ -81,6 +81,7 @@ struct UsageReporter {
 
 impl UsageReporter {
     fn start(socket: PathBuf, session_id: String, native_id: String, incarnation: u64) -> Self {
+        let native_id = crate::context::source::acp_reference(&session_id, &native_id);
         let (latest, mut updates) = tokio::sync::watch::channel((0, 0));
         let task = tokio::spawn(async move {
             while updates.changed().await.is_ok() {

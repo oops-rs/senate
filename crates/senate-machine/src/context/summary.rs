@@ -257,12 +257,18 @@ pub fn format_context_report(
         match locale {
             Locale::Zh => format!(
                 "距上次边界 {}（总计 {}）",
-                format_number(report.compaction.requests_since_last_boundary),
+                report
+                    .compaction
+                    .requests_since_last_boundary
+                    .map_or_else(unknown, format_number),
                 format_number(report.requests.observed_requests)
             ),
             Locale::En => format!(
                 "{} since last boundary ({} total)",
-                format_number(report.compaction.requests_since_last_boundary),
+                report
+                    .compaction
+                    .requests_since_last_boundary
+                    .map_or_else(unknown, format_number),
                 format_number(report.requests.observed_requests)
             ),
         }
@@ -336,6 +342,10 @@ pub fn format_context_report(
             Locale::En => format!(" ({} source resets)", report.quality.discontinuities),
         };
         coverage_text.push_str(&note);
+    }
+
+    if report.quality.dedup_limited {
+        coverage_text.push_str(locale.pick("（超出去重范围）", " (deduplication limit reached)"));
     }
 
     let updated_text = report
@@ -416,7 +426,7 @@ pub fn format_context_report(
                         .map_or_else(|| "-".to_owned(), format_number),
                     b.after_input_tokens
                         .map_or_else(|| "-".to_owned(), format_number),
-                    format_number(b.requests_before),
+                    b.requests_before.map_or_else(unknown, format_number),
                     format_number(b.tool_calls_before),
                     format_bytes(b.tool_output_bytes_before),
                 ]

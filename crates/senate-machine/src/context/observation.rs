@@ -22,7 +22,7 @@ use crate::session::Runtime;
 
 /// Reader schema version stored alongside persisted cursors and aggregates.
 /// Bumping this version triggers an atomic rescan on next observation.
-pub const READER_STATE_VERSION: u32 = 2;
+pub const READER_STATE_VERSION: u32 = 3;
 
 /// Default request-window sizes used for `--history` comparisons when the
 /// caller specifies no explicit `--window`.
@@ -267,7 +267,8 @@ pub struct CompactionBoundaryRecord {
     pub after_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_peak_input_tokens: Option<u64>,
-    pub requests_before: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_before: Option<u64>,
     pub tool_calls_before: u64,
     pub tool_output_bytes_before: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -284,7 +285,8 @@ pub struct CompactionSummaryView {
     pub unknown_boundaries: u64,
     #[serde(default, skip_serializing_if = "TokenUsageView::is_empty")]
     pub usage_since_last_boundary: TokenUsageView,
-    pub requests_since_last_boundary: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_since_last_boundary: Option<u64>,
     pub tool_calls_since_last_boundary: u64,
     pub tool_output_bytes_since_last_boundary: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,6 +499,8 @@ pub struct ObservationQualityView {
     #[serde(default)]
     pub missing_volume_events: u64,
     #[serde(default)]
+    pub dedup_limited: bool,
+    #[serde(default)]
     pub acp_live_present: bool,
     #[serde(default)]
     pub native_transcript_present: bool,
@@ -540,6 +544,10 @@ pub struct ContextObservationState {
     pub unknown_boundaries: u64,
     pub total_boundaries_observed: u64,
     pub current_segment: u64,
+    #[serde(default)]
+    pub dedup_limited: bool,
+    #[serde(default)]
+    pub(super) unresolved: VecDeque<String>,
     pub missing_timestamp: bool,
     pub missing_usage: bool,
     pub usage_since_last_boundary: TokenUsageView,
@@ -581,6 +589,27 @@ impl ContextObservationState {
             return;
         }
 
+        if self.runtime == Runtime::Claude
+            && let Some(id) = event.request_id.as_ref()
+        {
+            if event.kind == Kind::Usage && event.usage.is_some() {
+                self.unresolved.retain(|pending| pending != id);
+            } else if matches!(
+                event.kind,
+                Kind::Message(agentamer::transcript::Role::Assistant) | Kind::ToolCall
+            ) && !self
+                .window_ring
+                .iter()
+                .any(|r| r.request_id.as_ref() == Some(id))
+                && !self.unresolved.contains(id)
+            {
+                if self.unresolved.len() >= MAX_WINDOW_RING {
+                    self.unresolved.pop_front();
+                    self.missing_usage = true;
+                }
+                self.unresolved.push_back(id.clone());
+            }
+        }
         if matches!(event.kind, Kind::Usage | Kind::Compaction(_)) && event.timestamp.is_none() {
             self.missing_timestamp = true;
         }
@@ -640,12 +669,13 @@ impl ContextObservationState {
                 before_input_tokens,
                 after_input_tokens: None,
                 previous_peak_input_tokens,
-                requests_before: seg_requests,
+                requests_before: (!self.snapshot.order_uncertain).then_some(seg_requests),
                 tool_calls_before: seg_tools,
                 tool_output_bytes_before: seg_tool_bytes,
                 order_uncertain: self.snapshot.order_uncertain,
             };
             if self.boundaries.len() >= MAX_BOUNDARIES {
+                self.dedup_limited = true;
                 self.boundaries.pop_front();
             }
             self.boundaries.push_back(record);
@@ -668,6 +698,7 @@ impl ContextObservationState {
         if self.snapshot.order_uncertain && !was_uncertain {
             for last in &mut self.boundaries {
                 last.order_uncertain = true;
+                last.requests_before = None;
                 last.before_input_tokens = None;
                 last.after_input_tokens = None;
                 last.previous_peak_input_tokens = None;
@@ -680,6 +711,11 @@ impl ContextObservationState {
                     return;
                 };
                 if requests_after > requests_before {
+                    if requests_after.saturating_add(self.total_boundaries_observed) > 256
+                        || (self.runtime == Runtime::Claude && requests_after > 128)
+                    {
+                        self.dedup_limited = true;
+                    }
                     self.usage_since_last_boundary.replace_contribution(
                         TokenUsageView::default(),
                         TokenUsageView::from_agentamer(raw_usage),
@@ -723,7 +759,20 @@ impl ContextObservationState {
                         .find(|e| e.request_id.as_deref() == Some(req_id))
                     {
                         let old = entry.usage;
-                        entry.usage.merge_update(raw_usage, event.runtime);
+                        let changed = entry.usage.merge_update(raw_usage, event.runtime);
+                        // Agentamer supplies corrected evidence only for the
+                        // latest boundary. Invalidate older adjacent segments.
+                        if changed && self.runtime == Runtime::Claude {
+                            for b in self.boundaries.iter_mut().rev().skip(1) {
+                                if b.ordinal == entry.segment + 1 {
+                                    b.before_input_tokens = None;
+                                    b.previous_peak_input_tokens = None;
+                                }
+                                if b.ordinal == entry.segment {
+                                    b.after_input_tokens = None;
+                                }
+                            }
+                        }
                         if entry.segment == self.current_segment {
                             self.usage_since_last_boundary
                                 .replace_contribution(old, entry.usage);
