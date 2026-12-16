@@ -36,6 +36,7 @@ pub(crate) const SCHEMA: &str = "
         fingerprints INTEGER NOT NULL DEFAULT 0,
         acp BLOB
     );
+    CREATE INDEX IF NOT EXISTS context_keyed ON context_observations(fingerprints) WHERE fingerprints<>0;
     COMMIT;
 ";
 
@@ -85,6 +86,7 @@ pub fn record_acp_occupancy(
 ) -> Result<bool> {
     if !config.enabled
         || replaying
+        || record.window_size_tokens == 0
         || record
             .native_session_id
             .as_deref()

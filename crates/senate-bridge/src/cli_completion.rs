@@ -612,13 +612,19 @@ pub(super) fn prefix_option<T: Clone + Send + Sync + 'static>(name: &str) -> Opt
 }
 
 pub(super) fn context() -> Vec<CompletionCandidate> {
-    let mut choices = history();
-    choices.push(CompletionCandidate::new("chair"));
-    choices
+    history_choices(true)
 }
 
 pub(super) fn history() -> Vec<CompletionCandidate> {
-    let roles = request::<Vec<String>>(&Request::SessionRoleNames).unwrap_or_default();
+    history_choices(false)
+}
+
+fn history_choices(context: bool) -> Vec<CompletionCandidate> {
+    let mut roles = request::<Vec<String>>(&Request::SessionRoleNames).unwrap_or_default();
+    if context {
+        roles.retain(|role| role.ends_with("::chair"));
+        roles.push("chair".to_owned());
+    }
     let rows = request::<ipc::SessionHistoryReply>(&Request::SessionHistory {
         committee: None,
         before: None,

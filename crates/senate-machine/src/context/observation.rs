@@ -22,7 +22,7 @@ use crate::session::Runtime;
 
 /// Reader schema version stored alongside persisted cursors and aggregates.
 /// Bumping this version triggers an atomic rescan on next observation.
-pub const READER_STATE_VERSION: u32 = 1;
+pub const READER_STATE_VERSION: u32 = 2;
 
 /// Default request-window sizes used for `--history` comparisons when the
 /// caller specifies no explicit `--window`.
@@ -32,8 +32,9 @@ pub const DEFAULT_COMPARISON_WINDOWS: [u64; 3] = [10, 20, 40];
 pub const MAX_COMPARISON_WINDOW: u64 = 128;
 
 const MAX_BOUNDARIES: usize = 128;
-const MAX_WINDOW_RING: usize = 128;
-const MAX_BOUNDARY_WINDOW: usize = MAX_WINDOW_RING;
+// Match Agentamer's correction horizon even when the exposed window is smaller.
+const MAX_WINDOW_RING: usize = 256;
+const MAX_BOUNDARY_WINDOW: usize = MAX_COMPARISON_WINDOW as usize;
 const MAX_PENDING_CALLS: usize = 128;
 const MAX_FINGERPRINT_RING: usize = 256;
 
@@ -74,6 +75,43 @@ impl TokenUsageView {
             reasoning_output: u.reasoning,
             visible_output: u.visible,
             total: u.total,
+        }
+    }
+
+    fn replace_contribution(&mut self, old: Self, new: Self) {
+        for (slot, before, after) in [
+            (&mut self.input, old.input, new.input),
+            (&mut self.output, old.output, new.output),
+            (&mut self.cached_input, old.cached_input, new.cached_input),
+            (
+                &mut self.cache_creation_input,
+                old.cache_creation_input,
+                new.cache_creation_input,
+            ),
+            (
+                &mut self.uncached_input,
+                old.uncached_input,
+                new.uncached_input,
+            ),
+            (
+                &mut self.visible_output,
+                old.visible_output,
+                new.visible_output,
+            ),
+            (
+                &mut self.reasoning_output,
+                old.reasoning_output,
+                new.reasoning_output,
+            ),
+            (&mut self.total, old.total, new.total),
+        ] {
+            if let Some(after) = after {
+                *slot = Some(
+                    slot.unwrap_or(0)
+                        .saturating_sub(before.unwrap_or(0))
+                        .saturating_add(after),
+                );
+            }
         }
     }
 
@@ -244,6 +282,8 @@ pub struct CompactionSummaryView {
     pub micro_compactions: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unknown_boundaries: u64,
+    #[serde(default, skip_serializing_if = "TokenUsageView::is_empty")]
+    pub usage_since_last_boundary: TokenUsageView,
     pub requests_since_last_boundary: u64,
     pub tool_calls_since_last_boundary: u64,
     pub tool_output_bytes_since_last_boundary: u64,
@@ -502,6 +542,7 @@ pub struct ContextObservationState {
     pub current_segment: u64,
     pub missing_timestamp: bool,
     pub missing_usage: bool,
+    pub usage_since_last_boundary: TokenUsageView,
     pub requests_since_last_boundary: u64,
     pub tool_calls_since_last_boundary: u64,
     pub tool_output_bytes_since_last_boundary: u64,
@@ -543,7 +584,10 @@ impl ContextObservationState {
         if matches!(event.kind, Kind::Usage | Kind::Compaction(_)) && event.timestamp.is_none() {
             self.missing_timestamp = true;
         }
-        if matches!(event.kind, Kind::Snapshot) && event.usage.is_none() {
+        if matches!(event.kind, Kind::Snapshot)
+            && event.usage.is_none()
+            && event.cumulative.is_some()
+        {
             self.missing_usage = true;
         }
         if let Kind::Compaction(raw_kind) = event.kind {
@@ -608,6 +652,7 @@ impl ContextObservationState {
 
             self.current_segment += 1;
             self.pending_calls.clear();
+            self.usage_since_last_boundary = TokenUsageView::default();
             self.requests_since_last_boundary = 0;
             self.tool_calls_since_last_boundary = 0;
             self.tool_output_bytes_since_last_boundary = 0;
@@ -635,6 +680,10 @@ impl ContextObservationState {
                     return;
                 };
                 if requests_after > requests_before {
+                    self.usage_since_last_boundary.replace_contribution(
+                        TokenUsageView::default(),
+                        TokenUsageView::from_agentamer(raw_usage),
+                    );
                     self.requests_since_last_boundary += 1;
                     if self.requests_since_last_boundary == 1
                         && !self.snapshot.order_uncertain
@@ -667,8 +716,20 @@ impl ContextObservationState {
                         self.post_boundary_window.push_back(entry);
                     }
                 } else if let Some(req_id) = event.request_id.as_deref() {
+                    if let Some(entry) = self
+                        .window_ring
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.request_id.as_deref() == Some(req_id))
+                    {
+                        let old = entry.usage;
+                        entry.usage.merge_update(raw_usage, event.runtime);
+                        if entry.segment == self.current_segment {
+                            self.usage_since_last_boundary
+                                .replace_contribution(old, entry.usage);
+                        }
+                    }
                     for ring in [
-                        &mut self.window_ring,
                         &mut self.pre_boundary_window,
                         &mut self.post_boundary_window,
                     ] {
@@ -709,11 +770,7 @@ impl ContextObservationState {
                         call_id: call_id.clone(),
                         tool_name: event.tool_name.clone(),
                         category,
-                        arg_fingerprint: if self.fingerprints_enabled {
-                            event.fingerprint
-                        } else {
-                            None
-                        },
+                        arg_fingerprint: event.fingerprint,
                     });
                 }
             }
@@ -1007,8 +1064,11 @@ pub fn poll_bounded(
         batches_polled += 1;
         bytes_read = bytes_read.saturating_add(batch.bytes_read);
         events_observed = events_observed.saturating_add(batch.events.len());
-        for event in &batch.events {
-            next_state.observe_event(event);
+        for mut event in batch.events {
+            // Never surface an arbitrary native label as a timestamp. agy
+            // timestamps are decimal Unix seconds, JSONL timestamps RFC3339.
+            event.timestamp = event.timestamp.as_deref().and_then(timestamp);
+            next_state.observe_event(&event);
         }
         next_state.snapshot.pending = batch.pending;
         next_cursor = batch.next;
@@ -1052,6 +1112,18 @@ pub fn scan_full(
         cancel,
         now,
     )
+}
+
+fn timestamp(raw: &str) -> Option<String> {
+    let parsed = if let Some((secs, nanos)) = raw.split_once('.')
+        && nanos.len() == 9
+        && nanos.bytes().all(|b| b.is_ascii_digit())
+    {
+        DateTime::<Utc>::from_timestamp(secs.parse().ok()?, nanos.parse().ok()?)?
+    } else {
+        DateTime::parse_from_rfc3339(raw).ok()?.to_utc()
+    };
+    Some(parsed.to_rfc3339())
 }
 
 fn is_zero(v: &u64) -> bool {

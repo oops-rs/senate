@@ -151,7 +151,8 @@ pub fn reconcile_report(input: ReconcileInput<'_>) -> SessionContextReport {
     }
 
     let valid_acp = input.acp.filter(|acp| {
-        acp.matches_identity(identity)
+        acp.window_size_tokens > 0
+            && acp.matches_identity(identity)
             && input
                 .native
                 .and_then(|n| n.snapshot.session_id.as_ref())
@@ -291,6 +292,14 @@ fn build_compaction_summary(
         checkpoints: native.checkpoints,
         micro_compactions: native.micro_compactions,
         unknown_boundaries: native.unknown_boundaries,
+        usage_since_last_boundary: if native.snapshot.order_uncertain
+            || native.snapshot.overflow
+            || native.boundaries.is_empty()
+        {
+            TokenUsageView::default()
+        } else {
+            native.usage_since_last_boundary
+        },
         requests_since_last_boundary: native.requests_since_last_boundary,
         tool_calls_since_last_boundary: native.tool_calls_since_last_boundary,
         tool_output_bytes_since_last_boundary: native.tool_output_bytes_since_last_boundary,

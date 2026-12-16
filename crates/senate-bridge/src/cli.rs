@@ -268,7 +268,7 @@ enum Cmd {
         #[arg(long)]
         private: bool,
     },
-    #[command(about=cli_help::locale().pick("查看本机会话的上下文、观测用量和压缩边界。","Inspect local context, observed usage and compaction boundaries."))]
+    #[command(about=cli_help::locale().pick("查看本机会话的上下文、观测用量和压缩边界。","Inspect session context, observed usage and compactions."))]
     Context {
         #[arg(add=ArgValueCandidates::new(completion::context),help=cli_help::locale().pick("会话 ID、名称、chair 或 <委员会>::chair。","Session ID, name, chair or <committee>::chair."))]
         session: Option<String>,
