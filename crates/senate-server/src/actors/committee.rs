@@ -74,7 +74,11 @@ pub(crate) struct SeatPolicySnapshot {
 pub(crate) const PROPOSAL_CONFLICT: &str = "proposal conflict: ";
 
 pub(crate) enum CommitteeMsg {
-    Append(Box<NewEvent>, RpcReplyPort<Result<Appended, LogError>>),
+    Append(
+        Box<NewEvent>,
+        Option<Seq>,
+        RpcReplyPort<Result<Appended, LogError>>,
+    ),
     SetChair {
         senator: SenatorName,
         by: Address,
@@ -1090,7 +1094,25 @@ impl Actor for CommitteeActor {
         state: &mut CommitteeState,
     ) -> Result<(), ActorProcessingErr> {
         match message {
-            CommitteeMsg::Append(event, reply) => {
+            CommitteeMsg::Append(event, expected, reply) => {
+                // Serialized with all committee appends. A lost store reply can
+                // leave the fan-out watermark behind the durable head.
+                if let Some(expected) = expected {
+                    let check = match state.args.store.head(&state.args.committee).await {
+                        Ok(head) if head != expected => Err(LogError::Invalid(
+                            "committee changed during decision validation".into(),
+                        )),
+                        Ok(_) if state.archive.archived().is_some() => {
+                            Err(LogError::Invalid(state.archived_refusal()))
+                        }
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = check {
+                        reply_or_log(reply, Err(error));
+                        return Ok(());
+                    }
+                }
                 if let Some(senator) = event.from.as_senator()
                     && state.seats.is_unseated(senator)
                 {

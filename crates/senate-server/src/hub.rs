@@ -2128,7 +2128,17 @@ impl ServerHub {
     async fn commit(&self, event: NewEvent) -> Result<Appended, HubError> {
         let committee = event.committee.clone();
         self.ask_writer(&committee, |reply| {
-            CommitteeMsg::Append(Box::new(event.clone()), reply)
+            CommitteeMsg::Append(Box::new(event.clone()), None, reply)
+        })
+        .await?
+        .map_err(log_error)
+    }
+
+    /// Apply a decision only against the snapshot validated by its caller.
+    async fn commit_if_head(&self, event: NewEvent, head: Seq) -> Result<Appended, HubError> {
+        let committee = event.committee.clone();
+        self.ask_writer(&committee, |reply| {
+            CommitteeMsg::Append(Box::new(event.clone()), Some(head), reply)
         })
         .await?
         .map_err(log_error)
