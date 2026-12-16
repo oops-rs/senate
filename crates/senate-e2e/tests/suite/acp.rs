@@ -32,6 +32,11 @@ struct Bench {
 }
 
 async fn bench() -> Bench {
+    // Keep the host socket path short for sockaddr_un.
+    bench_in(tempfile::tempdir_in("/tmp").unwrap()).await
+}
+
+async fn bench_in(root: tempfile::TempDir) -> Bench {
     let world = Setup::new()
         .without_speaker()
         .server(|c| c.roster.speaker = Some("senator::alice".parse().unwrap()))
@@ -48,8 +53,6 @@ async fn bench() -> Bench {
         ))
         .await
         .unwrap();
-    // Host sockets live below this root: keep it short for sockaddr_un.
-    let root = tempfile::tempdir_in("/tmp").unwrap();
     let mut desk = Desk::new(root.path(), "alice", Locale::En, "");
     let laptop = &mut desk.laptop;
     laptop.config = BridgeConfig::new(&world.server_url(), "tok-alice", name("alice"));
@@ -886,9 +889,36 @@ async fn large_context_during_hosted_work() {
         state::{SessionUpsert, Store},
     };
     use std::{io::Write, time::Instant};
-    let bench = bench().await;
+    // The in-process daemon authorizes native paths against its own
+    // profile. Give only this workload a disposable Codex home.
+    if std::env::var_os("SENATE_LARGE_CONTEXT_CHILD").is_none() {
+        let root = testenv::short_tempdir().unwrap();
+        let home = root.path();
+        std::fs::create_dir(home.join("sessions")).unwrap();
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        let status = testenv::isolate_async(&mut cmd, home)
+            .env("SENATE_LARGE_CONTEXT_CHILD", "1")
+            .env("HOME", home)
+            .env("CODEX_HOME", home)
+            .env("TMPDIR", home)
+            .args([
+                "--exact",
+                "acp::large_context_during_hosted_work",
+                "--ignored",
+                "--nocapture",
+            ])
+            .kill_on_drop(true)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let profile = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+    let sessions = tempfile::tempdir_in(profile.join("sessions")).unwrap();
+    let bench = bench_in(tempfile::tempdir_in(&profile).unwrap()).await;
     for i in 0..4 {
-        let path = bench.root.path().join(format!("past{i}.jsonl"));
+        let path = sessions.path().join(format!("past{i}.jsonl"));
         let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
         writeln!(
             file,
@@ -905,7 +935,7 @@ async fn large_context_during_hosted_work() {
     let store = Store::open(&bench.laptop().paths.state_db()).unwrap();
     for i in 0..4 {
         let id = format!("past{i}");
-        let path = bench.root.path().join(format!("{id}.jsonl"));
+        let path = sessions.path().join(format!("{id}.jsonl"));
         store
             .upsert_session(&SessionUpsert {
                 session_id: id.clone(),
@@ -924,6 +954,22 @@ async fn large_context_during_hosted_work() {
             })
             .unwrap();
         store.set_session_state(&id, SessionState::Ended).unwrap();
+    }
+    // Even an authorized path needs a verified runtime registration.
+    assert_eq!(
+        bench.context("past0").await.quality.unavailable_reason,
+        Some(senate_bridge::context::ContextUnavailableReason::MissingIdentity)
+    );
+    {
+        let db = rusqlite::Connection::open(bench.laptop().paths.state_db()).unwrap();
+        let owner = testenv::fixture_process_json().unwrap();
+        for i in 0..4 {
+            db.execute(
+                "INSERT INTO native_process_claims(session_id,owner) VALUES (?1,?2)",
+                rusqlite::params![format!("past{i}"), owner],
+            )
+            .unwrap();
+        }
     }
     let seat = bench.spawn("reader", fake_launch(&[])).await;
     bench.request(&seat, "permit edit").await;

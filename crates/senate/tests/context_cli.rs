@@ -71,6 +71,11 @@ async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
         &[][..],
         &[], // Repeat the same query after the first process and index open.
         &["demo", "--history", "--window", "2", "--window", "5"],
+        &["chair"],
+        &["project::chair", "--json"],
+        &["project::reviewer"],
+        &["--history"],
+        &["--json"],
         &["team::chair", "--json"],
     ] {
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_senate"));
@@ -99,10 +104,13 @@ async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
                 json!({"session_id":"demo","senator":"demo","committee":"team"})
             } else {
                 assert_eq!(req["session"]["session_id"], "demo");
-                assert_eq!(req["target"], json!(args.first()));
+                assert_eq!(
+                    req["target"],
+                    json!(args.first().filter(|arg| !arg.starts_with("--")))
+                );
                 let history = args.contains(&"--history");
                 assert_eq!(req["history"], history);
-                if history {
+                if args.contains(&"--window") {
                     assert_eq!(req["windows"], json!([2, 5]));
                 }
                 serde_json::to_value(observe_session(
@@ -114,7 +122,11 @@ async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
                         limits: Default::default(),
                         max_batches: 1,
                         include_history: history,
-                        requested_windows: if history { &[2, 5] } else { &[] },
+                        requested_windows: if args.contains(&"--window") {
+                            &[2, 5]
+                        } else {
+                            &[]
+                        },
                         now,
                     },
                     || false,
