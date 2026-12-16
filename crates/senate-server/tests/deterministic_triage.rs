@@ -729,3 +729,100 @@ async fn in_process_append_service_principal_grants_and_per_committee_triage_ove
 
     server.running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn startup_repairs_only_interrupted_deterministic_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("partial.db");
+    let store = senate_log::SqliteStore::open(&db).await.unwrap();
+    let root = |kind, person: &str| {
+        NewEvent::new(committee(), kind, person_addr(person), "interrupted").to(agent_addr("codex"))
+    };
+    let needs_human = senate_core::ruled_triage(
+        TriageVerdict::NeedsHuman,
+        RULE_REQUEST,
+        "owner approval".into(),
+    );
+    let reply = |kind| NewEvent::new(committee(), kind, person_addr("carol"), "handled");
+    let status =
+        |state| reply(Kind::Status).with_meta(meta::STATUS, StatusPayload::new(state).value());
+    let mut interrupted = None;
+    // Stop after the verdict but before the owner park. Other copies have
+    // since been claimed, closed, answered or handled by a person.
+    for later in [
+        None,
+        Some(status(StatusState::Processing)),
+        Some(status(StatusState::Archived)),
+        Some(reply(Kind::Answer)),
+        Some(reply(Kind::Note)),
+    ] {
+        let seq = store
+            .append(root(Kind::Request, "bob"))
+            .await
+            .unwrap()
+            .event
+            .seq;
+        store
+            .append(senate_core::triage_note_event(
+                &committee(),
+                seq,
+                &needs_human,
+                None,
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        if let Some(reply) = later {
+            store.append(reply.in_thread(seq)).await.unwrap();
+        } else {
+            interrupted = Some(seq);
+        }
+    }
+    let interrupted = interrupted.unwrap();
+    let own = store
+        .append(root(Kind::Question, "carol"))
+        .await
+        .unwrap()
+        .event
+        .seq;
+    store.append(root(Kind::Question, "alice")).await.unwrap();
+    let before = store.head(&committee()).await.unwrap();
+    drop(store);
+
+    // Without a presiding office even the partial verdict is left alone.
+    // On recovery the current owner determines both routing and own-agent.
+    for presiding in [false, true, true] {
+        let server = start_server(
+            Arc::new(senate_log::SqliteStore::open(&db).await.unwrap()),
+            None,
+            |c| {
+                if presiding {
+                    c.roster.speaker = Some("senator::alice".parse().unwrap());
+                }
+                c.roster
+                    .agents
+                    .push(seated("codex", if presiding { "carol" } else { "alice" }));
+            },
+        )
+        .await;
+        let changes = server
+            .running
+            .hub
+            .read(&committee(), before, 20)
+            .await
+            .unwrap();
+        let parked = speaker_statuses(&changes, interrupted);
+        let verdicts = speaker_verdicts(&changes, own);
+        if presiding {
+            assert_eq!((parked.len(), verdicts.len()), (1, 1), "{changes:#?}");
+            assert_eq!(parked[0].state, StatusState::Suspended);
+            assert_eq!(parked[0].escalated_to, Some(name("carol")));
+            assert_eq!(verdicts[0].rule.as_deref(), Some(RULE_OWN_AGENT));
+            assert_eq!(verdicts[0].verdict, TriageVerdict::Agent);
+            assert_eq!(changes.len(), 2, "{changes:#?}");
+        } else {
+            assert!(changes.is_empty());
+        }
+        server.running.shutdown().await.unwrap();
+    }
+}

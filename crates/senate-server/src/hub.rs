@@ -2158,12 +2158,17 @@ impl ServerHub {
             return Ok(None);
         }
         let thread_events = self.thread(&event.committee, event.seq).await?;
-        if let Some(existing) = thread_events
+        if let Some((note, existing)) = thread_events
             .iter()
             .filter(|e| e.from == Address::Speaker && e.thread == Some(event.seq))
-            .find_map(TriagePayload::of)
+            .find_map(|e| TriagePayload::of(e).map(|payload| (e, payload)))
         {
+            // A retry may fill the missing owner park only while the verdict
+            // is still the last word. Never override later handling.
             if existing.verdict == TriageVerdict::NeedsHuman
+                && thread_events
+                    .last()
+                    .is_some_and(|last| last.seq == note.seq)
                 && !thread_events
                     .iter()
                     .any(|e| e.kind == Kind::Status && e.thread == Some(event.seq))
@@ -2222,9 +2227,9 @@ impl ServerHub {
         Ok(Some(triage))
     }
 
-    /// Catch up deterministic triage on open untriaged task roots at startup,
-    /// when the Senate has a Speaker's office. Errors are logged and never
-    /// abort startup.
+    /// Recover interrupted deterministic writes before serving requests.
+    /// A crash can leave just the root or a NeedsHuman verdict without its
+    /// owner park. Only the current office and roster may complete them.
     pub async fn catch_up_deterministic_triage(&self) {
         if self.office().is_none() {
             return;
@@ -2252,16 +2257,18 @@ impl ServerHub {
                 }
             };
             let roots: Vec<Seq> = board
-                .threads(None)
+                .threads(Some(StatusState::Processing))
                 .into_iter()
                 .filter(|thread| {
                     !thread.answered
-                        && thread.kind == Kind::Request
-                        && thread.state != StatusState::Archived
-                        && thread.state != StatusState::Suspended
+                        && thread.execution_auth.is_none()
                         && thread.escalation.is_none()
                         && thread.takeover.is_none()
-                        && thread.triage.is_none()
+                        && match (&thread.kind, thread.triage) {
+                            (Kind::Request | Kind::Question, None) => thread.updated == thread.root,
+                            (Kind::Request, Some(TriageVerdict::NeedsHuman)) => true,
+                            _ => false,
+                        }
                 })
                 .map(|thread| thread.root)
                 .collect();
