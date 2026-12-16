@@ -710,8 +710,8 @@ impl Inner {
         }
         started.phase = Some(
             match self.agent {
-                Agent::Remote(_) => "sent to the A2A agent",
-                Agent::Text(_) => "sent to the local agent",
+                Agent::Remote(_) => "preparing delivery to the A2A agent",
+                Agent::Text(_) => "preparing delivery to the local agent",
             }
             .to_owned(),
         );
@@ -774,6 +774,19 @@ impl Inner {
         }
         let mut progress = Progress::new(self.config.status_debounce);
         let mut disconnected = false;
+        // Posting Processing can block past revocation or expiry. Keep the
+        // initial check to avoid announcing already unauthorized work.
+        if !self.recheck_delivery(&event).await {
+            if event.thread.is_none() {
+                lock(&self.threads.0).remove(key);
+            }
+            if !cancel.is_cancelled() {
+                let mut done = StatusPayload::new(StatusState::Active);
+                done.phase = Some("delivery authorization could not be confirmed".to_owned());
+                self.status(key, done).await;
+            }
+            return;
+        }
         let outcome = tokio::select! {
             () = cancel.cancelled() => Outcome::Stopped,
             result = tokio::time::timeout(
@@ -1811,6 +1824,8 @@ mod tests {
         me: Mutex<senate_core::api::Me>,
         fail_me: Mutex<bool>,
         checked_me: tokio::sync::Notify,
+        processing: Mutex<Option<mpsc::UnboundedSender<Seq>>>,
+        resume: tokio::sync::Notify,
         events: Mutex<Vec<Event>>,
         cursors: Mutex<Vec<Seq>>,
         batch_ctx: Mutex<Option<senate_core::BatchContext>>,
@@ -1841,6 +1856,8 @@ mod tests {
                     me: Mutex::new(me),
                     fail_me: Mutex::new(false),
                     checked_me: tokio::sync::Notify::new(),
+                    processing: Mutex::new(None),
+                    resume: tokio::sync::Notify::new(),
                     events: Mutex::new(Vec::new()),
                     cursors: Mutex::new(Vec::new()),
                     batch_ctx: Mutex::new(None),
@@ -1861,6 +1878,14 @@ mod tests {
         }
 
         async fn append(&self, event: &NewEvent) -> anyhow::Result<Event> {
+            let gate = lock(&self.processing).clone();
+            if let Some(tx) = gate
+                && event.kind == Kind::Status
+                && event.meta[StatusPayload::META_KEY]["state"] == json!(StatusState::Processing)
+            {
+                tx.send(event.thread.unwrap()).unwrap();
+                self.resume.notified().await;
+            }
             let mut log = lock(&self.events);
             let seq = Seq(log.len() as u64 + 100);
             let stored = event.clone().into_event(seq, chrono::Utc::now());
@@ -2262,6 +2287,202 @@ mod tests {
         assert_eq!(lock(&api.cursors).last().copied(), Some(Seq(2)));
     }
 
+    fn delivery_events(committee: &CommitteeId, seat_name: &SenatorName) -> [Event; 6] {
+        let collab_req = NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::senator(&"bob".parse().unwrap()),
+            "seat-grant-work",
+        )
+        .to(Address::senator(seat_name))
+        .into_event(Seq(2), chrono::Utc::now());
+        let triage = triage_note(
+            committee,
+            3,
+            Seq(2),
+            TriageVerdict::Agent,
+            Some(senate_core::RULE_SEAT_GRANT),
+        );
+
+        let proxy_auth = senate_core::ExecutionAuthPayload {
+            authorized_by: "alice".parse().unwrap(),
+            mode: senate_core::ExecutionAuthMode::SecretaryProxy {
+                secretary: "desk-sec".parse().unwrap(),
+            },
+            note: None,
+            target_event_id: None,
+        };
+        let proxy_req = NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::Speaker,
+            "proxy-work",
+        )
+        .to(Address::senator(seat_name))
+        .with_meta(meta::EXECUTION_AUTH, proxy_auth.value())
+        .into_event(Seq(4), chrono::Utc::now());
+
+        let root = NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::Speaker,
+            "forwarded",
+        )
+        .to(Address::senator(seat_name))
+        .into_event(Seq(5), chrono::Utc::now());
+        let grant = senate_core::ExecutionAuthPayload {
+            target_event_id: Some(root.id.clone()),
+            ..proxy_auth
+        };
+        let note = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::Speaker,
+            "proxy-grant",
+        )
+        .in_thread(root.seq)
+        .to(Address::senator(seat_name))
+        .with_meta(meta::EXECUTION_AUTH, grant.value())
+        .into_event(Seq(6), chrono::Utc::now());
+        let marker = NewEvent::new(
+            committee.clone(),
+            Kind::Question,
+            Address::senator(&"bob".parse().unwrap()),
+            "after-revocations",
+        )
+        .to(Address::senator(seat_name))
+        .into_event(Seq(7), chrono::Utc::now());
+        [collab_req, triage, proxy_req, root, note, marker]
+    }
+
+    fn grant_proxy(api: &MockSenate) {
+        lock(&api.me).office = Some(senate_core::Office {
+            speaker: senate_core::SenatorId::here("alice".parse().unwrap()),
+            kind: senate_core::SenatorKind::Person,
+            desk: vec!["desk-sec".parse().unwrap()],
+            execution_proxies: vec![senate_core::ExecutionProxyGrant {
+                secretary: "desk-sec".parse().unwrap(),
+                expires_at: None,
+            }],
+            built_in: None,
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum Delivery {
+        SeatGrant,
+        ProxyRoot,
+        ProxyFollowUp,
+    }
+
+    #[tokio::test]
+    async fn seat_grant_during_processing_status() {
+        check_status_race(Delivery::SeatGrant).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_root_during_processing_status() {
+        check_status_race(Delivery::ProxyRoot).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_follow_up_during_processing_status() {
+        check_status_race(Delivery::ProxyFollowUp).await;
+    }
+
+    async fn check_status_race(case: Delivery) {
+        for revoke in [false, true] {
+            tokio::time::timeout(Duration::from_secs(2), run_status_race(case, revoke))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn run_status_race(case: Delivery, revoke: bool) {
+        let committee: CommitteeId = "refund-v2".parse().unwrap();
+        let seat: SenatorName = "a2a-runner".parse().unwrap();
+        let (api, tx) = MockSenate::new(false);
+        grant_proxy(&api);
+        lock(&api.seat_grants)
+            .grants
+            .push(senate_core::SeatGrantRecord {
+                grant_id: senate_core::EventId::new(),
+                seq: Seq(1),
+                issued_at: chrono::Utc::now(),
+                grant: senate_core::SeatGrant {
+                    committee: committee.clone(),
+                    target_seat: seat.clone(),
+                    granted_by: "alice".parse().unwrap(),
+                    grantee: "bob".parse().unwrap(),
+                    include_their_agents: false,
+                    expires_at: None,
+                    note: None,
+                },
+                revoked: None,
+            });
+        let (statuses, mut entered) = mpsc::unbounded_channel();
+        *lock(&api.processing) = Some(statuses);
+        let agent = Arc::new(RecordingAgent {
+            prompts: Mutex::new(Vec::new()),
+            gate: None,
+        });
+        let mut config = SeatConfig::new(seat.clone(), vec![committee.clone()]);
+        config.max_concurrent_turns = 1;
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(
+            A2aSenator::with_text_agent(api.clone(), agent.clone(), config).run(shutdown.clone()),
+        );
+        let [collab, triage, proxy, prior, note, marker] = delivery_events(&committee, &seat);
+        let send = |event| tx.send(StreamItem::Event(Box::new(event))).unwrap();
+        let event = match case {
+            Delivery::SeatGrant => collab,
+            Delivery::ProxyRoot => proxy,
+            Delivery::ProxyFollowUp => {
+                lock(&api.events).push(prior);
+                note
+            }
+        };
+        let root = event.thread.unwrap_or(event.seq);
+        let expected = event.body.clone();
+        send(event);
+        if matches!(case, Delivery::SeatGrant) {
+            send(triage);
+        }
+        assert_eq!(entered.recv().await, Some(root));
+        if revoke {
+            if matches!(case, Delivery::SeatGrant) {
+                lock(&api.seat_grants).grants.clear();
+            } else {
+                lock(&api.me)
+                    .office
+                    .as_mut()
+                    .unwrap()
+                    .execution_proxies
+                    .clear();
+            }
+        }
+        api.resume.notify_one();
+        // With one permit, the marker cannot enter until the tested turn returns.
+        let marker_seq = marker.seq;
+        send(marker);
+        assert_eq!(entered.recv().await, Some(marker_seq));
+        let prompts = lock(&agent.prompts).clone();
+        shutdown.cancel();
+        api.resume.notify_one();
+        handle.await.unwrap().unwrap();
+        assert_eq!(
+            prompts,
+            if revoke { vec![] } else { vec![expected] },
+            "root {root:?}"
+        );
+        if revoke {
+            assert!(lock(&api.events).iter().any(|event| {
+                event.thread == Some(root)
+                    && StatusPayload::of(event).is_some_and(|s| s.state == StatusState::Active)
+            }));
+        }
+    }
+
     #[tokio::test]
     async fn delivery_rechecks_seat_grant_and_secretary_proxy_before_turn() {
         check_revoked_delivery(false).await;
@@ -2276,16 +2497,7 @@ mod tests {
         let committee: CommitteeId = "refund-v2".parse().unwrap();
         let seat_name: SenatorName = "a2a-runner".parse().unwrap();
         let (api, tx) = MockSenate::new(false);
-        lock(&api.me).office = Some(senate_core::Office {
-            speaker: senate_core::SenatorId::here("alice".parse().unwrap()),
-            kind: senate_core::SenatorKind::Person,
-            desk: vec!["desk-sec".parse().unwrap()],
-            execution_proxies: vec![senate_core::ExecutionProxyGrant {
-                secretary: "desk-sec".parse().unwrap(),
-                expires_at: None,
-            }],
-            built_in: None,
-        });
+        grant_proxy(&api);
 
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -2317,42 +2529,10 @@ mod tests {
         api.checked_me.notified().await; // Consume the initial /me lookup.
         // Enqueue a collaborator SeatGrant request (granted at arrival, revoked before turn)
         // and a SecretaryProxy forwarded request (proxy revoked before turn).
-        let collab_req = NewEvent::new(
-            committee.clone(),
-            Kind::Request,
-            Address::senator(&"bob".parse().unwrap()),
-            "seat-grant-work",
-        )
-        .to(Address::senator(&seat_name))
-        .into_event(Seq(2), chrono::Utc::now());
-        tx.send(StreamItem::Event(Box::new(collab_req))).unwrap();
-        tx.send(StreamItem::Event(Box::new(triage_note(
-            &committee,
-            3,
-            Seq(2),
-            TriageVerdict::Agent,
-            Some(senate_core::RULE_SEAT_GRANT),
-        ))))
-        .unwrap();
-
-        let proxy_auth = senate_core::ExecutionAuthPayload {
-            authorized_by: "alice".parse().unwrap(),
-            mode: senate_core::ExecutionAuthMode::SecretaryProxy {
-                secretary: "desk-sec".parse().unwrap(),
-            },
-            note: None,
-            target_event_id: None,
-        };
-        let proxy_req = NewEvent::new(
-            committee.clone(),
-            Kind::Request,
-            Address::Speaker,
-            "proxy-work",
-        )
-        .to(Address::senator(&seat_name))
-        .with_meta(meta::EXECUTION_AUTH, proxy_auth.value())
-        .into_event(Seq(4), chrono::Utc::now());
-        tx.send(StreamItem::Event(Box::new(proxy_req))).unwrap();
+        let [collab, triage, proxy, root, note, marker] = delivery_events(&committee, &seat_name);
+        for event in [collab, triage, proxy] {
+            tx.send(StreamItem::Event(Box::new(event))).unwrap();
+        }
 
         lock(&api.me)
             .office
@@ -2368,42 +2548,12 @@ mod tests {
 
         // Recover a pre-restart thread. A follow-up execution grant is
         // another point of action, even though it arrives as a note.
-        let root = NewEvent::new(
-            committee.clone(),
-            Kind::Request,
-            Address::Speaker,
-            "forwarded",
-        )
-        .to(Address::senator(&seat_name))
-        .into_event(Seq(5), chrono::Utc::now());
-        let grant = senate_core::ExecutionAuthPayload {
-            target_event_id: Some(root.id.clone()),
-            ..proxy_auth
-        };
-        let note = NewEvent::new(
-            committee.clone(),
-            Kind::Note,
-            Address::Speaker,
-            "proxy-grant",
-        )
-        .in_thread(root.seq)
-        .to(Address::senator(&seat_name))
-        .with_meta(meta::EXECUTION_AUTH, grant.value())
-        .into_event(Seq(6), chrono::Utc::now());
         lock(&api.events).push(root);
         tx.send(StreamItem::Event(Box::new(note))).unwrap();
         tokio::time::timeout(Duration::from_secs(2), api.checked_me.notified())
             .await
             .unwrap();
 
-        let marker = NewEvent::new(
-            committee.clone(),
-            Kind::Question,
-            Address::senator(&"bob".parse().unwrap()),
-            "after-revocations",
-        )
-        .to(Address::senator(&seat_name))
-        .into_event(Seq(7), chrono::Utc::now());
         tx.send(StreamItem::Event(Box::new(marker))).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
