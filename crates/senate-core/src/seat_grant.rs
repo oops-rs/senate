@@ -356,7 +356,7 @@ impl SeatGrantsPage {
                     caller.name() == &grant.grantee
                 } else {
                     grant.include_their_agents
-                        && reason.is_some_and(|why| why.contains(&record.grant_id.to_string()))
+                        && reason.is_some_and(|why| record.matched_grant().appears_in(why))
                 }
         })
     }
@@ -535,6 +535,53 @@ pub struct MatchedSeatGrant {
     pub grantee: Name,
 }
 
+impl SeatGrantRecord {
+    fn matched_grant(&self) -> MatchedSeatGrant {
+        MatchedSeatGrant {
+            grant_id: self.grant_id.clone(),
+            target_seat: self.grant.target_seat.clone(),
+            granted_by: self.grant.granted_by.clone(),
+            grantee: self.grant.grantee.clone(),
+        }
+    }
+}
+
+fn grant_list_layout(l: Locale) -> (&'static str, &'static str) {
+    match l {
+        Locale::Zh => ("按席位授权放行：", "；"),
+        Locale::En => ("Authorized by seat grants: ", "; "),
+    }
+}
+
+impl MatchedSeatGrant {
+    fn list_entry(&self, l: Locale) -> String {
+        match l {
+            Locale::Zh => format!(
+                "{}（{} 授权给 {}，席位 [senator::{}]）",
+                self.grant_id, self.granted_by, self.grantee, self.target_seat
+            ),
+            Locale::En => format!(
+                "{} (granted by {} to {} for [senator::{}])",
+                self.grant_id, self.granted_by, self.grantee, self.target_seat
+            ),
+        }
+    }
+
+    // The wire format carries the grant ID in the localized reason. Compare
+    // complete rendered entries so an ID in a handle cannot authorize a seat.
+    fn appears_in(&self, reason: &str) -> bool {
+        Locale::ALL.into_iter().any(|l| {
+            let (prefix, separator) = grant_list_layout(l);
+            if let Some(list) = reason.strip_prefix(prefix) {
+                let entry = self.list_entry(l);
+                list.contains(separator) && list.split(separator).any(|part| part == entry)
+            } else {
+                reason == seat_grant_reason(std::slice::from_ref(self), l)
+            }
+        })
+    }
+}
+
 /// Localized audit reason recording every matched `grant_id`, `granted_by`,
 /// and `grantee`.
 pub fn seat_grant_reason(matched: &[MatchedSeatGrant], l: Locale) -> String {
@@ -551,23 +598,9 @@ pub fn seat_grant_reason(matched: &[MatchedSeatGrant], l: Locale) -> String {
             ),
         },
         many => {
-            let parts: Vec<String> = many
-                .iter()
-                .map(|g| match l {
-                    Locale::Zh => format!(
-                        "{}（{} 授权给 {}，席位 [senator::{}]）",
-                        g.grant_id, g.granted_by, g.grantee, g.target_seat
-                    ),
-                    Locale::En => format!(
-                        "{} (granted by {} to {} for [senator::{}])",
-                        g.grant_id, g.granted_by, g.grantee, g.target_seat
-                    ),
-                })
-                .collect();
-            match l {
-                Locale::Zh => format!("按席位授权放行：{}", parts.join("；")),
-                Locale::En => format!("Authorized by seat grants: {}", parts.join("; ")),
-            }
+            let (prefix, separator) = grant_list_layout(l);
+            let parts: Vec<_> = many.iter().map(|g| g.list_entry(l)).collect();
+            format!("{prefix}{}", parts.join(separator))
         }
     }
 }
@@ -707,12 +740,7 @@ pub fn authorize_request(
             .iter()
             .any(|m: &MatchedSeatGrant| m.grant_id == record.grant_id)
         {
-            matched.push(MatchedSeatGrant {
-                grant_id: record.grant_id.clone(),
-                target_seat: record.grant.target_seat.clone(),
-                granted_by: record.grant.granted_by.clone(),
-                grantee: record.grant.grantee.clone(),
-            });
+            matched.push(record.matched_grant());
         }
     }
     (!matched.is_empty()).then_some(matched)
@@ -1195,7 +1223,9 @@ mod tests {
 
         // 8. include_their_agents = true allows bob's agent -> claude, but NOT transitive!
         let g_with_agents = make_grant("claude", "alice", "bob", true, t0 + Duration::hours(1));
-        let e_grant2 = grant_event(10, "senator::alice", &g_with_agents, t0);
+        let mut e_grant2 = grant_event(10, "senator::alice", &g_with_agents, t0);
+        // A numeric ULID can also be a valid handle.
+        e_grant2.id = "01234567890123456789012345".parse().unwrap();
         let fold2 = SeatGrantFold::fold([&e_grant2], people.clone());
         let matched = authorize_event(&from_agent, &fold2, &roster, &seated, now).unwrap();
         let page = SeatGrantsPage {
@@ -1213,6 +1243,31 @@ mod tests {
             assert!(allows(&from_agent, Some(&note)));
             note.rule = None;
             assert!(!allows(&from_agent, Some(&note)));
+
+            let grant = &matched[0];
+            let other = MatchedSeatGrant {
+                grant_id: EventId::new(),
+                target_seat: seat("codex"),
+                ..grant.clone()
+            };
+            for pair in [
+                [grant.clone(), other.clone()],
+                [other.clone(), grant.clone()],
+            ] {
+                assert!(allows(&from_agent, Some(&seat_grant_triage(&pair, locale))));
+            }
+            let mut longer = seat_grant_triage(&matched, locale);
+            let id = grant.grant_id.to_string();
+            longer.reason = longer.reason.map(|why| why.replace(&id, &format!("0{id}")));
+            assert!(!allows(&from_agent, Some(&longer)));
+            let collision = MatchedSeatGrant {
+                grantee: name(&grant.grant_id.to_string()),
+                ..other.clone()
+            };
+            for grants in [vec![collision.clone()], vec![other, collision]] {
+                let note = seat_grant_triage(&grants, locale);
+                assert!(!allows(&from_agent, Some(&note)));
+            }
         }
 
         // Agent copilot CANNOT combine own_agent for bob-2 with seat_grant for claude!
