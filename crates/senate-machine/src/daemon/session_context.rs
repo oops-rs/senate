@@ -223,21 +223,24 @@ impl Front {
                     == Some(ipc::Hibernation::Hibernated),
                 ..Default::default()
             };
-            context::observe_session(
-                &worker.home,
-                &subject,
-                RefreshOptions {
-                    config: worker.config.context,
-                    seat,
-                    limits: Default::default(),
-                    max_batches: context::ON_DEMAND_MAX_BATCHES,
-                    include_history: history,
-                    requested_windows: &windows,
-                    now: chrono::Utc::now(),
-                },
-                || stopped.is_closed(),
-            )
-            .map_err(|_| failed())
+            let options = RefreshOptions {
+                config: worker.config.context,
+                seat,
+                limits: Default::default(),
+                max_batches: context::ON_DEMAND_MAX_BATCHES,
+                include_history: history,
+                requested_windows: &windows,
+                now: chrono::Utc::now(),
+            };
+            if options.config.enabled && !worker.context_provenance(&subject).map_err(internal)? {
+                return Ok(context::store::unavailable(
+                    &subject,
+                    options,
+                    context::ContextUnavailableReason::MissingIdentity,
+                ));
+            }
+            context::observe_session(&worker.home, &subject, options, || stopped.is_closed())
+                .map_err(|_| failed())
         })
         .await
         .map_err(|_| failed())??;
@@ -287,6 +290,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn registration(dir: &Path, id: &str) -> SessionUpsert {
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
         SessionUpsert {
             session_id: id.into(),
             cwd: dir.into(),
@@ -296,12 +300,81 @@ mod tests {
             socket: None,
             token: None,
             claude_pid: None,
-            transcript_path: Some(dir.join(format!("{id}.jsonl")).display().to_string()),
+            transcript_path: Some(
+                dir.join("sessions")
+                    .join(format!("{id}.jsonl"))
+                    .display()
+                    .to_string(),
+            ),
             ancestor_pids: vec![],
             runtime: Runtime::Codex,
             agent: id.parse().unwrap(),
             agent_source: crate::agent::AgentSource::Session,
         }
+    }
+
+    #[tokio::test]
+    async fn retention_rechecks_membership_after_concurrent_acp_commit() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
+        let shared = front.primary();
+        let snapshot_taken = Arc::new(std::sync::Barrier::new(2));
+        let barrier = snapshot_taken.clone();
+        let worker = shared.clone();
+        let pass = std::thread::spawn(move || -> anyhow::Result<i64> {
+            assert!(worker.store.all_sessions()?.is_empty());
+            barrier.wait();
+            barrier.wait();
+            let _guard = lock(&worker.history_index);
+            let mut index = crate::timeline::Index::open(&worker.home)?;
+            super::super::session_history::retain_registered(&worker, &mut index)?;
+            Ok(index.0.query_row(
+                "SELECT count(*) FROM context_observations WHERE acp IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?)
+        });
+        snapshot_taken.wait();
+        let mut reg = registration(home.path(), "new");
+        reg.session_id = "acp:new".into();
+        reg.runtime = Runtime::Acp;
+        let pid = std::process::id();
+        reg.claude_pid = Some(pid);
+        reg.socket = Some(home.path().join("new.sock"));
+        let s = shared.store.upsert_session(&reg)?;
+        let owner = kernel_process::BoundProcess::capture(kernel_process::inspect(pid)?.identity)?;
+        shared
+            .store
+            .claim_native_process(&s.session_id, &owner, false)?;
+        crate::acp::state::save(
+            &Paths::new(home.path()),
+            &s.session_id,
+            &crate::acp::state::Record {
+                agent_session: Some("private".into()),
+                ..Default::default()
+            },
+        )?;
+        let accepted = front
+            .acp_usage(
+                Some(pid),
+                context::AcpOccupancyRecord {
+                    native_session_id: Some(context::source::acp_reference(
+                        &s.session_id,
+                        "private",
+                    )),
+                    logical_session_id: s.session_id,
+                    incarnation: s.incarnation,
+                    used_tokens: 5,
+                    window_size_tokens: 20,
+                    model: None,
+                    observed_at: chrono::Utc::now(),
+                },
+            )
+            .await;
+        snapshot_taken.wait();
+        assert!(accepted.unwrap());
+        assert_eq!(pass.join().unwrap()?, 1);
+        Ok(())
     }
 
     #[tokio::test]
@@ -476,7 +549,7 @@ mod tests {
         let host = EventId::new();
         let reg = registration(home.path(), "busy");
         std::fs::write(
-            home.path().join("busy.jsonl"),
+            home.path().join("sessions/busy.jsonl"),
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"busy\"}}\n",
         )?;
         let s = shared.store.register_hosted_session(
@@ -503,7 +576,7 @@ mod tests {
         };
         let before = inspect().await.unwrap();
         assert!(before.live);
-        let path = home.path().join("busy.jsonl");
+        let path = home.path().join("sessions/busy.jsonl");
         use std::io::Write;
         let mut writer = std::fs::OpenOptions::new().append(true).open(path)?;
         writeln!(
@@ -562,7 +635,7 @@ mod tests {
         let host = EventId::new();
         let reg = registration(home.path(), "resting");
         std::fs::write(
-            home.path().join("resting.jsonl"),
+            home.path().join("sessions/resting.jsonl"),
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"resting\"}}\n",
         )?;
         let s = shared.store.register_hosted_session(

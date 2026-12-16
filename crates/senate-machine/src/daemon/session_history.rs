@@ -253,6 +253,13 @@ fn lower_index_priority() {
     }
 }
 
+pub(super) fn retain_registered(shared: &Shared, index: &mut Index) -> anyhow::Result<()> {
+    // Called with history_index held, serializing membership re-read and
+    // deletion with newly committed ACP occupancy and forget.
+    let current = shared.store.all_sessions()?;
+    index.retain(&current.iter().map(|s| s.session_id.as_str()).collect())
+}
+
 fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::Result<Snapshot> {
     let mut sessions = shared.store.all_sessions()?;
     sessions.retain(|session| !shared.hosts.unpublished(&session.session_id));
@@ -269,7 +276,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     // file: a session whose facts and transcript file are as that pass
     // left them is not read again, and when that is all of them the pass
     // ends here, without opening the index. Most ticks do.
-    let written = facts(&sessions);
+    let mut written = facts(&sessions);
     let (unchanged, full_at) = {
         let status = lock(&shared.history_background.status);
         let same_index = status
@@ -302,17 +309,19 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     }
     let mut index = {
         let _guard = lock(&shared.history_index);
-        let mut index = Index::open(&shared.home)?;
+        let mut index = Index::open_with_context(&shared.home, shared.config.context.enabled)?;
         crate::context::store::enforce_policy(&index.0, shared.config.context)?;
         snapshot.index = Index::identity(&shared.home);
-        index.retain(&sessions.iter().map(|s| s.session_id.as_str()).collect())?;
+        retain_registered(shared, &mut index)?;
         index
     };
     for (position, old) in sessions.into_iter().enumerate() {
         if *shutdown.borrow() {
             break;
         }
-        loop {
+        let mut poll_context = shared.config.context.enabled;
+        const MAX_SLICES: usize = 8;
+        for slice in 1..=MAX_SLICES {
             if unchanged.contains(&old.session_id) {
                 break;
             }
@@ -320,26 +329,62 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                 let _guard = lock(&shared.history_index);
                 // Recheck the live store under the same lock used by forget.
                 match shared.store.session(&old.session_id)? {
-                    Some(session) => {
+                    Some(mut session) => {
+                        let verified = shared.context_provenance(&session)?;
+                        if session.runtime != Runtime::Acp
+                            && let Some(path) = timeline::path(&session)
+                        {
+                            let authorized = verified
+                                .then(|| {
+                                    crate::context::source::authorized_path(
+                                        &shared.home,
+                                        session.runtime,
+                                        &path,
+                                    )
+                                })
+                                .flatten();
+                            if let Some(path) = authorized {
+                                session.transcript_path = Some(path.to_string_lossy().into_owned());
+                            } else if !(cfg!(debug_assertions)
+                                && std::env::var_os(crate::testenv::CONFINE_ENV).is_some()
+                                && crate::testenv::confined(&path))
+                            {
+                                // Agy has a profile fallback even without a hint.
+                                if session.runtime == Runtime::Agy {
+                                    break;
+                                }
+                                session.transcript_path = None;
+                            }
+                        }
                         let (changed, mut more) = index.refresh_one(&session)?;
-                        if shared.config.context.enabled
+                        if poll_context
+                            && verified
                             && session.is_live()
                             && shared.store.sleeping_phase(&session.session_id)?.is_none()
                         {
-                            more |= crate::context::store::refresh_background_slice(
+                            use crate::context::store::Progress;
+                            let progress = crate::context::store::refresh_background_slice(
                                 &shared.home,
                                 &mut index.0,
                                 &session,
                                 shared.config.context,
                                 || *shutdown.borrow(),
                             )
-                            .unwrap_or(false);
+                            .unwrap_or(Progress::Deferred);
+                            poll_context = progress == Progress::Advance;
+                            more |= poll_context;
+                            if progress == Progress::Deferred {
+                                written.remove(&old.session_id);
+                            }
                         }
                         (changed, more)
                     }
                     None => (false, false),
                 }
             };
+            if more && slice == MAX_SLICES {
+                written.remove(&old.session_id);
+            }
             if changed || more {
                 std::thread::sleep(Duration::from_millis(4));
             }

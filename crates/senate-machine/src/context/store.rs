@@ -52,12 +52,20 @@ pub(crate) fn initialize(conn: &mut Connection) -> Result<()> {
         tx.execute_batch("DROP TABLE context_keys")?;
     }
     if tx.table_exists(None, "context_observations")?
-        && !tx.column_exists(None, "context_observations", "committed")?
+        && !["session_id", "committed", "staging", "fingerprints", "acp"]
+            .iter()
+            .all(|field| {
+                tx.column_exists(None, "context_observations", field)
+                    .unwrap_or(false)
+            })
     {
         let draft = {
             let stmt = tx.prepare("SELECT * FROM context_observations LIMIT 0")?;
             let fields = stmt.column_names();
-            fields == ["session_id"]
+            (fields.contains(&"session_id")
+                && fields.iter().all(|name| {
+                    ["session_id", "committed", "staging", "fingerprints", "acp"].contains(name)
+                }))
                 || fields
                     == [
                         "session_id",
@@ -80,6 +88,13 @@ pub(crate) fn initialize(conn: &mut Connection) -> Result<()> {
         };
         if draft {
             tx.execute_batch("DROP TABLE context_observations")?;
+        } else {
+            // Unknown development schema: preserve it separately. No
+            // history or search statement should depend on its columns.
+            let name = format!("context_unrecognized_{}", uuid::Uuid::new_v4().simple());
+            tx.execute_batch(&format!(
+                "ALTER TABLE context_observations RENAME TO {name}"
+            ))?;
         }
     }
     tx.execute_batch(SCHEMA)?;
@@ -88,13 +103,18 @@ pub(crate) fn initialize(conn: &mut Connection) -> Result<()> {
 }
 
 pub(crate) fn forget(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    if !tx.table_exists(None, "context_observations")? {
+        return Ok(false);
+    }
     Ok(tx.execute("DELETE FROM context_observations WHERE session_id=?1", [id])? != 0)
 }
 
 /// Also purge keys for historical and sleeping sessions on opt-out. The keys
 /// live only inside keyed projections. A later opt-in starts with fresh keys.
 pub(crate) fn enforce_policy(conn: &Connection, config: ContextConfig) -> Result<()> {
-    if !config.enabled || !config.fingerprints {
+    if (!config.enabled || !config.fingerprints)
+        && conn.table_exists(None, "context_observations")?
+    {
         conn.execute("UPDATE context_observations SET committed=NULL, staging=NULL, fingerprints=0 WHERE fingerprints<>0", [])?;
     }
     Ok(())
@@ -141,7 +161,7 @@ pub fn record_acp_occupancy(
     {
         return Ok(false);
     }
-    let mut index = Index::open(home)?;
+    let mut index = Index::open_with_context(home, true)?;
     let vault = Vault::open(home)?;
     let tx = index
         .0
@@ -193,21 +213,50 @@ pub fn observe_session(
     options: RefreshOptions<'_>,
     cancel: impl Fn() -> bool,
 ) -> Result<SessionContextReport> {
-    if !options.config.enabled && !Index::exists(home) {
-        return Ok(reconcile_report(ReconcileInput {
-            identity: &resolve_identity(home, session),
-            seat: options.seat,
-            config: options.config,
-            native: None,
-            acp: None,
-            unavailable_reason: Some(Reason::Disabled),
-            discontinuities: 0,
-            last_discontinuity_at: None,
-            include_history: false,
-            requested_windows: &[],
-        }));
+    if !options.config.enabled {
+        return Ok(unavailable(session, options, Reason::Disabled));
     }
-    observe_session_in(home, &mut Index::open(home)?.0, session, options, cancel)
+    observe_session_in(
+        home,
+        &mut Index::open_with_context(home, true)?.0,
+        session,
+        options,
+        cancel,
+        &mut Progress::Idle,
+    )
+}
+
+pub(crate) fn unavailable(
+    session: &Session,
+    options: RefreshOptions<'_>,
+    reason: Reason,
+) -> SessionContextReport {
+    reconcile_report(ReconcileInput {
+        identity: &SessionIdentityBinding {
+            logical_session_id: session.session_id.clone(),
+            runtime: session.runtime,
+            incarnation: session.incarnation,
+            native_session_id: None,
+        },
+        seat: options.seat,
+        config: options.config,
+        native: None,
+        acp: None,
+        unavailable_reason: Some(reason),
+        discontinuities: 0,
+        last_discontinuity_at: None,
+        include_history: false,
+        requested_windows: &[],
+    })
+}
+
+/// Progress concerns the next scheduling decision only. An old projection
+/// may still say more_pending when today's source is busy or unsupported.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Progress {
+    Idle,
+    Advance,
+    Deferred,
 }
 
 fn observe_session_in(
@@ -216,6 +265,7 @@ fn observe_session_in(
     session: &Session,
     options: RefreshOptions<'_>,
     cancel: impl Fn() -> bool,
+    progress: &mut Progress,
 ) -> Result<SessionContextReport> {
     let id = &session.session_id;
     let identity = resolve_identity(home, session);
@@ -327,6 +377,11 @@ fn observe_session_in(
     };
     let mut result = poll(&auth, start);
     if matches!(result, Err(Error::Reset | Error::InvalidCursor)) && !cancel() {
+        if start.is_some_and(|p| p.state.more_pending && p.stamp == auth.source_identity) {
+            // Same file and same unfinished slice. Restarting would just
+            // commit the same prefix and schedule it again forever.
+            return Ok(report(cached, acp, Some(Reason::UnsupportedSchema)));
+        }
         auth = match authorize(key) {
             Ok(a) => a,
             Err(reason) => return Ok(report(None, acp, Some(reason))),
@@ -339,7 +394,10 @@ fn observe_session_in(
         Err(err) => {
             let reason = match err {
                 Error::SessionMismatch => Reason::SessionMismatch,
-                Error::Busy => Reason::Busy,
+                Error::Busy => {
+                    *progress = Progress::Deferred;
+                    Reason::Busy
+                }
                 Error::Unsupported => Reason::UnsupportedSchema,
                 _ => Reason::SourceUnavailable,
             };
@@ -393,6 +451,9 @@ fn observe_session_in(
             params![id,data,options.config.fingerprints])?;
     }
     tx.commit()?;
+    if outcome.more {
+        *progress = Progress::Advance;
+    }
     if pending || !identified {
         let mut partial = report(None, acp, Some(Reason::CatchingUp));
         partial.quality.more_pending = true;
@@ -407,11 +468,12 @@ pub(crate) fn refresh_background_slice(
     session: &Session,
     config: ContextConfig,
     cancel: impl Fn() -> bool,
-) -> Result<bool> {
+) -> Result<Progress> {
     if !config.enabled || session.runtime == Runtime::Acp {
-        return Ok(false);
+        return Ok(Progress::Idle);
     }
-    Ok(observe_session_in(
+    let mut progress = Progress::Idle;
+    observe_session_in(
         home,
         conn,
         session,
@@ -425,7 +487,7 @@ pub(crate) fn refresh_background_slice(
             now: Utc::now(),
         },
         cancel,
-    )?
-    .quality
-    .more_pending)
+        &mut progress,
+    )?;
+    Ok(progress)
 }

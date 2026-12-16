@@ -13,8 +13,27 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let root = home.path();
+    if std::env::var_os("CONTEXT_FIXTURE_CHILD").is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        testenv::isolate(&mut child, root);
+        let status = child
+            .env("CONTEXT_FIXTURE_CHILD", "1")
+            .env("CODEX_HOME", root)
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .args([
+                "--exact",
+                "cli_context_current_named_history_and_json",
+                "--nocapture",
+            ])
+            .status()?;
+        anyhow::ensure!(status.success(), "isolated context CLI fixture failed");
+        return Ok(());
+    }
     let secret = uuid::Uuid::new_v4().to_string();
-    let path = root.join("private.jsonl");
+    let profile = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+    std::fs::create_dir_all(profile.join("sessions"))?;
+    let path = profile.join("sessions/private.jsonl");
     let rows = [
         json!({"type":"session_meta","payload":{"id":"demo"}}),
         json!({"type":"event_msg","payload":{"type":"token_count","info":{

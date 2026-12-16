@@ -21,7 +21,14 @@ use agy::{ID, field, number};
 
 fn fixture(runtime: Runtime) -> (tempfile::TempDir, Session, PathBuf) {
     let home = tempfile::tempdir().unwrap();
-    let path = home.path().join(format!(
+    let dir = home.path().join(match runtime {
+        Runtime::Codex => "sessions",
+        Runtime::Claude => "projects",
+        Runtime::Agy => ".gemini/antigravity-cli/conversations",
+        Runtime::Acp => "acp",
+    });
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!(
         "{ID}.{}",
         if runtime == Runtime::Agy {
             "db"
@@ -539,7 +546,7 @@ fn private_projections_exclude_content_keys_and_cursors() {
             _ => unreachable!(),
         }
         let home = home.path();
-        let index = Index::open(home).unwrap();
+        let index = Index::open_with_context(home, true).unwrap();
         let vault = cursor::Vault::open(home).unwrap();
         let mut prior_key = None;
         for fp in [false, true, false, true] {
@@ -609,6 +616,8 @@ fn private_projections_exclude_content_keys_and_cursors() {
         )
         .unwrap();
         assert_eq!(r.quality.coverage, CoverageState::Disabled);
+        // The background policy sweep, never a disabled query, purges keys.
+        store::enforce_policy(&index.0, disabled).unwrap();
         assert_eq!(
             index
                 .0
@@ -635,7 +644,7 @@ fn source_cache_revalidates_hints_and_rejects_mismatched_native_ids() {
         assert!(report(home.path(), &s).quality.native_transcript_present);
         s.transcript_path = Some("relative.jsonl".into());
         assert!(!report(home.path(), &s).quality.native_transcript_present);
-        let other = home.path().join("other.jsonl");
+        let other = path.with_file_name("other.jsonl");
         append(
             &other,
             &[json!({"type":"session_meta","payload":{"id":"wrong"}})],
@@ -659,7 +668,7 @@ fn rotated_and_truncated_sources_stage_across_restarts_and_rollback() {
         report(home, &s).requests.recorded_cumulative.input,
         Some(100)
     );
-    let db = Index::open(home).unwrap().0;
+    let db = Index::open_with_context(home, true).unwrap().0;
     let old = committed(&db, ID);
     fs::rename(&path, home.join("old")).unwrap();
     append(&path, &[meta(), count(15, 3, 15, 3), count(25, 5, 10, 2)]);
@@ -704,7 +713,7 @@ fn cursor_corruption_version_change_and_cancellation_preserve_other_state() {
     let home = home.path();
     append(&path, &[meta(), count(100, 20, 100, 20)]);
     let initial = report(home, &s);
-    let db = Index::open(home).unwrap().0;
+    let db = Index::open_with_context(home, true).unwrap().0;
     let vault = cursor::Vault::open(home).unwrap();
     let mut value = vault.decode::<Value>(ID, committed(&db, ID)).unwrap();
     value["cursor"]["version"] = json!(77);
@@ -773,7 +782,7 @@ fn concurrent_readers_and_append_between_eof_and_commit() {
 fn migration_old_rows_idempotence_forget_and_retention() {
     let (home, s, path) = fixture(Runtime::Codex);
     let home = home.path();
-    let mut index = Index::open(home).unwrap();
+    let mut index = Index::open_with_context(home, true).unwrap();
     index
         .0
         .execute_batch(
@@ -799,7 +808,7 @@ fn migration_old_rows_idempotence_forget_and_retention() {
             || false,
         )
         .unwrap();
-        index = Index::open(home).unwrap();
+        index = Index::open_with_context(home, true).unwrap();
         for (name, expected) in [("auto_vacuum", 2), ("secure_delete", 1)] {
             assert_eq!(
                 index
@@ -839,7 +848,7 @@ fn draft_and_partially_created_observation_tables_are_rebuilt_in_isolation() {
     let (home, s, path) = fixture(Runtime::Codex);
     let home = home.path();
     append(&path, &[meta(), count(10, 2, 10, 2)]);
-    let db = Index::open(home).unwrap().0;
+    let db = Index::open_with_context(home, true).unwrap().0;
     db.execute_batch("INSERT INTO sources(session_id) VALUES ('old');
         DROP TABLE context_observations;
         CREATE TABLE context_observations(session_id TEXT PRIMARY KEY, native_session_id TEXT, runtime TEXT,
@@ -851,16 +860,16 @@ fn draft_and_partially_created_observation_tables_are_rebuilt_in_isolation() {
         INSERT INTO context_observations(session_id,reader_version) VALUES ('old',1);").unwrap();
     drop(db);
     assert_eq!(report(home, &s).requests.observed_requests, 1);
-    let db = Index::open(home).unwrap().0;
+    let db = Index::open_with_context(home, true).unwrap().0;
     assert!(!db.table_exists(None, "context_keys").unwrap());
     db.execute_batch(
         "DROP TABLE context_observations;
-        CREATE TABLE context_observations(session_id TEXT PRIMARY KEY);",
+        CREATE TABLE context_observations(session_id TEXT PRIMARY KEY, committed BLOB);",
     )
     .unwrap();
     drop(db);
     assert_eq!(report(home, &s).requests.observed_requests, 1);
-    let db = Index::open(home).unwrap().0;
+    let db = Index::open_with_context(home, true).unwrap().0;
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM sources WHERE session_id='old'",
@@ -1039,10 +1048,11 @@ fn disabled_observation_and_unidentified_usage_leave_no_projection() {
     };
     let mut empty = Connection::open_in_memory().unwrap();
     assert!(
-        !store::refresh_background_slice(home, &mut empty, &session, disabled, || panic!(
+        store::refresh_background_slice(home, &mut empty, &session, disabled, || panic!(
             "unexpected poll"
         ))
         .unwrap()
+            == store::Progress::Idle
     );
     let off = observe_session(
         home,
@@ -1131,13 +1141,20 @@ fn context_poll_costs() {
             .unwrap();
         let cache = tempfile::tempdir().unwrap();
         let home = cache.path();
-        let mut index = Index::open(home).unwrap();
+        fs::create_dir(home.join("sessions")).unwrap();
+        let link = home.join("sessions/fixture.jsonl");
+        fs::hard_link(&path, &link).unwrap();
+        let mut s = s.clone();
+        s.transcript_path = Some(link.display().to_string());
+        let mut index = Index::open_with_context(home, true).unwrap();
         let config = ContextConfig {
             enabled,
             fingerprints,
         };
-        let mut refresh =
-            || store::refresh_background_slice(home, &mut index.0, &s, config, || false).unwrap();
+        let mut refresh = || {
+            store::refresh_background_slice(home, &mut index.0, &s, config, || false).unwrap()
+                == store::Progress::Advance
+        };
         let start = Instant::now();
         let mut slices = 1;
         while refresh() {
@@ -1198,13 +1215,13 @@ fn context_workload_costs() {
     use std::time::Instant;
     let (home, s, path) = fixture(Runtime::Codex);
     let home = home.path();
-    let mut index = Index::open(home).unwrap();
+    let mut index = Index::open_with_context(home, true).unwrap();
     let mut sessions = vec![];
     for i in 0..50 {
         let mut subject = s.clone();
         subject.state = SessionState::Live;
         subject.session_id = format!("test-{i}");
-        let p = home.join(format!("test-{i}.jsonl"));
+        let p = path.with_file_name(format!("test-{i}.jsonl"));
         subject.transcript_path = Some(p.display().to_string());
         append(
             &p,
@@ -1230,7 +1247,7 @@ fn context_workload_costs() {
             let start = Instant::now();
             for session in &sessions[..total] {
                 assert!(
-                    !store::refresh_background_slice(
+                    store::refresh_background_slice(
                         home,
                         &mut index.0,
                         session,
@@ -1238,6 +1255,7 @@ fn context_workload_costs() {
                         || false
                     )
                     .unwrap()
+                        == store::Progress::Idle
                 );
             }
             elapsed += start.elapsed();
@@ -1489,4 +1507,82 @@ fn distant_duplicates_qualify_coverage_and_zero_is_not_missing() {
         );
     }
     assert!(report(home.path(), &s).quality.dedup_limited);
+}
+
+#[cfg(unix)]
+#[test]
+fn matching_native_id_outside_root_or_behind_redirect_is_refused() {
+    for runtime in [Runtime::Codex, Runtime::Claude, Runtime::Agy] {
+        let (home, mut s, path) = fixture(runtime);
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join(path.file_name().unwrap());
+        match runtime {
+            Runtime::Agy => drop(agy::create(&file)),
+            Runtime::Claude => append(&file, &[assistant("a", 5)]),
+            _ => append(&file, &[meta(), count(1, 1, 1, 1)]),
+        }
+        s.transcript_path = Some(file.display().to_string());
+        assert!(!report(home.path(), &s).quality.native_transcript_present);
+        let parent = path.parent().unwrap();
+        fs::remove_dir(parent).unwrap();
+        std::os::unix::fs::symlink(outside.path(), parent).unwrap();
+        s.transcript_path = Some(path.display().to_string());
+        assert!(!report(home.path(), &s).quality.native_transcript_present);
+    }
+}
+
+#[test]
+fn disabled_reads_leave_legacy_index_untouched() {
+    let (home, s, _) = fixture(Runtime::Acp);
+    let db = Index::open(home.path()).unwrap().0;
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let result = observe_session(
+        home.path(),
+        &s,
+        RefreshOptions {
+            config: ContextConfig {
+                enabled: false,
+                fingerprints: false,
+            },
+            ..opts()
+        },
+        || panic!(),
+    )
+    .unwrap();
+    assert_eq!(result.quality.coverage, CoverageState::Disabled);
+    assert!(!db.table_exists(None, "context_observations").unwrap());
+}
+
+#[test]
+fn agy_reset_after_256_records_and_busy_yield() {
+    use store::Progress::*;
+    let (home, s, path) = fixture(Runtime::Agy);
+    let home = home.path();
+    let db = agy::create(&path);
+    db.execute_batch("PRAGMA journal_mode=DELETE;BEGIN")
+        .unwrap();
+    for i in 0..256 {
+        agy::user(&db, i, 4, "fixture");
+    }
+    generation(&db, 0, 18, Some(256), 24);
+    generation(&db, 1, 18, Some(1), 24);
+    db.execute_batch("COMMIT").unwrap();
+    let mut index = Index::open_with_context(home, true).unwrap();
+    let slice = |index: &mut Index| {
+        store::refresh_background_slice(home, &mut index.0, &s, Default::default(), || false)
+            .unwrap()
+    };
+    assert_eq!(slice(&mut index), Advance);
+    let prefix = committed(&index.0, &s.session_id);
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert_eq!(slice(&mut index), Deferred);
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(slice(&mut index), Idle);
+    assert_eq!(prefix, committed(&index.0, &s.session_id));
+    let partial = report(home, &s);
+    assert_eq!(
+        partial.quality.unavailable_reason,
+        Some(ContextUnavailableReason::UnsupportedSchema)
+    );
+    assert!(partial.quality.more_pending);
 }

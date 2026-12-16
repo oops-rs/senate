@@ -184,21 +184,6 @@ impl ContextConfig {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
-
-    /// Read `[context]` from `path` without requiring full connection settings.
-    pub fn at(path: &Path) -> Self {
-        #[derive(Deserialize, Default)]
-        struct File {
-            #[serde(default)]
-            context: ContextConfig,
-        }
-
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| toml::from_str::<File>(&text).ok())
-            .map(|file| file.context)
-            .unwrap_or_default()
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -93,6 +93,9 @@ impl Index {
     }
 
     pub(crate) fn open(home: &Path) -> anyhow::Result<Self> {
+        Self::open_with_context(home, false)
+    }
+    pub(crate) fn open_with_context(home: &Path, observe: bool) -> anyhow::Result<Self> {
         let dir = home.join("history");
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             // Windows: the owner-only DACL is the mode, and the index
@@ -163,7 +166,12 @@ impl Index {
             COMMIT;
         ")?;
         conn.execute_batch(stats::SCHEMA)?;
-        crate::context::store::initialize(&mut conn)?;
+        if observe
+            || conn.table_exists(None, "context_observations")?
+            || conn.table_exists(None, "context_keys")?
+        {
+            crate::context::store::initialize(&mut conn)?;
+        }
         if meta.len() == 0 {
             conn.execute(
                 "INSERT INTO terms(terms, rank) VALUES ('secure-delete', 1)",
@@ -226,11 +234,12 @@ impl Index {
 
     pub(crate) fn retain(&mut self, ids: &HashSet<&str>) -> anyhow::Result<()> {
         let removed = {
-            let mut stmt = self.0.prepare(
-                "SELECT session_id FROM sources
-                 UNION SELECT id FROM stat_sessions
-                 UNION SELECT session_id FROM context_observations",
-            )?;
+            let mut sql =
+                String::from("SELECT session_id FROM sources UNION SELECT id FROM stat_sessions");
+            if self.0.table_exists(None, "context_observations")? {
+                sql.push_str(" UNION SELECT session_id FROM context_observations");
+            }
+            let mut stmt = self.0.prepare(&sql)?;
             stmt.query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()

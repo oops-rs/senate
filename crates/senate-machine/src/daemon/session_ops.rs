@@ -700,6 +700,17 @@ impl Shared {
         self.register_hook(report, native, true).await.map(Some)
     }
 
+    /// Only a hosted registration or a verified runtime claim establishes
+    /// provenance. An old hook's transcript hint alone is insufficient.
+    pub(super) fn context_provenance(&self, session: &Session) -> Result<bool, StoreError> {
+        Ok(session.runtime == Runtime::Acp
+            || self.store.session_host(&session.session_id)?.is_some()
+            || self
+                .store
+                .verified_native_owner(&session.session_id)?
+                .is_some())
+    }
+
     /// Native hooks bring their session ID. Older local bridge clients report
     /// a fixed senator selected by their harness, file or environment.
     ///

@@ -223,6 +223,60 @@ pub fn resolve_identity(home: &Path, session: &Session) -> SessionIdentityBindin
     }
 }
 
+/// Start with the daemon's profile configuration. A hook cannot grant a
+/// second root by naming it. Resolve the profile itself once, then reject
+/// traversal and redirected directories beneath it (including sessions/).
+pub(crate) fn authorized_path(home: &Path, runtime: Runtime, path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    let profile = home.to_owned();
+    #[cfg(not(test))]
+    let profile = {
+        let _ = home;
+        match runtime {
+            Runtime::Codex => std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| Some(dirs::home_dir()?.join(".codex")))?,
+            Runtime::Claude => std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .or_else(|| Some(dirs::home_dir()?.join(".claude")))?,
+            Runtime::Agy => dirs::home_dir()?,
+            Runtime::Acp => return None,
+        }
+    };
+    let root = profile.canonicalize().ok()?;
+    let relative = path
+        .strip_prefix(&profile)
+        .or_else(|_| path.strip_prefix(&root))
+        .ok()?;
+    if !relative
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let allowed = match runtime {
+        Runtime::Codex => {
+            relative.starts_with("sessions") || relative.starts_with("archived_sessions")
+        }
+        Runtime::Claude => relative.starts_with("projects"),
+        Runtime::Agy => {
+            relative.parent() == Some(Path::new(".gemini/antigravity-cli/conversations"))
+        }
+        Runtime::Acp => false,
+    };
+    if !allowed {
+        return None;
+    }
+    let mut resolved = root;
+    for part in relative.components() {
+        resolved.push(part);
+        if resolved.symlink_metadata().ok()?.is_symlink() {
+            return None;
+        }
+    }
+    (resolved.canonicalize().ok()? == resolved).then_some(resolved)
+}
+
 /// Authorize and resolve a transcript source strictly from a trusted [`Session`]
 /// record. Never accepts a caller-supplied filesystem path.
 pub fn resolve_authorized_source(
@@ -286,6 +340,8 @@ pub fn resolve_authorized_source(
         Runtime::Acp => return Ok(ResolvedSessionSource::AcpOnly(identity)),
     };
 
+    let path = authorized_path(home, session.runtime, &path)
+        .ok_or(ContextUnavailableReason::SourceUnavailable)?;
     // Never raw-open and close SQLite in this process. That can drop
     // POSIX locks belonging to another connection. Agentamer opens NOFOLLOW.
     let source_identity =
