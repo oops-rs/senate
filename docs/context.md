@@ -13,7 +13,10 @@ unique session ID from `senate session history` for ambiguous names or older
 sessions. A bare `chair` uses the current committee. A qualified alias such
 as `project::reviewer` resolves to an authorized live seat first, even if a
 previous occupant used the same alias. Ambiguous matches require a session ID.
-Completion includes live aliases.
+Completion includes live aliases. Lookup checks the current alias at the
+server and rechecks it after a wait and before returning a report. A stale
+display cache, workspace label or retired alias cannot select a transcript.
+Use a session ID for history or when the alias service is unavailable.
 
 This is a local socket operation. A person can inspect local registrations.
 An agent must prove ownership of its live session. Only the verified current

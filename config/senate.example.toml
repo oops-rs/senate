@@ -203,3 +203,10 @@ person = "alice"
 # your agents here, or the built-in secretary by its name (secretary.toml).
 # secretaries = ["claude"]
 # listen = "127.0.0.1:7979"               # loopback only
+
+# Local context observation reads registered transcript metadata and live
+# ACP usage. The encrypted projection shares the history database with
+# ordinary search content. See docs/context.md and docs/privacy.md.
+# [context]
+# enabled = true
+# fingerprints = false
