@@ -119,11 +119,10 @@ struct Registration<'a> {
     socket: &'a Path,
     transcript: Option<PathBuf>,
     incarnation: u64,
-    daemon_pid: Option<u32>,
 }
 
 impl Registration<'_> {
-    async fn refresh(&mut self, event: HookEvent) -> anyhow::Result<HookReply> {
+    async fn refresh(&self, event: HookEvent) -> anyhow::Result<HookReply> {
         let (facts, _) = session::gather_synced(self.paths, self.cwd, LOCAL_TIMEOUT).await;
         let reply: HookReply = ipc::request(
             &self.paths.socket(),
@@ -158,9 +157,32 @@ impl Registration<'_> {
             },
         )
         .await?;
-        // A surviving adapter may have just registered with a new daemon.
-        self.daemon_pid = reply.acp_daemon_pid;
         Ok(reply)
+    }
+
+    // A hook can predate a daemon restart. Authenticate each connection
+    // through the configured bridge without draining pending hook context.
+    async fn authenticates(&self, incoming: &local::Stream) -> bool {
+        use crate::delivery::acp::{from_daemon, peer_pid};
+        let Some(pid) = peer_pid(incoming) else {
+            return false;
+        };
+        let path = self.paths.socket();
+        let Ok(Ok(bridge)) =
+            tokio::time::timeout(LOCAL_TIMEOUT, local::Stream::connect(&path)).await
+        else {
+            return false;
+        };
+        if !from_daemon(&bridge, Some(pid)) {
+            return false;
+        }
+        let request = Request::AcpVerify {
+            session_id: self.session_id.to_owned(),
+            socket: self.socket.to_owned(),
+            incarnation: self.incarnation,
+        };
+        matches!(ipc::IpcClient::from_stream(&path, bridge).call::<u32>(&request, LOCAL_TIMEOUT).await,
+            Ok(verified) if verified == pid)
     }
 
     /// Tell the daemon a permission request now waits, or no longer does.
@@ -596,7 +618,6 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         socket: &socket.0,
         transcript: None,
         incarnation: 0,
-        daemon_pid: None,
     };
 
     // Keep the projection bounded even when the terminal stops draining.
@@ -839,7 +860,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                 }
                 incoming = listener.accept() => {
                     let (stream, _) = incoming?;
-                    if !crate::delivery::acp::from_daemon(&stream,registration.daemon_pid){continue;}
+                    if !registered || !registration.authenticates(&stream).await { continue; }
                     let mut stream = BufReader::new(stream);
                     let Ok(line) = tokio::time::timeout(LOCAL_TIMEOUT, ipc::read_line(&mut stream)).await else { continue };
                     let Ok(Some(line)) = line else { continue };
@@ -1026,14 +1047,13 @@ mod tests {
         let home = crate::testenv::short_tempdir()?;
         let paths = Paths::new(home.path());
         let listener = local::Listener::bind(paths.socket())?;
-        let mut registration = Registration {
+        let registration = Registration {
             paths: &paths,
             cwd: home.path(),
             socket: &home.path().join("adapter"),
             session_id: "acp:test",
             transcript: None,
             incarnation: 1,
-            daemon_pid: Some(0),
         };
         let server = async {
             let (stream, _) = listener.accept().await?;
@@ -1055,7 +1075,7 @@ mod tests {
         let (peer, _) = listener.accept().await?;
         assert!(crate::delivery::acp::from_daemon(
             &peer,
-            registration.daemon_pid
+            reply.acp_daemon_pid
         ));
         Ok(())
     }

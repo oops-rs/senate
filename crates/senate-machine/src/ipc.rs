@@ -2041,6 +2041,13 @@ pub enum Request {
         session_id: String,
         host_id: EventId,
     },
+    /// Read-only authentication for a private ACP connection. Returns the
+    /// serving daemon's PID only for the registered adapter process.
+    AcpVerify {
+        session_id: String,
+        incarnation: u64,
+        socket: PathBuf,
+    },
     /// Local, live adapter snapshot. No provider accounting or transcript content.
     AcpUsage {
         session_id: String,
@@ -4926,12 +4933,16 @@ impl IpcClient {
             }
             Err(_) => return Err(ClientError::Timeout),
         };
+        Ok(Self::from_stream(path, stream))
+    }
+
+    pub(crate) fn from_stream(path: &Path, stream: crate::local::Stream) -> Self {
         let (r, w) = stream.into_split();
-        Ok(Self {
+        Self {
             socket: path.to_path_buf(),
             reader: BufReader::new(r),
             writer: w,
-        })
+        }
     }
 
     /// Send one request; decode its result as `T`.

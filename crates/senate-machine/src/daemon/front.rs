@@ -1444,6 +1444,7 @@ macro_rules! request_selector {
             | Request::SessionEnd { .. }
             | Request::HostedSessionEnd { .. }
             | Request::HostedClaudeApproval { .. }
+            | Request::AcpVerify { .. }
             | Request::AcpUsage { .. }
             | Request::AcpPermission { .. }
             | Request::OpenCommittee { .. }

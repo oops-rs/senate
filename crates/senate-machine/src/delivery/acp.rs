@@ -96,6 +96,10 @@ impl DeliveryAdapter for AcpAdapter {
 }
 
 pub(crate) fn from_daemon(stream: &local::Stream, registered: Option<u32>) -> bool {
+    registered.is_some() && peer_pid(stream) == registered
+}
+
+pub(crate) fn peer_pid(stream: &local::Stream) -> Option<u32> {
     #[cfg(unix)]
     let peer = stream
         .peer_cred()
@@ -105,7 +109,7 @@ pub(crate) fn from_daemon(stream: &local::Stream, registered: Option<u32>) -> bo
         .and_then(|pid| u32::try_from(pid).ok());
     #[cfg(windows)]
     let peer = Some(stream.peer_pid());
-    peer.is_some() && peer == registered
+    peer.filter(|pid| *pid != 0)
 }
 
 /// Send one request to the session's socket and read its receipt.
