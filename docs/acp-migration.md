@@ -48,7 +48,12 @@ summary gives only the tool category and available decisions. It cannot
 distinguish different commands in the same category. Inspect the local
 request before granting access. Decline if you cannot verify the action.
 
-The adapter checks the registered daemon PID on each private socket connection.
+Before reading a private push or approval answer, the adapter connects to
+the configured local bridge. The two connections must identify the same
+kernel peer. The bridge must also answer `acp_verify` on that connection
+with its own PID after checking the live, published session, adapter process,
+incarnation and socket. This lets an idle adapter recognize a restarted
+daemon without waiting for keyboard input or draining the hook queue.
 The daemon binds open and close notices to the live adapter PID, incarnation
 and socket. A replacement invalidates pending requests. A remote answer
 must match an offered option. The adapter acknowledges the effective choice
@@ -132,9 +137,15 @@ Upgrade the CLI, daemon and any remote node together before relying on
 `--require-resume`. Spawn has no strict-restore capability negotiation. An
 older daemon can ignore the optional field, and a rollback client can drop
 it when rewriting a record and silently start a new conversation. Avoid
-restoring a strict session on an older build. A new adapter also refuses
-private pushes and remote decisions without a registered daemon PID. Matching
-package version strings alone cannot establish these capabilities.
+restoring a strict session on an older build.
+
+Restart or restore surviving interactive and hosted adapters after a
+coordinated upgrade. An older adapter can keep the old PID after daemon
+replacement. A new adapter refuses private pushes and remote decisions
+when the bridge lacks `acp_verify`, even if its hook returned a PID.
+Undelivered prompts can remain queued for a later hook. Confirm the current
+session and pending permissions before resuming work. Matching version
+strings alone cannot establish these capabilities.
 
 ## Rust consumers
 

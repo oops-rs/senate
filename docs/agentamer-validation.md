@@ -1,11 +1,15 @@
 # Agentamer 0.2.0 integration measurements
 
+See [final integration and acceptance](agentamer-acceptance.md) for the
+synchronized candidate, SQLite lifecycle, review results and new checks.
+The measurements below describe the earlier migration.
+
 Measured on Apple silicon, macOS 27.2, Rust and Cargo 1.100.1. Release
 sizes are in bytes. Runtime tests used debug builds, temporary homes and
 synthetic data. The [ACP](acp-migration.md) and [context](context.md)
 guides describe permissions, privacy and differences in usage accounting.
 
-The final review on 2026-12-16 covers production commit `50fc4a42`. It
+The migration review on 2026-12-16 covers production commit `50fc4a42`. It
 repeated the release size measurement, dependency counts, formatting,
 version check, Clippy, rustdoc and the seven targeted test commands below.
 Physical line counts, installed-agent runs, external packaging probes and

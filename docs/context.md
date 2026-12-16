@@ -5,6 +5,7 @@ senate context
 senate context demo --history
 senate context chair --window 10 --window 20
 senate context project::chair --history --json
+senate context project::reviewer
 ```
 
 In a recognized agent session, omitting the target selects that session. In a
@@ -17,6 +18,8 @@ Completion includes live aliases. Lookup checks the current alias at the
 server and rechecks it after a wait and before returning a report. A stale
 display cache, workspace label or retired alias cannot select a transcript.
 Use a session ID for history or when the alias service is unavailable.
+The chair badge appears only for a verified `chair` or `committee::chair`
+lookup. An ID or alias lookup makes no assertion about the current chair.
 
 This is a local socket operation. A person can inspect local registrations.
 An agent must prove ownership of its live session. Only the verified current

@@ -541,6 +541,35 @@ Senates nested under an agent (`[[preside]]`, `senates/under-<agent>/`) are
 no longer hosted. Their logs stay on disk untouched, and the machine says
 so once, in its language.
 
+### SQLite ownership at restart
+
+A machine owns the log stores it opens. After stopping its components and
+hosted servers it closes those stores under the same mutex as blocking log
+operations. An active operation can finish even if its async caller was
+cancelled. Closing takes the connection out of the shared slot. A queued
+job that reaches the slot later fails closed, and retaining a hub no longer
+keeps an open database. Shutdown logs close failures. An embedding that
+supplies its own store keeps responsibility for its lifetime.
+
+Keep the log in a private, trusted directory. On Unix the primary must
+keep its device and inode across recognition. SQLite opens it without
+permission to create it again. Until the first read, another client's last
+close can checkpoint and remove the WAL and shared memory. Senate checks
+the paths before that read, refuses visible substitutions and checks a
+new nonempty WAL header. It snapshots the pair again after the read and
+checks it through schema recognition and permission repair. Transitions
+require WAL mode and a complete pair. Changed files must be private and
+are never chmod targets. For a recognized legacy database whose new
+sidecar inherited broad permissions, Senate tightens the primary and
+closes the recognition connection before one checked operational open.
+It refuses unsafe files that persist.
+
+File checks preserve SQLite's POSIX reader locks by avoiding extra opens
+of the primary and shared memory. Metadata and WAL checksums cannot prove
+the origin of valid files supplied by another process with the same account.
+The machine log has a separate lifetime from the local history index and
+the provider-owned transcript sources described in [context](context.md).
+
 ### Three profiles
 
 ```toml

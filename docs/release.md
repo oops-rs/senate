@@ -43,6 +43,18 @@ SENATE_REQUIRE_REAL_HARNESSES=1 cargo test --locked -p senate-e2e --test suite a
 ```
 
 Review [ACP source compatibility](acp-migration.md) when preparing packages.
+Plan a coordinated CLI, daemon and node upgrade. Restart or restore any ACP
+adapters that survived the daemon change. Verify the first idle delivery and
+a remote permission decision. A hook PID alone cannot establish support
+for `acp_verify`. During rollback, keep strict-resume sessions off older
+clients and daemons that can silently start a different conversation.
+
+For a candidate with a version already on crates.io, isolate the package
+test from published Senate versions. Check archive source revisions and
+dependency checksums, install both binaries from the local registry and
+build the embedding example as a standalone consumer. Check fresh resolution
+as well as locked builds. A cache restricted to yanked locked dependencies
+can prevent a new lockfile. See the [integration checks](agentamer-acceptance.md).
 
 ### Retiring a PostgreSQL log
 
