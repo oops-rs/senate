@@ -545,7 +545,7 @@ pub enum AcpPermissionChange {
     Opened {
         /// The tool call's title, one line.
         summary: String,
-        kind: senate_acp::ToolKind,
+        kind: agentamer::acp::ToolKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<serde_json::Value>,
     },
@@ -561,10 +561,13 @@ pub struct AcpLaunch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<senate_acp::PermissionMode>,
+    pub permission_mode: Option<agentamer::acp::PermissionMode>,
     /// Allow calls of Senate's own MCP tools without asking.
     #[serde(default, skip_serializing_if = "is_false")]
     pub trust_senate_tools: bool,
+    /// Require exact native `session/load` restoration when resuming; never fall back to a fresh session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_resume: bool,
 }
 
 impl AcpLaunch {

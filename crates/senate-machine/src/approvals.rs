@@ -268,7 +268,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What a `senate acp` session asks permission for: the tool's kind, its
 /// summary and input, and the directory it works in.
 pub(crate) struct AcpRequest<'a> {
-    pub(crate) kind: senate_acp::ToolKind,
+    pub(crate) kind: agentamer::acp::ToolKind,
     pub(crate) summary: &'a str,
     pub(crate) input: Option<Value>,
     pub(crate) cwd: Option<String>,
@@ -377,7 +377,7 @@ impl Relay {
             cwd,
         } = request;
         let (approval_kind, command) = match kind {
-            senate_acp::ToolKind::Execute => (
+            agentamer::acp::ToolKind::Execute => (
                 ApprovalKind::Command,
                 input
                     .as_ref()

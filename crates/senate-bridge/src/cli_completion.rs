@@ -746,7 +746,7 @@ pub(super) fn acp_agents() -> Vec<CompletionCandidate> {
 
 pub(super) fn permission_modes() -> Vec<CompletionCandidate> {
     candidates(
-        senate_acp::PermissionMode::ALL
+        agentamer::acp::PermissionMode::ALL
             .into_iter()
             .map(|mode| mode.to_string()),
     )
