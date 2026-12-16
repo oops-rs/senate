@@ -1369,15 +1369,18 @@ impl ServerHub {
         committee: &CommitteeId,
         agent: &SenatorName,
     ) -> Option<SenatorName> {
-        for secretary in roster.secretaries_of(agent) {
-            if self.built_in.as_ref() == Some(secretary) || !roster.is_agent(secretary) {
-                return None;
-            }
-            if self.presence.is_connected(committee, secretary) {
-                return Some(secretary.clone());
-            }
-        }
-        None
+        senate_core::select_away_cover_secretary(
+            roster.secretaries_of(agent),
+            self.built_in.as_ref(),
+            |secretary| roster.is_agent(secretary),
+            |secretary| {
+                if self.presence.is_connected(committee, secretary) {
+                    senate_core::SecretaryAvailability::Online
+                } else {
+                    senate_core::SecretaryAvailability::Offline
+                }
+            },
+        )
     }
 
     /// The committee's fold in `caches`, brought up to the log's head. A failed

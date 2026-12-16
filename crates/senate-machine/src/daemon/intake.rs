@@ -1340,17 +1340,9 @@ impl Shared {
             None => (None, None),
         };
         let on_demand = sessions.is_empty()
-            && self.config.hibernation.wake_on_message
             && self.store.paused(agent).ok().flatten().is_some_and(|p| {
                 &p.committee == committee
-                    && matches!(
-                        p.phase,
-                        Some(
-                            crate::ipc::Hibernation::Hibernated
-                                | crate::ipc::Hibernation::Waking
-                                | crate::ipc::Hibernation::Hibernating
-                        )
-                    )
+                    && p.is_message_wakeable(self.config.hibernation.wake_on_message)
             });
         let beat = Heartbeat {
             dir,
@@ -3111,6 +3103,154 @@ mod tests {
         assert_eq!(
             shared.store.local_deliveries(&batch_ev)?[0].via.as_deref(),
             Some("no scope check")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn secretary_dispatch_preserves_hibernated_order_fails_over_on_failed_wake_and_revokes_cleanly()
+    -> anyhow::Result<()> {
+        use crate::{ipc::Hibernation::*, state::ItemStatus};
+
+        let home = tempfile::tempdir()?;
+        let mut shared = conference_fixture(home.path());
+        let pushes = Arc::new(ConferencePushes(Mutex::new(Vec::new())));
+        Arc::get_mut(&mut shared).unwrap().ladder = Ladder::new(vec![pushes.clone()]);
+
+        let sec1: SenatorName = "claude-sec-one".parse()?;
+        let sec2: SenatorName = "claude-sec-two".parse()?;
+        let project: CommitteeId = "project".parse()?;
+
+        let (s1, host1, owner1) = hosted_session(home.path(), &shared, &sec1, &project)?;
+        let mut row2 = conference_session(home.path(), &sec2, &project);
+        row2.session_id = "sec-two-live".into();
+        let s2 = shared.store.upsert_session(&row2)?;
+
+        // Appoint [sec1, sec2] on the Speaker's desk.
+        shared.set_office(Some(senate_core::Office {
+            speaker: "senator::alice".parse()?,
+            kind: senate_core::SenatorKind::Person,
+            desk: vec![sec1.clone(), sec2.clone()],
+            built_in: None,
+            execution_proxies: Vec::new(),
+        }));
+
+        let desk_item = |seq: u64, text: &str| {
+            NewEvent::new(
+                project.clone(),
+                Kind::Question,
+                Address::senator(&"alice".parse::<SenatorName>().unwrap()),
+                text,
+            )
+            .to(Address::Speaker)
+            .with_meta(crate::format::SPEAKER_META, serde_json::json!("senate"))
+            .into_event(Seq(seq), chrono::Utc::now())
+        };
+        // Claim Seq(10) Inflight while s1 is live (begin_hibernation rightly refuses while
+        // an Inflight item is unacknowledged), confirm Delivered, then hibernate sec1.
+        let delivered_ev = desk_item(10, "already delivered");
+        shared.store.enqueue(&sec1, &delivered_ev)?;
+        assert_eq!(
+            shared
+                .store
+                .claim_inflight(
+                    &[(sec1.clone(), project.clone(), Seq(10))],
+                    &s1.session_id,
+                    s1.incarnation,
+                )?
+                .len(),
+            1
+        );
+        assert!(!shared.store.begin_hibernation(&s1, &host1)?);
+        shared.store.finish_inflight(
+            &[(sec1.clone(), project.clone(), Seq(10))],
+            &s1.session_id,
+            s1.incarnation,
+            "push",
+        )?;
+
+        assert!(shared.store.begin_hibernation(&s1, &host1)?);
+        drop(owner1);
+        shared.recover_hibernation()?;
+        let paused1 = shared.store.paused(&sec1)?.unwrap();
+        assert_eq!(paused1.phase, Some(Hibernated));
+
+        // 1. Strict appointment order: wakeable hibernated sec1 stays #1 desk_pusher and in desired_seats.
+        assert_eq!(shared.desk_pusher().as_ref(), Some(&sec1));
+        assert!(
+            shared
+                .desired_seats()?
+                .contains(&(sec1.clone(), project.clone()))
+        );
+
+        // Queue Seq(11) Pending while sec1 is Hibernated (not yet handed over).
+        let pending_ev = desk_item(11, "awaiting wake");
+        shared.store.enqueue(&sec1, &pending_ev)?;
+
+        // 2. Wake of sec1 fails -> transitions Waking -> Failed.
+        assert!(shared.store.transition_sleep(&paused1, Some(Waking))?);
+        let waking1 = shared.store.paused(&sec1)?.unwrap();
+        assert!(shared.store.transition_sleep(&waking1, Some(Failed))?);
+        shared.reconcile_desk_items();
+
+        // Ghost presence is dropped for Failed sec1, desk_pusher fails over to sec2,
+        // Pending Seq(11) hands over to sec2, and Inflight Seq(10) is NEVER re-dispatched.
+        assert!(
+            !shared
+                .desired_seats()?
+                .contains(&(sec1.clone(), project.clone()))
+        );
+        assert_eq!(shared.desk_pusher().as_ref(), Some(&sec2));
+        assert_eq!(
+            shared.store.item(&sec1, &project, Seq(10))?.unwrap().status,
+            ItemStatus::Delivered
+        );
+        assert!(shared.store.item(&sec2, &project, Seq(10))?.is_none());
+        assert_eq!(
+            shared.store.item(&sec1, &project, Seq(11))?.unwrap().status,
+            ItemStatus::Cancelled
+        );
+        assert_eq!(
+            shared.store.item(&sec2, &project, Seq(11))?.unwrap().status,
+            ItemStatus::Pending
+        );
+
+        shared.delivery_pass().await?;
+        let delivered = lock(&pushes.0).clone();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].len(), 1);
+        assert_eq!(delivered[0][0].seq, Seq(11));
+
+        // 3. Queue Seq(12) on sec2, then revoke all desk secretaries before delivery_pass:
+        // stale SPEAKER_META item is withdrawn ("desk-revoked") and never delivered.
+        let revoked_ev = desk_item(12, "before revocation");
+        shared.store.enqueue(&sec2, &revoked_ev)?;
+        shared.set_office(Some(senate_core::Office {
+            speaker: "senator::alice".parse()?,
+            kind: senate_core::SenatorKind::Person,
+            desk: Vec::new(),
+            built_in: None,
+            execution_proxies: Vec::new(),
+        }));
+        assert_eq!(shared.desk_pusher(), None);
+        let item12 = shared.store.item(&sec2, &project, Seq(12))?.unwrap();
+        assert_eq!(item12.status, ItemStatus::Cancelled);
+        assert_eq!(
+            shared.store.local_deliveries(&revoked_ev)?[0]
+                .via
+                .as_deref(),
+            Some("desk-revoked")
+        );
+
+        // Even if a stale SPEAKER_META item bypassed office reconciliation right before push,
+        // delivery_pass rechecks presided_by(&s2.agent) and cancels it without pushing.
+        let late_ev = desk_item(13, "stale post-revocation queue row");
+        shared.store.enqueue(&s2.agent, &late_ev)?;
+        shared.delivery_pass().await?;
+        assert_eq!(lock(&pushes.0).len(), 1);
+        assert_eq!(
+            shared.store.local_deliveries(&late_ev)?[0].via.as_deref(),
+            Some("desk-revoked")
         );
         Ok(())
     }

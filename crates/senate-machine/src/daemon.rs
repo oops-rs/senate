@@ -2352,8 +2352,9 @@ impl Shared {
         } else {
             self.checked_live_sessions()?
         };
+        let wake_on_message = self.config.hibernation.wake_on_message;
         for p in self.store.all_paused()? {
-            if p.phase.is_some() {
+            if p.is_message_wakeable(wake_on_message) {
                 set.insert((p.agent, p.committee));
             }
         }

@@ -326,6 +326,29 @@ pub(crate) struct Paused {
     pub(crate) checkpoint: Option<Seq>,
 }
 
+impl Paused {
+    /// Unified secretary/seat availability of a paused or hibernated seat.
+    pub(crate) fn availability(&self, wake_on_message: bool) -> senate_core::SecretaryAvailability {
+        match self.phase {
+            None => senate_core::SecretaryAvailability::ExplicitlyStopped,
+            Some(crate::ipc::Hibernation::Failed) => senate_core::SecretaryAvailability::Failed,
+            Some(crate::ipc::Hibernation::Waking) => senate_core::SecretaryAvailability::Waking,
+            Some(crate::ipc::Hibernation::Hibernated | crate::ipc::Hibernation::Hibernating) => {
+                senate_core::SecretaryAvailability::Hibernated {
+                    wakeable: wake_on_message && self.sleep_session.is_some(),
+                }
+            }
+        }
+    }
+
+    /// Whether this paused seat remains logically reachable to accept and wake
+    /// on incoming messages.
+    pub(crate) fn is_message_wakeable(&self, wake_on_message: bool) -> bool {
+        self.availability(wake_on_message)
+            .maintains_logical_presence()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("state db: {0}")]
@@ -1529,6 +1552,40 @@ impl Store {
             "committee = ?1 AND status IN ('pending', 'queued')",
             &[&committee.as_str()],
         )
+    }
+
+    /// Everything across all committees not yet pushed (`pending` or `queued`).
+    pub(crate) fn waiting_all(&self) -> Result<Vec<QueueItem>, StoreError> {
+        self.items("status IN ('pending', 'queued') AND recovering = 0", &[])
+    }
+
+    /// Queue `event`, addressed to `speaker`, for `agent` now that it is the
+    /// active desk pusher: inserts fresh items and re-activates an item this
+    /// agent previously yielded via `"desk-moved"`, while never re-queuing
+    /// items already `Inflight`, `Delivered`, or revoked/parked.
+    pub(crate) fn enqueue_for_desk(
+        &self,
+        agent: &SenatorName,
+        event: &Event,
+    ) -> Result<bool, StoreError> {
+        let json = serde_json::to_string(event).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let added = self.conn().execute(
+            "INSERT INTO queue (agent, committee, seq, event, status, enqueued_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)
+             ON CONFLICT (agent, committee, seq) DO UPDATE SET
+                 status = 'pending', session_id = NULL, via = NULL,
+                 recovering = 0, reoffered = 0, redelivered = 0, seen_at = NULL, acted_at = NULL, delivered_at = NULL, stuck_at = NULL,
+                 event = excluded.event, enqueued_at = excluded.enqueued_at
+             WHERE queue.status = 'cancelled' AND queue.via = 'desk-moved'",
+            params![
+                agent_text(agent),
+                event.committee.as_str(),
+                seq_sql(event.seq),
+                json,
+                now_ms(),
+            ],
+        )?;
+        Ok(added > 0)
     }
 
     /// Move `agent`'s cursor past `seq` without keeping anything (an event

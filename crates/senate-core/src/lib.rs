@@ -109,6 +109,7 @@ pub mod orchestration;
 pub mod proposal;
 pub mod roster;
 pub mod seat_grant;
+pub mod secretary_dispatch;
 pub mod secretary_work;
 pub mod senate;
 pub mod senator;
@@ -205,6 +206,11 @@ pub use seat_grant::{
     SeatGrantsPage, VerifiedSeatGrantRevocation, authorize_event as authorize_seat_grant_event,
     authorize_request as authorize_seat_grant_request, default_grant_ttl, human_request_caller,
     max_grant_ttl, seat_grant_reason, seat_grant_triage,
+};
+pub use secretary_dispatch::{
+    DeskTurnSelection, DispatchDecision, DispatchUrgency, SecretaryAvailability,
+    SecretaryCandidate, SecretaryCapability, select_away_cover_secretary, select_desk_turn,
+    select_secretary_candidate,
 };
 pub use senate::{KEYWORDS, KeywordError, SenatePath, SenatePathError, check_not_keyword};
 pub use senator::{SenatorName, SenatorNameError};

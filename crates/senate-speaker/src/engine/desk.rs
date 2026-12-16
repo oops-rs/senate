@@ -293,15 +293,26 @@ impl Engine {
         if !office.works_desk(&self.me) {
             return DeskTurn::Off;
         }
+        let mut connected = std::collections::BTreeSet::new();
         for worker in &office.desk {
             if *worker == self.me {
-                return DeskTurn::Acting;
+                break;
             }
             if self.hub.is_agent_connected(committee, worker).await {
-                return DeskTurn::Waiting(worker.clone());
+                connected.insert(worker.clone());
             }
         }
-        DeskTurn::Off
+        match senate_core::select_desk_turn(&office.desk, &self.me, |worker| {
+            if connected.contains(worker) {
+                senate_core::SecretaryAvailability::Online
+            } else {
+                senate_core::SecretaryAvailability::Offline
+            }
+        }) {
+            senate_core::DeskTurnSelection::Acting => DeskTurn::Acting,
+            senate_core::DeskTurnSelection::Waiting(worker) => DeskTurn::Waiting(worker),
+            senate_core::DeskTurnSelection::Off => DeskTurn::Off,
+        }
     }
 
     /// Whether triage runs on `committee`: the desk is its, and the
@@ -525,13 +536,33 @@ impl Engine {
         }
         let secretaries = self.roster.secretaries_of(agent);
         if !secretaries.is_empty() && !self.hub.is_agent_connected(committee, agent).await {
+            let mut connected = std::collections::BTreeSet::new();
             for secretary in secretaries {
                 if *secretary == self.me {
-                    return CoverBy::Secretary;
+                    break;
                 }
                 if self.hub.is_agent_connected(committee, secretary).await {
-                    return CoverBy::Nobody; // its own secretary is there
+                    connected.insert(secretary.clone());
                 }
+            }
+            if senate_core::select_away_cover_secretary(
+                secretaries,
+                Some(&self.me),
+                |_| true,
+                |secretary| {
+                    if connected.contains(secretary) {
+                        senate_core::SecretaryAvailability::Online
+                    } else {
+                        senate_core::SecretaryAvailability::Offline
+                    }
+                },
+            )
+            .is_some()
+            {
+                return CoverBy::Nobody; // its own secretary is there
+            }
+            if secretaries.contains(&self.me) {
+                return CoverBy::Secretary;
             }
         }
         match self.desk_turn(committee).await {

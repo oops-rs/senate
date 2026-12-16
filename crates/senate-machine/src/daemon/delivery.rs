@@ -443,6 +443,19 @@ impl Shared {
         let mut waiting: BTreeSet<String> = BTreeSet::new();
         let mut for_companion: Option<QueueItem> = None;
         for item in pending {
+            if item.event.meta.contains_key(format::SPEAKER_META)
+                && !item.event.is_directed_to(&Address::senator(&item.agent))
+                && !self.presided_by(&item.agent)
+            {
+                let _ = self.store.cancel(
+                    Some(&item.agent),
+                    &item.event.committee,
+                    item.event.seq,
+                    false,
+                    "desk-revoked",
+                );
+                continue;
+            }
             let conference = senate_core::is_conference_stream(&item.event.committee);
             let cands = if conference {
                 sessions
@@ -485,9 +498,22 @@ impl Shared {
                         })
                         && wake_item(&item.event, &item.agent, &self.people())
                     {
-                        wakes
-                            .entry(s.agent.clone())
-                            .or_insert_with(|| s.session_id.clone());
+                        let stale_desk_only = item.event.meta.contains_key(format::SPEAKER_META)
+                            && !item.event.is_directed_to(&Address::senator(&item.agent))
+                            && !self.presided_by(&item.agent);
+                        if stale_desk_only {
+                            let _ = self.store.cancel(
+                                Some(&item.agent),
+                                &item.event.committee,
+                                item.event.seq,
+                                false,
+                                "desk-revoked",
+                            );
+                        } else {
+                            wakes
+                                .entry(s.agent.clone())
+                                .or_insert_with(|| s.session_id.clone());
+                        }
                     }
                 }
                 Route::To(s) => plan.entry(s.session_id.clone()).or_default().push(item),
@@ -628,6 +654,24 @@ impl Shared {
         // A batch dispatch is checked against its plan again right before
         // it is handed over, and at most once ([`super::batch`]).
         let items = self.recheck_batches(items).await?;
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items {
+            let stale_desk_only = item.event.meta.contains_key(format::SPEAKER_META)
+                && !item.event.is_directed_to(&Address::senator(&item.agent))
+                && !self.presided_by(&item.agent);
+            if stale_desk_only {
+                let _ = self.store.cancel(
+                    Some(&item.agent),
+                    &item.event.committee,
+                    item.event.seq,
+                    false,
+                    "desk-revoked",
+                );
+            } else {
+                kept.push(item);
+            }
+        }
+        let items = kept;
         if items.is_empty() {
             return Ok(false);
         }

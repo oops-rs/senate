@@ -230,13 +230,16 @@ impl Shared {
             .stop_audited(auth, target, force, true, restart && !force)
             .await
         {
-            Ok(_) => Ok(PauseReply {
-                senator: primary.clone(),
-                committee: committee.clone(),
-                checkpoint,
-                snapshot: snapshot.is_some(),
-                waited_secs,
-            }),
+            Ok(_) => {
+                self.reconcile_desk_items();
+                Ok(PauseReply {
+                    senator: primary.clone(),
+                    committee: committee.clone(),
+                    checkpoint,
+                    snapshot: snapshot.is_some(),
+                    waited_secs,
+                })
+            }
             Err(error) => {
                 // Still running: not paused.
                 let paths = Paths::new(&self.home);

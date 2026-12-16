@@ -134,7 +134,7 @@ impl Shared {
     /// Record the Speaker's office. Another one than before is told to
     /// whoever watches ([`WatchEvent::Roles`]): the sessions of the agents
     /// on the desk, and of those off it now, have other tools.
-    fn set_office(&self, now: Option<Office>) {
+    pub(crate) fn set_office(&self, now: Option<Office>) {
         {
             let mut office = lock(&self.office);
             if *office == now {
@@ -143,6 +143,7 @@ impl Shared {
             tracing::info!(office = ?now, "the Speaker's office");
             *office = now;
         }
+        self.reconcile_desk_items();
         self.publish(WatchEvent::Roles);
     }
 
@@ -256,9 +257,11 @@ impl Shared {
     }
 
     /// The one of this machine's agents what is put to the Speaker is
-    /// pushed to: the first desk worker it runs with a live session, else
-    /// the first it runs at all. The first present acts; pushing to one
-    /// keeps it from being pushed twice.
+    /// pushed to: selected deterministically via
+    /// [`senate_core::select_secretary_candidate`] in strict appointment
+    /// order so a wakeable hibernated first secretary keeps its turn while
+    /// `Failed`, `ExplicitlyStopped`, or non-wakeable seats fail over
+    /// immediately.
     pub(crate) fn desk_pusher(&self) -> Option<SenatorName> {
         let mine = self.served_agents().unwrap_or_default();
         let workers: Vec<SenatorName> = self
@@ -266,12 +269,107 @@ impl Shared {
             .into_iter()
             .filter(|w| mine.contains(w) && self.seating().owns(w))
             .collect();
-        let present = self.present_workers();
-        workers
+        if workers.is_empty() {
+            return None;
+        }
+        let live: BTreeSet<SenatorName> = self
+            .store
+            .live_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.agent)
+            .collect();
+        let paused: BTreeMap<SenatorName, crate::state::Paused> = self
+            .store
+            .all_paused()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.agent.clone(), p))
+            .collect();
+        let wake_on_message = self.config.hibernation.wake_on_message;
+        let availability_of = |w: &SenatorName| -> senate_core::SecretaryAvailability {
+            if live.contains(w) {
+                senate_core::SecretaryAvailability::Online
+            } else if let Some(p) = paused.get(w) {
+                p.availability(wake_on_message)
+            } else if self.store.stopped_on_purpose(w).unwrap_or(false) {
+                senate_core::SecretaryAvailability::ExplicitlyStopped
+            } else {
+                senate_core::SecretaryAvailability::Offline
+            }
+        };
+        let candidates: Vec<senate_core::SecretaryCandidate> = workers
             .iter()
-            .find(|w| present.contains(w))
-            .or(workers.first())
-            .cloned()
+            .map(|w| {
+                senate_core::SecretaryCandidate::new(
+                    w.clone(),
+                    availability_of(w),
+                    [senate_core::SecretaryCapability::Desk],
+                )
+            })
+            .collect();
+        match senate_core::select_secretary_candidate(
+            &candidates,
+            Some(senate_core::SecretaryCapability::Desk),
+            senate_core::DispatchUrgency::Ordered,
+        ) {
+            senate_core::DispatchDecision::Assign { senator, .. }
+            | senate_core::DispatchDecision::WakeAndAssign { senator, .. } => Some(senator),
+            senate_core::DispatchDecision::NoCandidate => workers.into_iter().find(|w| {
+                matches!(
+                    availability_of(w),
+                    senate_core::SecretaryAvailability::Offline
+                )
+            }),
+        }
+    }
+
+    /// Reconcile undelivered Speaker-desk (`SPEAKER_META`) queue items when
+    /// desk appointments or local worker availability change (revocation,
+    /// wake failure, or explicit stop). Items already `Inflight` or
+    /// `Delivered` are never re-dispatched.
+    pub(crate) fn reconcile_desk_items(&self) {
+        let target = self.desk_pusher();
+        let Ok(waiting) = self.store.waiting_all() else {
+            return;
+        };
+        let mut moved = false;
+        for item in waiting {
+            let speaker_only = item.event.meta.contains_key(format::SPEAKER_META)
+                && !item.event.is_directed_to(&Address::senator(&item.agent));
+            if !speaker_only || Some(&item.agent) == target.as_ref() {
+                continue;
+            }
+            let reason = if self.presided_by(&item.agent) {
+                "desk-moved"
+            } else {
+                "desk-revoked"
+            };
+            let Ok(gone) = self.store.cancel(
+                Some(&item.agent),
+                &item.event.committee,
+                item.event.seq,
+                false,
+                reason,
+            ) else {
+                continue;
+            };
+            if gone.is_empty() {
+                continue;
+            }
+            if let Some(next) = &target
+                && item.event.from != Address::senator(next)
+                && self
+                    .store
+                    .enqueue_for_desk(next, &item.event)
+                    .unwrap_or(false)
+            {
+                moved = true;
+            }
+        }
+        if moved {
+            self.work.notify_one();
+        }
     }
 
     /// Whether the person this machine runs for is the Speaker.
@@ -930,11 +1028,12 @@ impl Shared {
             .map(|s| s.agent)
             .collect();
         let mine = self.served_agents()?;
+        let wake_on_message = self.config.hibernation.wake_on_message;
         live.extend(
             self.store
                 .all_paused()?
                 .into_iter()
-                .filter(|p| p.phase.is_some() && &p.committee == committee)
+                .filter(|p| p.is_message_wakeable(wake_on_message) && &p.committee == committee)
                 .map(|p| p.agent),
         );
         // What is covered and has not been queued: bring it in.

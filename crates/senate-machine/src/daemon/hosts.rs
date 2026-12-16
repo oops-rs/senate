@@ -894,6 +894,7 @@ impl Shared {
         self.store
             .mark_stopped(agent, chrono::Utc::now())
             .map_err(internal)?;
+        self.reconcile_desk_items();
         Ok(true)
     }
 

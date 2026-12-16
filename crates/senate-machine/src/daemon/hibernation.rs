@@ -509,8 +509,13 @@ impl Shared {
             self.store
                 .transition_sleep(&waking, Some(Phase::Failed))
                 .map_err(internal)?;
+            self.reconcile_desk_items();
+            lock(&self.cover_dirty).insert(target.committee.clone());
+            self.committees_changed.notify_one();
+            self.work.notify_one();
             return Err(err);
         }
+        self.reconcile_desk_items();
         self.work.notify_one();
         self.committees_changed.notify_one();
         Ok(reply)

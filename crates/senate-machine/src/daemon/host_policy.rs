@@ -927,6 +927,7 @@ impl Shared {
             self.store
                 .mark_stopped(primary, chrono::Utc::now())
                 .map_err(internal)?;
+            self.reconcile_desk_items();
             reply
         };
         if cleanup_worktree {
