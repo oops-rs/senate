@@ -18,7 +18,7 @@ use senate_core::{
     StatusState, Step, TaskBoard, meta,
 };
 use senate_log::MemoryStore;
-use senate_server::ServerConfig;
+use senate_server::{Server, ServerConfig};
 use serde_json::json;
 
 fn ledger() -> CommitteeId {
@@ -321,6 +321,82 @@ async fn a_successor_chair_archives_a_stale_task_its_predecessor_opened() {
         board_state(&server, &committee(), by_close.seq).await,
         StatusState::Archived
     );
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_bridge_may_stamp_a_bare_archive_by_the_asker_or_chair() {
+    let mut config = ServerConfig::new(roster(), tokens());
+    seats(&mut config);
+    let server = TestServer {
+        running: Server::builder(config, Arc::new(MemoryStore::new()))
+            .local_person(name("alice"))
+            .start()
+            .await
+            .unwrap(),
+        client: reqwest::Client::new(),
+    };
+    let bridge = server.running.local_bridge.as_ref().unwrap();
+    let local = |event: &NewEvent| {
+        let url = server.url(&senate_core::api::events_path(&event.committee));
+        bridge.send(server.client.post(url).json(event).build().unwrap())
+    };
+    server.append("opens").await;
+    set_chair(&server, &committee(), "copilot").await;
+
+    for writer in ["claude", "copilot"] {
+        let root = stored(
+            &server,
+            ALICE,
+            &NewEvent::new(committee(), Kind::Request, agent_addr("claude"), "review")
+                .to(agent_addr("codex")),
+        )
+        .await;
+        let stamped =
+            archive(committee(), writer, root.seq).with_meta("verified_origin", json!("session"));
+
+        // The same principal over ordinary HTTP cannot supply its own stamp.
+        let remote = server.post_event(ALICE, &stamped).await;
+        assert_eq!(remote.status(), StatusCode::FORBIDDEN);
+        assert!(
+            remote
+                .text()
+                .await
+                .unwrap()
+                .contains("meta.verified_origin is reserved")
+        );
+
+        // Malformed receipts are rejected before the archive check.
+        for key in [meta::BATCH_RECEIPT, meta::ACTION_RECEIPT] {
+            let extra = stamped.clone().with_meta(key, json!({}));
+            assert_eq!(
+                local(&extra).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let mut titled = StatusPayload::new(StatusState::Archived);
+        titled.title = Some("renamed".into());
+        for extra in [
+            stamped.clone().with_meta("unknown", json!(true)),
+            stamped.clone().with_meta(meta::STATUS, titled.value()),
+            stamped.clone().to(agent_addr("codex")),
+        ] {
+            assert_eq!(local(&extra).await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            server.running.hub.head(&committee()).await.unwrap(),
+            root.seq
+        );
+
+        let response = local(&stamped).await.unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{writer}: {body}");
+        assert_eq!(
+            board_state(&server, &committee(), root.seq).await,
+            StatusState::Archived
+        );
+    }
     server.running.shutdown().await.unwrap();
 }
 
