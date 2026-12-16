@@ -4976,6 +4976,12 @@ note = "Use for review."
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn joining_a_new_committee_opens_it_so_a_spawn_works() {
     let (h, project, _typed) = fixture_daemon(1).await;
+    // The CLI loads the connection and person before joining. Keep the
+    // fixture's companion override so the subsequent spawn stays synthetic.
+    let config_path = h.paths.config();
+    let companion = std::fs::read_to_string(&config_path).unwrap();
+    let config = toml::to_string(&h.config).unwrap();
+    std::fs::write(config_path, format!("{config}\n{companion}")).unwrap();
     let fresh = senate_core::CommitteeId::new("fresh-work").unwrap();
     let spawn = Request::Spawn {
         remote_caller: None,
