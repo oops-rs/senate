@@ -25,8 +25,7 @@ fn key(
     ))
 }
 
-/// Load and validate once, before binding. Both TLS configurations share
-/// the parsed signer and never need to reopen Keychain during shutdown.
+/// Both TLS configurations share a single parsed signer.
 pub(super) async fn host_key(
     dir: &Path,
     identity: &Identity,
@@ -145,7 +144,39 @@ impl ClientCertVerifier for Clients {
     }
 }
 
-pub(super) fn server(service: &Arc<Service>, pairing: bool) -> anyhow::Result<Arc<ServerConfig>> {
+type ConfigPair = (Arc<ServerConfig>, Arc<ServerConfig>);
+pub(super) type ServerConfigs =
+    futures::future::Shared<futures::future::BoxFuture<'static, Result<ConfigPair, &'static str>>>;
+
+/// No work until an admitted ClientHello. All handshakes share one lookup,
+/// even if the first peer disconnects. Cache failure too so a probe cannot
+/// cause repeated Keychain requests. Restart to retry after restoring access.
+pub(super) fn server_configs(service: &Arc<Service>) -> ServerConfigs {
+    use futures::FutureExt;
+    let service = service.clone();
+    async move {
+        load_configs(&service).await.map_err(|error| {
+            tracing::warn!(%error, "remote TLS unavailable until restart; local bridge remains available");
+            "remote TLS unavailable"
+        })
+    }
+    .boxed()
+    .shared()
+}
+
+async fn load_configs(service: &Arc<Service>) -> anyhow::Result<ConfigPair> {
+    let signer = host_key(&service.dir, &service.identity).await?;
+    Ok((
+        server(service, false, signer.clone())?,
+        server(service, true, signer)?,
+    ))
+}
+
+fn server(
+    service: &Arc<Service>,
+    pairing: bool,
+    signer: Arc<rustls::sign::CertifiedKey>,
+) -> anyhow::Result<Arc<ServerConfig>> {
     let provider = ring_provider();
     let algorithms = provider.signature_verification_algorithms;
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
@@ -155,9 +186,7 @@ pub(super) fn server(service: &Arc<Service>, pairing: bool) -> anyhow::Result<Ar
             pairing,
             algorithms,
         }))
-        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
-            service.signing_key.clone(),
-        )));
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(signer)));
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.max_early_data_size = 0;
     config.send_tls13_tickets = 0;
@@ -183,8 +212,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         #[cfg(windows)]
         crate::win::OwnerOnly::current()?.apply(dir.path())?;
-        let host = Identity::create(dir.path())?;
-        let client_identity = Identity::create(dir.path())?;
+        let host = Identity::create(dir.path(), true)?;
+        let client_identity = Identity::create(dir.path(), true)?;
         let policy = authority::Policy {
             revision: 1,
             listener: authority::Listener {
@@ -193,7 +222,7 @@ mod tests {
             },
         };
         let service = Arc::new(Service {
-            signing_key: host_key(dir.path(), &host).await?,
+            dir: dir.path().into(),
             at: policy.listener.at,
             identity: host,
             authority: authority::Store::isolated(dir.path()),
@@ -208,7 +237,7 @@ mod tests {
             speaks: crate::remote::VERSION.into(),
         });
 
-        let config = server(&service, false)?;
+        let (config, _) = server_configs(&service).await.map_err(anyhow::Error::msg)?;
         let host_cert: CertificateDer<'static> =
             URL_SAFE_NO_PAD.decode(&service.identity.cert)?.into();
         let mut roots = RootCertStore::empty();

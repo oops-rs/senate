@@ -742,33 +742,46 @@ fn locked<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-// A legacy credential may be inaccessible after an ad-hoc signature changes.
+// This service name is part of the persisted credential lookup, independent
+// of the GUI bundle identifier and the signed daemon's identifier.
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "dev.senate.remote";
+
+// An existing credential may be inaccessible after an ad-hoc signature changes.
 // Do not prompt, export it to disk, or silently generate a different identity.
 #[cfg(target_os = "macos")]
-fn legacy_key(account: &str) -> anyhow::Result<Vec<u8>> {
+fn keychain_secret(account: &str) -> anyhow::Result<Vec<u8>> {
     use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
     let mut results = ItemSearchOptions::new()
         .class(ItemClass::generic_password())
-        .service("dev.senate.remote")
+        .service(KEYCHAIN_SERVICE)
         .account(account)
         .skip_authenticated_items(true)
         .load_data(true)
         .search()
-        .context("legacy remote key unavailable without Keychain interaction")?;
+        .context("remote key unavailable without Keychain interaction")?;
     match results.pop() {
         Some(SearchResult::Data(bytes)) => Ok(bytes),
-        _ => bail!("legacy remote key unavailable without Keychain interaction"),
+        _ => bail!("remote key unavailable without Keychain interaction"),
     }
 }
 
 impl Identity {
-    fn create(dir: &Path) -> anyhow::Result<Self> {
+    fn create(dir: &Path, _isolated_test: bool) -> anyhow::Result<Self> {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
         let id = uuid::Uuid::new_v4().to_string();
         let secret = signing_key.serialize_der();
-        // A daemon must be able to restart after a local rebuild over SSH.
-        // Use the same owner-only storage as the other CLI platforms.
+        #[cfg(all(target_os = "macos", not(test)))]
+        if !_isolated_test {
+            security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, &id, &secret)
+                .context("store remote private key in macOS Keychain")?;
+            return Ok(Self {
+                cert: URL_SAFE_NO_PAD.encode(cert.der()),
+                key: id,
+                keychain: true,
+            });
+        }
         save_new(
             &dir.join(format!("key-{id}.json")),
             &URL_SAFE_NO_PAD.encode(secret),
@@ -787,7 +800,7 @@ impl Identity {
         );
         if self.keychain {
             #[cfg(target_os = "macos")]
-            return legacy_key(&self.key);
+            return keychain_secret(&self.key);
             #[cfg(not(target_os = "macos"))]
             bail!("this key is in a macOS Keychain");
         }
@@ -796,7 +809,7 @@ impl Identity {
     }
 
     // Client::open is synchronous, including when a compute node starts.
-    // Bound the same legacy lookup without blocking on a Tokio worker join.
+    // Bound the same noninteractive lookup without blocking on a Tokio worker join.
     fn client_secret(&self, dir: &Path) -> anyhow::Result<Vec<u8>> {
         #[cfg(target_os = "macos")]
         if self.keychain {
@@ -810,7 +823,7 @@ impl Identity {
                 })?;
             return rx
                 .recv_timeout(Duration::from_secs(3))
-                .context("legacy remote client key unavailable")?;
+                .context("remote client key unavailable")?;
         }
         self.secret(dir)
     }
@@ -818,10 +831,8 @@ impl Identity {
     fn remove(&self, dir: &Path) {
         if self.keychain {
             #[cfg(target_os = "macos")]
-            let _ = security_framework::passwords::delete_generic_password(
-                "dev.senate.remote",
-                &self.key,
-            );
+            let _ =
+                security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &self.key);
         } else {
             let _ = std::fs::remove_file(dir.join(format!("key-{}.json", self.key)));
         }
@@ -1007,13 +1018,13 @@ pub fn authorize_isolated_test(
     authority::test_authorize(authority::Store::isolated(&root), args, answer)
 }
 
-fn host_identity(dir: &Path) -> anyhow::Result<Identity> {
+fn host_identity(dir: &Path, isolated: bool) -> anyhow::Result<Identity> {
     create_private_dir(dir)?;
     let path = dir.join("host.json");
     if path.exists() {
         return read(&path);
     }
-    let identity = Identity::create(dir)?;
+    let identity = Identity::create(dir, isolated)?;
     if let Err(error) = save_new(&path, &identity) {
         identity.remove(dir);
         return Err(error);
@@ -1037,7 +1048,7 @@ fn prepare_listener(paths: &Paths, at: SocketAddr, isolated: bool) -> anyhow::Re
         "remote listen needs an exact unicast address and nonzero port"
     );
     paths.ensure_home()?;
-    let identity = host_identity(&state_dir(paths))?;
+    let identity = host_identity(&state_dir(paths), isolated)?;
     let host_pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
     authority::encode(authority::Listener { at, host_pin })
 }
@@ -1079,7 +1090,7 @@ struct State {
 }
 
 pub(crate) struct Service {
-    signing_key: Arc<rustls::sign::CertifiedKey>,
+    dir: PathBuf,
     at: SocketAddr,
     identity: Identity,
     authority: authority::Store,
@@ -1149,14 +1160,7 @@ impl Service {
             host_pin == policy.listener.host_pin,
             "local host key differs from the administrator policy"
         );
-        let signing_key = tls::host_key(&dir, &identity).await?;
-        let current = authority.read()?;
-        ensure!(
-            current.generation >= generation && current.policy.as_ref() == Some(&policy),
-            "remote administrator policy changed during startup"
-        );
-        let generation = current.generation;
-        let devices = current.live_devices(now());
+        let devices = profile.live_devices(now());
         tracing::warn!(
             "remote access is experimental; starting the administrator-approved listener"
         );
@@ -1165,7 +1169,7 @@ impl Service {
             .context("bind the configured remote address")?;
         let audit = audit::Audit::open(&dir)?;
         let service = Arc::new(Self {
-            signing_key,
+            dir,
             at: listener.local_addr()?,
             identity,
             authority,
@@ -1198,12 +1202,12 @@ impl Service {
     #[cfg(test)]
     pub(crate) async fn for_test(dir: &Path) -> anyhow::Result<(Arc<Self>, TcpListener)> {
         create_private_dir(dir)?;
-        let identity = Identity::create(dir)?;
+        let identity = Identity::create(dir, true)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let at = listener.local_addr()?;
         let host_pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
         let service = Arc::new(Self {
-            signing_key: tls::host_key(dir, &identity).await?,
+            dir: dir.to_owned(),
             at,
             identity,
             authority: authority::Store::isolated(dir),
@@ -2671,7 +2675,7 @@ impl Client {
         let machine = Machine {
             at: offer.at,
             host: offer.host,
-            identity: Identity::create(&dir)?,
+            identity: Identity::create(&dir, isolated_test)?,
         };
         let result = async {
             let client = Client {
@@ -2721,8 +2725,7 @@ impl Service {
         front: Arc<crate::daemon::Front>,
         mut shutdown: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
-        let ordinary = tls::server(&self, false)?;
-        let pairing = tls::server(&self, true)?;
+        let configs = tls::server_configs(&self);
         if *shutdown.borrow() || shutdown.has_changed().is_err() {
             return Ok(());
         }
@@ -2773,10 +2776,9 @@ impl Service {
                     let limits = limits.clone();
                     let service = self.clone();
                     let front = front.clone();
-                    let ordinary = ordinary.clone();
-                    let pairing = pairing.clone();
+                    let configs = configs.clone();
                     connections.spawn(async move {
-                        if service.connection((socket, peer), &front, (ordinary, pairing), (&limits, admission)).await.is_err() {
+                        if service.connection((socket, peer), &front, configs, (&limits, admission)).await.is_err() {
                             tracing::debug!("remote connection rejected or ended with a transport error");
                         }
                     });
@@ -2791,7 +2793,7 @@ impl Service {
         &self,
         (socket, peer): (TcpStream, SocketAddr),
         front: &Arc<crate::daemon::Front>,
-        (ordinary, enrollment): (Arc<rustls::ServerConfig>, Arc<rustls::ServerConfig>),
+        configs: tls::ServerConfigs,
         (limits, admission): (&limits::Limits, limits::Handshake),
     ) -> anyhow::Result<()> {
         socket.set_nodelay(true)?;
@@ -2807,6 +2809,33 @@ impl Service {
                     .await?;
             let pairing = tls::enrollment_name(hello.client_hello().server_name())?;
             ensure!(!pairing_only || pairing, "reserved for enrollment");
+            // Empty probes, unknown SNI and unsolicited enrollment must not
+            // touch the host private key. Peer authentication still follows.
+            // Once loaded, let the authenticated enrollment path report
+            // expired or replayed offers through its normal protocol reply.
+            let cold = configs.peek().is_none();
+            if cold && pairing {
+                ensure!(
+                    locked(&self.state)
+                        .offer
+                        .as_ref()
+                        .is_some_and(|offer| offer.active() && offer.candidate.is_none()),
+                    "no active pairing"
+                );
+            } else if cold
+                && !locked(&self.state)
+                    .devices
+                    .values()
+                    .any(|device| device.live(now()))
+            {
+                self.audit.rejected(peer);
+                bail!("no enrolled device");
+            }
+            let (ordinary, enrollment) = configs.await.map_err(anyhow::Error::msg)?;
+            // Policy may have changed while the first handshake waited on the OS.
+            if cold && !self.fixed_authority {
+                self.refresh_authority()?;
+            }
             let transport = hello
                 .into_stream(if pairing { enrollment } else { ordinary })
                 .await;
@@ -4323,11 +4352,28 @@ mod experimental_tests {
         assert!(!id.keychain);
         let key = home.join(format!("key-{}.json", id.key));
         assert_eq!(key.metadata()?.permissions().mode() & 0o777, 0o600);
+        // A missing key at startup must not poison a later valid lookup.
+        let held = home.join("held");
+        std::fs::rename(&key, &held)?;
+        let configs = tls::server_configs(&service);
+        assert!(configs.peek().is_none());
+        std::fs::rename(&held, &key)?;
+        let (a, b) = tokio::join!(configs.clone(), configs.clone());
+        let first = a.map_err(anyhow::Error::msg)?;
+        let concurrent = b.map_err(anyhow::Error::msg)?;
+        assert!(Arc::ptr_eq(&first.0, &concurrent.0));
+        assert!(Arc::ptr_eq(&first.1, &concurrent.1));
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
         assert!(id.secret(&home).is_err());
+        let failed = tls::server_configs(&service);
+        assert!(failed.clone().await.is_err());
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+        assert!(failed.await.is_err());
+        assert!(tls::server_configs(&service).await.is_ok());
         std::fs::remove_file(&key)?;
-        tls::server(&service, false)?;
-        tls::server(&service, true)?;
+        let (ordinary, pairing) = configs.await.map_err(anyhow::Error::msg)?;
+        assert!(Arc::ptr_eq(&ordinary, &first.0));
+        assert!(Arc::ptr_eq(&pairing, &first.1));
         assert!(tls::host_key(&home, id).await.is_err());
         assert!(!key.exists());
         Ok(())
