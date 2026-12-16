@@ -213,7 +213,10 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
     let write_approval = bench.wait_approval(&seat.session_id).await;
     assert_eq!(write_approval.kind, ApprovalKind::FileChange);
     assert!(
-        !write_approval.params.to_string().contains("written by fake-acp"),
+        !write_approval
+            .params
+            .to_string()
+            .contains("written by fake-acp"),
         "host write approval must not leak file contents: {write_approval:?}"
     );
     let _: serde_json::Value = bench
@@ -224,7 +227,10 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
         })
         .await;
     bench
-        .wait_timeline(&seat.session_id, &["notes.txt", "read back: written by fake-acp"])
+        .wait_timeline(
+            &seat.session_id,
+            &["notes.txt", "read back: written by fake-acp"],
+        )
         .await;
     bench.no_approvals().await;
     assert!(bench.laptop().work.join("notes.txt").exists());
@@ -233,6 +239,7 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
     bench.request(&seat, "run echo terminal-ok").await;
     let run_approval = bench.wait_approval(&seat.session_id).await;
     assert_eq!(run_approval.kind, ApprovalKind::Command);
+    assert!(!run_approval.params.to_string().contains("terminal-ok"));
     let _: serde_json::Value = bench
         .laptop()
         .ipc(Request::ApproveSession {
@@ -351,7 +358,12 @@ async fn a_hosted_acp_session_stops_restores_pauses_and_resumes_into_its_agent_s
     let timeline = bench
         .wait_timeline(&seat.session_id, &["echo: echo after restore"])
         .await;
-    assert!(timeline.contains("Hello from fake-acp."), "{timeline}");
+    assert_eq!(
+        timeline.matches("Hello from fake-acp.").count(),
+        1,
+        "{timeline}"
+    );
+    assert!(!timeline.contains("(replayed "), "{timeline}");
 
     let _: PauseReply = bench
         .laptop()
@@ -419,17 +431,72 @@ async fn an_agent_without_load_session_is_handed_its_checkpoint_on_restore() {
     // A fresh agent session, handed what came before with the next prompt.
     bench.request(&seat, "carry on").await;
     bench
-        .wait_timeline(&seat.session_id, &["Hello from fake-acp.", "carry on"])
+        .wait_timeline(
+            &seat.session_id,
+            &["Hello from fake-acp.", "echo: carry on"],
+        )
+        .await;
+    bench.request(&seat, "next request").await;
+    bench
+        .wait_timeline(&seat.session_id, &["echo: next request"])
         .await;
     let transcript =
         senate_bridge::acp::state::transcript_path(&bench.laptop().paths, &seat.session_id)
             .unwrap();
     let transcript = std::fs::read_to_string(transcript).unwrap();
     assert!(
-        transcript.contains("cannot reload its earlier conversation")
+        transcript
+            .matches("cannot reload its earlier conversation")
+            .count()
+            == 1
             && transcript.contains("You: Hello from fake-acp."),
         "{transcript}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_restore_never_publishes_a_fresh_agent_when_load_is_unsupported() {
+    let bench = bench().await;
+    let alias = "strict";
+    let seat = bench
+        .spawn(
+            alias,
+            HostedModel::default().with_acp(AcpLaunch {
+                command: vec!["env".into(), "FAKE_ACP_NO_LOAD=1".into(), FAKE.into()],
+                require_resume: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+    bench.request(&seat, "hello").await;
+    bench
+        .wait_timeline(&seat.session_id, &["Hello from fake-acp."])
+        .await;
+    let senator: AliasName = alias.parse().unwrap();
+    let _: StopReply = bench
+        .laptop()
+        .ipc(Request::Stop {
+            session: Default::default(),
+            senator: senator.clone(),
+            cleanup_worktree: false,
+            force: true,
+        })
+        .await;
+    let path =
+        senate_bridge::acp::state::record_path(&bench.laptop().paths, &seat.session_id).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let restore = bench
+        .laptop()
+        .try_ipc::<serde_json::Value>(Request::Restore {
+            session: Default::default(),
+            senator,
+            model: Default::default(),
+        })
+        .await;
+    assert!(restore.is_err(), "{restore:?}");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert!(bench.attach_info(alias).await.tty.is_none());
+    bench.no_approvals().await;
 }
 
 /// `senate acp` on a pipe: the plain frontend answers a permission by
@@ -497,6 +564,13 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
     until(&mut lines, &mut seen, "permission: allow").await;
     bench.no_approvals().await;
 
+    stdin.write_all(b"files denied.txt\n").await.unwrap();
+    until(&mut lines, &mut seen, "Write \"denied.txt\"").await;
+    stdin.write_all(b"2\n").await.unwrap();
+    until(&mut lines, &mut seen, "write refused").await;
+    assert!(!bench.laptop().work.join("denied.txt").exists());
+    bench.no_approvals().await;
+
     // The next one is answered elsewhere (`senate inbox`): the terminal's
     // prompt closes with it.
     stdin.write_all(b"permit execute\n").await.unwrap();
@@ -531,7 +605,7 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
     );
 
     stdin.write_all(b"wait\n").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(&mut lines, &mut seen, "› wait").await;
     stdin.write_all(b"/cancel\n").await.unwrap();
     until(&mut lines, &mut seen, "cancelled").await;
 
@@ -747,3 +821,6 @@ async fn unanimous_conference_approval_stops_only_the_hosted_ephemeral_delegate(
         )
         .await;
 }
+
+#[cfg(target_os = "macos")]
+mod real;

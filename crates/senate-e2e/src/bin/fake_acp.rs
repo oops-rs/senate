@@ -22,8 +22,7 @@ fn extract_senate_command(raw: &str) -> String {
     // When a fresh-session handoff precedes a new delivery, only inspect the
     // newly delivered block so quoted historical commands are not re-run.
     let active = if raw.starts_with("[senate] This Senate session was restored") {
-        raw.rfind("\n\n[senate]")
-            .map_or(raw, |idx| &raw[idx + 2..])
+        raw.rfind("\n\n[senate]").map_or(raw, |idx| &raw[idx + 2..])
     } else {
         raw
     };
