@@ -64,6 +64,7 @@ fn sources<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Sources {
 struct Snapshot {
     sources: Arc<Sources>,
     index: Option<(u64, u64)>,
+    pending: bool,
 }
 
 /// What a pass writes about a session whatever its transcript holds
@@ -112,7 +113,7 @@ struct Walked {
 struct Status {
     progress: Option<SessionIndexProgress>,
     error: Option<String>,
-    complete: Option<Snapshot>,
+    last_pass: Option<Snapshot>,
     active: Option<Snapshot>,
     walked: Option<Walked>,
 }
@@ -133,7 +134,7 @@ impl Default for Background {
                     total: 0,
                 }),
                 error: None,
-                complete: None,
+                last_pass: None,
                 active: None,
                 walked: None,
             }),
@@ -152,8 +153,8 @@ impl Background {
 
 impl Status {
     fn covers(&self, observed: &Sources, index: Option<(u64, u64)>) -> bool {
-        self.complete.as_ref().is_some_and(|complete| {
-            complete.index == index && complete.sources.as_ref() == observed
+        self.last_pass.as_ref().is_some_and(|pass| {
+            !pass.pending && pass.index == index && pass.sources.as_ref() == observed
         })
     }
 
@@ -204,8 +205,8 @@ pub(super) async fn warm(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool
             status.progress = None;
             status.active = None;
             match result {
-                Ok(complete) => {
-                    status.complete = Some(complete);
+                Ok(pass) => {
+                    status.last_pass = Some(pass);
                     status.error = None;
                 }
                 Err(error) if index_busy(&error) => {
@@ -266,6 +267,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     let mut snapshot = Snapshot {
         sources: Arc::new(sources(&sessions)),
         index: Index::identity(&shared.home),
+        pending: false,
     };
     if sessions.is_empty() && snapshot.index.is_none() {
         return Ok(snapshot);
@@ -280,9 +282,9 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     let (unchanged, full_at) = {
         let status = lock(&shared.history_background.status);
         let same_index = status
-            .complete
+            .last_pass
             .as_ref()
-            .is_some_and(|complete| complete.index == snapshot.index);
+            .is_some_and(|pass| pass.index == snapshot.index);
         match &status.walked {
             Some(last) if same_index && last.full_at.elapsed() < FULL_PASS_EVERY => {
                 if last.facts == written && last.sources == snapshot.sources {
@@ -380,6 +382,9 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                 }
             };
             if more && slice == MAX_SLICES {
+                // Yield to later sessions, but keep search results partial
+                // until a subsequent pass finishes this source.
+                snapshot.pending = true;
                 written.remove(&old.session_id);
             }
             if changed || more {
@@ -394,7 +399,9 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
             total,
         });
     }
-    if !*shutdown.borrow() {
+    if *shutdown.borrow() {
+        snapshot.pending = true;
+    } else {
         lock(&shared.history_background.status).walked = Some(Walked {
             // A pass that skipped a session leaves the last full one's time.
             full_at: full_at
@@ -407,6 +414,67 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     // Publish the inputs observed before the walk. A request for an append
     // that arrived during the pass may still need a later pass.
     Ok(snapshot)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn capped_history_indexes_later_session_before_ninth_slice() -> anyhow::Result<()> {
+    use std::io::Write;
+    let home = tempfile::tempdir()?;
+    let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+    let shared = front.primary();
+    let dir = home.path().join("acp");
+    std::fs::create_dir_all(&dir)?;
+    // Newest first, with descending ID as the tie-breaker.
+    for id in ["a", "z"] {
+        let path = dir.join(format!("{id}.jsonl"));
+        let mut file = std::fs::File::create(&path)?;
+        if id == "z" {
+            let padding = format!("{{}}{}\n", " ".repeat(65533));
+            for _ in 0..512 {
+                file.write_all(padding.as_bytes())?;
+            }
+        }
+        writeln!(file, r#"{{"type":"user","text":"needle {id}"}}"#)?;
+        shared.store.upsert_session(&SessionUpsert {
+            session_id: format!("acp:{id}"),
+            runtime: Runtime::Acp,
+            agent: id.parse()?,
+            agent_source: crate::agent::AgentSource::Session,
+            cwd: home.path().into(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            ancestor_pids: vec![],
+            transcript_path: Some(path.display().to_string()),
+        })?;
+    }
+    for (indexing, hits) in [(true, 1), (false, 2)] {
+        let build = shared.clone();
+        let pass =
+            tokio::task::spawn_blocking(move || refresh_index(&build, &watch::channel(false).1))
+                .await??;
+        {
+            let mut status = lock(&shared.history_background.status);
+            status.last_pass = Some(pass);
+            status.active = None;
+            status.progress = None;
+        }
+        let reply = shared
+            .on_history_search("needle".into(), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(reply.indexing, indexing);
+        assert_eq!(reply.hits.len(), hits);
+        assert!(reply.hits.iter().any(|hit| hit.session_id == "acp:a"));
+        if !indexing {
+            assert!(reply.hits.iter().any(|hit| hit.session_id == "acp:z"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -620,15 +688,17 @@ impl Shared {
                 if let Some(error) = &status.error {
                     return Err(IpcError::internal(error));
                 }
-                observed
-                    .as_ref()
-                    .filter(|observed| !status.covers(observed, identity))
-                    .map(|_| {
-                        status.progress.unwrap_or(SessionIndexProgress {
-                            indexed: 0,
-                            total: sessions.len(),
-                        })
+                let pending = status.last_pass.as_ref().is_some_and(|pass| pass.pending);
+                (pending
+                    || observed
+                        .as_ref()
+                        .is_some_and(|observed| !status.covers(observed, identity)))
+                .then(|| {
+                    status.progress.unwrap_or(SessionIndexProgress {
+                        indexed: 0,
+                        total: sessions.len(),
                     })
+                })
             };
             if identity.is_none() {
                 return Ok(SessionSearchReply {

@@ -585,9 +585,8 @@ impl View {
                 self.config = info.config_options;
                 let agent = self.agent.clone().unwrap_or_default();
                 let line = format!(
-                    "{} {agent} · ACP session {} · {}",
+                    "{} {agent} · {}",
                     self.style(BOLD, "senate acp"),
-                    info.session_id,
                     self.policy
                 );
                 self.commit(clip(&line, self.width));
@@ -1710,9 +1709,23 @@ pub async fn run(
 
 /// Discard an oversized line through its delimiter. Its suffix must never
 /// become a separate prompt or permission answer.
-fn plain_line(reader: &mut impl std::io::BufRead) -> std::io::Result<Option<String>> {
+fn plain_line(
+    reader: &mut impl std::io::BufRead,
+    displayed: &tokio::sync::watch::Receiver<(u64, Option<u64>)>,
+) -> std::io::Result<Option<(String, Option<u64>)>> {
     use std::io::{BufRead, Read};
     loop {
+        // Bind before blocking. Stdin often starts waiting before the first
+        // prompt appears. In that case allow just that first display, up to
+        // the first byte, never a replacement during the same read.
+        let (epoch, mut seen) = *displayed.borrow();
+        if seen.is_none() {
+            reader.fill_buf()?;
+            let (now, front) = *displayed.borrow();
+            if now == epoch.wrapping_add(1) {
+                seen = front;
+            }
+        }
         let mut bytes = Vec::new();
         let n = reader
             .by_ref()
@@ -1726,7 +1739,7 @@ fn plain_line(reader: &mut impl std::io::BufRead) -> std::io::Result<Option<Stri
             continue;
         }
         if let Ok(line) = String::from_utf8(bytes) {
-            return Ok(Some(line));
+            return Ok(Some((line, seen)));
         }
     }
 }
@@ -1740,16 +1753,11 @@ pub async fn run_plain(
 ) -> anyhow::Result<()> {
     let mut view = View::new(100, false, policy);
     let (lines_send, mut lines) = mpsc::channel(16);
-    let (displayed, at_input) = tokio::sync::watch::channel(None::<u64>);
+    let (displayed, at_input) = tokio::sync::watch::channel((0u64, None));
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
-        while let Ok(Some(line)) = plain_line(&mut stdin) {
-            if {
-                let id = *at_input.borrow();
-                lines_send.blocking_send((line, id))
-            }
-            .is_err()
-            {
+        while let Ok(Some(line)) = plain_line(&mut stdin, &at_input) {
+            if lines_send.blocking_send(line).is_err() {
                 break;
             }
         }
@@ -1761,7 +1769,7 @@ pub async fn run_plain(
             input = inputs.recv() => match input {
                 Some(input) => {
                     view.on_input(input);
-                    view.render_plain_permission(*displayed.borrow());
+                    view.render_plain_permission(displayed.borrow().1);
                 }
                 None => return Ok(()),
             },
@@ -1773,6 +1781,8 @@ pub async fn run_plain(
                     {
                         if let Action::Send(command) = view.plain_answer(seen,number - 1) {
                             let _ = commands.send(command).await;
+                        } else if seen != view.asking.front().map(|a| a.id) {
+                            view.render_plain_permission(None);
                         }
                     } else if line == "/quit" {
                         let _ = commands.send(AcpCommand::Shutdown).await;
@@ -1799,7 +1809,15 @@ pub async fn run_plain(
             .map(|line| line + "\n")
             .collect();
         stdout.write(frame).await?;
-        displayed.send_replace(view.asking.front().map(|a| a.id));
+        let front = view.asking.front().map(|a| a.id);
+        displayed.send_if_modified(|(epoch, id)| {
+            if *id == front {
+                return false;
+            }
+            *epoch = epoch.wrapping_add(1);
+            *id = front;
+            true
+        });
         if view.is_closed() {
             return Ok(());
         }
@@ -1816,7 +1834,15 @@ mod tests {
         let mut bytes = vec![b'x'; MAX_INPUT + 1];
         bytes.extend_from_slice(b"1\nnext\n");
         let mut lines = bytes.as_slice();
-        assert_eq!(plain_line(&mut lines).unwrap().unwrap().trim(), "next");
+        let (_, displayed) = tokio::sync::watch::channel((0, None));
+        assert_eq!(
+            plain_line(&mut lines, &displayed)
+                .unwrap()
+                .unwrap()
+                .0
+                .trim(),
+            "next"
+        );
         let mut parser = KeyParser::default();
         parser.feed(PASTE_START);
         parser.feed(&bytes);
@@ -1968,9 +1994,22 @@ mod tests {
     }
 
     #[test]
-    fn a_permission_prompt_takes_numbers_and_escape_declines() {
-        let mut view = view();
-        let request = PermissionRequest {
+    fn ready_banner_omits_opaque_session_id() {
+        for styled in [false, true] {
+            let mut view = View::new(200, styled, "ask".into());
+            view.on_event(AcpEvent::Ready(SessionInfo {
+                session_id: "/private/token-secret".into(),
+                agent_name: Some("fake".into()),
+                ..Default::default()
+            }));
+            let banner = view.take_committed().join("\n");
+            assert!(banner.contains("fake") && banner.contains("ask"));
+            assert!(!banner.contains("private") && !banner.contains("secret"));
+        }
+    }
+
+    fn permission() -> PermissionRequest {
+        PermissionRequest {
             tool_call: ToolCall::parse(
                 &serde_json::json!({"toolCallId":"c","title":"rm -rf build","kind":"execute"}),
             )
@@ -1987,7 +2026,50 @@ mod tests {
                     kind: PermissionOptionKind::RejectOnce,
                 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn plain_digit_cannot_follow_a_replaced_prompt_mid_line() {
+        struct Finish<F>(F);
+        impl<F: FnMut()> std::io::Read for Finish<F> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                (self.0)();
+                buf[0] = b'\n';
+                Ok(1)
+            }
+        }
+        use std::io::Read;
+        let mut view = view();
+        for id in [4, 5] {
+            view.on_event(AcpEvent::PermissionRequested {
+                id,
+                request: permission(),
+            });
+        }
+        let (display, at_input) = tokio::sync::watch::channel((1, Some(4)));
+        let finish = Finish(|| {
+            view.on_event(AcpEvent::PermissionResolved {
+                id: 4,
+                request: permission(),
+                outcome: PermissionOutcome::Cancelled,
+                resolver: Resolver::Remote { actor: None },
+            });
+            view.render_plain_permission(Some(4));
+            view.take_committed();
+            display.send_replace((2, Some(5)));
+        });
+        let mut input = std::io::BufReader::new(b"1".as_slice().chain(finish));
+        let (line, seen) = plain_line(&mut input, &at_input).unwrap().unwrap();
+        assert_eq!((line.trim(), seen), ("1", Some(4)));
+        assert_eq!(view.plain_answer(seen, 0), Action::None);
+        assert_eq!(view.asking.front().unwrap().id, 5);
+    }
+
+    #[test]
+    fn a_permission_prompt_takes_numbers_and_escape_declines() {
+        let mut view = view();
+        let request = permission();
         let mut short = View::new(32, false, "ask".into());
         let mut long = request.clone();
         long.tool_call.title = format!("Run {} last-argument", "a".repeat(512));

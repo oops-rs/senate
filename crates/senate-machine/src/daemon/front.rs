@@ -595,8 +595,12 @@ impl Front {
             }
         }
         let Some(root) = root else {
+            // A retained claim authenticates historical reads, never a new
+            // transcript hint. Even the first hint can survive a later
+            // verified registration that omits the path.
             if sleeping
                 || privileged
+                || report.transcript_path.is_some()
                 || shared
                     .store
                     .verified_native_owner(&report.session_id)

@@ -80,7 +80,19 @@ pub(crate) fn initialize(conn: &mut Connection) -> Result<()> {
                     ];
             (complete, draft)
         };
-        if complete {
+        // TEXT PRIMARY KEY also has a unique index. Composite and partial
+        // indexes cannot satisfy the writers' ON CONFLICT(session_id).
+        let keyed: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM pragma_index_list('context_observations') AS i
+                WHERE i.[unique] AND NOT i.partial AND
+                    (SELECT count(*) = 1 AND max(name) = 'session_id'
+                     FROM pragma_index_info(i.name))
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        if complete && keyed {
             tx.execute_batch(SCHEMA)?;
             tx.commit()?;
             return Ok(());

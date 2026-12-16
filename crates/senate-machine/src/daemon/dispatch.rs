@@ -1060,26 +1060,40 @@ fn protected_operator_class(request: &Request) -> bool {
     approval_guard::operator_only(request)
 }
 
+type ConnectionReader =
+    tokio::io::Chain<std::io::Cursor<Vec<u8>>, tokio::io::BufReader<local::OwnedReadHalf>>;
+
 async fn while_connected<T>(
-    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    reader: ConnectionReader,
     mut shutdown: watch::Receiver<bool>,
     work: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    use tokio::io::AsyncBufReadExt;
+) -> Option<(T, ConnectionReader)> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let (mut pending, mut socket) = reader.into_inner();
+    // Drain read-ahead so that EOF can wake a queued handler even after a
+    // pipelined request. Bound the backlog to one maximum-sized frame.
     let disconnected = async {
-        if let Ok(bytes) = reader.fill_buf().await
-            && !bytes.is_empty()
-        {
-            // Preserve pipelined requests for the connection's next read.
-            std::future::pending::<()>().await;
+        while let Ok(bytes) = socket.fill_buf().await {
+            let n = bytes.len();
+            let consumed = pending.position() as usize;
+            if n == 0 || pending.get_ref().len() - consumed + n > ipc::MAX_LINE + 1 {
+                break;
+            }
+            if consumed > 0 {
+                pending.get_mut().drain(..consumed);
+                pending.set_position(0);
+            }
+            pending.get_mut().extend_from_slice(bytes);
+            socket.consume(n);
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _=shutdown.wait_for(|stop|*stop)=>None,
-        _=disconnected=>None,
-        output=work=>Some(output),
-    }
+        _ = shutdown.wait_for(|stop| *stop) => return None,
+        _ = disconnected => return None,
+        output = work => output,
+    };
+    Some((result, pending.chain(socket)))
 }
 
 pub(super) async fn serve_connection(
@@ -1087,7 +1101,7 @@ pub(super) async fn serve_connection(
     stream: local::Stream,
     shutdown: watch::Receiver<bool>,
 ) {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Who is calling, from the socket: for the requests only a person makes.
     #[cfg(unix)]
@@ -1113,7 +1127,7 @@ pub(super) async fn serve_connection(
         None
     };
     let (read, mut write) = stream.into_split();
-    let mut reader = tokio::io::BufReader::new(read);
+    let mut reader = std::io::Cursor::new(Vec::new()).chain(tokio::io::BufReader::new(read));
     loop {
         let (reply, last) = match ipc::read_line(&mut reader).await {
             Ok(None) => return,
@@ -1549,7 +1563,8 @@ pub(super) async fn serve_connection(
                                     Request::Hook(report)
                                 };
                                 if matches!(&verified,Request::SessionHook(r) if r.runtime==Runtime::Acp && r.event==HookEvent::SessionStart){
-                                    let Some(reply)=while_connected(&mut reader,shutdown.clone(),Box::pin(shared.dispatch(verified))).await else{return};
+                                    let Some((reply, next))=while_connected(reader,shutdown.clone(),Box::pin(shared.dispatch(verified))).await else{return};
+                                    reader = next;
                                     reply
                                 }else{Box::pin(shared.dispatch(verified)).await}
                             }
@@ -1646,8 +1661,8 @@ pub(super) async fn serve_connection(
                         })).await), false,
                     ),
                     Ok(Request::SessionContext {session,target,history,windows}) => (
-                        match while_connected(&mut reader,shutdown.clone(),Box::pin(shared.session_context(person_peer,session_peer,session,target,history,windows))).await{
-                            Some(result)=>wrap(result),None=>return,
+                        match while_connected(reader,shutdown.clone(),Box::pin(shared.session_context(person_peer,session_peer,session,target,history,windows))).await{
+                            Some((result, next))=>{reader = next; wrap(result)},None=>return,
                         },false,
                     ),
                     Ok(Request::ObserveAdmin { .. } | Request::SetCard { .. }) if !same_owner => (

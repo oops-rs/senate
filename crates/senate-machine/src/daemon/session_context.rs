@@ -479,18 +479,51 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn unverified_hook_cannot_replace_transcript_after_owner_exit() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+        let shared = front.primary();
+        let mut reg = registration(home.path(), "target");
+        reg.runtime = Runtime::Claude;
+        let session = shared.store.upsert_session(&reg)?;
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let owner =
+            kernel_process::BoundProcess::capture(kernel_process::inspect(child.id())?.identity)?;
+        shared.store.claim_native_process("target", &owner, false)?;
+        // wait closes the child's stdin, ending it before the next hook.
+        assert!(child.wait()?.success());
+        assert!(!owner.live());
+        assert!(shared.context_provenance(&session)?);
+        let report: HookReport = serde_json::from_value(serde_json::json!({
+            "event":"session_start", "runtime":"claude", "session_id":"target",
+            "cwd":home.path(), "transcript_path":home.path().join("projects/other.jsonl")
+        }))?;
+        let peer = Some(std::process::id());
+        assert!(front.record_hook_owner(peer, &report, false).is_err());
+        let mut ordinary = report;
+        ordinary.transcript_path = None;
+        front.record_hook_owner(peer, &ordinary, false).unwrap();
+        let reply = shared.register_hook(ordinary, false, false).await.unwrap();
+        assert_eq!(reply.session.transcript_path, session.transcript_path);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn ipc_disconnect_and_shutdown_release_queued_readers() -> anyhow::Result<()> {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let home = tempfile::tempdir_in("/tmp")?;
         let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
         let shared = front.primary();
         shared
             .store
             .upsert_session(&registration(home.path(), "target"))?;
-        let _guard = shared.history_index.lock().await;
         let path = home.path().join("test.sock");
         let listener = crate::local::Listener::bind(&path)?;
-        for shutdown in [false, true] {
+        for (shutdown, pipelined) in [(false, false), (true, false), (false, true)] {
+            let _guard = shared.history_index.lock().await;
             let mut client = crate::local::Stream::connect(&path).await?;
             let (server, _) = listener.accept().await?;
             let (stop, signal) = watch::channel(false);
@@ -499,9 +532,11 @@ mod tests {
                 server,
                 signal,
             ));
-            client
-                .write_all(b"{\"op\":\"session_context\",\"target\":\"target\"}\n")
-                .await?;
+            let mut requests = b"{\"op\":\"session_context\",\"target\":\"target\"}\n".to_vec();
+            if pipelined {
+                requests.extend_from_slice(b"{\"op\":\"sessions\"}\n");
+            }
+            client.write_all(&requests).await?;
             tokio::select! {
                 _=front.context_waiting.notified()=>{},
                 result=&mut work=>panic!("connection closed before admission {result:?}"),
@@ -512,9 +547,30 @@ mod tests {
             } else {
                 drop(client);
             }
-            work.await?;
+            tokio::time::timeout(Duration::from_secs(5), work).await??;
             assert_eq!(front.context_readers.available_permits(), 2);
         }
+        // A connected client still gets both replies in order.
+        let mut client = crate::local::Stream::connect(&path).await?;
+        let (server, _) = listener.accept().await?;
+        let (_stop, signal) = watch::channel(false);
+        let work = tokio::spawn(super::super::dispatch::serve_connection(
+            front, server, signal,
+        ));
+        client
+            .write_all(
+                b"{\"op\":\"session_context\",\"target\":\"target\"}\n{\"op\":\"sessions\"}\n",
+            )
+            .await?;
+        let mut lines = tokio::io::BufReader::new(client).lines();
+        for _ in 0..2 {
+            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await??
+                .unwrap();
+            assert!(serde_json::from_str::<Reply>(&line)?.ok, "{line}");
+        }
+        drop(lines);
+        work.await?;
         Ok(())
     }
 

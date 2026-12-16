@@ -83,11 +83,13 @@ impl Transcript {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        crate::fsmode::set_mode(path, 0o600)?;
+        use crate::fsmode::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true).mode(0o600);
+        let file = crate::fsmode::no_follow(&mut options).open(path)?;
+        anyhow::ensure!(file.metadata()?.is_file(), "expected a regular transcript");
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         Ok(Self {
             path: path.to_path_buf(),
             file: Some(file),
@@ -199,6 +201,20 @@ impl Drop for Transcript {
 mod tests {
     use super::*;
     use agentamer::acp::{PromptOrigin, SessionInfo, ToolCall};
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_rejects_symlinks_for_append_and_excerpt() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let target = home.path().join("target");
+        let link = home.path().join("s.jsonl");
+        std::fs::write(&target, "private")?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(Transcript::open(&link).is_err());
+        assert!(excerpt(home.path(), None, Path::new("s.jsonl"), true).is_err());
+        assert_eq!(std::fs::read_to_string(target)?, "private");
+        Ok(())
+    }
 
     #[test]
     fn transcript_suppresses_replay_ignores_usage_and_keeps_historical_jsonl_readable() {

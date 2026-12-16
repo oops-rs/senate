@@ -882,6 +882,51 @@ fn draft_and_partially_created_observation_tables_are_rebuilt_in_isolation() {
 }
 
 #[test]
+fn observation_schema_requires_a_unique_session_id() -> anyhow::Result<()> {
+    for (index, retained) in [
+        ("", false),
+        (
+            "CREATE UNIQUE INDEX draft ON context_observations(session_id, fingerprints)",
+            false,
+        ),
+        (
+            "CREATE UNIQUE INDEX draft ON context_observations(session_id) WHERE fingerprints=0",
+            false,
+        ),
+        (
+            "CREATE UNIQUE INDEX draft ON context_observations(session_id)",
+            true,
+        ),
+    ] {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(&format!(
+            "CREATE TABLE context_observations(
+            session_id TEXT, committed BLOB, staging BLOB, fingerprints INTEGER, acp BLOB);
+            INSERT INTO context_observations(session_id) VALUES ('old'); {index}"
+        ))?;
+        store::initialize(&mut db)?;
+        assert_eq!(
+            db.execute(
+                "DELETE FROM context_observations WHERE session_id='old'",
+                []
+            )?,
+            usize::from(retained)
+        );
+        for expected in [1, 0] {
+            assert_eq!(
+                db.execute(
+                    "INSERT INTO context_observations(session_id) VALUES ('new')
+                     ON CONFLICT(session_id) DO NOTHING",
+                    []
+                )?,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn acp_replay_and_native_accounting_have_independent_scopes() {
     for runtime in [Runtime::Codex, Runtime::Acp] {
         let (home, mut s, path) = fixture(runtime);

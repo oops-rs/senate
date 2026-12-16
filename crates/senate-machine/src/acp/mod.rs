@@ -119,12 +119,13 @@ struct Registration<'a> {
     socket: &'a Path,
     transcript: Option<PathBuf>,
     incarnation: u64,
+    daemon_pid: Option<u32>,
 }
 
 impl Registration<'_> {
-    async fn refresh(&self, event: HookEvent) -> anyhow::Result<HookReply> {
+    async fn refresh(&mut self, event: HookEvent) -> anyhow::Result<HookReply> {
         let (facts, _) = session::gather_synced(self.paths, self.cwd, LOCAL_TIMEOUT).await;
-        Ok(ipc::request(
+        let reply: HookReply = ipc::request(
             &self.paths.socket(),
             &Request::SessionHook(HookReport {
                 event,
@@ -156,7 +157,10 @@ impl Registration<'_> {
                 REGISTER_TIMEOUT
             },
         )
-        .await?)
+        .await?;
+        // A surviving adapter may have just registered with a new daemon.
+        self.daemon_pid = reply.acp_daemon_pid;
+        Ok(reply)
     }
 
     /// Tell the daemon a permission request now waits, or no longer does.
@@ -592,6 +596,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         socket: &socket.0,
         transcript: None,
         incarnation: 0,
+        daemon_pid: None,
     };
 
     // Keep the projection bounded even when the terminal stops draining.
@@ -609,7 +614,6 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     });
 
     let mut context: Option<String> = None;
-    let mut daemon_pid = None;
     let mut registered = false;
     let mut incarnation: u64 = 0;
     let mut active_turn: Option<u64> = None;
@@ -681,7 +685,6 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             record.load_session = info.load_session;
                             record.agent_name = info.agent_name.clone();
                             let ready = registration.refresh(HookEvent::SessionStart).await?;
-                            daemon_pid=ready.acp_daemon_pid;
                             registration.incarnation=ready.session.incarnation;
                             registered = true;
                             state::save(paths, &session_id, &record)?;
@@ -836,7 +839,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                 }
                 incoming = listener.accept() => {
                     let (stream, _) = incoming?;
-                    if !crate::delivery::acp::from_daemon(&stream,daemon_pid){continue;}
+                    if !crate::delivery::acp::from_daemon(&stream,registration.daemon_pid){continue;}
                     let mut stream = BufReader::new(stream);
                     let Ok(line) = tokio::time::timeout(LOCAL_TIMEOUT, ipc::read_line(&mut stream)).await else { continue };
                     let Ok(Some(line)) = line else { continue };
@@ -1016,6 +1019,46 @@ async fn remote_answer(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_authorizes_replacement_daemon_without_context() -> anyhow::Result<()> {
+        let home = crate::testenv::short_tempdir()?;
+        let paths = Paths::new(home.path());
+        let listener = local::Listener::bind(paths.socket())?;
+        let mut registration = Registration {
+            paths: &paths,
+            cwd: home.path(),
+            socket: &home.path().join("adapter"),
+            session_id: "acp:test",
+            transcript: None,
+            incarnation: 1,
+            daemon_pid: Some(0),
+        };
+        let server = async {
+            let (stream, _) = listener.accept().await?;
+            let mut reader = BufReader::new(stream);
+            assert!(ipc::read_line(&mut reader).await?.is_some());
+            let now = chrono::Utc::now();
+            let reply = ipc::Reply::ok(&json!({
+                "acp_daemon_pid": std::process::id(), "delivered": 0,
+                "session": {"session_id":"acp:test", "agent":"test", "agent_source":"session",
+                    "runtime":"acp", "incarnation":1, "cwd":home.path(), "state":"live",
+                    "started_at":now, "last_seen":now}
+            }));
+            write_json(reader.get_mut(), &reply).await
+        };
+        let (reply, ()) =
+            tokio::try_join!(registration.refresh(HookEvent::UserPromptSubmit), server)?;
+        assert!(reply.context.is_none());
+        let _client = local::Stream::connect(&paths.socket()).await?;
+        let (peer, _) = listener.accept().await?;
+        assert!(crate::delivery::acp::from_daemon(
+            &peer,
+            registration.daemon_pid
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn full_display_fails_after_accepted_receipt() {
