@@ -122,7 +122,7 @@ pub(crate) struct Adapter {
     pub(crate) store: Arc<dyn LogStore>,
     pub(crate) surface: Arc<dyn ChatSurface>,
     pub(crate) locale: Locale,
-    pub(crate) builtin: bool,
+    pub(crate) speaker_active: bool,
 }
 
 #[async_trait]
@@ -139,7 +139,7 @@ impl Component for Adapter {
             self.remote.settings.platform.to_string(),
             self.surface.clone(),
             self.locale,
-            self.builtin,
+            self.speaker_active,
         ));
         // Keep the status file's parked groups current while serving.
         let mut parked = self.remote.gateway.watch_parked();

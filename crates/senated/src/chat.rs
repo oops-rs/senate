@@ -92,6 +92,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::component::{Component, ComponentContext};
 
+pub(crate) mod coordinator;
 mod membership;
 mod sim;
 

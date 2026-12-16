@@ -347,7 +347,8 @@ impl Assembly {
                 locale,
             )?
         };
-        if !chats.is_empty() && session.is_none() {
+        let has_speaker_office = session.is_some() || roster_config.speaker.is_some();
+        if !chats.is_empty() && !has_speaker_office {
             return Err(AssemblyError::SurfaceWithoutSpeaker);
         }
         let simulator: Option<Arc<dyn senate_core::chat_sim::ChatSimulator>> = gateway
@@ -360,7 +361,7 @@ impl Assembly {
                 .mount()
                 .ok_or(AssemblyError::GatewayMountedTwice)?;
             let surface = mount.surface.clone();
-            if session.is_some() {
+            if has_speaker_office {
                 chats.push(mount);
             }
             Some(crate::gateway_ipc::Adapter {
@@ -368,7 +369,7 @@ impl Assembly {
                 store: store.clone(),
                 surface,
                 locale,
-                builtin: session.is_some(),
+                speaker_active: has_speaker_office,
             })
         } else {
             None
@@ -403,8 +404,7 @@ impl Assembly {
         if let Some(roster) = roster {
             server = server.roster(roster);
         }
-        if let Some(simulator) = simulator.filter(|_| session.is_some()) {
-            // Simulated chat is answered by the Speaker: none, no chat.
+        if let Some(simulator) = simulator.filter(|_| has_speaker_office) {
             server = server.chat_simulator(simulator);
         }
         if let Some(registry) = observe {
@@ -466,6 +466,13 @@ impl Assembly {
                 args,
                 slot: slot.clone(),
             }));
+        } else if let Some(mount) = chats.pop() {
+            all.push(Arc::new(crate::chat::coordinator::ChatCoordinator::new(
+                mount.surface,
+                mount.unbound,
+                mount.direct,
+                locale,
+            )));
         }
         if let Some(adapter) = adapter {
             all.push(Arc::new(adapter.remote.gateway.clone()));

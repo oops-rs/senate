@@ -27,7 +27,7 @@ pub(super) struct InboundHandler {
     platform: String,
     surface: Arc<dyn ChatSurface>,
     locale: Locale,
-    builtin: bool,
+    speaker_active: bool,
     // A reconnect can overlap a task from the closing connection.
     delivery: tokio::sync::Mutex<()>,
 }
@@ -67,7 +67,7 @@ impl InboundHandler {
         platform: String,
         surface: Arc<dyn ChatSurface>,
         locale: Locale,
-        builtin: bool,
+        speaker_active: bool,
     ) -> Self {
         Self {
             gateway,
@@ -76,7 +76,7 @@ impl InboundHandler {
             platform,
             surface,
             locale,
-            builtin,
+            speaker_active,
             delivery: Default::default(),
         }
     }
@@ -143,7 +143,7 @@ impl InboundHandler {
             if message.message_ref.trim().is_empty() || message.sender.trim().is_empty() {
                 return Err(RejectedInput("empty direct message_ref or sender").into());
             }
-            if self.builtin {
+            if self.speaker_active {
                 self.gateway.deliver(message).await?;
             }
             return Ok(());
@@ -177,7 +177,7 @@ impl InboundHandler {
         let Some(raw) = bind_argument(&message) else {
             // Explicit first binds use the durable path even with a built-in
             // Speaker. Other unbound messages can still reach its inbox.
-            if self.builtin {
+            if self.speaker_active {
                 self.gateway.deliver(message).await?;
             }
             return Ok(());
