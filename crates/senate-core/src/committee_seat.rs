@@ -19,6 +19,31 @@ use crate::{
     SenatorName, Seq, meta,
 };
 
+/// Convert a rendered alias to the server's one-based candidate. Preview
+/// uses index 1. Only the server can resolve collisions and reserve a name.
+///
+/// Even with a numeric suffix, codex-*, claude-*, etc. are reserved
+/// primaries. Keep runtime-first templates usable without impersonating one.
+pub fn numbered_alias(base: &str, index: u32) -> Option<SenatorName> {
+    let suffix = if index == 1 {
+        String::new()
+    } else {
+        format!("-{index}")
+    };
+    let format_name = |stem: &str| {
+        let end = stem.floor_char_boundary(Name::MAX_BYTES - suffix.len());
+        format!("{}{suffix}", stem[..end].trim_end_matches(['-', '·']))
+            .parse::<SenatorName>()
+            .ok()
+    };
+    let name = format_name(base)?;
+    if name.is_session_name() {
+        format_name(&format!("agent-{base}"))
+    } else {
+        Some(name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommitteeSeatAction {
