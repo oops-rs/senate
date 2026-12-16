@@ -922,6 +922,99 @@ fn acp_replay_and_native_accounting_have_independent_scopes() {
     }
 }
 
+#[tokio::test]
+async fn strict_acp_restore_does_not_validate_a_replaced_native_cursor() {
+    use agentamer::acp::{AcpEvent, Config, SessionStart, fake, start};
+    let (home, mut native, path) = fixture(Runtime::Agy);
+    let db = agy::create(&path);
+    agy::user(&db, 0, 4, "fixture");
+    generation(&db, 0, 50, Some(0), 24);
+    assert_eq!(
+        report(home.path(), &native)
+            .requests
+            .recorded_cumulative
+            .input,
+        Some(56)
+    );
+
+    let (client, server) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(client);
+    let (sr, sw) = tokio::io::split(server);
+    let peer = tokio::spawn(fake::serve(
+        sr,
+        sw,
+        fake::FakeOptions { load_session: true },
+    ));
+    let mut config = Config::new(home.path().into());
+    config.session = SessionStart::RequireResume {
+        session_id: ID.into(),
+    };
+    let mut app = start(read, write, config, None);
+    assert!(matches!(app.events.recv().await, Some(AcpEvent::Replaying)));
+    let ready = loop {
+        match app.events.recv().await.unwrap() {
+            AcpEvent::Ready(info) => break info,
+            AcpEvent::Closed { .. } => panic!("load failed"),
+            _ => {}
+        }
+    };
+    assert!(ready.loaded);
+    assert_eq!(ready.session_id, ID);
+    native.incarnation += 1;
+    generation(&db, 0, 10, Some(0), 24);
+    let rebuilt = report(home.path(), &native);
+    assert_eq!(rebuilt.native_session_id, Some(ready.session_id));
+    assert_eq!(rebuilt.quality.discontinuities, 1);
+    assert_eq!(rebuilt.requests.recorded_cumulative.input, Some(16));
+    assert_eq!(rebuilt.requests.observed_requests, 1);
+    assert_eq!(report(home.path(), &native), rebuilt);
+    app.shutdown().await.unwrap();
+    peer.await.unwrap().unwrap();
+}
+
+#[test]
+fn identical_native_ids_never_share_logical_occupancy() {
+    let (home, mut session, _) = fixture(Runtime::Acp);
+    let paths = crate::paths::Paths::new(home.path());
+    for id in ["acp:first", "acp:second"] {
+        crate::acp::state::save(
+            &paths,
+            id,
+            &crate::acp::state::Record {
+                agent_session: Some("same".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.session_id = id.into();
+        assert_eq!(report(home.path(), &session).context.occupancy_tokens, None);
+        assert!(
+            record_acp_occupancy(
+                home.path(),
+                AcpOccupancyRecord {
+                    logical_session_id: id.into(),
+                    incarnation: session.incarnation,
+                    native_session_id: Some("same".into()),
+                    used_tokens: if id == "acp:first" { 5 } else { 10 },
+                    window_size_tokens: 20,
+                    model: None,
+                    observed_at: Utc::now(),
+                },
+                Default::default(),
+                false
+            )
+            .unwrap()
+        );
+    }
+    for (id, expected) in [("acp:first", 5), ("acp:second", 10)] {
+        session.session_id = id.into();
+        assert_eq!(
+            report(home.path(), &session).context.occupancy_tokens,
+            Some(expected)
+        );
+    }
+}
+
 /// Opt-in cost comparison. No wall-clock assertions or production inputs.
 #[test]
 #[ignore = "writes a synthetic 100 MiB transcript"]
@@ -1007,4 +1100,195 @@ fn context_poll_costs() {
             start.elapsed()
         );
     }
+}
+
+/// Measure isolated mechanisms, including the existing statistics path.
+/// Deliberately no timing assertions.
+#[test]
+#[ignore = "synthetic session and scanner costs"]
+fn context_workload_costs() {
+    use std::time::Instant;
+    let (home, s, path) = fixture(Runtime::Codex);
+    let home = home.path();
+    let mut index = Index::open(home).unwrap();
+    let mut sessions = vec![];
+    for i in 0..50 {
+        let mut subject = s.clone();
+        subject.state = SessionState::Live;
+        subject.session_id = format!("test-{i}");
+        let p = home.join(format!("test-{i}.jsonl"));
+        subject.transcript_path = Some(p.display().to_string());
+        append(
+            &p,
+            &[
+                json!({"type":"session_meta","payload":{"id":subject.session_id}}),
+                count(10, 1, 10, 1),
+            ],
+        );
+        assert_eq!(report(home, &subject).requests.observed_requests, 1);
+        sessions.push(subject);
+    }
+    let mut n = 1;
+    for (total, active) in [(1, 1), (10, 10), (25, 1), (50, 1)] {
+        let mut elapsed = std::time::Duration::ZERO;
+        for _ in 0..10 {
+            n += 1;
+            for session in &sessions[..active] {
+                append(
+                    Path::new(session.transcript_path.as_ref().unwrap()),
+                    &[count(10 * n, n, 10, 1)],
+                );
+            }
+            let start = Instant::now();
+            for session in &sessions[..total] {
+                assert!(
+                    !store::refresh_background_slice(
+                        home,
+                        &mut index.0,
+                        session,
+                        Default::default(),
+                        || false
+                    )
+                    .unwrap()
+                );
+            }
+            elapsed += start.elapsed();
+        }
+        eprintln!("{active}/{total} active per tick {:?}", elapsed / 10);
+    }
+
+    append(&path, &[meta()]);
+    let rows = (1..=2000)
+        .map(|i| count(i * 10, i, 10, 1))
+        .collect::<Vec<_>>();
+    append(&path, &rows);
+    let ResolvedSessionSource::Transcript(src) = resolve_authorized_source(home, &s, None).unwrap()
+    else {
+        unreachable!()
+    };
+    let start = Instant::now();
+    let legacy = crate::timeline::legacy_stats_and_notices(s.runtime, &path).unwrap();
+    eprintln!("legacy 2000 {:?}", start.elapsed());
+    let start = Instant::now();
+    let full = scan_full(&src, Default::default(), || false, Utc::now()).unwrap();
+    eprintln!("shadow 2000 {:?}", start.elapsed());
+    assert_eq!(
+        full.state.snapshot.recorded.input,
+        Some(legacy.input_tokens)
+    );
+    let diff = shadow_compare_stats(s.runtime, &path, Some(ID)).unwrap();
+    assert_eq!(diff.legacy_input_tokens, 20000);
+    assert_eq!(diff.agentamer_observed_requests, 2000);
+
+    let rows = (0..200)
+        .flat_map(|i| {
+            [
+                compact(&format!("b{i}")),
+                count(20010 + i * 10, 2001 + i, 10, 1),
+            ]
+        })
+        .collect::<Vec<_>>();
+    append(&path, &rows);
+    let start = Instant::now();
+    let r = observe_session(
+        home,
+        &s,
+        RefreshOptions {
+            max_batches: 12,
+            seat: SessionSeatMetadata {
+                hibernated: true,
+                ..Default::default()
+            },
+            ..opts()
+        },
+        || false,
+    )
+    .unwrap();
+    eprintln!("sleeping history 200 compactions {:?}", start.elapsed());
+    assert_eq!(r.compaction.semantic_compactions, 200);
+    assert_eq!(r.compaction.boundaries.len(), 128);
+
+    let (home, s, path) = fixture(Runtime::Agy);
+    let db = agy::create(&path);
+    agy::user(&db, 0, 4, "fixture");
+    generation(&db, 0, 50, Some(0), 24);
+    report(home.path(), &s);
+    let mut elapsed = std::time::Duration::ZERO;
+    for i in 1..=20 {
+        generation(&db, i, 10, Some(0), 24);
+        let start = Instant::now();
+        let r = report(home.path(), &s);
+        elapsed += start.elapsed();
+        assert_eq!(r.requests.observed_requests, i as u64 + 1);
+    }
+    eprintln!("WAL append + persisted query {:?}", elapsed / 20);
+}
+
+#[tokio::test]
+#[ignore = "100 concurrent synthetic transports and isolated SQLite"]
+async fn context_acp_costs() {
+    use agentamer::acp::{AcpEvent, Config, PromptOrigin, fake, start};
+    use std::time::Instant;
+    let home = tempfile::tempdir().unwrap();
+    let mut clients = Vec::new();
+    let start_time = Instant::now();
+    for _ in 0..100 {
+        let (client, server) = tokio::io::duplex(65536);
+        let (read, write) = tokio::io::split(client);
+        let (sr, sw) = tokio::io::split(server);
+        let peer = tokio::spawn(fake::serve(sr, sw, fake::FakeOptions::default()));
+        clients.push((
+            start(read, write, Config::new(home.path().into()), None),
+            peer,
+        ));
+    }
+    let mut snapshots = Vec::new();
+    for (i, (app, _)) in clients.iter_mut().enumerate() {
+        let Some(AcpEvent::Ready(info)) = app.events.recv().await else {
+            panic!("setup failed")
+        };
+        snapshots.push(AcpOccupancyRecord {
+            logical_session_id: format!("acp:bench-{i}"),
+            incarnation: 1,
+            native_session_id: Some(info.session_id),
+            used_tokens: 0,
+            window_size_tokens: 0,
+            model: None,
+            observed_at: Utc::now(),
+        });
+    }
+    eprintln!("100 ready {:?}", start_time.elapsed());
+    let start_time = Instant::now();
+    for (app, _) in &clients {
+        app.handle
+            .prompt("hello".into(), PromptOrigin::Host)
+            .await
+            .unwrap();
+    }
+    for ((app, _), record) in clients.iter_mut().zip(&mut snapshots) {
+        loop {
+            match app.events.recv().await.unwrap() {
+                AcpEvent::Usage { size, used } => {
+                    record.window_size_tokens = size;
+                    record.used_tokens = used;
+                    record.observed_at = Utc::now();
+                }
+                AcpEvent::TurnEnded { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(record.used_tokens, 37);
+    }
+    eprintln!("100 turns {:?}", start_time.elapsed());
+    let start_time = Instant::now();
+    for record in snapshots {
+        assert!(record_acp_occupancy(home.path(), record, Default::default(), false).unwrap());
+    }
+    eprintln!("100 persisted {:?}", start_time.elapsed());
+    let start_time = Instant::now();
+    for (app, peer) in clients {
+        app.shutdown().await.unwrap();
+        peer.await.unwrap().unwrap();
+    }
+    eprintln!("100 joined {:?}", start_time.elapsed());
 }

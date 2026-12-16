@@ -123,6 +123,17 @@ impl Bench {
             .unwrap();
     }
 
+    async fn context(&self, id: &str) -> senate_bridge::ipc::SessionContextReport {
+        self.laptop()
+            .ipc(Request::SessionContext {
+                session: Default::default(),
+                target: Some(id.to_owned()),
+                history: true,
+                windows: vec![],
+            })
+            .await
+    }
+
     async fn timeline(&self, session_id: &str) -> String {
         let reply: TimelineReply = self
             .laptop()
@@ -212,6 +223,27 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
     bench.request(&seat, "files notes.txt").await;
     let write_approval = bench.wait_approval(&seat.session_id).await;
     assert_eq!(write_approval.kind, ApprovalKind::FileChange);
+    let report = bench.context(&seat.session_id).await;
+    assert_eq!(report.context.occupancy_tokens, Some(37));
+    assert_eq!(report.context.capacity_tokens, Some(4096));
+    assert_eq!(report.requests.observed_requests, 0);
+    assert!(!bench.laptop().work.join("notes.txt").exists());
+    // A different local process cannot report usage, even with all three IDs.
+    let accepted: bool = bench
+        .laptop()
+        .ipc(Request::AcpUsage {
+            session_id: seat.session_id.clone(),
+            native_id: report.native_session_id.unwrap(),
+            incarnation: report.incarnation,
+            size: 4096,
+            used: 99,
+        })
+        .await;
+    assert!(!accepted);
+    assert_eq!(
+        bench.context(&seat.session_id).await.context,
+        report.context
+    );
     assert!(
         !write_approval
             .params
@@ -364,6 +396,9 @@ async fn a_hosted_acp_session_stops_restores_pauses_and_resumes_into_its_agent_s
         "{timeline}"
     );
     assert!(!timeline.contains("(replayed "), "{timeline}");
+    let report = bench.context(&seat.session_id).await;
+    assert_eq!(report.context.occupancy_tokens, None);
+    assert_eq!(report.requests.observed_requests, 0);
 
     let _: PauseReply = bench
         .laptop()
@@ -582,6 +617,8 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    let current = bench.context(&approval.session_id).await;
+    assert_eq!(current.context.occupancy_tokens, Some(37));
     let answered: ApproveReply = bench
         .laptop()
         .ipc(Request::Approve {
@@ -606,7 +643,12 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
 
     stdin.write_all(b"wait\n").await.unwrap();
     until(&mut lines, &mut seen, "› wait").await;
-    stdin.write_all(b"/cancel\n").await.unwrap();
+    let (sent, during) = tokio::join!(
+        stdin.write_all(b"/cancel\n"),
+        bench.context(&approval.session_id),
+    );
+    sent.unwrap();
+    assert_eq!(during.context, current.context);
     until(&mut lines, &mut seen, "cancelled").await;
 
     stdin.write_all(b"/quit\n").await.unwrap();
@@ -824,3 +866,132 @@ async fn unanimous_conference_approval_stops_only_the_hosted_ephemeral_delegate(
 
 #[cfg(target_os = "macos")]
 mod real;
+
+/// Real daemon and PTY, synthetic local data. Check that a historical
+/// reader can make progress alongside a delivery and an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "four 100 MiB synthetic histories and hosted fake agents"]
+async fn large_context_during_hosted_work() {
+    use senate_bridge::{
+        agent::AgentSource,
+        session::{Runtime, SessionState},
+        state::{SessionUpsert, Store},
+    };
+    use std::{io::Write, time::Instant};
+    let bench = bench().await;
+    for i in 0..4 {
+        let path = bench.root.path().join(format!("past{i}.jsonl"));
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"type":"session_meta","payload":{"id":format!("past{i}")}})
+        )
+        .unwrap();
+        let body = "x".repeat(64 << 10);
+        for i in 0..1600 {
+            writeln!(file, r#"{{"type":"response_item","payload":{{"type":"function_call_output","call_id":"call{i}","output":"{body}"}}}}"#).unwrap();
+        }
+        file.flush().unwrap();
+    }
+    let store = Store::open(&bench.laptop().paths.state_db()).unwrap();
+    for i in 0..4 {
+        let id = format!("past{i}");
+        let path = bench.root.path().join(format!("{id}.jsonl"));
+        store
+            .upsert_session(&SessionUpsert {
+                session_id: id.clone(),
+                cwd: bench.root.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: Some(path.display().to_string()),
+                ancestor_pids: vec![],
+                runtime: Runtime::Codex,
+                agent: "past".parse().unwrap(),
+                agent_source: AgentSource::Session,
+            })
+            .unwrap();
+        store.set_session_state(&id, SessionState::Ended).unwrap();
+    }
+    let seat = bench.spawn("reader", fake_launch(&[])).await;
+    bench.request(&seat, "permit edit").await;
+    let pending = bench.wait_approval(&seat.session_id).await;
+    // Separate historical sources keep the reader busy while control
+    // requests use the same daemon. All four contain synthetic data only.
+    let history = async {
+        let start = Instant::now();
+        let mut slices = 0;
+        for i in 0..4 {
+            loop {
+                let r = bench.context(&format!("past{i}")).await;
+                slices += 1;
+                if !r.quality.more_pending {
+                    assert_eq!(r.tools.tool_results, 1600);
+                    break;
+                }
+            }
+        }
+        eprintln!("history {slices} queries {:?}", start.elapsed());
+    };
+    let work = async {
+        let start = Instant::now();
+        let other = bench.spawn("other", fake_launch(&[])).await;
+        eprintln!("spawn and connect {:?}", start.elapsed());
+        let start = Instant::now();
+        bench.request(&other, "hello").await;
+        bench
+            .wait_timeline(&other.session_id, &["Hello from fake-acp."])
+            .await;
+        eprintln!("delivery to timeline {:?}", start.elapsed());
+        assert_eq!(
+            bench
+                .context(&other.session_id)
+                .await
+                .context
+                .occupancy_tokens,
+            Some(37)
+        );
+        assert_eq!(
+            bench
+                .context(&seat.session_id)
+                .await
+                .context
+                .occupancy_tokens,
+            None
+        );
+        assert_eq!(bench.wait_approval(&seat.session_id).await.id, pending.id);
+        let start = Instant::now();
+        let _: serde_json::Value = bench
+            .laptop()
+            .ipc(Request::ApproveSession {
+                senator: "reader".parse().unwrap(),
+                decision: Decision::Allow,
+            })
+            .await;
+        eprintln!("approval {:?}", start.elapsed());
+        bench
+            .wait_timeline(&seat.session_id, &["permission: allow"])
+            .await;
+        bench.no_approvals().await;
+        let start = Instant::now();
+        let _: StopReply = bench
+            .laptop()
+            .ipc(Request::Stop {
+                session: Default::default(),
+                senator: "other".parse().unwrap(),
+                cleanup_worktree: false,
+                force: true,
+            })
+            .await;
+        eprintln!("stop {:?}", start.elapsed());
+    };
+    tokio::time::timeout(WAIT, async {
+        tokio::join!(history, work);
+    })
+    .await
+    .unwrap();
+}

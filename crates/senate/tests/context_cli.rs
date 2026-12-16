@@ -61,6 +61,7 @@ async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
             .arg("context")
             .args(args)
             .kill_on_drop(true);
+        let started = std::time::Instant::now();
         let child = tokio::spawn(async move { cmd.output().await });
         for op in ["caller_session", "session_context"] {
             let (socket, _) =
@@ -101,6 +102,7 @@ async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
                 .await?;
         }
         let output = child.await??;
+        eprintln!("CLI and fixture query {:?}", started.elapsed());
         assert!(
             output.status.success(),
             "{}",

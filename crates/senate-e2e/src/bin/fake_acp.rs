@@ -73,6 +73,17 @@ async fn main() -> anyhow::Result<()> {
             // Subsequent prompts and session/load carry the actual ID.
             let mut line = line;
             if let Ok(mut frame) = serde_json::from_str::<Value>(&line) {
+                // Include occupancy in the fixture's historical load stream.
+                if frame["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("(replayed "))
+                {
+                    let usage = json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId": frame["params"]["sessionId"],
+                        "update":{"sessionUpdate":"usage_update","size":4096,"used":999}
+                    }});
+                    stdout.write_all(format!("{usage}\n").as_bytes()).await?;
+                }
                 if frame["result"]["sessionId"] == "fake-1" {
                     frame["result"]["sessionId"] = native_id.clone();
                     line = serde_json::to_string(&frame)?;
