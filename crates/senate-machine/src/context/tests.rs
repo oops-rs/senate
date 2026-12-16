@@ -822,6 +822,44 @@ fn migration_old_rows_idempotence_forget_and_retention() {
 }
 
 #[test]
+fn draft_and_partially_created_observation_tables_are_rebuilt_in_isolation() {
+    let (home, s, path) = fixture(Runtime::Codex);
+    let home = home.path();
+    append(&path, &[meta(), count(10, 2, 10, 2)]);
+    let db = Index::open(home).unwrap().0;
+    db.execute_batch("INSERT INTO sources(session_id) VALUES ('old');
+        DROP TABLE context_observations;
+        CREATE TABLE context_observations(session_id TEXT PRIMARY KEY, native_session_id TEXT, runtime TEXT,
+            incarnation INTEGER, reader_version INTEGER, source_stamp BLOB, cursor BLOB, snapshot BLOB,
+            boundaries BLOB, window_ring BLOB, tool_summary BLOB, diagnostics BLOB, acp_occupancy BLOB,
+            updated_at INTEGER, last_discontinuity_at INTEGER, discontinuities INTEGER);
+        CREATE TABLE context_keys(session_id TEXT PRIMARY KEY,hmac_key BLOB NOT NULL,created_at INTEGER NOT NULL);
+        INSERT INTO context_keys VALUES ('old', randomblob(32), 0);
+        INSERT INTO context_observations(session_id,reader_version) VALUES ('old',1);").unwrap();
+    drop(db);
+    assert_eq!(report(home, &s).requests.observed_requests, 1);
+    let db = Index::open(home).unwrap().0;
+    assert!(!db.table_exists(None, "context_keys").unwrap());
+    db.execute_batch(
+        "DROP TABLE context_observations;
+        CREATE TABLE context_observations(session_id TEXT PRIMARY KEY);",
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(report(home, &s).requests.observed_requests, 1);
+    let db = Index::open(home).unwrap().0;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sources WHERE session_id='old'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn acp_replay_and_native_accounting_have_independent_scopes() {
     for runtime in [Runtime::Codex, Runtime::Acp] {
         let (home, mut s, path) = fixture(runtime);

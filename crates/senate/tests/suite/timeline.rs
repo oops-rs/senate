@@ -927,6 +927,42 @@ async fn history_retains_readable_conversations_searches_incrementally_and_forge
 }
 
 #[tokio::test]
+async fn context_socket_compaction_and_disabled_control_preserve_the_session() {
+    for enabled in [false, true] {
+        let mut h = Harness::new().await;
+        h.config.context.enabled = enabled;
+        h.start().await;
+        let path = h.dir.path().join("registered.jsonl");
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":SESSION}});
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+        register(&h, SESSION, Runtime::Codex, &path, HookEvent::SessionStart).await;
+        let read = Request::SessionContext {
+            session: Default::default(),
+            target: Some(SESSION.into()),
+            history: true,
+            windows: vec![10],
+        };
+        let before = h.store().session(SESSION).unwrap().unwrap();
+        let initial: ipc::SessionContextReport = request(&h, &read).await;
+        assert_eq!(initial.quality.native_transcript_present, enabled);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{}",serde_json::json!({"type":"compacted","payload":{"window_id":"a","message":"hidden summary"}})).unwrap();
+        let result: ipc::SessionContextReport = request(&h, &read).await;
+        assert_eq!(result.compaction.semantic_compactions, u64::from(enabled));
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("hidden summary")
+        );
+        assert_eq!(before, h.store().session(SESSION).unwrap().unwrap());
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn history_ipc_refuses_a_caller_in_the_daemons_process_tree() {
     let mut h = Harness::new().await;
     h.start().await;
@@ -953,6 +989,12 @@ async fn agent_history_requests_are_refused() {
     assert!(std::env::var_os(senate_bridge::testenv::CONFINE_ENV).is_some());
     let paths = senate_bridge::Paths::from_env().unwrap();
     for op in [
+        Request::SessionContext {
+            session: Default::default(),
+            target: Some("hidden".into()),
+            history: true,
+            windows: vec![10],
+        },
         Request::SessionHistory {
             committee: None,
             before: None,

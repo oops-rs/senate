@@ -128,7 +128,7 @@ impl Index {
             meta.is_file() && crate::fsmode::private(&path, &meta),
             "session search index must be private"
         );
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
@@ -163,7 +163,7 @@ impl Index {
             COMMIT;
         ")?;
         conn.execute_batch(stats::SCHEMA)?;
-        conn.execute_batch(crate::context::store::SCHEMA)?;
+        crate::context::store::initialize(&mut conn)?;
         if meta.len() == 0 {
             conn.execute(
                 "INSERT INTO terms(terms, rank) VALUES ('secure-delete', 1)",

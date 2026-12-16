@@ -27,8 +27,7 @@ use crate::{
 pub const ON_DEMAND_MAX_BATCHES: usize = 4;
 const BACKGROUND_MAX_BATCHES: usize = 1;
 
-pub(crate) const SCHEMA: &str = "
-    BEGIN IMMEDIATE;
+const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS context_observations (
         session_id TEXT PRIMARY KEY,
         committed BLOB,
@@ -37,8 +36,56 @@ pub(crate) const SCHEMA: &str = "
         acp BLOB
     );
     CREATE INDEX IF NOT EXISTS context_keyed ON context_observations(fingerprints) WHERE fingerprints<>0;
-    COMMIT;
 ";
+
+/// The released history index has no context tables. Recognize only the
+/// early development layouts here. Their disposable cursor and key columns
+/// were stored in cleartext, so rebuild them from the authorized source.
+pub(crate) fn initialize(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.table_exists(None, "context_keys")?
+        && tx
+            .prepare("SELECT * FROM context_keys LIMIT 0")?
+            .column_names()
+            == ["session_id", "hmac_key", "created_at"]
+    {
+        tx.execute_batch("DROP TABLE context_keys")?;
+    }
+    if tx.table_exists(None, "context_observations")?
+        && !tx.column_exists(None, "context_observations", "committed")?
+    {
+        let draft = {
+            let stmt = tx.prepare("SELECT * FROM context_observations LIMIT 0")?;
+            let fields = stmt.column_names();
+            fields == ["session_id"]
+                || fields
+                    == [
+                        "session_id",
+                        "native_session_id",
+                        "runtime",
+                        "incarnation",
+                        "reader_version",
+                        "source_stamp",
+                        "cursor",
+                        "snapshot",
+                        "boundaries",
+                        "window_ring",
+                        "tool_summary",
+                        "diagnostics",
+                        "acp_occupancy",
+                        "updated_at",
+                        "last_discontinuity_at",
+                        "discontinuities",
+                    ]
+        };
+        if draft {
+            tx.execute_batch("DROP TABLE context_observations")?;
+        }
+    }
+    tx.execute_batch(SCHEMA)?;
+    tx.commit()?;
+    Ok(())
+}
 
 pub(crate) fn forget(tx: &Transaction<'_>, id: &str) -> Result<bool> {
     Ok(tx.execute("DELETE FROM context_observations WHERE session_id=?1", [id])? != 0)
