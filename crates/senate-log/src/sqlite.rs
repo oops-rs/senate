@@ -24,7 +24,7 @@
 //! `PRAGMA user_version` counts the migrations applied; opening a file runs
 //! the ones after it, in one transaction each.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fs, io, path::Path};
 
@@ -63,7 +63,7 @@ pub const PRE_FLAT_NAMES: &str = "pre-flat-names";
 /// A [`LogStore`] over one SQLite file.
 #[derive(Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<Option<Connection>>>,
 }
 
 // SQLite derives Unix sidecar permissions from the database. Reserve
@@ -249,7 +249,7 @@ impl SqliteStore {
         .await
         .map_err(task_failed)??;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(Some(conn))),
         })
     }
 
@@ -290,9 +290,10 @@ impl SqliteStore {
     ) -> Result<T, LogError> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn: MutexGuard<'_, Connection> =
-                conn.lock().unwrap_or_else(PoisonError::into_inner);
-            f(&mut conn)
+            let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            f(conn
+                .as_mut()
+                .ok_or_else(|| LogError::Invalid("SQLite store closed".into()))?)
         })
         .await
         .map_err(task_failed)?
@@ -559,6 +560,25 @@ fn decode_mirror(row: &Row<'_>) -> Result<MirrorRef, LogError> {
 
 #[async_trait]
 impl LogStore for SqliteStore {
+    async fn close(&self) -> Result<(), LogError> {
+        // Aborting a caller cannot stop its spawn_blocking job. Serialize
+        // the final SQLite close with those jobs, even when actors retain
+        // handles. A queued job that acquires the mutex later sees None.
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(db) = guard.take()
+                && let Err((db, error)) = db.close()
+            {
+                *guard = Some(db);
+                return Err(LogError::from(error));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(task_failed)?
+    }
+
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
         check_storable(&event)?;
         self.run(move |conn| {
@@ -1058,6 +1078,48 @@ impl LogStore for SqliteStore {
 mod file_tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_drains_cancelled_work_and_retires_retained_handles() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let store = Arc::new(SqliteStore::open(&path).await?);
+        let epoch = store.epoch().await?;
+        let retained = store.clone();
+        let worker = store.clone();
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            worker
+                .run(move |conn| {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    conn.execute_batch("SELECT 1")?;
+                    Ok(())
+                })
+                .await
+        });
+        running.recv().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // The cancelled caller is gone but its blocking work still owns
+        // the mutex. Start closing before letting that operation finish.
+        let mut closing = std::pin::pin!(store.close());
+        tokio::select! {
+            biased;
+            result = &mut closing => panic!("closed while SQLite work was active: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        closing.await?;
+        assert!(retained.epoch().await.is_err());
+        retained.close().await?;
+        assert!(!dir.path().join("log-wal").exists());
+        assert!(!dir.path().join("log-shm").exists());
+        let reopened = SqliteStore::open(&path).await?;
+        assert_eq!(reopened.epoch().await?, epoch);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rejects_redirected_database_and_sidecars() -> Result<(), LogError> {
