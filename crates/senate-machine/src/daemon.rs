@@ -2609,6 +2609,7 @@ impl Shared {
                         self.store.clear_session_host(&s.session_id, &id)?;
                     } else {
                         if self.store.mark_host_gone(&s.session_id, &id)? {
+                            self.relay.drop_acp(&s);
                             changed = true;
                             if let Err(error) = self.remember_history_name(&s) {
                                 tracing::warn!(%error, "recording the stopped session's display name");
@@ -2626,6 +2627,7 @@ impl Shared {
                     .store
                     .set_session_state(&s.session_id, SessionState::Stale)?
                 {
+                    self.relay.drop_acp(&s);
                     changed = true;
                     if let Err(error) = self.remember_history_name(&s) {
                         tracing::warn!(%error, "recording the ended session's display name");

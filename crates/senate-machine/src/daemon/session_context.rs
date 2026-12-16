@@ -295,6 +295,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn permission_changes_need_the_registered_adapter() -> anyhow::Result<()> {
+        use ipc::AcpPermissionChange::*;
+        let home = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+        let mut reg = registration(home.path(), "adapter");
+        let pid = std::process::id();
+        reg.session_id = "acp:test".into();
+        reg.runtime = Runtime::Acp;
+        reg.claude_pid = Some(pid);
+        let socket = home.path().join("adapter.sock");
+        reg.socket = Some(socket.clone());
+        let store = &front.primary().store;
+        let s = store.upsert_session(&reg)?;
+        let owner = kernel_process::BoundProcess::capture(kernel_process::inspect(pid)?.identity)?;
+        store.claim_native_process(&s.session_id, &owner, false)?;
+        let open = Opened {
+            kind: crate::acp::ToolKind::Edit,
+            decisions: vec![crate::approvals::Decision::Allow],
+        };
+        let id = &s.session_id;
+        assert!(
+            front
+                .on_acp_permission(Some(0), id, 1, s.incarnation, &socket, open.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            front
+                .on_acp_permission(Some(pid), id, 1, s.incarnation, &socket, open)
+                .await
+                .is_ok()
+        );
+        assert!(
+            front
+                .on_acp_permission(Some(pid), id, 1, s.incarnation + 1, &socket, Closed)
+                .await
+                .is_err()
+        );
+        assert!(
+            front
+                .on_acp_permission(Some(pid), id, 1, s.incarnation, home.path(), Closed)
+                .await
+                .is_err()
+        );
+        assert_eq!(front.primary().relay.list().len(), 1);
+        assert!(
+            front
+                .on_acp_permission(Some(pid), id, 1, s.incarnation, &socket, Closed)
+                .await
+                .is_ok()
+        );
+        assert!(front.primary().relay.list().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn owner_chair_and_person_proof_are_checked_again_before_release() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let checks = Arc::new(AtomicUsize::new(0));

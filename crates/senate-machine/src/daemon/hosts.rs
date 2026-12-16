@@ -31,6 +31,13 @@ struct Pending {
 
 /// Total deadline for naming a new hosted agy.
 const AGY_NAMING_TIMEOUT: Duration = Duration::from_secs(15);
+const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(7);
+fn check_acp_publication(published: &watch::Sender<bool>, alive: bool) -> Result<(), IpcError> {
+    if !alive || published.receiver_count() == 0 {
+        return Err(IpcError::internal("ACP adapter left during publication"));
+    }
+    Ok(())
+}
 
 impl Launches {
     /// Only session/start from the verified adapter can release publication.
@@ -2021,7 +2028,7 @@ impl Shared {
             }
             // The hosted Claude hook can wait for this bounded phase within
             // its own IPC deadline. Existing Codex hooks do not wait here.
-            tokio::time::timeout(Duration::from_secs(7), async {
+            tokio::time::timeout(PUBLICATION_TIMEOUT, async {
             audit(LaunchAudit::Ready, reply.clone(), runtime).await?;
             audit_written = true;
             if !host::running(&paths, &id).map_err(IpcError::internal)?
@@ -2112,6 +2119,10 @@ impl Shared {
                         return Err(self.join_name_timeout());
                     }
                 }
+            }
+            if runtime==HostedRuntime::Acp {
+                check_acp_publication(&published,host::child_pid(&paths,&id).is_some_and(session::pid_alive)
+                    && host::running(&paths,&id).map_err(IpcError::internal)?)?;
             }
                 Ok::<_, IpcError>(())
             }).await.map_err(|_| IpcError::new(codes::SERVER, "timed out publishing the hosted session"))??;
@@ -2502,6 +2513,17 @@ mod tests {
         assert!(launches.name_agy(&id, &key));
         assert!(!launches.name_agy(&id, "agy:other"));
         assert_eq!(launches.pending_host(&key), Some(id));
+    }
+
+    #[test]
+    fn publication_needs_a_waiting_live_adapter() {
+        use super::{PUBLICATION_TIMEOUT, check_acp_publication, watch};
+        assert!(crate::acp::START_REGISTRATION_TIMEOUT > PUBLICATION_TIMEOUT);
+        let (published, waiting) = watch::channel(false);
+        assert!(check_acp_publication(&published, true).is_ok());
+        assert!(check_acp_publication(&published, false).is_err());
+        drop(waiting);
+        assert!(check_acp_publication(&published, true).is_err());
     }
 
     #[test]

@@ -45,6 +45,7 @@ use crate::paths::{HOME_ENV, Paths};
 use crate::session::{self, Runtime};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const START_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -116,6 +117,7 @@ struct Registration<'a> {
     cwd: &'a Path,
     socket: &'a Path,
     transcript: Option<PathBuf>,
+    incarnation: u64,
 }
 
 impl Registration<'_> {
@@ -147,7 +149,11 @@ impl Registration<'_> {
                 host: None,
             }),
             LOCAL_TIMEOUT,
-            REGISTER_TIMEOUT,
+            if event == HookEvent::SessionStart {
+                START_REGISTRATION_TIMEOUT
+            } else {
+                REGISTER_TIMEOUT
+            },
         )
         .await?)
     }
@@ -158,6 +164,8 @@ impl Registration<'_> {
         let request = Request::AcpPermission {
             session_id: self.session_id.to_owned(),
             permission,
+            socket: self.socket.to_owned(),
+            incarnation: self.incarnation,
             change,
         };
         // Serialize Opened and Closed. A detached Opened arriving after
@@ -346,7 +354,7 @@ pub fn decision_outcome(request: &PermissionRequest, decision: Decision) -> Perm
     use PermissionOptionKind::*;
     let order: &[PermissionOptionKind] = match decision {
         Decision::Allow => &[AllowOnce],
-        Decision::AllowForSession => &[AllowAlways, AllowOnce],
+        Decision::AllowForSession => &[AllowAlways],
         Decision::Deny => &[RejectOnce],
         Decision::Cancel => &[],
     };
@@ -356,6 +364,24 @@ pub fn decision_outcome(request: &PermissionRequest, decision: Decision) -> Perm
             option_id: option.option_id.clone(),
         },
     )
+}
+
+fn permission_notice(request: &PermissionRequest) -> AcpPermissionChange {
+    let decisions = [
+        Decision::Allow,
+        Decision::AllowForSession,
+        Decision::Deny,
+        Decision::Cancel,
+    ]
+    .into_iter()
+    .filter(|d| {
+        *d == Decision::Cancel || decision_outcome(request, *d) != PermissionOutcome::Cancelled
+    })
+    .collect();
+    AcpPermissionChange::Opened {
+        kind: request.tool_call.kind,
+        decisions,
+    }
 }
 
 /// For a session that could not be reloaded: what the agent should know of
@@ -400,6 +426,48 @@ fn handoff(cwd: &Path, transcript: Option<&Path>) -> Option<String> {
             parts.join("\n\n")
         )
     })
+}
+
+// Keep hosted agents in their terminal's process group. For pipe mode
+// Agentamer owns the child and we own only cleanup of its process group.
+#[cfg(unix)]
+struct AgentGroup(rustix::process::Pid);
+#[cfg(unix)]
+impl Drop for AgentGroup {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
+    }
+}
+#[cfg(unix)]
+fn pipe_agent(
+    command: &[OsString],
+    config: Config,
+) -> anyhow::Result<(agentamer::acp::Spawned, AgentGroup)> {
+    use std::process::Stdio;
+    let (program, args) = command.split_first().context("missing ACP agent")?;
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(config.env.iter().cloned())
+        .current_dir(&config.cwd)
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let group = AgentGroup(
+        child
+            .id()
+            .and_then(|pid| rustix::process::Pid::from_raw(pid as i32))
+            .context("missing ACP group")?,
+    );
+    let input = child.stdin.take().context("missing ACP stdin")?;
+    let output = child.stdout.take().context("missing ACP stdout")?;
+    Ok((
+        agentamer::acp::start(output, input, config, Some(child)),
+        group,
+    ))
 }
 
 /// Run an ACP agent as a Senate session until it ends or the person quits.
@@ -491,6 +559,15 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    #[cfg(unix)]
+    let (mut spawned, _group) = if interactive {
+        (agentamer::acp::spawn(&command, config)?, None)
+    } else {
+        let (spawned, group) = pipe_agent(&command, config)?;
+        (spawned, Some(group))
+    };
+    #[cfg(not(unix))]
     let mut spawned = agentamer::acp::spawn(&command, config)?;
     let handle = spawned.handle.clone();
     let transcript_path = state::transcript_path(paths, &session_id);
@@ -501,17 +578,14 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         cwd,
         socket: &socket.0,
         transcript: None,
+        incarnation: 0,
     };
 
     // Keep the projection bounded even when the terminal stops draining.
     let (ui_send, ui_inputs) = mpsc::channel(128);
-    let show = |input| {
-        ui_send
-            .try_send(input)
-            .map_err(|_| anyhow::anyhow!("ACP display unavailable"))
-    };
-    let (ui_commands, mut from_ui) = mpsc::unbounded_channel();
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let show = |input| display(&ui_send, input);
+    let (ui_commands, mut from_ui) = mpsc::channel(32);
+
     let mut frontend = tokio::spawn(async move {
         #[cfg(unix)]
         if interactive {
@@ -522,6 +596,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     });
 
     let mut context: Option<String> = None;
+    let mut daemon_pid = None;
     let mut registered = false;
     let mut incarnation: u64 = 0;
     let mut active_turn: Option<u64> = None;
@@ -593,6 +668,8 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             record.load_session = info.load_session;
                             record.agent_name = info.agent_name.clone();
                             let ready = registration.refresh(HookEvent::SessionStart).await?;
+                            daemon_pid=ready.acp_daemon_pid;
+                            registration.incarnation=ready.session.incarnation;
                             registered = true;
                             state::save(paths, &session_id, &record)?;
                             incarnation = ready.session.incarnation;
@@ -633,11 +710,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                         }
                         AcpEvent::PermissionRequested { id, request } => {
                             approvals.record_agent_requested(*id, active_turn, request.clone());
-                            registration.permission(*id, AcpPermissionChange::Opened {
-                                summary: crate::host_approval::tool_label(&request.summary()),
-                                kind: request.tool_call.kind,
-                                input: request.tool_call.raw_input.clone(),
-                            }).await;
+                            registration.permission(*id,permission_notice(request)).await;
                         }
                         AcpEvent::PermissionResolved { id, resolver, .. } => {
                             if approvals.remove_agent(*id).is_some() && *resolver != Resolver::Policy {
@@ -673,11 +746,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             ) {
                                 registration.permission(
                                     opened.id,
-                                    AcpPermissionChange::Opened {
-                                        summary: opened.ipc_summary,
-                                        kind: opened.ipc_kind,
-                                        input: opened.ipc_input,
-                                    },
+                                    permission_notice(&opened.ui_request),
                                 ).await;
                                 show(tui::Input::Event(
                                     AcpEvent::PermissionRequested {
@@ -754,10 +823,12 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                 }
                 incoming = listener.accept() => {
                     let (stream, _) = incoming?;
+                    if !crate::delivery::acp::from_daemon(&stream,daemon_pid){continue;}
                     let mut stream = BufReader::new(stream);
                     let Ok(line) = tokio::time::timeout(LOCAL_TIMEOUT, ipc::read_line(&mut stream)).await else { continue };
                     let Ok(Some(line)) = line else { continue };
                     let Ok(request) = serde_json::from_str::<SocketRequest>(&line) else { continue };
+                    let mut settlement=None;
                     let receipt = match request {
                         SocketRequest::Push(push) => {
                             // An expired push or a gone caller must not start
@@ -793,15 +864,17 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             remote_answer(
                                 &handle,
                                 &mut approvals,
-                                &registration,
-                                &ui_send,
+                                &mut settlement,
                                 scope,
                                 answer,
                             )
                             .await
                         }
                     };
-                    let _ = tokio::time::timeout(LOCAL_TIMEOUT, write_json(stream.get_mut(), &receipt)).await;
+                    acknowledge(stream.get_mut(),receipt,async {
+                        if let Some(settled)=settlement {show(registration.settled(settled).await)?;}
+                        Ok(())
+                    }).await?;
                 }
             }
         }
@@ -834,7 +907,11 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     }
     // The terminal must be usable again even when the front end was aborted.
     if interactive {
-        let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x1b[<u\x1b[?2004l");
+        let _ = tokio::time::timeout(
+            LOCAL_TIMEOUT,
+            tui::Output::stdout().write("\x1b[<u\x1b[?2004l".into()),
+        )
+        .await;
     }
     result?;
     let task_result = task_outcome.context("ACP shutdown timed out")??;
@@ -849,11 +926,24 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     Ok(())
 }
 
+fn display(ui: &mpsc::Sender<tui::Input>, input: tui::Input) -> anyhow::Result<()> {
+    ui.try_send(input)
+        .map_err(|_| anyhow::anyhow!("ACP display unavailable"))
+}
+
+async fn acknowledge(
+    out: &mut (impl tokio::io::AsyncWrite + Unpin),
+    receipt: Receipt,
+    cleanup: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let _ = tokio::time::timeout(LOCAL_TIMEOUT, write_json(out, &receipt)).await;
+    cleanup.await
+}
+
 async fn remote_answer(
     handle: &AcpHandle,
     approvals: &mut broker::ApprovalBroker,
-    registration: &Registration<'_>,
-    ui_send: &mpsc::Sender<tui::Input>,
+    settlement: &mut Option<broker::SettledHostApproval>,
     scope: broker::Scope<'_>,
     answer: RemoteAnswer,
 ) -> Receipt {
@@ -865,6 +955,9 @@ async fn remote_answer(
             return Receipt::NotWaiting;
         };
         let outcome = decision_outcome(&ui_request, answer.decision);
+        if answer.decision != Decision::Cancel && outcome == PermissionOutcome::Cancelled {
+            return Receipt::NotWaiting;
+        }
         let resolver = Resolver::Remote {
             actor: answer.actor.clone(),
         };
@@ -873,14 +966,14 @@ async fn remote_answer(
             return Receipt::NotWaiting;
         };
         let accepted = settled.accepted;
-        let _ = ui_send.try_send(registration.settled(settled).await);
+        *settlement = Some(settled);
         if !accepted {
             return Receipt::NotWaiting;
         }
         if answer.decision == Decision::Cancel {
             handle.send(AcpCommand::Cancel);
         }
-        return Receipt::Answered;
+        return Receipt::Answered(answer.decision);
     }
 
     let Some(request) = approvals
@@ -890,6 +983,9 @@ async fn remote_answer(
         return Receipt::NotWaiting;
     };
     let outcome = decision_outcome(&request, answer.decision);
+    if answer.decision != Decision::Cancel && outcome == PermissionOutcome::Cancelled {
+        return Receipt::NotWaiting;
+    }
     let resolver = Resolver::Remote {
         actor: answer.actor.clone(),
     };
@@ -899,7 +995,7 @@ async fn remote_answer(
     if answer.decision == Decision::Cancel {
         handle.send(AcpCommand::Cancel);
     }
-    Receipt::Answered
+    Receipt::Answered(answer.decision)
 }
 
 #[cfg(test)]
@@ -907,6 +1003,46 @@ async fn remote_answer(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn full_display_fails_after_accepted_receipt() {
+        let (ui, _rx) = mpsc::channel(1);
+        display(&ui, tui::Input::Senator("full".into())).unwrap();
+        let mut out = Vec::new();
+        let result=acknowledge(&mut out,Receipt::Answered(Decision::Deny),async{
+            display(&ui,tui::Input::Event(AcpEvent::PermissionResolved{
+                id:1,request:PermissionRequest::parse(&json!({"toolCall":{"toolCallId":"a"},"options":[{"optionId":"x","name":"Deny","kind":"reject_once"}]})).unwrap(),resolver:Resolver::Remote{actor:None},outcome:PermissionOutcome::Cancelled
+            }))
+        }).await;
+        assert!(result.is_err());
+        assert_eq!(
+            serde_json::from_slice::<Receipt>(&out).unwrap(),
+            Receipt::Answered(Decision::Deny)
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_precedes_blocked_close() {
+        let (mut out, input) = tokio::io::duplex(256);
+        let mut input = BufReader::new(input);
+        let (release, closed) = tokio::sync::oneshot::channel();
+        let writer = acknowledge(&mut out, Receipt::Answered(Decision::Allow), async {
+            closed.await?;
+            Ok(())
+        });
+        tokio::pin!(writer);
+        assert!(futures::poll!(&mut writer).is_pending());
+        let mut read = std::pin::pin!(ipc::read_line(&mut input));
+        let std::task::Poll::Ready(Ok(Some(line))) = futures::poll!(&mut read) else {
+            panic!("receipt was delayed")
+        };
+        assert_eq!(
+            serde_json::from_str::<Receipt>(&line).unwrap(),
+            Receipt::Answered(Decision::Allow)
+        );
+        release.send(()).unwrap();
+        writer.await.unwrap();
+    }
 
     #[test]
     fn decisions_pick_the_matching_option_or_cancel() {
@@ -919,10 +1055,10 @@ mod tests {
             option_id: id.into(),
         };
         assert_eq!(decision_outcome(&request, Decision::Allow), selected("a"));
-        // No always option: once is the nearest.
+        // A missing persistent grant must not silently execute a one-shot grant.
         assert_eq!(
             decision_outcome(&request, Decision::AllowForSession),
-            selected("a")
+            PermissionOutcome::Cancelled
         );
         assert_eq!(decision_outcome(&request, Decision::Deny), selected("r"));
         let persistent = PermissionRequest::parse(&json!({

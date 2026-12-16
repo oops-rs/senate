@@ -884,6 +884,12 @@ impl Shared {
                 report.event,
             ),
         };
+        if let Some(previous) = before.as_ref()
+            && previous.runtime == Runtime::Acp
+            && (previous.incarnation != session.incarnation || previous.socket != session.socket)
+        {
+            self.relay.drop_acp(previous);
+        }
         if context_event == HookEvent::SessionStart {
             // An MCP server spawned before SessionStart may have listed tools
             // before this session's pid/agent was recorded; wake follow_roles
@@ -908,6 +914,7 @@ impl Shared {
                     None
                 };
                 return Ok(HookReply {
+                    acp_daemon_pid: (session.runtime == Runtime::Acp).then(std::process::id),
                     observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
                     agy_bootstrap: bootstrap,
                     session,
@@ -975,6 +982,7 @@ impl Shared {
         }
         if !hand_over {
             return Ok(HookReply {
+                acp_daemon_pid: (session.runtime == Runtime::Acp).then(std::process::id),
                 observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
                 agy_bootstrap: None,
                 session,
@@ -1113,6 +1121,7 @@ impl Shared {
             self.on_host_hook_processed(id, began);
         }
         Ok(HookReply {
+            acp_daemon_pid: (session.runtime == Runtime::Acp).then(std::process::id),
             observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
             agy_bootstrap: bootstrap,
             session,
@@ -1543,7 +1552,7 @@ impl Shared {
         }
         lock(&self.unmanaged_hooks).forget(session_id);
         if Runtime::Acp.native_id(session_id).is_some() {
-            self.relay.drop_session(session_id);
+            self.relay.drop_acp(&session);
         }
         self.no_longer_working(session_id);
         // agy ends and reopens its conversation on a reconnect. Give

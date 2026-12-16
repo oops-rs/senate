@@ -46,7 +46,7 @@ pub(crate) enum Receipt {
     Accepted,
     Busy,
     WrongSession,
-    Answered,
+    Answered(Decision),
     NotWaiting,
 }
 
@@ -95,6 +95,19 @@ impl DeliveryAdapter for AcpAdapter {
     }
 }
 
+pub(crate) fn from_daemon(stream: &local::Stream, registered: Option<u32>) -> bool {
+    #[cfg(unix)]
+    let peer = stream
+        .peer_cred()
+        .ok()
+        .filter(|cred| cred.uid() == rustix::process::geteuid().as_raw())
+        .and_then(|cred| cred.pid())
+        .and_then(|pid| u32::try_from(pid).ok());
+    #[cfg(windows)]
+    let peer = Some(stream.peer_pid());
+    peer.is_some() && peer == registered
+}
+
 /// Send one request to the session's socket and read its receipt.
 async fn exchange(path: &Path, request: &SocketRequest) -> Result<Receipt, DeliveryOutcome> {
     if !crate::testenv::confined(path) {
@@ -126,9 +139,10 @@ async fn exchange(path: &Path, request: &SocketRequest) -> Result<Receipt, Deliv
 
 /// Answer permission request `answer.permission` in the session at `socket`.
 pub(crate) async fn answer(socket: &Path, answer: RemoteAnswer) -> Result<(), String> {
+    let expected = answer.decision;
     let request = SocketRequest::Answer { answer };
     match tokio::time::timeout(Duration::from_secs(3), exchange(socket, &request)).await {
-        Ok(Ok(Receipt::Answered)) => Ok(()),
+        Ok(Ok(Receipt::Answered(actual))) if actual == expected => Ok(()),
         Ok(Ok(Receipt::NotWaiting)) => {
             Err("the ACP permission request no longer waits: it was answered first".into())
         }
@@ -159,6 +173,19 @@ pub(crate) async fn write_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn private_socket_requires_registered_daemon() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _enter = rt.enter();
+        let (socket, _other) = local::Stream::pair().unwrap();
+        assert!(!from_daemon(&socket, None));
+        assert!(!from_daemon(&socket, Some(0)));
+    }
 
     #[test]
     fn pushes_and_answers_share_the_socket_without_a_tag() {

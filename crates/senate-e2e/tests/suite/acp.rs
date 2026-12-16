@@ -298,7 +298,8 @@ async fn an_acp_permission_is_answered_remotely_once_and_for_the_session() {
     bench.request(&seat, "permit edit").await;
     let approval = bench.wait_approval(&seat.session_id).await;
     assert_eq!(approval.kind, ApprovalKind::FileChange);
-    assert!(approval.summary.contains("edit something"), "{approval:?}");
+    assert_eq!(approval.summary, "ACP Edit");
+    assert!(approval.params.is_null());
     // `senate session approve <alias>` (the app's buttons): a hosted
     // session's prompt is answered by its seat, not by the request's ID.
     let _: serde_json::Value = bench
@@ -600,7 +601,13 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
     bench.no_approvals().await;
 
     stdin.write_all(b"files denied.txt\n").await.unwrap();
-    until(&mut lines, &mut seen, "Write \"denied.txt\"").await;
+    let target = bench
+        .laptop()
+        .work
+        .canonicalize()
+        .unwrap()
+        .join("denied.txt");
+    until(&mut lines, &mut seen, &format!("Write {target:?}")).await;
     stdin.write_all(b"2\n").await.unwrap();
     until(&mut lines, &mut seen, "write refused").await;
     assert!(!bench.laptop().work.join("denied.txt").exists());

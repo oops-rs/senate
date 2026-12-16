@@ -30,7 +30,7 @@ use agentamer::acp::{
     PermissionOptionKind, PermissionOutcome, PermissionRequest, Resolver, ToolCall, ToolKind,
     ToolStatus,
 };
-use serde_json::{Value, json};
+
 use tokio::sync::{mpsc, oneshot};
 
 /// Disjoint ID space for host-service approvals (`fs/write_text_file`, `terminal/create`).
@@ -211,9 +211,6 @@ pub fn install_host_authorizer(
 pub struct OpenedHostApproval {
     pub id: u64,
     pub ui_request: PermissionRequest,
-    pub ipc_summary: String,
-    pub ipc_kind: ToolKind,
-    pub ipc_input: Option<Value>,
 }
 
 pub struct SettledHostApproval {
@@ -273,76 +270,40 @@ fn single_use_options() -> Vec<PermissionOption> {
     ]
 }
 
-fn redacted_projection(
-    request: &HostRequest,
-) -> Option<(PermissionRequest, String, ToolKind, Option<Value>)> {
-    match &request.action {
-        HostAction::Write { path, content } => {
-            let rel = path
-                .strip_prefix(&request.workspace)
-                .unwrap_or(path)
-                .display()
-                .to_string();
-            let bytes = content.len();
-            let ipc_input = Some(json!({
-                "path": rel,
-                "bytes": bytes,
-            }));
-            let title = format!("Write {rel:?} ({bytes} bytes)");
-            let ipc_summary = crate::host_approval::tool_label(&format!("Write {rel}"));
-            let ui_request = PermissionRequest {
-                tool_call: ToolCall {
-                    id: format!("host-write-{}", request.operation_id),
-                    title,
-                    kind: ToolKind::Edit,
-                    status: ToolStatus::Pending,
-                    content: Vec::new(),
-                    locations: vec![(rel, None)],
-                    raw_input: ipc_input.clone(),
-                    raw_output: None,
-                },
-                options: single_use_options(),
-            };
-            Some((ui_request, ipc_summary, ToolKind::Edit, ipc_input))
-        }
+fn local_request(id: u64, action: &HostAction) -> Option<PermissionRequest> {
+    let (title, kind) = match action {
+        HostAction::Write { path, content } => (
+            format!("Write {path:?} ({} bytes)", content.len()),
+            ToolKind::Edit,
+        ),
         HostAction::Terminal {
             command,
             args,
             cwd,
             env,
-            output_byte_limit: _,
+            ..
         } => {
-            // Only the local terminal shows literal arguments. Environment
-            // values and command arguments must not travel in notifications.
-            let title = format!("Run {command:?} {args:?} in {cwd:?} ({} env)", env.len());
-            let ipc_summary = crate::host_approval::tool_label(&format!(
-                "Run {command} ({} args, {} env)",
-                args.len(),
-                env.len()
-            ));
-            let ipc_input = Some(json!({
-                "command": command,
-                "argument_count": args.len(),
-                "environment_count": env.len(),
-                "cwd": cwd,
-            }));
-            let ui_request = PermissionRequest {
-                tool_call: ToolCall {
-                    id: format!("host-term-{}", request.operation_id),
-                    title,
-                    kind: ToolKind::Execute,
-                    status: ToolStatus::Pending,
-                    content: Vec::new(),
-                    locations: Vec::new(),
-                    raw_input: ipc_input.clone(),
-                    raw_output: None,
-                },
-                options: single_use_options(),
-            };
-            Some((ui_request, ipc_summary, ToolKind::Execute, ipc_input))
+            let keys: Vec<_> = env.iter().map(|(name, _)| name).collect();
+            (
+                format!("Run {command:?} {args:?} in {cwd:?} env keys {keys:?}"),
+                ToolKind::Execute,
+            )
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(PermissionRequest {
+        tool_call: ToolCall {
+            id: format!("host-{id}"),
+            title,
+            kind,
+            status: ToolStatus::Pending,
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+        },
+        options: single_use_options(),
+    })
 }
 
 impl ApprovalBroker {
@@ -385,8 +346,7 @@ impl ApprovalBroker {
             let _ = reply.send(HostDecision::Deny);
             return None;
         }
-        let Some((ui_request, ipc_summary, ipc_kind, ipc_input)) = redacted_projection(&request)
-        else {
+        let Some(ui_request) = local_request(request.operation_id, &request.action) else {
             let _ = reply.send(HostDecision::Deny);
             return None;
         };
@@ -404,13 +364,7 @@ impl ApprovalBroker {
                 reply,
             },
         );
-        Some(OpenedHostApproval {
-            id,
-            ui_request,
-            ipc_summary,
-            ipc_kind,
-            ipc_input,
-        })
+        Some(OpenedHostApproval { id, ui_request })
     }
 
     pub fn abandon_host(
@@ -533,6 +487,28 @@ mod tests {
     use super::*;
     use agentamer::acp::{AcpEvent, PromptOrigin, SessionStart, fake, start};
     use std::time::Duration;
+
+    #[test]
+    fn local_argv_and_env_keys_stay_out_of_notices() {
+        let req = HostAction::Terminal {
+            command: "SECRET-command".into(),
+            args: vec!["SECRET arg".into()],
+            cwd: "/work/SECRET".into(),
+            env: vec![("KEY".into(), "VALUE".into())],
+            output_byte_limit: 1,
+        };
+        let mut ui = local_request(1, &req).unwrap();
+        let title = ui.summary();
+        assert!(
+            title.contains("[\"SECRET arg\"]")
+                && title.contains("/work/SECRET")
+                && title.contains("KEY")
+                && !title.contains("VALUE")
+        );
+        ui.tool_call.raw_input = Some(serde_json::json!({"command":"SECRET-token"}));
+        let wire = serde_json::to_string(&super::super::permission_notice(&ui)).unwrap();
+        assert!(!wire.contains("SECRET") && !wire.contains("KEY"));
+    }
 
     #[test]
     fn each_mode_authorizes_only_its_confined_operations() {
@@ -723,15 +699,13 @@ mod tests {
             .record_host_requested(id, request, reply, true, current(turn1))
             .unwrap();
         // IPC input must NEVER contain the file contents ("written by fake-acp").
-        let serialized_ipc = serde_json::to_string(&opened.ipc_input).unwrap();
+        let serialized_ipc =
+            serde_json::to_string(&super::super::permission_notice(&opened.ui_request)).unwrap();
         assert!(
-            !serialized_ipc.contains("written by fake-acp"),
-            "{serialized_ipc}"
+            !serialized_ipc.contains("written by fake-acp")
+                && !serialized_ipc.contains("secret.txt")
         );
-        assert_eq!(
-            opened.ipc_input,
-            Some(json!({"path": "secret.txt", "bytes": 20}))
-        );
+        assert!(opened.ui_request.summary().contains("secret.txt"));
         // Single-use options only (no AllowAlways).
         assert!(
             opened

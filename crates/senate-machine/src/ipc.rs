@@ -544,11 +544,9 @@ pub struct HostedModel {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AcpPermissionChange {
     Opened {
-        /// The tool call's title, one line.
-        summary: String,
         kind: agentamer::acp::ToolKind,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        input: Option<serde_json::Value>,
+        #[serde(default)]
+        decisions: Vec<Decision>,
     },
     Closed,
 }
@@ -2057,6 +2055,10 @@ pub enum Request {
     AcpPermission {
         session_id: String,
         permission: u64,
+        #[serde(default)]
+        incarnation: u64,
+        #[serde(default)]
+        socket: PathBuf,
         change: AcpPermissionChange,
     },
     /// An observation from a Claude hook installed by its terminal host.
@@ -3930,6 +3932,8 @@ pub struct HookReply {
     /// Only a supporting daemon with observation enabled requests live updates.
     #[serde(default, skip_serializing_if = "is_false")]
     pub observe_acp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_daemon_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_bootstrap: Option<AgyBootstrap>,
     pub session: Session,

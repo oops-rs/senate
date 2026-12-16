@@ -578,11 +578,7 @@ impl Shared {
                 session_id,
                 host_id,
             } => wrap(on_heap(|| self.on_session_end(&session_id, Some(&host_id))).await),
-            Request::AcpPermission {
-                session_id,
-                permission,
-                change,
-            } => wrap(self.on_acp_permission(&session_id, permission, change)),
+            Request::AcpPermission { ..             } => Reply::err(IpcError::bad_request("local ACP socket only")),
             Request::HostedClaudeApproval {
                 session_id,
                 host_id,
@@ -1611,6 +1607,8 @@ async fn serve_connection(
                     // The person's own acts (see approval_guard::person_only):
                     // refused from inside a coding session's process tree. One
                     // boxed arm keeps this connection's future small.
+                    Ok(Request::AcpPermission {session_id, permission, incarnation, socket, change}) => (
+                        wrap(Box::pin(shared.on_acp_permission(session_peer,&session_id,permission,incarnation,&socket,change)).await),false),
                     Ok(Request::AcpUsage {session_id,native_id,incarnation,size,used}) => (
                         wrap(Box::pin(shared.acp_usage(session_peer, crate::context::AcpOccupancyRecord {
                             logical_session_id: session_id,

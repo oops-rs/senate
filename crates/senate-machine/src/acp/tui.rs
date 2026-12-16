@@ -10,7 +10,6 @@
 //! sends [`AcpCommand`]s.
 
 use std::collections::VecDeque;
-use std::io::Write as _;
 use std::time::Instant;
 
 use agentamer::acp::{
@@ -832,7 +831,11 @@ impl View {
         if let Some(asking) = self.asking.front() {
             lines.push(String::new());
             let title = format!("Permission · {}", sanitize(&asking.request.summary()));
-            lines.push(clip(&self.style(BOLD, &title), width));
+            lines.extend(
+                wrap_plain(&title, width)
+                    .iter()
+                    .map(|line| self.style(BOLD, line)),
+            );
             if let Some(input) = &asking.request.tool_call.raw_input {
                 let text = sanitize(&input.to_string());
                 lines.push(clip(&self.style(DIM, &format!("  {text}")), width));
@@ -1104,6 +1107,27 @@ impl View {
             self.history.push(text.to_owned());
         }
         self.history_at = None;
+    }
+
+    fn plain_answer(&mut self, seen: Option<u64>, index: usize) -> Action {
+        if self.asking.front().map(|a| a.id) == seen {
+            self.answer(index)
+        } else {
+            Action::None
+        }
+    }
+
+    fn render_plain_permission(&mut self, previous: Option<u64>) {
+        if let Some(asking) = self.asking.front()
+            && previous != Some(asking.id)
+        {
+            let mut prompt = format!("Permission · {}\n", sanitize(&asking.request.summary()));
+            for (index, option) in asking.request.options.iter().enumerate() {
+                prompt.push_str(&format!("  {}. {}\n", index + 1, sanitize(&option.name)));
+            }
+            prompt.push_str("Answer with a number.");
+            self.commit(prompt);
+        }
     }
 
     fn answer(&mut self, index: usize) -> Action {
@@ -1511,12 +1535,48 @@ fn terminal_size() -> (usize, usize) {
         .unwrap_or((80, 24))
 }
 
+type Frame = (String, tokio::sync::oneshot::Sender<std::io::Result<()>>);
+
+/// A pipe can stay full indefinitely. Never hold a Tokio worker or runtime
+/// shutdown hostage to it. Acknowledge a frame only after flushing.
+pub(super) struct Output(std::sync::mpsc::SyncSender<Frame>);
+impl Output {
+    fn start(mut writer: impl std::io::Write + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(1);
+        std::thread::spawn(move || {
+            for (text, ack) in rx {
+                let result = writer
+                    .write_all(text.as_bytes())
+                    .and_then(|_| writer.flush());
+                if ack.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self(tx)
+    }
+    pub(super) fn stdout() -> Self {
+        Self::start(std::io::stdout())
+    }
+    pub(super) async fn write(&self, text: String) -> anyhow::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let (ack, done) = tokio::sync::oneshot::channel();
+        self.0
+            .try_send((text, ack))
+            .map_err(|_| anyhow::anyhow!("terminal unavailable"))?;
+        done.await??;
+        Ok(())
+    }
+}
+
 /// Run the TUI on the process's terminal until the person quits or the
 /// agent ends. Prompts and answers go out on `commands`.
 #[cfg(unix)]
 pub async fn run(
     mut inputs: mpsc::Receiver<Input>,
-    commands: mpsc::UnboundedSender<AcpCommand>,
+    commands: mpsc::Sender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {
     let _raw = raw::Raw::enter()?;
@@ -1524,16 +1584,16 @@ pub async fn run(
     let color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let mut view = View::new(width, color, policy);
     let mut drawn = Drawn::default();
-    let mut stdout = std::io::stdout();
+    let stdout = Output::stdout();
     // Bracketed paste on; a kitty-protocol terminal reports Shift+Enter.
-    stdout.write_all(b"\x1b[?2004h\x1b[>1u")?;
-    let (keys_send, mut bytes) = mpsc::unbounded_channel::<Vec<u8>>();
+    stdout.write("\x1b[?2004h\x1b[>1u".into()).await?;
+    let (keys_send, mut bytes) = mpsc::channel::<Vec<u8>>(16);
     std::thread::spawn(move || {
         use std::io::Read as _;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
-            if keys_send.send(buf[..n].to_vec()).is_err() {
+            if keys_send.blocking_send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
@@ -1553,7 +1613,7 @@ pub async fn run(
                         match view.on_key(key) {
                             Action::None => {}
                             Action::Send(command) => {
-                                let _ = commands.send(command);
+                                let _ = commands.send(command).await;
                             }
                             Action::Quit => quit = true,
                         }
@@ -1568,8 +1628,7 @@ pub async fn run(
             }
         }
         let frame = frame(&mut view, &mut drawn, rows);
-        stdout.write_all(frame.as_bytes())?;
-        stdout.flush()?;
+        stdout.write(frame).await?;
         if quit || view.is_closed() {
             break Ok(());
         }
@@ -1585,9 +1644,8 @@ pub async fn run(
     } else {
         String::new()
     };
-    let _ = stdout.write_all(format!("{down}\r\n\x1b[<u\x1b[?2004l").as_bytes());
-    let _ = stdout.flush();
-    let _ = commands.send(AcpCommand::Shutdown);
+    let _ = stdout.write(format!("{down}\r\n\x1b[<u\x1b[?2004l")).await;
+    let _ = commands.send(AcpCommand::Shutdown).await;
     result
 }
 
@@ -1595,56 +1653,54 @@ pub async fn run(
 /// prompt, and a permission request answered with its option's number.
 pub async fn run_plain(
     mut inputs: mpsc::Receiver<Input>,
-    commands: mpsc::UnboundedSender<AcpCommand>,
+    commands: mpsc::Sender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {
     let mut view = View::new(100, false, policy);
-    let (lines_send, mut lines) = mpsc::unbounded_channel::<String>();
+    let (lines_send, mut lines) = mpsc::channel(16);
+    let (displayed, at_input) = tokio::sync::watch::channel(None::<u64>);
     std::thread::spawn(move || {
         use std::io::BufRead as _;
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if lines_send.send(line).is_err() {
+            if {
+                let id = *at_input.borrow();
+                lines_send.blocking_send((line, id))
+            }
+            .is_err()
+            {
                 break;
             }
         }
     });
-    let mut stdout = std::io::stdout();
+    let stdout = Output::stdout();
     let mut stdin_open = true;
     loop {
         tokio::select! {
             input = inputs.recv() => match input {
                 Some(input) => {
-                    let asked = matches!(&input, Input::Event(AcpEvent::PermissionRequested { .. }));
                     view.on_input(input);
-                    if asked && let Some(asking) = view.asking.front() {
-                        let mut prompt = format!("Permission · {}\n", asking.request.summary());
-                        for (index, option) in asking.request.options.iter().enumerate() {
-                            prompt.push_str(&format!("  {}. {}\n", index + 1, option.name));
-                        }
-                        prompt.push_str("Answer with a number.\n");
-                        view.commit(prompt.trim_end().to_owned());
-                    }
+                    view.render_plain_permission(*displayed.borrow());
                 }
                 None => return Ok(()),
             },
             line = lines.recv(), if stdin_open => match line {
-                Some(line) => {
+                Some((line,seen)) => {
                     let line = line.trim().to_owned();
-                    if !view.asking.is_empty()
+                    if (seen.is_some() || !view.asking.is_empty())
                         && let Ok(number @ 1..=9) = line.parse::<usize>()
                     {
-                        if let Action::Send(command) = view.answer(number - 1) {
-                            let _ = commands.send(command);
+                        if let Action::Send(command) = view.plain_answer(seen,number - 1) {
+                            let _ = commands.send(command).await;
                         }
                     } else if line == "/quit" {
-                        let _ = commands.send(AcpCommand::Shutdown);
+                        let _ = commands.send(AcpCommand::Shutdown).await;
                         return Ok(());
                     } else if !line.is_empty() {
                         view.composer.set(&line);
                         match view.submit() {
-                            Action::Send(command) => { let _ = commands.send(command); }
+                            Action::Send(command) => { let _ = commands.send(command).await; }
                             Action::Quit => {
-                                let _ = commands.send(AcpCommand::Shutdown);
+                                let _ = commands.send(AcpCommand::Shutdown).await;
                                 return Ok(());
                             }
                             Action::None => {}
@@ -1655,10 +1711,13 @@ pub async fn run_plain(
                 None => stdin_open = false,
             },
         }
-        for line in view.take_committed() {
-            writeln!(stdout, "{line}")?;
-        }
-        stdout.flush()?;
+        let frame = view
+            .take_committed()
+            .into_iter()
+            .map(|line| line + "\n")
+            .collect();
+        stdout.write(frame).await?;
+        displayed.send_replace(view.asking.front().map(|a| a.id));
         if view.is_closed() {
             return Ok(());
         }
@@ -1669,6 +1728,32 @@ pub async fn run_plain(
 mod tests {
     use super::*;
     use agentamer::acp::{LoadFailure, Mode, PermissionOption, SessionInfo};
+
+    #[tokio::test]
+    async fn blocked_writer_does_not_hold_frontend_shutdown() {
+        struct Block(tokio::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Block {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.blocking_send(()).unwrap();
+                self.1.recv().unwrap();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (started, mut ready) = mpsc::channel(1);
+        let (release, held) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            Output::start(Block(started, held))
+                .write("frame".into())
+                .await
+        });
+        ready.recv().await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+    }
 
     fn view() -> View {
         let mut view = View::new(60, false, "ask".into());
@@ -1814,6 +1899,10 @@ mod tests {
             Action::Send(AcpCommand::ResolvePermission { id: 4, outcome: PermissionOutcome::Selected { option_id }, resolver: Resolver::Local, .. }) if option_id == "y"));
         assert!(matches!(view.on_key(Key::Esc),
             Action::Send(AcpCommand::ResolvePermission { outcome: PermissionOutcome::Selected { option_id }, .. }) if option_id == "n"));
+        view.on_event(AcpEvent::PermissionRequested {
+            id: 5,
+            request: request.clone(),
+        });
         // Answered elsewhere: the prompt goes and the scrollback says who.
         view.on_event(AcpEvent::PermissionResolved {
             id: 4,
@@ -1825,8 +1914,18 @@ mod tests {
                 actor: Some("alice".into()),
             },
         });
-        assert!(view.asking.is_empty());
+        view.render_plain_permission(Some(4));
+        assert_eq!(view.plain_answer(Some(4), 0), Action::None);
+        assert!(matches!(
+            view.plain_answer(Some(5), 0),
+            Action::Send(AcpCommand::ResolvePermission { id: 5, .. })
+        ));
         let committed = view.take_committed();
+        assert!(
+            committed
+                .iter()
+                .any(|line| line.contains("Answer with a number"))
+        );
         assert!(
             committed
                 .iter()
