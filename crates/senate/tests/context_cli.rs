@@ -11,13 +11,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::test]
 async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
-    let root = home.path();
-    if std::env::var_os("CONTEXT_FIXTURE_CHILD").is_none() {
+    let Some(profile) = std::env::var_os("CONTEXT_FIXTURE_CHILD") else {
+        let home = testenv::short_tempdir()?;
+        let root = home.path();
+        std::fs::create_dir(root.join("sessions"))?;
         let mut child = std::process::Command::new(std::env::current_exe()?);
         testenv::isolate(&mut child, root);
         let status = child
-            .env("CONTEXT_FIXTURE_CHILD", "1")
+            .env("CONTEXT_FIXTURE_CHILD", root)
             .env("CODEX_HOME", root)
             .env("HOME", root)
             .env("TMPDIR", root)
@@ -29,11 +30,17 @@ async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
             .status()?;
         anyhow::ensure!(status.success(), "isolated context CLI fixture failed");
         return Ok(());
+    };
+    for key in [testenv::CONFINE_ENV, "CODEX_HOME", "HOME", "TMPDIR"] {
+        anyhow::ensure!(
+            std::env::var_os(key).as_ref() == Some(&profile),
+            "unconfined context fixture"
+        );
     }
+    let root = std::path::Path::new(&profile);
     let secret = uuid::Uuid::new_v4().to_string();
-    let profile = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
-    std::fs::create_dir_all(profile.join("sessions"))?;
-    let path = profile.join("sessions/private.jsonl");
+    let sessions = tempfile::tempdir_in(root.join("sessions"))?;
+    let path = sessions.path().join("private.jsonl");
     let rows = [
         json!({"type":"session_meta","payload":{"id":"demo"}}),
         json!({"type":"event_msg","payload":{"type":"token_count","info":{

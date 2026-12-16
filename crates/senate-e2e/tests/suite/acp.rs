@@ -891,13 +891,13 @@ async fn large_context_during_hosted_work() {
     use std::{io::Write, time::Instant};
     // The in-process daemon authorizes native paths against its own
     // profile. Give only this workload a disposable Codex home.
-    if std::env::var_os("SENATE_LARGE_CONTEXT_CHILD").is_none() {
+    let Some(profile) = std::env::var_os("SENATE_LARGE_CONTEXT_CHILD") else {
         let root = testenv::short_tempdir().unwrap();
         let home = root.path();
         std::fs::create_dir(home.join("sessions")).unwrap();
         let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
         let status = testenv::isolate_async(&mut cmd, home)
-            .env("SENATE_LARGE_CONTEXT_CHILD", "1")
+            .env("SENATE_LARGE_CONTEXT_CHILD", home)
             .env("HOME", home)
             .env("CODEX_HOME", home)
             .env("TMPDIR", home)
@@ -913,8 +913,14 @@ async fn large_context_during_hosted_work() {
             .unwrap();
         assert!(status.success());
         return;
+    };
+    for key in [testenv::CONFINE_ENV, "CODEX_HOME", "HOME", "TMPDIR"] {
+        assert!(
+            std::env::var_os(key).as_ref() == Some(&profile),
+            "unconfined context fixture"
+        );
     }
-    let profile = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+    let profile = std::path::PathBuf::from(profile);
     let sessions = tempfile::tempdir_in(profile.join("sessions")).unwrap();
     let bench = bench_in(tempfile::tempdir_in(&profile).unwrap()).await;
     for i in 0..4 {
