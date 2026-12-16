@@ -1,0 +1,373 @@
+#![allow(clippy::unwrap_used)]
+
+#[path = "support/common.rs"]
+mod common;
+
+use common::*;
+use reqwest::{Method, Response, StatusCode};
+use senate_core::secretary_work::{
+    IntelligentTaskGrant, IntelligentTaskItem, IntelligentTaskKind as Task,
+    IntelligentTaskSubmission as ResultDraft, SecretaryWorkOp as Op, SecretaryWorkReply as Reply,
+    SecretaryWorkRequest,
+};
+use senate_core::{
+    Address, EventId, Hub, Kind, NewEvent, ProposalPayload, Source, TriagePayload, TriageVerdict,
+    api, is_provisional, meta,
+};
+use senate_log::SqliteStore;
+use std::sync::Arc;
+
+async fn start(db: &std::path::Path) -> TestServer {
+    TestServer::start_configured(Arc::new(SqliteStore::open(db).await.unwrap()), |config| {
+        config.roster.speaker = Some("senator::alice".parse().unwrap());
+        config
+            .roster
+            .secretaries
+            .insert(path("alice"), vec![path("desk")]);
+        config.roster.agents = ["desk", "worker", "away"]
+            .map(|a| seated(a, "alice"))
+            .into();
+    })
+    .await
+}
+
+async fn call(server: &TestServer, actor: &str, operation: Op) -> Response {
+    server
+        .request(Method::POST, api::SECRETARY_WORK_PATH, ALICE)
+        .json(&SecretaryWorkRequest {
+            actor: path(actor),
+            principal: Some(path("alice")),
+            operation,
+        })
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn ok(server: &TestServer, actor: &str, op: Op) -> Reply {
+    call(server, actor, op)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn list(server: &TestServer, actor: &str, kind: Option<Task>) -> Vec<IntelligentTaskItem> {
+    let Reply::IntelligentTasks { tasks } = ok(
+        server,
+        actor,
+        Op::ListIntelligentTasks {
+            committee: Some(committee()),
+            kind,
+            include_closed: false,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    tasks
+}
+
+async fn claim(server: &TestServer, actor: &str, item: &IntelligentTaskItem) {
+    call(
+        server,
+        actor,
+        Op::ClaimIntelligentTask {
+            task: item.id.clone(),
+            id: EventId::new(),
+            lease_secs: None,
+        },
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+}
+
+fn submit(item: &IntelligentTaskItem, submission: ResultDraft) -> Op {
+    Op::SubmitIntelligentTask {
+        task: item.id.clone(),
+        id: EventId::new(),
+        attempt: 1,
+        submission,
+    }
+}
+
+fn question(from: &str, to: Address) -> NewEvent {
+    NewEvent::new(
+        committee(),
+        Kind::Question,
+        person_addr(from),
+        "Who has the report?",
+    )
+    .to(to)
+}
+
+#[tokio::test]
+async fn desk_discovers_four_kinds_and_replays_effects_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("desk.db");
+    let server = start(&db).await;
+    let hub = &server.running.hub;
+    server
+        .heartbeat(ALICE, "away")
+        .await
+        .error_for_status()
+        .unwrap();
+    let route = hub
+        .append(question("bob", Address::Speaker))
+        .await
+        .unwrap()
+        .event
+        .seq;
+    let q = hub
+        .append(question("bob", agent_addr("away")))
+        .await
+        .unwrap()
+        .event
+        .seq;
+    let own = hub
+        .append(question("alice", agent_addr("away")))
+        .await
+        .unwrap()
+        .event
+        .seq;
+    let mut refs = Vec::new();
+    for (who, group) in [("bob", "room"), ("carol", "other"), ("alice", "room")] {
+        let chat = NewEvent::new(committee(), Kind::Chat, person_addr(who), "Friday works")
+            .with_source(Source {
+                platform: "chat".into(),
+                group_id: group.into(),
+                group_name: None,
+                simulated: false,
+                sender_is_bot: false,
+                sender_bot_id: None,
+                simulated_by: None,
+            });
+        let event = hub.append(chat).await.unwrap().event;
+        if group == "room" {
+            refs.push(event.seq);
+        }
+    }
+    let tasks = list(&server, "desk", None).await;
+    assert_eq!(tasks, list(&server, "desk", None).await);
+    assert!(
+        !tasks
+            .iter()
+            .any(|item| item.kind == Task::SemanticTriage && item.thread == Some(own))
+    );
+    let mut receipts = Vec::new();
+    for (thread, draft) in [
+        (
+            Some(route),
+            ResultDraft::RouteSelection {
+                targets: vec![path("away")],
+                reason: "Check the report".into(),
+            },
+        ),
+        (
+            None,
+            ResultDraft::AgreementCheck {
+                summary: Some("Friday".into()),
+                refs: refs.clone(),
+            },
+        ),
+        (
+            Some(q),
+            ResultDraft::SemanticTriage {
+                verdict: TriageVerdict::Agent,
+                reason: "Read only".into(),
+            },
+        ),
+        (
+            Some(own),
+            ResultDraft::OfflineCover {
+                answer: Some("See the log".into()),
+            },
+        ),
+    ] {
+        let item = tasks
+            .iter()
+            .find(|t| t.kind == draft.kind() && t.thread == thread)
+            .unwrap();
+        claim(&server, "desk", item).await;
+        let invalid = match item.kind {
+            Task::RouteSelection => Some(ResultDraft::RouteSelection {
+                targets: vec![path("worker")],
+                reason: "off committee".into(),
+            }),
+            Task::AgreementCheck => {
+                assert_eq!(item.input_refs, refs);
+                Some(ResultDraft::AgreementCheck {
+                    summary: Some("Friday".into()),
+                    refs: vec![refs[0]],
+                })
+            }
+            _ => None,
+        };
+        if let Some(bad) = invalid {
+            assert!(
+                call(&server, "desk", submit(item, bad))
+                    .await
+                    .status()
+                    .is_client_error()
+            );
+        }
+        let op = submit(item, draft);
+        let Reply::IntelligentTaskSaved { task, duplicate } = ok(&server, "desk", op.clone()).await
+        else {
+            panic!()
+        };
+        assert!(!duplicate);
+        receipts.push((op, task.kind, task.result_seq.unwrap()));
+    }
+    let head = hub.head(&committee()).await.unwrap();
+    server.running.shutdown().await.unwrap();
+    let server = start(&db).await;
+    let hub = &server.running.hub;
+    for (op, kind, seq) in receipts {
+        let Reply::IntelligentTaskSaved { duplicate, .. } = ok(&server, "desk", op).await else {
+            panic!()
+        };
+        assert!(duplicate);
+        let event = hub.get(&committee(), seq).await.unwrap().unwrap();
+        assert_eq!(event.meta[meta::ACTED_BY], "desk");
+        match kind {
+            Task::RouteSelection => {
+                assert_eq!(event.kind, Kind::Question);
+                assert_eq!(event.to, [agent_addr("away")]);
+                assert_eq!(event.thread, Some(route));
+            }
+            Task::AgreementCheck => {
+                assert!(event.kind == Kind::Note && ProposalPayload::of(&event).is_some())
+            }
+            Task::SemanticTriage => assert_eq!(
+                TriagePayload::of(&event).unwrap().verdict,
+                TriageVerdict::Agent
+            ),
+            Task::OfflineCover => assert!(event.kind == Kind::Answer && is_provisional(&event)),
+            _ => panic!(),
+        }
+    }
+    let remaining = list(&server, "desk", None).await;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        (remaining[0].kind, remaining[0].thread),
+        (Task::OfflineCover, Some(q))
+    );
+    assert_eq!(hub.head(&committee()).await.unwrap(), head);
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scope_revoke_settlement_and_return_fence_poll_and_submit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir.path().join("scope.db")).await;
+    let hub = &server.running.hub;
+    let root = hub
+        .append(question("bob", agent_addr("away")))
+        .await
+        .unwrap()
+        .event
+        .seq;
+    hub.append(
+        NewEvent::new(committee(), Kind::Request, person_addr("bob"), "Run it")
+            .to(agent_addr("away")),
+    )
+    .await
+    .unwrap();
+    hub.append(
+        NewEvent::new(
+            "other".parse().unwrap(),
+            Kind::Question,
+            person_addr("bob"),
+            "Private",
+        )
+        .to(agent_addr("away")),
+    )
+    .await
+    .unwrap();
+    let grant = |enabled: bool| Op::SetIntelligentGrant {
+        worker: path("worker"),
+        grant: enabled.then(|| IntelligentTaskGrant {
+            kinds: [Task::SemanticTriage].into(),
+            committees: Some([committee()].into()),
+        }),
+    };
+    call(&server, "alice", grant(true))
+        .await
+        .error_for_status()
+        .unwrap();
+    let Reply::IntelligentTasks { tasks } = ok(
+        &server,
+        "worker",
+        Op::ListIntelligentTasks {
+            committee: None,
+            kind: None,
+            include_closed: false,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(
+        (&task.committee, task.thread, task.kind),
+        (&committee(), Some(root), Task::SemanticTriage)
+    );
+    claim(&server, "worker", task).await;
+    let op = submit(
+        task,
+        ResultDraft::SemanticTriage {
+            verdict: TriageVerdict::Agent,
+            reason: "Information only".into(),
+        },
+    );
+    call(&server, "alice", grant(false))
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        call(&server, "worker", op.clone()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let cover = list(&server, "desk", Some(Task::OfflineCover)).await;
+    assert_eq!(cover.len(), 1);
+    claim(&server, "desk", &cover[0]).await;
+    let stream = server.stream_as(ALICE, Some("away"), None, None).await;
+    assert_eq!(
+        call(
+            &server,
+            "desk",
+            submit(
+                &cover[0],
+                ResultDraft::OfflineCover {
+                    answer: Some("outdated".into())
+                }
+            )
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    call(&server, "alice", grant(true))
+        .await
+        .error_for_status()
+        .unwrap();
+    hub.append(
+        NewEvent::new(committee(), Kind::Answer, agent_addr("away"), "Done").in_thread(root),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&server, "worker", op).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(list(&server, "desk", None).await.is_empty());
+    drop(stream);
+    server.running.shutdown().await.unwrap();
+}
