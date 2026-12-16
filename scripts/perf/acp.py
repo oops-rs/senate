@@ -74,7 +74,7 @@ def session(fx: bench.Fixture, fake: Path) -> list[float]:
 
     with client:
         try:
-            until("ACP session")
+            until("senate acp")
             times = [elapsed(start)]
             for prompt, reply in [
                 ("hello", "Hello from fake-acp."),
