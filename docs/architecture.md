@@ -755,8 +755,9 @@ The Speaker and gateways reach the log only through the `Hub` seam in
 `senate-core`. Only `senated` assembles them. On a developer machine,
 `senated`, `senate-app-core` and `senate-bridge` use `senate-machine`, which
 combines `senate-ipc` with the external [oops-rs/agentamer](https://github.com/oops-rs/agentamer)
-0.1.0 [host runtime](host-runtime.md). Machine enables `runtime` for process
-identity, PTY/ConPTY, terminal state and native agent protocols. On Windows,
+0.2.0 [host runtime](host-runtime.md). Machine enables `runtime` for process
+identity, PTY/ConPTY, terminal state and native agent protocols. Machine also
+selects the native transcript readers for [session context](context.md). On Windows,
 IPC uses the library's Windows primitives with default features disabled.
 The machine adapter owns the detached helper protocol, admission, recovery,
 approvals, delivery, hook ownership checks and localized diagnostics.
