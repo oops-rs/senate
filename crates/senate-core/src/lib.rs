@@ -91,6 +91,7 @@ pub mod chat_sim;
 pub mod committee_seat;
 pub mod conference;
 pub mod continuity;
+pub mod derived_ids;
 pub mod docket;
 pub mod duty;
 pub mod event;
@@ -115,6 +116,7 @@ pub mod senator_id;
 pub mod standing_order;
 pub mod surface;
 pub mod task;
+pub mod triage;
 pub mod work;
 
 pub use action::{
@@ -152,6 +154,10 @@ pub use continuity::{
     AgentPresence, CheckpointFiles, CheckpointPayload, CheckpointRecord, CheckpointTrigger,
     Checkpoints, PresenceBoard, PresencePayload, PresenceState, manual_pull, presence_event,
     presence_label,
+};
+pub use derived_ids::{
+    OPERATION_ID_MAX, card_hash, content_operation_id, derived_event_id, operation_id,
+    presence_card_operation_id, unbound_operation_id,
 };
 pub use docket::{
     Awaiting, CheckpointFacts, DocketItem, DocketPage, PickPayload, SeatFacts, SpeakerDocket,
@@ -219,6 +225,12 @@ pub use task::{
     OutputLevel, PersonWait, StatusPayload, Step, TaskBoard, TaskOwner, ThreadSummary,
     TriagePayload, TriageVerdict, WaitsOn, attention, commission_signal, needs_triage,
     seen_by_author,
+};
+pub use triage::{
+    RULE_APPROVED, RULE_OWN_AGENT, RULE_REQUEST, deterministic_relay_request_triage,
+    deterministic_root_triage, is_triage_candidate, is_untriaged_speaker_request_relay,
+    own_agent_reason, park_on_owner_event, request_rule_reason, ruled_triage, triage_note_body,
+    triage_note_event, triage_reason, triage_unavailable_reason, unsure_triage,
 };
 pub use work::{BranchNaming, DEFAULT_BRANCH_PREFIX, WorkRun, WorkState, is_work_root};
 

@@ -385,6 +385,18 @@ pub enum SenatorKind {
     BuiltIn,
 }
 
+impl SenatorKind {
+    /// Whether this senator is a principal (`person`, `team`, or `service`).
+    pub fn is_principal(self) -> bool {
+        matches!(self, Self::Person | Self::Team | Self::Service)
+    }
+
+    /// Whether this senator is a human person (`PrincipalKind::Person`).
+    pub fn is_human_person(self) -> bool {
+        matches!(self, Self::Person)
+    }
+}
+
 impl From<PrincipalKind> for SenatorKind {
     fn from(kind: PrincipalKind) -> Self {
         match kind {
@@ -518,8 +530,21 @@ impl Office {
     /// person's desk for itself, in its own roster). `None` for an agent
     /// of another Senate: its desk is where it is seated.
     pub fn desk_owner(&self) -> Option<&SenatorName> {
-        (self.speaker.senate().is_none() || self.kind == SenatorKind::Person)
-            .then(|| self.speaker.name())
+        (self.speaker.senate().is_none() || self.kind.is_principal()).then(|| self.speaker.name())
+    }
+
+    /// Whether `secretary` currently works this desk AND holds an active,
+    /// unexpired execution proxy grant at `now`.
+    pub fn has_active_execution_proxy(
+        &self,
+        secretary: &SenatorName,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        self.works_desk(secretary)
+            && self
+                .execution_proxies
+                .iter()
+                .any(|grant| &grant.secretary == secretary && grant.is_active(now))
     }
 
     /// Whether `senator` works the desk (the Speaker itself when it is an
@@ -1099,9 +1124,20 @@ impl Roster {
         &self.principals
     }
 
-    /// The people's handles, for a fold that must tell people from agents.
+    /// The principals' handles, for a fold that must tell principals from agents.
     pub fn people(&self) -> People {
         People::new(self.principals.iter().map(|s| s.handle.clone()))
+    }
+
+    /// Strictly human people (`PrincipalKind::Person`), excluding `Team` and
+    /// `Service` principals, for human-only authorization folds.
+    pub fn human_people(&self) -> People {
+        People::new(
+            self.principals
+                .iter()
+                .filter(|p| p.kind.is_person())
+                .map(|p| p.handle.clone()),
+        )
     }
 
     /// What the principals are called, where that is not their handle
@@ -1181,9 +1217,24 @@ impl Roster {
         }
     }
 
-    /// Whether `senator` is a person here.
+    /// Whether `senator` is a listed principal (`person`, `team`, or `service`)
+    /// here. Kept under its historical name for non-agent address checks; use
+    /// [`Roster::is_human_person`] where human-only confirmation authority is
+    /// required.
     pub fn is_person(&self, senator: &SenatorName) -> bool {
         self.principal(senator.name()).is_some()
+    }
+
+    /// Whether `senator` is a listed principal (`person`, `team`, or `service`).
+    pub fn is_principal(&self, senator: &SenatorName) -> bool {
+        self.principal(senator.name()).is_some()
+    }
+
+    /// Whether `senator` is a human person (`PrincipalKind::Person`), never a
+    /// `Team`, `Service`, or agent.
+    pub fn is_human_person(&self, senator: &SenatorName) -> bool {
+        self.principal(senator.name())
+            .is_some_and(|p| p.kind.is_person())
     }
 
     /// Whether `senator` is an agent seated here.

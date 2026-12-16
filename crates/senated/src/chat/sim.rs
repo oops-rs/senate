@@ -172,7 +172,7 @@ impl Sims {
         operation_id: &str,
     ) -> Option<SimRoute> {
         let conversation = self.seqs.iter().find_map(|((committee, seq), c)| {
-            (senate_speaker::operation_id(epoch, committee, *seq, group_id) == operation_id)
+            (senate_core::operation_id(epoch, committee, *seq, group_id) == operation_id)
                 .then_some(c)
         })?;
         let live = self.conversations.get(conversation)?.live;

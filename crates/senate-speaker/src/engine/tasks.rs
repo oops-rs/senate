@@ -10,7 +10,7 @@
 //! (「交给我的 codex」), else the one the Speaker settles on, else a
 //! question in the thread.
 
-use senate_core::{Locale, Name, SenatorName, StatusState, ThreadSummary, needs_triage};
+use senate_core::{Locale, Name, SenatorName, StatusState, ThreadSummary};
 
 use super::route::{Settled, Waiting};
 use super::{
@@ -24,35 +24,17 @@ use crate::syntax::handoff;
 
 /// The hard rule every `request` meets: a request always goes to the person
 /// first.
-pub(super) const RULE_REQUEST: &str = "request";
-/// A person asking one of their own agents needs nobody's approval.
-pub(super) const RULE_OWN_AGENT: &str = "own_agent";
-/// A request released under an active collaborator [`senate_core::SeatGrant`].
-pub(super) const RULE_SEAT_GRANT: &str = senate_core::RULE_SEAT_GRANT;
+pub(super) const RULE_REQUEST: &str = senate_core::RULE_REQUEST;
 /// The rule on the verdict a person's approval carries.
-pub(super) const RULE_APPROVED: &str = "approved";
+pub(super) const RULE_APPROVED: &str = senate_core::RULE_APPROVED;
 
 pub(super) fn ruled(verdict: TriageVerdict, rule: &str, reason: String) -> TriagePayload {
-    TriagePayload {
-        verdict,
-        p_needs_human: 0.0,
-        p_agent: 0.0,
-        p_unsure: 0.0,
-        rule: Some(rule.to_owned()),
-        reason: Some(reason),
-    }
+    senate_core::ruled_triage(verdict, rule, reason)
 }
 
 /// What the Speaker does when no model judged in time.
 fn unsure(l: Locale) -> TriagePayload {
-    TriagePayload {
-        verdict: TriageVerdict::Unsure,
-        p_needs_human: 0.0,
-        p_agent: 0.0,
-        p_unsure: 0.0,
-        rule: None,
-        reason: Some(render::triage_unavailable(l)),
-    }
+    senate_core::unsure_triage(l)
 }
 
 impl Engine {
@@ -68,18 +50,8 @@ impl Engine {
         // deterministic verdict inline (see `Engine::relay`); if one arrives
         // without an inline verdict (e.g. appended directly without `relay`),
         // judge it deterministically here too instead of skipping triage.
-        let untriaged_speaker_request_relay = event.kind == Kind::Request
-            && event.thread.is_none()
-            && event.from == Address::Speaker
-            && event.on_behalf_of.is_some()
-            && senate_core::Origin::of(event).is_none()
-            && senate_core::ExecutionAuthPayload::of(event).is_none()
-            && !event.is_chair_discussion()
-            && event.to.iter().any(|a| self.roster.is_agent_address(a))
-            && !event.meta.contains_key(meta::TRIAGE);
-        let judged = (needs_triage(event, &self.roster.people())
-            || untriaged_speaker_request_relay)
-            && self.judges(&event.committee);
+        let judged =
+            senate_core::is_triage_candidate(event, &self.roster) && self.judges(&event.committee);
         let triage = if judged {
             match self.root_verdict(event).await? {
                 Some(triage) => Some(triage),
@@ -142,51 +114,45 @@ impl Engine {
         if logged.is_some() {
             return Ok(logged);
         }
-        let own_asker = event
-            .from
-            .as_senator()
-            .filter(|p| {
-                self.roster.is_person(p) && event.on_behalf_of.is_none() && !event.is_simulated()
-            })
-            .map(SenatorName::name)
-            .or_else(|| {
-                senate_core::human_request_caller(
-                    &event.from,
-                    event.on_behalf_of.as_ref(),
-                    event.source.as_ref(),
-                    &self.roster,
-                )
-            });
-        if let Some(asker) = own_asker
-            && !event.to.is_empty()
-            && event.to.iter().all(|to| {
-                to.as_senator()
-                    .is_some_and(|a| self.roster.owner_of(a) == Some(asker))
-            })
-        {
-            // A person's own task for their own agents: they are the person.
-            return Ok(Some(ruled(
-                TriageVerdict::Agent,
-                RULE_OWN_AGENT,
-                render::own_agent_reason(l),
-            )));
-        }
-        if senate_core::is_dispatch(event) {
-            // A batch dispatch: only the deterministic scope check against
-            // a person's plan may release it; anything else fails closed.
-            return self.batch_verdict(event).await.map(Some);
-        }
-        if event.kind == Kind::Request {
-            // Pure deterministic SeatGrant check strictly after own_agent and
-            // batch_dispatch, before RULE_REQUEST. Never asks the Brain.
-            if let Some(triage) = self.seat_grant_verdict(event).await? {
-                return Ok(Some(triage));
+        let plan_thread = if senate_core::is_dispatch(event) {
+            match senate_core::BatchDispatch::of(event) {
+                Some(dispatch) => {
+                    self.hub
+                        .thread(&event.committee, dispatch.parent_root)
+                        .await?
+                }
+                None => Vec::new(),
             }
-            return Ok(Some(ruled(
-                TriageVerdict::NeedsHuman,
-                RULE_REQUEST,
-                render::request_rule_reason(l),
-            )));
+        } else {
+            Vec::new()
+        };
+        let (seat_grants, seated) =
+            if event.kind == Kind::Request && !senate_core::is_dispatch(event) {
+                (
+                    self.hub.seat_grants(&event.committee).await?,
+                    self.hub.committee_agents(&event.committee).await?,
+                )
+            } else {
+                (Default::default(), Vec::new())
+            };
+        if let Some(deterministic) = senate_core::deterministic_root_triage(
+            event,
+            &self.roster,
+            &plan_thread,
+            &seat_grants,
+            &seated,
+            l,
+            chrono::Utc::now(),
+        ) {
+            if senate_core::is_dispatch(event) && deterministic.verdict != TriageVerdict::Agent {
+                tracing::info!(
+                    committee = %event.committee,
+                    seq = %event.seq,
+                    reason = ?deterministic.reason,
+                    "batch dispatch refused by the scope check"
+                );
+            }
+            return Ok(Some(deterministic));
         }
         let input = TriageInput {
             committee: event.committee.clone(),
@@ -205,67 +171,6 @@ impl Engine {
         Ok(None)
     }
 
-    /// The verdict on a batch dispatch ([`senate_core::batch_plan`]): granted
-    /// when [`senate_core::authorize_dispatch`] finds it within an active
-    /// plan a person granted in the plan's thread, else refused with the
-    /// reason, which parks it on a person. Never the Brain's to judge.
-    async fn batch_verdict(&self, event: &Event) -> Result<TriagePayload, Stall> {
-        let l = self.locale(&event.committee);
-        let plan_thread = match senate_core::BatchDispatch::of(event) {
-            Some(dispatch) => {
-                self.hub
-                    .thread(&event.committee, dispatch.parent_root)
-                    .await?
-            }
-            None => Vec::new(),
-        };
-        let verdict = senate_core::authorize_dispatch(
-            event,
-            &plan_thread,
-            &self.roster.people(),
-            |seat| self.roster.is_agent(seat),
-            chrono::Utc::now(),
-        );
-        Ok(match verdict {
-            Ok(grant) => grant.triage(l),
-            Err(refusal) => {
-                tracing::info!(
-                    committee = %event.committee,
-                    seq = %event.seq,
-                    reason = %refusal.reason(senate_core::Locale::En),
-                    "batch dispatch refused by the scope check"
-                );
-                refusal.triage(l)
-            }
-        })
-    }
-
-    /// Deterministic [`senate_core::SeatGrant`] check for a root `Kind::Request`:
-    /// releases it as `TriageVerdict::Agent` (`RULE_SEAT_GRANT`) only when EVERY
-    /// recipient is a local `Address::Senator` covered by `own_agent` or an
-    /// active, dynamically valid grant (unchanged owner, still seated on the
-    /// committee, unrevoked, unexpired). Returns `Ok(None)` to fail closed to
-    /// `RULE_REQUEST`. Never asks the Brain.
-    async fn seat_grant_verdict(&self, event: &Event) -> Result<Option<TriagePayload>, Stall> {
-        let l = self.locale(&event.committee);
-        let fold = self.hub.seat_grants(&event.committee).await?;
-        let seated = self.hub.committee_agents(&event.committee).await?;
-        Ok(senate_core::authorize_seat_grant_event(
-            event,
-            &fold,
-            &self.roster,
-            &seated,
-            chrono::Utc::now(),
-        )
-        .map(|matched| {
-            ruled(
-                TriageVerdict::Agent,
-                RULE_SEAT_GRANT,
-                senate_core::seat_grant_reason(&matched, l),
-            )
-        }))
-    }
-
     /// Deterministic inline verdict for a Speaker chat relay of
     /// `Kind::Request` addressed to local agent(s): checks `RULE_OWN_AGENT`,
     /// then `RULE_SEAT_GRANT`, else fails closed to `RULE_REQUEST`. Never asks
@@ -277,49 +182,16 @@ impl Engine {
         to: &[Address],
     ) -> Result<TriagePayload, Stall> {
         let l = self.locale(committee);
-        if let Some(asker) = senate_core::human_request_caller(
-            &Address::Speaker,
-            Some(&chat.from),
-            chat.source.as_ref(),
-            &self.roster,
-        ) && !to.is_empty()
-            && to.iter().all(|recipient| {
-                recipient
-                    .as_senator()
-                    .is_some_and(|a| self.roster.owner_of(a) == Some(asker))
-            })
-        {
-            return Ok(ruled(
-                TriageVerdict::Agent,
-                RULE_OWN_AGENT,
-                render::own_agent_reason(l),
-            ));
-        }
         let fold = self.hub.seat_grants(committee).await?;
         let seated = self.hub.committee_agents(committee).await?;
-        if let Some(matched) = senate_core::authorize_seat_grant_request(
-            committee,
-            &Kind::Request,
-            &Address::Speaker,
-            Some(&chat.from),
-            chat.source.as_ref(),
+        Ok(senate_core::deterministic_relay_request_triage(
+            chat,
             to,
-            None,
-            &fold,
             &self.roster,
+            &fold,
             &seated,
+            l,
             chrono::Utc::now(),
-        ) {
-            return Ok(ruled(
-                TriageVerdict::Agent,
-                RULE_SEAT_GRANT,
-                senate_core::seat_grant_reason(&matched, l),
-            ));
-        }
-        Ok(ruled(
-            TriageVerdict::NeedsHuman,
-            RULE_REQUEST,
-            render::request_rule_reason(l),
         ))
     }
 

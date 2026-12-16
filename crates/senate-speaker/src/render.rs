@@ -2237,29 +2237,19 @@ pub(crate) fn triage_reason(l: Locale, triage: &TriagePayload) -> String {
 
 /// The reason the hard rule `request` gives.
 pub(crate) fn request_rule_reason(l: Locale) -> String {
-    l.pick(
-        "改动请求要先经过本人",
-        "A change request goes to the person first",
-    )
-    .to_owned()
+    senate_core::request_rule_reason(l)
 }
 
 /// The reason when a person asks their own agent.
+#[cfg(test)]
 pub(crate) fn own_agent_reason(l: Locale) -> String {
-    l.pick(
-        "本人交给自己的 agent",
-        "The person handed it to their own agent",
-    )
-    .to_owned()
+    senate_core::own_agent_reason(l)
 }
 
 /// The reason given when no model could judge in time.
+#[cfg(test)]
 pub(crate) fn triage_unavailable(l: Locale) -> String {
-    l.pick(
-        "Speaker 这次没能判断",
-        "The Speaker could not judge this time",
-    )
-    .to_owned()
+    senate_core::triage_unavailable_reason(l)
 }
 
 /// After the native mention: `这条需要你本人：<reason>。回复「交给我的 agent」或直接回答` /

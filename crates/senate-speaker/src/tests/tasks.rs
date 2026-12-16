@@ -1287,3 +1287,51 @@ async fn in_english_hand_it_to_my_agent_goes_to_the_roots_own_agent_and_an_escal
         assert_senate_vocabulary(&text);
     }
 }
+
+#[tokio::test]
+async fn a_team_principal_request_to_its_own_agent_still_requires_a_person() {
+    let hub = MemoryHub::new();
+    let roster = senate_core::Roster::new(
+        vec![
+            senate_core::Principal::new(name("alice")),
+            senate_core::Principal::of_kind(name("ops"), senate_core::PrincipalKind::Team),
+        ],
+        vec![
+            senate_core::SeatedAgent::new(path("claude"), name("alice")),
+            senate_core::SeatedAgent::new(path("ops-bot"), name("ops")),
+        ],
+    )
+    .expect("roster");
+    hub.set_roster(roster);
+    hub.connect(&refund(), &path("ops-bot"));
+
+    let rig = Rig::start(hub).await;
+    let asked = rig
+        .append(
+            NewEvent::new(
+                refund(),
+                Kind::Request,
+                Address::Senator(path("ops")),
+                "deploy to prod",
+            )
+            .to(Address::Senator(path("ops-bot"))),
+        )
+        .await;
+    rig.settle().await;
+
+    let events = rig.hub.events(&refund());
+    let triage = events
+        .iter()
+        .find_map(TriagePayload::of)
+        .expect("triage verdict logged");
+    assert_eq!(
+        triage.verdict,
+        TriageVerdict::NeedsHuman,
+        "a Team principal must not bypass RULE_REQUEST via RULE_OWN_AGENT"
+    );
+    assert_eq!(triage.rule.as_deref(), Some("request"));
+    let all = statuses(&events, asked.seq);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].1.state, StatusState::Suspended);
+    assert!(rig.brain.triage_inputs().is_empty(), "zero LLM calls");
+}
