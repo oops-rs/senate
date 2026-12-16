@@ -1127,10 +1127,7 @@ pub(crate) async fn read_host_key<T: Send + 'static>(
         .spawn(move || {
             let _ = tx.send(read());
         })?;
-    tokio::time::timeout(Duration::from_secs(3), rx)
-        .await
-        .context("remote host key lookup timed out")?
-        .context("remote host key worker stopped")?
+    rx.await.context("remote host key worker stopped")?
 }
 
 impl Service {
@@ -2793,7 +2790,7 @@ impl Service {
         &self,
         (socket, peer): (TcpStream, SocketAddr),
         front: &Arc<crate::daemon::Front>,
-        configs: tls::ServerConfigs,
+        configs: Arc<tls::ServerConfigs>,
         (limits, admission): (&limits::Limits, limits::Handshake),
     ) -> anyhow::Result<()> {
         socket.set_nodelay(true)?;
@@ -2813,7 +2810,7 @@ impl Service {
             // touch the host private key. Peer authentication still follows.
             // Once loaded, let the authenticated enrollment path report
             // expired or replayed offers through its normal protocol reply.
-            let cold = configs.peek().is_none();
+            let cold = !configs.ready();
             if cold && pairing {
                 ensure!(
                     locked(&self.state)
@@ -2831,7 +2828,7 @@ impl Service {
                 self.audit.rejected(peer);
                 bail!("no enrolled device");
             }
-            let (ordinary, enrollment) = configs.await.map_err(anyhow::Error::msg)?;
+            let (ordinary, enrollment) = configs.get().await?;
             // Policy may have changed while the first handshake waited on the OS.
             if cold && !self.fixed_authority {
                 self.refresh_authority()?;
@@ -4333,16 +4330,8 @@ mod experimental_tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stalled_host_key_lookup_is_bounded() {
-        let (release, blocked) = std::sync::mpsc::channel::<()>();
-        let result = read_host_key(move || Ok(blocked.recv()?)).await;
-        assert!(result.unwrap_err().to_string().contains("timed out"));
-        drop(release);
-    }
-
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn host_key_is_private_and_shared_by_both_tls_modes() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
@@ -4356,22 +4345,26 @@ mod experimental_tests {
         let held = home.join("held");
         std::fs::rename(&key, &held)?;
         let configs = tls::server_configs(&service);
-        assert!(configs.peek().is_none());
+        assert!(!configs.ready());
         std::fs::rename(&held, &key)?;
-        let (a, b) = tokio::join!(configs.clone(), configs.clone());
-        let first = a.map_err(anyhow::Error::msg)?;
-        let concurrent = b.map_err(anyhow::Error::msg)?;
+        let (a, b) = tokio::join!(configs.get(), configs.get());
+        let first = a?;
+        let concurrent = b?;
         assert!(Arc::ptr_eq(&first.0, &concurrent.0));
         assert!(Arc::ptr_eq(&first.1, &concurrent.1));
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
         assert!(id.secret(&home).is_err());
         let failed = tls::server_configs(&service);
-        assert!(failed.clone().await.is_err());
+        assert!(failed.get().await.is_err());
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
-        assert!(failed.await.is_err());
-        assert!(tls::server_configs(&service).await.is_ok());
+        assert!(failed.get().await.is_err());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(
+            failed.get().await.is_ok(),
+            "a restored key must work without restarting"
+        );
         std::fs::remove_file(&key)?;
-        let (ordinary, pairing) = configs.await.map_err(anyhow::Error::msg)?;
+        let (ordinary, pairing) = configs.get().await?;
         assert!(Arc::ptr_eq(&ordinary, &first.0));
         assert!(Arc::ptr_eq(&pairing, &first.1));
         assert!(tls::host_key(&home, id).await.is_err());

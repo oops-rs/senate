@@ -145,23 +145,67 @@ impl ClientCertVerifier for Clients {
 }
 
 type ConfigPair = (Arc<ServerConfig>, Arc<ServerConfig>);
-pub(super) type ServerConfigs =
-    futures::future::Shared<futures::future::BoxFuture<'static, Result<ConfigPair, &'static str>>>;
+type Lookup = futures::future::Shared<
+    futures::future::BoxFuture<'static, Result<ConfigPair, tokio::time::Instant>>,
+>;
 
-/// No work until an admitted ClientHello. All handshakes share one lookup,
-/// even if the first peer disconnects. Cache failure too so a probe cannot
-/// cause repeated Keychain requests. Restart to retry after restoring access.
-pub(super) fn server_configs(service: &Arc<Service>) -> ServerConfigs {
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub(super) struct ServerConfigs {
+    service: Arc<Service>,
+    lookup: std::sync::Mutex<Lookup>,
+    slow: std::sync::Once,
+}
+
+pub(super) fn server_configs(service: &Arc<Service>) -> Arc<ServerConfigs> {
+    Arc::new(ServerConfigs {
+        service: service.clone(),
+        lookup: std::sync::Mutex::new(lookup(service.clone())),
+        slow: std::sync::Once::new(),
+    })
+}
+
+fn lookup(service: Arc<Service>) -> Lookup {
     use futures::FutureExt;
-    let service = service.clone();
     async move {
         load_configs(&service).await.map_err(|error| {
-            tracing::warn!(%error, "remote TLS unavailable until restart; local bridge remains available");
-            "remote TLS unavailable"
+            tracing::warn!(%error, "remote TLS key unavailable; next connection may retry in 30 seconds");
+            tokio::time::Instant::now() + RETRY_DELAY
         })
     }
     .boxed()
     .shared()
+}
+
+impl ServerConfigs {
+    pub(super) fn ready(&self) -> bool {
+        matches!(super::locked(&self.lookup).peek(), Some(Ok(_)))
+    }
+
+    pub(super) async fn get(&self) -> anyhow::Result<ConfigPair> {
+        let pending = {
+            let mut current = super::locked(&self.lookup);
+            if let Some(Err(retry)) = current.peek()
+                && tokio::time::Instant::now() >= *retry
+            {
+                *current = lookup(self.service.clone());
+            }
+            current.clone()
+        };
+        // Bound this handshake, not the shared operation. Keep the original
+        // receiver alive so a late result can satisfy a reconnect. A hung OS
+        // call cannot cause a second worker to start, even after the cooldown.
+        let result = tokio::time::timeout(KEY_WAIT, pending).await.map_err(|_| {
+            self.slow.call_once(|| {
+                tracing::warn!(
+                    "remote TLS key still pending; subsequent connections will share the lookup"
+                );
+            });
+            anyhow::anyhow!("remote host key lookup timed out")
+        })?;
+        result.map_err(|_| anyhow::anyhow!("remote TLS unavailable"))
+    }
 }
 
 async fn load_configs(service: &Arc<Service>) -> anyhow::Result<ConfigPair> {
@@ -206,6 +250,37 @@ mod tests {
     use super::*;
     use crate::remote::{State, audit, authority, locked, now};
 
+    #[tokio::test(start_paused = true)]
+    async fn late_host_key_survives_handshake_timeout_and_reconnect() -> anyhow::Result<()> {
+        use futures::FutureExt;
+        let dir = tempfile::tempdir()?;
+        let (service, _listener) = Service::for_test(&dir.path().join("remote")).await?;
+        let configs = server_configs(&service);
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        *super::super::locked(&configs.lookup) =
+            async move { Ok(blocked.await.expect("release delayed key")) }
+                .boxed()
+                .shared();
+
+        let (a, b) = tokio::join!(configs.get(), configs.get());
+        assert!(a.unwrap_err().to_string().contains("timed out"));
+        assert!(b.is_err());
+        tokio::time::advance(RETRY_DELAY).await;
+        assert!(
+            configs.get().await.is_err(),
+            "still waiting for the same read"
+        );
+        let pair = load_configs(&service).await?;
+        release
+            .send(pair.clone())
+            .expect("lookup survives peer timeouts");
+        let (ordinary, pairing) = configs.get().await?;
+        assert!(Arc::ptr_eq(&ordinary, &pair.0));
+        assert!(Arc::ptr_eq(&pairing, &pair.1));
+        assert!(configs.ready());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn listener_refuses_legacy_tls_missing_and_unenrolled_certificates() -> anyhow::Result<()>
     {
@@ -237,7 +312,7 @@ mod tests {
             speaks: crate::remote::VERSION.into(),
         });
 
-        let (config, _) = server_configs(&service).await.map_err(anyhow::Error::msg)?;
+        let (config, _) = server_configs(&service).get().await?;
         let host_cert: CertificateDer<'static> =
             URL_SAFE_NO_PAD.decode(&service.identity.cert)?.into();
         let mut roots = RootCertStore::empty();

@@ -23,11 +23,13 @@ proved its identity. The normal TLS and enrollment checks still apply.
 
 Concurrent connections share the first lookup. The listener keeps the
 validated signer in memory for both pairing and normal traffic. On macOS,
-Keychain reads request no UI and have a three-second wait limit. If the key
-is missing, denied or times out, remote TLS fails closed. The daemon logs
-the failure once and keeps local IPC running. Restore access to the original
-key and restart the service to retry. A paired client or compute node that
-initiates an outbound connection needs its own device key separately.
+Keychain reads request no UI. A handshake waits up to three seconds for
+the host key. A timeout ends that handshake, while the next connection
+can use a late result from the same lookup. If the lookup returns an error,
+a connection after 30 seconds can try again. There is no background polling.
+Until the key is available, remote TLS fails closed and local IPC keeps
+running. A paired client or compute node that initiates an outbound
+connection needs its own device key separately.
 
 ## Installing the Root Helper
 
