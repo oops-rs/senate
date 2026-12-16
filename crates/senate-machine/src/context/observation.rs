@@ -876,6 +876,149 @@ impl ContextObservationState {
             })
             .collect()
     }
+
+    pub(super) fn to_stored_parts(&self) -> StoredStateParts {
+        StoredStateParts {
+            snapshot: StoredSnapshotBlob {
+                snapshot: self.snapshot.clone(),
+                runtime: self.runtime,
+                semantic_compactions: self.semantic_compactions,
+                checkpoints: self.checkpoints,
+                micro_compactions: self.micro_compactions,
+                unknown_boundaries: self.unknown_boundaries,
+                total_boundaries_observed: self.total_boundaries_observed,
+                current_segment: self.current_segment,
+                has_boundary_since_last_request: self.has_boundary_since_last_request,
+                requests_since_last_boundary: self.requests_since_last_boundary,
+                tool_calls_since_last_boundary: self.tool_calls_since_last_boundary,
+                tool_output_bytes_since_last_boundary: self.tool_output_bytes_since_last_boundary,
+            },
+            boundaries: self.boundaries.clone(),
+            window_ring: StoredWindowRingBlob {
+                window_ring: self.window_ring.clone(),
+                pre_boundary_window: self.pre_boundary_window.clone(),
+                post_boundary_window: self.post_boundary_window.clone(),
+            },
+            tool_summary: StoredToolSummaryBlob {
+                categories: self.categories,
+                interrupted_results: self.interrupted_results,
+                fingerprints_enabled: self.fingerprints_enabled,
+                repeated_result_calls: self.repeated_result_calls,
+                repeated_result_bytes: self.repeated_result_bytes,
+                repeated_read_calls: self.repeated_read_calls,
+                repeated_read_equal_results: self.repeated_read_equal_results,
+                repeated_read_changed_results: self.repeated_read_changed_results,
+                pending_segment_tools: self.pending_segment_tools,
+                pending_calls: self.pending_calls.clone(),
+                recent_result_fingerprints: self.recent_result_fingerprints.clone(),
+                recent_read_pairs: self.recent_read_pairs.clone(),
+            },
+            diagnostics: StoredDiagnosticsBlob {
+                more_pending: self.more_pending,
+                pending_tail: self.snapshot.pending,
+                order_uncertain: self.snapshot.order_uncertain,
+                diagnostics_count: self.snapshot.diagnostics,
+                sidechain_excluded: self.snapshot.excluded,
+                missing_volume_events: self.snapshot.volume.missing,
+                last_observed_at: self.last_observed_at,
+            },
+        }
+    }
+
+    pub(super) fn from_stored_parts(parts: StoredStateParts) -> Self {
+        Self {
+            snapshot: parts.snapshot.snapshot,
+            runtime: parts.snapshot.runtime,
+            fingerprints_enabled: parts.tool_summary.fingerprints_enabled,
+            semantic_compactions: parts.snapshot.semantic_compactions,
+            checkpoints: parts.snapshot.checkpoints,
+            micro_compactions: parts.snapshot.micro_compactions,
+            unknown_boundaries: parts.snapshot.unknown_boundaries,
+            total_boundaries_observed: parts.snapshot.total_boundaries_observed,
+            current_segment: parts.snapshot.current_segment,
+            has_boundary_since_last_request: parts.snapshot.has_boundary_since_last_request,
+            requests_since_last_boundary: parts.snapshot.requests_since_last_boundary,
+            tool_calls_since_last_boundary: parts.snapshot.tool_calls_since_last_boundary,
+            tool_output_bytes_since_last_boundary: parts
+                .snapshot
+                .tool_output_bytes_since_last_boundary,
+            interrupted_results: parts.tool_summary.interrupted_results,
+            categories: parts.tool_summary.categories,
+            boundaries: parts.boundaries,
+            window_ring: parts.window_ring.window_ring,
+            pre_boundary_window: parts.window_ring.pre_boundary_window,
+            post_boundary_window: parts.window_ring.post_boundary_window,
+            pending_segment_tools: parts.tool_summary.pending_segment_tools,
+            pending_calls: parts.tool_summary.pending_calls,
+            recent_result_fingerprints: parts.tool_summary.recent_result_fingerprints,
+            recent_read_pairs: parts.tool_summary.recent_read_pairs,
+            repeated_result_calls: parts.tool_summary.repeated_result_calls,
+            repeated_result_bytes: parts.tool_summary.repeated_result_bytes,
+            repeated_read_calls: parts.tool_summary.repeated_read_calls,
+            repeated_read_equal_results: parts.tool_summary.repeated_read_equal_results,
+            repeated_read_changed_results: parts.tool_summary.repeated_read_changed_results,
+            more_pending: parts.diagnostics.more_pending,
+            last_observed_at: parts.diagnostics.last_observed_at,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct StoredSnapshotBlob {
+    snapshot: ContextSnapshot,
+    runtime: Runtime,
+    semantic_compactions: u64,
+    checkpoints: u64,
+    micro_compactions: u64,
+    unknown_boundaries: u64,
+    total_boundaries_observed: u64,
+    current_segment: u64,
+    has_boundary_since_last_request: bool,
+    requests_since_last_boundary: u64,
+    tool_calls_since_last_boundary: u64,
+    tool_output_bytes_since_last_boundary: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct StoredWindowRingBlob {
+    window_ring: VecDeque<RequestWindowEntry>,
+    pre_boundary_window: VecDeque<RequestWindowEntry>,
+    post_boundary_window: VecDeque<RequestWindowEntry>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct StoredToolSummaryBlob {
+    categories: ToolCategoryCounts,
+    interrupted_results: u64,
+    fingerprints_enabled: bool,
+    repeated_result_calls: u64,
+    repeated_result_bytes: u64,
+    repeated_read_calls: u64,
+    repeated_read_equal_results: u64,
+    repeated_read_changed_results: u64,
+    pending_segment_tools: PendingSegmentTools,
+    pending_calls: VecDeque<PendingCallRecord>,
+    recent_result_fingerprints: VecDeque<[u8; 32]>,
+    recent_read_pairs: VecDeque<ReadFingerprintPair>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct StoredDiagnosticsBlob {
+    more_pending: bool,
+    pending_tail: bool,
+    order_uncertain: bool,
+    diagnostics_count: u64,
+    sidechain_excluded: u64,
+    missing_volume_events: u64,
+    last_observed_at: Option<DateTime<Utc>>,
+}
+
+pub(super) struct StoredStateParts {
+    pub snapshot: StoredSnapshotBlob,
+    pub boundaries: VecDeque<CompactionBoundaryRecord>,
+    pub window_ring: StoredWindowRingBlob,
+    pub tool_summary: StoredToolSummaryBlob,
+    pub diagnostics: StoredDiagnosticsBlob,
 }
 
 struct PendingViewMut<'a> {

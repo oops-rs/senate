@@ -319,7 +319,22 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                 let _guard = lock(&shared.history_index);
                 // Recheck the live store under the same lock used by forget.
                 match shared.store.session(&old.session_id)? {
-                    Some(session) => index.refresh_one(&session)?,
+                    Some(session) => {
+                        let (changed, mut more) = index.refresh_one(&session)?;
+                        if shared.config.context.enabled
+                            && session.is_live()
+                            && shared.store.sleeping_phase(&session.session_id)?.is_none()
+                        {
+                            more |= crate::context::store::refresh_background_slice(
+                                &shared.home,
+                                &mut index.0,
+                                &session,
+                                shared.config.context,
+                                || *shutdown.borrow(),
+                            )?;
+                        }
+                        (changed, more)
+                    }
                     None => (false, false),
                 }
             };

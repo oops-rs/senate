@@ -163,6 +163,7 @@ impl Index {
             COMMIT;
         ")?;
         conn.execute_batch(stats::SCHEMA)?;
+        conn.execute_batch(crate::context::store::SCHEMA)?;
         if meta.len() == 0 {
             conn.execute(
                 "INSERT INTO terms(terms, rank) VALUES ('secure-delete', 1)",
@@ -209,6 +210,7 @@ impl Index {
         for id in ids {
             changed |= clear(&tx, id)?;
             stats::forget(&tx, id)?;
+            changed |= crate::context::store::forget(&tx, id)?;
         }
         if changed {
             bump(&tx)?;
@@ -224,9 +226,12 @@ impl Index {
 
     pub(crate) fn retain(&mut self, ids: &HashSet<&str>) -> anyhow::Result<()> {
         let removed = {
-            let mut stmt = self
-                .0
-                .prepare("SELECT session_id FROM sources UNION SELECT id FROM stat_sessions")?;
+            let mut stmt = self.0.prepare(
+                "SELECT session_id FROM sources
+                 UNION SELECT id FROM stat_sessions
+                 UNION SELECT session_id FROM context_observations
+                 UNION SELECT session_id FROM context_keys",
+            )?;
             stmt.query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
