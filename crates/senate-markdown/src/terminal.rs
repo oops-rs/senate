@@ -96,19 +96,17 @@ impl Terminal {
 
     fn block(self, block: &Block, indent: &Indent, layout: &mut Layout) {
         match block {
-            Block::Paragraph(items) => {
-                self.line(&self.inline_string(items, '\n'), indent, layout.text())
-            }
+            Block::Paragraph(items) => self.line(&self.inline_string(items, '\n'), indent, layout),
             Block::Heading { level, content } => {
                 let text = self.inline_string(content, ' ');
                 if self.color == Color::None {
                     let count = usize::from((*level).clamp(1, 6));
                     let marker = format!("{} ", "#".repeat(count));
                     let hanging = " ".repeat(marker.len());
-                    self.line(&text, &indent.extend(&marker, &hanging), layout.text());
+                    self.line(&text, &indent.extend(&marker, &hanging), layout);
                 } else {
                     // Bold cyan matches the CLI's terminal emphasis style.
-                    self.line(&self.style("1;36", &text), indent, layout.text());
+                    self.line(&self.style("1;36", &text), indent, layout);
                 }
             }
             Block::Quote(blocks) => {
@@ -137,7 +135,7 @@ impl Terminal {
                     let hanging = " ".repeat(display_width(&marker));
                     let item_indent = indent.following(index).extend(&marker, &hanging);
                     if item.blocks.is_empty() {
-                        self.line("", &item_indent, layout.text());
+                        self.line("", &item_indent, layout);
                     }
                     for (part, block) in item.blocks.iter().enumerate() {
                         self.block(block, &item_indent.following(part), layout);
@@ -149,10 +147,10 @@ impl Terminal {
                 alignment,
                 header,
                 rows,
-            } => self.table(alignment, header, rows, indent, layout.text()),
+            } => self.table(alignment, header, rows, indent, layout),
             Block::ThematicBreak => {
                 let width = self.width - display_width(self.indent(&indent.first));
-                self.line(&"─".repeat(width), indent, layout.text());
+                self.line(&"─".repeat(width), indent, layout);
             }
         }
     }
@@ -170,7 +168,7 @@ impl Terminal {
         out
     }
 
-    fn indent(self, text: &str) -> &str {
+    pub(crate) fn indent(self, text: &str) -> &str {
         // Leave room for a CJK character at any nesting depth.
         let max = self.width.saturating_sub(2);
         let mut width = 0;
@@ -183,7 +181,7 @@ impl Terminal {
         text
     }
 
-    fn line(self, value: &str, indent: &Indent, out: &mut String) {
+    fn line(self, value: &str, indent: &Indent, layout: &mut Layout) {
         let first = self.indent(&indent.first);
         let rest = self.indent(&indent.rest);
         let options = textwrap::Options::new(self.width)
@@ -192,11 +190,17 @@ impl Terminal {
         for (index, line) in value.split('\n').enumerate() {
             let initial = if index == 0 { first } else { rest };
             if line.is_empty() {
+                let out = layout.text();
                 out.push_str(initial);
                 out.push('\n');
                 continue;
             }
-            for wrapped in textwrap::wrap(line, options.clone().initial_indent(initial)) {
+            let rows = textwrap::wrap(line, options.clone().initial_indent(initial));
+            if rows.len() > 1 {
+                layout.wrapped(rows.len(), initial, line, rest);
+            }
+            let out = layout.text();
+            for wrapped in rows {
                 out.push_str(&wrapped);
                 out.push('\n');
             }
@@ -209,7 +213,7 @@ impl Terminal {
         header: &[Vec<Inline>],
         rows: &[Vec<Vec<Inline>>],
         indent: &Indent,
-        out: &mut String,
+        layout: &mut Layout,
     ) {
         let cell = |inline: &[Inline]| {
             let mut value = String::new();
@@ -238,16 +242,17 @@ impl Terminal {
                         .and_then(|row| row.get(column))
                         .map_or("", String::as_str);
                     let indent = indent.following(row_index - 1 + column);
-                    self.line(&format!("{label}: {text}"), &indent, out);
+                    self.line(&format!("{label}: {text}"), &indent, layout);
                 }
-                out.push('\n');
+                layout.text().push('\n');
             }
             if rows.is_empty() {
-                self.line(&all[0].join(" / "), indent, out);
+                self.line(&all[0].join(" / "), indent, layout);
             }
             return;
         }
 
+        let out = layout.text();
         let mut sizes = vec![1; count];
         for row in &all {
             for (width, text) in sizes.iter_mut().zip(row) {
@@ -384,8 +389,8 @@ fn ansi(color: Color, token: Token) -> &'static str {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Indent {
-    first: String,
-    rest: String,
+    pub(crate) first: String,
+    pub(crate) rest: String,
 }
 
 impl Indent {

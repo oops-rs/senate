@@ -6,7 +6,7 @@ use senate_core::Mention;
 
 use crate::{Alignment, Block, BlockId, CodeBlock, Entry, Inline, ListItem};
 
-pub(crate) fn document(text: &str) -> Vec<Entry> {
+pub(crate) fn document(text: &str) -> crate::Document {
     let mut options = Options::default();
     options.extension.autolink = true;
     options.extension.strikethrough = true;
@@ -16,7 +16,8 @@ pub(crate) fn document(text: &str) -> Vec<Entry> {
     let arena = Arena::new();
     let root = parse_document(&arena, text, &options);
     let source = Source::new(text);
-    root.children()
+    let blocks = root
+        .children()
         .filter_map(|node| {
             let start = node.data().sourcepos.start;
             Some(Entry {
@@ -28,12 +29,17 @@ pub(crate) fn document(text: &str) -> Vec<Entry> {
                 block: Arc::new(source.block(node)?),
             })
         })
-        .collect()
+        .collect();
+    crate::Document {
+        blocks,
+        open_fence: source.open_fence.get(),
+    }
 }
 
 struct Source<'a> {
     text: &'a str,
     lines: Vec<usize>,
+    open_fence: std::cell::Cell<bool>,
 }
 
 impl<'a> Source<'a> {
@@ -44,7 +50,11 @@ impl<'a> Source<'a> {
                 lines.push(i + 1);
             }
         }
-        Self { text, lines }
+        Self {
+            text,
+            lines,
+            open_fence: Default::default(),
+        }
     }
 
     fn span(&self, position: Sourcepos) -> Option<&str> {
@@ -72,6 +82,9 @@ impl<'a> Source<'a> {
                 content: self.inlines(node),
             },
             NodeValue::CodeBlock(code) => {
+                if code.fenced && !code.closed {
+                    self.open_fence.set(true);
+                }
                 let mut text = code.literal.clone();
                 // Comrak adds a newline for parsing at EOF. Keep an unfinished
                 // source line unfinished so the highlighter can revise it.

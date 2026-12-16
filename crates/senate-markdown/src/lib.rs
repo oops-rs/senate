@@ -7,7 +7,7 @@ mod parse;
 mod render;
 mod terminal;
 
-pub use render::{BlockPatch, CodePatch, Format, Part, RenderCache, RenderDiff};
+pub use render::{BlockPatch, CodePatch, Format, Part, RenderCache, RenderDiff, TerminalRow};
 pub use terminal::{Color, Terminal};
 
 use std::sync::Arc;
@@ -108,13 +108,17 @@ pub struct Diff {
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Document {
     blocks: Vec<Entry>,
+    open_fence: bool,
 }
 
 impl Document {
     pub fn parse(text: &str) -> Self {
-        Self {
-            blocks: parse::document(text),
-        }
+        parse::document(text)
+    }
+
+    /// Whether a fenced code block still lacks a closing delimiter.
+    pub fn has_open_fence(&self) -> bool {
+        self.open_fence
     }
 
     pub fn blocks(&self) -> &[Entry] {
@@ -137,7 +141,11 @@ impl Document {
     /// resolve even if their definition arrives after the original block.
     /// Equal blocks retain their allocation and require no layout work.
     pub fn update(&mut self, new_text: &str) -> Diff {
-        let mut blocks = parse::document(new_text);
+        let Self {
+            mut blocks,
+            open_fence,
+        } = parse::document(new_text);
+        self.open_fence = open_fence;
         let mut diff = Diff::default();
         let mut old = self.blocks.iter().peekable();
         let old_end = self.blocks.last().map(|entry| entry.id);
