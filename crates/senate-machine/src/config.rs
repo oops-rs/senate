@@ -1820,7 +1820,7 @@ mod tests {
         assert_eq!(profile.model.acp.command, ["opencode", "acp"]);
         assert_eq!(
             profile.model.acp.permission_mode,
-            Some(senate_acp::PermissionMode::AutoEdits)
+            Some(agentamer::acp::PermissionMode::AutoEdits)
         );
         std::fs::write(
             &path,

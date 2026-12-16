@@ -34,6 +34,7 @@ impl Shared {
                 self.relay.acp_opened(
                     session_id,
                     permission,
+                    session.incarnation,
                     socket,
                     crate::approvals::AcpRequest {
                         kind,
@@ -43,7 +44,10 @@ impl Shared {
                     },
                 );
             }
-            AcpPermissionChange::Closed => self.relay.acp_closed(session_id, permission),
+            AcpPermissionChange::Closed => {
+                self.relay
+                    .acp_closed(session_id, permission, session.incarnation)
+            }
         }
         Ok(serde_json::json!({}))
     }

@@ -3730,7 +3730,7 @@ mod tests {
         // ACP's own permission mode is no way round it: a launch of another
         // runtime that carries one is refused before anything starts.
         let acp = ipc::AcpLaunch {
-            permission_mode: Some(senate_acp::PermissionMode::AllowAll),
+            permission_mode: Some(agentamer::acp::PermissionMode::AllowAll),
             ..Default::default()
         };
         for runtime in [
@@ -3749,7 +3749,7 @@ mod tests {
         };
         for acp_override in [
             ipc::AcpLaunch {
-                permission_mode: Some(senate_acp::PermissionMode::AllowAll),
+                permission_mode: Some(agentamer::acp::PermissionMode::AllowAll),
                 ..Default::default()
             },
             ipc::AcpLaunch {

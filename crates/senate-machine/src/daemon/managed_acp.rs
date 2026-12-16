@@ -74,12 +74,26 @@ impl BridgeContext {
     }
 
     pub(crate) fn mcp_server_entry(&self, session_id: &str) -> serde_json::Value {
-        serde_json::json!({
-            "name": "senate",
-            "command": self.host_binary,
-            "args": ["mcp", "--acp-session", session_id],
-            "env": [{"name": crate::paths::HOME_ENV, "value": self.home}],
-        })
+        self.mcp_server_entry_with_confine(
+            session_id,
+            std::env::var_os(crate::testenv::CONFINE_ENV)
+                .and_then(|v| v.into_string().ok())
+                .filter(|v| !v.is_empty())
+                .as_deref(),
+        )
+    }
+
+    pub(crate) fn mcp_server_entry_with_confine(
+        &self,
+        session_id: &str,
+        confine_to: Option<&str>,
+    ) -> serde_json::Value {
+        crate::acp::senate_mcp_server_entry_with_confine(
+            &self.host_binary,
+            &crate::paths::Paths::new(&self.home),
+            session_id,
+            confine_to,
+        )
     }
 
     pub(crate) fn register(

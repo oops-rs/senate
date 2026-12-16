@@ -1653,6 +1653,11 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
                 .arg(session.session_id);
             if session.resume {
                 command = command.arg("--resume");
+                if acp.require_resume {
+                    command = command.arg("--require-resume");
+                }
+            } else if acp.require_resume {
+                command = command.arg("--strict-on-restore");
             }
             if let Some(agent) = &acp.agent {
                 command = command.arg("--agent").arg(agent);

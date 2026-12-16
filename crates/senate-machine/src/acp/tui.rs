@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::time::Instant;
 
-use senate_acp::{
+use agentamer::acp::{
     AcpCommand, AcpEvent, AvailableCommand, ConfigOption, Modes, NoticeLevel, PermissionOptionKind,
     PermissionOutcome, PermissionRequest, PlanEntry, PromptOrigin, Resolver, StopReason, ToolCall,
     ToolContent, ToolKind, ToolStatus,
@@ -200,11 +200,13 @@ pub struct View {
     turn_started: Option<Instant>,
     senator: Option<String>,
     agent: Option<String>,
+    usage: Option<(u64, u64)>,
     policy: String,
     composer: Composer,
     history: Vec<String>,
     history_at: Option<usize>,
     replaying: bool,
+    replay_banner_shown: bool,
     closed: bool,
     /// Ctrl-C on an empty, idle composer arms quitting.
     quit_armed: bool,
@@ -344,11 +346,13 @@ impl View {
             turn_started: None,
             senator: None,
             agent: None,
+            usage: None,
             policy,
             composer: Composer::default(),
             history: Vec::new(),
             history_at: None,
             replaying: false,
+            replay_banner_shown: false,
             closed: false,
             quit_armed: false,
         }
@@ -531,18 +535,31 @@ impl View {
         }
     }
 
+    fn ensure_replay_banner(&mut self) {
+        if self.replaying && !self.replay_banner_shown {
+            self.replay_banner_shown = true;
+            self.commit(self.style(DIM, "── earlier in this session ──"));
+        }
+    }
+
     pub fn on_event(&mut self, event: AcpEvent) {
         match event {
             AcpEvent::Replaying => {
                 self.replaying = true;
-                self.commit(self.style(DIM, "── earlier in this session ──"));
+                self.replay_banner_shown = false;
             }
             AcpEvent::Ready(info) => {
                 self.flush_streams();
-                if self.replaying {
+                if info.loaded {
                     self.commit(self.style(DIM, "── resumed ──"));
+                } else if info.fallback.is_some() {
+                    self.commit(self.style(
+                        YELLOW,
+                        "── started a new ACP conversation (earlier session unavailable; handoff queued) ──",
+                    ));
                 }
                 self.replaying = false;
+                self.replay_banner_shown = false;
                 self.agent = info.agent_name.clone().or(Some("agent".into()));
                 self.modes = info.modes;
                 self.config = info.config_options;
@@ -556,12 +573,17 @@ impl View {
                 self.commit(clip(&line, self.width));
                 self.commit(self.style(DIM, "Enter sends · Shift+Enter or Ctrl-J for a new line · Esc cancels a turn · /help"));
             }
+            AcpEvent::Usage { size, used } => {
+                self.usage = Some((used, size));
+            }
             AcpEvent::UserMessage { text } => {
                 // Only replayed history carries user messages.
+                self.ensure_replay_banner();
                 self.flush_streams();
                 self.commit_wrapped("› ", CYAN, &text);
             }
             AcpEvent::AgentMessage { text } => {
+                self.ensure_replay_banner();
                 if !self.thought.is_empty() {
                     self.flush_thought();
                 }
@@ -569,6 +591,7 @@ impl View {
                 self.flush_reply(false);
             }
             AcpEvent::Thought { text } => {
+                self.ensure_replay_banner();
                 if !self.reply.is_empty() {
                     self.flush_reply(true);
                 }
@@ -578,6 +601,7 @@ impl View {
                 self.thought.push_str(&text);
             }
             AcpEvent::ToolCall(call) => {
+                self.ensure_replay_banner();
                 self.flush_streams();
                 if matches!(call.status, ToolStatus::Completed | ToolStatus::Failed) {
                     self.commit_tool(&call);
@@ -612,7 +636,7 @@ impl View {
                 self.commit(String::new());
                 match origin {
                     PromptOrigin::Person => self.commit_wrapped("› ", BOLD, &text),
-                    PromptOrigin::Senate => {
+                    PromptOrigin::Host => {
                         self.commit(self.style(MAGENTA, "⟵ Senate"));
                         let lines: Vec<&str> =
                             text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -748,6 +772,13 @@ impl View {
                     .find(|(choice, _)| choice == value)
                     .map_or_else(|| value.to_owned(), |(_, name)| name);
                 parts.push(format!("{} {name}", option.name.to_lowercase()));
+            }
+        }
+        if let Some((used, size)) = self.usage {
+            if size > 0 {
+                parts.push(format!("ctx {used}/{size}"));
+            } else {
+                parts.push(format!("ctx {used}"));
             }
         }
         parts.push(self.policy.clone());
@@ -1484,7 +1515,7 @@ fn terminal_size() -> (usize, usize) {
 /// agent ends. Prompts and answers go out on `commands`.
 #[cfg(unix)]
 pub async fn run(
-    mut inputs: mpsc::UnboundedReceiver<Input>,
+    mut inputs: mpsc::Receiver<Input>,
     commands: mpsc::UnboundedSender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {
@@ -1563,7 +1594,7 @@ pub async fn run(
 /// Without a terminal: replies as plain text on stdout, each stdin line a
 /// prompt, and a permission request answered with its option's number.
 pub async fn run_plain(
-    mut inputs: mpsc::UnboundedReceiver<Input>,
+    mut inputs: mpsc::Receiver<Input>,
     commands: mpsc::UnboundedSender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {
@@ -1637,7 +1668,7 @@ pub async fn run_plain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use senate_acp::{PermissionOption, SessionInfo};
+    use agentamer::acp::{LoadFailure, Mode, PermissionOption, SessionInfo};
 
     fn view() -> View {
         let mut view = View::new(60, false, "ask".into());
@@ -1717,7 +1748,7 @@ mod tests {
         let mut view = view();
         view.modes = Some(Modes {
             current_mode_id: "code".into(),
-            available_modes: vec![senate_acp::Mode {
+            available_modes: vec![Mode {
                 id: "plan".into(),
                 name: "Plan".into(),
                 description: None,
@@ -1809,7 +1840,7 @@ mod tests {
         let mut view = view();
         view.on_event(AcpEvent::TurnStarted {
             turn: 1,
-            origin: PromptOrigin::Senate,
+            origin: PromptOrigin::Host,
             text: "[senate] hi\n│ please review".into(),
         });
         view.on_event(AcpEvent::Thought {
@@ -1875,6 +1906,33 @@ mod tests {
         assert_eq!(
             diff_lines("a\nb\nc\n", "a\nx\nc\n"),
             vec!["  a", "- b", "+ x", "  c"]
+        );
+    }
+
+    #[test]
+    fn fallback_never_shows_resumed_banner_and_usage_updates_status_line() {
+        let mut fallback_view = View::new(100, false, "ask".into());
+        fallback_view.on_event(AcpEvent::Replaying);
+        fallback_view.on_event(AcpEvent::Ready(SessionInfo {
+            session_id: "fresh-2".into(),
+            loaded: false,
+            fallback: Some(LoadFailure::Missing),
+            agent_name: Some("fake".into()),
+            ..Default::default()
+        }));
+        let lines = fallback_view.take_committed().join("\n");
+        assert!(!lines.contains("── resumed ──"), "{lines}");
+        assert!(!lines.contains("── earlier in this session ──"), "{lines}");
+        assert!(lines.contains("started a new ACP conversation"), "{lines}");
+
+        fallback_view.on_event(AcpEvent::Usage {
+            size: 200_000,
+            used: 42_500,
+        });
+        let (live, _) = fallback_view.live(24);
+        assert!(
+            live.iter().any(|l| l.contains("ctx 42500/200000")),
+            "{live:?}"
         );
     }
 }

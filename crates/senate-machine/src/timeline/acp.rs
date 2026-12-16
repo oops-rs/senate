@@ -156,7 +156,7 @@ fn detail(call: &Value) -> Detail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use senate_acp::{ToolCall, ToolStatus};
+    use agentamer::acp::{ToolCall, ToolStatus};
     use serde_json::json;
 
     fn record(kind: &str, call: &ToolCall) -> Value {

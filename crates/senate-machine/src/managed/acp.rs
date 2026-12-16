@@ -1,13 +1,17 @@
 use super::config::Acp;
 use crate::daemon::managed_acp::{self, BridgeContext, Registration};
+use agentamer::acp::{
+    AcpCommand, AcpEvent, PermissionMode, PermissionOutcome, Policy, PromptOrigin, Resolver,
+    SessionStart,
+};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use senate_a2a::seat::TextAgent;
-use senate_acp::{AcpCommand, AcpEvent, PermissionMode, Policy, PromptOrigin};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
@@ -39,7 +43,7 @@ pub(super) struct Driver {
     #[cfg(windows)]
     job: std::sync::Arc<crate::win::JobObject>,
     _registration: Option<Registration>,
-    spawned: senate_acp::Spawned,
+    spawned: agentamer::acp::Spawned,
     prompts: mpsc::Receiver<Prompt>,
 }
 
@@ -53,10 +57,14 @@ impl Drop for Driver {
 }
 
 impl Driver {
-    fn policy_for(agent: &Acp) -> Policy {
-        let mut policy = Policy::new(PermissionMode::ReadOnly);
-        policy.trust_senate_tools = agent.trust_senate_tools;
-        policy
+    fn policy_for(agent: &Acp, servers: &[serde_json::Value]) -> Policy {
+        crate::acp::policy::senate_policy(
+            PermissionMode::ReadOnly,
+            agent.trust_senate_tools,
+            servers,
+            true,
+        )
+        .0
     }
 
     pub fn spawn(
@@ -84,16 +92,19 @@ impl Driver {
             }
             None => (None, Vec::new()),
         };
-        let config = senate_acp::Config {
-            cwd: cwd
-                .canonicalize()
-                .context("ACP working directory unavailable")?,
-            policy: Self::policy_for(agent),
-            client_name: "senated".into(),
-            client_version: env!("CARGO_PKG_VERSION").into(),
-            mcp_servers,
-            resume: None,
-        };
+        let canonical_cwd = cwd
+            .canonicalize()
+            .context("ACP working directory unavailable")?;
+        let mut config = agentamer::acp::Config::new(canonical_cwd);
+        config.policy = Self::policy_for(agent, &mcp_servers);
+        config.read_files = false;
+        config.write_files = false;
+        config.terminal = false;
+        config.session = SessionStart::New;
+        config.mcp_servers = mcp_servers;
+        config.client_name = "senated".into();
+        config.client_version = env!("CARGO_PKG_VERSION").into();
+
         let mut env = BTreeMap::new();
         for key in ["PATH", "SystemRoot"]
             .into_iter()
@@ -185,7 +196,7 @@ impl Driver {
         };
         let stdin = child.stdin.take().context("missing ACP stdin")?;
         let stdout = child.stdout.take().context("missing ACP stdout")?;
-        let spawned = senate_acp::start(stdout, stdin, config, None);
+        let spawned = agentamer::acp::start(stdout, stdin, config, None);
         let (send, prompts) = mpsc::channel(1);
         Ok((
             Self {
@@ -235,7 +246,11 @@ impl Driver {
                 next = self.prompts.recv(), if active.is_none() => {
                     let Some(prompt) = next else { return Ok(()) };
                     if prompt.answer.is_closed() { continue; }
-                    self.spawned.handle.prompt(prompt.text, PromptOrigin::Senate).await.map_err(|_| anyhow::anyhow!("ACP prompt refused"))?;
+                    self.spawned
+                        .handle
+                        .prompt(prompt.text, PromptOrigin::Host)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("ACP prompt refused"))?;
                     active = Some(prompt.answer);
                     text.clear();
                 }
@@ -247,17 +262,25 @@ impl Driver {
                 }
                 event = self.spawned.events.recv() => match event {
                     None | Some(AcpEvent::Closed { .. }) => anyhow::bail!("ACP connection closed"),
-                    Some(AcpEvent::AgentMessage {text: chunk}) if active.is_some() => {
+                    Some(AcpEvent::AgentMessage { text: chunk }) if active.is_some() => {
                         text.extend(chunk.chars().take(senate_a2a::seat::MAX_ANSWER_CHARS.saturating_sub(text.len())));
                     }
-                    Some(AcpEvent::TurnEnded {error, ..}) => {
+                    Some(AcpEvent::TurnEnded { error, .. }) => {
                         if let Some(answer) = active.take() {
-                            let result = if error.is_some() { Err(anyhow::anyhow!("ACP turn failed")) } else { Ok(std::mem::take(&mut text)) };
+                            let result = if error.is_some() {
+                                Err(anyhow::anyhow!("ACP turn failed"))
+                            } else {
+                                Ok(std::mem::take(&mut text))
+                            };
                             let _ = answer.send(result);
                         }
                     }
-                    Some(AcpEvent::PermissionRequested {id, ..}) => {
-                        self.spawned.handle.resolve(id, senate_acp::PermissionOutcome::Cancelled, senate_acp::Resolver::Policy).await;
+                    Some(AcpEvent::PermissionRequested { id, .. }) => {
+                        let _ = self
+                            .spawned
+                            .handle
+                            .resolve(id, PermissionOutcome::Cancelled, Resolver::Local)
+                            .await;
                     }
                     _ => {}
                 }
@@ -269,8 +292,13 @@ impl Driver {
         self.spawned.handle.send(AcpCommand::Shutdown);
         self.terminate();
         let _ = self.child.wait().await;
-        self.spawned.task.abort();
-        let _ = (&mut self.spawned.task).await;
+        if tokio::time::timeout(Duration::from_secs(1), &mut self.spawned.task)
+            .await
+            .is_err()
+        {
+            self.spawned.task.abort();
+            let _ = (&mut self.spawned.task).await;
+        }
         self._registration = None;
     }
 }
@@ -280,7 +308,7 @@ impl Driver {
 mod tests {
     use super::*;
     use crate::managed::config::Seat;
-    use senate_acp::{PermissionOutcome, PermissionRequest, Verdict};
+    use agentamer::acp::{PermissionRequest, Verdict};
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -320,20 +348,17 @@ mod tests {
     }
 
     #[test]
-    fn policy_stays_read_only_and_only_trusts_senate_tools_when_opted_in() {
+    fn policy_stays_read_only_and_only_trusts_senate_tools_when_opted_in_and_injected() {
         let read = permission_request("read", "Read lib.rs");
         let senate_tool = permission_request("other", "mcp__senate__whoami");
+        let forbidden_managed_tool = permission_request("other", "mcp__senate__spawn");
         let lookalike = permission_request("other", "mcp__senatex__whoami");
         let edit = permission_request("edit", "Edit lib.rs");
         let exec = permission_request("execute", "senate: rm -rf /");
 
         let default_agent = sample_acp("goose", vec![], None);
-        let default_policy = Driver::policy_for(&default_agent);
+        let default_policy = Driver::policy_for(&default_agent, &[json!({"name":"senate"})]);
         assert_eq!(default_policy.mode, PermissionMode::ReadOnly);
-        assert!(!default_policy.trust_senate_tools);
-        assert!(!default_policy.may_write());
-        assert!(!default_policy.may_run());
-        assert!(!default_policy.may_leave_workspace());
         assert_eq!(default_policy.decide(&read), selected("once"));
         assert_eq!(default_policy.decide(&senate_tool), selected("no"));
         assert_eq!(default_policy.decide(&lookalike), selected("no"));
@@ -342,14 +367,19 @@ mod tests {
 
         let mut opt_in_agent = default_agent;
         opt_in_agent.trust_senate_tools = true;
-        let opt_in_policy = Driver::policy_for(&opt_in_agent);
+
+        // Without Senate MCP injected, opt-in still does not trust peer-claimed Senate tools.
+        let uninjected_policy = Driver::policy_for(&opt_in_agent, &[]);
+        assert_eq!(uninjected_policy.decide(&senate_tool), selected("no"));
+
+        let opt_in_policy = Driver::policy_for(&opt_in_agent, &[json!({"name":"senate"})]);
         assert_eq!(opt_in_policy.mode, PermissionMode::ReadOnly);
-        assert!(opt_in_policy.trust_senate_tools);
-        assert!(!opt_in_policy.may_write());
-        assert!(!opt_in_policy.may_run());
-        assert!(!opt_in_policy.may_leave_workspace());
         assert_eq!(opt_in_policy.decide(&read), selected("once"));
         assert_eq!(opt_in_policy.decide(&senate_tool), selected("once"));
+        assert_eq!(
+            opt_in_policy.decide(&forbidden_managed_tool),
+            selected("no")
+        );
         assert_eq!(opt_in_policy.decide(&lookalike), selected("no"));
         assert_eq!(opt_in_policy.decide(&edit), selected("no"));
         assert_eq!(opt_in_policy.decide(&exec), selected("no"));
@@ -357,7 +387,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn spawn_mounts_bound_senate_mcp_and_unregisters_on_stop() {
+    async fn spawn_mounts_bound_senate_mcp_propagates_confine_and_unregisters_on_stop() {
         use crate::ipc::SessionSelector;
         use crate::session::Runtime;
         use std::sync::Arc;
@@ -371,7 +401,9 @@ set -eu
 echo "$$" > pid
 while IFS= read -r frame; do
     case "$frame" in
-        *initialize*) result='{"protocolVersion":1,"agentCapabilities":{}}' ;;
+        *initialize*)
+            printf '%s\n' "$frame" > initialize.json
+            result='{"protocolVersion":1,"agentCapabilities":{}}' ;;
         *session/new*)
             printf '%s\n' "$frame" > session_new.json
             result='{"sessionId":"fake"}' ;;
@@ -390,6 +422,14 @@ done
             PathBuf::from("/usr/local/bin/senate-test"),
             dir.path().join("senate-home"),
         );
+        assert_eq!(
+            bridge.mcp_server_entry_with_confine("acp:managed-1", Some("/tmp/box"))["env"],
+            json!([
+                {"name": crate::paths::HOME_ENV, "value": bridge.home},
+                {"name": crate::testenv::CONFINE_ENV, "value": "/tmp/box"},
+            ])
+        );
+
         let agent = sample_acp(
             "/bin/sh",
             vec![script.to_string_lossy().into_owned()],
@@ -397,6 +437,19 @@ done
         );
         let (mut driver, _session) = Driver::spawn(&agent, dir.path(), Some(&bridge)).unwrap();
         driver.ready().await.unwrap();
+
+        // Zero host services advertised on initialize.
+        let init_frame: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("initialize.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            init_frame["params"]["clientCapabilities"],
+            json!({
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false,
+            })
+        );
 
         let frame: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.path().join("session_new.json")).unwrap(),
@@ -413,9 +466,10 @@ done
         let session_id = args[2].as_str().unwrap();
         assert!(session_id.starts_with(managed_acp::SESSION_PREFIX));
         assert!(Runtime::Acp.native_id(session_id).is_some());
+        let env_entries = servers[0]["env"].as_array().unwrap();
         assert_eq!(
-            servers[0]["env"],
-            json!([{"name": crate::paths::HOME_ENV, "value": bridge.home}])
+            env_entries[0],
+            json!({"name": crate::paths::HOME_ENV, "value": bridge.home})
         );
 
         let child_pid: u32 = std::fs::read_to_string(dir.path().join("pid"))
@@ -442,5 +496,75 @@ done
         driver.stop().await;
         assert!(registry.session(&selector).is_none());
         assert!(!registry.owns(session_id, child_pid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_driver_cancels_unanswered_permission_requests_and_denies_host_services() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let script = dir.path().join("agent_perm.sh");
+        // In ReadOnly mode, a `read` tool offering ONLY `allow_always` (no `allow_once`)
+        // forces `Policy::decide` to return `Verdict::Ask`, emitting `PermissionRequested`.
+        // The driver must resolve it as `Cancelled` with `Resolver::Local` (not `Resolver::Policy`)
+        // and refuse any `fs/read_text_file`, `fs/write_text_file`, or `terminal/create` RPC!
+        std::fs::write(
+            &script,
+            r#"
+set -eu
+while IFS= read -r frame; do
+    case "$frame" in
+        *'"method":"initialize"'*)
+            id=$(echo "$frame" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}" ;;
+        *'"method":"session/new"'*)
+            id=$(echo "$frame" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"m1\"}}" ;;
+        *'"method":"session/prompt"'*)
+            prompt_id=$(echo "$frame" | sed -E 's/.*"id":([0-9]+).*/\1/')
+            echo '{"jsonrpc":"2.0","id":501,"method":"session/request_permission","params":{"sessionId":"m1","toolCall":{"toolCallId":"t1","title":"Read secret","kind":"read"},"options":[{"optionId":"always","name":"Always","kind":"allow_always"}]}}'
+            IFS= read -r perm_reply
+            echo '{"jsonrpc":"2.0","id":502,"method":"fs/read_text_file","params":{"sessionId":"m1","path":"a.txt"}}'
+            IFS= read -r fs_reply
+            printf '%s\n' "$perm_reply" > perm_reply.json
+            printf '%s\n' "$fs_reply" > fs_reply.json
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"m1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"handled"}}}}'
+            echo "{\"jsonrpc\":\"2.0\",\"id\":$prompt_id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+
+        let agent = sample_acp(
+            "/bin/sh",
+            vec![script.to_string_lossy().into_owned()],
+            Some(dir.path().to_path_buf()),
+        );
+        let (mut driver, session) = Driver::spawn(&agent, dir.path(), None).unwrap();
+        driver.ready().await.unwrap();
+        let runner = tokio::spawn(async move {
+            let _ = driver.run().await;
+            driver.stop().await;
+        });
+
+        let answer = tokio::time::timeout(Duration::from_secs(5), session.prompt("hi".into()))
+            .await
+            .expect("managed prompt must not hang on PermissionRequested")
+            .unwrap();
+        assert_eq!(answer, "handled");
+        drop(session);
+        let _ = runner.await;
+
+        let perm_reply: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("perm_reply.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(perm_reply["result"]["outcome"]["outcome"], "cancelled");
+
+        let fs_reply: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("fs_reply.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fs_reply["error"]["code"], -32601);
     }
 }

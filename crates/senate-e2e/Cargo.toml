@@ -24,9 +24,10 @@ bench = false
 
 [dependencies]
 senate-bridge = { workspace = true }
-senate-acp = { workspace = true, features = ["fake"] }
+agentamer = { workspace = true, features = ["acp-test-support"] }
 anyhow = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "io-std"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "io-std", "io-util"] }
 
 [dev-dependencies]
 senate-core = { workspace = true }
@@ -39,7 +40,6 @@ chrono = { workspace = true }
 ractor = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }

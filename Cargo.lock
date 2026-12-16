@@ -2640,7 +2640,6 @@ dependencies = [
  "rusqlite",
  "rustix",
  "senate-a2a",
- "senate-acp",
  "senate-bridge",
  "senate-core",
  "senate-log",
@@ -2685,18 +2684,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "senate-acp"
-version = "0.38.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "senate-app-core"
 version = "0.38.0"
 dependencies = [
@@ -2728,6 +2715,7 @@ dependencies = [
 name = "senate-bridge"
 version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -2744,7 +2732,6 @@ dependencies = [
  "reqwest",
  "semver",
  "senate-a2a",
- "senate-acp",
  "senate-core",
  "senate-machine",
  "senate-markdown",
@@ -2785,11 +2772,11 @@ dependencies = [
 name = "senate-e2e"
 version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "chrono",
  "ractor",
  "reqwest",
- "senate-acp",
  "senate-bridge",
  "senate-core",
  "senate-log",
@@ -2876,7 +2863,6 @@ dependencies = [
  "security-framework",
  "semver",
  "senate-a2a",
- "senate-acp",
  "senate-core",
  "senate-ipc",
  "senate-log",

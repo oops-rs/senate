@@ -8,24 +8,12 @@ the process. These distinctions determine the library boundary.
 
 ## External dependency
 
-Senate uses [oops-rs/agentamer](https://github.com/oops-rs/agentamer) 0.1.0
-with default features disabled. Machine enables `runtime` and adds
-`test-support` for tests. IPC uses `agentamer::win` only on Windows.
-Packaging and standalone consumer tests live upstream.
-
-During Stage A, with a sibling checkout of `oops-rs/agentamer`, run from the
-Senate workspace root and pass the patch on each Cargo invocation.
-For Clippy, place `--config` after `clippy` so the subcommand receives it.
-
-```sh
-cargo --config 'patch.crates-io.agentamer.path="../agentamer"' test --locked -p senate-machine --lib
-cargo clippy --config 'patch.crates-io.agentamer.path="../agentamer"' --locked --workspace --all-targets -- -D warnings
-```
-
-The patched lock entry has no registry source or checksum. After publishing
-agentamer 0.1.0 to crates.io, run `cargo update -p agentamer` in Senate without
-the patch, verify the registry source and checksum and commit the lockfile
-before [Senate regression and release](release.md#native-host-dependency).
+Senate uses the published [Agentamer](https://github.com/oops-rs/agentamer)
+0.2.0 crate with default features disabled. Machine enables `runtime` and
+`acp`. Bridge uses `acp` for CLI types. Tests can enable `test-support`
+and `acp-test-support`. IPC uses only the Windows primitives on Windows.
+See [release order](release.md#native-host-dependency) and
+[ACP migration](acp-migration.md) for the package and permission changes.
 
 ## Audit and dependency direction
 
@@ -52,8 +40,7 @@ senate -> senate-bridge -> senate-machine
 senated                 -> senate-machine
 senate-app-core (UniFFI) -> senate-machine
 senate-machine -> senate-ipc -> senate-a2a, senate-core, HTTP/SSE
-               -> senate-acp
-               -> agentamer (runtime) -> third-party crates only
+               -> agentamer (runtime, acp) -> third-party crates only
 senate-ipc     -> agentamer (Windows only, default features off)
 independent-consumer -> agentamer (runtime)
 ```
@@ -92,11 +79,11 @@ Windows scope modules enforce official containment. Moving those choices into
 the runtime would require the caller's machine configuration or its full
 security model. Only the common kernel and process operations moved.
 
-The ACP protocol already has its own client in `senate-acp`. Machine's
-`acp/` and managed ACP support own the official UI, session, prompt, resume,
-permission, MCP and shutdown flows. The host launches their supplied
-executable on the same PTY. An embedder can select another ACP client.
-There is no second ACP implementation or bundled ACP backend in this library.
+The ACP v1 protocol client lives in `agentamer::acp`. Machine's `acp/` and
+managed ACP support own Senate's UI, session identity, prompt handoff,
+restoration, host authorization, MCP configuration and shutdown. A hosted
+PTY runs Senate's interactive client. Managed seats supply an already
+supervised stdio connection to Agentamer.
 
 ## Process lifecycle and recovery
 

@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use senate_acp::{AcpEvent, NoticeLevel, StopReason, ToolStatus};
+use agentamer::acp::{AcpEvent, NoticeLevel, StopReason, ToolStatus};
 use serde_json::{Value, json};
 
 pub struct Transcript {
@@ -133,6 +133,8 @@ impl Transcript {
                 self.write(json!({"type": "notice", "level": level, "text": text}));
             }
             AcpEvent::Closed { .. } => self.flush_open(),
+            // Never persist raw Usage events into historical transcript JSONL.
+            AcpEvent::Usage { .. } => {}
             _ => {}
         }
     }
@@ -141,5 +143,84 @@ impl Transcript {
 impl Drop for Transcript {
     fn drop(&mut self) {
         self.flush_open();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use agentamer::acp::{PromptOrigin, SessionInfo, ToolCall};
+
+    #[test]
+    fn transcript_suppresses_replay_ignores_usage_and_keeps_historical_jsonl_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut t = Transcript::open(&path).unwrap();
+
+        // Replay interval must write zero records.
+        t.record(&AcpEvent::Replaying);
+        t.record(&AcpEvent::UserMessage {
+            text: "old user".into(),
+        });
+        t.record(&AcpEvent::AgentMessage {
+            text: "old reply".into(),
+        });
+        t.record(&AcpEvent::Usage {
+            size: 4096,
+            used: 120,
+        });
+        t.record(&AcpEvent::Ready(SessionInfo {
+            session_id: "s1".into(),
+            loaded: true,
+            ..Default::default()
+        }));
+
+        // Live usage must also write zero records.
+        t.record(&AcpEvent::Usage {
+            size: 4096,
+            used: 250,
+        });
+        t.record(&AcpEvent::TurnStarted {
+            turn: 1,
+            origin: PromptOrigin::Host,
+            text: "please inspect lib.rs".into(),
+        });
+        t.record(&AcpEvent::Thought {
+            text: "thinking".into(),
+        });
+        t.record(&AcpEvent::AgentMessage {
+            text: "done".into(),
+        });
+        let call = ToolCall::parse(&json!({
+            "toolCallId": "tc-1",
+            "title": "Read a.rs",
+            "kind": "read",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "fn main() {}"}}]
+        }))
+        .unwrap();
+        t.record(&AcpEvent::ToolCall(call));
+        t.record(&AcpEvent::TurnEnded {
+            turn: 1,
+            stop_reason: Some(StopReason::EndTurn),
+            error: None,
+        });
+        drop(t);
+
+        let lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<&str> = lines.iter().filter_map(|v| v["type"].as_str()).collect();
+        assert_eq!(kinds, vec!["user", "reasoning", "assistant", "tool_result"]);
+        assert!(!lines.iter().any(|v| v.to_string().contains("old reply")));
+        let mut reader =
+            crate::timeline::Transcript::open(path, crate::session::Runtime::Acp).unwrap();
+        let page = reader
+            .page(crate::ipc::TimelineDirection::Tail, None, 50)
+            .unwrap();
+        assert_eq!(page.items.len(), 4);
     }
 }
