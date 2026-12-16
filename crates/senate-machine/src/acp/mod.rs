@@ -217,18 +217,19 @@ fn with_context(context: Option<&str>, text: &str) -> String {
     }
 }
 
-/// Collect configured secret environment variable names from `senate.toml`
+/// Collect secret variable names from the active machine configuration
 /// (webhook `secret_env`, managed `a2a_senators` `token_env`, and
 /// `a2a_secretaries` `env:VAR` header references).
 pub(crate) fn configured_secret_envs(paths: &Paths) -> anyhow::Result<BTreeSet<String>> {
     let mut secrets = BTreeSet::new();
     let config_path = paths.config();
     for path in [paths.senate_toml(), paths.home().join("bridge.toml")] {
-        if !path.try_exists()? && std::fs::symlink_metadata(&path).is_ok() {
-            anyhow::bail!("broken machine configuration link");
-        }
-        if path == config_path {
+        if path.try_exists()? {
+            anyhow::ensure!(path == config_path, "machine configuration changed");
             break;
+        }
+        if std::fs::symlink_metadata(&path).is_ok() {
+            anyhow::bail!("broken machine configuration link");
         }
     }
     let cfg = match crate::BridgeConfig::load_unchecked(&config_path) {
@@ -236,7 +237,9 @@ pub(crate) fn configured_secret_envs(paths: &Paths) -> anyhow::Result<BTreeSet<S
         Err(crate::config::ConfigError::Missing(_)) if !config_path.try_exists()? => {
             return Ok(secrets);
         }
-        Err(_) => anyhow::bail!("cannot determine private environment variables from senate.toml"),
+        Err(_) => anyhow::bail!(
+            "cannot determine private environment variables from the machine configuration"
+        ),
     };
     for secret in cfg
         .triggers
@@ -429,7 +432,7 @@ fn handoff(cwd: &Path, transcript: Option<&Path>) -> Option<String> {
     })
 }
 
-// Keep hosted agents in their terminal's process group. For pipe mode
+// Keep hosted agents in their terminal's process group. For standalone sessions
 // Agentamer owns the child and we own only cleanup of its process group.
 #[cfg(unix)]
 struct AgentGroup(rustix::process::Pid);
@@ -440,13 +443,13 @@ impl Drop for AgentGroup {
     }
 }
 #[cfg(unix)]
-fn pipe_agent(
+fn standalone_child(
     command: &[OsString],
-    config: Config,
-) -> anyhow::Result<(agentamer::acp::Spawned, AgentGroup)> {
+    config: &Config,
+) -> anyhow::Result<(tokio::process::Child, AgentGroup)> {
     use std::process::Stdio;
     let (program, args) = command.split_first().context("missing ACP agent")?;
-    let mut child = tokio::process::Command::new(program)
+    let child = tokio::process::Command::new(program)
         .args(args)
         .env_clear()
         .envs(config.env.iter().cloned())
@@ -463,6 +466,15 @@ fn pipe_agent(
             .and_then(|pid| rustix::process::Pid::from_raw(pid as i32))
             .context("missing ACP group")?,
     );
+    Ok((child, group))
+}
+
+#[cfg(unix)]
+fn standalone_agent(
+    command: &[OsString],
+    config: Config,
+) -> anyhow::Result<(agentamer::acp::Spawned, AgentGroup)> {
+    let (mut child, group) = standalone_child(command, &config)?;
     let input = child.stdin.take().context("missing ACP stdin")?;
     let output = child.stdout.take().context("missing ACP stdout")?;
     Ok((
@@ -562,10 +574,10 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     #[cfg(unix)]
-    let (mut spawned, _group) = if interactive {
+    let (mut spawned, _group) = if std::env::var_os(crate::paths::HOSTED_HOME_ENV).is_some() {
         (agentamer::acp::spawn(&command, config)?, None)
     } else {
-        let (spawned, group) = pipe_agent(&command, config)?;
+        let (spawned, group) = standalone_agent(&command, config)?;
         (spawned, Some(group))
     };
     #[cfg(not(unix))]
@@ -1161,6 +1173,13 @@ token_env = "A2A_BEARER_SECRET"
         let legacy = paths.home().join("bridge.toml");
         std::fs::rename(paths.senate_toml(), &legacy).unwrap();
         assert_eq!(configured_secret_envs(&paths).unwrap(), secrets);
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&legacy).unwrap();
+            std::os::unix::fs::symlink(paths.home().join("absent"), &legacy).unwrap();
+            assert!(filtered_agent_env(&paths).is_err());
+            std::fs::remove_file(&legacy).unwrap();
+        }
         std::fs::write(legacy, "[broken").unwrap();
         assert!(filtered_agent_env(&paths).is_err());
         std::fs::write(paths.senate_toml(), "[broken").unwrap();
@@ -1207,6 +1226,35 @@ token_env = "A2A_BEARER_SECRET"
             assert!(keys.contains(expected), "missing {expected} in {keys:?}");
         }
         assert_eq!(keys.len(), 6, "unexpected keys survived: {keys:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_group_closes_descendant_pipes_after_leader_exit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new(dir.path().to_owned());
+        let (mut child, group) = standalone_child(
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "exec 3<&0; /bin/cat <&3 &".into(),
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(child.wait().await.unwrap().success());
+            // Prove the descendant still owns both pipes with the leader gone.
+            input.write_all(b"x").await.unwrap();
+            assert_eq!(output.read_u8().await.unwrap(), b'x');
+            drop(group);
+            assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

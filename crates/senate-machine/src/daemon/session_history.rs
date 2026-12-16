@@ -345,10 +345,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                                 .flatten();
                             if let Some(path) = authorized {
                                 session.transcript_path = Some(path.to_string_lossy().into_owned());
-                            } else if !(cfg!(debug_assertions)
-                                && std::env::var_os(crate::testenv::CONFINE_ENV).is_some()
-                                && crate::testenv::confined(&path))
-                            {
+                            } else {
                                 // Agy has a profile fallback even without a hint.
                                 if session.runtime == Runtime::Agy {
                                     break;

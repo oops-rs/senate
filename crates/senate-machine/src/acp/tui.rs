@@ -180,6 +180,18 @@ struct Asking {
     selected: usize,
 }
 
+impl Asking {
+    fn title(&self) -> String {
+        // The local host action title includes the literal arguments and paths.
+        // A generic tool summary can shorten them or select a different label.
+        if super::broker::is_host_approval_id(self.id) {
+            sanitize(&self.request.tool_call.title)
+        } else {
+            sanitize(&self.request.summary())
+        }
+    }
+}
+
 /// Everything shown, independent of the terminal.
 pub struct View {
     width: usize,
@@ -211,10 +223,14 @@ pub struct View {
     quit_armed: bool,
 }
 
+const MAX_INPUT: usize = 256 * 1024;
+const HISTORY_LIMIT: usize = 64;
+
 #[derive(Default)]
 struct Composer {
     text: Vec<char>,
     cursor: usize,
+    overflow: bool,
 }
 
 impl Composer {
@@ -223,7 +239,8 @@ impl Composer {
     }
 
     fn set(&mut self, text: &str) {
-        self.text = text.chars().collect();
+        self.overflow = text.len() > MAX_INPUT;
+        self.text = text.chars().take(MAX_INPUT).collect();
         self.cursor = self.text.len();
     }
 
@@ -232,6 +249,10 @@ impl Composer {
             let ch = if ch == '\r' { '\n' } else { ch };
             if ch != '\n' && ch != '\t' && ch.is_control() {
                 continue;
+            }
+            if self.text.len() == MAX_INPUT {
+                self.overflow = true;
+                return;
             }
             self.text.insert(self.cursor, ch);
             self.cursor += 1;
@@ -830,7 +851,7 @@ impl View {
         }
         if let Some(asking) = self.asking.front() {
             lines.push(String::new());
-            let title = format!("Permission · {}", sanitize(&asking.request.summary()));
+            let title = format!("Permission · {}", asking.title());
             lines.extend(
                 wrap_plain(&title, width)
                     .iter()
@@ -975,6 +996,11 @@ impl View {
     }
 
     fn submit(&mut self) -> Action {
+        if self.composer.overflow {
+            self.composer = Composer::default();
+            self.commit("Input too long. Prompt discarded.".into());
+            return Action::None;
+        }
         let text = self.composer.string();
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1103,7 +1129,10 @@ impl View {
     }
 
     fn remember(&mut self, text: &str) {
-        if self.history.last().map(String::as_str) != Some(text) {
+        if text.len() <= MAX_INPUT && self.history.last().map(String::as_str) != Some(text) {
+            if self.history.len() == HISTORY_LIMIT {
+                self.history.remove(0);
+            }
             self.history.push(text.to_owned());
         }
         self.history_at = None;
@@ -1121,7 +1150,7 @@ impl View {
         if let Some(asking) = self.asking.front()
             && previous != Some(asking.id)
         {
-            let mut prompt = format!("Permission · {}\n", sanitize(&asking.request.summary()));
+            let mut prompt = format!("Permission · {}\n", asking.title());
             for (index, option) in asking.request.options.iter().enumerate() {
                 prompt.push_str(&format!("  {}. {}\n", index + 1, sanitize(&option.name)));
             }
@@ -1272,6 +1301,7 @@ impl View {
             Key::CtrlT => {
                 self.show_thoughts = !self.show_thoughts;
             }
+            Key::TooLong => self.composer.overflow = true,
             Key::Unknown => {}
         }
         Action::None
@@ -1337,6 +1367,7 @@ pub enum Key {
     CtrlT,
     CtrlU,
     CtrlW,
+    TooLong,
     Unknown,
 }
 
@@ -1358,6 +1389,12 @@ impl KeyParser {
             if let Some(paste) = &mut self.paste {
                 match find(&self.pending, PASTE_END) {
                     Some(at) => {
+                        if paste.len().saturating_add(at) > MAX_INPUT {
+                            self.pending.drain(..at + PASTE_END.len());
+                            self.paste = None;
+                            keys.push(Key::TooLong);
+                            continue;
+                        }
                         paste.extend_from_slice(&self.pending[..at]);
                         self.pending.drain(..at + PASTE_END.len());
                         let text = String::from_utf8_lossy(paste)
@@ -1371,7 +1408,8 @@ impl KeyParser {
                         // Keep a possible partial end marker for the next read.
                         let keep = self.pending.len().min(PASTE_END.len() - 1);
                         let take = self.pending.len() - keep;
-                        paste.extend(self.pending.drain(..take));
+                        let remaining = (MAX_INPUT + 1).saturating_sub(paste.len());
+                        paste.extend(self.pending.drain(..take).take(remaining));
                         return keys;
                     }
                 }
@@ -1389,7 +1427,13 @@ impl KeyParser {
                     self.pending.drain(..used);
                     keys.push(key);
                 }
-                None => return keys,
+                None => {
+                    if self.pending.len() > MAX_INPUT {
+                        self.pending.clear();
+                        keys.push(Key::TooLong);
+                    }
+                    return keys;
+                }
             }
         }
     }
@@ -1466,6 +1510,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[derive(Default)]
 struct Drawn {
     cursor_row: usize,
+    displayed: Option<u64>,
 }
 
 /// Draw one frame: committed lines into the scrollback, then the live region.
@@ -1477,6 +1522,20 @@ fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
         out.push_str(&format!("\x1b[{}A", drawn.cursor_row));
     }
     out.push_str("\r\x1b[J");
+    let front = view.asking.front().map(|a| a.id);
+    if front != drawn.displayed {
+        drawn.displayed = front;
+        if let Some(asking) = view.asking.front()
+            && super::broker::is_host_approval_id(asking.id)
+        {
+            let title = format!("Permission · {}", asking.title());
+            // A short terminal drops the top of the live region. Preserve the
+            // entire host action in scrollback once when it reaches the front.
+            if wrap_plain(&title, view.width).len() + asking.request.options.len() + 8 >= rows {
+                view.commit_wrapped("", BOLD, &title);
+            }
+        }
+    }
     for line in view.take_committed() {
         out.push_str(&line);
         out.push_str("\r\n");
@@ -1649,6 +1708,29 @@ pub async fn run(
     result
 }
 
+/// Discard an oversized line through its delimiter. Its suffix must never
+/// become a separate prompt or permission answer.
+fn plain_line(reader: &mut impl std::io::BufRead) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead, Read};
+    loop {
+        let mut bytes = Vec::new();
+        let n = reader
+            .by_ref()
+            .take((MAX_INPUT + 1) as u64)
+            .read_until(b'\n', &mut bytes)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if n > MAX_INPUT && bytes.last() != Some(&b'\n') {
+            reader.skip_until(b'\n')?;
+            continue;
+        }
+        if let Ok(line) = String::from_utf8(bytes) {
+            return Ok(Some(line));
+        }
+    }
+}
+
 /// Without a terminal: replies as plain text on stdout, each stdin line a
 /// prompt, and a permission request answered with its option's number.
 pub async fn run_plain(
@@ -1660,8 +1742,8 @@ pub async fn run_plain(
     let (lines_send, mut lines) = mpsc::channel(16);
     let (displayed, at_input) = tokio::sync::watch::channel(None::<u64>);
     std::thread::spawn(move || {
-        use std::io::BufRead as _;
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let mut stdin = std::io::stdin().lock();
+        while let Ok(Some(line)) = plain_line(&mut stdin) {
             if {
                 let id = *at_input.borrow();
                 lines_send.blocking_send((line, id))
@@ -1728,6 +1810,27 @@ pub async fn run_plain(
 mod tests {
     use super::*;
     use agentamer::acp::{LoadFailure, Mode, PermissionOption, SessionInfo};
+
+    #[test]
+    fn oversized_input_cannot_submit_a_prefix_or_an_answer() {
+        let mut bytes = vec![b'x'; MAX_INPUT + 1];
+        bytes.extend_from_slice(b"1\nnext\n");
+        let mut lines = bytes.as_slice();
+        assert_eq!(plain_line(&mut lines).unwrap().unwrap().trim(), "next");
+        let mut parser = KeyParser::default();
+        parser.feed(PASTE_START);
+        parser.feed(&bytes);
+        assert_eq!(parser.feed(PASTE_END), vec![Key::TooLong]);
+        let mut view = view();
+        view.on_key(Key::Char('x'));
+        view.on_key(Key::TooLong);
+        assert_eq!(view.on_key(Key::Enter), Action::None);
+        for i in 0..=HISTORY_LIMIT {
+            view.remember(&i.to_string());
+        }
+        assert_eq!(view.history.len(), HISTORY_LIMIT);
+        assert_eq!(view.history[0], "1");
+    }
 
     #[tokio::test]
     async fn blocked_writer_does_not_hold_frontend_shutdown() {
@@ -1885,6 +1988,15 @@ mod tests {
                 },
             ],
         };
+        let mut short = View::new(32, false, "ask".into());
+        let mut long = request.clone();
+        long.tool_call.title = format!("Run {} last-argument", "a".repeat(512));
+        short.on_event(AcpEvent::PermissionRequested {
+            id: super::super::broker::HOST_APPROVAL_ID_BASE,
+            request: long,
+        });
+        let output = frame(&mut short, &mut Drawn::default(), 6).replace("\r\n", "");
+        assert!(output.contains("Run aaa") && output.contains("last-argument"));
         view.on_event(AcpEvent::PermissionRequested {
             id: 4,
             request: request.clone(),

@@ -712,7 +712,8 @@ impl ContextObservationState {
                 };
                 if requests_after > requests_before {
                     if requests_after.saturating_add(self.total_boundaries_observed) > 256
-                        || (self.runtime == Runtime::Claude && requests_after > 128)
+                        || (matches!(self.runtime, Runtime::Claude | Runtime::Agy)
+                            && requests_after > 128)
                     {
                         self.dedup_limited = true;
                     }

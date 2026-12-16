@@ -51,21 +51,14 @@ pub(crate) fn initialize(conn: &mut Connection) -> Result<()> {
     {
         tx.execute_batch("DROP TABLE context_keys")?;
     }
-    if tx.table_exists(None, "context_observations")?
-        && !["session_id", "committed", "staging", "fingerprints", "acp"]
-            .iter()
-            .all(|field| {
-                tx.column_exists(None, "context_observations", field)
-                    .unwrap_or(false)
-            })
-    {
-        let draft = {
+    let required = ["session_id", "committed", "staging", "fingerprints", "acp"];
+    if tx.table_exists(None, "context_observations")? {
+        let (complete, draft) = {
             let stmt = tx.prepare("SELECT * FROM context_observations LIMIT 0")?;
             let fields = stmt.column_names();
-            (fields.contains(&"session_id")
-                && fields.iter().all(|name| {
-                    ["session_id", "committed", "staging", "fingerprints", "acp"].contains(name)
-                }))
+            let complete = required.iter().all(|field| fields.contains(field));
+            let draft = (fields.contains(&"session_id")
+                && fields.iter().all(|name| required.contains(name)))
                 || fields
                     == [
                         "session_id",
@@ -84,8 +77,14 @@ pub(crate) fn initialize(conn: &mut Connection) -> Result<()> {
                         "updated_at",
                         "last_discontinuity_at",
                         "discontinuities",
-                    ]
+                    ];
+            (complete, draft)
         };
+        if complete {
+            tx.execute_batch(SCHEMA)?;
+            tx.commit()?;
+            return Ok(());
+        }
         if draft {
             tx.execute_batch("DROP TABLE context_observations")?;
         } else {
