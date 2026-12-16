@@ -196,6 +196,36 @@ impl ServerHub {
             .transpose()
     }
 
+    async fn person_may_delegate_intelligent_kinds(
+        &self,
+        roster: &senate_core::Roster,
+        person: &Name,
+        committee: Option<&CommitteeId>,
+        kinds: &BTreeSet<IntelligentTaskKind>,
+    ) -> Result<bool, HubError> {
+        let answers_for_speaker = roster.office().is_some_and(|o| {
+            o.speaker.senate().is_none() && roster.may_act_as(person, o.speaker.name()).is_ok()
+        });
+        if answers_for_speaker {
+            return Ok(true);
+        }
+        // Only the Speaker's office may delegate semantic triage or Speaker offline cover,
+        // or issue an unscoped (all-committee) intelligent task grant.
+        if kinds.iter().any(|k| {
+            matches!(
+                k,
+                IntelligentTaskKind::SemanticTriage | IntelligentTaskKind::OfflineCover
+            )
+        }) {
+            return Ok(false);
+        }
+        let Some(c) = committee else {
+            return Ok(false);
+        };
+        let chair = self.chair(c).await?.chair;
+        Ok(chair.is_some_and(|ch| roster.may_act_as(person, &ch).is_ok()))
+    }
+
     pub(crate) async fn set_intelligent_grant_by_person(
         &self,
         person: &Name,
@@ -217,18 +247,44 @@ impl ServerHub {
                 "{person} does not own external agent worker {worker}"
             )));
         }
-        if let Some(ref g) = grant
-            && let Some(ref committees) = g.committees
-        {
-            for committee in committees {
-                if !self.can_access_committee(person, committee, None).await? {
-                    return Err(SecretaryWorkError::Forbidden(format!(
-                        "{person} cannot grant access to committee {committee}"
-                    )));
+        let stored = grant.filter(|g| !g.kinds.is_empty());
+        if let Some(ref g) = stored {
+            match g.committees.as_ref() {
+                Some(committees) if !committees.is_empty() => {
+                    for committee in committees {
+                        if !self.can_access_committee(person, committee, None).await? {
+                            return Err(SecretaryWorkError::Forbidden(format!(
+                                "{person} cannot grant access to committee {committee}"
+                            )));
+                        }
+                        if !self
+                            .person_may_delegate_intelligent_kinds(
+                                &roster,
+                                person,
+                                Some(committee),
+                                &g.kinds,
+                            )
+                            .await?
+                        {
+                            return Err(SecretaryWorkError::Forbidden(format!(
+                                "{person} lacks Speaker or Chair authority to delegate {:?} on {committee}",
+                                g.kinds
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    if !self
+                        .person_may_delegate_intelligent_kinds(&roster, person, None, &g.kinds)
+                        .await?
+                    {
+                        return Err(SecretaryWorkError::Forbidden(format!(
+                            "{person} lacks Speaker authority to issue an unscoped intelligent task grant"
+                        )));
+                    }
                 }
             }
         }
-        let stored = grant.filter(|g| !g.kinds.is_empty());
         let value = stored
             .as_ref()
             .map(serde_json::to_value)
@@ -274,13 +330,10 @@ impl ServerHub {
         }
         let roster = self.roster_now();
         if as_person {
-            let is_human_speaker = roster
-                .office()
-                .is_some_and(|o| o.speaker.senate().is_none() && o.speaker.name() == actor);
-            return Ok(is_human_speaker);
+            return Ok(roster.may_act_for_office(person, actor));
         }
         if let Some(grant) = self.load_intelligent_grant(actor).await? {
-            return Ok(match kind {
+            let grant_matches = match kind {
                 Some(k) => grant.allows(k, committee),
                 None => {
                     !grant.kinds.is_empty()
@@ -289,20 +342,36 @@ impl ServerHub {
                             .as_ref()
                             .is_none_or(|allowed| allowed.contains(committee))
                 }
-            });
+            };
+            if !grant_matches {
+                return Ok(false);
+            }
+            let check_kinds: BTreeSet<IntelligentTaskKind> = match kind {
+                Some(k) => BTreeSet::from([k]),
+                None => grant.kinds.clone(),
+            };
+            return Ok(self
+                .person_may_delegate_intelligent_kinds(
+                    &roster,
+                    person,
+                    Some(committee),
+                    &check_kinds,
+                )
+                .await?);
         }
-        let on_desk = roster.office().is_some_and(|o| o.desk.contains(actor));
+        if roster.may_act_for_office(person, actor) {
+            return Ok(true);
+        }
         let principal_senator = senate_core::SenatorName::new(person.clone())
             .map_err(|e| HubError::Rejected(e.to_string()))?;
-        let roster_secretary = roster
-            .secretaries()
-            .get(&principal_senator)
-            .is_some_and(|list| list.contains(actor));
-        let team_member = registry::team_members(self.store.as_ref(), &principal_senator)
+        if !roster.may_act_for_office(person, &principal_senator) {
+            return Ok(false);
+        }
+        let speaker_team_member = registry::team_members(self.store.as_ref(), &principal_senator)
             .await
             .map_err(log_error)?
             .contains(actor);
-        Ok(on_desk || roster_secretary || team_member)
+        Ok(speaker_team_member)
     }
 
     /// Enqueue or deduplicate an intelligent task requested by Senate.

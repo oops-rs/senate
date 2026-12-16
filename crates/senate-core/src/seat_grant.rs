@@ -347,6 +347,20 @@ impl SeatGrantFold {
         if event.meta.contains_key(meta::SEAT_GRANT)
             && let Some(grant) = SeatGrant::grant_of(event, &self.people)
         {
+            let pre_revoked = self
+                .other_revocations
+                .iter()
+                .find(|rev| {
+                    rev.grant_id == event.id
+                        && rev.committee == grant.committee
+                        && (rev.revoked_by == grant.granted_by || rev.revoked_by == grant.grantee)
+                })
+                .map(|rev| SeatGrantRevokedInfo {
+                    by: rev.revoked_by.clone(),
+                    seq: rev.seq,
+                    ts: rev.ts,
+                    reason: rev.reason.clone(),
+                });
             self.grants
                 .entry(event.id.clone())
                 .or_insert_with(|| SeatGrantRecord {
@@ -354,23 +368,30 @@ impl SeatGrantFold {
                     seq: event.seq,
                     issued_at: event.ts,
                     grant,
-                    revoked: None,
+                    revoked: pre_revoked,
                 });
         }
         if event.meta.contains_key(meta::SEAT_GRANT_REVOKE)
             && let Some(rev) = SeatGrantRevocation::verified(event, &self.people)
-            && let Some(record) = self.grants.get_mut(&rev.grant_id)
-            && record.grant.committee == rev.committee
-            && record.revoked.is_none()
         {
-            if rev.revoked_by == record.grant.granted_by || rev.revoked_by == record.grant.grantee {
-                record.revoked = Some(SeatGrantRevokedInfo {
-                    by: rev.revoked_by,
-                    seq: rev.seq,
-                    ts: rev.ts,
-                    reason: rev.reason,
-                });
+            if let Some(record) = self.grants.get_mut(&rev.grant_id) {
+                if record.grant.committee == rev.committee && record.revoked.is_none() {
+                    if rev.revoked_by == record.grant.granted_by
+                        || rev.revoked_by == record.grant.grantee
+                    {
+                        record.revoked = Some(SeatGrantRevokedInfo {
+                            by: rev.revoked_by,
+                            seq: rev.seq,
+                            ts: rev.ts,
+                            reason: rev.reason,
+                        });
+                    } else {
+                        self.other_revocations.push(rev);
+                    }
+                }
             } else {
+                // Retain out-of-order revocation tombstone so a delayed/retried
+                // grant write with the revoked EventId lands already revoked.
                 self.other_revocations.push(rev);
             }
         }

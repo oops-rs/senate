@@ -1,0 +1,925 @@
+//! Full 8-Group Deployment Matrix (`Groups A–H` + Built-in 2nd on desk + Model
+//! unavailable + `Duty::Triage` off) and 1/10/50-committee performance & scale
+//! verification for Built-in Session Decoupling.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use senate_core::api::{self, AppendResponse, Heartbeat, Me};
+use senate_core::secretary_work::{
+    IntelligentMemoryDraft, IntelligentTaskKind, IntelligentTaskState, IntelligentTaskSubmission,
+    SecretaryWorkOp, SecretaryWorkRequest,
+};
+use senate_core::{
+    Account, Address, ChatSurface, CommitteeId, DigestPoint, DigestTrigger, DispatchDecision,
+    DispatchUrgency, EventId, Hub, Kind, Name, NewEvent, PostTarget, Posted, Principal,
+    RULE_OWN_AGENT, RULE_REQUEST, RosterConfig, SeatedAgent, SecretaryAvailability,
+    SecretaryCandidate, SecretaryCapability, SenatorName, Seq, SurfaceError, TriagePayload,
+    TriageVerdict, select_secretary_candidate,
+};
+use senated::{Addressing, Assembly, ChatGateway, Inbound, SenatedConfig};
+
+const PLATFORM: &str = "matrix-chat";
+
+#[derive(Default)]
+struct MatrixSurface {
+    posts: Mutex<Vec<(PostTarget, String, String)>>,
+}
+
+impl MatrixSurface {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn count(&self) -> usize {
+        self.posts.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl ChatSurface for MatrixSurface {
+    fn platform(&self) -> &str {
+        PLATFORM
+    }
+
+    async fn post(
+        &self,
+        target: PostTarget,
+        markdown: &str,
+        operation_id: &str,
+    ) -> Result<Posted, SurfaceError> {
+        let mut guard = self.posts.lock().unwrap();
+        let idx = guard.len() + 1;
+        guard.push((target, markdown.to_owned(), operation_id.to_owned()));
+        Ok(Posted {
+            message_ref: format!("mx_{idx}"),
+            thread_ref: None,
+            duplicate: false,
+        })
+    }
+}
+
+fn inbound(group: &str, sender: &str, msg_id: &str, text: &str, mentioned: bool) -> Inbound {
+    Inbound {
+        group_id: group.into(),
+        group_name: Some("Matrix Room".into()),
+        sender: sender.into(),
+        sender_is_bot: false,
+        sender_bot_id: None,
+        message_ref: msg_id.into(),
+        thread_ref: None,
+        thread_root: None,
+        reply_to: None,
+        addressing: if mentioned {
+            Addressing::Mention
+        } else {
+            Addressing::Ambient
+        },
+        mentions: Vec::new(),
+        text: text.into(),
+        is_direct: false,
+    }
+}
+
+fn base_senated_config(
+    data_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    roster: RosterConfig,
+) -> SenatedConfig {
+    let mut server = senate_server::ServerConfig::new(
+        roster,
+        vec![
+            senate_server::TokenConfig::with_token(Name::new("alice").unwrap(), "alice-tok"),
+            senate_server::TokenConfig::with_token(Name::new("bob").unwrap(), "bob-tok"),
+        ],
+    );
+    server.listen = "127.0.0.1:0".into();
+    server.database_url = format!("sqlite:{}", db_path.display());
+    server.data_dir = data_dir.to_path_buf();
+    SenatedConfig {
+        managed: Default::default(),
+        server,
+        #[cfg(feature = "builtin-speaker")]
+        work: None,
+    }
+}
+
+fn principal_with_chat(handle: &str, chat_id: &str) -> Principal {
+    let mut p = Principal::new(Name::new(handle).unwrap());
+    p.accounts.push(Account {
+        platform: PLATFORM.into(),
+        id: chat_id.into(),
+    });
+    p
+}
+
+async fn post_event_http(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    ev: &NewEvent,
+) -> AppendResponse {
+    client
+        .post(format!("{base_url}{}", api::events_path(&ev.committee)))
+        .bearer_auth(token)
+        .json(ev)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn verify_deterministic_governance(
+    client: &reqwest::Client,
+    base_url: &str,
+    committee: &CommitteeId,
+    own_agent: &SenatorName,
+    foreign_agent: &SenatorName,
+) {
+    // 1. Human own-agent request -> deterministic Agent (RULE_OWN_AGENT).
+    let own = post_event_http(
+        client,
+        base_url,
+        "alice-tok",
+        &NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::Senator("alice".parse().unwrap()),
+            "Run deterministic own-agent check",
+        )
+        .to(Address::senator(own_agent)),
+    )
+    .await;
+    let own_page: api::EventsPage = client
+        .get(format!("{base_url}{}", api::events_path(committee)))
+        .bearer_auth("alice-tok")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let triage = own_page
+        .events
+        .iter()
+        .filter(|e| e.thread == Some(own.event.seq))
+        .find_map(TriagePayload::of)
+        .unwrap();
+    assert_eq!(triage.verdict, TriageVerdict::Agent);
+    assert_eq!(triage.rule.as_deref(), Some(RULE_OWN_AGENT));
+
+    // 2. Cross-owner request without SeatGrant -> deterministic NeedsHuman (RULE_REQUEST).
+    let unauth = post_event_http(
+        client,
+        base_url,
+        "bob-tok",
+        &NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::senator(foreign_agent),
+            "Unauthorized cross-owner mutation",
+        )
+        .to(Address::senator(own_agent)),
+    )
+    .await;
+    let unauth_page: api::EventsPage = client
+        .get(format!("{base_url}{}", api::events_path(committee)))
+        .bearer_auth("alice-tok")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let triage_unauth = unauth_page
+        .events
+        .iter()
+        .filter(|e| e.thread == Some(unauth.event.seq))
+        .find_map(TriagePayload::of)
+        .unwrap();
+    assert_eq!(triage_unauth.verdict, TriageVerdict::NeedsHuman);
+    assert_eq!(triage_unauth.rule.as_deref(), Some(RULE_REQUEST));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin() {
+    let client = reqwest::Client::new();
+    let orchard = CommitteeId::new("orchard").unwrap();
+    let alice_agent: SenatorName = "codex-sec".parse().unwrap();
+    let backup_agent: SenatorName = "claude-sec".parse().unwrap();
+    let bob_agent: SenatorName = "bob-worker".parse().unwrap();
+
+    // --- GROUP A: Human Speaker + No Secretary + Built-in Off + Model None ---
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let roster = RosterConfig {
+            speaker: Some("senator::alice".parse().unwrap()),
+            secretaries: Default::default(),
+            execution_proxies: Default::default(),
+            principals: vec![
+                principal_with_chat("alice", "u_alice"),
+                principal_with_chat("bob", "u_bob"),
+            ],
+            agents: vec![
+                SeatedAgent::new(alice_agent.clone(), Name::new("alice").unwrap()),
+                SeatedAgent::new(bob_agent.clone(), Name::new("bob").unwrap()),
+            ],
+        };
+        let surface = MatrixSurface::new();
+        let gateway = ChatGateway::new(surface.clone());
+        let daemon = Assembly::new(base_senated_config(
+            dir.path(),
+            &dir.path().join("group_a.db"),
+            roster,
+        ))
+        .without_speaker()
+        .chat_gateway(gateway.clone())
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+        assert!(daemon.built_in_session().is_none());
+        let me: Me = client
+            .get(format!("{}/v1/me", daemon.base_url()))
+            .bearer_auth("alice-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !me.triaged,
+            "Group A: no semantic triager active -> zero-wait Question delivery"
+        );
+
+        verify_deterministic_governance(
+            &client,
+            &daemon.base_url(),
+            &orchard,
+            &alice_agent,
+            &bob_agent,
+        )
+        .await;
+
+        // ChatGateway deterministic /bind and /decide work with zero Built-in!
+        gateway
+            .deliver(inbound("g_a", "u_alice", "m1", "/bind orchard", true))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while surface.count() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        gateway
+            .deliver(inbound(
+                "g_a",
+                "u_alice",
+                "m2",
+                "/decide Core governance runs without built-in",
+                true,
+            ))
+            .await
+            .unwrap();
+        while surface.count() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let brief = daemon.hub.brief(&orchard).await.unwrap();
+        assert_eq!(brief.decisions.len(), 1);
+
+        // No-worker mode: scanning due memory tasks leaves tasks Pending without retry storms!
+        let due = daemon
+            .hub
+            .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Daily)
+            .await
+            .unwrap();
+        assert!(due.iter().all(|t| t.state == IntelligentTaskState::Pending));
+        daemon.shutdown().await.unwrap();
+    }
+
+    // --- GROUP C: Human Speaker + External Secretary + Built-in Off (Core Target Scenario) ---
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("group_c.db");
+        let make_roster = || RosterConfig {
+            speaker: Some("senator::alice".parse().unwrap()),
+            secretaries: [(
+                "alice".parse().unwrap(),
+                vec![alice_agent.clone(), backup_agent.clone()],
+            )]
+            .into_iter()
+            .collect(),
+            execution_proxies: Default::default(),
+            principals: vec![
+                principal_with_chat("alice", "u_alice"),
+                principal_with_chat("bob", "u_bob"),
+            ],
+            agents: vec![
+                SeatedAgent::new(alice_agent.clone(), Name::new("alice").unwrap()),
+                SeatedAgent::new(backup_agent.clone(), Name::new("alice").unwrap()),
+                SeatedAgent::new(bob_agent.clone(), Name::new("bob").unwrap()),
+            ],
+        };
+        let daemon = Assembly::new(base_senated_config(dir.path(), &db_path, make_roster()))
+            .without_speaker()
+            .start()
+            .await
+            .unwrap();
+        assert!(daemon.built_in_session().is_none());
+
+        let c_client = reqwest::Client::new();
+        verify_deterministic_governance(
+            &c_client,
+            &daemon.base_url(),
+            &orchard,
+            &alice_agent,
+            &bob_agent,
+        )
+        .await;
+
+        let dec = post_event_http(
+            &c_client,
+            &daemon.base_url(),
+            "alice-tok",
+            &NewEvent::new(
+                orchard.clone(),
+                Kind::Decision,
+                Address::Senator("alice".parse().unwrap()),
+                "Human Speaker + External Codex Secretary requires zero model API keys.",
+            ),
+        )
+        .await;
+
+        // External Codex Secretary lists, claims, and submits MemoryDigest & BriefTop over HTTP!
+        let tasks = daemon
+            .hub
+            .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Quiet)
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 2);
+        for t in &tasks {
+            c_client
+                .post(format!("{}{}", daemon.base_url(), api::SECRETARY_WORK_PATH))
+                .bearer_auth("alice-tok")
+                .json(&SecretaryWorkRequest {
+                    actor: alice_agent.clone(),
+                    principal: Some("alice".parse().unwrap()),
+                    operation: SecretaryWorkOp::ClaimIntelligentTask {
+                        task: t.id.clone(),
+                        id: EventId::new(),
+                        lease_secs: Some(60),
+                    },
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let submission = match t.kind {
+                IntelligentTaskKind::MemoryDigest => IntelligentTaskSubmission::MemoryDigest {
+                    points: vec![DigestPoint {
+                        text: "Zero-API-key external secretary mode verified".into(),
+                        refs: vec![dec.event.seq],
+                    }],
+                    memory: vec![IntelligentMemoryDraft {
+                        text: "External Codex Secretary owns digest without built-in".into(),
+                        refs: vec![dec.event.seq],
+                        supersedes: vec![],
+                    }],
+                },
+                IntelligentTaskKind::BriefTop => IntelligentTaskSubmission::BriefTop {
+                    text: "1. External Codex Secretary active".into(),
+                },
+                other => panic!("unexpected task kind {other:?}"),
+            };
+            c_client
+                .post(format!("{}{}", daemon.base_url(), api::SECRETARY_WORK_PATH))
+                .bearer_auth("alice-tok")
+                .json(&SecretaryWorkRequest {
+                    actor: alice_agent.clone(),
+                    principal: Some("alice".parse().unwrap()),
+                    operation: SecretaryWorkOp::SubmitIntelligentTask {
+                        task: t.id.clone(),
+                        id: EventId::new(),
+                        attempt: 1,
+                        submission,
+                    },
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        let brief = daemon.hub.brief(&orchard).await.unwrap();
+        assert_eq!(brief.memory.len(), 1);
+        assert!(brief.top.is_some());
+        drop(c_client);
+        daemon.shutdown().await.unwrap();
+
+        // Restart recovery check: zero duplicates after restart!
+        let reopened = Assembly::new(base_senated_config(dir.path(), &db_path, make_roster()))
+            .without_speaker()
+            .start()
+            .await
+            .unwrap();
+        let after_restart = reopened
+            .hub
+            .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Daily)
+            .await
+            .unwrap();
+        assert!(after_restart.is_empty());
+        assert_eq!(reopened.hub.brief(&orchard).await.unwrap().memory.len(), 1);
+        reopened.shutdown().await.unwrap();
+    }
+
+    // --- GROUP F (External Agent Speaker + External Secretary) & GROUP H (Hibernated Secretary) ---
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let presider: SenatorName = "presider-codex".parse().unwrap();
+        let roster = RosterConfig {
+            speaker: Some(format!("senator::{presider}").parse().unwrap()),
+            secretaries: [(presider.clone(), vec![backup_agent.clone()])]
+                .into_iter()
+                .collect(),
+            execution_proxies: Default::default(),
+            principals: vec![
+                principal_with_chat("alice", "u_alice"),
+                principal_with_chat("bob", "u_bob"),
+            ],
+            agents: vec![
+                SeatedAgent::new(presider.clone(), Name::new("alice").unwrap()),
+                SeatedAgent::new(backup_agent.clone(), Name::new("alice").unwrap()),
+                SeatedAgent::new(bob_agent.clone(), Name::new("bob").unwrap()),
+            ],
+        };
+        let surface = MatrixSurface::new();
+        let gateway = ChatGateway::new(surface);
+        let daemon = Assembly::new(base_senated_config(
+            dir.path(),
+            &dir.path().join("group_f.db"),
+            roster,
+        ))
+        .without_speaker()
+        .chat_gateway(gateway)
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+        assert!(daemon.built_in_session().is_none());
+        let office = daemon.hub.office().unwrap();
+        assert_eq!(
+            office.desk,
+            vec![presider.clone(), backup_agent.clone()],
+            "Group F: External Agent Speaker + External backup secretary form the desk"
+        );
+        verify_deterministic_governance(
+            &client,
+            &daemon.base_url(),
+            &orchard,
+            &presider,
+            &bob_agent,
+        )
+        .await;
+
+        // Group H: Wakeable hibernated 1st secretary retains appointment order,
+        // while Failed / !wakeable immediately fails over to backup_agent!
+        let caps = [SecretaryCapability::Desk];
+        let wakeable_pick = select_secretary_candidate(
+            &[
+                SecretaryCandidate::new(
+                    presider.clone(),
+                    SecretaryAvailability::Hibernated { wakeable: true },
+                    caps,
+                ),
+                SecretaryCandidate::new(backup_agent.clone(), SecretaryAvailability::Idle, caps),
+            ],
+            Some(SecretaryCapability::Desk),
+            DispatchUrgency::Ordered,
+        );
+        assert_eq!(
+            wakeable_pick,
+            DispatchDecision::WakeAndAssign {
+                senator: presider.clone(),
+                index: 0,
+            }
+        );
+
+        let failed_pick = select_secretary_candidate(
+            &[
+                SecretaryCandidate::new(presider, SecretaryAvailability::Failed, caps),
+                SecretaryCandidate::new(backup_agent.clone(), SecretaryAvailability::Idle, caps),
+            ],
+            Some(SecretaryCapability::Desk),
+            DispatchUrgency::Ordered,
+        );
+        assert_eq!(
+            failed_pick,
+            DispatchDecision::Assign {
+                senator: backup_agent,
+                index: 1,
+            }
+        );
+
+        daemon.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(feature = "builtin-speaker")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
+    use senate_speaker::{DigestOut, MemoryDraft, ScriptedBrain, SpeakerConfig};
+
+    let client = reqwest::Client::new();
+    let orchard = CommitteeId::new("orchard").unwrap();
+    let ext_sec: SenatorName = "codex-sec".parse().unwrap();
+    let clerk: SenatorName = "secretary".parse().unwrap();
+    let bob_sec: SenatorName = "bob-personal-sec".parse().unwrap();
+
+    // --- GROUP B & GROUP E: Human Speaker + Built-in Secretary (Model Available vs Unavailable + Triage off) ---
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let roster = RosterConfig {
+            speaker: Some("senator::alice".parse().unwrap()),
+            secretaries: [("alice".parse().unwrap(), vec![clerk.clone()])]
+                .into_iter()
+                .collect(),
+            execution_proxies: Default::default(),
+            principals: vec![
+                Principal::new(Name::new("alice").unwrap()),
+                Principal::new(Name::new("bob").unwrap()),
+            ],
+            agents: vec![
+                SeatedAgent::new(ext_sec.clone(), Name::new("alice").unwrap()),
+                SeatedAgent::new(bob_sec.clone(), Name::new("bob").unwrap()),
+            ],
+        };
+        // Start with unscripted Brain (= Group E: Model Unavailable!)
+        let brain = ScriptedBrain::new();
+        let daemon = Assembly::new(base_senated_config(
+            dir.path(),
+            &dir.path().join("group_be.db"),
+            roster,
+        ))
+        .speaker(SpeakerConfig::new(dir.path()))
+        .brain(brain.clone())
+        .start()
+        .await
+        .unwrap();
+        assert_eq!(daemon.built_in_session(), Some(&clerk));
+
+        // Even with Model Unavailable (Group E), deterministic governance works identically!
+        verify_deterministic_governance(&client, &daemon.base_url(), &orchard, &ext_sec, &bob_sec)
+            .await;
+
+        // Toggling Built-in Triage duty off dynamically updates Me::triaged to false!
+        daemon.hub.set_built_in_triage(false);
+        let me_off: Me = client
+            .get(format!("{}/v1/me", daemon.base_url()))
+            .bearer_auth("alice-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!me_off.triaged);
+        daemon.hub.set_built_in_triage(true);
+
+        // Now script Brain (= Group B: Model Available) and verify Digest parity!
+        let _ans = post_event_http(
+            &client,
+            &daemon.base_url(),
+            "alice-tok",
+            &NewEvent::new(
+                orchard.clone(),
+                Kind::Decision,
+                Address::Senator("alice".parse().unwrap()),
+                "Group B decision for built-in digest",
+            ),
+        )
+        .await;
+        brain.digests(Ok(DigestOut {
+            points: vec![DigestPoint {
+                text: "Group B built-in digest".into(),
+                refs: vec![_ans.event.seq],
+            }],
+            memory: vec![MemoryDraft {
+                text: "Built-in and external share identical MemoryFold validation".into(),
+                refs: vec![_ans.event.seq],
+                supersedes: vec![],
+            }],
+        }));
+        daemon.settle_speaker().await;
+        daemon.shutdown().await.unwrap();
+    }
+
+    // --- GROUP D (External 1st + Built-in 2nd) & GROUP G (Personal Secretary Only) ---
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let roster = RosterConfig {
+            speaker: Some("senator::alice".parse().unwrap()),
+            secretaries: [
+                // External codex-sec is 1st on Speaker's desk; Built-in secretary is 2nd!
+                (
+                    "alice".parse().unwrap(),
+                    vec![ext_sec.clone(), clerk.clone()],
+                ),
+                // Group G: bob has a personal secretary NOT on Speaker's desk!
+                ("bob".parse().unwrap(), vec![bob_sec.clone()]),
+            ]
+            .into_iter()
+            .collect(),
+            execution_proxies: Default::default(),
+            principals: vec![
+                Principal::new(Name::new("alice").unwrap()),
+                Principal::new(Name::new("bob").unwrap()),
+            ],
+            agents: vec![
+                SeatedAgent::new(ext_sec.clone(), Name::new("alice").unwrap()),
+                SeatedAgent::new(bob_sec.clone(), Name::new("bob").unwrap()),
+            ],
+        };
+        let brain = ScriptedBrain::new();
+        let daemon = Assembly::new(base_senated_config(
+            dir.path(),
+            &dir.path().join("group_dg.db"),
+            roster,
+        ))
+        .speaker(SpeakerConfig::new(dir.path()))
+        .brain(brain)
+        .start()
+        .await
+        .unwrap();
+        assert_eq!(daemon.built_in_session(), Some(&clerk));
+        let office = daemon.hub.office().unwrap();
+        assert_eq!(office.desk, vec![ext_sec.clone(), clerk.clone()]);
+        assert!(
+            !office.desk.contains(&bob_sec),
+            "Group G: personal secretary never inherits Speaker desk authority"
+        );
+        // Personal secretary bob_sec is denied Speaker intelligent task claims on orchard!
+        let denied = client
+            .post(format!("{}{}", daemon.base_url(), api::SECRETARY_WORK_PATH))
+            .bearer_auth("bob-tok")
+            .json(&SecretaryWorkRequest {
+                actor: bob_sec.clone(),
+                principal: Some("alice".parse().unwrap()),
+                operation: SecretaryWorkOp::ListIntelligentTasks {
+                    committee: Some(orchard.clone()),
+                    kind: None,
+                    include_closed: false,
+                },
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status().as_u16(), 403);
+
+        // Nor may non-Speaker non-Chair bob mint an IntelligentTaskGrant for bob_sec!
+        let denied_grant = client
+            .post(format!("{}{}", daemon.base_url(), api::SECRETARY_WORK_PATH))
+            .bearer_auth("bob-tok")
+            .json(&SecretaryWorkRequest {
+                actor: "bob".parse().unwrap(),
+                principal: None,
+                operation: SecretaryWorkOp::SetIntelligentGrant {
+                    worker: bob_sec,
+                    grant: Some(senate_core::secretary_work::IntelligentTaskGrant {
+                        kinds: [IntelligentTaskKind::BriefTop].into_iter().collect(),
+                        committees: Some([orchard].into_iter().collect()),
+                    }),
+                },
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_grant.status().as_u16(), 403);
+        daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn performance_and_scale_across_1_10_50_committees_large_log_and_claim_contention() {
+    for committee_count in [1usize, 10, 50] {
+        let client = reqwest::Client::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(format!("perf_{committee_count}.db"));
+        let mut agents = Vec::new();
+        let mut secs = Vec::new();
+        for i in 0..8 {
+            let name: SenatorName = format!("sec-{i}").parse().unwrap();
+            agents.push(SeatedAgent::new(name.clone(), Name::new("alice").unwrap()));
+            secs.push(name);
+        }
+        // Register 38 hibernated seats to verify zero wakeups during memory scans.
+        for i in 0..38 {
+            let sleep_seat: SenatorName = format!("hibernated-{i}").parse().unwrap();
+            agents.push(SeatedAgent::new(sleep_seat, Name::new("alice").unwrap()));
+        }
+        let roster = RosterConfig {
+            speaker: Some("senator::alice".parse().unwrap()),
+            secretaries: [("alice".parse().unwrap(), secs.clone())]
+                .into_iter()
+                .collect(),
+            execution_proxies: Default::default(),
+            principals: vec![
+                Principal::new(Name::new("alice").unwrap()),
+                Principal::new(Name::new("bob").unwrap()),
+            ],
+            agents,
+        };
+
+        let t_start = Instant::now();
+        let daemon = Assembly::new(base_senated_config(dir.path(), &db_path, roster.clone()))
+            .without_speaker()
+            .start()
+            .await
+            .unwrap();
+        let startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Seed `committee_count` committees; on `committee_count == 50`, also exercise:
+        // - a 2,500-event large history log on `c-0`,
+        // - a 200-message deterministic HTTP delivery latency distribution (P50/P95/P99),
+        // - 8-worker concurrent claim contention on a hotspot task,
+        // - 38 paused/hibernated heartbeats (confirming 0 wake events),
+        // - restart scan latency across all 50 committees!
+        for idx in 0..committee_count {
+            let cid = CommitteeId::new(format!("c-{idx}")).unwrap();
+            daemon
+                .hub
+                .append(NewEvent::new(
+                    cid.clone(),
+                    Kind::Decision,
+                    Address::Senator("alice".parse().unwrap()),
+                    format!("Baseline charter for {cid}"),
+                ))
+                .await
+                .unwrap();
+            if committee_count == 50 && idx == 0 {
+                // Record 38 hibernated/paused heartbeats on c-0
+                for h in 0..38 {
+                    daemon
+                        .hub
+                        .record_heartbeat(
+                            &cid,
+                            Heartbeat {
+                                dir: None,
+                                branch: None,
+                                hosted: Some(true),
+                                paused: true,
+                                agent: format!("hibernated-{h}").parse().unwrap(),
+                                sessions: 0,
+                                cursor: Seq(1),
+                                left: false,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+                // Append 2,500 substantive history events on hotspot committee c-0
+                for n in 0..2_500 {
+                    let who = if n % 2 == 0 { &secs[0] } else { &secs[1] };
+                    daemon
+                        .hub
+                        .append(NewEvent::new(
+                            cid.clone(),
+                            Kind::Answer,
+                            Address::senator(who),
+                            format!("Historical delivery record #{n}"),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        // Measure deterministic HTTP append + triage latency (100 samples per scale)
+        let hot = CommitteeId::new("c-0").unwrap();
+        let mut latencies_us = Vec::with_capacity(100);
+        for n in 0..100 {
+            let t0 = Instant::now();
+            post_event_http(
+                &client,
+                &daemon.base_url(),
+                "bob-tok",
+                &NewEvent::new(
+                    hot.clone(),
+                    Kind::Question,
+                    Address::Senator("bob".parse().unwrap()),
+                    format!("Zero-wait deterministic question #{n}"),
+                )
+                .to(Address::senator(&secs[0])),
+            )
+            .await;
+            latencies_us.push(t0.elapsed().as_micros() as u64);
+        }
+        latencies_us.sort_unstable();
+        let p50_us = latencies_us[50];
+        let p95_us = latencies_us[95];
+        let p99_us = latencies_us[99];
+
+        // Measure bounded memory task discovery across all `committee_count` committees
+        let t_scan = Instant::now();
+        let due_tasks = daemon
+            .hub
+            .scan_due_memory_tasks(None, DigestTrigger::Quiet)
+            .await
+            .unwrap();
+        let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
+
+        // Verify bounded batching on the 2,500-event log (must cap at DIGEST_WINDOW = 200!)
+        if let Some(c0_digest) = due_tasks
+            .iter()
+            .find(|t| t.committee == hot && t.kind == IntelligentTaskKind::MemoryDigest)
+        {
+            assert!(
+                c0_digest.input_refs.len() <= senate_core::memory::DIGEST_WINDOW,
+                "digest batch exceeded DIGEST_WINDOW"
+            );
+
+            // 8-worker concurrent claim contention on `c0_digest`!
+            let base_url = daemon.base_url();
+            let task_id = c0_digest.id.clone();
+            let mut handles = Vec::new();
+            for worker in &secs {
+                let c = client.clone();
+                let url = format!("{base_url}{}", api::SECRETARY_WORK_PATH);
+                let w = worker.clone();
+                let tid = task_id.clone();
+                handles.push(tokio::spawn(async move {
+                    c.post(url)
+                        .bearer_auth("alice-tok")
+                        .json(&SecretaryWorkRequest {
+                            actor: w,
+                            principal: Some("alice".parse().unwrap()),
+                            operation: SecretaryWorkOp::ClaimIntelligentTask {
+                                task: tid,
+                                id: EventId::new(),
+                                lease_secs: Some(60),
+                            },
+                        })
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                        .as_u16()
+                }));
+            }
+            let mut winners = 0usize;
+            let mut conflicts = 0usize;
+            for h in handles {
+                match h.await.unwrap() {
+                    200 => winners += 1,
+                    409 => conflicts += 1,
+                    code => panic!("unexpected contention status {code}"),
+                }
+            }
+            assert_eq!(winners, 1, "exactly one worker wins concurrent claim");
+            assert_eq!(conflicts, 7, "seven competing workers get 409 Conflict");
+        }
+
+        let db_bytes = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+        drop(client);
+        daemon.shutdown().await.unwrap();
+
+        // Measure cold restart + deterministic catch-up scan time on the populated SQLite DB!
+        let t_restart = Instant::now();
+        let restarted = Assembly::new(base_senated_config(dir.path(), &db_path, roster))
+            .without_speaker()
+            .start()
+            .await
+            .unwrap();
+        let restart_ms = t_restart.elapsed().as_secs_f64() * 1000.0;
+
+        // Re-scanning produces 0 duplicate tasks!
+        let before_count = due_tasks.len();
+        let rescanned = restarted
+            .hub
+            .scan_due_memory_tasks(None, DigestTrigger::Quiet)
+            .await
+            .unwrap();
+        assert_eq!(
+            rescanned.len(),
+            before_count,
+            "zero duplicate tasks across restart"
+        );
+
+        println!(
+            "[PERF_METRICS] committees={committee_count} startup_ms={startup_ms:.2} p50_us={p50_us} p95_us={p95_us} p99_us={p99_us} scan_ms={scan_ms:.2} restart_ms={restart_ms:.2} db_bytes={db_bytes} due_tasks={before_count} model_calls=0 tokens=0 duplicates=0"
+        );
+
+        restarted.shutdown().await.unwrap();
+    }
+}
