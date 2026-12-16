@@ -691,3 +691,106 @@ async fn unfiltered_route_poll_preserves_digest_lease() {
 async fn brief_only_poll_preserves_digest_lease() {
     check_scoped_poll(Task::BriefTop, Some(Task::BriefTop)).await;
 }
+
+fn block_new_tasks(conn: &rusqlite::Connection) {
+    conn.execute_batch("CREATE TRIGGER block_new BEFORE INSERT ON registry
+        WHEN NEW.key LIKE 'intelligent-task:%' AND NOT EXISTS (SELECT 1 FROM registry WHERE key=NEW.key)
+        BEGIN SELECT RAISE(ABORT, 'task storage unavailable'); END;").unwrap();
+}
+
+#[tokio::test]
+async fn discovery_failure_is_not_an_empty_backlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("desk.db");
+    let server = start(&db).await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    add_activity(&server, 12).await;
+    block_new_tasks(&conn);
+    let kind = Some(Task::MemoryDigest);
+    let response = call(
+        &server,
+        "desk",
+        Op::ListIntelligentTasks {
+            committee: Some(committee()),
+            kind,
+            include_closed: false,
+        },
+    )
+    .await;
+    assert!(
+        response.status().is_server_error(),
+        "{:?}",
+        response.status()
+    );
+    conn.execute_batch("DROP TRIGGER block_new").unwrap();
+    assert_eq!(list(&server, "desk", kind).await.len(), 1);
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn committed_digest_recovers_short_tail_after_queue_failure_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("desk.db");
+    let server = start(&db).await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let kind = Some(Task::MemoryDigest);
+    add_activity(&server, senate_core::memory::DIGEST_WINDOW + 1).await;
+    let last = server.running.hub.head(&committee()).await.unwrap();
+    let task = list(&server, "desk", kind).await.remove(0);
+    claim(&server, "desk", &task).await;
+    block_new_tasks(&conn);
+    let submission = submit(
+        &task,
+        ResultDraft::MemoryDigest {
+            points: vec![],
+            memory: vec![],
+        },
+    );
+    let Reply::IntelligentTaskSaved {
+        task: saved,
+        duplicate,
+    } = ok(&server, "desk", submission.clone()).await
+    else {
+        panic!()
+    };
+    assert!(!duplicate);
+    assert_eq!(saved.result_seq, Some(last.next()));
+    conn.execute_batch("DROP TRIGGER block_new").unwrap();
+    drop(conn);
+    server.running.shutdown().await.unwrap();
+
+    let server = start(&db).await;
+    let tail = list(&server, "desk", kind).await;
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].input_refs, [last]);
+    assert_eq!(list(&server, "desk", kind).await, tail);
+    let Reply::IntelligentTaskSaved {
+        task: replay,
+        duplicate,
+    } = ok(&server, "desk", submission).await
+    else {
+        panic!()
+    };
+    assert!(duplicate);
+    assert_eq!(saved, replay);
+    assert_eq!(
+        server.running.hub.head(&committee()).await.unwrap(),
+        last.next()
+    );
+    claim(&server, "desk", &tail[0]).await;
+    ok(
+        &server,
+        "desk",
+        submit(
+            &tail[0],
+            ResultDraft::MemoryDigest {
+                points: vec![],
+                memory: vec![],
+            },
+        ),
+    )
+    .await;
+    add_activity(&server, 1).await;
+    assert!(list(&server, "desk", kind).await.is_empty());
+    server.running.shutdown().await.unwrap();
+}

@@ -548,18 +548,9 @@ impl ServerHub {
         let _guard = self.secretary_gate.lock().await;
         let mut discovered = Vec::new();
         for c in &targets {
-            let min_events = match trigger {
-                DigestTrigger::Daily => 1,
-                DigestTrigger::Quiet => 1,
-            };
             discovered.extend(
-                self.discover_committee_memory_tasks_locked(
-                    c,
-                    &MEMORY_KINDS,
-                    Some(trigger),
-                    min_events,
-                )
-                .await?,
+                self.discover_committee_memory_tasks_locked(c, &MEMORY_KINDS, Some(trigger))
+                    .await?,
             );
         }
         Ok(discovered)
@@ -593,9 +584,8 @@ impl ServerHub {
         committee: &CommitteeId,
         kinds: &[IntelligentTaskKind],
         trigger: Option<DigestTrigger>,
-        min_digest_events: usize,
     ) -> Result<Vec<IntelligentTaskItem>, HubError> {
-        let (digested_through, revision, edits, top_basis, decision_seqs, needs_top) = {
+        let (digested_through, previous, revision, edits, top_basis, decision_seqs, needs_top) = {
             let guard = self.folded(&self.briefs, committee).await?;
             let mem = guard.fold.memory();
             let brief = guard.fold.brief();
@@ -606,6 +596,7 @@ impl ServerHub {
             let revision = mem.last_human_edit();
             (
                 mem.digested_through(),
+                mem.digest_checkpoint(),
                 revision,
                 summary_edits(mem),
                 latest_decision.max(revision),
@@ -619,11 +610,16 @@ impl ServerHub {
         } else {
             Vec::new()
         };
-        let digest_due = !batch.is_empty()
-            && batch.len() >= min_digest_events
-            && (trigger.is_some()
-                || batch.len() >= DIGEST_WINDOW
-                || distinct_principals(&batch) >= 2);
+        // A remaining event older than the digest note was already part of
+        // the backlog at commit. Recover that tail even if enqueue failed or
+        // the process stopped. Fresh, sparse traffic still waits as usual.
+        let trigger = trigger.or_else(|| {
+            let (seq, reason) = previous?;
+            (batch.first()?.seq < seq).then_some(reason)
+        });
+        let digest_due = trigger.is_some()
+            || batch.len() >= DIGEST_WINDOW
+            || (batch.len() >= DEFAULT_BUSY_DIGEST_MESSAGES && distinct_principals(&batch) >= 2);
         if digest_due && let (Some(first), Some(last)) = (batch.first(), batch.last()) {
             let (from, through) = (first.seq, last.seq);
             let effective_trigger = trigger.unwrap_or(DigestTrigger::Quiet);
@@ -722,14 +718,8 @@ impl ServerHub {
                     }
                 }
                 if !allowed.is_empty() {
-                    let _ = self
-                        .discover_committee_memory_tasks_locked(
-                            c,
-                            &allowed,
-                            None,
-                            DEFAULT_BUSY_DIGEST_MESSAGES,
-                        )
-                        .await;
+                    self.discover_committee_memory_tasks_locked(c, &allowed, None)
+                        .await?;
                 }
             }
         }
@@ -1032,27 +1022,21 @@ impl ServerHub {
                 (&op_id, &guard),
             )
             .await?;
-        let completed_kind = record.item.kind;
-        let completed_committee = record.item.committee.clone();
-        let completed_trigger = record
-            .item
-            .payload
-            .get("trigger")
-            .cloned()
-            .and_then(|v| serde_json::from_value::<DigestTrigger>(v).ok());
         record.complete(actor.clone(), op_id, result_seq);
         self.save_task_record(&record).await?;
-        if self.built_in.is_none() && completed_kind == IntelligentTaskKind::MemoryDigest {
-            // If more undigested events remain past this window (> DIGEST_WINDOW),
-            // queue the next forward batch immediately so backlogs drain cleanly.
-            let _ = self
+        // The receipt is durable. A scheduling failure must not turn a
+        // successful submission into an instruction to repeat its effects.
+        if self.built_in.is_none()
+            && record.item.kind == IntelligentTaskKind::MemoryDigest
+            && let Err(error) = self
                 .discover_committee_memory_tasks_locked(
-                    &completed_committee,
+                    &record.item.committee,
                     &[IntelligentTaskKind::MemoryDigest],
-                    completed_trigger,
-                    1,
+                    None,
                 )
-                .await;
+                .await
+        {
+            tracing::warn!(%error, "digest committed but follow-up discovery failed; the next authorized poll will rescan");
         }
         Ok((record.item, false))
     }

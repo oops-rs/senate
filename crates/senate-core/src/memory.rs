@@ -255,6 +255,7 @@ pub struct MemoryFold {
     digest: Option<Digest>,
     /// The `through` of every digest, highest last.
     through: Seq,
+    checkpoint: Option<(Seq, DigestTrigger)>,
     index: HashMap<String, Vec<Seq>>,
 }
 
@@ -335,7 +336,10 @@ impl MemoryFold {
                 .map(|p| p.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.through = self.through.max(digest.through);
+            if digest.through > self.through {
+                self.through = digest.through;
+                self.checkpoint = Some((event.seq, digest.trigger));
+            }
             if text.trim().is_empty() {
                 return;
             }
@@ -575,6 +579,12 @@ impl MemoryFold {
     /// The latest digest.
     pub fn latest_digest(&self) -> Option<&Digest> {
         self.digest.as_ref().filter(|d| self.is_in_force(d.seq))
+    }
+
+    /// Log position and trigger of the note that advanced the watermark.
+    /// Empty or later retired summaries still count for backlog recovery.
+    pub fn digest_checkpoint(&self) -> Option<(Seq, DigestTrigger)> {
+        self.checkpoint
     }
 
     /// The highest seq any digest covered: discussion after it is new.
@@ -950,6 +960,26 @@ mod tests {
             digest.to_value(),
         )]);
         assert_eq!(fold.digested_through(), Seq(40));
+        assert_eq!(fold.latest_digest().unwrap().payload, digest);
+        let mut fold = fold;
+        let empty = DigestPayload {
+            trigger: DigestTrigger::Daily,
+            from: Seq(42),
+            through: Seq(43),
+            points: Vec::new(),
+        };
+        fold.observe(&note(
+            45,
+            Address::Speaker,
+            "",
+            meta::DIGEST,
+            empty.to_value(),
+        ));
+        assert_eq!(fold.digested_through(), Seq(43));
+        assert_eq!(
+            fold.digest_checkpoint(),
+            Some((Seq(45), DigestTrigger::Daily))
+        );
         assert_eq!(fold.latest_digest().unwrap().payload, digest);
     }
 
