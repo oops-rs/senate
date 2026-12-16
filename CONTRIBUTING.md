@@ -21,6 +21,10 @@ Keep standalone workflows usable without an outside account. For changes to netw
 3. For a bug, add a regression test that fails before the fix. For a feature, cover its expected behavior and an important failure path.
 4. Update affected docs and help. Keep user-facing messages in English and Chinese. Keep protocol identifiers, addresses and tool names stable across locales.
 
+## Local builds on macOS
+
+[Run the CLI and daemon from source](docs/self-built.md) with the usual Cargo build and service install commands. Local development must work without the project's release certificate.
+
 ## Verification
 
 Use stable Rust with `rustfmt` and `clippy`. The workspace declares its minimum Rust version in [Cargo.toml](Cargo.toml). Use the committed lockfile. Start with the affected package, for example `cargo test --locked -p senate-core`.

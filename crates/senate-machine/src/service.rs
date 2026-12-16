@@ -1003,61 +1003,52 @@ pub fn record_signed_copy(to: &Path, from_bytes: &[u8], signed: bool) -> anyhow:
     .with_context(|| format!("writing {}", record.display()))
 }
 
-/// Ready a staged program copy (a new file, renamed over `to` next) to run
-/// as the service: on macOS, a `senated` that checks code identity is
-/// signed `dev.senate.daemon` unless it already is. Returns whether it
-/// signed.
-///
-/// On an official install (this program, or the copy at `to` it
-/// replaces, is signed with Senate's Developer ID) nothing is ever signed
-/// ad hoc: the staged `senated` or `senate` must itself carry Senate's
-/// Developer ID signature, or it is refused and nothing is replaced. Only
-/// a `self-built` build or `[security] unsafe_allow_mixed_app` signs
-/// whatever it is given.
+/// The updater must verify an official replacement before the rename.
+/// A person installing a local build uses the normal service path below.
 pub fn prepare_staged_program(staged: &Path, to: &Path) -> anyhow::Result<bool> {
     #[cfg(target_os = "macos")]
-    if crate::app_confirmation::code_identity() {
-        use crate::app_confirmation::macos;
-        let identifier = to
+    if crate::app_confirmation::code_identity()
+        && let Some(identifier) = to
             .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(staged_identifier);
-        if let Some(identifier) = identifier {
-            let official = !crate::app_confirmation::SELF_BUILT
-                && !crate::app_confirmation::unsafe_mixed_app()
-                && (macos::running_developer_id() || macos::is_developer_id(to, identifier));
-            match staged_check(identifier, official) {
-                StagedCheck::DeveloperId => {
-                    macos::verify_developer_id(staged, identifier).with_context(|| {
-                        format!(
-                            "{} replaces Senate's Developer ID signed {}, so it must be one too",
-                            staged.display(),
-                            to.display()
-                        )
-                    })?;
-                    return Ok(false);
-                }
-                StagedCheck::SignDaemon => {
-                    return macos::ensure_daemon_code_identity(staged);
-                }
-                StagedCheck::AsIs => {}
-            }
+            .and_then(|n| n.to_str())
+            .and_then(staged_identifier)
+    {
+        use crate::app_confirmation::macos;
+        if !crate::app_confirmation::SELF_BUILT
+            && !crate::app_confirmation::unsafe_mixed_app()
+            && (macos::running_developer_id() || macos::is_developer_id(to, identifier))
+        {
+            macos::verify_developer_id(staged, identifier).with_context(|| {
+                format!(
+                    "{} replaces Senate's Developer ID signed {}, so it must be one too",
+                    staged.display(),
+                    to.display()
+                )
+            })?;
+            return Ok(false);
         }
+    }
+    prepare_service_copy(staged, to)
+}
+
+/// The host operator selects the binaries on install. Give the daemon its
+/// local identity before rename so install can pin its exact code hash.
+/// Neither a previous install nor an update channel selects the local build.
+fn prepare_service_copy(staged: &Path, to: &Path) -> anyhow::Result<bool> {
+    #[cfg(target_os = "macos")]
+    if crate::app_confirmation::code_identity() {
+        return prepare_macos_copy(staged, to);
     }
     let _ = (staged, to);
     Ok(false)
 }
 
-/// What a staged program copy needs before it replaces the service's.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StagedCheck {
-    /// Senate's Developer ID signature, checked; never signed here.
-    DeveloperId,
-    /// The daemon's identity, signed ad hoc if it has none.
-    SignDaemon,
-    /// Nothing.
-    AsIs,
+#[cfg(target_os = "macos")]
+fn prepare_macos_copy(staged: &Path, to: &Path) -> anyhow::Result<bool> {
+    if to.file_name().is_some_and(|n| n == "senated") {
+        return crate::app_confirmation::macos::ensure_daemon_code_identity(staged);
+    }
+    Ok(false)
 }
 
 /// The signing identifier the service's copy named `name` carries.
@@ -1067,19 +1058,6 @@ fn staged_identifier(name: &str) -> Option<&'static str> {
         "senated" => Some(crate::app_confirmation::DAEMON_IDENTIFIER),
         "senate" => Some(crate::app_confirmation::CLI_IDENTIFIER),
         _ => None,
-    }
-}
-
-/// [`StagedCheck`] for a copy signed `identifier`, on an `official`
-/// install or not.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn staged_check(identifier: &str, official: bool) -> StagedCheck {
-    if official {
-        StagedCheck::DeveloperId
-    } else if identifier == crate::app_confirmation::DAEMON_IDENTIFIER {
-        StagedCheck::SignDaemon
-    } else {
-        StagedCheck::AsIs
     }
 }
 
@@ -1148,7 +1126,7 @@ fn replace_program(copy: &ProgramCopy) -> anyhow::Result<()> {
         file.sync_all()?;
         drop(file);
         // Signed while nothing maps it yet, never in place after the rename.
-        let signed = prepare_staged_program(&staged, &copy.to)?;
+        let signed = prepare_service_copy(&staged, &copy.to)?;
         std::fs::rename(&staged, &copy.to)
             .with_context(|| format!("replacing {}", copy.to.display()))?;
         record_signed_copy(&copy.to, &bytes, signed)?;
@@ -2070,24 +2048,13 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// An official install never signs a staged copy ad hoc: it must carry
-    /// Senate's Developer ID, daemon and command alike. Elsewhere only the
-    /// daemon is given its identity.
     #[test]
-    fn an_official_install_checks_staged_copies_and_never_signs_them() {
+    fn updates_check_both_release_identifiers() {
         use crate::app_confirmation::{CLI_IDENTIFIER, DAEMON_IDENTIFIER};
         assert_eq!(staged_identifier("senated"), Some(DAEMON_IDENTIFIER));
         assert_eq!(staged_identifier("senate"), Some(CLI_IDENTIFIER));
         assert_eq!(staged_identifier("senated.exe"), None);
         assert_eq!(staged_identifier("README.md"), None);
-        for identifier in [DAEMON_IDENTIFIER, CLI_IDENTIFIER] {
-            assert_eq!(staged_check(identifier, true), StagedCheck::DeveloperId);
-        }
-        assert_eq!(
-            staged_check(DAEMON_IDENTIFIER, false),
-            StagedCheck::SignDaemon
-        );
-        assert_eq!(staged_check(CLI_IDENTIFIER, false), StagedCheck::AsIs);
     }
 
     #[test]
@@ -2262,6 +2229,26 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\necho '{name} {version}'\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_local_install_stages_the_daemon_without_a_release_certificate() -> anyhow::Result<()> {
+        use crate::app_confirmation::{DAEMON_IDENTIFIER, macos};
+        let dir = tempfile::tempdir()?;
+        let staged = dir.path().join("staged");
+        std::fs::copy(std::env::current_exe()?, &staged)?;
+        let cli = dir.path().join("senate");
+        let daemon = dir.path().join("senated");
+        // The same bytes fail official update verification. Only a local
+        // daemon copy gets an ad hoc identity, never the CLI or source.
+        assert!(macos::verify_developer_id(&staged, DAEMON_IDENTIFIER).is_err());
+        assert!(!prepare_macos_copy(&staged, &cli)?);
+        assert!(prepare_macos_copy(&staged, &daemon)?);
+        assert!(macos::has_daemon_code_identity(&staged));
+        assert!(!prepare_macos_copy(&staged, &daemon)?);
+        assert!(macos::verify_developer_id(&staged, DAEMON_IDENTIFIER).is_err());
+        Ok(())
     }
 
     /// A copy signed as it was staged (macOS signs the service's
