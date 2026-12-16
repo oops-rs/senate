@@ -1443,7 +1443,7 @@ impl Shared {
             self.watch_claude_handoff(session).await;
             items.iter_mut().for_each(Self::clear_delivery_notes);
             self.with_ledger_hint(agent, &mut items).await;
-            let items = self.recheck_batches(items).await.map_err(internal)?;
+            let (items, checks) = self.recheck_batches(items).await.map_err(internal)?;
             let dropped = self.store.dropped(agent, &committee).map_err(internal)?;
             let resent: Vec<ItemKey> = items
                 .iter()
@@ -1470,9 +1470,10 @@ impl Shared {
             )
             .included;
             let keys = keys_of(agent, &events[..fit]);
-            let claimed = self
-                .store
-                .claim_for_hook(&keys, sid, session.incarnation)
+            let claimed = checks
+                .claim(self, keys, |keys| {
+                    self.store.claim_for_hook(keys, sid, session.incarnation)
+                })
                 .map_err(internal)?;
             self.observe_routes(
                 &claimed,

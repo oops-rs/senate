@@ -313,10 +313,7 @@ pub struct SeatGrantsPage {
 }
 
 impl SeatGrantsPage {
-    /// Recheck a collaborator request against a fresh grant page. For agents
-    /// the receiver cannot infer the caller's owner. Only the exact grant
-    /// named by the Speaker's deterministic triage can authorize that seat.
-    /// Callers must supply the Speaker note for this root, never caller metadata.
+    /// Whether a current seat grant covers this delivery. See [`Self::delivery_grant`].
     pub fn allows_delivery(
         &self,
         event: &Event,
@@ -326,27 +323,41 @@ impl SeatGrantsPage {
         triage: Option<&TriagePayload>,
         now: DateTime<Utc>,
     ) -> bool {
+        self.delivery_grant(event, seat, owner, people, triage, now)
+            .is_some()
+    }
+
+    /// Recheck a collaborator request against a fresh grant page. For agents
+    /// the receiver cannot infer the caller's owner. Only the exact grant
+    /// named by the Speaker's deterministic triage can authorize that seat.
+    /// Callers must supply the Speaker note for this root, never caller metadata.
+    pub fn delivery_grant(
+        &self,
+        event: &Event,
+        seat: &SenatorName,
+        owner: &Name,
+        people: &People,
+        triage: Option<&TriagePayload>,
+        now: DateTime<Utc>,
+    ) -> Option<&SeatGrantRecord> {
         if self.committee != event.committee
             || event.kind != Kind::Request
             || event.thread.is_some()
         {
-            return false;
+            return None;
         }
-        let Some(caller) = event
+        let caller = event
             .on_behalf_of
             .as_ref()
             .unwrap_or(&event.from)
-            .as_senator()
-        else {
-            return false;
-        };
+            .as_senator()?;
         let person = people.is_person(caller);
         let reason = triage
             .filter(|t| {
                 t.verdict == TriageVerdict::Agent && t.rule.as_deref() == Some(RULE_SEAT_GRANT)
             })
             .and_then(|t| t.reason.as_deref());
-        self.grants.iter().any(|record| {
+        self.grants.iter().find(|record| {
             let grant = &record.grant;
             record.is_active(now)
                 && grant.committee == self.committee

@@ -44,6 +44,52 @@ pub(super) enum Recheck {
     Unchecked,
 }
 
+/// One bounded subscription per handover, only for batches using seat grants.
+/// A later item's network check can suspend after an earlier item passed.
+#[derive(Default)]
+pub(super) struct SeatChecks {
+    changes: Option<broadcast::Receiver<(CommitteeId, EventId)>>,
+    grants: BTreeMap<ItemKey, (EventId, Option<chrono::DateTime<chrono::Utc>>)>,
+}
+
+impl SeatChecks {
+    pub(super) fn claim(
+        self,
+        shared: &Shared,
+        mut keys: Vec<ItemKey>,
+        claim: impl FnOnce(&[ItemKey]) -> Result<Vec<ItemKey>, StoreError>,
+    ) -> Result<Vec<ItemKey>, StoreError> {
+        let Some(mut changes) = self.changes else {
+            return claim(&keys);
+        };
+        let _guard = lock(&shared.seat_revocations);
+        let mut revoked = BTreeSet::new();
+        let lagged = loop {
+            match changes.try_recv() {
+                Ok(change) => {
+                    revoked.insert(change);
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break false,
+                // On overflow recheck all grant-backed items. Other work can proceed.
+                Err(_) => break true,
+            }
+        };
+        let now = chrono::Utc::now();
+        let offered = keys.len();
+        keys.retain(|key| {
+            self.grants.get(key).is_none_or(|(id, expiry)| {
+                !lagged
+                    && expiry.is_none_or(|end| end > now)
+                    && (revoked.is_empty() || !revoked.contains(&(key.1.clone(), id.clone())))
+            })
+        });
+        if keys.len() != offered {
+            shared.batch_recheck_due(Instant::now());
+        }
+        claim(&keys)
+    }
+}
+
 impl Shared {
     pub(super) fn is_own_person_direct(&self, event: &Event) -> bool {
         if !lock(&self.person_kind).is_person()
@@ -95,22 +141,40 @@ impl Shared {
     pub(super) async fn recheck_batches(
         &self,
         items: Vec<QueueItem>,
-    ) -> Result<Vec<QueueItem>, StoreError> {
+    ) -> Result<(Vec<QueueItem>, SeatChecks), StoreError> {
+        let mut checks = SeatChecks::default();
+        let mut held = BTreeSet::new();
         let mut kept = Vec::with_capacity(items.len());
         for item in items {
             let outcome = if senate_core::is_dispatch(&item.event) && item.event.thread.is_none() {
                 self.recheck_batch(&item).await?
             } else {
-                self.recheck_delivery_authorization(&item).await?
+                self.recheck_delivery_authorization(&item, &mut checks)
+                    .await?
             };
             if outcome == Recheck::Deliver {
                 kept.push(item);
+            } else if self.is_non_own_person_seat_request(&item.event) {
+                held.insert(item.key());
             }
+        }
+        // A queued continuation cannot outrun its own waiting request.
+        if !held.is_empty() || !checks.grants.is_empty() {
+            kept.retain(|item| {
+                let Some(seq) = item.event.thread else {
+                    return true;
+                };
+                let root = (item.agent.clone(), item.event.committee.clone(), seq);
+                if let Some(grant) = checks.grants.get(&root).cloned() {
+                    checks.grants.insert(item.key(), grant);
+                }
+                !held.contains(&root)
+            });
         }
         // Office notices can arrive during any of the checks above. Both
         // hook and push handover must drop revoked desk copies.
         kept.retain(|item| !self.cancel_revoked_desk_item(item));
-        Ok(kept)
+        Ok((kept, checks))
     }
 
     /// Re-verify non-batch execution authority right before handover (push or
@@ -118,6 +182,7 @@ impl Shared {
     async fn recheck_delivery_authorization(
         &self,
         item: &QueueItem,
+        checks: &mut SeatChecks,
     ) -> Result<Recheck, StoreError> {
         let event = &item.event;
 
@@ -158,6 +223,9 @@ impl Shared {
                     }
                 };
             }
+            checks
+                .changes
+                .get_or_insert_with(|| lock(&self.seat_revocations).subscribe());
             let page = match self.api.seat_grants(&event.committee).await {
                 Ok(page) => page,
                 Err(error) => {
@@ -171,20 +239,24 @@ impl Shared {
                     return Ok(Recheck::Unchecked);
                 }
             };
-            if !page.allows_delivery(
+            let Some(record) = page.delivery_grant(
                 event,
                 &item.agent,
                 &self.config.person,
                 &people,
                 triage.as_ref(),
                 chrono::Utc::now(),
-            ) {
+            ) else {
                 return self.cancel_batch(
                     item,
                     SEAT_GRANT_REFUSED,
                     "seat grant expired or revoked before delivery",
                 );
-            }
+            };
+            checks.grants.insert(
+                item.key(),
+                (record.grant_id.clone(), record.grant.expires_at),
+            );
         }
 
         // c) ExecutionAuthMode::SecretaryProxy revocation / expiry while waiting or hibernated.
@@ -350,7 +422,7 @@ impl Shared {
             Some(&item.agent),
             &event.committee,
             event.seq,
-            false,
+            reason == SEAT_GRANT_REFUSED,
             reason,
         )?;
         if reason == RECONCILE_NEEDED {
