@@ -22,6 +22,10 @@ use crate::ipc::{
 };
 use crate::paths::Paths;
 
+mod copy;
+use copy::Body;
+pub(super) use copy::CopyPage;
+
 const INITIAL_LIMIT: usize = 120;
 const MAX_ITEMS: usize = 400;
 const MAX_REASONING_LINES: usize = 4;
@@ -80,7 +84,8 @@ struct CachedLines {
     style: Option<Style>,
     /// The [`TimelineState::generation`] drawn.
     generation: Option<u64>,
-    lines: Vec<String>,
+    lines: Arc<Vec<String>>,
+    bodies: Arc<Vec<(usize, Arc<Body>)>>,
     blocks: Vec<Block>,
 }
 
@@ -88,6 +93,7 @@ struct CachedLines {
 /// lines end. The first `lead` lines separate them from the block before.
 struct Block {
     items: Vec<TimelineItem>,
+    body: Option<Arc<Body>>,
     lead: usize,
     end: usize,
 }
@@ -128,8 +134,12 @@ impl CachedLines {
         let kept_end = (gone + kept)
             .checked_sub(1)
             .map_or(0, |last| self.blocks[last].end);
-        self.lines.truncate(kept_end);
-        self.lines.drain(..dropped);
+        if gone == 0 && kept == self.blocks.len() && at == items.len() {
+            return;
+        }
+        let lines = Arc::make_mut(&mut self.lines);
+        lines.truncate(kept_end);
+        lines.drain(..dropped);
         self.blocks.truncate(gone + kept);
         self.blocks.drain(..gone);
         // The block that now comes first is separated from nothing.
@@ -140,7 +150,7 @@ impl CachedLines {
         } else {
             0
         };
-        self.lines.drain(..lead);
+        lines.drain(..lead);
         for block in &mut self.blocks {
             block.end -= dropped + lead;
         }
@@ -155,8 +165,17 @@ impl CachedLines {
                 locale,
                 widths,
             },
-            &mut self.lines,
+            lines,
             &mut self.blocks,
+        );
+        self.bodies = Arc::new(
+            self.blocks
+                .iter()
+                .filter_map(|block| {
+                    let body = block.body.as_ref()?;
+                    Some((block.end - body.rows.len(), body.clone()))
+                })
+                .collect(),
         );
     }
 }
@@ -168,6 +187,7 @@ pub(super) struct TimelineState {
     pub(super) working: bool,
     pub(super) tools_expanded: bool,
     generation: u64,
+    pub(super) epoch: u64,
     pub(super) scroll_from_bottom: usize,
     last_viewport_rows: usize,
     cache: Option<CachedLines>,
@@ -175,6 +195,7 @@ pub(super) struct TimelineState {
 
 impl TimelineState {
     pub(super) fn apply_page(&mut self, page: TimelineReply) {
+        self.epoch = self.epoch.wrapping_add(1);
         if !page.available {
             self.status = TimelineStatus::Unavailable;
             self.items.clear();
@@ -254,6 +275,8 @@ impl TimelineState {
             widths,
             Labels::new(&Default::default(), None, locale),
         )
+        .lines
+        .as_slice()
     }
 
     /// A new generation in the same style redraws only what changed.
@@ -264,7 +287,7 @@ impl TimelineState {
         locale: Locale,
         widths: Widths,
         labels: Labels,
-    ) -> &[String] {
+    ) -> &CachedLines {
         let style = (cols, dim, self.tools_expanded, locale, labels);
         let cache = self.cache.get_or_insert_with(CachedLines::default);
         if cache.style.as_ref() != Some(&style) {
@@ -277,7 +300,7 @@ impl TimelineState {
             cache.refresh(&self.items, self.tools_expanded, widths);
             cache.generation = Some(self.generation);
         }
-        &cache.lines
+        cache
     }
 }
 
@@ -472,13 +495,27 @@ pub(super) fn paint_timeline(
     let viewport = usize::from(content_rows);
     timeline.last_viewport_rows = viewport;
     let scroll = timeline.scroll_from_bottom;
-    let lines = timeline.lines_for(area.cols, dim, locale, widths, labels);
+    let epoch = timeline.epoch;
+    let working = timeline.working;
+    let cache = timeline.lines_for(area.cols, dim, locale, widths, labels);
+    let lines = &cache.lines;
     let total = lines.len();
     let max_scroll = total.saturating_sub(viewport);
     let clamped_scroll = scroll.min(max_scroll);
     let end = total.saturating_sub(clamped_scroll);
     let start = end.saturating_sub(viewport);
 
+    frame.copy_pages.push(CopyPage {
+        epoch,
+        area: Rect {
+            rows: content_rows,
+            ..area
+        },
+        start,
+        lines: lines.clone(),
+        bodies: cache.bodies.clone(),
+        working,
+    });
     let reset = if dim { "\x1b[0;2m" } else { "\x1b[0m" };
     for row in 0..content_rows {
         let out = frame.region(area.row + row, area.col);
@@ -556,6 +593,7 @@ fn render_blocks(
             index + 1
         };
         let group = &items[index..end];
+        let mut body = None;
         if group.len() >= 2 && !tools_expanded {
             render_collapsed_tool_group(group, width, dim, locale, widths, out);
         } else {
@@ -571,11 +609,12 @@ fn render_blocks(
                 ));
             }
             for item in group {
-                render_item(item, terminal, width, content_width, look, out);
+                body = render_item(item, terminal, width, content_width, look, out).map(Arc::new);
             }
         }
         blocks.push(Block {
             items: group.to_vec(),
+            body,
             lead,
             end: out.len(),
         });
@@ -712,7 +751,7 @@ fn render_item(
     content_width: usize,
     look: ItemLook<'_>,
     out: &mut Vec<String>,
-) {
+) -> Option<Body> {
     let ItemLook {
         dim,
         locale,
@@ -731,28 +770,29 @@ fn render_item(
                 "\x1b[0;36m  ▎ \x1b[0m"
             };
             let wrap_width = width.saturating_sub(5).max(2);
-            for raw in text.lines() {
-                if raw.trim().is_empty() {
-                    out.push(clip_ansi(bar, width, widths));
-                    continue;
-                }
-                for wrapped in textwrap::wrap(raw, wrap_width) {
-                    out.push(clip_ansi(&format!("{bar}{wrapped}\x1b[0m"), width, widths));
-                }
-            }
+            return Some(Body::user(
+                text,
+                bar,
+                wrap_width,
+                width,
+                widths,
+                item.truncated,
+                out,
+            ));
         }
         TimelineKind::AssistantMessage { text } => {
             let header = &look.labels.assistant;
             let style = if dim { "\x1b[0;2;1m" } else { "\x1b[0;1;32m" };
             out.push(header_line(style, header, item.ts, width, widths));
-            let rendered = crate::format::markdown_for(terminal, text);
-            for line in rendered.lines() {
-                out.push(clip_ansi(
-                    &format!("{dim_prefix}  {line}\x1b[0m"),
-                    width,
-                    widths,
-                ));
-            }
+            return Some(Body::assistant(
+                text,
+                terminal,
+                dim_prefix,
+                width,
+                widths,
+                item.truncated,
+                out,
+            ));
         }
         TimelineKind::Reasoning { text } => {
             let header = locale.pick("◇ 思考", "◇ Thinking");
@@ -938,6 +978,7 @@ fn render_item(
             }
         }
     }
+    None
 }
 
 fn one_line(s: &str) -> String {
@@ -1200,7 +1241,7 @@ mod tests {
             ..CachedLines::default()
         };
         whole.refresh(&state.items, state.tools_expanded, Widths::WIDEST);
-        whole.lines
+        Arc::unwrap_or_clone(whole.lines)
     }
 
     #[test]
@@ -1219,7 +1260,7 @@ mod tests {
         let mark = |state: &mut TimelineState| {
             let cache = state.cache.as_mut().unwrap();
             let end = cache.blocks[0].end;
-            for line in &mut cache.lines[..end] {
+            for line in &mut Arc::make_mut(&mut cache.lines)[..end] {
                 line.push_str("<kept>");
             }
         };
@@ -1269,7 +1310,7 @@ mod tests {
         update(&mut state, turns);
         state.lines(80, false, Locale::En, Widths::WIDEST);
         let last = state.cache.as_ref().unwrap().lines.len() - 1;
-        state.cache.as_mut().unwrap().lines[last].push_str("<kept>");
+        Arc::make_mut(&mut state.cache.as_mut().unwrap().lines)[last].push_str("<kept>");
         // Two appended: two trimmed, the first now a reply after a gap.
         update(
             &mut state,
@@ -1296,5 +1337,118 @@ mod tests {
                 ..
             }
         ));
+    }
+    fn snapshot(state: &mut TimelineState, cols: u16) -> CopyPage {
+        let mut frame = Frame::default();
+        paint_timeline(
+            &mut frame,
+            state,
+            Rect {
+                row: 1,
+                col: 2,
+                rows: 4,
+                cols,
+            },
+            TimelineLook {
+                labels: Labels::new(&Default::default(), None, Locale::En),
+                locale: Locale::En,
+                dim: false,
+                widths: Widths::measured([1, 1, 1]),
+                spinner: None,
+            },
+        );
+        frame.copy_pages.pop().unwrap()
+    }
+
+    #[test]
+    fn copy_snapshot_preserves_layout_boundaries_and_source() {
+        let source = "**alpha**  bravo\n中文连续字符测试\n\n```rust\n    abcdefghijkl\n\n\tend\n```\n\n~~~\nnext\n~~~";
+        let mut state = TimelineState::default();
+        state.items.push(text(1, false, source));
+        let page = snapshot(&mut state, 12);
+        assert_eq!(page.area.rows, 3);
+        assert_eq!(page.start, page.lines.len() - 3);
+        assert_eq!(page.markdown(0), None);
+        assert_eq!(page.markdown(1).as_deref(), Some(source));
+        assert_eq!(
+            page.message(1).as_deref(),
+            Some("alpha  bravo\n中文连续字符测试\n\n    abcdefghijkl\n\n\tend\n\nnext")
+        );
+        assert_eq!(page.joiner(1), "  ");
+        assert_eq!(page.joiner(2), "\n");
+        assert_eq!(page.joiner(3), "");
+        assert_eq!(page.prefix(3), 2);
+        assert_eq!(page.code(3), None);
+        let first = (0..page.lines.len())
+            .find(|&i| page.code(i).is_some())
+            .unwrap();
+        assert_eq!(page.prefix(first), 4);
+        assert_eq!(page.joiner(first), "");
+        for i in first..first + 5 {
+            assert_eq!(page.code(i).as_deref(), Some("    abcdefghijkl\n\n\tend\n"));
+        }
+        assert_eq!(page.code(page.lines.len() - 1).as_deref(), Some("next\n"));
+        assert_eq!(page.code(usize::MAX), None);
+        let reference = crate::format::markdown_for(Terminal::new(9, Color::Ansi256), source);
+        let expected: Vec<_> = reference
+            .lines()
+            .map(|line| format!("\x1b[0m  {line}\x1b[0m"))
+            .collect();
+        assert_eq!(page.lines[1..], expected);
+    }
+
+    #[test]
+    fn copy_snapshot_is_shared_until_a_render_change() {
+        let mut state = TimelineState {
+            items: vec![text(1, true, "hello world"), text(2, false, "old")],
+            ..Default::default()
+        };
+        let old = snapshot(&mut state, 12);
+        assert_eq!(old.prefix(1), 4);
+        assert_eq!(old.joiner(1), " ");
+        assert_eq!(old.message(2).as_deref(), Some("hello world"));
+        let repaint = snapshot(&mut state, 12);
+        assert!(Arc::ptr_eq(&old.lines, &repaint.lines));
+        let last = old.lines.len() - 1;
+        update(&mut state, vec![text(2, false, "new")]);
+        let streaming = snapshot(&mut state, 12);
+        assert_eq!(streaming.markdown(last), None);
+        assert_eq!(old.markdown(last).as_deref(), Some("old"));
+        state.apply_update(TimelineUpdate {
+            items: vec![],
+            working: false,
+            reset: false,
+        });
+        let done = snapshot(&mut state, 12);
+        assert!(Arc::ptr_eq(&streaming.lines, &done.lines));
+        assert_eq!(done.markdown(last).as_deref(), Some("new"));
+        assert_eq!(streaming.message(last), None);
+    }
+
+    #[test]
+    fn copy_fails_closed_outside_complete_chat() {
+        let mut truncated = text(1, false, "~~~\npartial\n~~~");
+        truncated.truncated = true;
+        let mut state = TimelineState {
+            items: vec![
+                truncated,
+                tool(2, TimelineToolStatus::Completed),
+                item(
+                    3,
+                    TimelineKind::Reasoning {
+                        text: "private".into(),
+                    },
+                ),
+                text(4, false, "~~~\nopen\n"),
+                text(5, true, "```\nopen"),
+            ],
+            ..Default::default()
+        };
+        let page = snapshot(&mut state, 40);
+        for i in 0..=page.lines.len() {
+            assert_eq!(page.markdown(i), None);
+            assert_eq!(page.message(i), None);
+            assert_eq!(page.code(i), None);
+        }
     }
 }

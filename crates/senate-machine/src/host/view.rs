@@ -37,6 +37,8 @@
 //! | `o`, or Enter in Terminal | attach to the focused terminal |
 //! | 1, 2, d | allow once, allow for the session, or deny a pending Chat approval |
 //! | drag, y | copy displayed text, or copy the last raw Chat reply with y |
+//! | v, Space, arrows, y, Esc | select, anchor, extend, copy and cancel |
+//! | p / m / c in Chat selection | copy message text / Markdown / code |
 //! | Enter, `a`, `x` in the Inbox | read an open proposal whole, approve or reject the revision shown (`proposal`) |
 //! | Ctrl-K | open or collapse the Secretary composer |
 //! | `?` | the keys |
@@ -66,6 +68,7 @@ use super::watch::{Mirror, SyncFrames, Watch};
 use crate::paths::Paths;
 
 mod brief;
+mod clipboard;
 mod conference;
 mod control;
 mod finder;
@@ -75,6 +78,7 @@ mod header;
 mod proposal;
 mod secretary;
 mod selection;
+use selection::CopyKey;
 mod sidebar;
 mod timeline;
 use brief::Governance;
@@ -619,6 +623,8 @@ fn top_row(screen: &vt100::Screen, rows: u16) -> u16 {
 
 /// Hit testing uses the exact rectangles and button columns painted on screen.
 struct TileHit {
+    instance: std::sync::Weak<Notify>,
+    approval: Option<Approval>,
     key: String,
     area: Rect,
     body: Rect,
@@ -642,6 +648,7 @@ struct Frame {
     tiles: Vec<TileHit>,
     modal: Option<Rect>,
     highlight: String,
+    copy_pages: Vec<timeline::CopyPage>,
 }
 
 impl Frame {
@@ -913,6 +920,8 @@ fn paint_tile(
         }
     }
     let mut hit = TileHit {
+        instance: Arc::downgrade(&tile.viewed),
+        approval: tile.session.approval.clone(),
         key: tile.session.key.clone(),
         area,
         body,
@@ -1034,6 +1043,7 @@ pub(super) enum Key {
         col: u16,
     },
     Typing,
+    Copy(CopyKey),
     Pane,
     Sidebar,
     Secretary,
@@ -1174,6 +1184,11 @@ fn decode_keys(pending: &mut Vec<u8>, unknown: Option<Key>) -> Vec<Key> {
             [b'a', ..] => (Some(Key::Approve), 1),
             [b'r', ..] => (Some(Key::Restore), 1),
             [b'x', ..] => (Some(Key::Stop), 1),
+            [b'v', ..] => (Some(Key::Copy(CopyKey::Begin)), 1),
+            [b' ', ..] => (Some(Key::Copy(CopyKey::Anchor)), 1),
+            [b'p', ..] => (Some(Key::Copy(CopyKey::Message)), 1),
+            [b'm', ..] => (Some(Key::Copy(CopyKey::Markdown)), 1),
+            [b'c', ..] => (Some(Key::Copy(CopyKey::Code)), 1),
             [b'y', ..] => (Some(Key::Yes), 1),
             [b'd', ..] => (Some(Key::Deny), 1),
             [b'h', ..] => (Some(Key::Left), 1),
@@ -1321,7 +1336,7 @@ struct Viewer {
     person: Option<String>,
     displayed: Option<Frame>,
     selection: Option<selection::Selection>,
-    clipboard: selection::Clipboard,
+    clipboard: clipboard::Clipboard,
     prompt: Option<Prompt>,
     notice: Option<String>,
     tiles: Vec<Tile>,
@@ -1645,12 +1660,7 @@ impl Viewer {
                 return (dirty, None);
             }
             for key in keys {
-                if key == Key::Yes
-                    && self.render_mode == RenderMode::Chat
-                    && self.prompt.is_none()
-                    && !self.help
-                {
-                    self.copy_reply(rows, cols);
+                if self.copy_key(key, rows, cols) {
                     dirty = true;
                     continue;
                 }
@@ -2266,7 +2276,7 @@ impl Viewer {
         self.paint_footer(&mut frame, side, &status);
         frame.cursor = cursor;
         if let Some(selection) = &self.selection {
-            frame.highlight = selection.project(&frame).0;
+            selection.paint(self, &mut frame);
         }
         frame
     }
@@ -2403,7 +2413,15 @@ async fn stay(
             if viewer.person.is_none() {
                 viewer.person = viewer.gov.inbox_person();
             }
-            let frame = viewer.compose_at(rows, cols, Instant::now());
+            let mut frame = viewer.compose_at(rows, cols, Instant::now());
+            if viewer
+                .selection
+                .as_ref()
+                .is_some_and(|s| !s.valid(viewer, &frame))
+            {
+                viewer.selection = None;
+                frame = viewer.compose_at(rows, cols, Instant::now());
+            }
             let mut changes = frame.changes(viewer.displayed.as_ref(), recover);
             if recover || viewer.displayed.is_none() {
                 changes.push_str(std::str::from_utf8(scroll::MOUSE_ON).unwrap_or_default());
@@ -2525,8 +2543,13 @@ async fn stay(
                 let previous_csi = viewer.unknown_csi;
                 let room_before = viewer.conferences.room.as_ref().map(|room| room.id.clone());
                 let (changed, leave) = viewer.input(&mut pending, rows, cols);
-                if let Some(osc) = viewer.clipboard.take_osc() {
-                    terminal.draw(osc.as_bytes()).await?;
+                if let Some(osc) = viewer.clipboard.deliver().await {
+                    let sent = matches!(
+                        tokio::time::timeout(STUCK, terminal.draw(osc.as_bytes())).await,
+                        Ok(Ok(()))
+                    );
+                    viewer.clipboard.sent(sent);
+                    recover |= !sent;
                 }
                 if relist.is_some() {
                     viewer.want_brief(Instant::now(), cols);

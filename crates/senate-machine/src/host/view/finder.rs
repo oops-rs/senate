@@ -668,9 +668,9 @@ const HELP: &[(&str, &str, &str)] = &[
     ("Tab", "切换窗格焦点", "Switch pane focus"),
     ("a/1/2/d", "查看审批、批准或拒绝", "Review, approve or deny"),
     (
-        "y",
-        "复制选中内容或最新回复",
-        "Copy selection or latest reply in Chat",
+        "v / y",
+        "选取 / 复制选区或末条助手原文",
+        "Select / Copy selection or latest reply in Chat",
     ),
     ("r/x", "恢复或停止会话", "Resume or stop a session"),
     ("q", "退出", "Quit"),

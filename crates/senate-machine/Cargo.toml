@@ -60,6 +60,8 @@ rusqlite = { workspace = true }
 dirs = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
+vte = "0.15"
+unicode-segmentation.workspace = true
 sha2 = { workspace = true }
 ring.workspace = true
 hex = { workspace = true }

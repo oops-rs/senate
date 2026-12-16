@@ -316,6 +316,11 @@ The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `
 
 `spawn`, `session resume`, and `session replace` accept `--attach` (`-a`). Without a name, `attach` offers running, paused, and stopped hosted sessions. `attach --read-only` opens a running terminal for watching only.
 
+In `senate watch` and `senate attach --read-only`, drag across text and release to copy on the viewing machine. You can also press `v`, move with the arrows, press Space to set the starting point, then move and press `y`. Esc cancels. Chat lets you page through the loaded snapshot while new output arrives. On a complete message, use `p` for plain text, `m` for source or `c` for the code block under the cursor. Outside selection mode, Chat's `y` copies the latest assistant reply. Terminal view copies visible screen text only.
+
+The viewer tries a local clipboard helper such as macOS `pbcopy`. When it detects SSH or cannot find a helper, it sends OSC 52 to the terminal, which may decline the write. Copies over 1 MiB are refused. Interactive attach keeps the hosted program's mouse and key handling.
+
+
 ## Launch Profiles
 
 Save named launch settings in `~/.senate/senate.toml`:

@@ -246,6 +246,17 @@ struct OutputLayout {
 pub(crate) struct Layout {
     pieces: Vec<Piece>,
     indents: Vec<Indent>,
+    // Piece and byte offset of each wrapped paragraph line, in paint order.
+    wraps: Vec<Wrap>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Wrap {
+    piece: usize,
+    offset: usize,
+    rows: usize,
+    logical: String,
+    rest: usize,
 }
 
 #[derive(PartialEq, Eq)]
@@ -255,6 +266,17 @@ enum Piece {
 }
 
 impl Layout {
+    pub(crate) fn wrapped(&mut self, rows: usize, initial: &str, line: &str, rest: &str) {
+        let offset = self.text().len();
+        self.wraps.push(Wrap {
+            piece: self.pieces.len() - 1,
+            offset,
+            rows,
+            logical: format!("{initial}{line}"),
+            rest: rest.len(),
+        });
+    }
+
     pub(crate) fn text(&mut self) -> &mut String {
         if !matches!(self.pieces.last(), Some(Piece::Text(_))) {
             self.pieces.push(Piece::Text(String::new()));
@@ -403,5 +425,123 @@ impl CodeCache {
         }
         output.valid = self.spans.len();
         Some(from)
+    }
+}
+
+/// One painted terminal row, without its newline.
+pub struct TerminalRow<'a> {
+    pub text: &'a str,
+    /// Unwrapped styled line, present on its first row only. Code is literal.
+    pub logical: Option<&'a str>,
+    /// Layout indentation in bytes, excluding source indentation.
+    pub prefix: usize,
+    /// The enclosing code body, including its source line endings.
+    pub code: Option<&'a str>,
+}
+
+impl RenderCache {
+    /// Render the document as in render_document, retaining logical line boundaries.
+    pub fn terminal_rows<'a>(&'a mut self, document: &Document) -> Vec<TerminalRow<'a>> {
+        for entry in document.blocks() {
+            self.render_block(document, entry.id, Format::Terminal);
+        }
+        let mut rows = Vec::new();
+        for (i, entry) in document.blocks().iter().enumerate() {
+            if i > 0 {
+                rows.push(TerminalRow {
+                    text: "",
+                    logical: Some(""),
+                    prefix: 0,
+                    code: None,
+                });
+            }
+            let block = &self.blocks[&entry.id];
+            let layout = block.layouts[Format::Terminal.index()]
+                .layout
+                .as_ref()
+                .expect("just rendered");
+            let mut wraps = layout.wraps.iter().peekable();
+            for (piece, part) in layout.pieces.iter().enumerate() {
+                match part {
+                    Piece::Text(text) => {
+                        let mut offset = 0;
+                        let mut lines = text.lines();
+                        while let Some(line) = lines.next() {
+                            let wrap = wraps.next_if(|w| w.piece == piece && w.offset == offset);
+                            rows.push(TerminalRow {
+                                text: line,
+                                logical: Some(wrap.map_or(line, |w| &w.logical)),
+                                prefix: 0,
+                                code: None,
+                            });
+                            offset += line.len() + 1;
+                            if let Some(w) = wrap {
+                                for rest in lines.by_ref().take(w.rows - 1) {
+                                    rows.push(TerminalRow {
+                                        text: rest,
+                                        logical: None,
+                                        prefix: w.rest,
+                                        code: None,
+                                    });
+                                    offset += rest.len() + 1;
+                                }
+                            }
+                        }
+                    }
+                    Piece::Code(index) => {
+                        let code = &block.code[*index];
+                        let indent = &layout.indents[*index];
+                        let mut prefix = self.terminal.indent(&indent.first).len();
+                        for (raw, styled) in code.source.lines().zip(code.lines(Format::Terminal)) {
+                            for (j, line) in styled.lines().enumerate() {
+                                rows.push(TerminalRow {
+                                    text: line,
+                                    logical: (j == 0).then_some(raw),
+                                    prefix,
+                                    code: Some(&code.source),
+                                });
+                                prefix = self.terminal.indent(&indent.rest).len();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Color;
+
+    #[test]
+    fn mapped_rows_match_the_terminal_across_fence_updates() {
+        let source = "> first paragraph with repeated words\n>\n> ~~~rust\n>     abcdefghijkl\n>\n>     end\n";
+        let mut document = Document::parse(source);
+        let mut cache = RenderCache::new(Terminal::new(11, Color::Ansi256));
+        assert!(document.has_open_fence());
+        for close in [false, true] {
+            if close {
+                cache.invalidate(&document.update(&format!("{source}> ~~~")));
+                assert!(!document.has_open_fence());
+            }
+            let mut rendered = String::new();
+            cache.render_document(&document, Format::Terminal, &mut rendered);
+            let rows = cache.terminal_rows(&document);
+            assert_eq!(
+                rows.iter().map(|row| row.text).collect::<Vec<_>>(),
+                rendered.lines().collect::<Vec<_>>()
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.code.is_some() && row.logical.is_none())
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.code.is_none() && row.logical.is_none())
+            );
+        }
     }
 }
