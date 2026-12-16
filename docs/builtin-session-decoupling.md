@@ -387,7 +387,8 @@ When `/v1/me` broadcasts a desk change (`SSE_OFFICE`), a wake fails (`Phase::Fai
 ### Substantive Activity & Oldest-First Forward Batching
 
 - **`senate_core::memory::is_digest_activity`** selects substantive committee activity for digesting: real platform human/group `Kind::Chat` (excluding simulated and bot chat), cross-committee or child-Senate crossings, non-empty `Kind::Decision`s, structured `Kind::Checkpoint`s, and non-provisional non-Speaker `Kind::Answer`s.
-- **Fixing the `> DIGEST_WINDOW` truncation bug:** `ServerHub::next_digest_batch` (`intelligent_work.rs:418`) scans forward from `memory.digested_through()` and stops as soon as it collects `DIGEST_WINDOW` (`200`) matching events. The enqueued `MemoryDigest` task records the exact `[from_seq, through_seq]` of that oldest batch. When `SubmitIntelligentTask` commits that batch (and `built_in.is_none()`), `ServerHub` immediately checks for the next forward batch (`discover_committee_memory_tasks_locked`), draining arbitrarily large backlogs in bounded 200-event windows without ever skipping early history.
+- An authorized `list_tasks` poll discovers only the kinds allowed by both the grant or appointment and the requested filter. A failed discovery returns an error. A worker restricted to routes or briefs cannot supersede a digest lease.
+- `ServerHub::next_digest_batch` reads the oldest 200 eligible events after the digest watermark. With Built-in off, the server checks for another batch after saving the receipt. If scheduling fails, the receipt still stands. On the next authorized digest poll, an undigested event preceding the checkpoint note identifies a backlog even below the usual activity threshold. Replay reconstructs this boundary from the log, including empty summaries.
 
 ### Dual-Layer Human-Authority Guards (`ServerHub` + `MemoryFold`)
 
