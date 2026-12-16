@@ -363,3 +363,132 @@ async fn scope_revoke_settlement_and_return_fence_poll_and_submit() {
     drop(stream);
     server.running.shutdown().await.unwrap();
 }
+
+fn cover() -> ResultDraft {
+    ResultDraft::OfflineCover {
+        answer: Some("See the log".into()),
+    }
+}
+
+#[tokio::test]
+async fn provisional_cover_and_semantic_triage_can_finish_in_either_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir.path().join("orders.db")).await;
+    let hub = &server.running.hub;
+    let triage = || ResultDraft::SemanticTriage {
+        verdict: TriageVerdict::Agent,
+        reason: "Information only".into(),
+    };
+    for drafts in [[cover(), triage()], [triage(), cover()]] {
+        let root = hub
+            .append(question("bob", agent_addr("away")))
+            .await
+            .unwrap()
+            .event
+            .seq;
+        let mut refs = vec![root];
+        for draft in drafts {
+            let tasks = list(&server, "desk", None).await;
+            let item = tasks
+                .iter()
+                .find(|t| t.thread == Some(root) && t.kind == draft.kind())
+                .expect("both tasks remain eligible until their own submission");
+            assert_eq!(item.input_refs, refs);
+            claim(&server, "desk", item).await;
+            let Reply::IntelligentTaskSaved { task, .. } =
+                ok(&server, "desk", submit(item, draft)).await
+            else {
+                panic!()
+            };
+            refs.push(task.result_seq.unwrap());
+        }
+        let events = hub.thread(&committee(), root).await.unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().any(is_provisional));
+        assert!(events.iter().any(|e| TriagePayload::of(e).is_some()));
+        assert!(list(&server, "desk", None).await.is_empty());
+    }
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_cover_settles_docket_and_reaches_reconnecting_desk() {
+    use senate_core::{
+        ChildSenate,
+        api::{EventsPage, events_path},
+        derived_event_id,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("child.db");
+    let server = start(&db).await;
+    let hub = &server.running.hub;
+    let mut child = ChildSenate::new(name("south"), path("bob"));
+    child.last_seen = Some(chrono::Utc::now() - chrono::Duration::minutes(10));
+    hub.register_child(child).await.unwrap();
+    let desk = Address::child(name("south"), committee());
+    let root = hub
+        .append(question("alice", desk.clone()))
+        .await
+        .unwrap()
+        .event;
+    let tasks = list(&server, "desk", Some(Task::OfflineCover)).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].payload["child"], "south");
+    claim(&server, "desk", &tasks[0]).await;
+    ok(&server, "desk", submit(&tasks[0], cover())).await;
+    assert!(hub.docket(&committee()).await.unwrap().items.is_empty());
+    server.running.shutdown().await.unwrap();
+
+    let server = start(&db).await;
+    let hub = &server.running.hub;
+    assert!(hub.docket(&committee()).await.unwrap().items.is_empty());
+    // A second claim loses authority when the child returns before submission.
+    let pending = hub
+        .append(question("alice", desk.clone()))
+        .await
+        .unwrap()
+        .event;
+    let tasks = list(&server, "desk", Some(Task::OfflineCover)).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].thread, Some(pending.seq));
+    claim(&server, "desk", &tasks[0]).await;
+    hub.set_child_seats(&name("south"), vec![]).await.unwrap();
+    assert_eq!(
+        call(&server, "desk", submit(&tasks[0], cover()))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let page: EventsPage = server
+        .request(reqwest::Method::GET, &events_path(&committee()), BOB)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let messages: Vec<_> = page
+        .events
+        .iter()
+        .filter(|e| e.to.contains(&desk))
+        .collect();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[2].seq, pending.seq);
+    assert_eq!(messages[0].seq, root.seq);
+    let answer = messages[1];
+    assert_eq!(answer.thread, Some(root.seq));
+    assert_eq!(
+        answer.id,
+        derived_event_id(&["child-offline", committee().as_str(), &root.seq.to_string()])
+    );
+    assert_eq!(answer.kind, Kind::Answer);
+    assert_eq!(answer.from, Address::Speaker);
+    assert!(!is_provisional(answer));
+    assert_eq!(answer.to, [root.from, desk.clone()]);
+    assert_eq!(answer.on_behalf_of, Some(desk));
+    assert_eq!(answer.meta[meta::CHILD_OFFLINE], "south");
+    assert_eq!(answer.meta[meta::ACTED_BY], "desk");
+    server.running.shutdown().await.unwrap();
+}
