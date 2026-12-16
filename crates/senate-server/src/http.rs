@@ -2137,13 +2137,17 @@ fn is_bare_archive(payload: &StatusPayload) -> bool {
 
 /// The envelope of an archive written by someone the thread is not
 /// addressed to: the senator itself (no proxy, no source), to nobody, with
-/// the status and nothing else that could change state on the way.
+/// the status and optional bridge provenance. `append` has already
+/// restricted the bridge keys to the private router.
 fn is_plain_archive_envelope(event: &NewEvent) -> bool {
     event.on_behalf_of.is_none()
         && event.source.is_none()
         && event.mirror.is_none()
         && event.to.is_empty()
-        && event.meta.keys().all(|key| key == meta::STATUS)
+        && event
+            .meta
+            .keys()
+            .all(|key| key == meta::STATUS || crate::rules::BRIDGE_KEYS.contains(&key.as_str()))
 }
 
 /// What an asker may say of its own thread: that it is archived, and
