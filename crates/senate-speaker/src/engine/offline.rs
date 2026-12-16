@@ -54,21 +54,7 @@ use crate::secretary::Duty;
 impl Engine {
     /// The child Senate the root `event` is put to and that is offline now.
     fn offline_child(&self, event: &Event) -> Option<(ChildSenate, Address)> {
-        if event.thread.is_some()
-            || !matches!(event.kind, Kind::Question | Kind::Request | Kind::Note)
-        {
-            return None;
-        }
-        let now = Utc::now();
-        event.to.iter().find_map(|address| {
-            let Address::Child { senate, .. } = address else {
-                return None;
-            };
-            self.children
-                .iter()
-                .find(|c| c.name == *senate && c.is_offline(now))
-                .map(|child| (child.clone(), address.clone()))
-        })
+        senate_core::offline_child_target(event, &self.children, Utc::now())
     }
 
     /// `event` is settled otherwise; when it is put to a child Senate that

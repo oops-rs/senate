@@ -3102,19 +3102,6 @@ pub(crate) fn activity(l: Locale, event: &Event) -> String {
     }
 }
 
-/// The office's note in the thread of a question whose seat is gone: it
-/// will not be answered there, and it is not passed on to anyone else.
-pub(crate) fn seat_removed(l: Locale, seat: &str) -> String {
-    match l {
-        Locale::Zh => format!(
-            "{seat} 已不在本委员会，这个问题不会再有回答，Speaker 也没有转给别人。需要的话请重新提问。"
-        ),
-        Locale::En => format!(
-            "{seat} is no longer on this committee, so this question will not be answered there, and the Speaker has not passed it to anyone else. Ask again if you still need it."
-        ),
-    }
-}
-
 /// A relay named agents (`gone`, as people are shown them) with no seat on
 /// the committee now: unseated since, or never seated there. Nothing was
 /// sent; `seated` are the agents that do sit there.

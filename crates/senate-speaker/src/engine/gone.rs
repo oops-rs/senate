@@ -17,10 +17,7 @@
 use senate_core::{Locator, brief::BriefQuestion};
 
 use super::desk::DeskTurn;
-use super::{
-    Address, CommitteeId, Engine, Event, Kind, NewEvent, Seq, Stall, debug, derived_event_id, json,
-    meta,
-};
+use super::{Address, CommitteeId, Engine, Event, Kind, Seq, Stall, debug};
 
 impl Engine {
     /// The seat a message to `to` (meant for `intended`) was put to, as a
@@ -36,38 +33,13 @@ impl Engine {
         intended: Option<&Locator>,
     ) -> Option<String> {
         let brief = self.committees.get(committee)?.brief.as_ref()?;
-        let mut gone = None;
-        for address in to {
-            let seat = match address {
-                Address::Senator(agent)
-                    if !self.roster.is_person(agent) && brief.is_unseated(agent) =>
-                {
-                    address.in_text()
-                }
-                Address::Child { senate, committee } => {
-                    let intended = intended?;
-                    let seat = intended.address().as_senator()?;
-                    if intended.senate()?.name() != senate {
-                        return None;
-                    }
-                    let child = self.children.iter().find(|c| c.name == *senate)?;
-                    // Nothing reported since this server started: nothing
-                    // is known of its seats.
-                    child.last_seen?;
-                    let declared = child
-                        .seats
-                        .iter()
-                        .any(|s| s.committee == *committee && s.senator == *seat);
-                    if declared {
-                        return None;
-                    }
-                    intended.to_string()
-                }
-                _ => return None,
-            };
-            gone.get_or_insert(seat);
-        }
-        gone
+        senate_core::gone_seat_for_recipients(
+            to,
+            intended,
+            |agent| self.roster.is_person(agent),
+            |agent| brief.is_unseated(agent),
+            &self.children,
+        )
     }
 
     /// The seqs of `context`'s relays put to a seat that is gone
@@ -121,22 +93,15 @@ impl Engine {
         let l = self.locale(committee);
         for (question, seat) in gone {
             let shown = self.seat_shown(l, committee, &seat);
-            let mut note = NewEvent::new(
-                committee.clone(),
-                Kind::Note,
-                Address::Speaker,
-                crate::render::seat_removed(l, &shown),
-            )
-            .with_id(derived_event_id(&[
-                "seat-removed",
-                committee.as_str(),
-                &question.seq.to_string(),
-            ]))
-            .in_thread(question.seq)
-            .with_meta(meta::SEAT_REMOVED, json!(seat));
-            if question.from != Address::Speaker {
-                note = note.to(question.from.clone());
-            }
+            let note = senate_core::seat_removed_note_event(
+                committee,
+                question.seq,
+                &question.from,
+                &seat,
+                &shown,
+                l,
+                None,
+            );
             self.append(note).await?;
             if let Some(state) = self.committees.get_mut(committee) {
                 state.seat_removed.insert(question.seq);

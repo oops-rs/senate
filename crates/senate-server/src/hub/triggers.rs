@@ -133,6 +133,7 @@ impl Triggers {
         .with_meta("trigger", stamp);
         let appended = self.hub.commit(event).await?;
         self.hub.triage_deterministic_root(&appended.event).await?;
+        self.hub.note_offline_child_hold(&appended.event).await?;
         Ok(appended)
     }
 

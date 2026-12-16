@@ -539,24 +539,35 @@ impl ServerHub {
     ) -> Option<ChildSenate> {
         let policies = self.child_policies(&seats).await;
         let aliases = self.aliases.read().await;
-        let mut children = self
-            .children
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !policies.is_empty() {
-            naming::name_child_seats(
-                name,
-                &mut seats,
-                &children,
-                &policies,
-                &aliases,
-                &self.seats.snapshot(),
-            );
+        let updated = {
+            let mut children = self
+                .children
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !policies.is_empty() {
+                naming::name_child_seats(
+                    name,
+                    &mut seats,
+                    &children,
+                    &policies,
+                    &aliases,
+                    &self.seats.snapshot(),
+                );
+            }
+            let child = children.get_mut(name)?;
+            child.seats = seats;
+            child.last_seen = Some(chrono::Utc::now());
+            child.clone()
+        };
+        drop(aliases);
+        if let Ok(open) = self.committees().await {
+            for committee in open {
+                if let Err(error) = self.close_gone_seat_questions(&committee).await {
+                    tracing::warn!(%committee, %error, "closing gone child-seat questions failed");
+                }
+            }
         }
-        let child = children.get_mut(name)?;
-        child.seats = seats;
-        child.last_seen = Some(chrono::Utc::now());
-        Some(child.clone())
+        Some(updated)
     }
 
     /// Every secretary relation of this Senate.
@@ -2061,10 +2072,15 @@ impl ServerHub {
             .map_err(log_error)?;
         if info.action == senate_core::CommitteeSeatAction::Join {
             self.name_session(committee, &info.senator, None).await;
-        } else if !keep_alias {
-            info.removed_aliases = self
-                .remove_all_aliases_on_committee(committee, &info.senator)
-                .await?;
+        } else {
+            if let Err(error) = self.close_gone_seat_questions(committee).await {
+                tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
+            }
+            if !keep_alias {
+                info.removed_aliases = self
+                    .remove_all_aliases_on_committee(committee, &info.senator)
+                    .await?;
+            }
         }
         Ok(info)
     }
@@ -2223,7 +2239,100 @@ impl ServerHub {
                     );
                 }
             }
+            if let Err(error) = self.close_gone_seat_questions(&committee).await {
+                tracing::warn!(
+                    %committee,
+                    %error,
+                    "gone-seat question maintenance catch-up failed"
+                );
+            }
         }
+    }
+
+    /// Deterministically close open questions on `committee` whose every
+    /// recipient seat is unseated here or omitted from a child Senate that has
+    /// reported since startup ([`senate_core::gone_seat_for_recipients`]).
+    ///
+    /// Runs without any LLM or built-in session; uses the shared
+    /// `"seat-removed"` derived event ID so concurrent or subsequent speaker
+    /// passes are no-ops.
+    pub async fn close_gone_seat_questions(
+        &self,
+        committee: &CommitteeId,
+    ) -> Result<usize, HubError> {
+        if self.office().is_none() {
+            return Ok(0);
+        }
+        let roster = self.roster_now();
+        let children = self.children();
+        let gone: Vec<(Seq, Address, String)> = {
+            let guard = self.folded(&self.briefs, committee).await?;
+            guard
+                .fold
+                .open_questions()
+                .filter_map(|q| {
+                    senate_core::gone_seat_for_recipients(
+                        &q.to,
+                        q.intended.as_ref(),
+                        |agent| roster.is_person(agent),
+                        |agent| guard.fold.is_unseated(agent),
+                        &children,
+                    )
+                    .map(|seat| (q.seq, q.from.clone(), seat))
+                })
+                .collect()
+        };
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let aliases = self.aliases.read().await.clone();
+        let mut closed = 0;
+        for (seq, from, seat) in gone {
+            let shown = senate_core::format_gone_seat_shown(committee, &seat, &aliases, &roster);
+            let note = senate_core::seat_removed_note_event(
+                committee,
+                seq,
+                &from,
+                &seat,
+                &shown,
+                self.locale,
+                None,
+            );
+            if !self.commit(note).await?.duplicate {
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    }
+
+    /// Deterministically emit an idempotent [`meta::CHILD_OFFLINE`] hold notice
+    /// when a non-question root (`Kind::Request` or `Kind::Note`) targets a
+    /// child Senate known to be offline.
+    ///
+    /// `Kind::Question` roots are left for the Speaker's docket so a human
+    /// Speaker, external desk secretary, or built-in cover worker may answer
+    /// on the child's behalf or explicitly hold it.
+    pub async fn note_offline_child_hold(&self, event: &Event) -> Result<bool, HubError> {
+        if self.office().is_none() || !matches!(event.kind, Kind::Request | Kind::Note) {
+            return Ok(false);
+        }
+        let now = chrono::Utc::now();
+        let children = self.children();
+        let Some((child, desk)) = senate_core::offline_child_target(event, &children, now) else {
+            return Ok(false);
+        };
+        let dealt = self
+            .thread(&event.committee, event.seq)
+            .await?
+            .iter()
+            .filter(|e| e.thread == Some(event.seq))
+            .any(|e| e.meta.contains_key(meta::CHILD_OFFLINE) || e.from == desk);
+        if dealt {
+            return Ok(false);
+        }
+        let note =
+            senate_core::child_offline_hold_note_event(event, &child, now, self.locale, None);
+        Ok(!self.commit(note).await?.duplicate)
     }
 
     /// An answer in a thread the Speaker's desk forwarded from another

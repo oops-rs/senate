@@ -101,6 +101,7 @@ pub mod governance;
 pub mod hub;
 pub mod ids;
 pub mod joint;
+pub mod lifecycle;
 pub mod locale;
 pub mod locator;
 pub mod memory;
@@ -183,6 +184,10 @@ pub use hub::{
     Appended, Hub, HubError, MirrorRef, ReassignRefused, reassign_event, reassign_transition,
 };
 pub use ids::{CommitteeId, EventId, IdError, Name, Seq};
+pub use lifecycle::{
+    child_offline_hold_note_event, format_gone_seat_shown, gone_seat_for_recipients,
+    offline_child_target, seat_removed_note_event, seat_removed_text,
+};
 pub use locale::{Locale, LocaleParseError};
 pub use locator::{Locator, LocatorParseError, Origin};
 pub use memory::{
