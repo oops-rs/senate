@@ -1688,6 +1688,7 @@ impl Engine {
     /// How people are shown a seat, from what the hub said last.
     fn seat_names(&self) -> render::SeatNames<'_> {
         render::SeatNames {
+            display_template: self.hub.workspace_display_template(),
             presence: None,
             aliases: &self.aliases,
             children: &self.children,

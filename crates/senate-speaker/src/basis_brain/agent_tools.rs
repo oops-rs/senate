@@ -240,6 +240,7 @@ impl ToolExecutor for CommitteeSeats {
             agents.push(agent);
         }
         let names = crate::render::SeatNames {
+            display_template: hub.workspace_display_template(),
             aliases: &aliases,
             presence: None,
             children: &children,

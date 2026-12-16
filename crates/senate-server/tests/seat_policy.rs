@@ -134,6 +134,7 @@ async fn admission_allowlist_and_runtime_policy_override_and_reset() {
         SeatPolicyConfig {
             default: CommitteeSeatPolicy::default(),
             committees: per_committee,
+            ..Default::default()
         },
         Some("alice"),
     )
@@ -247,7 +248,7 @@ async fn duplicate_duty_replace_own_replaces_offline_seat_and_refuses_online_or_
                 duplicate_duty: Some(DuplicateDutyPolicy::ReplaceOwn),
                 ..Default::default()
             },
-            committees: BTreeMap::new(),
+            ..Default::default()
         };
     })
     .await;
@@ -348,7 +349,7 @@ async fn duplicate_duty_reject_blocks_duty_notes_and_keep_alias_flag_works() {
                 duplicate_duty: Some(DuplicateDutyPolicy::Reject),
                 ..Default::default()
             },
-            committees: BTreeMap::new(),
+            ..Default::default()
         },
         Some("alice"),
     )
@@ -515,15 +516,34 @@ async fn join_feed_survives_reconnects_and_only_rearms_on_unseat() {
 }
 
 #[tokio::test]
-async fn dotted_workspace_alias_uses_the_registered_display_name() {
+async fn new_committee_inherits_the_senate_template_before_its_first_heartbeat() {
     let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |config| {
         config.roster.principals[0].names = vec!["李小明".into()];
         config.seat_duty_policy = SeatDutyPolicy::Off;
         config.seat_policy =
-            toml::from_str(r#"default_alias_template = "{owner}·{dir}·{branch}""#).unwrap();
+            toml::from_str(r#"default_alias_template = "{owner}·{display_name}-{dir}·{branch}""#)
+                .unwrap();
     })
     .await;
     let c = committee();
+    let policy: CommitteeSeatPolicyInfo = server
+        .request(Method::GET, &api::committee_seat_policy_path(&c), ALICE)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        policy.effective.default_alias_template.as_deref(),
+        Some("{owner}·{display_name}-{dir}·{branch}")
+    );
+    let identity = policy.workspace_identity.unwrap();
+    assert_eq!(identity.person, name("alice"));
+    assert_eq!(identity.display_name.as_deref(), Some("李小明"));
+    assert!(!server.running.hub.committees().await.unwrap().contains(&c));
     let agent = path("codex-1");
     let response = server
         .request(Method::POST, &api::heartbeat_path(&c), ALICE)
@@ -541,7 +561,7 @@ async fn dotted_workspace_alias_uses_the_registered_display_name() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let alias = path("李小明·senate·feat-native-commons-cli");
+    let alias = path("alice·李小明-senate·feat-native-commons-cli");
     let table = server.running.hub.aliases().await.unwrap();
     assert_eq!(table.alias_of(&c, &agent), Some(&alias));
     assert_eq!(table.get(&c, &alias), Some(&agent));

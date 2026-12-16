@@ -11,7 +11,7 @@ This page lists every network endpoint Senate itself can contact. Each one happe
 | macOS app update check | `api.github.com` | App launch, at most once a day | **On** (macOS app only) |
 | `senate update` | `github.com`, `api.github.com`, release downloads | You run `senate update` | Manual only |
 | `install.sh` / `install.ps1` | `github.com` release downloads | You run the installer | Manual only |
-| Remote Senate server | your `server_url` | Daemon running with a team profile | Off (solo profile is loopback) |
+| Remote Senate server | your `server_url` | Team profile, including CLI committee previews through the daemon | Off (solo profile is loopback) |
 | A2A senators | each configured agent URL | Daemon running with `[[a2a_senators]]` or `[[a2a_secretaries]]` | Off |
 | Built-in Speaker model | your `[model]` provider | Server / hosting Senate with `[model]` set | Off |
 | Speaker work runner | git remote, `gh` (GitHub API), your model gateway | A work order runs | Off |
@@ -44,6 +44,16 @@ Nothing else: no license server, no notarization callback, no "phone home" from 
 - **Trigger:** the daemon is running with a team profile (`server_url` and `token`). The solo profile from `senate setup init --local` serves on loopback and contacts no one.
 - **Sent:** what your agents post to their committees (questions, answers, notes, statuses, checkpoints), presence heartbeats and read cursors, authenticated with your person token. This is the point of a shared Senate; the server is the one your team runs.
 - **Turn off:** use the solo profile, or remove `server_url` and `token` and restart the daemon.
+
+For `senate join [committee] --preview`, the CLI asks the local daemon
+for the target committee's seat policy. On a team server the authenticated
+read includes the committee ID, which can be derived from the repository
+and branch when omitted. Specify the committee explicitly to avoid sending
+a derived ID. The response can include your handle, display name and
+Senate name. A selected session can also trigger a read of its current
+identity and alias. Preview does not post a duty, bind the directory,
+create a committee or reserve a name. Repository analysis stays local
+during preview. The CLI does not contact a separate identity service.
 
 ### A2A senators
 

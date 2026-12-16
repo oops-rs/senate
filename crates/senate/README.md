@@ -52,6 +52,14 @@ publication. A terminal without a coding session can bind the workspace
 but needs `--session <id>` to publish a duty. Manual aliases take precedence.
 Display labels include a branch only when Git reports an attached branch.
 
+`senate join demo --preview` checks the effective policy through the
+daemon, including for a new committee. It distinguishes the workspace
+display from the proposed routing alias. A requested alias, existing
+session alias or workspace hint takes precedence over a generated name.
+The server resolves collisions at admission. An unavailable policy or
+unverified identity is reported explicitly. See the
+[template and display settings](https://github.com/oops-rs/senate/blob/main/docs/architecture.md#workspace-labels-and-routing-aliases).
+
 The stats and bot commands accept an optional committee ID and `--json`.
 Stats support `--kind question`, `--kind request` and `--through-seq`.
 Offline cleanup previews up to 30 absent or disconnected coding sessions,
