@@ -286,6 +286,42 @@ async fn the_request_author_can_follow_up_with_the_assignee_and_other_writers() 
         ] {
             desk.session_start_as(session, inbox, agent).await.unwrap();
         }
+        // Sharing an owner does not make an agent a human requester. Seat
+        // the intended recipient before granting Alice's agents this task.
+        let hub = &desk.senate().daemon.hub;
+        let mut joins = hub.subscribe_joins().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !hub
+                .committee_agents(&committee())
+                .await
+                .unwrap()
+                .contains(&path("codex"))
+            {
+                joins.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let grant = senate_core::SeatGrant {
+            committee: committee(),
+            target_seat: path("codex"),
+            granted_by: name("alice"),
+            grantee: name("alice"),
+            include_their_agents: true,
+            expires_at: None,
+            note: None,
+        };
+        hub.append(
+            NewEvent::new(
+                committee(),
+                Kind::Note,
+                senator("alice"),
+                "Authorize collaboration",
+            )
+            .with_meta(meta::SEAT_GRANT, grant.value()),
+        )
+        .await
+        .unwrap();
         let request: Posted = desk
             .ipc(Request::Ask {
                 session: Laptop::session("author"),
@@ -297,6 +333,12 @@ async fn the_request_author_can_follow_up_with_the_assignee_and_other_writers() 
                 thread: None,
             })
             .await;
+        let thread = hub.thread(&committee(), request.seq).await.unwrap();
+        let verdict = thread
+            .iter()
+            .find_map(senate_core::TriagePayload::of)
+            .unwrap();
+        assert_eq!(verdict.rule.as_deref(), Some(senate_core::RULE_SEAT_GRANT));
         assignee.wait_for("Update the retry tests.").await;
 
         let answer = desk
