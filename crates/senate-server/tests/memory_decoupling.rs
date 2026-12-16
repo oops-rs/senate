@@ -564,6 +564,31 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     restarted.running.shutdown().await.unwrap();
 }
 
+async fn poll_digest(
+    server: &TestServer,
+    orchard: &CommitteeId,
+) -> senate_core::secretary_work::IntelligentTaskItem {
+    let listed: SecretaryWorkReply = work_call(
+        server,
+        ALICE,
+        SEC1,
+        SecretaryWorkOp::ListIntelligentTasks {
+            committee: Some(orchard.clone()),
+            kind: Some(IntelligentTaskKind::MemoryDigest),
+            include_closed: false,
+        },
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let SecretaryWorkReply::IntelligentTasks { tasks } = listed else {
+        panic!("expected IntelligentTasks");
+    };
+    assert_eq!(tasks.len(), 1);
+    tasks.into_iter().next().unwrap()
+}
+
 #[tokio::test]
 async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_early_events() {
     let dir = tempfile::tempdir().unwrap();
@@ -597,7 +622,9 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
         all_seqs.push(ev.event.seq);
     }
 
-    // First scan MUST select the OLDEST 200 events (all_seqs[0..200]), never truncating early events!
+    // Public polling alone must discover the first window. A later explicit
+    // scan must resolve to exactly the same work.
+    let offered = poll_digest(&server, &orchard).await;
     let batch1_tasks = server
         .running
         .hub
@@ -608,6 +635,7 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
         .into_iter()
         .find(|t| t.kind == IntelligentTaskKind::MemoryDigest)
         .unwrap();
+    assert_eq!(offered, batch1);
     assert_eq!(batch1.input_refs, all_seqs[..DIGEST_WINDOW]);
     assert_eq!(batch1.from_seq, all_seqs[0]);
     assert_eq!(batch1.through_seq, all_seqs[DIGEST_WINDOW - 1]);
@@ -633,7 +661,7 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
             .with_meta(
                 meta::DIGEST,
                 DigestPayload {
-                    trigger: DigestTrigger::Daily,
+                    trigger: DigestTrigger::Quiet,
                     from: batch1.from_seq,
                     through: batch1.through_seq,
                     points: vec![DigestPoint {
@@ -721,25 +749,7 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
     .unwrap();
 
     // Completing batch 1 automatically queued batch 2 for the remaining 45 events (200..245)!
-    let listed: SecretaryWorkReply = work_call(
-        &server,
-        ALICE,
-        SEC1,
-        SecretaryWorkOp::ListIntelligentTasks {
-            committee: Some(orchard.clone()),
-            kind: Some(IntelligentTaskKind::MemoryDigest),
-            include_closed: false,
-        },
-    )
-    .await
-    .json()
-    .await
-    .unwrap();
-    let SecretaryWorkReply::IntelligentTasks { tasks } = listed else {
-        panic!("expected IntelligentTasks");
-    };
-    assert_eq!(tasks.len(), 1);
-    let batch2 = &tasks[0];
+    let batch2 = poll_digest(&server, &orchard).await;
     assert_eq!(batch2.state, IntelligentTaskState::Pending);
     assert_eq!(batch2.input_refs, all_seqs[DIGEST_WINDOW..]);
     assert_eq!(batch2.from_seq, all_seqs[DIGEST_WINDOW]);
