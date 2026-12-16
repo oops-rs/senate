@@ -2964,8 +2964,8 @@ impl Store {
         )?)
     }
 
-    /// Live aliases are resolved from the committee table. For older seats
-    /// return only actual name matches, without a query per retained session.
+    /// Resolve live aliases against the current committee table. Historical
+    /// presentation names and retired aliases are never transcript keys.
     pub(crate) fn context_candidates(
         &self,
         label: Option<&str>,
@@ -2974,10 +2974,7 @@ impl Store {
             return self.live_sessions();
         };
         let columns = self.session_cols();
-        let sql = format!(
-            "SELECT {columns} FROM sessions LEFT JOIN history_names USING(session_id)
-             WHERE state = 'live' OR agent = ?1 OR alias = ?1 OR shown = ?1"
-        );
+        let sql = format!("SELECT {columns} FROM sessions WHERE state = 'live' OR agent = ?1");
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([label], session_from_row)?;

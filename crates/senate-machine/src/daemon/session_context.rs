@@ -163,16 +163,20 @@ impl Front {
         })
         .await
         .map_err(IpcError::internal)??;
-        let session = if let Some(found) = exact {
-            found
-        } else {
+        let resolve_name = || async {
+            // The listing cache can outlive a rename or remote reassignment.
+            // If the server is unavailable only primary names can match.
             let aliases = if role.is_none() && label.is_some() {
-                shared.session_aliases().await
+                tokio::time::timeout(Duration::from_secs(2), shared.api.aliases())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
             } else {
                 None
             };
             let lookup = shared.clone();
             let role = role.clone();
+            let committee = committee.clone();
             let label = label.map(str::to_owned);
             let actor = caller.clone();
             tokio::task::spawn_blocking(move || {
@@ -217,7 +221,7 @@ impl Front {
                                 current.push(s);
                             }
                         } else {
-                            // The joined query already matched this historical name.
+                            // Only an exact historical primary matched this query.
                             older.push(s);
                         }
                     } else if s.is_live() {
@@ -232,12 +236,22 @@ impl Front {
             })
             .await
             .map_err(IpcError::internal)??
-            .ok_or_else(missing)?
+            .ok_or_else(missing)
+        };
+        let (session, via_alias) = if let Some(found) = exact {
+            (found, false)
+        } else {
+            let found = resolve_name().await?;
+            let via_alias = role.is_none() && label.is_some_and(|n| n != found.agent.as_str());
+            (found, via_alias)
         };
         if shared.hosts.unpublished(&session.session_id) {
             return Err(missing());
         }
         let authorize = || async {
+            if via_alias && resolve_name().await?.session_id != session.session_id {
+                return Err(missing());
+            }
             if let Some(actor) = &caller
                 && actor.session_id != session.session_id
             {
@@ -416,7 +430,23 @@ mod tests {
     -> anyhow::Result<()> {
         use senate_core::alias::{CommitteeAliases, KnownAliases};
         let home = tempfile::tempdir()?;
-        let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
+        let current = Arc::new(Mutex::new(CommitteeAliases::new()));
+        let service = current.clone();
+        let transport: crate::client::LocalTransport = Arc::new(move |req| {
+            assert_eq!(req.url().path(), "/v1/committee-aliases");
+            let body = serde_json::to_string(&*lock(&service)).unwrap();
+            Box::pin(async move {
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(reqwest::Body::from(body))
+                    .map_err(std::io::Error::other)?
+                    .into())
+            })
+        });
+        let front = Arc::new(
+            machines::tests::test_front_with(home.path(), "studio", Some(transport)).await,
+        );
         let shared = front.primary();
         let committee = CommitteeId::new("team")?;
         let inspect = || {
@@ -438,10 +468,23 @@ mod tests {
             table
                 .set(&committee, "reviewer".parse()?, id.parse()?)
                 .unwrap();
+            *lock(&current) = table.clone();
             *lock(&shared.display_aliases) = Some((Instant::now(), KnownAliases::Scoped(table)));
             assert_eq!(inspect().await.unwrap().session_id, id);
             shared.remember_history_name(&shared.store.session(id)?.unwrap())?;
+            // A remote rename while waiting leaves the display cache stale.
+            let guard = shared.history_index.lock().await;
+            let mut queued = Box::pin(inspect());
+            tokio::select! {
+                _ = front.context_waiting.notified() => {}
+                _ = &mut queued => panic!("expected a queued read"),
+            }
+            *lock(&current) = CommitteeAliases::new();
+            drop(guard);
+            assert!(queued.await.is_err(), "renamed during lock wait");
+            assert!(inspect().await.is_err(), "cached alias");
             shared.store.set_session_state(id, SessionState::Ended)?;
+            assert!(inspect().await.is_err(), "retired alias");
         }
         assert!(inspect().await.is_err());
         for i in 0..64 {
@@ -452,7 +495,22 @@ mod tests {
             shared.store.set_session_state(&id, SessionState::Ended)?;
         }
         assert!(shared.store.context_candidates(Some("missing"))?.is_empty());
-        assert_eq!(shared.store.context_candidates(Some("reviewer"))?.len(), 2);
+        assert!(
+            shared
+                .store
+                .context_candidates(Some("reviewer"))?
+                .is_empty()
+        );
+        assert_eq!(shared.store.context_candidates(Some("first"))?.len(), 1);
+        shared
+            .store
+            .remember_history_name("first", None, "Display·Only")?;
+        assert!(
+            shared
+                .store
+                .context_candidates(Some("Display·Only"))?
+                .is_empty()
+        );
         let exact = front
             .session_context(
                 Some(std::process::id()),
