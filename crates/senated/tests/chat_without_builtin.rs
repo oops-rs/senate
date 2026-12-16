@@ -36,6 +36,21 @@ alice = ["codex-desk"]
 handle = "alice"
 accounts = [{{ platform = "chat", id = "{ALICE_USER}" }}]
 
+[[roster.principals]]
+handle = "ops"
+kind = "team"
+accounts = [{{ platform = "chat", id = "u_ops_team" }}]
+
+[[roster.principals]]
+handle = "carol"
+committees = ["allowed-only"]
+accounts = [{{ platform = "chat", id = "u_carol" }}]
+
+[[roster.principals]]
+handle = "automation"
+kind = "service"
+accounts = [{{ platform = "chat", id = "u_service" }}]
+
 [[roster.agents]]
 name = "codex-desk"
 owner = "alice"
@@ -61,6 +76,14 @@ async fn wait_post(fake: &FakeChat, label: &str, pred: impl Fn(&Post) -> bool) -
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("timed out waiting for {label}; posts={:#?}", fake.posts());
+}
+
+// The coordinator drains startup replay before servicing unbound mentions.
+async fn wait_for_replay(fake: &FakeChat) {
+    fake.deliver(Message::mention("unbound", GUEST_USER, "probe", "/status"))
+        .await
+        .unwrap();
+    wait_post(fake, "startup replay", |p| p.replies_to("probe")).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -310,9 +333,9 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
         .start()
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_replay(&fake2).await;
     assert!(
-        fake2.posts().is_empty(),
+        fake2.posts().len() == 1,
         "restart must not replay already-mirrored posts (before={posts_before_restart}, after={:#?})",
         fake2.posts()
     );
@@ -324,52 +347,10 @@ async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_com
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("security_chat.db");
 
-    let config_str = format!(
-        r#"
-listen = "127.0.0.1:0"
-database_url = 'sqlite:{}'
-locale = "en"
-
-[roster]
-speaker = "senator::alice"
-
-[roster.secretaries]
-alice = ["codex-desk"]
-
-[[roster.principals]]
-handle = "alice"
-accounts = [{{ platform = "chat", id = "{ALICE_USER}" }}]
-
-[[roster.principals]]
-handle = "ops"
-kind = "team"
-accounts = [{{ platform = "chat", id = "u_ops_team" }}]
-
-[[roster.principals]]
-handle = "carol"
-committees = ["allowed-only"]
-accounts = [{{ platform = "chat", id = "u_carol" }}]
-
-[[roster.agents]]
-name = "codex-desk"
-owner = "alice"
-
-[[roster.agents]]
-name = "claude-worker"
-owner = "alice"
-
-[[tokens]]
-person = "alice"
-token = "tok-alice"
-"#,
-        db.display()
-    );
-    let make_cfg = || SenatedConfig::from_toml_str(&config_str).unwrap();
-
     let (fake, gateway) = FakeChat::new();
-    let daemon = Assembly::new(make_cfg())
+    let daemon = Assembly::new(zero_builtin_config(&db))
         .without_speaker()
-        .chat_gateway(gateway)
+        .chat_gateway(gateway.clone())
         .unwrap()
         .start()
         .await
@@ -462,18 +443,47 @@ token = "tok-alice"
 
     let refund = CommitteeId::new("refund-v2").unwrap();
 
-    // 4. In bound group: `@SenateBot /decide ...` fails for `ops` (Team), succeeds for `alice` (Person)!
-    fake.deliver(Message::mention(
-        GROUP,
-        "u_ops_team",
-        "m_team_dec",
-        "@SenateBot /decide Team cannot confirm formal decisions",
-    ))
-    .await
-    .unwrap();
-    let team_dec_refused =
-        wait_post(&fake, "team decide refusal", |p| p.replies_to("m_team_dec")).await;
-    assert!(team_dec_refused.markdown.contains("Only a person"));
+    // The same command has no decision authority from a simulation, team or service.
+    let simulated = gateway
+        .simulate(senate_core::chat_sim::SimRequest {
+            committee: refund.clone(),
+            from: "alice".parse().unwrap(),
+            by: "alice".parse().unwrap(),
+            text: "/decide Simulated vote".into(),
+            group: None,
+            reply_to: None,
+            ambient: false,
+            live: false,
+        })
+        .await
+        .unwrap();
+    for sender in ["u_ops_team", "u_service"] {
+        fake.deliver(Message::mention(
+            GROUP,
+            sender,
+            sender,
+            "@SenateBot /decide Cannot confirm formal decisions",
+        ))
+        .await
+        .unwrap();
+        let refusal = wait_post(&fake, sender, |p| p.replies_to(sender)).await;
+        assert!(refusal.markdown.contains("Only a person"));
+    }
+    // The coordinator has processed the preceding chat by the time it replies.
+    let transcript = gateway
+        .sim_transcript(&refund, &simulated.message_ref)
+        .await
+        .unwrap();
+    assert!(transcript.speaker_posts_after(0).any(|p| {
+        p.text
+            .contains("Simulated messages do not record decisions")
+    }));
+    assert!(
+        !fake
+            .posts()
+            .iter()
+            .any(|p| p.replies_to(&simulated.message_ref))
+    );
     assert!(
         daemon
             .hub
@@ -576,13 +586,6 @@ token = "tok-alice"
         ))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        fake.posts().len(),
-        posts_at_priv,
-        "private decision must never mirror to external chat group"
-    );
-
     fake.deliver(Message::mention(
         GROUP,
         ALICE_USER,
@@ -595,6 +598,11 @@ token = "tok-alice"
         p.replies_to("m_priv_brief")
     })
     .await;
+    assert_eq!(
+        fake.posts().len(),
+        posts_at_priv + 1,
+        "only the refusal should be posted"
+    );
     assert!(priv_cmd_refused.markdown.contains("Private committees"));
     assert!(!priv_cmd_refused.markdown.contains("TOP SECRET"));
 
@@ -602,14 +610,14 @@ token = "tok-alice"
 
     // Restart over SQLite: private-era decision must STILL never be backfilled!
     let (fake2, gateway2) = FakeChat::new();
-    let daemon2 = Assembly::new(make_cfg())
+    let daemon2 = Assembly::new(zero_builtin_config(&db))
         .without_speaker()
         .chat_gateway(gateway2)
         .unwrap()
         .start()
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_replay(&fake2).await;
     assert!(
         !fake2
             .posts()
