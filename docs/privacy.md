@@ -114,6 +114,7 @@ during preview. The CLI does not contact a separate identity service.
 
 - **Host:** a machine you pair with explicitly, on your LAN or mesh.
 - **Trigger:** `[remote] experimental = true` on the target plus an administrator's pairing. See [Remote Machines](remote-machines.md).
+- **Local keys.** New paired-device and host TLS keys created by the CLI are unencrypted owner-only files under `$SENATE_HOME/remote/`, including on macOS. Processes running as your user can read them. Exclude them from shared backups. Existing macOS Keychain items stay in Keychain. Local use over SSH does not require device pairing.
 - **Turn off:** it is off unless you enable it.
 
 ### Incoming webhooks

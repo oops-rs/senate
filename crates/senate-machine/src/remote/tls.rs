@@ -25,6 +25,29 @@ fn key(
     ))
 }
 
+/// Load and validate once, before binding. Both TLS configurations share
+/// the parsed signer and never need to reopen Keychain during shutdown.
+pub(super) async fn host_key(
+    dir: &Path,
+    identity: &Identity,
+) -> anyhow::Result<Arc<rustls::sign::CertifiedKey>> {
+    let load = |dir: &Path, identity: &Identity| {
+        let (cert, secret) = key(dir, identity)?;
+        Ok(Arc::new(rustls::sign::CertifiedKey::from_der(
+            cert,
+            secret,
+            &ring_provider(),
+        )?))
+    };
+    #[cfg(target_os = "macos")]
+    if identity.keychain {
+        let identity = identity.clone();
+        let dir = dir.to_owned();
+        return super::read_host_key(move || load(&dir, &identity)).await;
+    }
+    load(dir, identity)
+}
+
 /// `rustls 0.23.48` deprecated the `ring` provider in favour of post-quantum
 /// `aws-lc-rs`; Senate intentionally keeps the pure-Rust/ring feature set.
 #[allow(deprecated)]
@@ -36,7 +59,7 @@ pub(super) fn client(dir: &Path, machine: &Machine) -> anyhow::Result<Arc<Client
     client_with(
         &machine.host,
         &machine.identity.cert,
-        machine.identity.secret(dir)?,
+        machine.identity.client_secret(dir)?,
     )
 }
 
@@ -125,7 +148,6 @@ impl ClientCertVerifier for Clients {
 pub(super) fn server(service: &Arc<Service>, pairing: bool) -> anyhow::Result<Arc<ServerConfig>> {
     let provider = ring_provider();
     let algorithms = provider.signature_verification_algorithms;
-    let (cert, secret) = key(&service.dir, &service.identity)?;
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(Clients {
@@ -133,7 +155,9 @@ pub(super) fn server(service: &Arc<Service>, pairing: bool) -> anyhow::Result<Ar
             pairing,
             algorithms,
         }))
-        .with_single_cert(cert, secret)?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            service.signing_key.clone(),
+        )));
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.max_early_data_size = 0;
     config.send_tls13_tickets = 0;
@@ -159,8 +183,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         #[cfg(windows)]
         crate::win::OwnerOnly::current()?.apply(dir.path())?;
-        let host = Identity::create(dir.path(), true)?;
-        let client_identity = Identity::create(dir.path(), true)?;
+        let host = Identity::create(dir.path())?;
+        let client_identity = Identity::create(dir.path())?;
         let policy = authority::Policy {
             revision: 1,
             listener: authority::Listener {
@@ -169,7 +193,7 @@ mod tests {
             },
         };
         let service = Arc::new(Service {
-            dir: dir.path().into(),
+            signing_key: host_key(dir.path(), &host).await?,
             at: policy.listener.at,
             identity: host,
             authority: authority::Store::isolated(dir.path()),

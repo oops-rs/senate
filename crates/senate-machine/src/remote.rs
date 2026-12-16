@@ -651,7 +651,9 @@ fn create_private_dir(path: &Path) -> anyhow::Result<()> {
     }
     let metadata = std::fs::symlink_metadata(path)?;
     ensure!(
-        metadata.is_dir() && crate::fsmode::private(path, &metadata),
+        metadata.is_dir()
+            && owned_by_me(path, &metadata)
+            && crate::fsmode::private(path, &metadata),
         "remote state directory must be private"
     );
     Ok(())
@@ -715,7 +717,7 @@ fn read<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     let file = crate::fsmode::no_follow(std::fs::OpenOptions::new().read(true)).open(path)?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && crate::fsmode::private(path, &meta),
+        meta.is_file() && owned_by_me(path, &meta) && crate::fsmode::private(path, &meta),
         "remote state file must be private"
     );
     Ok(serde_json::from_reader(file)?)
@@ -740,34 +742,33 @@ fn locked<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+// A legacy credential may be inaccessible after an ad-hoc signature changes.
+// Do not prompt, export it to disk, or silently generate a different identity.
+#[cfg(target_os = "macos")]
+fn legacy_key(account: &str) -> anyhow::Result<Vec<u8>> {
+    use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
+    let mut results = ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .service("dev.senate.remote")
+        .account(account)
+        .skip_authenticated_items(true)
+        .load_data(true)
+        .search()
+        .context("legacy remote key unavailable without Keychain interaction")?;
+    match results.pop() {
+        Some(SearchResult::Data(bytes)) => Ok(bytes),
+        _ => bail!("legacy remote key unavailable without Keychain interaction"),
+    }
+}
+
 impl Identity {
-    fn create(dir: &Path, _isolated_test: bool) -> anyhow::Result<Self> {
+    fn create(dir: &Path) -> anyhow::Result<Self> {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
         let id = uuid::Uuid::new_v4().to_string();
         let secret = signing_key.serialize_der();
-        #[cfg(all(target_os = "macos", not(test)))]
-        if !_isolated_test {
-            match security_framework::passwords::set_generic_password(
-                "dev.senate.remote",
-                &id,
-                &secret,
-            ) {
-                Ok(()) => {
-                    return Ok(Self {
-                        cert: URL_SAFE_NO_PAD.encode(cert.der()),
-                        key: id,
-                        keychain: true,
-                    });
-                }
-                // errSecNotAvailable and errSecNoSuchKeychain. An ACL error
-                // or an operator denying Keychain access is not a fallback.
-                Err(error) if matches!(error.code(), -25291 | -25294) => {}
-                Err(error) => {
-                    return Err(error).context("store remote private key in macOS Keychain");
-                }
-            }
-        }
+        // A daemon must be able to restart after a local rebuild over SSH.
+        // Use the same owner-only storage as the other CLI platforms.
         save_new(
             &dir.join(format!("key-{id}.json")),
             &URL_SAFE_NO_PAD.encode(secret),
@@ -786,16 +787,32 @@ impl Identity {
         );
         if self.keychain {
             #[cfg(target_os = "macos")]
-            return security_framework::passwords::get_generic_password(
-                "dev.senate.remote",
-                &self.key,
-            )
-            .context("read Senate device key from Keychain");
+            return legacy_key(&self.key);
             #[cfg(not(target_os = "macos"))]
             bail!("this key is in a macOS Keychain");
         }
         let encoded: String = read(&dir.join(format!("key-{}.json", self.key)))?;
         Ok(URL_SAFE_NO_PAD.decode(encoded)?)
+    }
+
+    // Client::open is synchronous, including when a compute node starts.
+    // Bound the same legacy lookup without blocking on a Tokio worker join.
+    fn client_secret(&self, dir: &Path) -> anyhow::Result<Vec<u8>> {
+        #[cfg(target_os = "macos")]
+        if self.keychain {
+            let identity = self.clone();
+            let dir = dir.to_owned();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("senate-client-key".into())
+                .spawn(move || {
+                    let _ = tx.send(identity.secret(&dir));
+                })?;
+            return rx
+                .recv_timeout(Duration::from_secs(3))
+                .context("legacy remote client key unavailable")?;
+        }
+        self.secret(dir)
     }
 
     fn remove(&self, dir: &Path) {
@@ -990,13 +1007,13 @@ pub fn authorize_isolated_test(
     authority::test_authorize(authority::Store::isolated(&root), args, answer)
 }
 
-fn host_identity(dir: &Path, isolated: bool) -> anyhow::Result<Identity> {
+fn host_identity(dir: &Path) -> anyhow::Result<Identity> {
     create_private_dir(dir)?;
     let path = dir.join("host.json");
     if path.exists() {
         return read(&path);
     }
-    let identity = Identity::create(dir, isolated)?;
+    let identity = Identity::create(dir)?;
     if let Err(error) = save_new(&path, &identity) {
         identity.remove(dir);
         return Err(error);
@@ -1020,7 +1037,7 @@ fn prepare_listener(paths: &Paths, at: SocketAddr, isolated: bool) -> anyhow::Re
         "remote listen needs an exact unicast address and nonzero port"
     );
     paths.ensure_home()?;
-    let identity = host_identity(&state_dir(paths), isolated)?;
+    let identity = host_identity(&state_dir(paths))?;
     let host_pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
     authority::encode(authority::Listener { at, host_pin })
 }
@@ -1062,7 +1079,7 @@ struct State {
 }
 
 pub(crate) struct Service {
-    dir: PathBuf,
+    signing_key: Arc<rustls::sign::CertifiedKey>,
     at: SocketAddr,
     identity: Identity,
     authority: authority::Store,
@@ -1086,6 +1103,25 @@ async fn accept_remote(listener: Option<&TcpListener>) -> std::io::Result<(TcpSt
     }
 }
 
+// A blocked Security.framework call cannot be aborted. Tokio waits for
+// spawn_blocking workers on runtime drop, so isolate this single read on
+// a thread that owns no daemon state, sockets or database handles.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) async fn read_host_key<T: Send + 'static>(
+    read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("senate-host-key".into())
+        .spawn(move || {
+            let _ = tx.send(read());
+        })?;
+    tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .context("remote host key lookup timed out")?
+        .context("remote host key worker stopped")?
+}
+
 impl Service {
     pub(crate) async fn open(paths: &Paths) -> anyhow::Result<Option<(Arc<Self>, TcpListener)>> {
         let config = read_config(paths)?;
@@ -1104,17 +1140,23 @@ impl Service {
             return Ok(None);
         };
         let generation = profile.generation;
-        let devices = profile.live_devices(now());
         let at = policy.listener.at;
         let dir = state_dir(paths);
         let identity: Identity = read(&dir.join("host.json"))
             .context("prepare the approved host identity as the daemon user")?;
-        identity.secret(&dir)?;
         let host_pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
         ensure!(
             host_pin == policy.listener.host_pin,
             "local host key differs from the administrator policy"
         );
+        let signing_key = tls::host_key(&dir, &identity).await?;
+        let current = authority.read()?;
+        ensure!(
+            current.generation >= generation && current.policy.as_ref() == Some(&policy),
+            "remote administrator policy changed during startup"
+        );
+        let generation = current.generation;
+        let devices = current.live_devices(now());
         tracing::warn!(
             "remote access is experimental; starting the administrator-approved listener"
         );
@@ -1123,7 +1165,7 @@ impl Service {
             .context("bind the configured remote address")?;
         let audit = audit::Audit::open(&dir)?;
         let service = Arc::new(Self {
-            dir,
+            signing_key,
             at: listener.local_addr()?,
             identity,
             authority,
@@ -1156,12 +1198,12 @@ impl Service {
     #[cfg(test)]
     pub(crate) async fn for_test(dir: &Path) -> anyhow::Result<(Arc<Self>, TcpListener)> {
         create_private_dir(dir)?;
-        let identity = Identity::create(dir, true)?;
+        let identity = Identity::create(dir)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let at = listener.local_addr()?;
         let host_pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
         let service = Arc::new(Self {
-            dir: dir.to_path_buf(),
+            signing_key: tls::host_key(dir, &identity).await?,
             at,
             identity,
             authority: authority::Store::isolated(dir),
@@ -2629,7 +2671,7 @@ impl Client {
         let machine = Machine {
             at: offer.at,
             host: offer.host,
-            identity: Identity::create(&dir, isolated_test)?,
+            identity: Identity::create(&dir)?,
         };
         let result = async {
             let client = Client {
@@ -2681,6 +2723,13 @@ impl Service {
     ) -> anyhow::Result<()> {
         let ordinary = tls::server(&self, false)?;
         let pairing = tls::server(&self, true)?;
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return Ok(());
+        }
+        if !self.fixed_authority {
+            self.refresh_authority()?;
+        }
+        front.publish_remote(self.clone());
         let limits = Arc::new(limits::Limits::default());
         let mut backoff = limits::AcceptBackoff::default();
         let mut connections = tokio::task::JoinSet::new();
@@ -4223,6 +4272,66 @@ mod tests {
 #[cfg(test)]
 mod experimental_tests {
     use super::*;
+
+    #[test]
+    fn runtime_can_drop_while_host_key_read_is_still_blocked() -> anyhow::Result<()> {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (done, dropped) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || -> anyhow::Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            runtime.block_on(async {
+                let (started, waiting) = oneshot::channel();
+                let task = tokio::spawn(read_host_key(move || {
+                    let _ = started.send(());
+                    Ok(blocked.recv()?)
+                }));
+                waiting.await?;
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                Ok::<_, anyhow::Error>(())
+            })?;
+            drop(runtime);
+            done.send(())?;
+            Ok(())
+        });
+        // A spawn_blocking implementation would deadlock here until release.
+        let result = dropped.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        thread.join().expect("runtime thread")?;
+        result?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_host_key_lookup_is_bounded() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let result = read_host_key(move || Ok(blocked.recv()?)).await;
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        drop(release);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_key_is_private_and_shared_by_both_tls_modes() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("remote");
+        let (service, _listener) = Service::for_test(&home).await?;
+        let id = &service.identity;
+        assert!(!id.keychain);
+        let key = home.join(format!("key-{}.json", id.key));
+        assert_eq!(key.metadata()?.permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+        assert!(id.secret(&home).is_err());
+        std::fs::remove_file(&key)?;
+        tls::server(&service, false)?;
+        tls::server(&service, true)?;
+        assert!(tls::host_key(&home, id).await.is_err());
+        assert!(!key.exists());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn configured_listener_without_opt_in_leaves_no_remote_state() -> anyhow::Result<()> {

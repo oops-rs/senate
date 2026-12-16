@@ -25,7 +25,7 @@ pub(crate) struct Front {
     pub(super) observe: Option<Arc<senate_observe::Registry>>,
     #[cfg(target_os = "macos")]
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
-    pub(super) remote: Option<Arc<crate::remote::Service>>,
+    pub(super) remote: std::sync::OnceLock<Arc<crate::remote::Service>>,
     relay: Arc<Relay>,
     #[cfg(target_os = "macos")]
     pub(super) scope: Option<Arc<crate::mac_scope::Scope>>,
@@ -88,7 +88,7 @@ impl Front {
             observe: None,
             #[cfg(target_os = "macos")]
             observe_consent: None,
-            remote: None,
+            remote: Default::default(),
             senates: vec![senate],
             relay,
             #[cfg(target_os = "macos")]
@@ -962,13 +962,17 @@ impl Front {
         }
     }
 
+    pub(crate) fn publish_remote(&self, service: Arc<crate::remote::Service>) {
+        self.remote.get_or_init(|| service);
+    }
+
     pub(super) fn dispatch_remote_control(&self, command: crate::remote::Control) -> Reply {
         match command {
             crate::remote::Control::PrepareEnable { listen } => wrap(
                 crate::remote::prepare_enable(&Paths::new(&self.primary().home), listen)
                     .map_err(|error| IpcError::bad_request(error.to_string())),
             ),
-            command => match &self.remote {
+            command => match self.remote.get() {
                 Some(remote) => wrap(
                     remote
                         .control(command)

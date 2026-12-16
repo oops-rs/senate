@@ -98,9 +98,9 @@ impl Hub {
     /// A control plane whose Senate server is `local`.
     async fn start_with(local: Option<crate::client::LocalTransport>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut front = test_front_with(&dir.path().join("home"), "studio", local).await;
+        let front = test_front_with(&dir.path().join("home"), "studio", local).await;
         let (service, listener) = Service::for_test(&dir.path().join("remote")).await.unwrap();
-        front.remote = Some(service.clone());
+        assert!(front.remote.set(service.clone()).is_ok());
         let front = Arc::new(front);
         let (stop, shutdown) = watch::channel(false);
         tokio::spawn(service.clone().serve(listener, front.clone(), shutdown));
@@ -3795,4 +3795,45 @@ async fn machines_a_burst_of_session_changes_is_one_listing_and_the_last_arrives
     .await;
     let listed = node.listed.load(Ordering::SeqCst) - before;
     assert!(listed <= 4, "listed {listed} times for 40 changes");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_ipc_and_shutdown_do_not_wait_for_remote_key_access() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let front = Arc::new(test_front(&dir.path().join("home")).await);
+    let socket = dir.path().join("bridge.sock");
+    let listener = crate::local::Listener::bind(&socket)?;
+    let (shutdown, rx) = watch::channel(false);
+    let (started, reading) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let open = async move {
+        crate::remote::read_host_key(move || {
+            let _ = started.send(());
+            blocked.recv()?;
+            Ok(())
+        })
+        .await?;
+        Ok(None)
+    };
+    let handle = crate::daemon::DaemonHandle {
+        tasks: vec![
+            tokio::spawn(crate::daemon::serve_ipc(
+                front.clone(),
+                listener,
+                rx.clone(),
+            )),
+            tokio::spawn(crate::daemon::serve_remote(front.clone(), open, rx)),
+        ],
+        front,
+        shutdown,
+        socket: socket.clone(),
+    };
+    within(reading).await?;
+    let pong = crate::ipc::request::<crate::ipc::Pong>(&socket, &Request::Ping, WAIT, WAIT).await?;
+    assert_eq!(pong.pid, std::process::id());
+    within(handle.shutdown()).await;
+    assert!(!socket.exists());
+    release.send(())?;
+    Ok(())
 }
