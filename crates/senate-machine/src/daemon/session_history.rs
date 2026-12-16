@@ -64,7 +64,7 @@ fn sources<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Sources {
 struct Snapshot {
     sources: Arc<Sources>,
     index: Option<(u64, u64)>,
-    pending: bool,
+    pending: Option<SessionIndexProgress>,
 }
 
 /// What a pass writes about a session whatever its transcript holds
@@ -147,14 +147,19 @@ impl Default for Background {
 
 impl Background {
     pub(super) fn progress(&self) -> Option<SessionIndexProgress> {
-        lock(&self.status).progress
+        lock(&self.status).progress()
     }
 }
 
 impl Status {
+    // Stats also consults this between passes, when no worker is active.
+    fn progress(&self) -> Option<SessionIndexProgress> {
+        self.progress.or_else(|| self.last_pass.as_ref()?.pending)
+    }
+
     fn covers(&self, observed: &Sources, index: Option<(u64, u64)>) -> bool {
         self.last_pass.as_ref().is_some_and(|pass| {
-            !pass.pending && pass.index == index && pass.sources.as_ref() == observed
+            pass.pending.is_none() && pass.index == index && pass.sources.as_ref() == observed
         })
     }
 
@@ -267,7 +272,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     let mut snapshot = Snapshot {
         sources: Arc::new(sources(&sessions)),
         index: Index::identity(&shared.home),
-        pending: false,
+        pending: None,
     };
     if sessions.is_empty() && snapshot.index.is_none() {
         return Ok(snapshot);
@@ -317,6 +322,8 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
         retain_registered(shared, &mut index)?;
         index
     };
+    let mut capped = 0;
+    let mut indexed = 0;
     for (position, old) in sessions.into_iter().enumerate() {
         if *shutdown.borrow() {
             break;
@@ -384,7 +391,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
             if more && slice == MAX_SLICES {
                 // Yield to later sessions, but keep search results partial
                 // until a subsequent pass finishes this source.
-                snapshot.pending = true;
+                capped += 1;
                 written.remove(&old.session_id);
             }
             if changed || more {
@@ -394,14 +401,14 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                 break;
             }
         }
-        lock(&shared.history_background.status).progress = Some(SessionIndexProgress {
-            indexed: position + 1,
-            total,
-        });
+        indexed = position + 1 - capped;
+        lock(&shared.history_background.status).progress =
+            Some(SessionIndexProgress { indexed, total });
     }
-    if *shutdown.borrow() {
-        snapshot.pending = true;
-    } else {
+    if indexed < total || *shutdown.borrow() {
+        snapshot.pending = Some(SessionIndexProgress { indexed, total });
+    }
+    if !*shutdown.borrow() {
         lock(&shared.history_background.status).walked = Some(Walked {
             // A pass that skipped a session leaves the last full one's time.
             full_at: full_at
@@ -468,6 +475,12 @@ async fn capped_history_indexes_later_session_before_ninth_slice() -> anyhow::Re
             .await
             .unwrap();
         assert_eq!(reply.indexing, indexing);
+        let expected = indexing.then_some(SessionIndexProgress {
+            indexed: 1,
+            total: 2,
+        });
+        assert_eq!(shared.history_background.progress(), expected);
+        assert_eq!(reply.progress, expected);
         assert_eq!(reply.hits.len(), hits);
         assert!(reply.hits.iter().any(|hit| hit.session_id == "acp:a"));
         if !indexing {
@@ -688,13 +701,16 @@ impl Shared {
                 if let Some(error) = &status.error {
                     return Err(IpcError::internal(error));
                 }
-                let pending = status.last_pass.as_ref().is_some_and(|pass| pass.pending);
+                let pending = status
+                    .last_pass
+                    .as_ref()
+                    .is_some_and(|pass| pass.pending.is_some());
                 (pending
                     || observed
                         .as_ref()
                         .is_some_and(|observed| !status.covers(observed, identity)))
                 .then(|| {
-                    status.progress.unwrap_or(SessionIndexProgress {
+                    status.progress().unwrap_or(SessionIndexProgress {
                         indexed: 0,
                         total: sessions.len(),
                     })
