@@ -20,6 +20,104 @@ use senate_core::{
 /// the Speaker and claude her secretary.)
 const ALONE: &str = "[local]\nspeaker = \"senator::claude\"\n";
 
+fn assert_log_closed(desk: &Desk) {
+    let dir = desk.laptop.paths.hosted("top");
+    for file in ["log.db-wal", "log.db-shm"] {
+        assert!(
+            !dir.join(file).try_exists().unwrap(),
+            "{file} survived shutdown"
+        );
+    }
+}
+
+#[tokio::test]
+async fn machine_shutdown_reopens_the_same_log_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path(), "alice", Locale::En, ALONE);
+    let mut history: Vec<senate_core::Event> = Vec::new();
+    for body in ["first", "second", "third"] {
+        desk.start().await;
+        let hub = &desk.senate().daemon.hub;
+        for event in &history {
+            assert_eq!(
+                hub.get(&committee(), event.seq).await.unwrap().as_ref(),
+                Some(event)
+            );
+        }
+        let event = hub
+            .append(NewEvent::new(
+                committee(),
+                Kind::Note,
+                senator("alice"),
+                body,
+            ))
+            .await
+            .unwrap()
+            .event;
+        assert!(history.last().is_none_or(|last| last.seq < event.seq));
+        history.push(event);
+        desk.stop().await;
+        assert_log_closed(&desk);
+    }
+}
+
+#[tokio::test]
+async fn machine_shutdown_releases_the_log_with_a_background_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path(), "alice", Locale::En, ALONE);
+    desk.start().await;
+    let hub = desk.senate().daemon.hub.clone();
+    let (resume, stopped) = tokio::sync::oneshot::channel();
+    let reader = tokio::spawn(async move {
+        stopped.await.unwrap();
+        hub.get(&committee(), Seq(1)).await
+    });
+    desk.stop().await;
+    assert_log_closed(&desk);
+    desk.start().await;
+    resume.send(()).unwrap();
+    assert!(reader.await.unwrap().is_err());
+    desk.stop().await;
+}
+
+#[test]
+fn machine_shutdown_releases_the_log_after_a_cancelled_query() {
+    // Keep the cancelled query queued on a separate blocking pool so the
+    // machine can run all its own shutdown work without contention.
+    let pool = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let blocker = pool.spawn_blocking(move || {
+        let _ = wait.recv();
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut desk = Desk::new(dir.path(), "alice", Locale::En, ALONE);
+        desk.start().await;
+        {
+            let _entered = pool.enter();
+            let committee = committee();
+            tokio::select! {
+                biased;
+                _ = desk.senate().daemon.hub.get(&committee, Seq(1)) => panic!("query bypassed the blocked pool"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        desk.stop().await;
+        assert_log_closed(&desk);
+        desk.start().await;
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        desk.stop().await;
+    });
+}
+
 fn codex_pushes(codex: &common::fake_codex::FakeCodex) -> Vec<String> {
     codex
         .pushes()
@@ -950,6 +1048,7 @@ async fn two_codex_threads_in_one_worktree_choose_separate_seats() {
     // Closing and resuming the thread across a machine restart keeps the choice.
     desk.codex_end("review-thread").await;
     desk.stop().await;
+    assert_log_closed(&desk);
     desk.start().await;
     let start = desk
         .codex_start_with_identity("review-thread", true)
