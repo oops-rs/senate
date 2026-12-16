@@ -268,6 +268,7 @@ async fn doctor(config: &std::path::Path, json: bool, no_model: bool) -> anyhow:
 
 /// `senated secretary show`: the configuration in force, in the configured
 /// language.
+#[cfg(feature = "builtin-speaker")]
 fn secretary_show(
     config: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -278,8 +279,18 @@ fn secretary_show(
     Ok(())
 }
 
+#[cfg(not(feature = "builtin-speaker"))]
+fn secretary_show(
+    _config: Option<PathBuf>,
+    _home: Option<PathBuf>,
+    _committee: Option<&CommitteeId>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("this build of senated was compiled without the `builtin-speaker` feature")
+}
+
 /// `senated check-model`: probe the model in force, print the report, and
 /// fail when a check does.
+#[cfg(feature = "builtin-speaker")]
 async fn check_model(
     config: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -299,8 +310,19 @@ async fn check_model(
     Ok(())
 }
 
+#[cfg(not(feature = "builtin-speaker"))]
+async fn check_model(
+    _config: Option<PathBuf>,
+    _home: Option<PathBuf>,
+    _committee: Option<&CommitteeId>,
+    _json: bool,
+) -> anyhow::Result<()> {
+    anyhow::bail!("this build of senated was compiled without the `builtin-speaker` feature")
+}
+
 /// The built-in session's configuration, from a server's file or a
 /// machine's Senate home.
+#[cfg(feature = "builtin-speaker")]
 fn load_secretary(
     config: Option<PathBuf>,
     home: Option<PathBuf>,

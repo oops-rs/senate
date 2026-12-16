@@ -8,7 +8,7 @@
 //! - **a complete model is configured**: `[model]`, `secretary.toml`'s
 //!   `[model]`, or (for compatibility) a `[speaker]` / `[secretary]` table,
 //!   and the model they make passes its check
-//!   ([`SecretaryConfigs::model_in_force`]);
+//!   (`SecretaryConfigs::model_in_force`);
 //! - **something refers to it**: the roster's `speaker` names it (an
 //!   unattended root), or it is listed among a senator's secretaries (in
 //!   `[roster.secretaries]`, or registered at runtime and kept in the
@@ -25,21 +25,29 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use senate_core::{ChatSurface, Hub, Locale, Roster, RosterConfig, SenatorName};
+#[cfg(feature = "builtin-speaker")]
+use senate_core::{ChatSurface, Locale, RosterConfig};
+use senate_core::{Hub, Roster, SenatorName};
 use senate_log::LogStore;
 use senate_server::{Authenticate, Running, Server, ServerError, ServerHub, redact_url};
+#[cfg(feature = "builtin-speaker")]
 use senate_speaker::{
     BasisBrain, Brain, ExternalToolProvider, ModelCheck, SecretaryConfigs, SpeakerArgs,
     SpeakerConfig, SpeakerMsg,
 };
+#[cfg(feature = "builtin-speaker")]
 use senate_work::{Forge, Runner};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+#[cfg(feature = "builtin-speaker")]
+use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use crate::chat::{ChatGateway, ChatMount};
 use crate::component::{Component, GaveUp, Supervisor};
 use crate::config::SenatedConfig;
-use crate::speaker::{NoChat, SpeakerComponent, SpeakerSlot};
+use crate::speaker::SpeakerSlot;
+#[cfg(feature = "builtin-speaker")]
+use crate::speaker::{NoChat, SpeakerComponent};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssemblyError {
@@ -69,6 +77,7 @@ pub enum AssemblyError {
 }
 
 /// The Speaker's hands: a runner, and the forge that opens its PRs.
+#[cfg(feature = "builtin-speaker")]
 type Hands = (Arc<dyn Runner>, Option<Arc<dyn Forge>>);
 
 /// Builds a daemon: the log and the server, the built-in Speaker if it is
@@ -103,9 +112,12 @@ pub struct Assembly {
     store: Option<Arc<dyn LogStore>>,
     auth: Option<Arc<dyn Authenticate>>,
     roster: Option<Roster>,
+    #[cfg(feature = "builtin-speaker")]
     brain: Option<Arc<dyn Brain>>,
     /// Tools from outside Senate for the built-in Speaker's agent mode.
+    #[cfg(feature = "builtin-speaker")]
     external_tools: Option<Arc<dyn ExternalToolProvider>>,
+    #[cfg(feature = "builtin-speaker")]
     hands: Option<Hands>,
     chats: Vec<ChatMount>,
     /// The gateway mounted with [`Assembly::chat_gateway`]: it serves
@@ -116,8 +128,11 @@ pub struct Assembly {
     /// from.
     secretary_dir: Option<PathBuf>,
     config_file: Option<PathBuf>,
+    #[cfg(feature = "builtin-speaker")]
     speaker: Option<SpeakerConfig>,
+    #[cfg(feature = "builtin-speaker")]
     secretary: Option<Arc<SecretaryConfigs>>,
+    #[cfg(feature = "builtin-speaker")]
     model_check: Option<ModelCheck>,
     /// No built-in session, whatever the configuration says.
     without_session: bool,
@@ -132,16 +147,22 @@ impl Assembly {
             store: None,
             auth: None,
             roster: None,
+            #[cfg(feature = "builtin-speaker")]
             brain: None,
+            #[cfg(feature = "builtin-speaker")]
             external_tools: None,
+            #[cfg(feature = "builtin-speaker")]
             hands: None,
             chats: Vec::new(),
             gateway: None,
             components: Vec::new(),
             secretary_dir: None,
             config_file: None,
+            #[cfg(feature = "builtin-speaker")]
             speaker: None,
+            #[cfg(feature = "builtin-speaker")]
             secretary: None,
+            #[cfg(feature = "builtin-speaker")]
             model_check: None,
             without_session: false,
             observe: None,
@@ -175,6 +196,7 @@ impl Assembly {
     /// Run the built-in session on `secretary`, a configuration loaded
     /// elsewhere (a machine's: [`crate::config::load_secretary_home`]),
     /// instead of the one this configuration and its directory make.
+    #[cfg(feature = "builtin-speaker")]
     pub fn secretary(mut self, secretary: Arc<SecretaryConfigs>) -> Self {
         self.secretary = Some(secretary);
         self
@@ -182,6 +204,7 @@ impl Assembly {
 
     /// Check models with `check` instead of basis's rules (a host with
     /// providers of its own, or a test).
+    #[cfg(feature = "builtin-speaker")]
     pub fn model_check(mut self, check: ModelCheck) -> Self {
         self.model_check = Some(check);
         self
@@ -207,6 +230,7 @@ impl Assembly {
     }
 
     /// Configure the built-in session programmatically with `config`.
+    #[cfg(feature = "builtin-speaker")]
     pub fn speaker(mut self, config: SpeakerConfig) -> Self {
         self.speaker = Some(config);
         self
@@ -214,12 +238,16 @@ impl Assembly {
 
     /// No built-in session, whatever the configuration says.
     pub fn without_speaker(mut self) -> Self {
-        self.speaker = None;
+        #[cfg(feature = "builtin-speaker")]
+        {
+            self.speaker = None;
+        }
         self.without_session = true;
         self
     }
 
     /// The Speaker's model. Default: basis, as `[speaker]` configures it.
+    #[cfg(feature = "builtin-speaker")]
     pub fn brain(mut self, brain: Arc<dyn Brain>) -> Self {
         self.brain = Some(brain);
         self
@@ -229,6 +257,7 @@ impl Assembly {
     /// ([`BasisBrain::with_external_tools`]). Only the default Brain takes
     /// them: with [`Assembly::brain`] it is that Brain's own business, and
     /// these are not used.
+    #[cfg(feature = "builtin-speaker")]
     pub fn external_tools(mut self, provider: Arc<dyn ExternalToolProvider>) -> Self {
         self.external_tools = Some(provider);
         self
@@ -236,6 +265,7 @@ impl Assembly {
 
     /// The Speaker's hands, replacing what `[work]` names. Work also needs
     /// the Speaker's rules, `[speaker.work]`.
+    #[cfg(feature = "builtin-speaker")]
     pub fn work(mut self, runner: Arc<dyn Runner>, forge: Option<Arc<dyn Forge>>) -> Self {
         self.hands = Some((runner, forge));
         self
@@ -290,16 +320,22 @@ impl Assembly {
             store,
             auth,
             roster,
+            #[cfg(feature = "builtin-speaker")]
             brain,
+            #[cfg(feature = "builtin-speaker")]
             external_tools,
+            #[cfg(feature = "builtin-speaker")]
             hands,
             mut chats,
             gateway,
             components,
             secretary_dir,
             config_file,
+            #[cfg(feature = "builtin-speaker")]
             speaker,
+            #[cfg(feature = "builtin-speaker")]
             secretary,
+            #[cfg(feature = "builtin-speaker")]
             model_check,
             without_session,
             observe,
@@ -311,7 +347,9 @@ impl Assembly {
         if surfaces > 1 {
             return Err(AssemblyError::SeveralSurfaces(surfaces));
         }
+        #[cfg(feature = "builtin-speaker")]
         let explicit_speaker = speaker.is_some();
+        #[cfg(feature = "builtin-speaker")]
         let secretary = secretary.unwrap_or_else(|| {
             let base = match speaker {
                 Some(speaker) => senate_speaker::BaseLayer::of_config(&speaker),
@@ -335,17 +373,25 @@ impl Assembly {
         let roster_config = roster
             .as_ref()
             .map_or_else(|| config.server.roster.clone(), Roster::to_config);
-        let registered = registered_secretaries(store.as_ref()).await;
-        let session = if without_session {
+        #[cfg(feature = "builtin-speaker")]
+        let session = {
+            let registered = registered_secretaries(store.as_ref()).await;
+            if without_session {
+                None
+            } else {
+                decide_session(
+                    &secretary,
+                    &roster_config,
+                    &registered,
+                    explicit_speaker,
+                    locale,
+                )?
+            }
+        };
+        #[cfg(not(feature = "builtin-speaker"))]
+        let session: Option<SenatorName> = {
+            let _ = (&secretary_dir, &config_file, without_session);
             None
-        } else {
-            decide_session(
-                &secretary,
-                &roster_config,
-                &registered,
-                explicit_speaker,
-                locale,
-            )?
         };
         let has_speaker_office = session.is_some() || roster_config.speaker.is_some();
         if !chats.is_empty() && !has_speaker_office {
@@ -374,6 +420,7 @@ impl Assembly {
         } else {
             None
         };
+        #[cfg(feature = "builtin-speaker")]
         if session.is_some() {
             for note in secretary.notes() {
                 say_once(store.as_ref(), note).await;
@@ -426,6 +473,7 @@ impl Assembly {
 
         let slot = SpeakerSlot::default();
         let mut all: Vec<Arc<dyn Component>> = Vec::new();
+        #[cfg(feature = "builtin-speaker")]
         if session.is_some() {
             let speaker_config = secretary.effective(None).speaker.clone();
             let (surface, unbound, direct) = match chats.pop() {
@@ -467,6 +515,15 @@ impl Assembly {
                 slot: slot.clone(),
             }));
         } else if let Some(mount) = chats.pop() {
+            all.push(Arc::new(crate::chat::coordinator::ChatCoordinator::new(
+                mount.surface,
+                mount.unbound,
+                mount.direct,
+                locale,
+            )));
+        }
+        #[cfg(not(feature = "builtin-speaker"))]
+        if let Some(mount) = chats.pop() {
             all.push(Arc::new(crate::chat::coordinator::ChatCoordinator::new(
                 mount.surface,
                 mount.unbound,
@@ -516,6 +573,7 @@ impl Assembly {
             supervisor: Some(supervisor),
             speaker: session.is_some().then_some(slot),
             session,
+            #[cfg(feature = "builtin-speaker")]
             secretary,
         })
     }
@@ -525,6 +583,7 @@ impl Assembly {
 /// store's registry (`secretaries:<senator>` → names): read before the
 /// server starts, so a built-in session registered as someone's secretary
 /// runs again after a restart.
+#[cfg(feature = "builtin-speaker")]
 async fn registered_secretaries(store: &dyn LogStore) -> Vec<SenatorName> {
     match store.registry("secretaries:").await {
         Ok(entries) => entries
@@ -541,6 +600,7 @@ async fn registered_secretaries(store: &dyn LogStore) -> Vec<SenatorName> {
 
 /// Say `note` once: logged as a warning the first time, as a debug line
 /// after (the store's registry remembers it, as the server's start notes).
+#[cfg(feature = "builtin-speaker")]
 async fn say_once(store: &dyn LogStore, note: &str) {
     let key = format!("note:secretary:{note}");
     let said = match store.registry(&key).await {
@@ -562,6 +622,7 @@ async fn say_once(store: &dyn LogStore, note: &str) {
 
 /// Whether the built-in session runs, and under which name: a complete
 /// model and a reference (see the module docs).
+#[cfg(feature = "builtin-speaker")]
 fn decide_session(
     secretary: &SecretaryConfigs,
     roster: &RosterConfig,
@@ -614,6 +675,7 @@ fn decide_session(
 }
 
 /// What the assembly says about the built-in session, in both languages.
+#[cfg(feature = "builtin-speaker")]
 mod text {
     use senate_core::{Locale, SenatorName};
 
@@ -702,6 +764,7 @@ pub struct Senated {
     supervisor: Option<Supervisor>,
     speaker: Option<SpeakerSlot>,
     session: Option<SenatorName>,
+    #[cfg(feature = "builtin-speaker")]
     secretary: Arc<SecretaryConfigs>,
 }
 
@@ -713,6 +776,7 @@ impl Senated {
 
     /// The built-in session's configuration (its problems, what is in
     /// force), whether or not it runs.
+    #[cfg(feature = "builtin-speaker")]
     pub fn secretary(&self) -> &Arc<SecretaryConfigs> {
         &self.secretary
     }
@@ -746,11 +810,14 @@ impl Senated {
     /// call is in flight. Returns at once when there is no Speaker, or it is
     /// between restarts.
     pub async fn settle_speaker(&self) {
-        let Some(actor) = self.speaker.as_ref().and_then(SpeakerSlot::get) else {
-            return;
-        };
-        if let Err(error) = ractor::call!(actor, SpeakerMsg::Settle) {
-            tracing::debug!(%error, "the Speaker did not settle");
+        #[cfg(feature = "builtin-speaker")]
+        {
+            let Some(actor) = self.speaker.as_ref().and_then(SpeakerSlot::get) else {
+                return;
+            };
+            if let Err(error) = ractor::call!(actor, SpeakerMsg::Settle) {
+                tracing::debug!(%error, "the Speaker did not settle");
+            }
         }
     }
 

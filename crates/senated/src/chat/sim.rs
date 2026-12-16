@@ -13,7 +13,7 @@
 //!   from them (`meta.sources`), and the replies in those threads. A new
 //!   root the Speaker posts for one of these (a relay's task card in the
 //!   Agent group, a decision proposed in the group) carries that event's
-//!   operation id ([`senate_speaker::operation_id`]), which is how it is
+//!   operation id ([`senate_core::operation_id`]), which is how it is
 //!   recognised.
 //!
 //! What the Speaker posts into a conversation is recorded as its transcript

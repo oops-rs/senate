@@ -164,6 +164,11 @@ pub struct Machine {
 /// Where the developer-machine side leaves its shutdown pause while it runs.
 type Pauser = Arc<std::sync::Mutex<Option<daemon::ShutdownPauser>>>;
 
+#[cfg(feature = "builtin-speaker")]
+type OptionalBrain = Option<Arc<dyn senate_speaker::Brain>>;
+#[cfg(not(feature = "builtin-speaker"))]
+type OptionalBrain = Option<()>;
+
 /// What the developer-machine side raises to restart the whole process
 /// onto an installed update.
 type Restart = Arc<tokio::sync::watch::Sender<bool>>;
@@ -246,7 +251,7 @@ impl Machine {
     }
 
     /// Start the configured machine with a scripted model for end-to-end tests.
-    #[cfg(feature = "testing")]
+    #[cfg(all(feature = "testing", feature = "builtin-speaker"))]
     pub async fn start_with_brain(
         paths: Paths,
         timing: Timing,
@@ -283,7 +288,7 @@ impl Machine {
         hosted: Hosted,
         timing: Timing,
         desktop: Option<senate_machine::notify::Desktop>,
-        brain: Option<Arc<dyn senate_speaker::Brain>>,
+        brain: OptionalBrain,
         fixture: bool,
     ) -> Result<Self, MachineError> {
         // `[node]`: the machine is a compute node of a control plane.
@@ -462,26 +467,36 @@ impl Machine {
                 .await
                 .map_err(|e| MachineError::Invalid(format!("the Senate {}: {e}", p.name)))?;
             stores.push(store.clone());
-            let secretary = secretary_home(&paths, &p);
-            let mut assembly = match &secretary {
-                Some(secretary) if secretary.model_configured() => {
-                    Assembly::new(config).secretary(secretary.clone())
+            #[cfg(feature = "builtin-speaker")]
+            let mut assembly = {
+                let secretary = secretary_home(&paths, &p);
+                let mut assembly = match &secretary {
+                    Some(secretary) if secretary.model_configured() => {
+                        Assembly::new(config).secretary(secretary.clone())
+                    }
+                    _ => Assembly::new(config).without_speaker(),
                 }
-                _ => Assembly::new(config).without_speaker(),
-            }
-            .store(store);
-            if let Some(brain) = &brain {
-                assembly = assembly.brain(brain.clone());
-            }
-            // The files are looked at whether or not a model runs them:
-            // `senate status` lists what is wrong with them either way.
-            if let Some(secretary) = secretary {
-                watches.push(SecretaryWatch::spawn(
-                    secretary,
-                    p.dir.clone(),
-                    SECRETARY_WATCH.min(timing.sweep),
-                ));
-            }
+                .store(store);
+                if let Some(brain) = &brain {
+                    assembly = assembly.brain(brain.clone());
+                }
+                // The files are looked at whether or not a model runs them:
+                // `senate status` lists what is wrong with them either way.
+                if let Some(secretary) = secretary {
+                    watches.push(SecretaryWatch::spawn(
+                        secretary,
+                        p.dir.clone(),
+                        SECRETARY_WATCH.min(timing.sweep),
+                    ));
+                }
+                assembly
+            };
+            #[cfg(not(feature = "builtin-speaker"))]
+            let mut assembly = {
+                let () = brain.unwrap_or(());
+                let _ = &mut watches;
+                Assembly::new(config).without_speaker().store(store)
+            };
             if carries {
                 assembly = assembly
                     .local_machine(bridge.person.clone(), local_link.clone())
@@ -880,6 +895,7 @@ pub fn parent_unreachable(url: &str, error: &str, locale: Locale) -> String {
 /// a model is configured there and the roster names it (as the Speaker, or
 /// as a secretary). `None`: the files could not be read (said once in the
 /// log).
+#[cfg(feature = "builtin-speaker")]
 fn secretary_home(paths: &Paths, plan: &Plan) -> Option<Arc<senate_speaker::SecretaryConfigs>> {
     match crate::config::load_secretary_home(paths.home(), &plan.dir.join("data")) {
         Ok(secretary) => Some(Arc::new(secretary)),
@@ -899,11 +915,13 @@ pub const SECRETARY_WATCH: std::time::Duration = std::time::Duration::from_secs(
 /// configuration files now: for `senate status`, with the daemon up or
 /// down. The Speaker is told of a change by the engine, when the session
 /// runs.
+#[cfg(feature = "builtin-speaker")]
 struct SecretaryWatch {
     stop: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(feature = "builtin-speaker")]
 impl SecretaryWatch {
     /// Look once now (so a status right after start is right), then again
     /// every `period`.
@@ -935,8 +953,17 @@ impl SecretaryWatch {
     }
 }
 
+#[cfg(not(feature = "builtin-speaker"))]
+struct SecretaryWatch;
+
+#[cfg(not(feature = "builtin-speaker"))]
+impl SecretaryWatch {
+    async fn shutdown(self) {}
+}
+
 /// Look at every configuration file and, when what is wrong with them is
 /// not what `last` was, write it to `dir`. Returns what is wrong now.
+#[cfg(feature = "builtin-speaker")]
 fn write_secretary_problems(
     secretary: &senate_speaker::SecretaryConfigs,
     dir: &Path,
@@ -1026,6 +1053,7 @@ fn senate_config(plan: &Plan, machine: &BridgeConfig) -> Result<SenatedConfig, M
     Ok(SenatedConfig {
         managed: Default::default(),
         server,
+        #[cfg(feature = "builtin-speaker")]
         work: None,
     })
 }

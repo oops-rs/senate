@@ -1382,11 +1382,13 @@ async fn a_seat_waiting_on_a_person_waits_on_them_above_until_their_word_comes_d
 /// A chat platform that can post to a person privately, and keeps what it
 /// was asked to post there.
 #[derive(Default)]
+#[cfg(feature = "builtin-speaker")]
 struct PrivateChat {
     /// (operation id, user, markdown), in order.
     direct: std::sync::Mutex<Vec<(String, String, String)>>,
 }
 
+#[cfg(feature = "builtin-speaker")]
 impl PrivateChat {
     /// The reference of the private post that says `text`, once posted.
     async fn posted(&self, text: &str) -> String {
@@ -1402,6 +1404,7 @@ impl PrivateChat {
     }
 }
 
+#[cfg(feature = "builtin-speaker")]
 #[async_trait::async_trait]
 impl senate_core::ChatSurface for PrivateChat {
     fn platform(&self) -> &str {
@@ -1447,6 +1450,7 @@ impl senate_core::ChatSurface for PrivateChat {
 /// her; the Speaker above offers it to her privately, as it would one of
 /// its own agents' (yes or no, nothing else); her yes reaches the seat
 /// that waits as her go-ahead, her no closes its thread.
+#[cfg(feature = "builtin-speaker")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_private_yes_or_no_to_the_speaker_above_reaches_the_seat_that_waits_below() {
     let config = SenatedConfig::from_toml_str(

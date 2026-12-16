@@ -16,6 +16,11 @@ name = "senatedw"
 path = "src/bin/senatedw.rs"
 
 [features]
+default = ["builtin-speaker"]
+# Compile in the optional in-process built-in model Speaker/Secretary
+# (`senate-speaker`, `senate-work`, `basis`). Disabling default features yields
+# a 100% model-SDK-free `senated` binary and library.
+builtin-speaker = ["dep:senate-speaker", "dep:senate-work", "dep:ractor"]
 # Developer ID and CDHash pinning bypassed, only to pair with a Senate.app
 # built from source (see senate-machine's `self-built`). Never in official
 # releases, and not needed for `cargo install senate senated`.
@@ -28,8 +33,8 @@ senate-observe.workspace = true
 senate-core = { workspace = true }
 senate-log = { workspace = true }
 senate-server = { workspace = true }
-senate-speaker = { workspace = true }
-senate-work = { workspace = true }
+senate-speaker = { workspace = true, optional = true }
+senate-work = { workspace = true, optional = true }
 # `updater`: the daemon updates itself (`[update]`).
 senate-machine = { workspace = true, features = ["updater"] }
 anyhow = { workspace = true }
@@ -37,7 +42,7 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
-ractor = { workspace = true }
+ractor = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -65,6 +70,18 @@ required-features = ["testing"]
 [[test]]
 name = "chat_without_builtin"
 required-features = ["testing"]
+
+[[test]]
+name = "assembly"
+required-features = ["builtin-speaker"]
+
+[[test]]
+name = "secretary"
+required-features = ["builtin-speaker"]
+
+[[test]]
+name = "machine_secretary"
+required-features = ["builtin-speaker"]
 
 [dev-dependencies]
 axum.workspace = true

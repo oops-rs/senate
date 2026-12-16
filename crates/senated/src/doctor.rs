@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use senate_core::Locale;
 use senate_machine::doctor::Check;
+#[cfg(feature = "builtin-speaker")]
 use senate_speaker::{ModelReport, ModelVerdict};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -63,14 +64,26 @@ pub async fn checks_with_model(path: &Path, probe_model: bool) -> Vec<Check> {
         ),
     });
     checks.extend(gateway_checks(&config, running.is_ok(), l));
+    #[cfg(feature = "builtin-speaker")]
     if probe_model {
         let secretary = crate::config::load_secretary(&config, path);
         let report = Box::pin(crate::check_model(secretary.into(), None)).await;
         checks.push(model_check(&report, l));
     }
+    #[cfg(not(feature = "builtin-speaker"))]
+    if probe_model {
+        checks.push(Check::ok(
+            "model",
+            l.pick(
+                "编译时未包含内置会话模型（builtin-speaker 已关闭）",
+                "built-in model runtime excluded at compile time (`builtin-speaker` disabled)",
+            ),
+        ));
+    }
     checks
 }
 
+#[cfg(feature = "builtin-speaker")]
 fn model_check(report: &ModelReport, l: Locale) -> Check {
     if let Some(problem) = &report.problem {
         return Check::warn(
@@ -386,6 +399,7 @@ mod tests {
     use super::*;
     use senate_machine::doctor::Status;
 
+    #[cfg(feature = "builtin-speaker")]
     #[test]
     fn model_verdict_and_deadline_determine_severity_and_fix() {
         use senate_speaker::{CheckResult, TierReport};
@@ -493,7 +507,12 @@ mod tests {
         .unwrap();
         let checks = checks(&file).await;
         assert_eq!(by_id(&checks, "config").status, Status::Ok, "{checks:#?}");
-        assert_eq!(by_id(&checks, "model").status, Status::Warn);
+        let expected_model = if cfg!(feature = "builtin-speaker") {
+            Status::Warn
+        } else {
+            Status::Ok
+        };
+        assert_eq!(by_id(&checks, "model").status, expected_model);
         let db = by_id(&checks, "database");
         assert_eq!(db.status, Status::Ok);
         assert!(db.found.contains("no log"), "{db:?}");

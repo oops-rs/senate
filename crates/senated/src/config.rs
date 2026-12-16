@@ -4,16 +4,16 @@
 //! - The top level and `[roster]` / `[[tokens]]` are the server's
 //!   ([`ServerConfig`]).
 //! - `[model]` is how the built-in session reaches its model
-//!   ([`ModelSettings`]): provider, model id, the NAME of the variable that
+//!   (`ModelSettings`): provider, model id, the NAME of the variable that
 //!   holds the key, timeouts. The built-in session runs when a complete
 //!   model is configured and something refers to it (see
 //!   [`Assembly`](crate::Assembly)).
 //! - The built-in session's behaviour is in `secretary.toml` beside this
 //!   file, and `<committee>.secretary.toml` there for one committee
-//!   ([`senate_speaker::secretary`] has the layers and the reloading).
+//!   (`senate_speaker::secretary` has the layers and the reloading).
 //! - `[speaker.external_bots]` sets the default-off external bot policy.
 //!   Other legacy `[speaker]` and `[secretary]` settings are refused.
-//! - `[work]` gives the built-in session hands ([`WorkSection`]): a runner
+//! - `[work]` gives the built-in session hands (`WorkSection`): a runner
 //!   and a forge. It needs `[model]`. Work rules in `secretary.toml` default to
 //!   the runner's `allowed_repos`.
 //!
@@ -47,23 +47,25 @@
 //! `senated --machine` keeps it in the Senate home: `secretary.toml` and
 //! `<committee>.secretary.toml` in `~/.senate/`, `[model]` (and, for
 //! compatibility, `[secretary]` / `[speaker]`) in `senate.toml`. Load it
-//! with [`load_secretary_home`] and hand it to
-//! [`Assembly::secretary`](crate::Assembly::secretary):
+//! with `load_secretary_home` and hand it to
+//! `Assembly::secretary`:
 //!
-//! ```no_run
-//! # fn f(home: &std::path::Path, data_dir: &std::path::Path) -> Result<(), senated::SenatedConfigError> {
+//! ```ignore
 //! let secretary = std::sync::Arc::new(senated::config::load_secretary_home(home, data_dir)?);
-//! // Assembly::new(config).secretary(secretary) …
-//! # let _ = secretary; Ok(()) }
 //! ```
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "builtin-speaker")]
 use std::sync::Arc;
 
+#[cfg(feature = "builtin-speaker")]
 use senate_core::Locale;
 use senate_server::{ConfigError, ServerConfig};
+#[cfg(feature = "builtin-speaker")]
 use senate_speaker::{BaseLayer, ModelSettings, SecretaryConfigs, WorkConfig};
+#[cfg(feature = "builtin-speaker")]
 use senate_work::{DockerRunner, DockerRunnerConfig, Forge, GhForge, GhForgeConfig, Runner};
+#[cfg(feature = "builtin-speaker")]
 use serde::Deserialize;
 
 /// The sections this crate reads; anything else in [`ServerConfig::extra`]
@@ -93,6 +95,8 @@ pub enum SenatedConfigError {
         "[work] needs the built-in session: configure its model in [model] (only the built-in session runs work)"
     )]
     WorkWithoutSpeaker,
+    #[error("[{0}] requires senated compiled with the `builtin-speaker` feature")]
+    BuiltInCompiledOut(&'static str),
     #[error("{0}")]
     Secretary(String),
     #[error("managed senators: {0}")]
@@ -118,6 +122,7 @@ pub enum SenatedConfigError {
 /// token_file = "/run/secrets/github-token"
 /// repos = ["example/project"]
 /// ```
+#[cfg(feature = "builtin-speaker")]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkSection {
     pub runner: DockerRunnerConfig,
@@ -126,6 +131,7 @@ pub struct WorkSection {
 }
 
 /// `[work.forge]`.
+#[cfg(feature = "builtin-speaker")]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ForgeSection {
@@ -135,6 +141,7 @@ pub enum ForgeSection {
     None,
 }
 
+#[cfg(feature = "builtin-speaker")]
 impl WorkSection {
     /// The runner and the forge this section names. `None` for the forge:
     /// the branch is the deliverable.
@@ -150,15 +157,14 @@ impl WorkSection {
 
 /// Everything `senated.toml` says.
 ///
-/// `[model]` stays in [`ServerConfig::extra`] (checked at load,
-/// [`SenatedConfig::model`]); the built-in session's own files are read
-/// beside the configuration file ([`SenatedConfig::secretary_base`],
-/// [`secretary_dir`]).
+/// `[model]` stays in [`ServerConfig::extra`]; the built-in session's own
+/// files are read beside the configuration file ([`secretary_dir`]).
 #[derive(Clone)]
 pub struct SenatedConfig {
     pub managed: senate_machine::managed::Config,
     pub server: ServerConfig,
     /// `[work]`; `None`: the built-in session does no coding work.
+    #[cfg(feature = "builtin-speaker")]
     pub work: Option<WorkSection>,
 }
 
@@ -218,6 +224,7 @@ impl SenatedConfig {
     /// Read `[model]`, `[work]`, and managed senators out of a server config's
     /// other sections.
     pub fn from_server(server: ServerConfig) -> Result<Self, SenatedConfigError> {
+        #[cfg(feature = "builtin-speaker")]
         let work: Option<WorkSection> = server
             .extra
             .get("work")
@@ -231,11 +238,20 @@ impl SenatedConfig {
                     })
             })
             .transpose()?;
-        // Validate the main-file model and external bot policy.
-        BaseLayer::of_main_table(&server.extra, &server.data_dir, server.locale)
-            .map_err(SenatedConfigError::Secretary)?;
-        if work.is_some() && !server.extra.contains_key("model") {
-            return Err(SenatedConfigError::WorkWithoutSpeaker);
+        #[cfg(feature = "builtin-speaker")]
+        {
+            // Validate the main-file model and external bot policy.
+            BaseLayer::of_main_table(&server.extra, &server.data_dir, server.locale)
+                .map_err(SenatedConfigError::Secretary)?;
+            if work.is_some() && !server.extra.contains_key("model") {
+                return Err(SenatedConfigError::WorkWithoutSpeaker);
+            }
+        }
+        #[cfg(not(feature = "builtin-speaker"))]
+        for section in ["model", "work", "speaker", "secretary"] {
+            if server.extra.contains_key(section) {
+                return Err(SenatedConfigError::BuiltInCompiledOut(section));
+            }
         }
         let managed: senate_machine::managed::Config = toml::Value::Table(server.extra.clone())
             .try_into()
@@ -253,11 +269,13 @@ impl SenatedConfig {
         Ok(Self {
             managed,
             server,
+            #[cfg(feature = "builtin-speaker")]
             work,
         })
     }
 
     /// `[model]`, when the configuration has one (checked at load).
+    #[cfg(feature = "builtin-speaker")]
     pub fn model(&self) -> Option<ModelSettings> {
         self.server
             .extra
@@ -266,8 +284,9 @@ impl SenatedConfig {
     }
 
     /// What this configuration says for the built-in session: the layer
-    /// under its files ([`BaseLayer`]). `main_file` names this
+    /// under its files (`BaseLayer`). `main_file` names this
     /// configuration in what is shown.
+    #[cfg(feature = "builtin-speaker")]
     pub fn secretary_base(&self, main_file: Option<&Path>) -> BaseLayer {
         // Already validated in from_server. If an embedding later replaces
         // the table with invalid values, fall back to disabled defaults.
@@ -311,19 +330,14 @@ pub fn secretary_dir(config_file: &Path) -> PathBuf {
     }
 }
 
-/// The built-in session's configuration for `senated --config <file>`:
-/// `secretary.toml` beside `file`, over what `config` (read from `file`)
-/// says.
+/// The built-in session's configuration for `senated --config <file>`.
+#[cfg(feature = "builtin-speaker")]
 pub fn load_secretary(config: &SenatedConfig, file: &Path) -> SecretaryConfigs {
     SecretaryConfigs::new(Some(secretary_dir(file)), config.secretary_base(Some(file)))
 }
 
-/// The built-in session's configuration on a developer machine
-/// (`senated --machine`): `secretary.toml` and `<committee>.secretary.toml`
-/// in the Senate home `home`, over `senate.toml`'s `[model]` (and, read
-/// for compatibility, its `[secretary]` or `[speaker]` table) and its
-/// `locale`; the model's workspaces under `data_dir` (the hosted Senate's).
-/// No `senate.toml`, or none of these in it, is valid: the defaults.
+/// The built-in session's configuration on a developer machine.
+#[cfg(feature = "builtin-speaker")]
 pub fn load_secretary_home(
     home: &Path,
     data_dir: &Path,
@@ -346,7 +360,7 @@ pub fn load_secretary_home(
     Ok(SecretaryConfigs::new(Some(home.to_path_buf()), base))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "builtin-speaker"))]
 mod tests {
     use super::*;
 

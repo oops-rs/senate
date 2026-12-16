@@ -23,7 +23,7 @@
 //! - **the built-in session** (`senate-speaker`'s engine) when a model is
 //!   configured (`[model]`) and the roster refers to it (as the Speaker of
 //!   an unattended root, or as someone's secretary; see [`Assembly`]), with
-//!   its [`Brain`](senate_speaker::Brain) (default: basis), its
+//!   its `Brain` (default: basis), its
 //!   configuration re-read from `secretary.toml` and the committees' files
 //!   beside the configuration file ([`config`]) and, with `[work]`, its
 //!   runner and forge;
@@ -97,7 +97,11 @@ pub use chat::{
     ParkedGroup, ParkedReason, PlatformMention, UNBOUND_CAPACITY, sender_address,
 };
 pub use component::{Component, ComponentContext, GaveUp, component_fn};
-pub use config::{ForgeSection, SenatedConfig, SenatedConfigError, WorkSection};
+#[cfg(feature = "builtin-speaker")]
+pub use config::{ForgeSection, WorkSection};
+pub use config::{SenatedConfig, SenatedConfigError};
 pub use machine::{HostedSenate, Machine, MachineError};
 pub use senate_server::{Authenticate, StaticTokens};
-pub use speaker::{NO_CHAT_PLATFORM, NoChat, check_model, secretary_show};
+pub use speaker::{NO_CHAT_PLATFORM, NoChat};
+#[cfg(feature = "builtin-speaker")]
+pub use speaker::{check_model, secretary_show};
