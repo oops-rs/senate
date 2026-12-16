@@ -31,6 +31,10 @@ const GRANT_PREFIX: &str = "intelligent-grant:";
 const MAX_ERROR_BYTES: usize = 1024;
 const MAX_REASON_BYTES: usize = 1024;
 const MAX_TOP_LINES: usize = 5;
+const MEMORY_KINDS: [IntelligentTaskKind; 2] = [
+    IntelligentTaskKind::MemoryDigest,
+    IntelligentTaskKind::BriefTop,
+];
 const DEFAULT_BUSY_DIGEST_MESSAGES: usize = 12;
 
 #[derive(Debug, Clone)]
@@ -202,15 +206,14 @@ impl ServerHub {
         else {
             return Ok(None);
         };
-        self.recover_task(value).await.map(Some)
+        self.recover_task(read_task_record(value)?).await.map(Some)
     }
 
     // Under secretary_gate, before cancellation, lease expiry or a retry.
     async fn recover_task(
         &self,
-        value: serde_json::Value,
+        mut record: IntelligentTaskRecord,
     ) -> Result<IntelligentTaskRecord, HubError> {
-        let mut record = read_task_record(value)?;
         if let Some(pending) = record.pending_effect.take() {
             let event = self
                 .ask_writer(&record.item.committee, |reply| {
@@ -450,7 +453,16 @@ impl ServerHub {
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
         let mut duplicate = None;
         for (_, value) in rows {
-            let mut record = self.recover_task(value).await?;
+            let record = read_task_record(value)?;
+            if record.item.kind != spec.kind || record.item.committee != spec.committee {
+                if record.item.id == spec.id {
+                    return Err(HubError::Rejected(
+                        "task id belongs to a different scope".into(),
+                    ));
+                }
+                continue;
+            }
+            let mut record = self.recover_task(record).await?;
             if record.item.id == spec.id {
                 return Ok((record.item, true));
             }
@@ -541,8 +553,13 @@ impl ServerHub {
                 DigestTrigger::Quiet => 1,
             };
             discovered.extend(
-                self.discover_committee_memory_tasks_locked(c, Some(trigger), min_events)
-                    .await?,
+                self.discover_committee_memory_tasks_locked(
+                    c,
+                    &MEMORY_KINDS,
+                    Some(trigger),
+                    min_events,
+                )
+                .await?,
             );
         }
         Ok(discovered)
@@ -571,9 +588,10 @@ impl ServerHub {
         Ok(events)
     }
 
-    pub(crate) async fn discover_committee_memory_tasks_locked(
+    async fn discover_committee_memory_tasks_locked(
         &self,
         committee: &CommitteeId,
+        kinds: &[IntelligentTaskKind],
         trigger: Option<DigestTrigger>,
         min_digest_events: usize,
     ) -> Result<Vec<IntelligentTaskItem>, HubError> {
@@ -596,7 +614,11 @@ impl ServerHub {
             )
         };
         let mut out = Vec::new();
-        let batch = self.next_digest_batch(committee, digested_through).await?;
+        let batch = if kinds.contains(&IntelligentTaskKind::MemoryDigest) {
+            self.next_digest_batch(committee, digested_through).await?
+        } else {
+            Vec::new()
+        };
         let digest_due = !batch.is_empty()
             && batch.len() >= min_digest_events
             && (trigger.is_some()
@@ -632,7 +654,7 @@ impl ServerHub {
                 .await?;
             out.push(task);
         }
-        if needs_top && top_basis > Seq::ZERO {
+        if kinds.contains(&IntelligentTaskKind::BriefTop) && needs_top && top_basis > Seq::ZERO {
             let id = derived_event_id(&[
                 "task-brief-top",
                 committee.as_str(),
@@ -681,26 +703,29 @@ impl ServerHub {
                 "{actor} is not authorized for intelligent tasks on {c}"
             )));
         }
-        if self.built_in.is_none()
-            && kind.is_none_or(|k| {
-                matches!(
-                    k,
-                    IntelligentTaskKind::MemoryDigest | IntelligentTaskKind::BriefTop
-                )
-            })
-        {
+        if self.built_in.is_none() && kind.is_none_or(|k| MEMORY_KINDS.contains(&k)) {
             let candidates = match committee {
                 Some(c) => vec![c.clone()],
                 None => self.committees_by_archive().await?.0,
             };
             for c in &candidates {
-                if self
-                    .worker_authorized_for_task(person, actor, c, kind)
-                    .await?
-                {
+                // Discovery can supersede a claimed task. Authorize each kind
+                // before scanning, even when the caller omitted the filter.
+                let mut allowed = Vec::new();
+                for k in MEMORY_KINDS {
+                    if kind.is_none_or(|filter| filter == k)
+                        && self
+                            .worker_authorized_for_task(person, actor, c, Some(k))
+                            .await?
+                    {
+                        allowed.push(k);
+                    }
+                }
+                if !allowed.is_empty() {
                     let _ = self
                         .discover_committee_memory_tasks_locked(
                             c,
+                            &allowed,
                             None,
                             DEFAULT_BUSY_DIGEST_MESSAGES,
                         )
@@ -716,7 +741,7 @@ impl ServerHub {
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
         let mut out = Vec::new();
         for (_, value) in rows {
-            let mut record = self.recover_task(value).await?;
+            let record = read_task_record(value)?;
             if committee.is_some_and(|c| c != &record.item.committee)
                 || kind.is_some_and(|k| k != record.item.kind)
                 || !self
@@ -730,6 +755,7 @@ impl ServerHub {
             {
                 continue;
             }
+            let mut record = self.recover_task(record).await?;
             // Aging older chat out of the lookback changes the evidence key,
             // but the proposal identity depends only on the last chat.
             if record.item.kind == IntelligentTaskKind::AgreementCheck
@@ -1020,7 +1046,12 @@ impl ServerHub {
             // If more undigested events remain past this window (> DIGEST_WINDOW),
             // queue the next forward batch immediately so backlogs drain cleanly.
             let _ = self
-                .discover_committee_memory_tasks_locked(&completed_committee, completed_trigger, 1)
+                .discover_committee_memory_tasks_locked(
+                    &completed_committee,
+                    &[IntelligentTaskKind::MemoryDigest],
+                    completed_trigger,
+                    1,
+                )
                 .await;
         }
         Ok((record.item, false))

@@ -615,3 +615,79 @@ async fn aging_out_an_old_chat_does_not_reoffer_the_same_agreement() {
     assert_ne!(fresh[0].id, task.id);
     server.running.shutdown().await.unwrap();
 }
+
+async fn add_activity(server: &TestServer, count: usize) {
+    for i in 0..count {
+        let from = if i % 2 == 0 { "alice" } else { "bob" };
+        server
+            .running
+            .hub
+            .append(NewEvent::new(
+                committee(),
+                Kind::Answer,
+                person_addr(from),
+                format!("answer {i}"),
+            ))
+            .await
+            .unwrap();
+    }
+}
+
+fn task_snapshot(db: &rusqlite::Connection, id: &EventId) -> serde_json::Value {
+    let row: String = db
+        .query_row(
+            "SELECT CAST(value AS TEXT) FROM registry WHERE key = ?",
+            [format!("intelligent-task:{id}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&row).unwrap()
+}
+
+async fn check_scoped_poll(granted: Task, filter: Option<Task>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("desk.db");
+    let server = start(&db).await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    add_activity(&server, 12).await;
+    let digest = Some(Task::MemoryDigest);
+    let task = list(&server, "desk", digest).await.remove(0);
+    claim(&server, "desk", &task).await;
+    let before = task_snapshot(&conn, &task.id);
+    assert!(before["item"]["claim"].is_object());
+    add_activity(&server, 1).await;
+    ok(
+        &server,
+        "alice",
+        Op::SetIntelligentGrant {
+            worker: path("worker"),
+            grant: Some(IntelligentTaskGrant {
+                kinds: [granted].into(),
+                committees: Some([committee()].into()),
+            }),
+        },
+    )
+    .await;
+    assert!(list(&server, "worker", filter).await.is_empty());
+    assert_eq!(task_snapshot(&conn, &task.id), before);
+
+    // Only an authorized digest scan supersedes the shorter window.
+    let next = list(&server, "desk", digest).await;
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].id, task.id);
+    assert_eq!(next[0].input_refs.len(), 13);
+    let retired = task_snapshot(&conn, &task.id);
+    assert_eq!(retired["item"]["state"], "cancelled");
+    assert!(retired["item"]["claim"].is_null());
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unfiltered_route_poll_preserves_digest_lease() {
+    check_scoped_poll(Task::RouteSelection, None).await;
+}
+
+#[tokio::test]
+async fn brief_only_poll_preserves_digest_lease() {
+    check_scoped_poll(Task::BriefTop, Some(Task::BriefTop)).await;
+}
