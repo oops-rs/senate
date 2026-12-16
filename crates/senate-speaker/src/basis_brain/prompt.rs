@@ -698,7 +698,7 @@ fn full_intent_schema() -> Value {
                     },
                     "default_alias_template": {
                         "type": ["string", "null"],
-                        "description": "The alias of a seat that has none, without spaces (e.g. {dir}-{branch}-{owner}, also {runtime}); \"clear\" to clear, null to leave it."
+                        "description": "The alias of a seat that has none, without spaces (e.g. {owner}-{dir}-{branch}, also {runtime} and {display_name} which falls back to {owner}); \"clear\" to clear, null to leave it."
                     },
                     "duplicate_duty": {
                         "type": ["string", "null"],

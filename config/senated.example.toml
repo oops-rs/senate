@@ -53,7 +53,10 @@ locale = "en"
 # committees can override any field statically under `[seat_policy.committees.<id>]`
 # or at runtime via `senate committee policy` / `@Speaker /seat-policy`.
 # [seat_policy]
-# default_alias_template = "{dir}-{branch}-{owner}"  # also accepts {runtime}
+# workspace_display_template = "{display_name} {dir} {branch}"  # presentation only
+# default_alias_template = "{owner}-{dir}-{branch}"  # opt in to automatic aliases
+# {owner} always means the handle. {display_name} falls back to the handle
+# if the name is missing or invalid in an address. Also accepts {runtime}.
 # duplicate_duty = "replace_own"   # "off" | "reject" | "replace_own" (default)
 # max_seats_per_owner = 2
 # allowed_principals = ["alice", "bob"]

@@ -317,10 +317,11 @@ impl Engine {
         for child in &children {
             let child_online = child.is_online(now);
             for seat in child.seats.iter().filter(|s| s.committee == *committee) {
-                let shown = crate::render::child_label(seat).or_else(|| {
-                    let short = senate_core::alias::short_name(&seat.senator);
-                    (short != seat.senator.as_str()).then_some(short)
-                });
+                let shown = crate::render::child_label(seat, self.hub.workspace_display_template())
+                    .or_else(|| {
+                        let short = senate_core::alias::short_name(&seat.senator);
+                        (short != seat.senator.as_str()).then_some(short)
+                    });
                 seats.push(CommitteeSeat {
                     hosted: None,
                     target: format!("{}::{}", child.name, seat.senator),

@@ -713,6 +713,8 @@ impl Hub for MemoryHub {
             .unwrap_or_default();
         let effective = stored.policy.clone().unwrap_or_default();
         Ok(senate_core::api::CommitteeSeatPolicyInfo {
+            workspace_identity: None,
+            workspace_display_template: None,
             committee: committee.clone(),
             effective,
             override_policy: stored.policy,

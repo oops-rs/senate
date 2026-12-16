@@ -644,6 +644,42 @@ office). Aliases kept Senate-wide by an older server move, at its first start
 after the upgrade, to every committee their agent sits in; one whose agent sits
 nowhere is dropped and named in the server log.
 
+### Workspace labels and routing aliases
+
+Workspace labels use the roster name (or handle), directory and attached
+branch, for example `Wendell Senate main`. They preserve case and omit
+missing parts. The server can configure the display and address independently.
+
+```toml
+[seat_policy]
+workspace_display_template = "{display_name} {dir} {branch}"
+default_alias_template = "{owner}-{dir}-{branch}"
+```
+
+The display template defaults to the first line above. Use
+`"{dir} · {branch} · {display_name}"` to reorder the fields. A missing
+field drops its preceding separator, so a detached checkout still reads
+`Senate · Wendell`. Choose from the same fields as aliases. The display
+name can include spaces and falls back to the handle. Use spaces, middle
+dots, hyphens, dashes, slashes, periods or colons between fields. The
+template is limited to 256 bytes. A label never grants authority or
+reserves an address. The Speaker still prefers an assigned alias.
+
+Automatic routing aliases remain opt-in. Set
+`default_alias_template = "{owner}-{dir}-{branch}"` under `[seat_policy]`
+for addresses such as `wendell-senate-main`. A committee inherits that
+setting even before its first event. A per-committee template overrides
+the Senate default, and a runtime template overrides both. Existing aliases
+stay in place. For a child Senate the parent's generated name is only a
+directory label. Keep using the child's qualified address for delivery.
+
+Templates accept `{dir}`, `{branch}`, `{runtime}`, `{owner}` (the handle)
+and `{display_name}` (a registered name valid in an address, otherwise the
+handle). A literal `·` separates fields. It never selects an identity.
+Deployments that relied on the old implicit display-name behavior should
+change `{owner}·{dir}·{branch}` to `{display_name}·{dir}·{branch}` when
+upgrading the server.
+
 ### A home written when senators were paths
 
 A home an older Senate left (agents named `wendell/claude` in its log and

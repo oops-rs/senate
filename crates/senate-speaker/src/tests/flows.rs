@@ -237,9 +237,9 @@ async fn workspace_names_show_in_status_and_mirrors_until_an_alias_is_set() {
         .await;
     rig.settle().await;
     let status = rig.surface.posts().last().unwrap().markdown.clone();
-    assert!(status.contains("Repo (feat/ui) · "), "{status}");
+    assert!(status.contains(" Repo feat/ui"), "{status}");
     assert!(!status.contains(primary), "{status}");
-    for (body, expected) in [("one", "Repo (feat/ui) · "), ("two", "reviewer")] {
+    for (body, expected) in [("one", " Repo feat/ui"), ("two", "reviewer")] {
         if body == "two" {
             hub.set_alias_on(&refund(), "reviewer", primary);
         }

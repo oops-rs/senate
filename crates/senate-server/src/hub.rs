@@ -1834,6 +1834,8 @@ impl ServerHub {
             effective.owners = Some(vec![binder]);
         }
         senate_core::api::CommitteeSeatPolicyInfo {
+            workspace_identity: None,
+            workspace_display_template: self.seat_policy.workspace_display_template.clone(),
             committee: committee.clone(),
             effective,
             override_policy: snap.override_policy,
@@ -2437,8 +2439,12 @@ impl Hub for ServerHub {
         Ok(cached.fold.latest(agent).cloned())
     }
 
-    /// The writer's leases, `lag` measured against its head now, with each
-    /// seat's duty from the log.
+    fn workspace_display_template(
+        &self,
+    ) -> Option<&senate_core::committee_seat::WorkspaceDisplayTemplate> {
+        self.seat_policy.workspace_display_template.as_ref()
+    }
+
     fn seat_duty_policy(&self) -> senate_core::SeatDutyPolicy {
         self.seat_duty_policy
     }

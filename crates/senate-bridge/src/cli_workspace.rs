@@ -3,8 +3,8 @@
 use super::*;
 use crate::config::AgentDefaults;
 use anyhow::ensure;
-use senate_core::committee_seat::{WORKSPACE_ALIAS, workspace_owner};
-use senate_core::{CommitteeSeatPolicy, SeatNamingContext};
+use senate_core::SeatNamingContext;
+use senate_core::api::CommitteeSeatPolicyInfo;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -13,8 +13,7 @@ use std::{
 
 #[derive(Args)]
 pub(super) struct Options {
-    /// 只展示工作区、别名和职责，不绑定、不发布。
-    #[arg(long)]
+    #[arg(long, help = cli_help::locale().pick("查询目标委员会策略，预览别名和职责，不绑定、不发布。","Check the target committee policy and preview the alias and duty without joining."))]
     preview: bool,
     /// 跳过默认职责，重新分析仓库。
     #[arg(long, conflicts_with_all=["duty","no_duty"])]
@@ -28,6 +27,27 @@ pub(super) struct Options {
     /// 核对席位所有者，不切换账号。
     #[arg(long)]
     owner: Option<Name>,
+}
+
+// Binding a directory does not require a complete daemon profile.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct WorkspaceConfig {
+    person: Option<Name>,
+    server_url: String,
+    agent: AgentDefaults,
+    locale: Locale,
+}
+
+impl WorkspaceConfig {
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text)
+                .map_err(|_| anyhow::anyhow!("Invalid workspace settings in senate.toml")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 fn valid(s: &str) -> bool {
@@ -57,126 +77,304 @@ pub(super) fn join(
         }
     }
     let paths = Paths::from_env()?;
-    let cfg = if paths.config().try_exists()? {
-        Some(
-            BridgeConfig::load_unchecked(&paths.config())
-                .map_err(|_| anyhow::anyhow!("请检查本机 senate.toml"))?,
-        )
-    } else {
-        None
-    };
+    let cfg = WorkspaceConfig::load(&paths.config())?;
+    let locale = cfg.locale;
+    let defaults = &cfg.agent;
     let analyze = opts.refresh_duty
-        || opts.preview
-        || cfg.as_ref().is_some_and(|cfg| {
-            cfg.agent.workspace_analysis.unwrap_or_else(|| {
+        || (committee.is_some()
+            && defaults.workspace_analysis.unwrap_or_else(|| {
                 cfg.server_url.trim_end_matches('/') == commons::DEFAULT_SERVER
-                    || cfg.agent.team.is_some()
-                    || !cfg.agent.workspace_duties.is_empty()
-            })
-        });
+                    || defaults.team.is_some()
+                    || !defaults.workspace_duties.is_empty()
+            }));
     if let Some(owner) = &opts.owner {
         ensure!(
-            cfg.as_ref().is_some_and(|cfg| cfg.person == *owner) || opts.preview,
-            "请使用已登录账号"
+            cfg.person.as_ref() == Some(owner) || opts.preview,
+            locale.pick("请使用已登录账号", "Use the signed-in account")
         );
     }
-    if analyze && (committee.is_some() || opts.preview || opts.refresh_duty) {
+    if analyze || opts.preview {
         let root = std::env::current_dir()?;
         let dir = root
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let defaults = cfg.as_ref().map(|c| c.agent.clone()).unwrap_or_default();
-        let inferred = duty.is_none() && !opts.no_duty;
+        let inferred = analyze && duty.is_none() && !opts.no_duty;
         if inferred {
-            duty = describe(&root, dir, &defaults, opts.refresh_duty);
+            duty = describe(&root, dir, defaults, opts.refresh_duty);
         }
         if let Some(text) = &duty {
-            ensure!(valid(text), "职责必须为 1 至 300 个字符的单行文本");
+            ensure!(
+                valid(text),
+                locale.pick(
+                    "职责必须为 1 至 300 个字符的单行文本",
+                    "Use a single line of 1 to 300 characters for the duty"
+                )
+            );
         }
+        let here = opts
+            .session
+            .clone()
+            .map(|id| SessionSelector {
+                session_id: Some(id),
+                claude_pid: None,
+            })
+            .or_else(session_from_env);
         if opts.preview {
-            let owner = opts
-                .owner
-                .as_ref()
-                .or_else(|| cfg.as_ref().map(|c| &c.person))
-                .context("请先配置账号或指定 --owner")?;
-            let pinned = fs::read_to_string(root.join(".senate/agent")).ok();
-            if let Some(name) = alias.as_deref().or(pinned.as_deref()) {
-                println!("固定别名：{}（优先显示）", binding::parse_pin(name.trim())?);
-            } else {
-                let (branch, display) = runtime(false)?.block_on(async {
-                    let branch = crate::checkpoint::branch(&root).await;
-                    let display = match cfg.as_ref() {
-                        Some(c) if opts.owner.is_none() && c.person == *owner => {
-                            preview_display(c).await
-                        }
-                        _ => None,
-                    };
-                    (branch, display)
-                });
-                let label = preview_alias(owner, display.as_deref(), dir, branch.as_deref())
-                    .context("无法生成工作区别名，请指定 --alias")?;
-                println!("{label}");
+            runtime(false)?.block_on(opts.preview_alias(
+                &paths,
+                &cfg,
+                committee.as_ref(),
+                alias.as_deref(),
+                &root,
+                here.as_ref(),
+            ))?;
+            if let Some(team) = &defaults.team {
+                println!("{} {team}", locale.pick("所属团队：", "Team:"));
             }
-            if let Some(team) = defaults.team {
-                println!("所属团队：{team}");
+            println!(
+                "{} {}",
+                locale.pick("席位职责：", "Duty:"),
+                duty.as_deref()
+                    .unwrap_or(locale.pick("保留原职责", "unchanged"))
+            );
+            if inferred && duty.is_some() && here.is_none() {
+                println!("{}", locale.pick("没有指定会话，只绑定工作区，不发布推断的职责。","No session selected. Only the workspace would be bound, without posting the inferred duty."));
             }
-            println!("席位职责：{}", duty.as_deref().unwrap_or("保留原职责"));
             return Ok(());
         }
-        if inferred && duty.is_some() && opts.session.is_none() && session_from_env().is_none() {
-            eprintln!(
-                "未检测到唯一编码会话，仅绑定工作区。请在目标会话中运行 senate join 或指定 --session。"
-            );
+        if inferred && duty.is_some() && here.is_none() {
+            eprintln!("{}",locale.pick("未检测到唯一编码会话，仅绑定工作区。请在目标会话中运行 senate join 或指定 --session。","No unique coding session. Binding only. Run inside the session or specify --session."));
             duty = None;
         }
     }
     run_join(committee, opts.session, alias, duty, private, output)
 }
 
-// An offline preview still works with the handle. Never send repository hints.
-async fn preview_display(cfg: &BridgeConfig) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Profile {
-        person: Name,
-        person_names: senate_core::PersonNames,
-    }
-    let base = cfg.server_url.trim_end_matches('/');
-    let profile = commons::client(base)
-        .ok()?
-        .get(format!("{base}/v1/me"))
-        .timeout(std::time::Duration::from_secs(3))
-        .bearer_auth(&cfg.token)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json::<Profile>()
-        .await
-        .ok()?;
-    if profile.person != cfg.person {
-        return None;
-    }
-    profile.person_names.get(&cfg.person).map(str::to_owned)
+// Query the same daemon that will perform the join. In a child Senate
+// the configured server_url is its parent, not the owner of the local seat.
+async fn read_preview<T: serde::de::DeserializeOwned>(
+    paths: &Paths,
+    request: &Request,
+) -> Result<T, ipc::ClientError> {
+    ipc::request(
+        &paths.socket(),
+        request,
+        Duration::from_secs(1),
+        Duration::from_secs(3),
+    )
+    .await
 }
 
-fn preview_alias(
-    owner: &Name,
-    display: Option<&str>,
-    dir: &str,
-    branch: Option<&str>,
-) -> Option<String> {
-    CommitteeSeatPolicy {
-        default_alias_template: Some(WORKSPACE_ALIAS.into()),
-        ..Default::default()
+impl Options {
+    async fn preview_alias(
+        &self,
+        paths: &Paths,
+        cfg: &WorkspaceConfig,
+        named: Option<&CommitteeId>,
+        explicit: Option<&str>,
+        root: &Path,
+        session: Option<&SessionSelector>,
+    ) -> anyhow::Result<()> {
+        let l = cfg.locale;
+        let say = |zh: &str, en: &str| println!("{}", l.pick(zh, en));
+        let git_root = crate::checkpoint::toplevel(root).await;
+        let base = git_root.as_deref().unwrap_or(root);
+        // Unlike binding::resolve, preview must never sync or repair branch files.
+        let branch = crate::checkpoint::branch(root).await;
+        let kept = if explicit.is_some() && named.is_none() {
+            let file = fs::read_to_string(base.join(".senate/committee")).ok();
+            let settings = Settings::load(&paths.config());
+            crate::session::infer_committee(
+                branch.as_deref(),
+                file.as_deref(),
+                settings.convention().as_ref(),
+            )
+            .map(|(c, _)| c)
+        } else {
+            None
+        };
+        let target = match named.cloned().or(kept) {
+            Some(c) => c,
+            None => {
+                binding::would_join(root)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", binding::cannot_join_text(&e, l)))?
+                    .id
+            }
+        };
+        println!("{} {target}", l.pick("委员会：", "Committee:"));
+        if let Some(name) = explicit {
+            println!(
+                "{} {}",
+                l.pick(
+                    "显式请求的别名（未预留）：",
+                    "Requested alias (not reserved):"
+                ),
+                binding::parse_pin(name)?
+            );
+            return Ok(());
+        }
+
+        let mut runtime = None;
+        if let Some(session) = session {
+            let request = Request::Whoami {
+                session: session.clone(),
+            };
+            match read_preview::<ipc::WhoamiReply>(paths, &request).await {
+                Ok(reply) => {
+                    let current = reply.identity;
+                    if current.caller.committee.as_ref() == Some(&target)
+                        && let Some(alias) = current.alias
+                    {
+                        println!(
+                            "{} {alias}",
+                            l.pick(
+                                "该会话在此委员会已有别名：",
+                                "Existing session alias on this committee:"
+                            )
+                        );
+                        return Ok(());
+                    }
+                    runtime = current
+                        .caller
+                        .senator
+                        .as_str()
+                        .split_once('-')
+                        .and_then(|(r, _)| Runtime::parse(r));
+                }
+                Err(_) => say(
+                    "未能核实已有会话别名。",
+                    "Could not verify the existing session alias.",
+                ),
+            }
+        }
+        if let Ok(pin) = fs::read_to_string(base.join(".senate/agent")) {
+            println!(
+                "{} {}",
+                l.pick(
+                    "工作区预设（已有别名优先）：",
+                    "Workspace hint (existing aliases take precedence):"
+                ),
+                binding::parse_pin(&pin)?
+            );
+            return Ok(());
+        }
+
+        let request = Request::CommitteeSeatPolicy {
+            committee: target.clone(),
+        };
+        let info = match read_preview::<CommitteeSeatPolicyInfo>(paths, &request).await {
+            Ok(info) if info.committee == target => info,
+            Err(ipc::ClientError::Connect { .. }) => {
+                say(
+                    "本机守护进程未连接，自动别名未知。",
+                    "Daemon unavailable. Automatic alias unknown.",
+                );
+                return Ok(());
+            }
+            _ => {
+                say(
+                    "未能核实委员会策略，自动别名未知。",
+                    "Committee policy unavailable. Automatic alias unknown.",
+                );
+                return Ok(());
+            }
+        };
+        let owner = self.owner.as_ref().or(cfg.person.as_ref());
+        let identity = info.workspace_identity;
+        if let Some(me) = &identity {
+            if owner.is_some_and(|o| *o != me.person) {
+                say(
+                    "账号不匹配，无法确认别名。",
+                    "Account mismatch. Cannot verify the alias.",
+                );
+                return Ok(());
+            }
+            println!(
+                "Senate: {} · {} {}",
+                me.senate,
+                l.pick("已验证账号：", "Verified account:"),
+                me.person
+            );
+        } else {
+            say(
+                "服务端未返回身份，展示名仅按本地信息估算。",
+                "Server identity unavailable. Workspace display is a local estimate.",
+            );
+        }
+        let handle = identity.as_ref().map(|i| &i.person).or(owner);
+        let display = identity.as_ref().and_then(|i| i.display_name.as_deref());
+        let directory = root.file_name().and_then(|s| s.to_str());
+        let context = SeatNamingContext {
+            owner: handle.map(Name::as_str),
+            dir: directory,
+            branch: branch.as_deref(),
+            runtime: runtime.map(|r| r.as_str()),
+        };
+        if let Some(label) =
+            context.render_display(info.workspace_display_template.as_ref(), display)
+        {
+            println!("{} {label}", l.pick("工作区展示名：", "Workspace display:"));
+        }
+        let policy = info.effective;
+        let Some(template) = policy
+            .default_alias_template
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            say(
+                "该委员会未启用自动别名。",
+                "No automatic alias template configured for this committee.",
+            );
+            return Ok(());
+        };
+        ensure!(
+            !template.chars().any(char::is_control),
+            l.pick("无效的别名模板", "Invalid alias template")
+        );
+        println!(
+            "{} {template}",
+            l.pick("委员会生效模板：", "Effective committee template:")
+        );
+        if identity.is_none()
+            && (template.contains("{owner}") || template.contains("{display_name}"))
+        {
+            say("无法确认候选别名。", "Candidate alias unknown.");
+            return Ok(());
+        }
+        if template.contains("{display_name}")
+            && let Some(handle) = handle
+        {
+            let selected = senate_core::committee_seat::workspace_owner(handle, display);
+            if selected == handle.as_str() {
+                say(
+                    "别名中无法使用显示名，回退到账号。",
+                    "Using the handle for the alias because the display name is absent or invalid.",
+                );
+            } else {
+                println!("{} {selected}", l.pick("显示名：", "Display name:"));
+            }
+        }
+        if template.contains("{runtime}") && runtime.is_none() {
+            say(
+                "缺少运行时信息，候选别名未知。",
+                "Missing runtime. Candidate alias unknown.",
+            );
+            return Ok(());
+        }
+        match policy.render_default_alias_with_display(&context, display) {
+            Some(label) => println!(
+                "{} {label}",
+                l.pick(
+                    "候选别名（未预留，已有别名或重名可能改变结果）：",
+                    "Candidate alias (not reserved, existing names or collisions may change it):"
+                )
+            ),
+            None => say("模板未生成有效别名。", "Template produced no valid alias."),
+        }
+        Ok(())
     }
-    .render_default_alias(&SeatNamingContext {
-        owner: Some(workspace_owner(owner, display)),
-        dir: Some(dir),
-        branch,
-        runtime: None,
-    })
 }
 
 fn describe(root: &Path, dir: &str, defaults: &AgentDefaults, refresh: bool) -> Option<String> {
@@ -477,16 +675,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_uses_workspace_alias() -> anyhow::Result<()> {
-        let owner = Name::new("alice")?;
-        assert_eq!(
-            preview_alias(&owner, Some("李小明"), "api-test", Some("feat/API")).as_deref(),
-            Some("李小明·api-test·feat-api")
-        );
-        assert_eq!(
-            preview_alias(&owner, None, "api-test", None).as_deref(),
-            Some("alice·api-test")
-        );
+    fn binding_accepts_a_partial_machine_profile() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("senate.toml");
+        fs::write(&path, "[companion]\nclaude_bin='fixture'")?;
+        let cfg = WorkspaceConfig::load(&path)?;
+        assert!(cfg.person.is_none());
+        assert!(cfg.agent.is_empty());
         Ok(())
     }
 

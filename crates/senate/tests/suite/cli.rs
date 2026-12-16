@@ -27,6 +27,106 @@ fn bridge(home: &Path, senate_home: &Path) -> Command {
     cmd
 }
 
+#[tokio::test]
+async fn join_preview_uses_effective_policy_without_opening_the_committee() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let home = tempfile::tempdir().unwrap();
+    let paths = senate_bridge::Paths::new(home.path());
+    let root = home.path().join("Demo");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        paths.config(),
+        "person='alice'\n[agent]\nworkspace_analysis=false\n",
+    )
+    .unwrap();
+    let listener = tokio::net::UnixListener::bind(paths.socket()).unwrap();
+    let preview = |args: &[&str]| {
+        let mut cmd = bridge(home.path(), paths.home());
+        cmd.current_dir(&root)
+            .args(["join", "fresh", "--preview"])
+            .args(args);
+        tokio::task::spawn_blocking(move || {
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        })
+    };
+    let reply = async |result: Value| {
+        let (sock, _) = tokio::time::timeout(WAIT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut sock = tokio::io::BufReader::new(sock);
+        let mut line = String::new();
+        sock.read_line(&mut line).await.unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["op"], "committee_seat_policy");
+        assert_eq!(request["committee"], "fresh");
+        let line = format!("{}\n", json!({"ok":true,"result":result}));
+        sock.write_all(line.as_bytes()).await.unwrap();
+    };
+    for (template, person, expected) in [
+        (Some("{display_name}-{dir}"), "alice", "李明-demo"),
+        (Some("{owner}·{dir}"), "alice", "alice·demo"),
+        (Some("{owner}·{dir}"), "bob", "Account mismatch"),
+        (None, "alice", "No automatic alias template"),
+    ] {
+        let running = preview(&[]);
+        reply(json!({
+            "workspace_identity":{"person":person,"display_name":"李明","senate":"team"},
+            "committee":"fresh","effective":{"default_alias_template":template},
+            "default_policy":{"default_alias_template":"ignored"}
+        }))
+        .await;
+        let text = running.await.unwrap();
+        if person == "alice" {
+            assert!(text.contains("Workspace display: 李明 Demo"), "{text}");
+        }
+        assert!(
+            text.contains(expected) && !text.contains("ignored"),
+            "{text}"
+        );
+    }
+    let running = preview(&[]);
+    reply(json!({
+        "committee":"fresh", "default_policy":{},
+        "effective":{"default_alias_template":"{owner}·{dir}"}
+    }))
+    .await;
+    let old = running.await.unwrap();
+    assert!(
+        old.contains("Server identity unavailable") && old.contains("Candidate alias unknown"),
+        "{old}"
+    );
+    let running = preview(&[]);
+    reply(json!({
+        "committee":"fresh", "default_policy":{},
+        "workspace_identity":{"person":"alice","display_name":"Alice","senate":"team"},
+        "workspace_display_template":"{display_name}·{dir}·{branch}",
+        "effective":{"default_alias_template":"{display_name}·{dir}"}
+    }))
+    .await;
+    let dotted = running.await.unwrap();
+    assert!(
+        dotted.contains("Workspace display: Alice·Demo") && dotted.contains("alice·demo"),
+        "{dotted}"
+    );
+    assert!(
+        preview(&["--alias", "reviewer"])
+            .await
+            .unwrap()
+            .contains("reviewer")
+    );
+    drop(listener);
+    assert!(
+        preview(&[])
+            .await
+            .unwrap()
+            .contains("Automatic alias unknown")
+    );
+    assert!(!root.join(".senate").exists());
+}
+
 /// As a person runs it day to day: the brief output.
 fn brief(home: &Path, senate_home: &Path) -> Command {
     let mut cmd = bridge(home, senate_home);

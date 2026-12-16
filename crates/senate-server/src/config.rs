@@ -30,6 +30,9 @@ use serde::Deserialize;
 /// (`[seat_policy]` in `senated.toml`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct SeatPolicyConfig {
+    /// Presentation only. Downstream products can supply their own default.
+    #[serde(default)]
+    pub workspace_display_template: Option<senate_core::committee_seat::WorkspaceDisplayTemplate>,
     /// Default policy applied to every committee unless overridden.
     #[serde(flatten)]
     pub default: CommitteeSeatPolicy,

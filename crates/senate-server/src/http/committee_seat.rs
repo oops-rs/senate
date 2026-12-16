@@ -127,7 +127,17 @@ pub(super) async fn get_seat_policy(
     state
         .require_committee_access(&person, &committee, caller.0.as_ref())
         .await?;
-    Ok(Json(state.hub.committee_seat_policy(&committee).await?))
+    let mut info = state.hub.committee_seat_policy(&committee).await?;
+    let roster = state.hub.roster_now();
+    info.workspace_identity = Some(senate_core::api::WorkspaceIdentity {
+        senate: state.hub.senate_name().clone(),
+        display_name: roster
+            .principal(&person.0)
+            .and_then(|p| p.workspace_display_name())
+            .map(str::to_owned),
+        person: person.0,
+    });
+    Ok(Json(info))
 }
 
 /// `PUT /v1/committees/{committee}/seat-policy`: set or clear (`policy: None`)

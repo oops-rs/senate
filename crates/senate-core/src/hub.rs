@@ -241,12 +241,21 @@ pub trait Hub: Send + Sync + 'static {
         ))
     }
 
+    /// Default for display-only workspace labels.
+    fn workspace_display_template(
+        &self,
+    ) -> Option<&crate::committee_seat::WorkspaceDisplayTemplate> {
+        None
+    }
+
     /// Read a committee's effective seat admission & duplicate-duty policy.
     async fn committee_seat_policy(
         &self,
         committee: &CommitteeId,
     ) -> Result<crate::api::CommitteeSeatPolicyInfo, HubError> {
         Ok(crate::api::CommitteeSeatPolicyInfo {
+            workspace_identity: None,
+            workspace_display_template: None,
             committee: committee.clone(),
             effective: crate::CommitteeSeatPolicy::default(),
             override_policy: None,
