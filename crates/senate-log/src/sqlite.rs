@@ -235,6 +235,60 @@ fn chmod_private(path: &Path) -> io::Result<()> {
     }
 }
 
+// SQLite can silently discard a malformed WAL during recovery. For a
+// nonempty WAL that appeared since preflight, verify the header *before*
+// handing it to SQLite. Never open an extra descriptor for the primary
+// or SHM: those files carry the process-wide POSIX locks.
+#[cfg(unix)]
+fn verify_new_wal(file: &SqliteFile, expected: &fs::Metadata) -> io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut wal = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&file.path)
+    {
+        Ok(wal) => wal,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let meta = wal.metadata()?;
+    validate_owner(&meta)?;
+    if !meta.is_file() || identity(&meta) != identity(expected) {
+        return Err(io::Error::other("SQLite WAL changed before inspection"));
+    }
+    SqliteFile::require_private(Some(&meta))?;
+    // SQLite WAL format, walIndexRecover and walChecksumBytes. The low
+    // magic bit selects the word order for the checksum of the first 24 bytes.
+    let mut bytes = [0u8; 32];
+    wal.read_exact(&mut bytes)?;
+    let word = |i: usize| [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
+    let be = |i| u32::from_be_bytes(word(i));
+    let magic = be(0);
+    let page = be(8);
+    let native = |i| {
+        if magic & 1 == 0 {
+            u32::from_le_bytes(word(i))
+        } else {
+            be(i)
+        }
+    };
+    let (mut a, mut b) = (0u32, 0u32);
+    for offset in [0, 8, 16] {
+        a = a.wrapping_add(native(offset)).wrapping_add(b);
+        b = b.wrapping_add(native(offset + 4)).wrapping_add(a);
+    }
+    if magic & !1 != 0x377f_0682
+        || be(4) != 3_007_000
+        || !(512..=65536).contains(&page)
+        || !page.is_power_of_two()
+        || (a, b) != (be(24), be(28))
+    {
+        return Err(io::Error::other("invalid new SQLite WAL header"));
+    }
+    Ok(())
+}
+
 // The last SQLite client may checkpoint and unlink both sidecars until
 // our first read takes a shared lock. Keep the original primary throughout.
 // Paths must live in a trusted directory. Metadata cannot authenticate a
@@ -277,6 +331,9 @@ fn recognize(
                     );
                 }
                 SqliteFile::require_private(Some(meta))?;
+                if minimum == WAL_HEADER && meta.len() != 0 {
+                    verify_new_wal(now, meta)?;
+                }
             }
         }
     }
@@ -1474,10 +1531,12 @@ mod file_tests {
         SqliteStore::open(&path).await?.close().await?;
         let original = check_files(&path)?;
         let peer = SqliteStore::open(&path).await?;
+        peer.put_registry("peer", Some(serde_json::json!(1)))
+            .await?;
         let concurrent = open_reserved(&path, &original)?;
         peer.close().await?;
         drop(concurrent);
-        for (wal, shm) in [(9, 9), (9, 32768), (32, 9)] {
+        for (wal, shm) in [(9, 9), (9, 32768), (32, 9), (32, 32768)] {
             let original = check_files(&path)?;
             let files = [
                 (dir.path().join("log-wal"), wal),
