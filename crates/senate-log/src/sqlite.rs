@@ -174,6 +174,8 @@ impl SqliteFile {
         let Some(meta) = self.verify()? else {
             return Ok(());
         };
+        #[cfg(not(unix))]
+        let _ = meta;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -249,9 +251,24 @@ fn recognize(
     conn.busy_timeout(Duration::from_secs(5))?;
     original[0].verify()?;
     #[cfg(unix)]
-    for (old, current) in original[1..].iter().zip(&check_files(file)?[1..]) {
-        if !old.same_file(current) {
-            SqliteFile::require_private(current.before.as_ref())?;
+    {
+        // Last-close removes sidecars. It cannot install a different file.
+        // Refuse a visible substitution *before* SQLite can resize or unlink
+        // it. Another opener may create a private WAL pair where none
+        // existed (or a still-empty file while assembling that pair).
+        let current = check_files(file)?;
+        let pair = current[1..].iter().all(|f| f.before.is_some());
+        for (old, now) in original[1..].iter().zip(&current[1..]) {
+            if !old.same_file(now)
+                && let Some(meta) = &now.before
+            {
+                if old.before.is_some() || (!pair && meta.len() != 0) {
+                    return Err(
+                        io::Error::other("unexpected SQLite sidecar before first read").into(),
+                    );
+                }
+                SqliteFile::require_private(Some(meta))?;
+            }
         }
     }
     let version = read_version(&conn)?;
@@ -285,16 +302,17 @@ fn open_reserved(file: &Path, original: &[SqliteFile]) -> Result<Connection, Log
     let conn = {
         use std::os::unix::fs::MetadataExt;
         let primary = original[0].before.as_ref().expect("primary is required");
-        // SQLite creates a missing WAL pair with the old primary's
-        // permissions. Never chmod these newly observed files. Close
+        // SQLite can regenerate either sidecar with the old primary's
+        // permissions, including SHM during WAL-only recovery. Never chmod these newly observed files. Close
         // the recognition handle so SQLite can remove them, then
         // require private files on the operational connection.
         let (conn, pinned) = if primary.mode() & 0o077 != 0
-            && original[1..].iter().all(|f| f.before.is_none())
-            && pinned[1..].iter().all(|f| {
-                f.before
-                    .as_ref()
-                    .is_some_and(|m| m.mode() & 0o777 == primary.mode() & 0o777)
+            && original[1..].iter().zip(&pinned[1..]).any(|(old, new)| {
+                !old.same_file(new)
+                    && new
+                        .before
+                        .as_ref()
+                        .is_some_and(|m| m.mode() & 0o777 == primary.mode() & 0o777)
             }) {
             original[0].tighten()?;
             drop(conn);
@@ -1270,6 +1288,69 @@ mod file_tests {
     }
 
     #[tokio::test]
+    async fn recovery_preserves_commits_and_cursors_while_another_writer_is_busy()
+    -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let store = SqliteStore::open(&path).await?;
+        let epoch = store.epoch().await?;
+        let committee = CommitteeId::new("demo").unwrap();
+        let actor: SenatorName = "demo".parse().unwrap();
+        let owner = CursorOwner::from(actor.clone());
+        let reader = Connection::open(&path)?;
+        reader.execute_batch("BEGIN; SELECT * FROM events")?;
+        let event = store
+            .append(NewEvent::new(
+                committee.clone(),
+                senate_core::Kind::Note,
+                senate_core::Address::Senator(actor),
+                "committed",
+            ))
+            .await?
+            .event;
+        store
+            .set_cursor(&committee, &owner, "seen", event.seq)
+            .await?;
+        let writer = Connection::open(&path)?;
+        writer.execute_batch("BEGIN IMMEDIATE; DELETE FROM events")?;
+
+        // The writer is parked. Capture the committed database and WAL
+        // without a checkpoint or an SHM file, as after an interrupted run.
+        let recovered = dir.path().join("recovered");
+        fs::copy(&path, &recovered)?;
+        fs::copy(dir.path().join("log-wal"), dir.path().join("recovered-wal"))?;
+        for file in [&recovered, &dir.path().join("recovered-wal")] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+        }
+        let mut busy = open_reserved(&path, &check_files(&path)?)?;
+        busy.busy_timeout(Duration::ZERO)?;
+        assert!(matches!(migrate(&mut busy, Some(&path)),
+            Err(LogError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy));
+        drop(busy);
+        writer.execute_batch("ROLLBACK")?;
+        reader.execute_batch("COMMIT")?;
+        drop((reader, writer));
+        store.close().await?;
+
+        for db in [path, recovered] {
+            let reopened = SqliteStore::open(&db).await?;
+            assert_eq!(reopened.epoch().await?, epoch);
+            assert_eq!(
+                reopened.get(&committee, event.seq).await?.as_ref(),
+                Some(&event)
+            );
+            assert_eq!(
+                reopened.cursor(&committee, &owner, "seen").await?,
+                Some(event.seq)
+            );
+            reopened.close().await?;
+            assert_eq!(fs::metadata(db)?.permissions().mode() & 0o777, 0o600);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn last_close_between_snapshot_and_read_recreates_private_wal() -> Result<(), LogError> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("log");
@@ -1289,6 +1370,29 @@ mod file_tests {
                 sidecar.before.as_ref().unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_last_close_preserves_epoch_and_private_sidecars() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let first = SqliteStore::open(&path).await?;
+        let epoch = first.epoch().await?;
+        for file in check_files(&path)? {
+            fs::set_permissions(file.path, fs::Permissions::from_mode(0o644))?;
+        }
+        let original = check_files(&path)?;
+        first.close().await?;
+        let second = open_reserved(&path, &original)?;
+        assert_eq!(
+            second.query_row("SELECT epoch FROM log_meta", [], |row| row
+                .get::<_, String>(0))?,
+            epoch
+        );
+        for file in check_files(&path)? {
+            assert_eq!(file.before.unwrap().permissions().mode() & 0o777, 0o600);
         }
         Ok(())
     }
@@ -1329,7 +1433,7 @@ mod file_tests {
     #[tokio::test]
     async fn never_repairs_new_or_substituted_sidecars() -> Result<(), LogError> {
         for name in ["log-wal", "log-shm"] {
-            for existed in [false, true] {
+            for (existed, mode) in [(false, 0o600), (true, 0o600), (false, 0o644), (true, 0o644)] {
                 let dir = tempfile::tempdir()?;
                 let path = dir.path().join("log");
                 drop(SqliteStore::open(&path).await?);
@@ -1342,13 +1446,13 @@ mod file_tests {
                     fs::rename(&sidecar, dir.path().join("old"))?;
                 }
                 fs::write(&sidecar, b"unrelated")?;
-                fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644))?;
+                fs::set_permissions(&sidecar, fs::Permissions::from_mode(mode))?;
                 assert!(matches!(
                     open_reserved(&path, &original),
                     Err(LogError::Io(_))
                 ));
                 assert_eq!(fs::read(&sidecar)?, b"unrelated");
-                assert_eq!(fs::metadata(&sidecar)?.permissions().mode() & 0o777, 0o644);
+                assert_eq!(fs::metadata(&sidecar)?.permissions().mode() & 0o777, mode);
             }
         }
         Ok(())
