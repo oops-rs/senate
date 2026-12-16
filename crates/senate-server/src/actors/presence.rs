@@ -212,6 +212,27 @@ impl Presence {
         self.is_connected_at(committee, agent, Instant::now())
     }
 
+    pub(crate) fn any_connected(&self, agent: &SenatorName) -> bool {
+        self.any_connected_at(agent, Instant::now())
+    }
+
+    fn any_connected_at(&self, agent: &SenatorName, now: Instant) -> bool {
+        let state = self.lock();
+        let fresh = |at: Instant| now.saturating_duration_since(at) <= self.grace;
+        state.streams.iter().any(|(key, streams)| {
+            &key.1 == agent
+                && !state.unseated.contains(key)
+                && streams
+                    .iter()
+                    .filter(|s| s.is_open())
+                    .map(|s| s.opened)
+                    .max()
+                    .is_some_and(|newest| {
+                        fresh(newest) || state.heartbeats.get(key).is_some_and(|(at, _)| fresh(*at))
+                    })
+        })
+    }
+
     fn is_connected_at(&self, committee: &CommitteeId, agent: &SenatorName, now: Instant) -> bool {
         let state = self.lock();
         let key = (committee.clone(), agent.clone());
@@ -340,5 +361,27 @@ mod tests {
         presence.heartbeat(&committee, &codex, Seq(4));
         assert!(!presence.is_connected(&committee, &codex), "no stream");
         assert_eq!(presence.agents_on(&committee), [claude, codex]);
+    }
+
+    #[test]
+    fn any_connected_tracks_streams_across_committees_and_unseating() {
+        let presence = Presence::new(GRACE);
+        let (c1, claude) = ids();
+        let c2 = CommitteeId::new("billing").unwrap();
+        assert!(!presence.any_connected(&claude));
+
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel::<Arc<Event>>(1);
+        presence.add_at(&c2, &claude, 1, tx.downgrade(), start);
+        assert!(!presence.is_connected(&c1, &claude));
+        assert!(presence.any_connected_at(&claude, start));
+        assert!(!presence.any_connected_at(&claude, start + Duration::from_secs(200)));
+
+        presence.heartbeat_at(&c2, &claude, Seq(1), start + Duration::from_secs(180));
+        assert!(presence.any_connected_at(&claude, start + Duration::from_secs(200)));
+
+        presence.set_unseated(&c2, &claude, true);
+        assert!(!presence.any_connected_at(&claude, start + Duration::from_secs(200)));
+        drop((tx, rx));
     }
 }

@@ -109,6 +109,8 @@ pub struct SeatConfig {
     pub turn_timeout: Duration,
     /// How often a task is polled when the agent does not stream.
     pub poll_interval: Duration,
+    /// Longest a root waits for a triage verdict before timing out.
+    pub triage_wait: Duration,
     pub max_concurrent_turns: usize,
 }
 
@@ -123,6 +125,7 @@ impl SeatConfig {
             status_debounce: Duration::from_secs(3),
             turn_timeout: Duration::from_secs(600),
             poll_interval: Duration::from_secs(2),
+            triage_wait: Duration::from_secs(TRIAGE_WAIT_SECS),
             max_concurrent_turns: 4,
         }
     }
@@ -273,8 +276,11 @@ struct Inner {
     connection: Option<tokio::sync::watch::Sender<Connection>>,
     config: SeatConfig,
     me: Address,
-    people: People,
-    triaged: bool,
+    person: senate_core::Name,
+    people: std::sync::RwLock<People>,
+    own_agents: std::sync::RwLock<std::collections::BTreeSet<SenatorName>>,
+    triaged: std::sync::atomic::AtomicBool,
+    office: std::sync::RwLock<Option<senate_core::Office>>,
     threads: Threads,
     activity: Activity,
     workers: Mutex<BTreeMap<ThreadKey, Worker>>,
@@ -370,8 +376,11 @@ impl A2aSenator {
         let duty = self.duty();
         let inner = Arc::new(Inner {
             me: Address::senator(&self.config.senator),
-            people: me.people,
-            triaged: me.triaged,
+            person: me.person,
+            people: std::sync::RwLock::new(me.people),
+            own_agents: std::sync::RwLock::new(me.agents.into_iter().collect()),
+            triaged: std::sync::atomic::AtomicBool::new(me.triaged),
+            office: std::sync::RwLock::new(me.office),
             turns: Semaphore::new(self.config.max_concurrent_turns.max(1)),
             api: self.api,
             agent: self.agent,
@@ -409,6 +418,41 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Inner {
     fn senator(&self) -> &SenatorName {
         &self.config.senator
+    }
+
+    fn people(&self) -> People {
+        self.people
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn is_own_person_direct(&self, event: &Event) -> bool {
+        let own = Address::senior(&self.person);
+        event.from == own
+            || (event.from == Address::Speaker
+                && event.on_behalf_of.as_ref() == Some(&own)
+                && (event.source.is_some() || !event.meta.contains_key(meta::ACTED_BY)))
+    }
+
+    /// Refresh `/v1/me` after an `office` SSE notice; returns `true` when
+    /// `triaged` transitioned `true -> false`.
+    async fn refresh_office(&self) -> bool {
+        let me = match self.api.me().await {
+            Ok(me) => me,
+            Err(error) => {
+                tracing::debug!("could not refresh /v1/me on office notice: {error:#}");
+                return false;
+            }
+        };
+        *self.people.write().unwrap_or_else(|e| e.into_inner()) = me.people;
+        *self.own_agents.write().unwrap_or_else(|e| e.into_inner()) =
+            me.agents.into_iter().collect();
+        *self.office.write().unwrap_or_else(|e| e.into_inner()) = me.office;
+        let was_triaged = self
+            .triaged
+            .swap(me.triaged, std::sync::atomic::Ordering::Relaxed);
+        was_triaged && !me.triaged
     }
 
     /// Take the seat on `committee`: presence, then duty. Returns where
@@ -624,6 +668,10 @@ impl Inner {
             return;
         };
         if thread.closed || cancel.is_cancelled() {
+            return;
+        }
+        if event.thread.is_none() && !self.recheck_root_delivery(&event).await {
+            lock(&self.threads.0).remove(key);
             return;
         }
         let _active = self.activity.enter();
@@ -984,7 +1032,8 @@ impl Inner {
                     question = question.with_meta(A2A_META_KEY, json!(current.persisted()));
                 }
                 self.post(question).await;
-                if let Some(person) = asker.as_senator().filter(|s| self.people.is_person(s)) {
+                let people = self.people();
+                if let Some(person) = asker.as_senator().filter(|s| people.is_person(s)) {
                     let mut status = StatusPayload::new(StatusState::Suspended);
                     status.escalated_to = Some(person.name().clone());
                     status.reason = Some("the A2A agent is waiting for input".to_owned());
@@ -1114,6 +1163,184 @@ impl Inner {
             tracing::warn!(%committee, ?thread, "could not post in the thread: {error:#}");
         }
     }
+
+    /// Re-verify root execution authority right before sending `event` to the
+    /// agent, catching revocations and expiries that occurred while queued.
+    async fn recheck_root_delivery(&self, event: &Event) -> bool {
+        let now = chrono::Utc::now();
+        if senate_core::is_dispatch(event) {
+            let Some(dispatch) = senate_core::BatchDispatch::of(event) else {
+                tracing::info!(
+                    committee = %event.committee,
+                    seq = %event.seq,
+                    "batch dispatch missing payload at delivery; skipped"
+                );
+                return false;
+            };
+            let query = senate_core::BatchContextQuery {
+                plan_root: dispatch.parent_root,
+                dispatch: event.seq,
+            };
+            let ctx = match self.api.batch_context(&event.committee, &query).await {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    tracing::warn!(
+                        committee = %event.committee,
+                        seq = %event.seq,
+                        "could not verify batch context at delivery; skipping execution: {error:#}"
+                    );
+                    return false;
+                }
+            };
+            if !matches!(
+                senate_core::delivery_check(event, &ctx, now),
+                senate_core::DeliveryCheck::Deliver(_)
+            ) {
+                tracing::info!(
+                    committee = %event.committee,
+                    seq = %event.seq,
+                    "batch dispatch refused by delivery_check; skipped"
+                );
+                return false;
+            }
+            return true;
+        }
+        if let Some(auth) = senate_core::ExecutionAuthPayload::of(event) {
+            if let senate_core::ExecutionAuthMode::SecretaryProxy { ref secretary } = auth.mode {
+                let active = match self.api.me().await {
+                    Ok(me) => {
+                        *self.people.write().unwrap_or_else(|e| e.into_inner()) = me.people;
+                        *self.own_agents.write().unwrap_or_else(|e| e.into_inner()) =
+                            me.agents.into_iter().collect();
+                        *self.office.write().unwrap_or_else(|e| e.into_inner()) = me.office.clone();
+                        self.triaged
+                            .store(me.triaged, std::sync::atomic::Ordering::Relaxed);
+                        me.office
+                            .as_ref()
+                            .is_some_and(|o| o.has_active_execution_proxy(secretary, now))
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            committee = %event.committee,
+                            seq = %event.seq,
+                            "could not refresh /v1/me for secretary proxy recheck; using cached office: {error:#}"
+                        );
+                        self.office
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .is_some_and(|o| o.has_active_execution_proxy(secretary, now))
+                    }
+                };
+                if !active {
+                    let has_direct_grant = self
+                        .api
+                        .thread(&event.committee, event.seq)
+                        .await
+                        .ok()
+                        .is_some_and(|events| {
+                            events.iter().any(|e| {
+                                e.thread == Some(event.seq)
+                                    && senate_core::ExecutionAuthPayload::grant_of(e).is_some_and(
+                                        |g| {
+                                            matches!(g.mode, senate_core::ExecutionAuthMode::Direct)
+                                        },
+                                    )
+                            })
+                        });
+                    if !has_direct_grant {
+                        tracing::info!(
+                            committee = %event.committee,
+                            seq = %event.seq,
+                            %secretary,
+                            "secretary execution proxy revoked or expired before turn; skipped"
+                        );
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if event.kind == Kind::Request
+            && senate_core::standing_order::OrderRunPayload::of(event).is_none()
+            && ActionDispatchPayload::of(event).is_none()
+            && !self.is_own_person_direct(event)
+            && !(event.from == Address::Speaker && event.on_behalf_of.is_none())
+        {
+            let is_own_agent = TriagePayload::of(event).and_then(|t| t.rule).as_deref()
+                == Some(senate_core::RULE_OWN_AGENT)
+                || author(event).as_senator().is_some_and(|caller| {
+                    self.own_agents
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(caller)
+                });
+            if !is_own_agent {
+                let page = match self.api.seat_grants(&event.committee).await {
+                    Ok(page) => page,
+                    Err(error) => {
+                        tracing::warn!(
+                            committee = %event.committee,
+                            seq = %event.seq,
+                            "could not verify seat grants at delivery; skipping execution: {error:#}"
+                        );
+                        return false;
+                    }
+                };
+                if !seat_grant_allows_now(
+                    &page,
+                    self.senator(),
+                    &self.person,
+                    &self.people(),
+                    event,
+                    now,
+                ) {
+                    tracing::info!(
+                        committee = %event.committee,
+                        seq = %event.seq,
+                        "seat grant revoked or expired before turn; skipped"
+                    );
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn seat_grant_allows_now(
+    page: &senate_core::SeatGrantsPage,
+    target_seat: &SenatorName,
+    owner_person: &senate_core::Name,
+    people: &People,
+    event: &Event,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(caller) = author(event).as_senator() else {
+        return false;
+    };
+    let caller_is_person = people.is_person(caller);
+    let reason = TriagePayload::of(event).and_then(|t| t.reason);
+    let pinned_grantee = reason.as_deref().and_then(|why| {
+        page.grants
+            .iter()
+            .find(|r| why.contains(&r.grant_id.to_string()))
+            .map(|r| r.grant.grantee.clone())
+    });
+    page.grants.iter().any(|record| {
+        record.status(now) == senate_core::SeatGrantStatus::Active
+            && &record.grant.target_seat == target_seat
+            && &record.grant.granted_by == owner_person
+            && record.grant.expires_at.is_none_or(|exp| now < exp)
+            && pinned_grantee
+                .as_ref()
+                .is_none_or(|grantee| &record.grant.grantee == grantee)
+            && if caller_is_person {
+                caller.name() == &record.grant.grantee
+            } else {
+                record.grant.include_their_agents
+            }
+    })
 }
 
 /// The terminal receipt a turn's outcome earns, from the A2A task's
@@ -1215,7 +1442,12 @@ async fn follow(
     let (initial_backoff, max_backoff) = inner.config.stream_backoff;
     let mut backoff = initial_backoff;
     let mut beat = tokio::time::interval(inner.config.heartbeat);
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let tick_period = inner
+        .config
+        .triage_wait
+        .min(Duration::from_secs(1))
+        .max(Duration::from_millis(20));
+    let mut tick = tokio::time::interval(tick_period);
     let mut saved = after;
     'connect: loop {
         let stream = tokio::select! {
@@ -1233,7 +1465,8 @@ async fn follow(
                     tokio::select! {
                         () = shutdown.cancelled() => break 'connect,
                         _ = beat.tick() => {
-                            inner.beat(&committee, after, &mut saved).await;
+                            let safe_after = safe_cursor(after, &held);
+                            inner.beat(&committee, after, safe_after, &mut saved).await;
                         }
                         _ = tick.tick() => {
                             release_expired(&inner, &mut held, &shutdown);
@@ -1244,6 +1477,13 @@ async fn follow(
                         }
                         item = stream.next() => match item {
                             Some(Ok(StreamItem::Ping)) => { backoff = initial_backoff; deadline = Instant::now() + KEEPALIVE; },
+                            Some(Ok(StreamItem::Office)) => {
+                                backoff = initial_backoff;
+                                deadline = Instant::now() + KEEPALIVE;
+                                if inner.refresh_office().await {
+                                    release_untriaged_questions(&inner, &mut held, &shutdown);
+                                }
+                            }
                             Some(Ok(StreamItem::Event(event))) => {
                                 backoff = initial_backoff;
                                 deadline = Instant::now() + KEEPALIVE;
@@ -1273,24 +1513,54 @@ async fn follow(
         }
         backoff = backoff.saturating_mul(2).min(max_backoff);
     }
-    if saved != after
+    let safe_after = safe_cursor(after, &held);
+    if safe_after > saved
         && let Err(error) = inner
             .api
-            .put_cursor(&committee, api::CURSOR_DELIVERED, inner.senator(), after)
+            .put_cursor(
+                &committee,
+                api::CURSOR_DELIVERED,
+                inner.senator(),
+                safe_after,
+            )
             .await
     {
         tracing::warn!(%committee, "could not save the cursor: {error:#}");
     }
     if let Err(error) = inner
         .api
-        .heartbeat(&committee, &inner.heartbeat(after, true))
+        .heartbeat(&committee, &inner.heartbeat(safe_after, true))
         .await
     {
         tracing::warn!(%committee, "could not say the senator left: {error:#}");
     }
 }
 
-/// Roots held for triage whose wait is over go through, as `unsure`.
+fn safe_cursor(after: Seq, held: &BTreeMap<Seq, (Event, Instant)>) -> Seq {
+    held.keys()
+        .next()
+        .map_or(after, |first| Seq(first.0.saturating_sub(1)))
+}
+
+fn release_untriaged_questions(
+    inner: &Arc<Inner>,
+    held: &mut BTreeMap<Seq, (Event, Instant)>,
+    shutdown: &CancellationToken,
+) {
+    let questions: Vec<Seq> = held
+        .iter()
+        .filter(|(_, (event, _))| event.kind == Kind::Question && !senate_core::is_dispatch(event))
+        .map(|(seq, _)| *seq)
+        .collect();
+    for seq in questions {
+        if let Some((event, _)) = held.remove(&seq) {
+            inner.dispatch(event, shutdown);
+        }
+    }
+}
+
+/// Roots held for triage whose wait is over: questions fall open as `unsure`;
+/// batch dispatches and requests drop fail-closed.
 fn release_expired(
     inner: &Arc<Inner>,
     held: &mut BTreeMap<Seq, (Event, Instant)>,
@@ -1304,13 +1574,22 @@ fn release_expired(
         .collect();
     for seq in expired {
         if let Some((event, _)) = held.remove(&seq) {
-            inner.dispatch(event, shutdown);
+            if senate_core::is_dispatch(&event) || event.kind == Kind::Request {
+                tracing::info!(
+                    committee = %event.committee,
+                    seq = %event.seq,
+                    kind = %event.kind,
+                    "triage wait expired without an agent grant; dropping fail-closed"
+                );
+            } else {
+                inner.dispatch(event, shutdown);
+            }
         }
     }
 }
 
 impl Inner {
-    async fn beat(&self, committee: &CommitteeId, after: Seq, saved: &mut Seq) {
+    async fn beat(&self, committee: &CommitteeId, after: Seq, safe_after: Seq, saved: &mut Seq) {
         if let Err(error) = self
             .api
             .heartbeat(committee, &self.heartbeat(after, false))
@@ -1318,13 +1597,13 @@ impl Inner {
         {
             tracing::debug!(%committee, "heartbeat failed: {error:#}");
         }
-        if *saved != after {
+        if safe_after > *saved {
             match self
                 .api
-                .put_cursor(committee, api::CURSOR_DELIVERED, self.senator(), after)
+                .put_cursor(committee, api::CURSOR_DELIVERED, self.senator(), safe_after)
                 .await
             {
-                Ok(()) => *saved = after,
+                Ok(()) => *saved = safe_after,
                 Err(error) => tracing::debug!(%committee, "saving the cursor: {error:#}"),
             }
         }
@@ -1350,28 +1629,69 @@ impl Inner {
             }
             return;
         }
+        let people = self.people();
+        if let Some(revoke) = senate_core::BatchPlanRevocation::verified(&event, &people) {
+            held.retain(|_, (item, _)| {
+                !(item.committee == event.committee
+                    && senate_core::BatchDispatch::of(item)
+                        .is_some_and(|d| d.plan_id == revoke.plan_id))
+            });
+        }
         if event.from == Address::Speaker
-            && event.kind == Kind::Note
-            && event.thread.is_some()
             && let Some(triage) = TriagePayload::of(&event)
         {
-            if let Some((root, _)) = held.remove(&key.root) {
-                match triage.verdict {
-                    TriageVerdict::NeedsHuman => {
-                        tracing::info!(committee = %key.committee, root = %key.root, "left for a person by triage");
+            if let Some((mut root, _)) = held.remove(&key.root) {
+                root.meta.insert(meta::TRIAGE.into(), triage.value());
+                if senate_core::is_dispatch(&root) || root.kind == Kind::Request {
+                    match triage.verdict {
+                        TriageVerdict::Agent => self.dispatch(root, shutdown),
+                        TriageVerdict::NeedsHuman | TriageVerdict::Unsure => {
+                            tracing::info!(
+                                committee = %key.committee,
+                                root = %key.root,
+                                verdict = ?triage.verdict,
+                                "dispatch/request not granted by triage; dropped"
+                            );
+                        }
                     }
-                    TriageVerdict::Agent | TriageVerdict::Unsure => self.dispatch(root, shutdown),
+                } else {
+                    match triage.verdict {
+                        TriageVerdict::NeedsHuman => {
+                            tracing::info!(committee = %key.committee, root = %key.root, "left for a person by triage");
+                        }
+                        TriageVerdict::Agent | TriageVerdict::Unsure => {
+                            self.dispatch(root, shutdown)
+                        }
+                    }
                 }
             }
-            return;
+            if event.thread.is_some() || !matches!(event.kind, Kind::Question | Kind::Request) {
+                return;
+            }
         }
         if !self.is_for_me(&event).await {
             return;
         }
-        if self.triaged && needs_triage(&event, &self.people) {
-            let until = Instant::now() + Duration::from_secs(TRIAGE_WAIT_SECS);
+        if senate_core::is_dispatch(&event) && event.thread.is_none() {
+            let until = Instant::now() + self.config.triage_wait;
             held.insert(event.seq, (event, until));
             return;
+        }
+        if event.thread.is_none() && !self.is_own_person_direct(&event) {
+            let triaged = self.triaged.load(std::sync::atomic::Ordering::Relaxed);
+            let collaborator_person_request = event.kind == Kind::Request
+                && !senate_core::is_dispatch(&event)
+                && senate_core::ExecutionAuthPayload::of(&event).is_none()
+                && senate_core::standing_order::OrderRunPayload::of(&event).is_none()
+                && ActionDispatchPayload::of(&event).is_none()
+                && people.is_person_address(author(&event));
+            let hold_request = event.kind == Kind::Request
+                && (needs_triage(&event, &people) || collaborator_person_request);
+            if hold_request || (triaged && needs_triage(&event, &people)) {
+                let until = Instant::now() + self.config.triage_wait;
+                held.insert(event.seq, (event, until));
+                return;
+            }
         }
         self.dispatch(event, shutdown);
     }
@@ -1492,5 +1812,567 @@ mod tests {
         assert_eq!(title_of("\n  Plan a  route\nmore"), "Plan a route");
         let long = "x".repeat(MAX_ANSWER_CHARS + 5);
         assert!(cap(long).ends_with("one message]"));
+    }
+
+    struct MockSenate {
+        me: Mutex<senate_core::api::Me>,
+        events: Mutex<Vec<Event>>,
+        cursors: Mutex<Vec<Seq>>,
+        batch_ctx: Mutex<Option<senate_core::BatchContext>>,
+        seat_grants: Mutex<senate_core::SeatGrantsPage>,
+        stream_rx: Mutex<Option<mpsc::UnboundedReceiver<StreamItem>>>,
+    }
+
+    impl MockSenate {
+        fn new(triaged: bool) -> (Arc<Self>, mpsc::UnboundedSender<StreamItem>) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let committee: CommitteeId = "refund-v2".parse().unwrap();
+            let me: senate_core::api::Me = serde_json::from_value(json!({
+                "person": "alice",
+                "senate": "acme",
+                "epoch": "ep-1",
+                "people": ["alice", "bob"],
+                "triaged": triaged,
+            }))
+            .unwrap();
+            let page: senate_core::SeatGrantsPage = serde_json::from_value(json!({
+                "committee": committee,
+                "head": 0,
+                "grants": [],
+            }))
+            .unwrap();
+            (
+                Arc::new(Self {
+                    me: Mutex::new(me),
+                    events: Mutex::new(Vec::new()),
+                    cursors: Mutex::new(Vec::new()),
+                    batch_ctx: Mutex::new(None),
+                    seat_grants: Mutex::new(page),
+                    stream_rx: Mutex::new(Some(rx)),
+                }),
+                tx,
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SenateApi for MockSenate {
+        async fn me(&self) -> anyhow::Result<senate_core::api::Me> {
+            Ok(lock(&self.me).clone())
+        }
+
+        async fn append(&self, event: &NewEvent) -> anyhow::Result<Event> {
+            let mut log = lock(&self.events);
+            let seq = Seq(log.len() as u64 + 100);
+            let stored = event.clone().into_event(seq, chrono::Utc::now());
+            log.push(stored.clone());
+            Ok(stored)
+        }
+
+        async fn event(&self, _: &CommitteeId, seq: Seq) -> anyhow::Result<Option<Event>> {
+            Ok(lock(&self.events).iter().find(|e| e.seq == seq).cloned())
+        }
+
+        async fn thread(&self, _: &CommitteeId, root: Seq) -> anyhow::Result<Vec<Event>> {
+            Ok(lock(&self.events)
+                .iter()
+                .filter(|e| e.seq == root || e.thread == Some(root))
+                .cloned()
+                .collect())
+        }
+
+        async fn heartbeat(&self, _: &CommitteeId, _: &Heartbeat) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn presence(&self, committee: &CommitteeId) -> anyhow::Result<api::PresencePage> {
+            Ok(serde_json::from_value(json!({
+                "committee": committee,
+                "head": 0,
+                "agents": [],
+            }))
+            .unwrap())
+        }
+
+        async fn cursor(&self, _: &CommitteeId, _: &str, _: &SenatorName) -> anyhow::Result<Seq> {
+            Ok(lock(&self.cursors).last().copied().unwrap_or(Seq::ZERO))
+        }
+
+        async fn put_cursor(
+            &self,
+            _: &CommitteeId,
+            name: &str,
+            _: &SenatorName,
+            seq: Seq,
+        ) -> anyhow::Result<()> {
+            if name == api::CURSOR_DELIVERED {
+                lock(&self.cursors).push(seq);
+            }
+            Ok(())
+        }
+
+        async fn stream(
+            &self,
+            _: &CommitteeId,
+            _: Seq,
+            _: &SenatorName,
+        ) -> anyhow::Result<crate::senate::SenateStream> {
+            let rx = lock(&self.stream_rx)
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("stream already consumed"))?;
+            Ok(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (Ok(item), rx))
+            })
+            .boxed())
+        }
+
+        async fn batch_context(
+            &self,
+            _: &CommitteeId,
+            _: &senate_core::BatchContextQuery,
+        ) -> anyhow::Result<senate_core::BatchContext> {
+            lock(&self.batch_ctx)
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no batch_context mocked"))
+        }
+
+        async fn seat_grants(
+            &self,
+            _: &CommitteeId,
+        ) -> anyhow::Result<senate_core::SeatGrantsPage> {
+            Ok(lock(&self.seat_grants).clone())
+        }
+    }
+
+    struct RecordingAgent {
+        prompts: Mutex<Vec<String>>,
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    }
+
+    #[async_trait::async_trait]
+    impl TextAgent for RecordingAgent {
+        async fn prompt(&self, text: String) -> anyhow::Result<String> {
+            let first = {
+                let mut prompts = lock(&self.prompts);
+                prompts.push(text.clone());
+                prompts.len() == 1
+            };
+            if first && let Some((entered, release)) = &self.gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(format!("done: {text}"))
+        }
+    }
+
+    fn batch_dispatch_event(
+        committee: &CommitteeId,
+        to: &SenatorName,
+        seq: u64,
+        plan_id: &senate_core::EventId,
+        parent_root: Seq,
+        body: &str,
+    ) -> Event {
+        let dispatch = senate_core::BatchDispatch {
+            plan_id: plan_id.clone(),
+            parent_root,
+            batch_id: "b1".into(),
+            action: senate_core::BatchAction::Test,
+            repo: "oops-rs/senate".into(),
+            base_sha: "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into(),
+        };
+        NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::senator(&"caller-agent".parse().unwrap()),
+            body,
+        )
+        .to(Address::senator(to))
+        .with_meta(meta::BATCH_DISPATCH, dispatch.value())
+        .into_event(Seq(seq), chrono::Utc::now())
+    }
+
+    fn triage_note(
+        committee: &CommitteeId,
+        seq: u64,
+        root: Seq,
+        verdict: TriageVerdict,
+        rule: Option<&str>,
+    ) -> Event {
+        let triage = TriagePayload {
+            verdict,
+            p_needs_human: 0.0,
+            p_agent: 1.0,
+            p_unsure: 0.0,
+            rule: rule.map(str::to_owned),
+            reason: None,
+        };
+        NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, "triage")
+            .in_thread(root)
+            .with_meta(meta::TRIAGE, triage.value())
+            .into_event(Seq(seq), chrono::Utc::now())
+    }
+
+    #[tokio::test]
+    async fn batch_dispatch_fails_closed_on_timeout_and_on_revoked_plan() {
+        let committee: CommitteeId = "refund-v2".parse().unwrap();
+        let seat_name: SenatorName = "a2a-runner".parse().unwrap();
+        let (api, tx) = MockSenate::new(false);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agent = Arc::new(RecordingAgent {
+            prompts: Mutex::new(Vec::new()),
+            gate: Some((entered.clone(), release.clone())),
+        });
+        let mut config = SeatConfig::new(seat_name.clone(), vec![committee.clone()]);
+        config.triage_wait = Duration::from_millis(50);
+        config.max_concurrent_turns = 1;
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(
+            A2aSenator::with_text_agent(api.clone(), agent.clone(), config).run(shutdown.clone()),
+        );
+
+        // 1. BatchDispatch without a TriagePayload expires fail-closed even when triaged == false.
+        let plan_id = senate_core::EventId::new();
+        tx.send(StreamItem::Event(Box::new(batch_dispatch_event(
+            &committee,
+            &seat_name,
+            1,
+            &plan_id,
+            Seq(90),
+            "ungranted-batch",
+        ))))
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 2. Hold the single turn slot busy with an ordinary question.
+        let blocker = NewEvent::new(
+            committee.clone(),
+            Kind::Question,
+            Address::senator(&"bob".parse().unwrap()),
+            "hold-slot",
+        )
+        .to(Address::senator(&seat_name))
+        .into_event(Seq(2), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(blocker))).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+
+        // 3. Grant a BatchDispatch via TriagePayload(Agent), then revoke its BatchPlan before turn() runs.
+        let plan = senate_core::BatchPlan {
+            plan_id: plan_id.clone(),
+            committee: committee.clone(),
+            parent_root: Seq(90),
+            evaluation_id: None,
+            repo: "oops-rs/senate".into(),
+            base_sha: "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into(),
+            authorized_by: "alice".parse().unwrap(),
+            authorized_caller: "caller-agent".parse().unwrap(),
+            execution_seat: seat_name.clone(),
+            allowed_batches: vec!["b1".into()],
+            allowed_actions: vec![senate_core::BatchAction::Test],
+            expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+        };
+        let plan_root_ev = NewEvent::new(
+            committee.clone(),
+            Kind::Question,
+            Address::senator(&"alice".parse().unwrap()),
+            "plan thread",
+        )
+        .into_event(Seq(90), chrono::Utc::now());
+        let grant_ev = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::senator(&"alice".parse().unwrap()),
+            "grant",
+        )
+        .in_thread(Seq(90))
+        .with_id(plan_id.clone())
+        .with_meta(meta::BATCH_PLAN, plan.value())
+        .into_event(Seq(91), chrono::Utc::now());
+        let revoke = senate_core::BatchPlanRevocation {
+            plan_id: plan_id.clone(),
+            revoked_by: "alice".parse().unwrap(),
+            reason: Some("stop".into()),
+        };
+        let revoke_ev = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::senator(&"alice".parse().unwrap()),
+            "revoke",
+        )
+        .in_thread(Seq(90))
+        .with_meta(meta::BATCH_PLAN_REVOKE, revoke.value())
+        .into_event(Seq(92), chrono::Utc::now());
+        *lock(&api.batch_ctx) = Some(senate_core::BatchContext {
+            people: People::new(["alice".parse().unwrap(), "bob".parse().unwrap()]),
+            agents: [seat_name.clone(), "caller-agent".parse().unwrap()]
+                .into_iter()
+                .collect(),
+            plan_thread: vec![plan_root_ev, grant_ev, revoke_ev],
+            dispatch_thread: Vec::new(),
+        });
+
+        tx.send(StreamItem::Event(Box::new(batch_dispatch_event(
+            &committee,
+            &seat_name,
+            3,
+            &plan_id,
+            Seq(90),
+            "revoked-batch",
+        ))))
+        .unwrap();
+        tx.send(StreamItem::Event(Box::new(triage_note(
+            &committee,
+            4,
+            Seq(3),
+            TriageVerdict::Agent,
+            Some(senate_core::RULE_BATCH_PLAN),
+        ))))
+        .unwrap();
+        let marker = NewEvent::new(
+            committee.clone(),
+            Kind::Question,
+            Address::senator(&"bob".parse().unwrap()),
+            "marker-after-batches",
+        )
+        .to(Address::senator(&seat_name))
+        .into_event(Seq(5), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(marker))).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release.notify_one();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if lock(&agent.prompts)
+                .iter()
+                .any(|p| p == "marker-after-batches")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for marker");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *lock(&agent.prompts),
+            vec!["hold-slot".to_owned(), "marker-after-batches".to_owned()]
+        );
+
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn office_sse_updates_triaged_and_releases_only_held_questions_preserving_safe_cursor() {
+        let committee: CommitteeId = "refund-v2".parse().unwrap();
+        let seat_name: SenatorName = "a2a-runner".parse().unwrap();
+        let (api, tx) = MockSenate::new(true);
+        let agent = Arc::new(RecordingAgent {
+            prompts: Mutex::new(Vec::new()),
+            gate: None,
+        });
+        let mut config = SeatConfig::new(seat_name.clone(), vec![committee.clone()]);
+        config.heartbeat = Duration::from_millis(25);
+        config.triage_wait = Duration::from_secs(30);
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(
+            A2aSenator::with_text_agent(api.clone(), agent.clone(), config).run(shutdown.clone()),
+        );
+
+        // Seq 1: ambient note moves safe cursor to 1.
+        let note = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::senator(&"bob".parse().unwrap()),
+            "chatter",
+        )
+        .into_event(Seq(1), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(note))).unwrap();
+
+        // Seq 2: peer agent's question (held while triaged == true).
+        let peer_q = NewEvent::new(
+            committee.clone(),
+            Kind::Question,
+            Address::senator(&"peer-agent".parse().unwrap()),
+            "held-question",
+        )
+        .to(Address::senator(&seat_name))
+        .into_event(Seq(2), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(peer_q))).unwrap();
+
+        // Seq 3: BatchDispatch (held).
+        let plan_id = senate_core::EventId::new();
+        tx.send(StreamItem::Event(Box::new(batch_dispatch_event(
+            &committee,
+            &seat_name,
+            3,
+            &plan_id,
+            Seq(90),
+            "held-dispatch",
+        ))))
+        .unwrap();
+
+        // Seq 4: collaborator request (held).
+        let peer_req = NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::senator(&"bob".parse().unwrap()),
+            "held-request",
+        )
+        .to(Address::senator(&seat_name))
+        .into_event(Seq(4), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(peer_req))).unwrap();
+
+        // Wait past multiple heartbeat ticks: nothing dispatched yet, and
+        // CURSOR_DELIVERED must NOT advance past Seq(1) while Seq(2..=4) are held!
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(lock(&agent.prompts).is_empty());
+        assert!(
+            lock(&api.cursors).iter().all(|c| *c <= Seq(1)),
+            "cursor advanced past held items: {:?}",
+            *lock(&api.cursors)
+        );
+
+        // Flip triaged true -> false and emit StreamItem::Office:
+        // Seq 2 (Question) releases immediately, while Seq 3 (BatchDispatch) and
+        // Seq 4 (Request) remain held, keeping safe cursor at Seq(2)!
+        lock(&api.me).triaged = false;
+        tx.send(StreamItem::Office).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if !lock(&agent.prompts).is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "held question was not released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(*lock(&agent.prompts), vec!["held-question".to_owned()]);
+        assert!(
+            lock(&api.cursors).iter().all(|c| *c <= Seq(2)),
+            "cursor advanced past held dispatch/request: {:?}",
+            *lock(&api.cursors)
+        );
+
+        // Shutdown also respects safe_cursor (never saving Seq(4) over held Seq(3)).
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
+        assert_eq!(lock(&api.cursors).last().copied(), Some(Seq(2)));
+    }
+
+    #[tokio::test]
+    async fn delivery_rechecks_seat_grant_and_secretary_proxy_before_turn() {
+        let committee: CommitteeId = "refund-v2".parse().unwrap();
+        let seat_name: SenatorName = "a2a-runner".parse().unwrap();
+        let (api, tx) = MockSenate::new(false);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agent = Arc::new(RecordingAgent {
+            prompts: Mutex::new(Vec::new()),
+            gate: Some((entered.clone(), release.clone())),
+        });
+        let mut config = SeatConfig::new(seat_name.clone(), vec![committee.clone()]);
+        config.max_concurrent_turns = 1;
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(
+            A2aSenator::with_text_agent(api.clone(), agent.clone(), config).run(shutdown.clone()),
+        );
+
+        // Hold turn slot 1 busy.
+        let blocker = NewEvent::new(
+            committee.clone(),
+            Kind::Question,
+            Address::senator(&"bob".parse().unwrap()),
+            "busy-turn",
+        )
+        .to(Address::senator(&seat_name))
+        .into_event(Seq(1), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(blocker))).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+
+        // Enqueue a collaborator SeatGrant request (granted at arrival, revoked before turn)
+        // and a SecretaryProxy forwarded request (proxy revoked before turn).
+        let collab_req = NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::senator(&"bob".parse().unwrap()),
+            "seat-grant-work",
+        )
+        .to(Address::senator(&seat_name))
+        .into_event(Seq(2), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(collab_req))).unwrap();
+        tx.send(StreamItem::Event(Box::new(triage_note(
+            &committee,
+            3,
+            Seq(2),
+            TriageVerdict::Agent,
+            Some(senate_core::RULE_SEAT_GRANT),
+        ))))
+        .unwrap();
+
+        let proxy_auth = senate_core::ExecutionAuthPayload {
+            authorized_by: "alice".parse().unwrap(),
+            mode: senate_core::ExecutionAuthMode::SecretaryProxy {
+                secretary: "desk-sec".parse().unwrap(),
+            },
+            note: None,
+            target_event_id: None,
+        };
+        let proxy_req = NewEvent::new(
+            committee.clone(),
+            Kind::Request,
+            Address::Speaker,
+            "proxy-work",
+        )
+        .to(Address::senator(&seat_name))
+        .with_meta(meta::EXECUTION_AUTH, proxy_auth.value())
+        .into_event(Seq(4), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(proxy_req))).unwrap();
+
+        // SeatGrantsPage has no active grant, and Office has no active proxy for desk-sec.
+        lock(&api.me).office = Some(senate_core::Office {
+            speaker: senate_core::SenatorId::here("alice".parse().unwrap()),
+            kind: senate_core::SenatorKind::Person,
+            desk: vec!["desk-sec".parse().unwrap()],
+            execution_proxies: Vec::new(),
+            built_in: None,
+        });
+
+        let marker = NewEvent::new(
+            committee.clone(),
+            Kind::Question,
+            Address::senator(&"bob".parse().unwrap()),
+            "after-revocations",
+        )
+        .to(Address::senator(&seat_name))
+        .into_event(Seq(5), chrono::Utc::now());
+        tx.send(StreamItem::Event(Box::new(marker))).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release.notify_one();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if lock(&agent.prompts)
+                .iter()
+                .any(|p| p == "after-revocations")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for marker");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *lock(&agent.prompts),
+            vec!["busy-turn".to_owned(), "after-revocations".to_owned()]
+        );
+
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
     }
 }

@@ -22,7 +22,7 @@
 //! round trip.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -40,7 +40,8 @@ use senate_core::{
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, Hub, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
     NewEvent, Office, Origin, People, Principal, Roster, RosterError, SeatFacts, SeatGrantFold,
-    SenatePath, SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard, meta,
+    SenatePath, SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard,
+    TriagePayload, TriageVerdict, meta,
 };
 use senate_log::{CursorOwner, LogError, LogStore};
 use tokio::sync::{broadcast, mpsc};
@@ -125,6 +126,8 @@ pub struct ServerHub {
     /// single seat; [`ServerHub::office`] is the live view).
     speaker: Option<SpeakerSeat>,
     built_in: Option<SenatorName>,
+    built_in_triages: AtomicBool,
+    external_triagers: RwLock<BTreeSet<SenatorName>>,
     notes: Vec<String>,
     children: RwLock<BTreeMap<Name, ChildSenate>>,
     aliases: tokio::sync::RwLock<CommitteeAliases>,
@@ -340,6 +343,7 @@ impl ServerHub {
             senate,
             parent,
         } = parts;
+        let built_in_triages = AtomicBool::new(built_in.is_some());
         Self {
             store,
             epoch,
@@ -354,6 +358,8 @@ impl ServerHub {
             owners,
             speaker,
             built_in,
+            built_in_triages,
+            external_triagers: RwLock::default(),
             notes,
             children: RwLock::new(children),
             aliases: tokio::sync::RwLock::new(aliases),
@@ -410,6 +416,66 @@ impl ServerHub {
     /// The built-in session's name, when the daemon runs it.
     pub fn built_in(&self) -> Option<&SenatorName> {
         self.built_in.as_ref()
+    }
+
+    /// Record whether the built-in session currently has semantic triage
+    /// enabled (`Duty::Triage`). Emits an office notification when changed.
+    pub fn set_built_in_triage(&self, enabled: bool) {
+        let prev = self.built_in_triages.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.seats.notify_office();
+        }
+    }
+
+    /// Declare or clear active semantic triage capability for an external
+    /// desk secretary. Emits an office notification when changed.
+    pub fn set_external_triager(&self, senator: SenatorName, enabled: bool) {
+        let changed = {
+            let mut triagers = self
+                .external_triagers
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if enabled {
+                triagers.insert(senator)
+            } else {
+                triagers.remove(&senator)
+            }
+        };
+        if changed {
+            self.seats.notify_office();
+        }
+    }
+
+    /// Whether semantic question triage is currently active on the Speaker's
+    /// desk (for `committee` when named, else anywhere in the Senate), taking
+    /// desk priority order, connection presence, and `Duty::Triage` into account.
+    pub fn is_triaged(&self, committee: Option<&CommitteeId>) -> bool {
+        let Some(office) = self.office() else {
+            return false;
+        };
+        let external = self
+            .external_triagers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let connected = |worker: &SenatorName| match committee {
+            Some(c) => self.presence.is_connected(c, worker),
+            None => self.presence.any_connected(worker),
+        };
+        for worker in &office.desk {
+            if Some(worker) == office.built_in.as_ref() {
+                return self.built_in_triages.load(Ordering::Acquire);
+            }
+            if external.contains(worker) {
+                if connected(worker) {
+                    return true;
+                }
+                continue;
+            }
+            if connected(worker) {
+                return false;
+            }
+        }
+        false
     }
 
     /// What this start assumed reading an older configuration, in the
@@ -2010,6 +2076,153 @@ impl ServerHub {
         .map_err(log_error)
     }
 
+    /// Evaluate and commit deterministic root triage (`RULE_OWN_AGENT`,
+    /// `RULE_BATCH_PLAN`, `RULE_SEAT_GRANT`, `RULE_REQUEST`) in-server without
+    /// requiring a model or the built-in session. Returns `Ok(None)` when
+    /// `event` is not a triage candidate or needs semantic model triage
+    /// (a cross-principal `Kind::Question`).
+    pub async fn triage_deterministic_root(
+        &self,
+        event: &Event,
+    ) -> Result<Option<TriagePayload>, HubError> {
+        let roster = self.roster_now();
+        if !senate_core::is_triage_candidate(event, &roster) {
+            return Ok(None);
+        }
+        let thread_events = self.thread(&event.committee, event.seq).await?;
+        if let Some(existing) = thread_events
+            .iter()
+            .filter(|e| e.from == Address::Speaker && e.thread == Some(event.seq))
+            .find_map(TriagePayload::of)
+        {
+            if existing.verdict == TriageVerdict::NeedsHuman
+                && !thread_events
+                    .iter()
+                    .any(|e| e.kind == Kind::Status && e.thread == Some(event.seq))
+                && let Some(park) =
+                    senate_core::park_on_owner_event(event, &roster, &existing, None, self.locale)
+            {
+                self.commit(park).await?;
+            }
+            return Ok(Some(existing));
+        }
+        let plan_thread = if senate_core::is_dispatch(event) {
+            match senate_core::BatchDispatch::of(event) {
+                Some(dispatch) => self.thread(&event.committee, dispatch.parent_root).await?,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let (seat_grants, seated) =
+            if event.kind == Kind::Request && !senate_core::is_dispatch(event) {
+                (
+                    self.seat_grants(&event.committee).await?,
+                    self.committee_agents(&event.committee).await?,
+                )
+            } else {
+                (Default::default(), Vec::new())
+            };
+        let Some(triage) = senate_core::deterministic_root_triage(
+            event,
+            &roster,
+            &plan_thread,
+            &seat_grants,
+            &seated,
+            self.locale,
+            chrono::Utc::now(),
+        ) else {
+            return Ok(None);
+        };
+        if senate_core::is_dispatch(event) && triage.verdict != TriageVerdict::Agent {
+            tracing::info!(
+                committee = %event.committee,
+                seq = %event.seq,
+                reason = ?triage.reason,
+                "batch dispatch refused by the scope check"
+            );
+        }
+        let note =
+            senate_core::triage_note_event(&event.committee, event.seq, &triage, None, self.locale);
+        self.commit(note).await?;
+        if triage.verdict == TriageVerdict::NeedsHuman
+            && let Some(park) =
+                senate_core::park_on_owner_event(event, &roster, &triage, None, self.locale)
+        {
+            self.commit(park).await?;
+        }
+        Ok(Some(triage))
+    }
+
+    /// Catch up deterministic triage on open untriaged task roots at startup,
+    /// when the Senate has a Speaker's office. Errors are logged and never
+    /// abort startup.
+    pub async fn catch_up_deterministic_triage(&self) {
+        if self.office().is_none() {
+            return;
+        }
+        let (open, _) = match self.committees_by_archive().await {
+            Ok(split) => split,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "listing open committees for deterministic triage catch-up"
+                );
+                return;
+            }
+        };
+        for committee in open {
+            let board = match self.tasks(&committee).await {
+                Ok(board) => board,
+                Err(error) => {
+                    tracing::warn!(
+                        %committee,
+                        %error,
+                        "reading task board for deterministic triage catch-up"
+                    );
+                    continue;
+                }
+            };
+            let roots: Vec<Seq> = board
+                .threads(None)
+                .into_iter()
+                .filter(|thread| {
+                    !thread.answered
+                        && thread.kind == Kind::Request
+                        && thread.state != StatusState::Archived
+                        && thread.state != StatusState::Suspended
+                        && thread.escalation.is_none()
+                        && thread.takeover.is_none()
+                        && thread.triage.is_none()
+                })
+                .map(|thread| thread.root)
+                .collect();
+            for root in roots {
+                let event = match self.get(&committee, root).await {
+                    Ok(Some(event)) => event,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            %committee,
+                            %root,
+                            %error,
+                            "reading root event for deterministic triage catch-up"
+                        );
+                        continue;
+                    }
+                };
+                if let Err(error) = self.triage_deterministic_root(&event).await {
+                    tracing::warn!(
+                        %committee,
+                        %root,
+                        %error,
+                        "deterministic triage catch-up failed"
+                    );
+                }
+            }
+        }
+    }
+
     /// An answer in a thread the Speaker's desk forwarded from another
     /// committee of this Senate (its root is `from: speaker` with
     /// [`meta::ORIGIN`]) goes back into the asker's thread: an `answer` from
@@ -2428,6 +2641,10 @@ impl Hub for ServerHub {
     /// seat's duty from the log.
     fn seat_duty_policy(&self) -> senate_core::SeatDutyPolicy {
         self.seat_duty_policy
+    }
+
+    fn set_built_in_triage(&self, enabled: bool) {
+        ServerHub::set_built_in_triage(self, enabled);
     }
 
     async fn set_committee_seat(

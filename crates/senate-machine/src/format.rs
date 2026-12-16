@@ -436,7 +436,7 @@ fn answered_in_your_name(event: &Event, me: &Reader, locale: Locale) -> Option<S
 /// ([`meta::ORIGIN`]), who answered a relayed answer
 /// ([`meta::ANSWERED_BY`]), and where a message on the desk was meant to
 /// go ([`meta::INTENDED`]): each a bracketed qualified name.
-fn crossing(event: &Event, locale: Locale) -> String {
+fn crossing(event: &Event, me: &Reader, locale: Locale) -> String {
     let mut out = String::new();
     if let Some(origin) = Origin::of(event) {
         let from = one_line(&origin.locator.in_text());
@@ -464,9 +464,9 @@ fn crossing(event: &Event, locale: Locale) -> String {
         });
     }
     let auth = if event.thread.is_none() && Origin::of(event).is_some() {
-        senate_core::ExecutionAuthPayload::of(event)
+        verified_execution_auth(event, me)
     } else {
-        senate_core::ExecutionAuthPayload::grant_of(event)
+        verified_execution_grant(event, me)
     };
     if event.from == Address::Speaker
         && let Some(auth) = auth
@@ -526,6 +526,7 @@ pub struct Reader {
     /// names they use and still addresses them by handle.
     pub person_names: PersonNames,
     aliases: Option<senate_core::alias::KnownAliases>,
+    office: Option<senate_core::Office>,
 }
 
 impl Reader {
@@ -539,6 +540,7 @@ impl Reader {
             unsafe_ignore_execution_auth: false,
             person_names: PersonNames::default(),
             aliases: None,
+            office: None,
         }
     }
 
@@ -553,6 +555,13 @@ impl Reader {
         aliases: Option<senate_core::alias::KnownAliases>,
     ) -> Self {
         self.aliases = aliases;
+        self
+    }
+
+    /// The same reader, knowing the Speaker's current office (including active
+    /// secretary execution proxies).
+    pub fn with_office(mut self, office: Option<senate_core::Office>) -> Self {
+        self.office = office;
         self
     }
 
@@ -773,7 +782,7 @@ fn header_for(event: &Event, me: &Reader, locale: Locale) -> String {
         author(event, locale),
         sender_mark(event, me, locale),
         origin(event, locale),
-        crossing(event, locale),
+        crossing(event, me, locale),
         label(event, locale),
         covering(event, locale),
         as_speaker(event, locale).unwrap_or_default(),
@@ -860,6 +869,12 @@ fn verified_for(
 ) -> Option<senate_core::ExecutionAuthPayload> {
     let authorized_senator = senate_core::SenatorName::new(auth.authorized_by.clone()).ok()?;
     if !me.people.is_empty() && !me.people.is_person(&authorized_senator) {
+        return None;
+    }
+    if let (Some(office), senate_core::ExecutionAuthMode::SecretaryProxy { secretary }) =
+        (&me.office, &auth.mode)
+        && !office.has_active_execution_proxy(secretary, chrono::Utc::now())
+    {
         return None;
     }
     Some(auth)
@@ -3918,5 +3933,62 @@ mod batch_tests {
         let mut root = follow;
         root.thread = None;
         assert!(!render_event(&root, &me, Locale::En).contains("not an execution grant"));
+    }
+
+    #[test]
+    fn revoked_or_expired_secretary_proxy_loses_execution_authority_when_office_is_known() {
+        let secretary: SenatorName = "desk-sec".parse().unwrap();
+        let auth = senate_core::ExecutionAuthPayload {
+            authorized_by: Name::new("alice").unwrap(),
+            mode: senate_core::ExecutionAuthMode::SecretaryProxy {
+                secretary: secretary.clone(),
+            },
+            note: None,
+            target_event_id: None,
+        };
+        let origin = Origin {
+            locator: "other::senator::bob".parse().unwrap(),
+            thread: Seq(7),
+        };
+        let root = NewEvent::new(committee(), Kind::Request, Address::Speaker, "deploy fix")
+            .to(addr("senator::codex"))
+            .with_meta(meta::ORIGIN, origin.value())
+            .with_meta(meta::EXECUTION_AUTH, auth.value())
+            .into_event(Seq(20), Utc::now());
+
+        let active_office = senate_core::Office {
+            speaker: senate_core::SenatorId::here("alice".parse().unwrap()),
+            kind: senate_core::SenatorKind::Person,
+            desk: vec![secretary.clone()],
+            execution_proxies: vec![senate_core::ExecutionProxyGrant {
+                secretary: secretary.clone(),
+                expires_at: Some(Utc::now() + chrono::TimeDelta::hours(1)),
+            }],
+            built_in: None,
+        };
+        let active_reader = reader().with_office(Some(active_office));
+        let active_rendered = render_event(&root, &active_reader, Locale::En);
+        assert!(
+            active_rendered.contains("Proceed directly within scope without waiting"),
+            "{active_rendered}"
+        );
+
+        let revoked_office = senate_core::Office {
+            speaker: senate_core::SenatorId::here("alice".parse().unwrap()),
+            kind: senate_core::SenatorKind::Person,
+            desk: vec![secretary],
+            execution_proxies: Vec::new(),
+            built_in: None,
+        };
+        let revoked_reader = reader().with_office(Some(revoked_office));
+        let revoked_rendered = render_event(&root, &revoked_reader, Locale::En);
+        assert!(
+            !revoked_rendered.contains("Proceed directly within scope"),
+            "{revoked_rendered}"
+        );
+        assert!(
+            revoked_rendered.contains("lacks server-verified execution authorization"),
+            "{revoked_rendered}"
+        );
     }
 }

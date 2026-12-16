@@ -49,6 +49,7 @@ struct State {
     registry_puts_left: Option<usize>,
     /// Standing orders' pending intake matters, by committee and order.
     order_matters: BTreeMap<(CommitteeId, Name), Vec<String>>,
+    built_in_triage: bool,
 }
 
 /// Each one is a fresh log with its own epoch, as a restarted `memory:`
@@ -69,6 +70,7 @@ impl MemoryHub {
         Arc::new(Self {
             state: Mutex::new(State {
                 roster: super::rig::roster(),
+                built_in_triage: true,
                 ..State::default()
             }),
             tx,
@@ -78,6 +80,10 @@ impl MemoryHub {
 
     pub(crate) fn epoch_now(&self) -> &str {
         &self.epoch
+    }
+
+    pub(crate) fn built_in_triage(&self) -> bool {
+        self.lock().built_in_triage
     }
 
     /// Point reads (`get`) and page reads (`read`) since the last reset.
@@ -1193,5 +1199,9 @@ impl Hub for MemoryHub {
             .get(committee)
             .and_then(|s| s.policy.as_ref())
             .is_some_and(|p| p.is_owner(person)))
+    }
+
+    fn set_built_in_triage(&self, enabled: bool) {
+        self.lock().built_in_triage = enabled;
     }
 }

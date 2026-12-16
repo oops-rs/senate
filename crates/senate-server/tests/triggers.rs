@@ -199,11 +199,14 @@ events = ["workflow_run"]
         .read(&committee(), Seq::ZERO, 20)
         .await
         .unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2, "{events:#?}");
     assert_eq!(events[0].from.to_string(), "trigger::build");
     assert_eq!(events[0].to, vec![Address::Chair]);
     assert_eq!(events[0].meta["trigger"]["delivery_id"], "first");
     assert_eq!(events[0].body, "workflow_run Build report");
+    assert_eq!(events[1].from, Address::Speaker);
+    assert_eq!(events[1].thread, Some(events[0].seq));
+    assert!(senate_core::TriagePayload::of(&events[1]).is_some());
     server.running.shutdown().await.unwrap();
 }
 
@@ -265,7 +268,10 @@ async fn a_persisted_due_minute_survives_append_before_checkpoint() {
         .read(&committee(), Seq::ZERO, 10)
         .await
         .unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2, "{events:#?}");
     assert_eq!(events[0].id, first.id);
+    assert_eq!(events[1].from, Address::Speaker);
+    assert_eq!(events[1].thread, Some(events[0].seq));
+    assert!(senate_core::TriagePayload::of(&events[1]).is_some());
     server.running.shutdown().await.unwrap();
 }

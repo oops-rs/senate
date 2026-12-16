@@ -219,6 +219,11 @@ pub trait Hub: Send + Sync + 'static {
         crate::SeatDutyPolicy::Off
     }
 
+    /// Record whether the built-in session currently has semantic triage
+    /// enabled (`Duty::Triage`), so `/v1/me` and office stream watchers know
+    /// whether cross-principal questions will be judged by a model.
+    fn set_built_in_triage(&self, _enabled: bool) {}
+
     /// Explicitly seat or unseat an agent on `committee`. When unseating with
     /// `keep_alias == false`, the hub also releases the agent's aliases on
     /// `committee`. The default refuses; the server implements it so the

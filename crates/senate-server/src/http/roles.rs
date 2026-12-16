@@ -292,7 +292,9 @@ async fn append_local(
     event: NewEvent,
 ) -> Result<Appended, ApiFailure> {
     let event = put_to_pick(state, roster, event).await?;
-    Ok(state.hub.resolve_and_append(event).await?)
+    let appended = state.hub.resolve_and_append(event).await?;
+    state.hub.triage_deterministic_root(&appended.event).await?;
+    Ok(appended)
 }
 
 /// A sender that cannot be expected to know the agents (anyone but an

@@ -26,6 +26,12 @@ pub(super) const BATCH_RECHECK: Duration = Duration::from_secs(5);
 pub(super) const REVALIDATION_REFUSED: &str = "plan_revalidation_refused";
 /// The queue's reason for a dispatch that may already have run.
 pub(super) const RECONCILE_NEEDED: &str = "reconcile_needed";
+/// The queue's reason for an approved action dispatch whose TTL expired before handover.
+pub(super) const ACTION_DISPATCH_EXPIRED: &str = "action_dispatch_expired";
+/// The queue's reason for a collaborator request whose seat grant expired or was revoked.
+pub(super) const SEAT_GRANT_REFUSED: &str = "seat_grant_revalidation_refused";
+/// The queue's reason for a secretary-proxy execution request whose proxy expired or was revoked.
+pub(super) const EXECUTION_PROXY_REVOKED: &str = "execution_proxy_revoked";
 
 /// What became of one dispatch at its delivery-time check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,26 +45,275 @@ pub(super) enum Recheck {
 }
 
 impl Shared {
-    /// Keep of `items` only what may be handed over now: every item that is
-    /// no batch dispatch, and each dispatch that passes its delivery-time
-    /// check. A dispatch refused or needing reconciling is cancelled; one
-    /// the server could not check stays where it is (pending or held) and
-    /// is checked again within [`BATCH_RECHECK`].
+    pub(super) fn is_own_person_direct(&self, event: &Event) -> bool {
+        let own_person =
+            event.from.as_senator().map(SenatorName::name) == Some(&self.config.person);
+        let relayed_own_person = event
+            .on_behalf_of
+            .as_ref()
+            .and_then(Address::as_senator)
+            .map(SenatorName::name)
+            == Some(&self.config.person)
+            && (event.source.is_some() || !event.meta.contains_key(meta::ACTED_BY));
+        own_person || relayed_own_person
+    }
+
+    pub(super) fn is_known_own_agent_request(&self, event: &Event) -> bool {
+        if lock(&self.triage_notes)
+            .get(&(event.committee.clone(), event.seq))
+            .and_then(|t| t.rule.as_deref())
+            == Some(senate_core::RULE_OWN_AGENT)
+        {
+            return true;
+        }
+        let Some(caller) = event
+            .on_behalf_of
+            .as_ref()
+            .unwrap_or(&event.from)
+            .as_senator()
+        else {
+            return false;
+        };
+        if lock(&self.server_own_agents).contains(caller) {
+            return true;
+        }
+        if self.config.managed.seats().any(|s| &s.name == caller)
+            || self
+                .config
+                .a2a_secretaries
+                .iter()
+                .any(|s| &s.name == caller)
+        {
+            return true;
+        }
+        self.served_agents()
+            .is_ok_and(|agents| agents.contains(caller))
+    }
+
+    /// Whether `event` is a root `Kind::Request` that has no separate
+    /// server-verified execution envelope and was not written by this
+    /// machine's own human person.
+    pub(super) fn is_non_own_person_seat_request(&self, event: &Event) -> bool {
+        event.kind == Kind::Request
+            && event.thread.is_none()
+            && !senate_core::is_dispatch(event)
+            && senate_core::ExecutionAuthPayload::of(event).is_none()
+            && senate_core::standing_order::OrderRunPayload::of(event).is_none()
+            && senate_core::ActionDispatchPayload::of(event).is_none()
+            && event.from.as_senator().map(SenatorName::name) != Some(&self.config.person)
+            && event
+                .on_behalf_of
+                .as_ref()
+                .and_then(Address::as_senator)
+                .map(SenatorName::name)
+                != Some(&self.config.person)
+            && !(event.from == Address::Speaker && event.on_behalf_of.is_none())
+    }
+
+    /// Keep of `items` only what may be handed over now: every item whose
+    /// delivery-time authorization check passes (batch dispatches, action
+    /// dispatch TTLs, collaborator seat grants, and secretary execution
+    /// proxies, including after hibernation wake). Items refused or expired
+    /// are cancelled; items the server could not check stay pending/held and
+    /// are checked again within [`BATCH_RECHECK`].
     pub(super) async fn recheck_batches(
         &self,
         items: Vec<QueueItem>,
     ) -> Result<Vec<QueueItem>, StoreError> {
+        let now = chrono::Utc::now();
         let mut kept = Vec::with_capacity(items.len());
         for item in items {
-            if !senate_core::is_dispatch(&item.event) || item.event.thread.is_some() {
-                kept.push(item);
-                continue;
-            }
-            if self.recheck_batch(&item).await? == Recheck::Deliver {
+            let outcome = if senate_core::is_dispatch(&item.event) && item.event.thread.is_none() {
+                self.recheck_batch(&item).await?
+            } else {
+                self.recheck_delivery_authorization(&item, now).await?
+            };
+            if outcome == Recheck::Deliver {
                 kept.push(item);
             }
         }
         Ok(kept)
+    }
+
+    /// Re-verify non-batch execution authority right before handover (push or
+    /// hook, including right after waking from hibernation).
+    async fn recheck_delivery_authorization(
+        &self,
+        item: &QueueItem,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Recheck, StoreError> {
+        let event = &item.event;
+
+        // a) ActionDispatchPayload expiry.
+        if let Some(dispatch) = senate_core::ActionDispatchPayload::of(event)
+            && dispatch.spec.expired(now)
+        {
+            return self.cancel_batch(item, ACTION_DISPATCH_EXPIRED, "action dispatch expired");
+        }
+
+        // b) SeatGrant revocation / expiry while waiting or hibernated.
+        if self.is_non_own_person_seat_request(event)
+            && self.store.verdict(&event.committee, event.seq)? == Some(TriageVerdict::Agent)
+            && !self.is_known_own_agent_request(event)
+        {
+            let page = match self.api.seat_grants(&event.committee).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(
+                        committee = %event.committee,
+                        seq = %event.seq,
+                        %error,
+                        "could not re-check seat grants before delivery; item waits and is not delivered"
+                    );
+                    self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
+                    return Ok(Recheck::Unchecked);
+                }
+            };
+            if !self.seat_grant_allows_item(item, &page, now) {
+                return self.cancel_batch(
+                    item,
+                    SEAT_GRANT_REFUSED,
+                    "seat grant expired or revoked before delivery",
+                );
+            }
+        }
+
+        // c) ExecutionAuthMode::SecretaryProxy revocation / expiry while waiting or hibernated.
+        let proxy_auth = if event.kind == Kind::Request && event.thread.is_none() {
+            senate_core::ExecutionAuthPayload::of(event)
+        } else {
+            senate_core::ExecutionAuthPayload::grant_of(event)
+        };
+        if let Some(auth) = proxy_auth
+            && let senate_core::ExecutionAuthMode::SecretaryProxy { ref secretary } = auth.mode
+        {
+            let me = match self.api.me().await {
+                Ok(me) => {
+                    self.note_triaged(me.triaged);
+                    self.note_senate(&me);
+                    self.note_office(&me);
+                    self.note_speaker(me.speaker.clone());
+                    me
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        committee = %event.committee,
+                        seq = %event.seq,
+                        %error,
+                        "could not re-check /v1/me for secretary execution proxy; item waits and is not delivered"
+                    );
+                    self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
+                    return Ok(Recheck::Unchecked);
+                }
+            };
+            let proxy_active = me
+                .office
+                .as_ref()
+                .is_some_and(|o| o.has_active_execution_proxy(secretary, now));
+            if !proxy_active {
+                let root_seq = event.thread.unwrap_or(event.seq);
+                match self
+                    .has_direct_execution_grant(&event.committee, root_seq)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return self.cancel_batch(
+                            item,
+                            EXECUTION_PROXY_REVOKED,
+                            "secretary execution proxy expired or revoked before delivery",
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            committee = %event.committee,
+                            seq = %event.seq,
+                            %error,
+                            "could not check thread for follow-up direct grant; item waits and is not delivered"
+                        );
+                        self.batch_recheck_due(Instant::now() + BATCH_RECHECK);
+                        return Ok(Recheck::Unchecked);
+                    }
+                }
+            }
+        }
+
+        Ok(Recheck::Deliver)
+    }
+
+    fn seat_grant_allows_item(
+        &self,
+        item: &QueueItem,
+        page: &senate_core::SeatGrantsPage,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let event = &item.event;
+        let Some(caller) = event
+            .on_behalf_of
+            .as_ref()
+            .unwrap_or(&event.from)
+            .as_senator()
+        else {
+            return false;
+        };
+        let people = self.people();
+        let caller_is_person = people.is_person(caller);
+        let pinned_grantee = lock(&self.triage_notes)
+            .get(&(event.committee.clone(), event.seq))
+            .and_then(|t| t.reason.as_deref())
+            .and_then(|why| {
+                page.grants
+                    .iter()
+                    .find(|r| why.contains(&r.grant_id.to_string()))
+                    .map(|r| r.grant.grantee.clone())
+            });
+        page.grants.iter().any(|record| {
+            record.status(now) == senate_core::SeatGrantStatus::Active
+                && record.grant.target_seat == item.agent
+                && record.grant.granted_by == self.config.person
+                && record.grant.expires_at.is_none_or(|exp| now < exp)
+                && pinned_grantee
+                    .as_ref()
+                    .is_none_or(|grantee| &record.grant.grantee == grantee)
+                && if caller_is_person {
+                    caller.name() == &record.grant.grantee
+                } else {
+                    record.grant.include_their_agents
+                }
+        })
+    }
+
+    async fn has_direct_execution_grant(
+        &self,
+        committee: &CommitteeId,
+        root_seq: Seq,
+    ) -> Result<bool, ApiClientError> {
+        let mut after = root_seq;
+        loop {
+            let page = match self.api.events(committee, after, Some(api::MAX_PAGE)).await {
+                Ok(page) => page,
+                Err(e) if e.is_cursor_ahead() => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let Some(last) = page.events.iter().filter_map(client::seq_of).max() else {
+                return Ok(false);
+            };
+            for value in page.events {
+                let Decoded::Event(e) = client::decode_event(value) else {
+                    continue;
+                };
+                if e.thread == Some(root_seq)
+                    && senate_core::ExecutionAuthPayload::grant_of(&e)
+                        .is_some_and(|g| matches!(g.mode, senate_core::ExecutionAuthMode::Direct))
+                {
+                    return Ok(true);
+                }
+            }
+            if !page.has_more || last <= after {
+                return Ok(false);
+            }
+            after = last;
+        }
     }
 
     /// The delivery-time check of one dispatch `item` ([module docs](self)).
@@ -140,7 +395,7 @@ impl Shared {
     }
 
     /// Run the delivery loop again by `at` at the latest.
-    fn batch_recheck_due(&self, at: Instant) {
+    pub(super) fn batch_recheck_due(&self, at: Instant) {
         let mut due = lock(&self.batch_recheck);
         *due = Some(due.map_or(at, |d| d.min(at)));
     }

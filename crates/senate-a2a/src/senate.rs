@@ -29,6 +29,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamItem {
     Event(Box<Event>),
+    /// The Speaker's office changed (or was announced when the stream opened).
+    Office,
     /// The server's keepalive.
     Ping,
 }
@@ -74,11 +76,28 @@ pub trait SenateApi: Send + Sync {
         after: Seq,
         senator: &SenatorName,
     ) -> anyhow::Result<SenateStream>;
+    /// `GET .../batch-context`: the plan's thread and roster for delivery-time check.
+    async fn batch_context(
+        &self,
+        committee: &CommitteeId,
+        query: &senate_core::BatchContextQuery,
+    ) -> anyhow::Result<senate_core::BatchContext> {
+        let _ = (committee, query);
+        Err(anyhow!("batch_context is not supported by this SenateApi"))
+    }
+    /// `GET .../seat-grants`: folded seat grants on `committee`.
+    async fn seat_grants(
+        &self,
+        committee: &CommitteeId,
+    ) -> anyhow::Result<senate_core::SeatGrantsPage> {
+        let _ = committee;
+        Err(anyhow!("seat_grants is not supported by this SenateApi"))
+    }
 }
 
-/// The items of a committee's SSE stream: log events and keepalives. Other
-/// message types (the Speaker's office) are skipped, and so is an event
-/// this build cannot read (logged).
+/// The items of a committee's SSE stream: log events, office notices, and
+/// keepalives. Unknown message types are skipped, and so is an event this
+/// build cannot read (logged).
 pub fn sse_stream(response: Response) -> SenateStream {
     response
         .bytes_stream()
@@ -87,6 +106,7 @@ pub fn sse_stream(response: Response) -> SenateStream {
         .try_filter_map(|message| async move {
             Ok(match message.event.as_str() {
                 api::SSE_PING => Some(StreamItem::Ping),
+                api::SSE_OFFICE => Some(StreamItem::Office),
                 api::SSE_EVENT => match serde_json::from_str::<Event>(&message.data) {
                     Ok(event) => Some(StreamItem::Event(Box::new(event))),
                     Err(error) => {
@@ -346,6 +366,32 @@ impl SenateApi for HttpSenate {
             .context("opening the committee stream")?;
         Ok(sse_stream(status_checked(response, "stream").await?))
     }
+
+    async fn batch_context(
+        &self,
+        committee: &CommitteeId,
+        query: &senate_core::BatchContextQuery,
+    ) -> anyhow::Result<senate_core::BatchContext> {
+        let response = self
+            .authed(self.http.get(self.url(&api::batch_context_path(committee))))
+            .query(query)
+            .send()
+            .await
+            .context("reading batch context")?;
+        Ok(checked(response, "batch_context").await?.json().await?)
+    }
+
+    async fn seat_grants(
+        &self,
+        committee: &CommitteeId,
+    ) -> anyhow::Result<senate_core::SeatGrantsPage> {
+        let response = self
+            .authed(self.http.get(self.url(&api::seat_grants_path(committee))))
+            .send()
+            .await
+            .context("reading seat grants")?;
+        Ok(checked(response, "seat_grants").await?.json().await?)
+    }
 }
 
 #[cfg(test)]
@@ -429,5 +475,22 @@ mod tests {
             .unwrap();
         assert!(matches!(stream.next().await, Some(Ok(StreamItem::Ping))));
         assert_eq!(seen.lock().unwrap()[0].1, None);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_maps_office_and_ping() {
+        let (url, _) = fixture::serve(
+            "text/event-stream",
+            b"event: office\ndata: {}\n\nevent: ping\ndata: \n\n".to_vec(),
+            None,
+        )
+        .await;
+        let senate = HttpSenate::new(&url, "t").unwrap();
+        let mut stream = senate
+            .stream(&committee(), Seq::ZERO, &senator())
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), StreamItem::Office);
+        assert_eq!(stream.next().await.unwrap().unwrap(), StreamItem::Ping);
     }
 }

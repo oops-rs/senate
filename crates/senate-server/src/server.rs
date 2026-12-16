@@ -218,9 +218,6 @@ impl ServerBuilder {
         let speaker = roster
             .speaker_seat(built_in.is_some())
             .map_err(|e| ConfigError::Invalid(format!("the Speaker: {e}")))?;
-        // Only the built-in session judges roots, where it works the desk;
-        // a desk worked by agents never makes a bridge wait.
-        let triaged = triaged || roster.office().is_some_and(|o| o.triages());
         if let Some(office) = roster.office() {
             tracing::info!(speaker = %office.speaker, kind = ?office.kind, desk = ?office.desk, "the Speaker's office");
         }
@@ -309,6 +306,7 @@ impl ServerBuilder {
         hub.migrate_global_aliases()
             .await
             .map_err(|e| ServerError::Aliases(e.to_string()))?;
+        hub.catch_up_deterministic_triage().await;
 
         let embedded = listener.is_some();
         let listener = match listener {

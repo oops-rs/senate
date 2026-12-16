@@ -213,6 +213,11 @@ impl Engine {
     /// to none) if its files changed, and apply it.
     pub(super) fn use_config(&mut self, committee: Option<&CommitteeId>) {
         let effective = self.secretary.refresh(committee);
+        let global_may_triage = match committee {
+            None => effective.may(Duty::Triage),
+            Some(_) => self.secretary.refresh(None).may(Duty::Triage),
+        };
+        self.hub.set_built_in_triage(global_may_triage);
         if let Some(committee) = committee
             && let Some(state) = self.committees.get_mut(committee)
         {

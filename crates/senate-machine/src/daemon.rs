@@ -796,6 +796,10 @@ pub(crate) struct Shared {
         Mutex<BTreeSet<(CommitteeId, Seq, senate_core::CommissionSignalKind, String)>>,
     /// Cached root metadata per thread for evaluating `is_sponsored_by`.
     thread_roots: Mutex<BTreeMap<(CommitteeId, Seq), senate_core::CommissionRoot>>,
+    /// Cached Speaker triage payloads (`rule` / `reason`) by `(committee, root)`.
+    triage_notes: Mutex<BTreeMap<(CommitteeId, Seq), TriagePayload>>,
+    /// Agents owned by this person across all machines, as `/v1/me` last said.
+    server_own_agents: Mutex<BTreeSet<SenatorName>>,
     /// Agents whose work on a committee is reassigned to one of mine
     /// ([`routing::Covering`]).
     covering: Mutex<routing::Covering>,
@@ -1706,6 +1710,8 @@ impl Shared {
             dialogue_holds: delivery::DialogueHolds::default(),
             announced_commissions: Mutex::new(BTreeSet::new()),
             thread_roots: Mutex::new(BTreeMap::new()),
+            triage_notes: Mutex::new(BTreeMap::new()),
+            server_own_agents: Mutex::new(BTreeSet::new()),
             covering: Mutex::new(routing::Covering::new()),
             duties: Mutex::new(BTreeMap::new()),
             index,
@@ -2100,9 +2106,11 @@ impl Shared {
     pub(crate) fn reader(&self, agent: &SenatorName) -> format::Reader {
         let mut own: BTreeSet<SenatorName> = self.served_agents().unwrap_or_default();
         own.extend(self.seated());
+        own.extend(lock(&self.server_own_agents).iter().cloned());
         own.insert(agent.clone());
         let mut reader = format::Reader::new(Address::senator(agent), self.people(), own)
             .with_person_names(self.person_names())
+            .with_office(self.office())
             .with_unsafe_ignore_execution_auth(self.unsafe_ignore_execution_auth());
         if let Ok(user) = SenatorName::new(self.config.person.clone()) {
             reader = reader.with_user(user);
@@ -2179,6 +2187,7 @@ impl Shared {
     pub(crate) fn note_senate(&self, me: &senate_core::api::Me) {
         self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);
+        *lock(&self.server_own_agents) = me.agents.iter().cloned().collect();
         let private_changed = {
             let mut cur = lock(&self.private_committees);
             if *cur != me.private {

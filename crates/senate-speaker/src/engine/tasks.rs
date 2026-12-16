@@ -37,6 +37,22 @@ fn unsure(l: Locale) -> TriagePayload {
     senate_core::unsure_triage(l)
 }
 
+/// How [`Engine::root_verdict`] resolved a triage candidate.
+enum RootVerdict {
+    /// Fresh verdict (from cache or deterministic rule) to log as a note.
+    Write(TriagePayload),
+    /// Verdict note was already written (by the server or before a restart).
+    Logged {
+        triage: TriagePayload,
+        already_parked: bool,
+    },
+    /// Semantic model triage started asynchronously.
+    Await,
+    /// Triage does not run here (disabled, off the desk, or deferred to an
+    /// earlier connected desk worker).
+    Skip,
+}
+
 impl Engine {
     // ----- triage ----------------------------------------------------------
 
@@ -50,21 +66,25 @@ impl Engine {
         // deterministic verdict inline (see `Engine::relay`); if one arrives
         // without an inline verdict (e.g. appended directly without `relay`),
         // judge it deterministically here too instead of skipping triage.
-        let judged =
-            senate_core::is_triage_candidate(event, &self.roster) && self.judges(&event.committee);
-        let triage = if judged {
-            match self.root_verdict(event).await? {
-                Some(triage) => Some(triage),
-                None => return Ok(Flow::Await),
-            }
-        } else {
-            TriagePayload::of(event)
-        };
+        let (triage, write_note, should_park) =
+            if senate_core::is_triage_candidate(event, &self.roster) {
+                match self.root_verdict(event).await? {
+                    RootVerdict::Write(triage) => (Some(triage), true, true),
+                    RootVerdict::Logged {
+                        triage,
+                        already_parked,
+                    } => (Some(triage), false, !already_parked && self.works_desk()),
+                    RootVerdict::Await => return Ok(Flow::Await),
+                    RootVerdict::Skip => (None, false, false),
+                }
+            } else {
+                (TriagePayload::of(event), false, true)
+            };
         if let (Some(triage), Some(state)) = (&triage, self.committees.get_mut(&event.committee)) {
             // For the card, which is posted before the note is folded in.
             state.triage.insert(event.seq, triage.clone());
         }
-        if judged && let Some(triage) = &triage {
+        if write_note && let Some(triage) = &triage {
             let note = NewEvent::new(
                 event.committee.clone(),
                 Kind::Note,
@@ -86,33 +106,43 @@ impl Engine {
                 if let Some(state) = self.committees.get_mut(&event.committee) {
                     state.close_open(event.seq);
                 }
-                self.park_on_owner(event, &triage).await?;
+                if should_park {
+                    self.park_on_owner(event, &triage).await?;
+                }
             }
             _ => self.fallback_on_arrival(event).await,
         }
         Ok(Flow::Done)
     }
 
-    /// The verdict on a root: one already logged (a replay), a hard rule, or
-    /// one back from the Brain. `None` when a Brain call was just started.
-    async fn root_verdict(&mut self, event: &Event) -> Result<Option<TriagePayload>, Stall> {
+    /// The verdict on a root: one already logged (by the server or a replay),
+    /// a hard rule, or one back from the Brain (when this session holds the
+    /// active desk turn).
+    async fn root_verdict(&mut self, event: &Event) -> Result<RootVerdict, Stall> {
         let l = self.locale(&event.committee);
         if let Some(cached) = self
             .committees
             .get(&event.committee)
             .and_then(|state| state.triage.get(&event.seq))
         {
-            return Ok(Some(cached.clone()));
+            return Ok(RootVerdict::Write(cached.clone()));
         }
-        let logged = self
-            .hub
-            .thread(&event.committee, event.seq)
-            .await?
+        let thread_events = self.hub.thread(&event.committee, event.seq).await?;
+        if let Some(logged) = thread_events
             .iter()
             .filter(|e| e.from == Address::Speaker && e.thread == Some(event.seq))
-            .find_map(TriagePayload::of);
-        if logged.is_some() {
-            return Ok(logged);
+            .find_map(TriagePayload::of)
+        {
+            let already_parked = thread_events
+                .iter()
+                .any(|e| e.kind == Kind::Status && e.thread == Some(event.seq));
+            return Ok(RootVerdict::Logged {
+                triage: logged,
+                already_parked,
+            });
+        }
+        if !self.judges(&event.committee) {
+            return Ok(RootVerdict::Skip);
         }
         let plan_thread = if senate_core::is_dispatch(event) {
             match senate_core::BatchDispatch::of(event) {
@@ -152,7 +182,20 @@ impl Engine {
                     "batch dispatch refused by the scope check"
                 );
             }
-            return Ok(Some(deterministic));
+            return Ok(RootVerdict::Write(deterministic));
+        }
+        match self.desk_turn(&event.committee).await {
+            super::desk::DeskTurn::Acting => {}
+            super::desk::DeskTurn::Waiting(worker) => {
+                tracing::debug!(
+                    committee = %event.committee,
+                    seq = %event.seq,
+                    %worker,
+                    "a desk worker before the built-in session is present; deferring semantic question triage"
+                );
+                return Ok(RootVerdict::Skip);
+            }
+            super::desk::DeskTurn::Off => return Ok(RootVerdict::Skip),
         }
         let input = TriageInput {
             committee: event.committee.clone(),
@@ -168,7 +211,7 @@ impl Engine {
             locale: l,
         };
         self.start_triage(&event.committee, event.seq, input);
-        Ok(None)
+        Ok(RootVerdict::Await)
     }
 
     /// Deterministic inline verdict for a Speaker chat relay of

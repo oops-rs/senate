@@ -846,8 +846,7 @@ async fn me(
         people: roster.people(),
         person_names: roster.person_names(),
         speaker: state.hub.desk_seat(),
-        // Roots are judged where the built-in session works the desk.
-        triaged: state.triaged || office.as_ref().is_some_and(|o| o.triages()),
+        triaged: state.triaged || state.hub.is_triaged(caller.0.as_ref()),
         office,
         children,
         person: person.0,
@@ -1737,7 +1736,7 @@ async fn batch_context(
     Ok(Json(senate_core::BatchContext {
         plan_thread: state.hub.thread(&committee, params.plan_root).await?,
         dispatch_thread: state.hub.thread(&committee, params.dispatch).await?,
-        people: roster.people(),
+        people: roster.human_people(),
         agents: roster.agents(),
     }))
 }

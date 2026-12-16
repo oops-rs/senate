@@ -2792,6 +2792,7 @@ async fn mailbox_forward_checks_the_actual_actor_and_rechecks_proxy_expiry() {
         .to(agent_addr("aider")),
     )
     .await;
+    let head_after_root = server.running.hub.head(&committee()).await.unwrap();
     let forward = |actor: &str| {
         ThreadOperation::Forward {
             to: "senator::codex".parse().unwrap(),
@@ -2815,7 +2816,7 @@ async fn mailbox_forward_checks_the_actual_actor_and_rechecks_proxy_expiry() {
     );
     assert_eq!(
         server.running.hub.head(&committee()).await.unwrap(),
-        root.seq
+        head_after_root
     );
 
     let direct = stored(&server, ALICE, &forward("alice")).await;

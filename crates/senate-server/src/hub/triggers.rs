@@ -131,7 +131,9 @@ impl Triggers {
         .with_id(id)
         .to(recipient)
         .with_meta("trigger", stamp);
-        Ok(self.hub.commit(event).await?)
+        let appended = self.hub.commit(event).await?;
+        self.hub.triage_deterministic_root(&appended.event).await?;
+        Ok(appended)
     }
 
     async fn schedule(

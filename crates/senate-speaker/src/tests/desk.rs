@@ -700,3 +700,126 @@ async fn a_desk_item_answered_above_is_not_forwarded() {
     assert!(rig.hub.events(&billing()).is_empty(), "not forwarded");
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn use_config_syncs_built_in_triage_at_startup_and_on_reload() {
+    use std::time::{Duration, SystemTime};
+
+    let hub = hub_with(office(&["secretary"], &[])).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("secretary.toml");
+    let write_cfg = |text: &str| {
+        let before = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        std::fs::write(&file, text).expect("write");
+        let f = std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open");
+        let at = before.map_or_else(SystemTime::now, |b| b + Duration::from_secs(2));
+        f.set_modified(at).expect("mtime");
+    };
+    write_cfg("duties = [\"route\", \"forward\"]\n");
+    let mut config = super::rig::config();
+    config.locale = senate_core::Locale::En;
+    let secretary = Arc::new(crate::SecretaryConfigs::new(
+        Some(dir.path().into()),
+        crate::BaseLayer::of_config(&config),
+    ));
+    let (unbound, rx) = tokio::sync::mpsc::channel(4);
+    let surface = super::surface::FakeSurface::new();
+    let brain = crate::ScriptedBrain::new();
+    let args = crate::SpeakerArgs::new(hub.clone(), surface.clone(), brain.clone(), config, rx)
+        .with_secretary(secretary);
+    let rig = Rig::spawn(hub, surface, brain, args, unbound).await;
+    assert!(
+        !rig.hub.built_in_triage(),
+        "startup syncs Duty::Triage disabled"
+    );
+
+    write_cfg("duties = [\"route\", \"triage\"]\n");
+    rig.append(NewEvent::new(refund(), Kind::Note, agent("alice"), "tick1"))
+        .await;
+    rig.settle().await;
+    assert!(
+        rig.hub.built_in_triage(),
+        "hot-reload re-enables Duty::Triage"
+    );
+
+    write_cfg("duties = [\"route\"]\n");
+    rig.append(NewEvent::new(refund(), Kind::Note, agent("alice"), "tick2"))
+        .await;
+    rig.settle().await;
+    assert!(
+        !rig.hub.built_in_triage(),
+        "hot-reload disables Duty::Triage again"
+    );
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn an_earlier_present_desk_worker_defers_semantic_question_triage_until_it_leaves() {
+    let hub = hub_with(office(&["codex", "secretary"], &[])).await;
+    hub.connect(&refund(), &path("codex"));
+    hub.connect(&refund(), &agent_path("bob"));
+    let rig = Rig::start(hub).await;
+
+    // codex is ahead of secretary on the desk and present on refund-v2:
+    // semantic question triage defers (matching Me::triaged == false).
+    let q1 = rig
+        .append(
+            NewEvent::new(
+                refund(),
+                Kind::Question,
+                agent("alice"),
+                "网关用哪个 header？",
+            )
+            .to(agent("bob")),
+        )
+        .await;
+    rig.settle().await;
+    assert!(
+        rig.brain.triage_inputs().is_empty(),
+        "semantic question triage deferred while codex holds the desk turn"
+    );
+    assert!(
+        rig.hub
+            .events(&refund())
+            .iter()
+            .all(|e| !(e.thread == Some(q1.seq) && senate_core::TriagePayload::of(e).is_some()))
+    );
+
+    // Deterministic request triage still holds without calling Brain::triage.
+    let req = rig
+        .append(
+            NewEvent::new(refund(), Kind::Request, agent("alice"), "改 header").to(agent("bob")),
+        )
+        .await;
+    rig.settle().await;
+    assert!(rig.brain.triage_inputs().is_empty());
+    let req_verdict = rig
+        .hub
+        .events(&refund())
+        .into_iter()
+        .filter(|e| e.thread == Some(req.seq))
+        .find_map(|e| senate_core::TriagePayload::of(&e))
+        .expect("deterministic request verdict");
+    assert_eq!(req_verdict.verdict, senate_core::TriageVerdict::NeedsHuman);
+    assert_eq!(req_verdict.rule.as_deref(), Some("request"));
+
+    // Once codex disconnects, secretary holds the desk turn and runs semantic triage.
+    rig.hub.disconnect(&refund(), &path("codex"));
+    let q2 = rig
+        .append(
+            NewEvent::new(refund(), Kind::Question, agent("alice"), "重试几次？").to(agent("bob")),
+        )
+        .await;
+    rig.settle().await;
+    assert_eq!(rig.brain.triage_inputs().len(), 1);
+    assert!(
+        rig.hub
+            .events(&refund())
+            .iter()
+            .any(|e| e.thread == Some(q2.seq) && senate_core::TriagePayload::of(e).is_some())
+    );
+    rig.stop().await;
+}

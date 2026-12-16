@@ -50,6 +50,13 @@ impl Seats {
         self.office.subscribe()
     }
 
+    /// Notify followers of [`Seats::office_changes`] even when the [`Office`]
+    /// value itself did not change (for example, when triage capability toggles).
+    pub(crate) fn notify_office(&self) {
+        let now = self.snapshot().office();
+        self.office.send_modify(|office| *office = now);
+    }
+
     /// `roster` was changed (its lock is still held, so two changes are
     /// told in their order): tell the office if it is another one now.
     fn changed(&self, roster: &Roster) {
