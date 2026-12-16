@@ -304,6 +304,9 @@ impl Front {
                 guard
             }
         };
+        // Only role lookup verifies the target's current chair appointment.
+        // An exact self-read can work offline with stale display information.
+        let verified_target_chair = role.is_some();
         let worker = shared.clone();
         let subject = session.clone();
         let actor = caller.clone();
@@ -322,9 +325,7 @@ impl Front {
             let seat = SessionSeatMetadata {
                 senator: Some(subject.agent.clone()),
                 committee: subject.committee().cloned(),
-                chair: subject
-                    .committee()
-                    .is_some_and(|c| worker.chair_of(c).as_ref() == Some(&subject.agent)),
+                chair: verified_target_chair,
                 live: subject.is_live(),
                 hibernated: worker
                     .store
@@ -838,7 +839,14 @@ mod tests {
         assert!(inspect("member").await.is_err());
         for role in ["chair", "team::chair"] {
             checks.store(0, Ordering::SeqCst);
-            assert_eq!(inspect(role).await.unwrap().session_id, "actor");
+            let report = inspect(role).await.unwrap();
+            assert_eq!(report.session_id, "actor");
+            assert!(report.chair);
+            // Transfer without a cache notification. An exact self-read
+            // stays local, so it has no current proof for a chair badge.
+            checks.store(3, Ordering::SeqCst);
+            assert!(!inspect("actor").await.unwrap().chair);
+            assert_eq!(checks.load(Ordering::SeqCst), 3);
         }
         assert!(inspect("elsewhere::chair").await.is_err());
         // Revoke between admission and the lock handoff, before any source work.
