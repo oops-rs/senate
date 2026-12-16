@@ -2,16 +2,17 @@
 
 #[path = "support/common.rs"]
 mod common;
+#[path = "support/work_call.rs"]
+mod work_call;
 
 use std::sync::Arc;
 
 use common::*;
-use reqwest::{Method, Response, StatusCode};
-use senate_core::api;
+use reqwest::StatusCode;
 use senate_core::memory::DIGEST_WINDOW;
 use senate_core::secretary_work::{
     IntelligentMemoryDraft, IntelligentTaskKind, IntelligentTaskState, IntelligentTaskSubmission,
-    SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
+    SecretaryWorkOp, SecretaryWorkReply,
 };
 use senate_core::{
     Address, CommitteeId, CommitteeVisibility, DigestPayload, DigestPoint, DigestTrigger, EventId,
@@ -19,6 +20,7 @@ use senate_core::{
 };
 use senate_log::SqliteStore;
 use senate_server::ServerConfig;
+use work_call::work_call;
 
 const SEC1: &str = "codex-sec";
 const SEC2: &str = "claude-sec";
@@ -37,22 +39,37 @@ fn configure_no_builtin(config: &mut ServerConfig) {
     ];
 }
 
-async fn work_call(
-    server: &TestServer,
-    token: &str,
-    actor: &str,
-    operation: SecretaryWorkOp,
-) -> Response {
-    server
-        .request(Method::POST, api::SECRETARY_WORK_PATH, token)
-        .json(&SecretaryWorkRequest {
-            actor: path(actor),
-            principal: Some(path("alice")),
-            operation,
-        })
-        .send()
-        .await
-        .unwrap()
+async fn complete_empty_digest(server: &TestServer, task: &EventId) {
+    work_call(
+        server,
+        ALICE,
+        SEC2,
+        SecretaryWorkOp::ClaimIntelligentTask {
+            task: task.clone(),
+            id: EventId::new(),
+            lease_secs: Some(60),
+        },
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    work_call(
+        server,
+        ALICE,
+        SEC2,
+        SecretaryWorkOp::SubmitIntelligentTask {
+            task: task.clone(),
+            id: EventId::new(),
+            attempt: 1,
+            submission: IntelligentTaskSubmission::MemoryDigest {
+                points: vec![],
+                memory: vec![],
+            },
+        },
+    )
+    .await
+    .error_for_status()
+    .unwrap();
 }
 
 #[tokio::test]
@@ -61,7 +78,7 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("senate.db");
     let store = Arc::new(SqliteStore::open(&db).await.unwrap());
-    let server = TestServer::start_configured(store.clone(), configure_no_builtin).await;
+    let server = TestServer::start_configured(store, configure_no_builtin).await;
     let orchard = CommitteeId::new("orchard").unwrap();
 
     // Private committee owned by bob: alice's secretary must never see or claim tasks on it.
@@ -189,6 +206,24 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .unwrap();
     assert_eq!(digest_task.input_refs, vec![ans.event.seq, dec.event.seq]);
 
+    // Knowing a private task ID must not confer claim authority.
+    let private = discovered
+        .iter()
+        .find(|t| t.committee == secret && t.kind == IntelligentTaskKind::MemoryDigest)
+        .unwrap();
+    let claim = work_call(
+        &server,
+        ALICE,
+        SEC1,
+        SecretaryWorkOp::ClaimIntelligentTask {
+            task: private.id.clone(),
+            id: EventId::new(),
+            lease_secs: None,
+        },
+    )
+    .await;
+    assert_eq!(claim.status(), StatusCode::FORBIDDEN);
+
     // Explicitly querying the private committee fails with 403 Forbidden.
     let secret_attempt = work_call(
         &server,
@@ -220,7 +255,7 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .unwrap();
     }
 
-    // Cross-committee / unauthorized ref (q.event.seq was not in digest_task.input_refs) is rejected!
+    // A reference outside the selected digest inputs is rejected.
     let unauthorized_ref = work_call(
         &server,
         ALICE,
@@ -457,36 +492,7 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .find(|t| t.kind == IntelligentTaskKind::MemoryDigest)
         .cloned()
         .unwrap();
-    work_call(
-        &server,
-        ALICE,
-        SEC2,
-        SecretaryWorkOp::ClaimIntelligentTask {
-            task: fresh_digest.id.clone(),
-            id: EventId::new(),
-            lease_secs: Some(60),
-        },
-    )
-    .await
-    .error_for_status()
-    .unwrap();
-    work_call(
-        &server,
-        ALICE,
-        SEC2,
-        SecretaryWorkOp::SubmitIntelligentTask {
-            task: fresh_digest.id.clone(),
-            id: EventId::new(),
-            attempt: 1,
-            submission: IntelligentTaskSubmission::MemoryDigest {
-                points: vec![],
-                memory: vec![],
-            },
-        },
-    )
-    .await
-    .error_for_status()
-    .unwrap();
+    complete_empty_digest(&server, &fresh_digest.id).await;
 
     // 6. Restart server on the same SQLite DB: zero duplicate tasks or digest writes!
     let events_before_restart = server
@@ -495,13 +501,18 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .read(&orchard, Seq::ZERO, 100)
         .await
         .unwrap();
-    let digest_count_before = events_before_restart
+    let digest_ids_before = events_before_restart
         .iter()
         .filter(|e| DigestPayload::of(e).is_some())
-        .count();
+        .map(|e| &e.id)
+        .collect::<Vec<_>>();
     server.running.shutdown().await.unwrap();
 
-    let restarted = TestServer::start_configured(store, configure_no_builtin).await;
+    let restarted = TestServer::start_configured(
+        Arc::new(SqliteStore::open(&db).await.unwrap()),
+        configure_no_builtin,
+    )
+    .await;
     let post_restart_scan = restarted
         .running
         .hub
@@ -520,11 +531,12 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .read(&orchard, Seq::ZERO, 100)
         .await
         .unwrap();
-    let digest_count_after = events_after_restart
+    let digest_ids_after = events_after_restart
         .iter()
         .filter(|e| DigestPayload::of(e).is_some())
-        .count();
-    assert_eq!(digest_count_after, digest_count_before);
+        .map(|e| &e.id)
+        .collect::<Vec<_>>();
+    assert_eq!(digest_ids_after, digest_ids_before);
     assert!(
         restarted
             .running
@@ -543,6 +555,11 @@ async fn builtin_disabled_memory_digest_and_brief_top_vertical_slice_with_human_
         .unwrap();
     assert_eq!(final_wal.len(), 1);
     assert!(final_wal[0].point.by_person());
+    assert_eq!(
+        final_wal[0].point.text,
+        "SQLite WAL recovery passed 8 crash states on Darwin and Linux"
+    );
+    assert_eq!(final_wal[0].point.refs, [ans.event.seq]);
 
     restarted.running.shutdown().await.unwrap();
 }
@@ -591,7 +608,7 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
         .into_iter()
         .find(|t| t.kind == IntelligentTaskKind::MemoryDigest)
         .unwrap();
-    assert_eq!(batch1.input_refs.len(), DIGEST_WINDOW);
+    assert_eq!(batch1.input_refs, all_seqs[..DIGEST_WINDOW]);
     assert_eq!(batch1.from_seq, all_seqs[0]);
     assert_eq!(batch1.through_seq, all_seqs[DIGEST_WINDOW - 1]);
 
@@ -724,13 +741,37 @@ async fn backlog_exceeding_digest_window_batches_oldest_first_without_skipping_e
     assert_eq!(tasks.len(), 1);
     let batch2 = &tasks[0];
     assert_eq!(batch2.state, IntelligentTaskState::Pending);
-    assert_eq!(batch2.input_refs.len(), 45);
+    assert_eq!(batch2.input_refs, all_seqs[DIGEST_WINDOW..]);
     assert_eq!(batch2.from_seq, all_seqs[DIGEST_WINDOW]);
     assert_eq!(batch2.through_seq, all_seqs[244]);
+
+    complete_empty_digest(&server, &batch2.id).await;
+    assert!(
+        server
+            .running
+            .hub
+            .scan_due_memory_tasks(Some(&orchard), DigestTrigger::Daily)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Verify partial recovery wrote point #1 without duplicating the digest or point #0!
     let brief = server.running.hub.brief(&orchard).await.unwrap();
     assert_eq!(brief.memory.len(), 2);
+    assert!(
+        brief
+            .memory
+            .iter()
+            .any(|p| p.text == "First batch memory point" && p.refs == [all_seqs[0]])
+    );
+    assert!(
+        brief
+            .memory
+            .iter()
+            .any(|p| p.text == "Second batch memory point added on recovery"
+                && p.refs == [all_seqs[DIGEST_WINDOW - 1]])
+    );
 
     server.running.shutdown().await.unwrap();
 }

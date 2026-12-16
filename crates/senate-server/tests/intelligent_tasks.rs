@@ -2,17 +2,18 @@
 
 #[path = "support/common.rs"]
 mod common;
+#[path = "support/work_call.rs"]
+mod work_call;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use reqwest::{Method, Response, StatusCode};
-use senate_core::api;
+use reqwest::StatusCode;
 use senate_core::secretary_work::{
     IntelligentTaskGrant, IntelligentTaskKind, IntelligentTaskState, IntelligentTaskSubmission,
-    SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
+    SecretaryWorkOp, SecretaryWorkReply,
 };
 use senate_core::{
     Address, CommitteeId, EventId, Hub, Kind, NewEvent, ProposalPayload, Seq, TriagePayload,
@@ -20,6 +21,7 @@ use senate_core::{
 };
 use senate_log::SqliteStore;
 use senate_server::{NewIntelligentTask, ServerConfig};
+use work_call::work_call;
 
 const SEC1: &str = "sec-primary";
 const SEC2: &str = "sec-backup";
@@ -38,24 +40,6 @@ fn configure_without_builtin(config: &mut ServerConfig) {
         seated(MEM_BOT, "alice"),
         seated(UNAPPOINTED, "alice"),
     ];
-}
-
-async fn work_call(
-    server: &TestServer,
-    token: &str,
-    actor: &str,
-    operation: SecretaryWorkOp,
-) -> Response {
-    server
-        .request(Method::POST, api::SECRETARY_WORK_PATH, token)
-        .json(&SecretaryWorkRequest {
-            actor: path(actor),
-            principal: Some(path("alice")),
-            operation,
-        })
-        .send()
-        .await
-        .unwrap()
 }
 
 #[tokio::test]

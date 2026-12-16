@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use senate_core::api::{self, AppendResponse, Heartbeat, Me};
 use senate_core::secretary_work::{
-    IntelligentMemoryDraft, IntelligentTaskKind, IntelligentTaskState, IntelligentTaskSubmission,
-    SecretaryWorkOp, SecretaryWorkRequest,
+    IntelligentMemoryDraft, IntelligentTaskItem, IntelligentTaskKind, IntelligentTaskState,
+    IntelligentTaskSubmission, SecretaryWorkOp, SecretaryWorkReply, SecretaryWorkRequest,
 };
 use senate_core::{
     Account, Address, ChatSurface, CommitteeId, DigestPoint, DigestTrigger, DispatchDecision,
@@ -440,7 +440,9 @@ async fn groups_a_c_f_h_run_full_governance_gateway_and_memory_without_builtin()
             .await
             .unwrap();
         assert!(after_restart.is_empty());
-        assert_eq!(reopened.hub.brief(&orchard).await.unwrap().memory.len(), 1);
+        let replay = reopened.hub.brief(&orchard).await.unwrap();
+        assert_eq!(replay.memory, brief.memory);
+        assert_eq!(replay.top, brief.top);
         reopened.shutdown().await.unwrap();
     }
 
@@ -573,6 +575,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
             roster,
         ))
         .speaker(SpeakerConfig::new(dir.path()))
+        .secretary_dir(dir.path())
         .brain(brain.clone())
         .start()
         .await
@@ -584,7 +587,24 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
             .await;
 
         // Toggling Built-in Triage duty off dynamically updates Me::triaged to false!
-        daemon.hub.set_built_in_triage(false);
+        // Each event reloads duties, so a direct hub override races the actor.
+        let duties = dir.path().join("secretary.toml");
+        std::fs::write(
+            &duties,
+            r#"duties = ["route", "forward", "refuse", "cover"]"#,
+        )
+        .unwrap();
+        daemon
+            .hub
+            .append(NewEvent::new(
+                orchard.clone(),
+                Kind::Note,
+                Address::Senator("alice".parse().unwrap()),
+                "Refresh secretary duties",
+            ))
+            .await
+            .unwrap();
+        daemon.settle_speaker().await;
         let me_off: Me = client
             .get(format!("{}/v1/me", daemon.base_url()))
             .bearer_auth("alice-tok")
@@ -595,7 +615,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
             .await
             .unwrap();
         assert!(!me_off.triaged);
-        daemon.hub.set_built_in_triage(true);
+        std::fs::write(&duties, "").unwrap();
 
         // Now script Brain (= Group B: Model Available) and verify Digest parity!
         let _ans = post_event_http(
@@ -622,6 +642,7 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
             }],
         }));
         daemon.settle_speaker().await;
+        assert!(daemon.hub.is_triaged(None));
         daemon.shutdown().await.unwrap();
     }
 
@@ -710,37 +731,147 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
     }
 }
 
+fn contention_roster(paused: usize) -> (RosterConfig, Vec<SenatorName>) {
+    let mut agents = Vec::new();
+    let mut secs = Vec::new();
+    for i in 0..8 {
+        let name: SenatorName = format!("sec-{i}").parse().unwrap();
+        agents.push(SeatedAgent::new(name.clone(), Name::new("alice").unwrap()));
+        secs.push(name);
+    }
+    for i in 0..paused {
+        let sleep_seat: SenatorName = format!("hibernated-{i}").parse().unwrap();
+        agents.push(SeatedAgent::new(sleep_seat, Name::new("alice").unwrap()));
+    }
+    let roster = RosterConfig {
+        speaker: Some("senator::alice".parse().unwrap()),
+        secretaries: [("alice".parse().unwrap(), secs.clone())]
+            .into_iter()
+            .collect(),
+        execution_proxies: Default::default(),
+        principals: vec![
+            Principal::new(Name::new("alice").unwrap()),
+            Principal::new(Name::new("bob").unwrap()),
+        ],
+        agents,
+    };
+
+    (roster, secs)
+}
+
+async fn memory_tasks(daemon: &senated::Senated) -> Vec<IntelligentTaskItem> {
+    let mut tasks = daemon
+        .hub
+        .scan_due_memory_tasks(None, DigestTrigger::Quiet)
+        .await
+        .unwrap();
+    sort_and_check_ids(&mut tasks);
+    tasks
+}
+
+fn sort_and_check_ids(tasks: &mut [IntelligentTaskItem]) {
+    tasks.sort_by(|a, b| a.id.cmp(&b.id));
+    assert!(tasks.windows(2).all(|pair| pair[0].id != pair[1].id));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn performance_and_scale_across_1_10_50_committees_large_log_and_claim_contention() {
+async fn concurrent_claim_has_one_winner_and_survives_restart() {
+    let client = reqwest::Client::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("claims.db");
+    let (roster, secs) = contention_roster(0);
+    let start = || {
+        Assembly::new(base_senated_config(dir.path(), &db_path, roster.clone()))
+            .without_speaker()
+            .start()
+    };
+    let daemon = start().await.unwrap();
+    daemon
+        .hub
+        .append(NewEvent::new(
+            CommitteeId::new("claims").unwrap(),
+            Kind::Decision,
+            Address::Senator("alice".parse().unwrap()),
+            "Baseline charter",
+        ))
+        .await
+        .unwrap();
+    let mut expected = memory_tasks(&daemon).await;
+    let digest = expected
+        .iter_mut()
+        .find(|t| t.kind == IntelligentTaskKind::MemoryDigest)
+        .unwrap();
+    assert_eq!(digest.state, IntelligentTaskState::Pending);
+    let base_url = daemon.base_url();
+    let task_id = digest.id.clone();
+    let mut handles = Vec::new();
+    let ready = Arc::new(tokio::sync::Barrier::new(secs.len()));
+    for worker in &secs {
+        let ready = ready.clone();
+        let c = client.clone();
+        let url = format!("{base_url}{}", api::SECRETARY_WORK_PATH);
+        let w = worker.clone();
+        let tid = task_id.clone();
+        handles.push(tokio::spawn(async move {
+            ready.wait().await;
+            let response = c
+                .post(url)
+                .bearer_auth("alice-tok")
+                .json(&SecretaryWorkRequest {
+                    actor: w.clone(),
+                    principal: Some("alice".parse().unwrap()),
+                    operation: SecretaryWorkOp::ClaimIntelligentTask {
+                        task: tid,
+                        id: EventId::new(),
+                        lease_secs: Some(60),
+                    },
+                })
+                .send()
+                .await
+                .unwrap();
+            (w, response)
+        }));
+    }
+    let mut winners = 0;
+    let mut conflicts = 0;
+    for handle in handles {
+        let (worker, response) = handle.await.unwrap();
+        match response.status().as_u16() {
+            200 => {
+                let SecretaryWorkReply::IntelligentTaskSaved {
+                    task,
+                    duplicate: false,
+                } = response.json().await.unwrap()
+                else {
+                    panic!("expected fresh claim")
+                };
+                assert_eq!(task.id, task_id);
+                assert_eq!(task.state, IntelligentTaskState::Claimed);
+                assert_eq!(task.claim.as_ref().unwrap().worker, worker);
+                assert_eq!(task.attempts, 1);
+                *digest = task;
+                winners += 1;
+            }
+            409 => conflicts += 1,
+            code => panic!("unexpected contention status {code}"),
+        }
+    }
+    assert_eq!((winners, conflicts), (1, 7));
+    assert_eq!(memory_tasks(&daemon).await, expected);
+    daemon.shutdown().await.unwrap();
+    let restarted = start().await.unwrap();
+    assert_eq!(memory_tasks(&restarted).await, expected);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SQLite scale measurements, run with --ignored --nocapture"]
+async fn performance_and_scale_across_1_10_50_committees_large_log() {
     for committee_count in [1usize, 10, 50] {
         let client = reqwest::Client::new();
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join(format!("perf_{committee_count}.db"));
-        let mut agents = Vec::new();
-        let mut secs = Vec::new();
-        for i in 0..8 {
-            let name: SenatorName = format!("sec-{i}").parse().unwrap();
-            agents.push(SeatedAgent::new(name.clone(), Name::new("alice").unwrap()));
-            secs.push(name);
-        }
-        // Register 38 hibernated seats to verify zero wakeups during memory scans.
-        for i in 0..38 {
-            let sleep_seat: SenatorName = format!("hibernated-{i}").parse().unwrap();
-            agents.push(SeatedAgent::new(sleep_seat, Name::new("alice").unwrap()));
-        }
-        let roster = RosterConfig {
-            speaker: Some("senator::alice".parse().unwrap()),
-            secretaries: [("alice".parse().unwrap(), secs.clone())]
-                .into_iter()
-                .collect(),
-            execution_proxies: Default::default(),
-            principals: vec![
-                Principal::new(Name::new("alice").unwrap()),
-                Principal::new(Name::new("bob").unwrap()),
-            ],
-            agents,
-        };
-
+        let (roster, secs) = contention_roster(38);
         let t_start = Instant::now();
         let daemon = Assembly::new(base_senated_config(dir.path(), &db_path, roster.clone()))
             .without_speaker()
@@ -749,12 +880,6 @@ async fn performance_and_scale_across_1_10_50_committees_large_log_and_claim_con
             .unwrap();
         let startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
-        // Seed `committee_count` committees; on `committee_count == 50`, also exercise:
-        // - a 2,500-event large history log on `c-0`,
-        // - a 200-message deterministic HTTP delivery latency distribution (P50/P95/P99),
-        // - 8-worker concurrent claim contention on a hotspot task,
-        // - 38 paused/hibernated heartbeats (confirming 0 wake events),
-        // - restart scan latency across all 50 committees!
         for idx in 0..committee_count {
             let cid = CommitteeId::new(format!("c-{idx}")).unwrap();
             daemon
@@ -826,75 +951,45 @@ async fn performance_and_scale_across_1_10_50_committees_large_log_and_claim_con
             latencies_us.push(t0.elapsed().as_micros() as u64);
         }
         latencies_us.sort_unstable();
-        let p50_us = latencies_us[50];
-        let p95_us = latencies_us[95];
-        let p99_us = latencies_us[99];
+        // Nearest ranks for 100 samples.
+        let p50_us = latencies_us[49];
+        let p95_us = latencies_us[94];
+        let p99_us = latencies_us[98];
 
         // Measure bounded memory task discovery across all `committee_count` committees
         let t_scan = Instant::now();
-        let due_tasks = daemon
+        let mut due_tasks = daemon
             .hub
             .scan_due_memory_tasks(None, DigestTrigger::Quiet)
             .await
             .unwrap();
         let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
-
-        // Verify bounded batching on the 2,500-event log (must cap at DIGEST_WINDOW = 200!)
-        if let Some(c0_digest) = due_tasks
-            .iter()
-            .find(|t| t.committee == hot && t.kind == IntelligentTaskKind::MemoryDigest)
-        {
+        sort_and_check_ids(&mut due_tasks);
+        let before_count = due_tasks.len();
+        assert_eq!(before_count, committee_count * 2);
+        for idx in 0..committee_count {
+            let cid = CommitteeId::new(format!("c-{idx}")).unwrap();
+            let digest = due_tasks
+                .iter()
+                .find(|t| t.committee == cid && t.kind == IntelligentTaskKind::MemoryDigest)
+                .unwrap();
+            let batch_size = if committee_count == 50 && cid == hot {
+                senate_core::memory::DIGEST_WINDOW
+            } else {
+                1
+            };
+            assert_eq!(digest.input_refs.len(), batch_size);
             assert!(
-                c0_digest.input_refs.len() <= senate_core::memory::DIGEST_WINDOW,
-                "digest batch exceeded DIGEST_WINDOW"
+                due_tasks
+                    .iter()
+                    .any(|t| t.committee == cid && t.kind == IntelligentTaskKind::BriefTop)
             );
-
-            // 8-worker concurrent claim contention on `c0_digest`!
-            let base_url = daemon.base_url();
-            let task_id = c0_digest.id.clone();
-            let mut handles = Vec::new();
-            for worker in &secs {
-                let c = client.clone();
-                let url = format!("{base_url}{}", api::SECRETARY_WORK_PATH);
-                let w = worker.clone();
-                let tid = task_id.clone();
-                handles.push(tokio::spawn(async move {
-                    c.post(url)
-                        .bearer_auth("alice-tok")
-                        .json(&SecretaryWorkRequest {
-                            actor: w,
-                            principal: Some("alice".parse().unwrap()),
-                            operation: SecretaryWorkOp::ClaimIntelligentTask {
-                                task: tid,
-                                id: EventId::new(),
-                                lease_secs: Some(60),
-                            },
-                        })
-                        .send()
-                        .await
-                        .unwrap()
-                        .status()
-                        .as_u16()
-                }));
-            }
-            let mut winners = 0usize;
-            let mut conflicts = 0usize;
-            for h in handles {
-                match h.await.unwrap() {
-                    200 => winners += 1,
-                    409 => conflicts += 1,
-                    code => panic!("unexpected contention status {code}"),
-                }
-            }
-            assert_eq!(winners, 1, "exactly one worker wins concurrent claim");
-            assert_eq!(conflicts, 7, "seven competing workers get 409 Conflict");
         }
-
-        let db_bytes = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+        let sqlite_main_bytes = std::fs::metadata(&db_path).unwrap().len();
         drop(client);
         daemon.shutdown().await.unwrap();
 
-        // Measure cold restart + deterministic catch-up scan time on the populated SQLite DB!
+        // Measure cold restart time on the populated SQLite DB!
         let t_restart = Instant::now();
         let restarted = Assembly::new(base_senated_config(dir.path(), &db_path, roster))
             .without_speaker()
@@ -903,21 +998,9 @@ async fn performance_and_scale_across_1_10_50_committees_large_log_and_claim_con
             .unwrap();
         let restart_ms = t_restart.elapsed().as_secs_f64() * 1000.0;
 
-        // Re-scanning produces 0 duplicate tasks!
-        let before_count = due_tasks.len();
-        let rescanned = restarted
-            .hub
-            .scan_due_memory_tasks(None, DigestTrigger::Quiet)
-            .await
-            .unwrap();
-        assert_eq!(
-            rescanned.len(),
-            before_count,
-            "zero duplicate tasks across restart"
-        );
-
+        assert_eq!(memory_tasks(&restarted).await, due_tasks);
         println!(
-            "[PERF_METRICS] committees={committee_count} startup_ms={startup_ms:.2} p50_us={p50_us} p95_us={p95_us} p99_us={p99_us} scan_ms={scan_ms:.2} restart_ms={restart_ms:.2} db_bytes={db_bytes} due_tasks={before_count} model_calls=0 tokens=0 duplicates=0"
+            "[PERF_METRICS] committees={committee_count} startup_ms={startup_ms:.2} p50_us={p50_us} p95_us={p95_us} p99_us={p99_us} scan_ms={scan_ms:.2} restart_ms={restart_ms:.2} sqlite_main_bytes={sqlite_main_bytes} due_tasks={before_count}"
         );
 
         restarted.shutdown().await.unwrap();
