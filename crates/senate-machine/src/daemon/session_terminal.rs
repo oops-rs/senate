@@ -12,12 +12,12 @@
 
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::session_drop::{Place, Routes, upstream_error};
 use super::{Front, send_ipc_line};
 use crate::ipc::{IpcError, Reply, Request, codes};
-use crate::local::{OwnedReadHalf, OwnedWriteHalf};
+use crate::local::OwnedWriteHalf;
 use crate::remote::node::NodeStreamTarget;
 
 /// How long this machine's host may take to grant a writable attach: its
@@ -163,7 +163,7 @@ pub(super) async fn serve(
     front: &Front,
     person_peer: Option<u32>,
     request: Request,
-    reader: BufReader<OwnedReadHalf>,
+    reader: impl AsyncRead + Unpin,
     mut write: OwnedWriteHalf,
 ) {
     let Request::SessionTerminal {

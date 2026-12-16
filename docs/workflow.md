@@ -295,6 +295,7 @@ The daily commands are `status` (also bare `senate`), `inbox`, `watch`, `ask`, `
 | `senate thread` | `show <seq>` (also `thread <seq>`) · `take` · `close` · `conference` · `chat` |
 | `senate app` | `open` · `scene` (Unix) |
 | `senate session` | `list` · `start` · `watch` · `find` · `approve` · `stop` · `resume` · `replace` · `restart` · `authorize` · `history` · `show` · `rebind` · `prune` · `profiles` · `review-mode` · `cleanup` · `acp` |
+| [`senate context`](context.md) | `[session]` · `--history` · `--window N` · `--json` |
 | `senate terminal` | `open -- <command>` · `list` · `screen` · `type` · `key` · `wait` · `resize` · `close` · `attach` |
 | `senate senator` | `list` · `alias` · `unalias` · `chair` · `seat` · `unseat` · `duty` · `a2a` · `card` · `observe` |
 | `senate desk` | `list` · `show <item>` · `answer <item> <text>` · `authorize <item>` · `close <item> [--reason]` · `forward <item>` · `refuse <item> <reason>` · `secretary` · `worker` · `unsafe` |
@@ -380,6 +381,13 @@ A profile's mode wins over its runtime's, which wins over `default`. With none s
 | `auto` | `--permission-mode=auto` | `--mode=auto` | sandbox `workspace-write`, approvals `on-request`, reviewer `auto_review` |
 
 No value skips review: `bypassPermissions`, `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, and `-a never` are not modes, and a `[review_mode]` table with an unknown key or value refuses the launch instead of starting it unreviewed. Codex's mode is set on its app-server thread (`thread/start`, and `thread/settings/update` on a restore), where the hosted TUI's turns take it from; if the app-server reports different settings than were asked, the spawn reply says so in `warnings`, and a thread that reports no review at all (approvals `never`, or no sandbox) is not started. ACP sessions take no review mode: an ACP profile sets its own `permission_mode`.
+
+## Session context
+
+Run `senate context` for the current session or select a local session by ID.
+Use `senate context project::chair --history` to compare observed requests
+around the latest boundary. See [Session context](context.md) for access
+rules, the meaning of unknown occupancy and optional repeated-read counts.
 
 ## Personal Activity Statistics & Observe
 

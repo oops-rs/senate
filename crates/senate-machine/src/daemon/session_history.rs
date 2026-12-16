@@ -64,6 +64,7 @@ fn sources<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Sources {
 struct Snapshot {
     sources: Arc<Sources>,
     index: Option<(u64, u64)>,
+    pending: Option<SessionIndexProgress>,
 }
 
 /// What a pass writes about a session whatever its transcript holds
@@ -112,7 +113,7 @@ struct Walked {
 struct Status {
     progress: Option<SessionIndexProgress>,
     error: Option<String>,
-    complete: Option<Snapshot>,
+    last_pass: Option<Snapshot>,
     active: Option<Snapshot>,
     walked: Option<Walked>,
 }
@@ -133,7 +134,7 @@ impl Default for Background {
                     total: 0,
                 }),
                 error: None,
-                complete: None,
+                last_pass: None,
                 active: None,
                 walked: None,
             }),
@@ -146,14 +147,19 @@ impl Default for Background {
 
 impl Background {
     pub(super) fn progress(&self) -> Option<SessionIndexProgress> {
-        lock(&self.status).progress
+        lock(&self.status).progress()
     }
 }
 
 impl Status {
+    // Stats also consults this between passes, when no worker is active.
+    fn progress(&self) -> Option<SessionIndexProgress> {
+        self.progress.or_else(|| self.last_pass.as_ref()?.pending)
+    }
+
     fn covers(&self, observed: &Sources, index: Option<(u64, u64)>) -> bool {
-        self.complete.as_ref().is_some_and(|complete| {
-            complete.index == index && complete.sources.as_ref() == observed
+        self.last_pass.as_ref().is_some_and(|pass| {
+            pass.pending.is_none() && pass.index == index && pass.sources.as_ref() == observed
         })
     }
 
@@ -204,8 +210,8 @@ pub(super) async fn warm(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool
             status.progress = None;
             status.active = None;
             match result {
-                Ok(complete) => {
-                    status.complete = Some(complete);
+                Ok(pass) => {
+                    status.last_pass = Some(pass);
                     status.error = None;
                 }
                 Err(error) if index_busy(&error) => {
@@ -253,12 +259,20 @@ fn lower_index_priority() {
     }
 }
 
+pub(super) fn retain_registered(shared: &Shared, index: &mut Index) -> anyhow::Result<()> {
+    // Called with history_index held, serializing membership re-read and
+    // deletion with newly committed ACP occupancy and forget.
+    let current = shared.store.all_sessions()?;
+    index.retain(&current.iter().map(|s| s.session_id.as_str()).collect())
+}
+
 fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::Result<Snapshot> {
     let mut sessions = shared.store.all_sessions()?;
     sessions.retain(|session| !shared.hosts.unpublished(&session.session_id));
     let mut snapshot = Snapshot {
         sources: Arc::new(sources(&sessions)),
         index: Index::identity(&shared.home),
+        pending: None,
     };
     if sessions.is_empty() && snapshot.index.is_none() {
         return Ok(snapshot);
@@ -269,13 +283,13 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     // file: a session whose facts and transcript file are as that pass
     // left them is not read again, and when that is all of them the pass
     // ends here, without opening the index. Most ticks do.
-    let written = facts(&sessions);
+    let mut written = facts(&sessions);
     let (unchanged, full_at) = {
         let status = lock(&shared.history_background.status);
         let same_index = status
-            .complete
+            .last_pass
             .as_ref()
-            .is_some_and(|complete| complete.index == snapshot.index);
+            .is_some_and(|pass| pass.index == snapshot.index);
         match &status.walked {
             Some(last) if same_index && last.full_at.elapsed() < FULL_PASS_EVERY => {
                 if last.facts == written && last.sources == snapshot.sources {
@@ -301,28 +315,85 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
         status.active = Some(snapshot.clone());
     }
     let mut index = {
-        let _guard = lock(&shared.history_index);
-        let mut index = Index::open(&shared.home)?;
+        let _guard = shared.history_index.blocking_lock();
+        let mut index = Index::open_with_context(&shared.home, shared.config.context.enabled)?;
+        crate::context::store::enforce_policy(&index.0, shared.config.context)?;
         snapshot.index = Index::identity(&shared.home);
-        index.retain(&sessions.iter().map(|s| s.session_id.as_str()).collect())?;
+        retain_registered(shared, &mut index)?;
         index
     };
+    let mut capped = 0;
+    let mut indexed = 0;
     for (position, old) in sessions.into_iter().enumerate() {
         if *shutdown.borrow() {
             break;
         }
-        loop {
+        let mut poll_context = shared.config.context.enabled;
+        const MAX_SLICES: usize = 8;
+        for slice in 1..=MAX_SLICES {
             if unchanged.contains(&old.session_id) {
                 break;
             }
             let (changed, more) = {
-                let _guard = lock(&shared.history_index);
+                let _guard = shared.history_index.blocking_lock();
                 // Recheck the live store under the same lock used by forget.
                 match shared.store.session(&old.session_id)? {
-                    Some(session) => index.refresh_one(&session)?,
+                    Some(mut session) => {
+                        let verified = shared.context_provenance(&session)?;
+                        if session.runtime != Runtime::Acp
+                            && let Some(path) = timeline::path(&session)
+                        {
+                            let authorized = verified
+                                .then(|| {
+                                    crate::context::source::authorized_path(
+                                        &shared.home,
+                                        session.runtime,
+                                        &path,
+                                    )
+                                })
+                                .flatten();
+                            if let Some(path) = authorized {
+                                session.transcript_path = Some(path.to_string_lossy().into_owned());
+                            } else {
+                                // Agy has a profile fallback even without a hint.
+                                if session.runtime == Runtime::Agy {
+                                    break;
+                                }
+                                session.transcript_path = None;
+                            }
+                        }
+                        let (changed, mut more) = index.refresh_one(&session)?;
+                        if poll_context
+                            && verified
+                            && session.is_live()
+                            && shared.store.sleeping_phase(&session.session_id)?.is_none()
+                        {
+                            use crate::context::store::Progress;
+                            let progress = crate::context::store::refresh_background_slice(
+                                &shared.home,
+                                &mut index.0,
+                                &session,
+                                shared.config.context,
+                                || *shutdown.borrow(),
+                            )
+                            .unwrap_or(Progress::Deferred);
+                            poll_context = progress == Progress::Advance;
+                            more |= poll_context;
+                            if progress == Progress::Deferred {
+                                written.remove(&old.session_id);
+                            }
+                        }
+                        (changed, more)
+                    }
                     None => (false, false),
                 }
             };
+            if more && slice == MAX_SLICES {
+                // Yield to later sessions, but keep search results partial
+                // until a subsequent pass finishes this source.
+                capped += 1;
+                written.remove(&old.session_id);
+            }
             if changed || more {
                 std::thread::sleep(Duration::from_millis(4));
             }
@@ -330,10 +401,12 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                 break;
             }
         }
-        lock(&shared.history_background.status).progress = Some(SessionIndexProgress {
-            indexed: position + 1,
-            total,
-        });
+        indexed = position + 1 - capped;
+        lock(&shared.history_background.status).progress =
+            Some(SessionIndexProgress { indexed, total });
+    }
+    if indexed < total || *shutdown.borrow() {
+        snapshot.pending = Some(SessionIndexProgress { indexed, total });
     }
     if !*shutdown.borrow() {
         lock(&shared.history_background.status).walked = Some(Walked {
@@ -348,6 +421,73 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     // Publish the inputs observed before the walk. A request for an append
     // that arrived during the pass may still need a later pass.
     Ok(snapshot)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn capped_history_indexes_later_session_before_ninth_slice() -> anyhow::Result<()> {
+    use std::io::Write;
+    let home = tempfile::tempdir()?;
+    let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+    let shared = front.primary();
+    let dir = home.path().join("acp");
+    std::fs::create_dir_all(&dir)?;
+    // Newest first, with descending ID as the tie-breaker.
+    for id in ["a", "z"] {
+        let path = dir.join(format!("{id}.jsonl"));
+        let mut file = std::fs::File::create(&path)?;
+        if id == "z" {
+            let padding = format!("{{}}{}\n", " ".repeat(65533));
+            for _ in 0..512 {
+                file.write_all(padding.as_bytes())?;
+            }
+        }
+        writeln!(file, r#"{{"type":"user","text":"needle {id}"}}"#)?;
+        shared.store.upsert_session(&SessionUpsert {
+            session_id: format!("acp:{id}"),
+            runtime: Runtime::Acp,
+            agent: id.parse()?,
+            agent_source: crate::agent::AgentSource::Session,
+            cwd: home.path().into(),
+            git_root: None,
+            branch: None,
+            inferred_committee: None,
+            socket: None,
+            token: None,
+            claude_pid: None,
+            ancestor_pids: vec![],
+            transcript_path: Some(path.display().to_string()),
+        })?;
+    }
+    for (indexing, hits) in [(true, 1), (false, 2)] {
+        let build = shared.clone();
+        let pass =
+            tokio::task::spawn_blocking(move || refresh_index(&build, &watch::channel(false).1))
+                .await??;
+        {
+            let mut status = lock(&shared.history_background.status);
+            status.last_pass = Some(pass);
+            status.active = None;
+            status.progress = None;
+        }
+        let reply = shared
+            .on_history_search("needle".into(), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(reply.indexing, indexing);
+        let expected = indexing.then_some(SessionIndexProgress {
+            indexed: 1,
+            total: 2,
+        });
+        assert_eq!(shared.history_background.progress(), expected);
+        assert_eq!(reply.progress, expected);
+        assert_eq!(reply.hits.len(), hits);
+        assert!(reply.hits.iter().any(|hit| hit.session_id == "acp:a"));
+        if !indexing {
+            assert!(reply.hits.iter().any(|hit| hit.session_id == "acp:z"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -561,15 +701,20 @@ impl Shared {
                 if let Some(error) = &status.error {
                     return Err(IpcError::internal(error));
                 }
-                observed
+                let pending = status
+                    .last_pass
                     .as_ref()
-                    .filter(|observed| !status.covers(observed, identity))
-                    .map(|_| {
-                        status.progress.unwrap_or(SessionIndexProgress {
-                            indexed: 0,
-                            total: sessions.len(),
-                        })
+                    .is_some_and(|pass| pass.pending.is_some());
+                (pending
+                    || observed
+                        .as_ref()
+                        .is_some_and(|observed| !status.covers(observed, identity)))
+                .then(|| {
+                    status.progress().unwrap_or(SessionIndexProgress {
+                        indexed: 0,
+                        total: sessions.len(),
                     })
+                })
             };
             if identity.is_none() {
                 return Ok(SessionSearchReply {
@@ -632,7 +777,7 @@ impl Shared {
         tokio::task::spawn_blocking(move || {
             // Wait for the current bounded batch. Reads may already be
             // current while a background pass is refreshing statistics.
-            let _guard = lock(&shared.history_index);
+            let _guard = shared.history_index.blocking_lock();
             let paths = Paths::new(&shared.home);
             let session = shared.timeline_session(&id)?;
             let host = shared.store.session_host(&id).map_err(internal)?;

@@ -363,7 +363,10 @@ impl Options {
             );
             return Ok(());
         }
-        match policy.render_default_alias_with_display(&context, display) {
+        match policy
+            .render_default_alias_with_display(&context, display)
+            .and_then(|base| senate_core::committee_seat::numbered_alias(&base, 1))
+        {
             Some(label) => println!(
                 "{} {label}",
                 l.pick(

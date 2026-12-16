@@ -21,6 +21,8 @@ pub(super) struct Launches(Mutex<BTreeMap<EventId, Pending>>);
 struct Pending {
     session_id: Option<String>,
     published: watch::Sender<bool>,
+    // The PTY can be ready while ACP is still negotiating or replaying.
+    acp_ready: Option<oneshot::Sender<u32>>,
     codex_restore: bool,
     /// A new hosted agy waiting for a verified conversation ID.
     unnamed: bool,
@@ -29,8 +31,27 @@ struct Pending {
 
 /// Total deadline for naming a new hosted agy.
 const AGY_NAMING_TIMEOUT: Duration = Duration::from_secs(15);
+const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(7);
+fn check_acp_publication(published: &watch::Sender<bool>, alive: bool) -> Result<(), IpcError> {
+    if !alive || published.receiver_count() == 0 {
+        return Err(IpcError::internal("ACP adapter left during publication"));
+    }
+    Ok(())
+}
 
 impl Launches {
+    /// Only session/start from the verified adapter can release publication.
+    /// The launcher checks this PID against its own terminal child.
+    pub(super) fn acp_ready(&self, session_id: &str, peer: u32) {
+        if let Some(ready) = lock(&self.0)
+            .values_mut()
+            .find(|pending| pending.session_id.as_deref() == Some(session_id))
+            .and_then(|pending| pending.acp_ready.take())
+        {
+            let _ = ready.send(peer);
+        }
+    }
+
     pub(super) fn hook_gate(&self, session_id: &str) -> Option<watch::Receiver<bool>> {
         lock(&self.0)
             .values()
@@ -1489,6 +1510,7 @@ impl Shared {
         };
         let id = EventId::new();
         let (published, _) = watch::channel(false);
+        let (acp_ready, acp_start) = oneshot::channel();
         let unnamed = runtime == HostedRuntime::Agy && resume.is_none();
         let (named, mut naming) = watch::channel(None);
         {
@@ -1528,6 +1550,7 @@ impl Shared {
                 Pending {
                     session_id: resume.clone(),
                     published: published.clone(),
+                    acp_ready: (runtime == HostedRuntime::Acp).then_some(acp_ready),
                     codex_restore: resume.is_some() && runtime == HostedRuntime::Codex,
                     unnamed,
                     named,
@@ -1966,6 +1989,19 @@ impl Shared {
                 let (ready, ack) = await_ready(child, errors).await?;
                 process = Some(ready);
                 publication = Some(ack);
+                if runtime == HostedRuntime::Acp {
+                    let child = host::child_pid(&paths, &id)
+                        .ok_or_else(|| IpcError::internal("missing hosted ACP process"))?;
+                    let owner = process.as_mut().ok_or_else(|| IpcError::internal("missing host"))?;
+                    tokio::select! {
+                        result = tokio::time::timeout(host::START_TIMEOUT, acp_start) => {
+                            if !matches!(result, Ok(Ok(pid)) if pid == child) {
+                                return Err(IpcError::internal("hosted ACP session did not register its owner"));
+                            }
+                        }
+                        _ = owner.stop.closed() => return Err(IpcError::internal("hosted ACP session failed during setup")),
+                    }
+                }
                 if restoring && runtime == HostedRuntime::Agy
                     && host::agy_mcp_pending(&paths, &id).map_err(IpcError::internal)? {
                     super::agy_bootstrap::register(&paths, &id, &session_id, true).map_err(IpcError::internal)?;
@@ -1992,7 +2028,7 @@ impl Shared {
             }
             // The hosted Claude hook can wait for this bounded phase within
             // its own IPC deadline. Existing Codex hooks do not wait here.
-            tokio::time::timeout(Duration::from_secs(7), async {
+            tokio::time::timeout(PUBLICATION_TIMEOUT, async {
             audit(LaunchAudit::Ready, reply.clone(), runtime).await?;
             audit_written = true;
             if !host::running(&paths, &id).map_err(IpcError::internal)?
@@ -2083,6 +2119,10 @@ impl Shared {
                         return Err(self.join_name_timeout());
                     }
                 }
+            }
+            if runtime==HostedRuntime::Acp {
+                check_acp_publication(&published,host::child_pid(&paths,&id).is_some_and(session::pid_alive)
+                    && host::running(&paths,&id).map_err(IpcError::internal)?)?;
             }
                 Ok::<_, IpcError>(())
             }).await.map_err(|_| IpcError::new(codes::SERVER, "timed out publishing the hosted session"))??;
@@ -2447,6 +2487,7 @@ mod tests {
             Pending {
                 session_id: None,
                 published: watch::channel(false).0,
+                acp_ready: None,
                 codex_restore: false,
                 unnamed: true,
                 named,
@@ -2472,6 +2513,17 @@ mod tests {
         assert!(launches.name_agy(&id, &key));
         assert!(!launches.name_agy(&id, "agy:other"));
         assert_eq!(launches.pending_host(&key), Some(id));
+    }
+
+    #[test]
+    fn publication_needs_a_waiting_live_adapter() {
+        use super::{PUBLICATION_TIMEOUT, check_acp_publication, watch};
+        assert!(crate::acp::START_REGISTRATION_TIMEOUT > PUBLICATION_TIMEOUT);
+        let (published, waiting) = watch::channel(false);
+        assert!(check_acp_publication(&published, true).is_ok());
+        assert!(check_acp_publication(&published, false).is_err());
+        drop(waiting);
+        assert!(check_acp_publication(&published, true).is_err());
     }
 
     #[test]

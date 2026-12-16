@@ -32,7 +32,7 @@ senate-observe.workspace = true
 senate-observe-protocol.workspace = true
 senate-core = { workspace = true }
 senate-markdown = { workspace = true }
-senate-acp = { workspace = true }
+agentamer = { workspace = true, features = ["acp"] }
 senate-a2a = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util"] }
 futures = { workspace = true }

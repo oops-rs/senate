@@ -67,6 +67,7 @@ async fn join_preview_uses_effective_policy_without_opening_the_committee() {
     };
     for (template, person, expected) in [
         (Some("{display_name}-{dir}"), "alice", "李明-demo"),
+        (Some("codex-{dir}"), "alice", "agent-codex-demo"),
         (Some("{owner}·{dir}"), "alice", "alice·demo"),
         (Some("{owner}·{dir}"), "bob", "Account mismatch"),
         (None, "alice", "No automatic alias template"),
@@ -1423,6 +1424,7 @@ fn help_groups_the_commands_and_gives_each_one_line_when_piped() {
             "directory",
             "thread",
             "session",
+            "context",
             "senator",
             "desk",
             "batch",

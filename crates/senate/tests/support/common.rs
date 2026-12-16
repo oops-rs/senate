@@ -2082,7 +2082,59 @@ impl Drop for Harness {
     }
 }
 
+/// Profile roots are process-wide. Keep each transcript test in its own
+/// child so the in-process daemon follows the same path checks as a real one.
+pub fn transcript_profile() -> Option<PathBuf> {
+    const ROOT: &str = "SENATE_FIXTURE_TRANSCRIPTS";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        assert_eq!(
+            std::env::var_os(senate_bridge::testenv::CONFINE_ENV).as_deref(),
+            Some(root.as_os_str())
+        );
+        return Some(root);
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    for path in [
+        "projects",
+        "sessions",
+        ".gemini/antigravity-cli/conversations",
+    ] {
+        std::fs::create_dir_all(root.join(path)).unwrap();
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    senate_bridge::testenv::isolate(&mut child, root);
+    let status = child
+        .env(ROOT, root)
+        .env("CODEX_HOME", root)
+        .env("CLAUDE_CONFIG_DIR", root)
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    None
+}
+
 impl Harness {
+    /// Model the claim a verified runtime leaves in the local state store.
+    pub fn mark_native_owner(&self, id: &str) {
+        let db = rusqlite::Connection::open(self.paths.state_db()).unwrap();
+        let owner = senate_bridge::testenv::fixture_process_json().unwrap();
+        db.execute(
+            "INSERT INTO native_process_claims(session_id,owner) VALUES (?1,?2)
+             ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner",
+            [id, &owner],
+        )
+        .unwrap();
+    }
+
     /// alice's machine; the server knows alice and bob and two committees.
     pub async fn new() -> Self {
         Self::with_committees(&[]).await

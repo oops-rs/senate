@@ -86,10 +86,13 @@ pub(super) struct AcpArgs {
     /// ACP only: what the agent may do without asking: ask (default),
     /// auto_edits, allow_all or read_only.
     #[arg(long, value_name = "MODE", add = ArgValueCandidates::new(completion::permission_modes))]
-    permission_mode: Option<senate_acp::PermissionMode>,
+    permission_mode: Option<agentamer::acp::PermissionMode>,
     /// ACP only: allow Senate's own MCP tools without asking.
     #[arg(long)]
     trust_senate_tools: bool,
+    /// ACP only: require the saved native conversation on restore.
+    #[arg(long)]
+    require_resume: bool,
     /// ACP only: the agent's command and arguments, after --.
     #[arg(last = true, num_args = 1.., value_name = "COMMAND")]
     command: Vec<String>,
@@ -102,6 +105,7 @@ impl From<AcpArgs> for crate::ipc::AcpLaunch {
             agent: args.agent,
             permission_mode: args.permission_mode,
             trust_senate_tools: args.trust_senate_tools,
+            require_resume: args.require_resume,
         }
     }
 }
@@ -260,6 +264,9 @@ pub(super) enum SessionCmd {
         /// Reopen the recorded session (internal, with --session).
         #[arg(long, hide = true, requires = "session")]
         resume: bool,
+        /// A new hosted session records a strict policy for subsequent restores.
+        #[arg(long, hide = true, requires = "session", conflicts_with = "resume")]
+        strict_on_restore: bool,
     },
     /// Reauthorize a privileged native seat for its current verified process.
     Authorize {
@@ -1791,6 +1798,7 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
             list_agents,
             session,
             resume,
+            strict_on_restore,
         } => {
             if list_agents {
                 for (name, command, found) in crate::acp::presets::detect() {
@@ -1803,13 +1811,18 @@ pub(super) fn run_session(command: SessionCmd, output: Output) -> anyhow::Result
                 return Ok(());
             }
             let paths = Paths::from_env()?;
+            let require_resume = launch.require_resume;
+            let mut launch = crate::ipc::AcpLaunch::from(launch);
+            launch.require_resume = strict_on_restore;
             runtime(true)?.block_on(crate::acp::run(
                 &paths,
                 &std::env::current_dir()?,
                 crate::acp::Options {
-                    launch: launch.into(),
+                    launch,
                     session,
-                    resume,
+                    resume: resume || require_resume,
+                    require_resume,
+                    ..Default::default()
                 },
             ))
         }

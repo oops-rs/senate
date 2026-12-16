@@ -1,8 +1,42 @@
 # Privacy & Network Endpoints
 
-Senate keeps everything on your machine by default. It has **no telemetry, analytics, crash reporting or usage tracking**, in any build or mode, and none can be turned on. The daemon (`senated --machine`) talks to your coding agents over a local socket and, in the solo profile (`senate setup init --local`), serves its own Senate on loopback only.
+Senate keeps everything on your machine by default. It has **no telemetry, product analytics or crash reporting**. Local session statistics and context reports stay on the machine. The daemon (`senated --machine`) talks to your coding agents over a local socket and, in the solo profile (`senate setup init --local`), serves its own Senate on loopback only.
 
 This page lists every network endpoint Senate itself can contact. Each one happens only because of something you ran or configured. Your coding agents (Claude Code, Codex, agy) contact their own providers as they always do; Senate does not change that.
+
+## Local session context
+
+[Context observation](context.md) is on by default. Senate reads metadata
+from registered Codex and Claude Code JSONL files and agy conversation
+databases, including their WALs. Registered interactive and hosted ACP
+adapters can supply live occupancy. Reports include available token and
+cache counts, compaction boundaries, tool activity, model, timestamps and
+coverage gaps. Missing occupancy stays unknown. Request counts can be
+partial and do not measure provider charges.
+
+The local history worker saves a cursor and its summary in one transaction
+in `$SENATE_HOME/history/session-search.sqlite`. A replacement source can
+rebuild in a separate staging slot. ChaCha20-Poly1305 protects the committed,
+staging and ACP blobs, including native identifiers and cursor state. SQLite
+still sees session IDs, the fingerprint flag, sizes and which slots exist.
+The existing timeline and full-text search can store readable conversation
+content independently. Protect the whole home and backups. Anyone with the
+database and its owner-only `history/context.key` can decrypt observations.
+
+Tool fingerprints are off by default. Enabling them uses a random HMAC key
+per session. Opting out clears keyed native projections at the next policy
+check. Setting `[context]` to `enabled = false` stops context polling,
+including on-demand reads, and new ACP recording. It does not erase all
+saved data or turn off history, search or activity statistics. Forgetting
+a session or expiring it through retention removes its observation row,
+leaving provider files and external backups alone.
+
+Reports are available on the local socket to the person and to a verified
+agent for its own session. Another session on the same committee requires
+current chair authority. A workspace label grants no access. The daemon
+may ask the configured Senate server for alias and chair bindings. It does
+not send observation data there. Observation makes no model calls, wakes
+no sleeping agents and never triggers delivery or task acceptance.
 
 ## At a glance
 

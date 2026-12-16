@@ -219,6 +219,7 @@ mod seat_duty;
 mod seat_grant;
 mod secretary_work;
 mod session_attention;
+mod session_context;
 pub(crate) mod session_drop;
 mod session_history;
 mod session_ops;
@@ -766,7 +767,7 @@ pub(crate) struct Shared {
     desk_decisions: tokio::sync::Mutex<()>,
     session_titles: Arc<tokio::sync::Mutex<crate::timeline::TitleCache>>,
     history_titles: Mutex<crate::timeline::TitleCache>,
-    history_index: Mutex<()>,
+    history_index: Arc<tokio::sync::Mutex<()>>,
     history_background: session_history::Background,
     stats: personal_stats::Background,
     /// Each agent's latest checkpoint it wrote itself (the tool, not an
@@ -1691,7 +1692,7 @@ impl Shared {
             desk_decisions: tokio::sync::Mutex::new(()),
             session_titles: Arc::default(),
             history_titles: Mutex::default(),
-            history_index: Mutex::default(),
+            history_index: Arc::default(),
             history_background: session_history::Background::default(),
             stats: personal_stats::Background::default(),
             tool_checkpoints: Mutex::new(HashMap::new()),
@@ -2608,6 +2609,7 @@ impl Shared {
                         self.store.clear_session_host(&s.session_id, &id)?;
                     } else {
                         if self.store.mark_host_gone(&s.session_id, &id)? {
+                            self.relay.drop_acp(&s);
                             changed = true;
                             if let Err(error) = self.remember_history_name(&s) {
                                 tracing::warn!(%error, "recording the stopped session's display name");
@@ -2625,6 +2627,7 @@ impl Shared {
                     .store
                     .set_session_state(&s.session_id, SessionState::Stale)?
                 {
+                    self.relay.drop_acp(&s);
                     changed = true;
                     if let Err(error) = self.remember_history_name(&s) {
                         tracing::warn!(%error, "recording the ended session's display name");

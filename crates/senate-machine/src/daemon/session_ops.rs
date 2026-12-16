@@ -700,6 +700,17 @@ impl Shared {
         self.register_hook(report, native, true).await.map(Some)
     }
 
+    /// Only a hosted registration or a verified runtime claim establishes
+    /// provenance. An old hook's transcript hint alone is insufficient.
+    pub(super) fn context_provenance(&self, session: &Session) -> Result<bool, StoreError> {
+        Ok(session.runtime == Runtime::Acp
+            || self.store.session_host(&session.session_id)?.is_some()
+            || self
+                .store
+                .verified_native_owner(&session.session_id)?
+                .is_some())
+    }
+
     /// Native hooks bring their session ID. Older local bridge clients report
     /// a fixed senator selected by their harness, file or environment.
     ///
@@ -800,6 +811,13 @@ impl Shared {
             self.hosts.name_agy(host_id, &report.session_id);
         }
         if let Some(mut publication) = self.hosts.hook_gate(&report.session_id) {
+            if report.runtime == Runtime::Acp
+                && report.event == HookEvent::SessionStart
+                && let Some(peer) = report.claude_pid
+                && report.socket.is_some()
+            {
+                self.hosts.acp_ready(&report.session_id, peer);
+            }
             publication
                 .wait_for(|published| *published)
                 .await
@@ -877,6 +895,12 @@ impl Shared {
                 report.event,
             ),
         };
+        if let Some(previous) = before.as_ref()
+            && previous.runtime == Runtime::Acp
+            && (previous.incarnation != session.incarnation || previous.socket != session.socket)
+        {
+            self.relay.drop_acp(previous);
+        }
         if context_event == HookEvent::SessionStart {
             // An MCP server spawned before SessionStart may have listed tools
             // before this session's pid/agent was recorded; wake follow_roles
@@ -901,6 +925,8 @@ impl Shared {
                     None
                 };
                 return Ok(HookReply {
+                    acp_daemon_pid: (session.runtime == Runtime::Acp).then(std::process::id),
+                    observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
                     agy_bootstrap: bootstrap,
                     session,
                     context: note,
@@ -967,6 +993,8 @@ impl Shared {
         }
         if !hand_over {
             return Ok(HookReply {
+                acp_daemon_pid: (session.runtime == Runtime::Acp).then(std::process::id),
+                observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
                 agy_bootstrap: None,
                 session,
                 context: None,
@@ -1104,6 +1132,8 @@ impl Shared {
             self.on_host_hook_processed(id, began);
         }
         Ok(HookReply {
+            acp_daemon_pid: (session.runtime == Runtime::Acp).then(std::process::id),
+            observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
             agy_bootstrap: bootstrap,
             session,
             context,
@@ -1533,7 +1563,7 @@ impl Shared {
         }
         lock(&self.unmanaged_hooks).forget(session_id);
         if Runtime::Acp.native_id(session_id).is_some() {
-            self.relay.drop_session(session_id);
+            self.relay.drop_acp(&session);
         }
         self.no_longer_working(session_id);
         // agy ends and reopens its conversation on a reconnect. Give

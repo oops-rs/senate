@@ -487,6 +487,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SessionDrop { .. }
         | Request::SessionFileRead { .. }
         | Request::Stats { .. }
+        | Request::SessionContext { .. }
         | Request::SessionHistory { .. }
         | Request::SessionSearch { .. }
         | Request::Timeline { .. }
@@ -502,6 +503,8 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SessionEnd { .. }
         | Request::HostedSessionEnd { .. }
         | Request::HostedClaudeApproval { .. }
+        | Request::AcpVerify { .. }
+        | Request::AcpUsage { .. }
         | Request::AcpPermission { .. }
         | Request::CatchUp { .. }
         | Request::Join { .. }
@@ -676,6 +679,8 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::RebindHost { .. } => {
             "Use your Senate MCP tools or ask the person to run `senate session rebind` from their own terminal"
         }
+        Request::SessionContext {session,..} if *session==SessionSelector::default() => locale.pick(
+            "请在本人的终端中查看会话上下文。", "Inspect session context from your own terminal."),
         Request::Timeline { .. }
         | Request::SessionHistory { .. }
         | Request::Stats { .. }
@@ -881,6 +886,8 @@ pub(crate) fn session_id_claim(request: &Request) -> Option<&str> {
         Request::SessionEnd { session_id, .. }
         | Request::Waiting { session_id }
         | Request::HostedClaudeApproval { session_id, .. }
+        | Request::AcpVerify { session_id, .. }
+        | Request::AcpUsage { session_id, .. }
         | Request::AcpPermission { session_id, .. } => Some(session_id),
         _ => None,
     }
@@ -3730,7 +3737,7 @@ mod tests {
         // ACP's own permission mode is no way round it: a launch of another
         // runtime that carries one is refused before anything starts.
         let acp = ipc::AcpLaunch {
-            permission_mode: Some(senate_acp::PermissionMode::AllowAll),
+            permission_mode: Some(agentamer::acp::PermissionMode::AllowAll),
             ..Default::default()
         };
         for runtime in [
@@ -3749,7 +3756,7 @@ mod tests {
         };
         for acp_override in [
             ipc::AcpLaunch {
-                permission_mode: Some(senate_acp::PermissionMode::AllowAll),
+                permission_mode: Some(agentamer::acp::PermissionMode::AllowAll),
                 ..Default::default()
             },
             ipc::AcpLaunch {

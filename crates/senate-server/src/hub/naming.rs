@@ -3,27 +3,7 @@
 use super::*;
 use senate_core::{CommitteeSeatPolicy, SeatNamingContext};
 
-/// Even with a numeric suffix, codex-*, claude-*, etc. are reserved
-/// primaries. Keep runtime-first templates usable without impersonating one.
-fn numbered(base: &str, index: u32) -> Option<SenatorName> {
-    let suffix = if index == 1 {
-        String::new()
-    } else {
-        format!("-{index}")
-    };
-    let format_name = |stem: &str| {
-        let end = stem.floor_char_boundary(Name::MAX_BYTES - suffix.len());
-        format!("{}{suffix}", stem[..end].trim_end_matches(['-', '·']))
-            .parse::<SenatorName>()
-            .ok()
-    };
-    let name = format_name(base)?;
-    if name.is_session_name() {
-        format_name(&format!("agent-{base}"))
-    } else {
-        Some(name)
-    }
-}
+use senate_core::committee_seat::numbered_alias as numbered;
 
 fn matches_default(base: &str, old: &SenatorName) -> bool {
     if numbered(base, 1).as_ref() == Some(old) {

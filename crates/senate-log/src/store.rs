@@ -100,6 +100,13 @@ pub(crate) fn check_storable(event: &NewEvent) -> Result<(), LogError> {
 /// See the crate docs for the semantics every implementation keeps.
 #[async_trait]
 pub trait LogStore: Send + Sync + 'static {
+    /// Release resources owned by this store after its producers have stopped.
+    /// Call only for a store you own. This may invalidate every shared handle.
+    /// Stores without external resources need no shutdown step.
+    async fn close(&self) -> Result<(), LogError> {
+        Ok(())
+    }
+
     /// Store `event` as the committee's next seq, stamped with [`now`]. A known
     /// `(committee, id)` returns the stored event with `duplicate: true`.
     /// An event that is not [`NewEvent::is_resolved`] is [`LogError::Invalid`].

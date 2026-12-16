@@ -89,7 +89,7 @@ pub(super) fn strip_permission_skips(command: &[String]) -> (Vec<String>, Vec<St
 /// becomes `ask`). `None` when it has none of them.
 pub(super) fn without_permission_skips(acp: &AcpLaunch) -> Option<(AcpLaunch, Vec<String>)> {
     let (command, mut dropped) = strip_permission_skips(&acp.command);
-    let allow_all = acp.permission_mode == Some(senate_acp::PermissionMode::AllowAll);
+    let allow_all = acp.permission_mode == Some(agentamer::acp::PermissionMode::AllowAll);
     if allow_all {
         dropped.push("--permission-mode allow_all".to_owned());
     }
@@ -100,7 +100,7 @@ pub(super) fn without_permission_skips(acp: &AcpLaunch) -> Option<(AcpLaunch, Ve
     safe.command = command;
     // Set, never left out: an empty override would fall back to the record.
     if allow_all || safe.permission_mode.is_none() {
-        safe.permission_mode = Some(senate_acp::PermissionMode::Ask);
+        safe.permission_mode = Some(agentamer::acp::PermissionMode::Ask);
     }
     Some((safe, dropped))
 }
@@ -342,11 +342,15 @@ mod tests {
         let acp = AcpLaunch {
             command: words("opencode acp"),
             agent: None,
-            permission_mode: Some(senate_acp::PermissionMode::AllowAll),
+            permission_mode: Some(agentamer::acp::PermissionMode::AllowAll),
             trust_senate_tools: true,
+            ..AcpLaunch::default()
         };
         let (safe, dropped) = without_permission_skips(&acp).unwrap();
-        assert_eq!(safe.permission_mode, Some(senate_acp::PermissionMode::Ask));
+        assert_eq!(
+            safe.permission_mode,
+            Some(agentamer::acp::PermissionMode::Ask)
+        );
         assert_eq!(safe.command, acp.command);
         assert!(safe.trust_senate_tools, "Senate's own tools only");
         assert_eq!(dropped, vec!["--permission-mode allow_all"]);
@@ -363,7 +367,7 @@ mod tests {
 
         let plain = AcpLaunch {
             command: words("opencode acp"),
-            permission_mode: Some(senate_acp::PermissionMode::AutoEdits),
+            permission_mode: Some(agentamer::acp::PermissionMode::AutoEdits),
             ..AcpLaunch::default()
         };
         assert_eq!(without_permission_skips(&plain), None);

@@ -24,13 +24,15 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentamer"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be7aef9b8e11a59cfa72743b33c1b68bb5f666d062606b0354d4310659638b97"
+checksum = "2953a10c6bd7dbe50018829ae2f9ba8b68ca58f313a18ad63e2703658cb702cd"
 dependencies = [
  "anyhow",
+ "hmac 0.12.1",
  "libc",
  "pty-process",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
@@ -794,6 +796,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
  "crypto-common 0.1.6",
+ "subtle",
 ]
 
 [[package]]
@@ -1234,6 +1237,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest 0.10.7",
+]
 
 [[package]]
 name = "hmac"
@@ -2640,7 +2652,6 @@ dependencies = [
  "rusqlite",
  "rustix",
  "senate-a2a",
- "senate-acp",
  "senate-bridge",
  "senate-core",
  "senate-log",
@@ -2685,18 +2696,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "senate-acp"
-version = "0.38.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "senate-app-core"
 version = "0.38.0"
 dependencies = [
@@ -2728,6 +2727,7 @@ dependencies = [
 name = "senate-bridge"
 version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -2744,7 +2744,6 @@ dependencies = [
  "reqwest",
  "semver",
  "senate-a2a",
- "senate-acp",
  "senate-core",
  "senate-machine",
  "senate-markdown",
@@ -2785,11 +2784,12 @@ dependencies = [
 name = "senate-e2e"
 version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "chrono",
  "ractor",
  "reqwest",
- "senate-acp",
+ "rusqlite",
  "senate-bridge",
  "senate-core",
  "senate-log",
@@ -2870,13 +2870,13 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rmcp",
+ "ring",
  "rusqlite",
  "rustix",
  "rustls",
  "security-framework",
  "semver",
  "senate-a2a",
- "senate-acp",
  "senate-core",
  "senate-ipc",
  "senate-log",
@@ -2931,7 +2931,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
- "hmac",
+ "hmac 0.13.0",
  "senate-core",
  "senate-observe-protocol",
  "serde",

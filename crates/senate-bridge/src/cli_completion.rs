@@ -611,8 +611,39 @@ pub(super) fn prefix_option<T: Clone + Send + Sync + 'static>(name: &str) -> Opt
     action.try_get_one::<T>(name).ok().flatten().cloned()
 }
 
+pub(super) fn context() -> Vec<CompletionCandidate> {
+    history_choices(true)
+}
+
 pub(super) fn history() -> Vec<CompletionCandidate> {
-    let roles = request::<Vec<String>>(&Request::SessionRoleNames).unwrap_or_default();
+    history_choices(false)
+}
+
+fn history_choices(context: bool) -> Vec<CompletionCandidate> {
+    let mut roles = request::<Vec<String>>(&Request::SessionRoleNames).unwrap_or_default();
+    if context {
+        roles.retain(|role| role.ends_with("::chair"));
+        roles.push("chair".to_owned());
+        let sessions = request::<SessionsReply>(&Request::Sessions).unwrap_or_default();
+        for (committee, alias) in sessions
+            .rows
+            .into_iter()
+            .map(|s| (s.committee, s.alias))
+            .chain(
+                sessions
+                    .local_rows
+                    .into_iter()
+                    .map(|s| (s.committee, s.alias)),
+            )
+        {
+            if let Some(alias) = alias {
+                roles.push(alias.to_string());
+                if let Some(c) = committee {
+                    roles.push(format!("{c}::{alias}"));
+                }
+            }
+        }
+    }
     let rows = request::<ipc::SessionHistoryReply>(&Request::SessionHistory {
         committee: None,
         before: None,
@@ -746,7 +777,7 @@ pub(super) fn acp_agents() -> Vec<CompletionCandidate> {
 
 pub(super) fn permission_modes() -> Vec<CompletionCandidate> {
     candidates(
-        senate_acp::PermissionMode::ALL
+        agentamer::acp::PermissionMode::ALL
             .into_iter()
             .map(|mode| mode.to_string()),
     )

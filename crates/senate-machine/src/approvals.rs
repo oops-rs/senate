@@ -246,6 +246,8 @@ enum Answerer {
     Acp {
         socket: std::path::PathBuf,
         permission: u64,
+        incarnation: u64,
+        request: AcpRequest,
     },
 }
 
@@ -265,13 +267,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a `senate acp` session asks permission for: the tool's kind, its
-/// summary and input, and the directory it works in.
-pub(crate) struct AcpRequest<'a> {
-    pub(crate) kind: senate_acp::ToolKind,
-    pub(crate) summary: &'a str,
-    pub(crate) input: Option<Value>,
-    pub(crate) cwd: Option<String>,
+/// Only the category and offered decisions leave the adapter.
+pub(crate) struct AcpRequest {
+    pub(crate) kind: agentamer::acp::ToolKind,
+    pub(crate) decisions: Vec<Decision>,
+    pub(crate) current: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Relay {
@@ -324,6 +324,7 @@ impl Relay {
     /// The host observer reconciles this read-only snapshot, including
     /// requests first seen before a launch finished publishing.
     pub(crate) fn hosted_prompts(&self) -> Vec<CodexPrompt> {
+        self.remove_acp(|_, _, _| false);
         lock(&self.pending)
             .values()
             .filter_map(|pending| pending.hosted.clone())
@@ -367,83 +368,122 @@ impl Relay {
         &self,
         session_id: &str,
         permission: u64,
+        incarnation: u64,
         socket: std::path::PathBuf,
-        request: AcpRequest<'_>,
-    ) {
-        let AcpRequest {
-            kind,
-            summary,
-            input,
-            cwd,
-        } = request;
-        let (approval_kind, command) = match kind {
-            senate_acp::ToolKind::Execute => (
-                ApprovalKind::Command,
-                input
-                    .as_ref()
-                    .and_then(|input| input.get("command"))
-                    .and_then(text)
-                    .or_else(|| Some(summary.to_owned())),
-            ),
-            kind if kind.is_edit() => (ApprovalKind::FileChange, None),
-            _ => (ApprovalKind::Tool, None),
+        request: AcpRequest,
+    ) -> Result<(), String> {
+        let summary = format!("ACP {:?}", request.kind);
+        let approval_kind = match request.kind {
+            agentamer::acp::ToolKind::Execute => ApprovalKind::Command,
+            kind if kind.is_edit() => ApprovalKind::FileChange,
+            _ => ApprovalKind::Tool,
         };
-        let id = format!("{session_id}:acp-{permission}");
+        let id = format!("{session_id}:acp-{incarnation}-{permission}");
         let approval = Approval {
             id: id.clone(),
             session_id: session_id.to_owned(),
             kind: approval_kind,
             method: "session/request_permission".into(),
-            summary: tool_label(summary),
-            command,
-            cwd,
+            summary: summary.clone(),
+            command: None,
+            cwd: None,
             reason: None,
             files: Vec::new(),
-            params: input.unwrap_or(Value::Null),
+            params: Value::Null,
             received_at: Utc::now(),
         };
         let prompt = CodexPrompt {
             session_id: session_id.to_owned(),
             request_id: id.clone(),
             at: observed_at(),
-            tool: tool_label(summary),
+            tool: summary,
         };
-        let fresh = lock(&self.pending)
-            .insert(
-                id.clone(),
-                Pending {
-                    approval: approval.clone(),
-                    hosted: Some(prompt.clone()),
-                    answerer: Answerer::Acp { socket, permission },
+        let mut pending = lock(&self.pending);
+        if !(request.current)() {
+            return Err("stale ACP adapter".into());
+        }
+        if let Some(entry) = pending.get(&id) {
+            return match &entry.answerer {
+                Answerer::Acp {
+                    socket: old,
+                    request: original,
+                    ..
+                } if *old == socket
+                    && original.kind == request.kind
+                    && original.decisions == request.decisions =>
+                {
+                    Ok(())
+                }
+                _ => Err("conflicting ACP permission".into()),
+            };
+        }
+        pending.insert(
+            id.clone(),
+            Pending {
+                approval: approval.clone(),
+                hosted: Some(prompt.clone()),
+                answerer: Answerer::Acp {
+                    socket,
+                    permission,
+                    incarnation,
+                    request,
                 },
-            )
-            .is_none();
-        if fresh {
-            tracing::info!(id, summary, "an ACP approval is waiting");
-            if let Some(observer) = &self.hosted {
-                let _ = observer.send(CodexApprovalSignal::Opened(prompt));
-            }
-            self.publish(WatchEvent::ApprovalRequested(Box::new(approval)));
+            },
+        );
+        if let Some(observer) = &self.hosted {
+            let _ = observer.send(CodexApprovalSignal::Opened(prompt));
+        }
+        self.publish(WatchEvent::ApprovalRequested(Box::new(approval)));
+        Ok(())
+    }
+
+    pub(crate) fn acp_closed(
+        &self,
+        session_id: &str,
+        permission: u64,
+        incarnation: u64,
+        socket: &std::path::Path,
+    ) {
+        let id = format!("{session_id}:acp-{incarnation}-{permission}");
+        self.remove_acp(|pending, path, _| pending.id == id && path == socket);
+    }
+
+    pub(crate) fn drop_acp(&self, s: &crate::session::Session) {
+        if s.runtime == crate::session::Runtime::Acp {
+            self.remove_acp(|approval, path, inc| {
+                approval.session_id == s.session_id
+                    && inc == s.incarnation
+                    && s.socket.as_deref() == Some(path)
+            });
         }
     }
 
-    /// The `senate acp` session settled the request itself (its terminal,
-    /// its policy, or a cancelled turn).
-    pub(crate) fn acp_closed(&self, session_id: &str, permission: u64) {
-        let id = format!("{session_id}:acp-{permission}");
-        if lock(&self.pending).remove(&id).is_some() {
-            self.resolved_for_host(
-                session_id,
-                Some(id.clone()),
-                CodexApprovalOutcome::ResolvedElsewhere,
-            );
-            self.publish(WatchEvent::ApprovalResolved {
-                id,
-                session_id: session_id.to_owned(),
-                by: ResolvedBy::Elsewhere,
-                decision: None,
-            });
-        }
+    fn remove_acp(&self, remove: impl Fn(&Approval, &std::path::Path, u64) -> bool) {
+        lock(&self.pending).retain(|id, p| {
+            if let Answerer::Acp {
+                socket,
+                incarnation,
+                request,
+                ..
+            } = &p.answerer
+                && (remove(&p.approval, socket, *incarnation) || !(request.current)())
+            {
+                let session_id = &p.approval.session_id;
+                self.resolved_for_host(
+                    session_id,
+                    Some(id.clone()),
+                    CodexApprovalOutcome::ResolvedElsewhere,
+                );
+                self.publish(WatchEvent::ApprovalResolved {
+                    id: id.clone(),
+                    session_id: session_id.clone(),
+                    by: ResolvedBy::Elsewhere,
+                    decision: None,
+                });
+                return false;
+            }
+            true
+        });
     }
 
     /// Stop every subscriber (daemon shutdown).
@@ -455,6 +495,7 @@ impl Relay {
 
     /// The only runtime fields required by the public approval projection.
     pub(crate) fn observe_inputs(&self) -> Vec<(String, String, ApprovalKind, DateTime<Utc>)> {
+        self.remove_acp(|_, _, _| false);
         lock(&self.pending)
             .values()
             .map(|pending| {
@@ -471,6 +512,7 @@ impl Relay {
 
     /// Pending approvals, oldest first.
     pub fn list(&self) -> Vec<Approval> {
+        self.remove_acp(|_, _, _| false);
         let mut out: Vec<Approval> = lock(&self.pending)
             .values()
             .map(|p| p.approval.clone())
@@ -499,6 +541,14 @@ impl Relay {
                     "no pending approval {id}: it was answered elsewhere first, or its session is gone"
                 ));
             };
+            if let Answerer::Acp { request, .. } = &entry.answerer {
+                if !(request.current)() {
+                    return Err("stale ACP adapter".into());
+                }
+                if !request.decisions.contains(&decision) {
+                    return Err("ACP decision not offered".into());
+                }
+            }
             check(&entry.approval)?;
             // The check runs while this same request is still in the map.
             requests
@@ -519,7 +569,9 @@ impl Relay {
                     .await
                     .map_err(|e| format!("the Codex app-server connection failed: {e}"))
             }
-            Answerer::Acp { socket, permission } => {
+            Answerer::Acp {
+                socket, permission, ..
+            } => {
                 crate::delivery::acp::answer(
                     socket,
                     crate::delivery::acp::RemoteAnswer {
@@ -783,4 +835,43 @@ mod tests {
         let notification = json!({"method": "turn/started", "params": {}});
         assert!(parse_request("t1", &notification).is_none());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn acp_relay_fences_duplicates_stale_sockets_and_unsupported_grants() {
+    use agentamer::acp::ToolKind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let current = Arc::new(AtomicBool::new(true));
+    let relay = Relay::new(
+        Transport::Unix("unused".into()),
+        (Duration::ZERO, Duration::ZERO),
+        broadcast::channel(4).0,
+    );
+    let open = |kind| {
+        let live = current.clone();
+        relay.acp_opened(
+            "acp:x",
+            3,
+            1,
+            "new".into(),
+            AcpRequest {
+                kind,
+                decisions: vec![Decision::Allow],
+                current: Box::new(move || live.load(Ordering::SeqCst)),
+            },
+        )
+    };
+    assert!(open(ToolKind::Edit).is_ok());
+    assert!(open(ToolKind::Execute).is_err());
+    relay.acp_closed("acp:x", 3, 1, std::path::Path::new("old"));
+    assert!(
+        relay
+            .answer("acp:x:acp-1-3", Decision::AllowForSession)
+            .await
+            .is_err()
+    );
+    assert_eq!(relay.list().len(), 1);
+    current.store(false, Ordering::SeqCst);
+    assert!(relay.list().is_empty());
 }

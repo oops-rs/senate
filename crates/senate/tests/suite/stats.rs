@@ -39,6 +39,7 @@ fn row(h: &common::Harness, id: &str, runtime: Runtime, path: &Path) {
             agent_source: AgentSource::Session,
         })
         .unwrap();
+    h.mark_native_owner(id);
 }
 
 fn append(path: &Path, at: DateTime<Utc>, mut record: Value) {
@@ -70,6 +71,9 @@ async fn settled(h: &common::Harness, request: &Request, prompts: u64) -> StatsR
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stats_roll_up_three_runtimes_and_refresh_when_a_transcript_grows() {
+    let Some(profile) = common::transcript_profile() else {
+        return;
+    };
     let mut h = common::Harness::new().await;
     h.paths.ensure_home().unwrap();
     let today = Utc::now().date_naive();
@@ -78,7 +82,7 @@ async fn stats_roll_up_three_runtimes_and_refresh_when_a_transcript_grows() {
     let a = first.and_hms_opt(23, 58, 0).unwrap().and_utc();
     let b = second.and_hms_opt(0, 1, 0).unwrap().and_utc();
     let c = second.and_hms_opt(10, 0, 0).unwrap().and_utc();
-    let claude = h.dir.path().join("claude.jsonl");
+    let claude = profile.join("projects/claude-fixture.jsonl");
     append(
         &claude,
         a,
@@ -102,7 +106,7 @@ async fn stats_roll_up_three_runtimes_and_refresh_when_a_transcript_grows() {
     );
     row(&h, "claude-fixture", Runtime::Claude, &claude);
 
-    let codex = h.dir.path().join("codex.jsonl");
+    let codex = profile.join("sessions/codex.jsonl");
     let message = |role: &str, kind: &str| {
         json!({"type":"response_item","payload":{"type":"message","role":role,
             "content":[{"type":kind,"text":"fixture turn"}]}})
@@ -124,7 +128,10 @@ async fn stats_roll_up_three_runtimes_and_refresh_when_a_transcript_grows() {
     }
     row(&h, "codex-fixture", Runtime::Codex, &codex);
 
-    let agy_path = h.dir.path().join(format!("{}.db", agy::ID));
+    let agy_path = profile.join(format!(
+        ".gemini/antigravity-cli/conversations/{}.db",
+        agy::ID
+    ));
     {
         use agy::{field, number};
         let db = agy::create(&agy_path);

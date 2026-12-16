@@ -10,10 +10,9 @@
 //! sends [`AcpCommand`]s.
 
 use std::collections::VecDeque;
-use std::io::Write as _;
 use std::time::Instant;
 
-use senate_acp::{
+use agentamer::acp::{
     AcpCommand, AcpEvent, AvailableCommand, ConfigOption, Modes, NoticeLevel, PermissionOptionKind,
     PermissionOutcome, PermissionRequest, PlanEntry, PromptOrigin, Resolver, StopReason, ToolCall,
     ToolContent, ToolKind, ToolStatus,
@@ -181,6 +180,18 @@ struct Asking {
     selected: usize,
 }
 
+impl Asking {
+    fn title(&self) -> String {
+        // The local host action title includes the literal arguments and paths.
+        // A generic tool summary can shorten them or select a different label.
+        if super::broker::is_host_approval_id(self.id) {
+            sanitize(&self.request.tool_call.title)
+        } else {
+            sanitize(&self.request.summary())
+        }
+    }
+}
+
 /// Everything shown, independent of the terminal.
 pub struct View {
     width: usize,
@@ -200,20 +211,26 @@ pub struct View {
     turn_started: Option<Instant>,
     senator: Option<String>,
     agent: Option<String>,
+    usage: Option<(u64, u64)>,
     policy: String,
     composer: Composer,
     history: Vec<String>,
     history_at: Option<usize>,
     replaying: bool,
+    replay_banner_shown: bool,
     closed: bool,
     /// Ctrl-C on an empty, idle composer arms quitting.
     quit_armed: bool,
 }
 
+const MAX_INPUT: usize = 256 * 1024;
+const HISTORY_LIMIT: usize = 64;
+
 #[derive(Default)]
 struct Composer {
     text: Vec<char>,
     cursor: usize,
+    overflow: bool,
 }
 
 impl Composer {
@@ -222,7 +239,8 @@ impl Composer {
     }
 
     fn set(&mut self, text: &str) {
-        self.text = text.chars().collect();
+        self.overflow = text.len() > MAX_INPUT;
+        self.text = text.chars().take(MAX_INPUT).collect();
         self.cursor = self.text.len();
     }
 
@@ -231,6 +249,10 @@ impl Composer {
             let ch = if ch == '\r' { '\n' } else { ch };
             if ch != '\n' && ch != '\t' && ch.is_control() {
                 continue;
+            }
+            if self.text.len() == MAX_INPUT {
+                self.overflow = true;
+                return;
             }
             self.text.insert(self.cursor, ch);
             self.cursor += 1;
@@ -344,11 +366,13 @@ impl View {
             turn_started: None,
             senator: None,
             agent: None,
+            usage: None,
             policy,
             composer: Composer::default(),
             history: Vec::new(),
             history_at: None,
             replaying: false,
+            replay_banner_shown: false,
             closed: false,
             quit_armed: false,
         }
@@ -531,37 +555,54 @@ impl View {
         }
     }
 
+    fn ensure_replay_banner(&mut self) {
+        if self.replaying && !self.replay_banner_shown {
+            self.replay_banner_shown = true;
+            self.commit(self.style(DIM, "── earlier in this session ──"));
+        }
+    }
+
     pub fn on_event(&mut self, event: AcpEvent) {
         match event {
             AcpEvent::Replaying => {
                 self.replaying = true;
-                self.commit(self.style(DIM, "── earlier in this session ──"));
+                self.replay_banner_shown = false;
             }
             AcpEvent::Ready(info) => {
                 self.flush_streams();
-                if self.replaying {
+                if info.loaded {
                     self.commit(self.style(DIM, "── resumed ──"));
+                } else if info.fallback.is_some() {
+                    self.commit(self.style(
+                        YELLOW,
+                        "── started a new ACP conversation (earlier session unavailable; handoff queued) ──",
+                    ));
                 }
                 self.replaying = false;
+                self.replay_banner_shown = false;
                 self.agent = info.agent_name.clone().or(Some("agent".into()));
                 self.modes = info.modes;
                 self.config = info.config_options;
                 let agent = self.agent.clone().unwrap_or_default();
                 let line = format!(
-                    "{} {agent} · ACP session {} · {}",
+                    "{} {agent} · {}",
                     self.style(BOLD, "senate acp"),
-                    info.session_id,
                     self.policy
                 );
                 self.commit(clip(&line, self.width));
                 self.commit(self.style(DIM, "Enter sends · Shift+Enter or Ctrl-J for a new line · Esc cancels a turn · /help"));
             }
+            AcpEvent::Usage { size, used } => {
+                self.usage = Some((used, size));
+            }
             AcpEvent::UserMessage { text } => {
                 // Only replayed history carries user messages.
+                self.ensure_replay_banner();
                 self.flush_streams();
                 self.commit_wrapped("› ", CYAN, &text);
             }
             AcpEvent::AgentMessage { text } => {
+                self.ensure_replay_banner();
                 if !self.thought.is_empty() {
                     self.flush_thought();
                 }
@@ -569,6 +610,7 @@ impl View {
                 self.flush_reply(false);
             }
             AcpEvent::Thought { text } => {
+                self.ensure_replay_banner();
                 if !self.reply.is_empty() {
                     self.flush_reply(true);
                 }
@@ -578,6 +620,7 @@ impl View {
                 self.thought.push_str(&text);
             }
             AcpEvent::ToolCall(call) => {
+                self.ensure_replay_banner();
                 self.flush_streams();
                 if matches!(call.status, ToolStatus::Completed | ToolStatus::Failed) {
                     self.commit_tool(&call);
@@ -612,7 +655,7 @@ impl View {
                 self.commit(String::new());
                 match origin {
                     PromptOrigin::Person => self.commit_wrapped("› ", BOLD, &text),
-                    PromptOrigin::Senate => {
+                    PromptOrigin::Host => {
                         self.commit(self.style(MAGENTA, "⟵ Senate"));
                         let lines: Vec<&str> =
                             text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -750,6 +793,13 @@ impl View {
                 parts.push(format!("{} {name}", option.name.to_lowercase()));
             }
         }
+        if let Some((used, size)) = self.usage {
+            if size > 0 {
+                parts.push(format!("ctx {used}/{size}"));
+            } else {
+                parts.push(format!("ctx {used}"));
+            }
+        }
         parts.push(self.policy.clone());
         if let Some(senator) = &self.senator {
             parts.push(format!("[{senator}]"));
@@ -800,8 +850,12 @@ impl View {
         }
         if let Some(asking) = self.asking.front() {
             lines.push(String::new());
-            let title = format!("Permission · {}", sanitize(&asking.request.summary()));
-            lines.push(clip(&self.style(BOLD, &title), width));
+            let title = format!("Permission · {}", asking.title());
+            lines.extend(
+                wrap_plain(&title, width)
+                    .iter()
+                    .map(|line| self.style(BOLD, line)),
+            );
             if let Some(input) = &asking.request.tool_call.raw_input {
                 let text = sanitize(&input.to_string());
                 lines.push(clip(&self.style(DIM, &format!("  {text}")), width));
@@ -941,6 +995,11 @@ impl View {
     }
 
     fn submit(&mut self) -> Action {
+        if self.composer.overflow {
+            self.composer = Composer::default();
+            self.commit("Input too long. Prompt discarded.".into());
+            return Action::None;
+        }
         let text = self.composer.string();
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1069,10 +1128,34 @@ impl View {
     }
 
     fn remember(&mut self, text: &str) {
-        if self.history.last().map(String::as_str) != Some(text) {
+        if text.len() <= MAX_INPUT && self.history.last().map(String::as_str) != Some(text) {
+            if self.history.len() == HISTORY_LIMIT {
+                self.history.remove(0);
+            }
             self.history.push(text.to_owned());
         }
         self.history_at = None;
+    }
+
+    fn plain_answer(&mut self, seen: Option<u64>, index: usize) -> Action {
+        if self.asking.front().map(|a| a.id) == seen {
+            self.answer(index)
+        } else {
+            Action::None
+        }
+    }
+
+    fn render_plain_permission(&mut self, previous: Option<u64>) {
+        if let Some(asking) = self.asking.front()
+            && previous != Some(asking.id)
+        {
+            let mut prompt = format!("Permission · {}\n", asking.title());
+            for (index, option) in asking.request.options.iter().enumerate() {
+                prompt.push_str(&format!("  {}. {}\n", index + 1, sanitize(&option.name)));
+            }
+            prompt.push_str("Answer with a number.");
+            self.commit(prompt);
+        }
     }
 
     fn answer(&mut self, index: usize) -> Action {
@@ -1217,6 +1300,7 @@ impl View {
             Key::CtrlT => {
                 self.show_thoughts = !self.show_thoughts;
             }
+            Key::TooLong => self.composer.overflow = true,
             Key::Unknown => {}
         }
         Action::None
@@ -1282,6 +1366,7 @@ pub enum Key {
     CtrlT,
     CtrlU,
     CtrlW,
+    TooLong,
     Unknown,
 }
 
@@ -1303,6 +1388,12 @@ impl KeyParser {
             if let Some(paste) = &mut self.paste {
                 match find(&self.pending, PASTE_END) {
                     Some(at) => {
+                        if paste.len().saturating_add(at) > MAX_INPUT {
+                            self.pending.drain(..at + PASTE_END.len());
+                            self.paste = None;
+                            keys.push(Key::TooLong);
+                            continue;
+                        }
                         paste.extend_from_slice(&self.pending[..at]);
                         self.pending.drain(..at + PASTE_END.len());
                         let text = String::from_utf8_lossy(paste)
@@ -1316,7 +1407,8 @@ impl KeyParser {
                         // Keep a possible partial end marker for the next read.
                         let keep = self.pending.len().min(PASTE_END.len() - 1);
                         let take = self.pending.len() - keep;
-                        paste.extend(self.pending.drain(..take));
+                        let remaining = (MAX_INPUT + 1).saturating_sub(paste.len());
+                        paste.extend(self.pending.drain(..take).take(remaining));
                         return keys;
                     }
                 }
@@ -1334,7 +1426,13 @@ impl KeyParser {
                     self.pending.drain(..used);
                     keys.push(key);
                 }
-                None => return keys,
+                None => {
+                    if self.pending.len() > MAX_INPUT {
+                        self.pending.clear();
+                        keys.push(Key::TooLong);
+                    }
+                    return keys;
+                }
             }
         }
     }
@@ -1411,6 +1509,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[derive(Default)]
 struct Drawn {
     cursor_row: usize,
+    displayed: Option<u64>,
 }
 
 /// Draw one frame: committed lines into the scrollback, then the live region.
@@ -1422,6 +1521,20 @@ fn frame(view: &mut View, drawn: &mut Drawn, rows: usize) -> String {
         out.push_str(&format!("\x1b[{}A", drawn.cursor_row));
     }
     out.push_str("\r\x1b[J");
+    let front = view.asking.front().map(|a| a.id);
+    if front != drawn.displayed {
+        drawn.displayed = front;
+        if let Some(asking) = view.asking.front()
+            && super::broker::is_host_approval_id(asking.id)
+        {
+            let title = format!("Permission · {}", asking.title());
+            // A short terminal drops the top of the live region. Preserve the
+            // entire host action in scrollback once when it reaches the front.
+            if wrap_plain(&title, view.width).len() + asking.request.options.len() + 8 >= rows {
+                view.commit_wrapped("", BOLD, &title);
+            }
+        }
+    }
     for line in view.take_committed() {
         out.push_str(&line);
         out.push_str("\r\n");
@@ -1480,12 +1593,48 @@ fn terminal_size() -> (usize, usize) {
         .unwrap_or((80, 24))
 }
 
+type Frame = (String, tokio::sync::oneshot::Sender<std::io::Result<()>>);
+
+/// A pipe can stay full indefinitely. Never hold a Tokio worker or runtime
+/// shutdown hostage to it. Acknowledge a frame only after flushing.
+pub(super) struct Output(std::sync::mpsc::SyncSender<Frame>);
+impl Output {
+    fn start(mut writer: impl std::io::Write + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(1);
+        std::thread::spawn(move || {
+            for (text, ack) in rx {
+                let result = writer
+                    .write_all(text.as_bytes())
+                    .and_then(|_| writer.flush());
+                if ack.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self(tx)
+    }
+    pub(super) fn stdout() -> Self {
+        Self::start(std::io::stdout())
+    }
+    pub(super) async fn write(&self, text: String) -> anyhow::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let (ack, done) = tokio::sync::oneshot::channel();
+        self.0
+            .try_send((text, ack))
+            .map_err(|_| anyhow::anyhow!("terminal unavailable"))?;
+        done.await??;
+        Ok(())
+    }
+}
+
 /// Run the TUI on the process's terminal until the person quits or the
 /// agent ends. Prompts and answers go out on `commands`.
 #[cfg(unix)]
 pub async fn run(
-    mut inputs: mpsc::UnboundedReceiver<Input>,
-    commands: mpsc::UnboundedSender<AcpCommand>,
+    mut inputs: mpsc::Receiver<Input>,
+    commands: mpsc::Sender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {
     let _raw = raw::Raw::enter()?;
@@ -1493,16 +1642,16 @@ pub async fn run(
     let color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let mut view = View::new(width, color, policy);
     let mut drawn = Drawn::default();
-    let mut stdout = std::io::stdout();
+    let stdout = Output::stdout();
     // Bracketed paste on; a kitty-protocol terminal reports Shift+Enter.
-    stdout.write_all(b"\x1b[?2004h\x1b[>1u")?;
-    let (keys_send, mut bytes) = mpsc::unbounded_channel::<Vec<u8>>();
+    stdout.write("\x1b[?2004h\x1b[>1u".into()).await?;
+    let (keys_send, mut bytes) = mpsc::channel::<Vec<u8>>(16);
     std::thread::spawn(move || {
         use std::io::Read as _;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
-            if keys_send.send(buf[..n].to_vec()).is_err() {
+            if keys_send.blocking_send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
@@ -1522,7 +1671,7 @@ pub async fn run(
                         match view.on_key(key) {
                             Action::None => {}
                             Action::Send(command) => {
-                                let _ = commands.send(command);
+                                let _ = commands.send(command).await;
                             }
                             Action::Quit => quit = true,
                         }
@@ -1537,8 +1686,7 @@ pub async fn run(
             }
         }
         let frame = frame(&mut view, &mut drawn, rows);
-        stdout.write_all(frame.as_bytes())?;
-        stdout.flush()?;
+        stdout.write(frame).await?;
         if quit || view.is_closed() {
             break Ok(());
         }
@@ -1554,66 +1702,97 @@ pub async fn run(
     } else {
         String::new()
     };
-    let _ = stdout.write_all(format!("{down}\r\n\x1b[<u\x1b[?2004l").as_bytes());
-    let _ = stdout.flush();
-    let _ = commands.send(AcpCommand::Shutdown);
+    let _ = stdout.write(format!("{down}\r\n\x1b[<u\x1b[?2004l")).await;
+    let _ = commands.send(AcpCommand::Shutdown).await;
     result
+}
+
+/// Discard an oversized line through its delimiter. Its suffix must never
+/// become a separate prompt or permission answer.
+fn plain_line(
+    reader: &mut impl std::io::BufRead,
+    displayed: &tokio::sync::watch::Receiver<(u64, Option<u64>)>,
+) -> std::io::Result<Option<(String, Option<u64>)>> {
+    use std::io::{BufRead, Read};
+    loop {
+        // Bind before blocking. Stdin often starts waiting before the first
+        // prompt appears. In that case allow just that first display, up to
+        // the first byte, never a replacement during the same read.
+        let (epoch, mut seen) = *displayed.borrow();
+        if seen.is_none() {
+            reader.fill_buf()?;
+            let (now, front) = *displayed.borrow();
+            if now == epoch.wrapping_add(1) {
+                seen = front;
+            }
+        }
+        let mut bytes = Vec::new();
+        let n = reader
+            .by_ref()
+            .take((MAX_INPUT + 1) as u64)
+            .read_until(b'\n', &mut bytes)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if n > MAX_INPUT && bytes.last() != Some(&b'\n') {
+            reader.skip_until(b'\n')?;
+            continue;
+        }
+        if let Ok(line) = String::from_utf8(bytes) {
+            return Ok(Some((line, seen)));
+        }
+    }
 }
 
 /// Without a terminal: replies as plain text on stdout, each stdin line a
 /// prompt, and a permission request answered with its option's number.
 pub async fn run_plain(
-    mut inputs: mpsc::UnboundedReceiver<Input>,
-    commands: mpsc::UnboundedSender<AcpCommand>,
+    mut inputs: mpsc::Receiver<Input>,
+    commands: mpsc::Sender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {
     let mut view = View::new(100, false, policy);
-    let (lines_send, mut lines) = mpsc::unbounded_channel::<String>();
+    let (lines_send, mut lines) = mpsc::channel(16);
+    let (displayed, at_input) = tokio::sync::watch::channel((0u64, None));
     std::thread::spawn(move || {
-        use std::io::BufRead as _;
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if lines_send.send(line).is_err() {
+        let mut stdin = std::io::stdin().lock();
+        while let Ok(Some(line)) = plain_line(&mut stdin, &at_input) {
+            if lines_send.blocking_send(line).is_err() {
                 break;
             }
         }
     });
-    let mut stdout = std::io::stdout();
+    let stdout = Output::stdout();
     let mut stdin_open = true;
     loop {
         tokio::select! {
             input = inputs.recv() => match input {
                 Some(input) => {
-                    let asked = matches!(&input, Input::Event(AcpEvent::PermissionRequested { .. }));
                     view.on_input(input);
-                    if asked && let Some(asking) = view.asking.front() {
-                        let mut prompt = format!("Permission · {}\n", asking.request.summary());
-                        for (index, option) in asking.request.options.iter().enumerate() {
-                            prompt.push_str(&format!("  {}. {}\n", index + 1, option.name));
-                        }
-                        prompt.push_str("Answer with a number.\n");
-                        view.commit(prompt.trim_end().to_owned());
-                    }
+                    view.render_plain_permission(displayed.borrow().1);
                 }
                 None => return Ok(()),
             },
             line = lines.recv(), if stdin_open => match line {
-                Some(line) => {
+                Some((line,seen)) => {
                     let line = line.trim().to_owned();
-                    if !view.asking.is_empty()
+                    if (seen.is_some() || !view.asking.is_empty())
                         && let Ok(number @ 1..=9) = line.parse::<usize>()
                     {
-                        if let Action::Send(command) = view.answer(number - 1) {
-                            let _ = commands.send(command);
+                        if let Action::Send(command) = view.plain_answer(seen,number - 1) {
+                            let _ = commands.send(command).await;
+                        } else if seen != view.asking.front().map(|a| a.id) {
+                            view.render_plain_permission(None);
                         }
                     } else if line == "/quit" {
-                        let _ = commands.send(AcpCommand::Shutdown);
+                        let _ = commands.send(AcpCommand::Shutdown).await;
                         return Ok(());
                     } else if !line.is_empty() {
                         view.composer.set(&line);
                         match view.submit() {
-                            Action::Send(command) => { let _ = commands.send(command); }
+                            Action::Send(command) => { let _ = commands.send(command).await; }
                             Action::Quit => {
-                                let _ = commands.send(AcpCommand::Shutdown);
+                                let _ = commands.send(AcpCommand::Shutdown).await;
                                 return Ok(());
                             }
                             Action::None => {}
@@ -1624,10 +1803,21 @@ pub async fn run_plain(
                 None => stdin_open = false,
             },
         }
-        for line in view.take_committed() {
-            writeln!(stdout, "{line}")?;
-        }
-        stdout.flush()?;
+        let frame = view
+            .take_committed()
+            .into_iter()
+            .map(|line| line + "\n")
+            .collect();
+        stdout.write(frame).await?;
+        let front = view.asking.front().map(|a| a.id);
+        displayed.send_if_modified(|(epoch, id)| {
+            if *id == front {
+                return false;
+            }
+            *epoch = epoch.wrapping_add(1);
+            *id = front;
+            true
+        });
         if view.is_closed() {
             return Ok(());
         }
@@ -1637,7 +1827,62 @@ pub async fn run_plain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use senate_acp::{PermissionOption, SessionInfo};
+    use agentamer::acp::{LoadFailure, Mode, PermissionOption, SessionInfo};
+
+    #[test]
+    fn oversized_input_cannot_submit_a_prefix_or_an_answer() {
+        let mut bytes = vec![b'x'; MAX_INPUT + 1];
+        bytes.extend_from_slice(b"1\nnext\n");
+        let mut lines = bytes.as_slice();
+        let (_, displayed) = tokio::sync::watch::channel((0, None));
+        assert_eq!(
+            plain_line(&mut lines, &displayed)
+                .unwrap()
+                .unwrap()
+                .0
+                .trim(),
+            "next"
+        );
+        let mut parser = KeyParser::default();
+        parser.feed(PASTE_START);
+        parser.feed(&bytes);
+        assert_eq!(parser.feed(PASTE_END), vec![Key::TooLong]);
+        let mut view = view();
+        view.on_key(Key::Char('x'));
+        view.on_key(Key::TooLong);
+        assert_eq!(view.on_key(Key::Enter), Action::None);
+        for i in 0..=HISTORY_LIMIT {
+            view.remember(&i.to_string());
+        }
+        assert_eq!(view.history.len(), HISTORY_LIMIT);
+        assert_eq!(view.history[0], "1");
+    }
+
+    #[tokio::test]
+    async fn blocked_writer_does_not_hold_frontend_shutdown() {
+        struct Block(tokio::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Block {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.blocking_send(()).unwrap();
+                self.1.recv().unwrap();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (started, mut ready) = mpsc::channel(1);
+        let (release, held) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            Output::start(Block(started, held))
+                .write("frame".into())
+                .await
+        });
+        ready.recv().await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+    }
 
     fn view() -> View {
         let mut view = View::new(60, false, "ask".into());
@@ -1717,7 +1962,7 @@ mod tests {
         let mut view = view();
         view.modes = Some(Modes {
             current_mode_id: "code".into(),
-            available_modes: vec![senate_acp::Mode {
+            available_modes: vec![Mode {
                 id: "plan".into(),
                 name: "Plan".into(),
                 description: None,
@@ -1749,9 +1994,22 @@ mod tests {
     }
 
     #[test]
-    fn a_permission_prompt_takes_numbers_and_escape_declines() {
-        let mut view = view();
-        let request = PermissionRequest {
+    fn ready_banner_omits_opaque_session_id() {
+        for styled in [false, true] {
+            let mut view = View::new(200, styled, "ask".into());
+            view.on_event(AcpEvent::Ready(SessionInfo {
+                session_id: "/private/token-secret".into(),
+                agent_name: Some("fake".into()),
+                ..Default::default()
+            }));
+            let banner = view.take_committed().join("\n");
+            assert!(banner.contains("fake") && banner.contains("ask"));
+            assert!(!banner.contains("private") && !banner.contains("secret"));
+        }
+    }
+
+    fn permission() -> PermissionRequest {
+        PermissionRequest {
             tool_call: ToolCall::parse(
                 &serde_json::json!({"toolCallId":"c","title":"rm -rf build","kind":"execute"}),
             )
@@ -1768,7 +2026,59 @@ mod tests {
                     kind: PermissionOptionKind::RejectOnce,
                 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn plain_digit_cannot_follow_a_replaced_prompt_mid_line() {
+        struct Finish<F>(F);
+        impl<F: FnMut()> std::io::Read for Finish<F> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                (self.0)();
+                buf[0] = b'\n';
+                Ok(1)
+            }
+        }
+        use std::io::Read;
+        let mut view = view();
+        for id in [4, 5] {
+            view.on_event(AcpEvent::PermissionRequested {
+                id,
+                request: permission(),
+            });
+        }
+        let (display, at_input) = tokio::sync::watch::channel((1, Some(4)));
+        let finish = Finish(|| {
+            view.on_event(AcpEvent::PermissionResolved {
+                id: 4,
+                request: permission(),
+                outcome: PermissionOutcome::Cancelled,
+                resolver: Resolver::Remote { actor: None },
+            });
+            view.render_plain_permission(Some(4));
+            view.take_committed();
+            display.send_replace((2, Some(5)));
+        });
+        let mut input = std::io::BufReader::new(b"1".as_slice().chain(finish));
+        let (line, seen) = plain_line(&mut input, &at_input).unwrap().unwrap();
+        assert_eq!((line.trim(), seen), ("1", Some(4)));
+        assert_eq!(view.plain_answer(seen, 0), Action::None);
+        assert_eq!(view.asking.front().unwrap().id, 5);
+    }
+
+    #[test]
+    fn a_permission_prompt_takes_numbers_and_escape_declines() {
+        let mut view = view();
+        let request = permission();
+        let mut short = View::new(32, false, "ask".into());
+        let mut long = request.clone();
+        long.tool_call.title = format!("Run {} last-argument", "a".repeat(512));
+        short.on_event(AcpEvent::PermissionRequested {
+            id: super::super::broker::HOST_APPROVAL_ID_BASE,
+            request: long,
+        });
+        let output = frame(&mut short, &mut Drawn::default(), 6).replace("\r\n", "");
+        assert!(output.contains("Run aaa") && output.contains("last-argument"));
         view.on_event(AcpEvent::PermissionRequested {
             id: 4,
             request: request.clone(),
@@ -1783,6 +2093,10 @@ mod tests {
             Action::Send(AcpCommand::ResolvePermission { id: 4, outcome: PermissionOutcome::Selected { option_id }, resolver: Resolver::Local, .. }) if option_id == "y"));
         assert!(matches!(view.on_key(Key::Esc),
             Action::Send(AcpCommand::ResolvePermission { outcome: PermissionOutcome::Selected { option_id }, .. }) if option_id == "n"));
+        view.on_event(AcpEvent::PermissionRequested {
+            id: 5,
+            request: request.clone(),
+        });
         // Answered elsewhere: the prompt goes and the scrollback says who.
         view.on_event(AcpEvent::PermissionResolved {
             id: 4,
@@ -1794,8 +2108,18 @@ mod tests {
                 actor: Some("alice".into()),
             },
         });
-        assert!(view.asking.is_empty());
+        view.render_plain_permission(Some(4));
+        assert_eq!(view.plain_answer(Some(4), 0), Action::None);
+        assert!(matches!(
+            view.plain_answer(Some(5), 0),
+            Action::Send(AcpCommand::ResolvePermission { id: 5, .. })
+        ));
         let committed = view.take_committed();
+        assert!(
+            committed
+                .iter()
+                .any(|line| line.contains("Answer with a number"))
+        );
         assert!(
             committed
                 .iter()
@@ -1809,7 +2133,7 @@ mod tests {
         let mut view = view();
         view.on_event(AcpEvent::TurnStarted {
             turn: 1,
-            origin: PromptOrigin::Senate,
+            origin: PromptOrigin::Host,
             text: "[senate] hi\n│ please review".into(),
         });
         view.on_event(AcpEvent::Thought {
@@ -1875,6 +2199,33 @@ mod tests {
         assert_eq!(
             diff_lines("a\nb\nc\n", "a\nx\nc\n"),
             vec!["  a", "- b", "+ x", "  c"]
+        );
+    }
+
+    #[test]
+    fn fallback_never_shows_resumed_banner_and_usage_updates_status_line() {
+        let mut fallback_view = View::new(100, false, "ask".into());
+        fallback_view.on_event(AcpEvent::Replaying);
+        fallback_view.on_event(AcpEvent::Ready(SessionInfo {
+            session_id: "fresh-2".into(),
+            loaded: false,
+            fallback: Some(LoadFailure::Missing),
+            agent_name: Some("fake".into()),
+            ..Default::default()
+        }));
+        let lines = fallback_view.take_committed().join("\n");
+        assert!(!lines.contains("── resumed ──"), "{lines}");
+        assert!(!lines.contains("── earlier in this session ──"), "{lines}");
+        assert!(lines.contains("started a new ACP conversation"), "{lines}");
+
+        fallback_view.on_event(AcpEvent::Usage {
+            size: 200_000,
+            used: 42_500,
+        });
+        let (live, _) = fallback_view.live(24);
+        assert!(
+            live.iter().any(|l| l.contains("ctx 42500/200000")),
+            "{live:?}"
         );
     }
 }

@@ -117,7 +117,16 @@ Restores keep the original conversation and omit the startup turn. On agy 1.5.30
 senate session acp -- agy acp
 ```
 
-Type one-time confirmation or `/deny` to grant or block permission requests interactively.
+Choose a numbered option to answer an approval. Use `/cancel` to interrupt
+the turn. The default `ask` mode also prompts before host file writes or
+terminal creation. For a hosted session that must restore the same conversation,
+use `senate spawn acp --require-resume -- agy acp`. See
+[ACP permissions and restoration](acp-migration.md).
+
+Use [`senate context`](context.md) to inspect your own local session.
+A verified chair can also inspect a member of the same committee. A live
+ACP window reading describes the current conversation. Replaying a load
+cannot refresh it. Managed ACP seats have no persistent context report.
 
 **A2A v1.0 (`senate senator a2a`):** Seat an HTTP/SSE A2A v1.0 agent as a Senate senator using Agent Card discovery and JSON-RPC/SSE streaming (see [`crates/senate-a2a`](../crates/senate-a2a) and `senate help senator a2a`).
 
@@ -182,6 +191,7 @@ with `senate mcp --a2a-secretary orca` and calls `spawn`
 `cleanup_worktree: true` to also remove a clean, merged managed worktree.
 
 An ACP seat uses one session on its committee and processes one turn at a time.
-A restart starts a fresh ACP conversation. A2A seats retain the existing
+A restart starts a fresh ACP conversation. Managed ACP disables the client's
+file and terminal services. A2A seats retain the existing
 driver's thread-to-task mapping. See [setup](setup.md#managed-senators) for
 credential sources, launch options and health reporting.

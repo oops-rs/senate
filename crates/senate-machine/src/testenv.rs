@@ -79,6 +79,14 @@ pub fn fixture_owner() -> u32 {
     named_owner().unwrap_or_else(std::process::id)
 }
 
+/// Encode the real identity of the test process for a synthetic native
+/// process claim. The fixture supplies its own isolated state database.
+pub fn fixture_process_json() -> anyhow::Result<String> {
+    let identity = crate::kernel_process::inspect(std::process::id())?.identity;
+    let process = crate::kernel_process::BoundProcess::capture(identity)?;
+    Ok(serde_json::to_string(&process)?)
+}
+
 /// In a terminal host: the test process it must not outlive. Never in a
 /// release build, whatever the environment says.
 pub fn owner() -> Option<u32> {

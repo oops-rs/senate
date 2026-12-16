@@ -602,11 +602,14 @@ async fn search_ready(h: &Harness, op: &Request) -> ipc::SessionSearchReply {
 async fn history_retains_readable_conversations_searches_incrementally_and_forgets_records() {
     use ipc::{SessionHistoryReply, SessionSearchReply};
 
+    let Some(profile) = common::transcript_profile() else {
+        return;
+    };
     let mut h = Harness::new().await;
     h.start().await;
-    let claude = h.dir.path().join("claude-history.jsonl");
-    let codex = h.dir.path().join("codex-history.jsonl");
-    let gone = h.dir.path().join("gone-history.jsonl");
+    let claude = profile.join("projects/past-claude.jsonl");
+    let codex = profile.join("sessions/codex-history.jsonl");
+    let gone = profile.join("projects/missing-hosted.jsonl");
     std::fs::write(&claude, concat!(
         r#"{"type":"user","message":{"content":"Index title 東京開発"}}"#, "\n",
         r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool","name":"Bash","input":{"command":"cat /tmp/manual.txt"}}]}}"#, "\n",
@@ -615,11 +618,14 @@ async fn history_retains_readable_conversations_searches_incrementally_and_forge
         r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Index title from codex"}]}}"#, "\n",
     )).unwrap();
     std::fs::write(&gone, "").unwrap();
-    let stopped_codex = h.dir.path().join("stopped-codex.jsonl");
+    let stopped_codex = profile.join("sessions/stopped-codex.jsonl");
     std::fs::write(&stopped_codex, concat!(
         r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"A stopped hosted Codex prompt"}]}}"#, "\n",
     )).unwrap();
-    let agy_path = h.dir.path().join(format!("{}.db", agy::ID));
+    let agy_path = profile.join(format!(
+        ".gemini/antigravity-cli/conversations/{}.db",
+        agy::ID
+    ));
     let db = agy::create(&agy_path);
     agy::user(&db, 0, 4, "Index title in agy");
     agy::tool(
@@ -706,6 +712,7 @@ async fn history_retains_readable_conversations_searches_incrementally_and_forge
         .unwrap();
     }
     drop(conn);
+    h.mark_native_owner("live-codex");
     std::fs::remove_file(&gone).unwrap();
     let first: SessionHistoryReply = request(
         &h,
@@ -927,6 +934,48 @@ async fn history_retains_readable_conversations_searches_incrementally_and_forge
 }
 
 #[tokio::test]
+async fn context_socket_compaction_and_disabled_control_preserve_the_session() {
+    let Some(profile) = common::transcript_profile() else {
+        return;
+    };
+    for enabled in [false, true] {
+        let mut h = Harness::new().await;
+        h.config.context.enabled = enabled;
+        h.start().await;
+        let path = profile.join("sessions/registered.jsonl");
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":SESSION}});
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+        register(&h, SESSION, Runtime::Codex, &path, HookEvent::SessionStart).await;
+        let read = Request::SessionContext {
+            session: Default::default(),
+            target: Some(SESSION.into()),
+            history: true,
+            windows: vec![10],
+        };
+        let unverified: ipc::SessionContextReport = request(&h, &read).await;
+        assert!(!unverified.quality.native_transcript_present);
+        h.mark_native_owner(SESSION);
+        let before = h.store().session(SESSION).unwrap().unwrap();
+        let initial: ipc::SessionContextReport = request(&h, &read).await;
+        assert_eq!(initial.quality.native_transcript_present, enabled);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{}",serde_json::json!({"type":"compacted","payload":{"window_id":"a","message":"hidden summary"}})).unwrap();
+        let result: ipc::SessionContextReport = request(&h, &read).await;
+        assert_eq!(result.compaction.semantic_compactions, u64::from(enabled));
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("hidden summary")
+        );
+        assert_eq!(before, h.store().session(SESSION).unwrap().unwrap());
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn history_ipc_refuses_a_caller_in_the_daemons_process_tree() {
     let mut h = Harness::new().await;
     h.start().await;
@@ -953,6 +1002,12 @@ async fn agent_history_requests_are_refused() {
     assert!(std::env::var_os(senate_bridge::testenv::CONFINE_ENV).is_some());
     let paths = senate_bridge::Paths::from_env().unwrap();
     for op in [
+        Request::SessionContext {
+            session: Default::default(),
+            target: Some("hidden".into()),
+            history: true,
+            windows: vec![10],
+        },
         Request::SessionHistory {
             committee: None,
             before: None,
