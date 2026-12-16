@@ -494,7 +494,7 @@ Additional edge cases covered by regression tests:
 - `Duty::Triage` toggled off dynamically on Built-in or external triager disconnecting (`Me.triaged` flips to `false` via `SSE_OFFICE`).
 - Lease expiry and `attempt` fencing when Worker 1 stalls and Worker 2 completes the task before Worker 1 submits late, plus exhaustive state-machine interleaving exploration (`state_machine_exploration.rs`, `deployment_matrix.rs`).
 - Concurrent human `/correct` or `/forget` landing between `MemoryDigest` / `BriefTop` claim and submit (rejected by `input_revision` check and guarded at fold level in `MemoryFold`).
-- Multi-batch `> DIGEST_WINDOW` (`450+` events) backlog digested oldest-first without skipping early events.
+- Multi-batch `> DIGEST_WINDOW` (`245` events in batches of 200 and 45) backlog digested oldest-first without skipping early events.
 
 ---
 
@@ -513,13 +513,23 @@ Each decoupling phase landed as an isolated, independently verified commit on `f
 | **G** | `15ff1252` | Add `MemoryFold` human-edit replay guards, `is_digest_activity`, oldest-first `DIGEST_WINDOW` forward batching, `ServerHub::scan_due_memory_tasks`, and `BriefTop` `through`/`stale` metadata | `+1,257 / -104` (7 files) | Zero new external dependencies | Committee memory digesting & `BriefTop` refreshes fully operable without Built-in |
 | **H** | `a16fee73` | Retain out-of-order `SeatGrantFold` revocation tombstones; scope `IntelligentTaskGrant` delegation to Speaker/Chair authority; verify exhaustive state-machine permutations (`state_machine_exploration.rs`) and 8-group deployment & scale matrix (`deployment_matrix.rs`) | `+1,827 / -33` (4 files) | Live release `senated --no-default-features` Physical Footprint `8,544 KB` (RSS `19,456 KB`, cold `/healthz` `22.66 ms`) | Closed out-of-order revocation & personal-secretary grant escalation boundaries |
 
-### Measured Runtime & Scale Metrics (`senated --no-default-features`, SQLite WAL, 0 Model Calls)
+### Historical scale measurements before integration
 
-| Scale / Scenario | Cold Startup (`ms`) | Deterministic HTTP Append + Triage (`P50` / `P95` / `P99` `µs`) | Memory Task Scan (`ms`) | Restart + Catch-up (`ms`) | SQLite Size (`bytes`) | Due Tasks Discovered | Duplicate Tasks /Hibernated Wakes |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1 committee** (8 secretaries + 38 hibernated seats) | `1.87` | `385` / `418` / `636` | `1.37` | `3.45` | `4,096` | `2` | `0` / `0` |
-| **10 committees** (8 secretaries + 38 hibernated seats) | `1.85` | `381` / `421` / `589` | `5.74` | `5.24` | `4,096` | `20` | `0` / `0` |
-| **50 committees + 2,500-event log + 8-worker claim contention** | `2.01` | `387` / `426` / `899` | `79.52` | `44.58` | `1,105,920` | `100` | `0` / `0` (1 winner, 7 `409 Conflict`) |
+These figures and the release binary sizes above predate integration with Agentamer. The SQLite sizes exclude WAL and SHM. The old benchmark printed constants for model calls, token use, duplicates and wakes. They provide no evidence about those counts.
+
+| Scale / Scenario | Cold Startup (`ms`) | Deterministic HTTP Append + Triage (`P50` / `P95` / `P99` `µs`) | Memory Task Scan (`ms`) | Restart + Catch-up (`ms`) | SQLite Size (`bytes`) | Due Tasks Discovered |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1 committee** (8 secretaries + 38 hibernated seats) | `1.87` | `385` / `418` / `636` | `1.37` | `3.45` | `4,096` | `2` |
+| **10 committees** (8 secretaries + 38 hibernated seats) | `1.85` | `381` / `421` / `589` | `5.74` | `5.24` | `4,096` | `20` |
+| **50 committees + 2,500-event log + 8-worker claim contention** | `2.01` | `387` / `426` / `899` | `79.52` | `44.58` | `1,105,920` | `100` |
+
+The standard deployment suite runs a separate barrier test with eight workers. It verifies one successful claim, seven conflicts and exact task records after restart. Run the larger SQLite measurement explicitly with:
+
+```sh
+cargo test --locked -p senated --no-default-features --test deployment_matrix -- --ignored --nocapture
+```
+
+The measurement uses 100 HTTP samples per size. The memory scan calls the hub directly. It does not measure the latency of an external Secretary polling the work endpoint.
 
 ---
 
