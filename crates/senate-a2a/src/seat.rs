@@ -670,7 +670,7 @@ impl Inner {
                 },
             };
             let Some(job) = job else { return };
-            self.turn(&key, job.event, &cancel).await;
+            self.turn(&key, job.event, &cancel, chrono::Utc::now).await;
             if cancel.is_cancelled() {
                 return;
             }
@@ -678,7 +678,13 @@ impl Inner {
     }
 
     /// Send one message to the agent and say in the thread what came of it.
-    async fn turn(&self, key: &ThreadKey, event: Event, cancel: &CancellationToken) {
+    async fn turn(
+        &self,
+        key: &ThreadKey,
+        event: Event,
+        cancel: &CancellationToken,
+        action_now: impl Fn() -> chrono::DateTime<chrono::Utc>,
+    ) {
         let Ok(_permit) = self.turns.acquire().await else {
             return;
         };
@@ -688,7 +694,7 @@ impl Inner {
         if thread.closed || cancel.is_cancelled() {
             return;
         }
-        if !self.recheck_delivery(&event).await {
+        if !self.recheck_delivery(&event, None).await {
             if event.thread.is_none() {
                 lock(&self.threads.0).remove(key);
             }
@@ -716,11 +722,12 @@ impl Inner {
             .to_owned(),
         );
         let action = self.action_of(&event);
+        let mut processing = None;
         if let Some(dispatch) = &action {
             if let Some(at) = dispatch
                 .spec
                 .expires_at
-                .filter(|_| dispatch.spec.expired(chrono::Utc::now()))
+                .filter(|_| dispatch.spec.expired(action_now()))
             {
                 self.answer(
                     key,
@@ -761,7 +768,7 @@ impl Inner {
                 return;
             }
         } else {
-            self.status(key, started).await;
+            processing = self.status(key, started).await;
         }
 
         let mut message = self.message(&thread, &event);
@@ -776,7 +783,7 @@ impl Inner {
         let mut disconnected = false;
         // Posting Processing can block past revocation or expiry. Keep the
         // initial check to avoid announcing already unauthorized work.
-        if !self.recheck_delivery(&event).await {
+        if !self.recheck_delivery(&event, processing.as_ref()).await {
             if event.thread.is_none() {
                 lock(&self.threads.0).remove(key);
             }
@@ -785,6 +792,23 @@ impl Inner {
                 done.phase = Some("delivery authorization could not be confirmed".to_owned());
                 self.status(key, done).await;
             }
+            return;
+        }
+        // The durable Started receipt can take several attempts. Its
+        // timestamp does not extend the approved execution window.
+        if action
+            .as_ref()
+            .is_some_and(|d| d.spec.expired(action_now()))
+        {
+            self.answer(
+                key,
+                &thread.asker,
+                "The action expired before delivery and was not run.".to_owned(),
+            )
+            .await;
+            let mut done = StatusPayload::new(StatusState::Active);
+            done.phase = Some("action expired".to_owned());
+            self.status(key, done).await;
             return;
         }
         let outcome = tokio::select! {
@@ -1174,7 +1198,7 @@ impl Inner {
         self.post(answer).await;
     }
 
-    async fn status(&self, key: &ThreadKey, status: StatusPayload) {
+    async fn status(&self, key: &ThreadKey, status: StatusPayload) -> Option<senate_core::EventId> {
         let event = NewEvent::new(
             key.committee.clone(),
             Kind::Status,
@@ -1183,10 +1207,15 @@ impl Inner {
         )
         .in_thread(key.root)
         .with_meta(StatusPayload::META_KEY, json!(status));
-        if let Err(error) = self.api.append(&event).await {
-            // A thread not addressed to this senator takes no status from
-            // it; that costs only the card.
-            tracing::debug!(committee = %key.committee, root = %key.root, "status not posted: {error:#}");
+        match self.api.append(&event).await {
+            Ok(stored) if stored.id == event.id => Some(stored.id),
+            Ok(_) => None,
+            Err(error) => {
+                // A thread not addressed to this senator takes no status from
+                // it; that costs only the card.
+                tracing::debug!(committee = %key.committee, root = %key.root, "status not posted: {error:#}");
+                None
+            }
         }
     }
 
@@ -1199,7 +1228,11 @@ impl Inner {
 
     /// Re-verify root and follow-up grant authority right before sending `event` to the
     /// agent, catching revocations and expiries that occurred while queued.
-    async fn recheck_delivery(&self, event: &Event) -> bool {
+    async fn recheck_delivery(
+        &self,
+        event: &Event,
+        processing: Option<&senate_core::EventId>,
+    ) -> bool {
         let auth = if event.thread.is_some() {
             let Some(grant) = senate_core::ExecutionAuthPayload::grant_of(event) else {
                 return true;
@@ -1221,7 +1254,7 @@ impl Inner {
                 plan_root: dispatch.parent_root,
                 dispatch: event.seq,
             };
-            let ctx = match self.api.batch_context(&event.committee, &query).await {
+            let mut ctx = match self.api.batch_context(&event.committee, &query).await {
                 Ok(ctx) => ctx,
                 Err(error) => {
                     tracing::warn!(
@@ -1232,6 +1265,16 @@ impl Inner {
                     return false;
                 }
             };
+            // The fresh thread includes this turn's own pre-delivery status.
+            // Keep every receipt and every other turn's activity for reconciliation.
+            if let Some(id) = processing {
+                ctx.dispatch_thread.retain(|e| {
+                    &e.id != id
+                        || e.kind != Kind::Status
+                        || e.from != self.me
+                        || e.meta.contains_key(meta::BATCH_RECEIPT)
+                });
+            }
             if !matches!(
                 senate_core::delivery_check(event, &ctx, chrono::Utc::now()),
                 senate_core::DeliveryCheck::Deliver(_)
@@ -1957,12 +2000,15 @@ mod tests {
 
         async fn batch_context(
             &self,
-            _: &CommitteeId,
-            _: &senate_core::BatchContextQuery,
+            committee: &CommitteeId,
+            query: &senate_core::BatchContextQuery,
         ) -> anyhow::Result<senate_core::BatchContext> {
-            lock(&self.batch_ctx)
+            let mut ctx = lock(&self.batch_ctx)
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("no batch_context mocked"))
+                .ok_or_else(|| anyhow::anyhow!("no batch_context mocked"))?;
+            ctx.dispatch_thread
+                .extend(self.thread(committee, query.dispatch).await?);
+            Ok(ctx)
         }
 
         async fn seat_grants(
@@ -2017,6 +2063,7 @@ mod tests {
             body,
         )
         .to(Address::senator(to))
+        .with_id(dispatch.event_id())
         .with_meta(meta::BATCH_DISPATCH, dispatch.value())
         .into_event(Seq(seq), chrono::Utc::now())
     }
@@ -2040,6 +2087,204 @@ mod tests {
             .in_thread(root)
             .with_meta(meta::TRIAGE, triage.value())
             .into_event(Seq(seq), chrono::Utc::now())
+    }
+
+    fn batch_context(
+        committee: &CommitteeId,
+        seat_name: &SenatorName,
+        plan_id: &senate_core::EventId,
+    ) -> (senate_core::BatchContext, Event) {
+        let plan = senate_core::BatchPlan {
+            plan_id: plan_id.clone(),
+            committee: committee.clone(),
+            parent_root: Seq(90),
+            evaluation_id: None,
+            repo: "oops-rs/senate".into(),
+            base_sha: "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into(),
+            authorized_by: "alice".parse().unwrap(),
+            authorized_caller: "caller-agent".parse().unwrap(),
+            execution_seat: seat_name.clone(),
+            allowed_batches: vec!["b1".into()],
+            allowed_actions: vec![senate_core::BatchAction::Test],
+            expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+        };
+        let plan_root_ev = NewEvent::new(
+            committee.clone(),
+            Kind::Question,
+            Address::senator(&"alice".parse().unwrap()),
+            "plan thread",
+        )
+        .into_event(Seq(90), chrono::Utc::now());
+        let grant_ev = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::senator(&"alice".parse().unwrap()),
+            "grant",
+        )
+        .in_thread(Seq(90))
+        .with_id(plan_id.clone())
+        .with_meta(meta::BATCH_PLAN, plan.value())
+        .into_event(Seq(91), chrono::Utc::now());
+        let revoke = senate_core::BatchPlanRevocation {
+            plan_id: plan_id.clone(),
+            revoked_by: "alice".parse().unwrap(),
+            reason: Some("stop".into()),
+        };
+        let revoke_ev = NewEvent::new(
+            committee.clone(),
+            Kind::Note,
+            Address::senator(&"alice".parse().unwrap()),
+            "revoke",
+        )
+        .in_thread(Seq(90))
+        .with_meta(meta::BATCH_PLAN_REVOKE, revoke.value())
+        .into_event(Seq(92), chrono::Utc::now());
+        let ctx = senate_core::BatchContext {
+            people: People::new(["alice".parse().unwrap(), "bob".parse().unwrap()]),
+            agents: [seat_name.clone(), "caller-agent".parse().unwrap()]
+                .into_iter()
+                .collect(),
+            plan_thread: vec![plan_root_ev, grant_ev],
+            dispatch_thread: Vec::new(),
+        };
+        (ctx, revoke_ev)
+    }
+
+    async fn gated_turn(
+        api: &Arc<MockSenate>,
+        event: Event,
+        action_now: impl Fn() -> chrono::DateTime<chrono::Utc>,
+        during: impl FnOnce(),
+    ) -> Vec<String> {
+        let seat = event.to[0].as_senator().unwrap().clone();
+        let config = SeatConfig::new(seat, vec![event.committee.clone()]);
+        let agent = Arc::new(RecordingAgent {
+            prompts: Mutex::new(Vec::new()),
+            gate: None,
+        });
+        let inner = A2aSenator::with_text_agent(api.clone(), agent.clone(), config)
+            .into_inner(api.me().await.unwrap());
+        let key = ThreadKey {
+            committee: event.committee.clone(),
+            root: event.seq,
+        };
+        lock(&inner.threads.0).insert(key.clone(), A2aThread::new(event.from.clone()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *lock(&api.processing) = Some(tx);
+        let cancel = CancellationToken::new();
+        let gate = async {
+            assert_eq!(rx.recv().await, Some(key.root));
+            during();
+            api.resume.notify_one();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(inner.turn(&key, event, &cancel, action_now), gate);
+        })
+        .await
+        .unwrap();
+        lock(&agent.prompts).clone()
+    }
+
+    #[tokio::test]
+    async fn action_expiry_during_started_receipt_stops_exchange() {
+        let committee = "refund-v2".parse().unwrap();
+        let start = chrono::Utc::now();
+        let expiry = start + chrono::TimeDelta::minutes(1);
+        let dispatch = ActionDispatchPayload {
+            proposal: Seq(1),
+            proposal_id: senate_core::EventId::new(),
+            revision: senate_core::EventId::new(),
+            authorized_by: "alice".parse().unwrap(),
+            spec: senate_core::ActionSpec {
+                seat: "a2a-runner".parse().unwrap(),
+                action: "review".parse().unwrap(),
+                params: BTreeMap::new(),
+                commit_sha: None,
+                expires_at: Some(expiry),
+            },
+        };
+        let event = dispatch.event(committee).into_event(Seq(2), start);
+        for expire in [false, true] {
+            let (api, _) = MockSenate::new(false);
+            let now = std::cell::Cell::new(start);
+            let prompts = gated_turn(
+                &api,
+                event.clone(),
+                || now.get(),
+                || {
+                    if expire {
+                        now.set(expiry);
+                    }
+                },
+            )
+            .await;
+            assert_eq!(prompts.len(), usize::from(!expire));
+            assert_eq!(
+                lock(&api.events)
+                    .iter()
+                    .filter_map(ActionReceipt::of)
+                    .map(|r| r.phase)
+                    .collect::<Vec<_>>(),
+                [BatchReceiptPhase::Started]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_rechecks_plan_and_other_activity_during_processing() {
+        let committee: CommitteeId = "refund-v2".parse().unwrap();
+        let seat: SenatorName = "a2a-runner".parse().unwrap();
+        let id = senate_core::EventId::new();
+        let event = batch_dispatch_event(&committee, &seat, 93, &id, Seq(90), "batch");
+        let (ctx, revoke) = batch_context(&committee, &seat, &id);
+        #[derive(Debug, Clone, Copy)]
+        enum Change {
+            Revoke,
+            OtherStatus,
+            Receipt,
+            Unchanged,
+        }
+        for change in [
+            Change::Revoke,
+            Change::OtherStatus,
+            Change::Receipt,
+            Change::Unchanged,
+        ] {
+            let (api, _) = MockSenate::new(false);
+            *lock(&api.batch_ctx) = Some(ctx.clone());
+            let prompts = gated_turn(&api, event.clone(), chrono::Utc::now, || match change {
+                Change::Revoke => lock(&api.batch_ctx)
+                    .as_mut()
+                    .unwrap()
+                    .plan_thread
+                    .push(revoke.clone()),
+                Change::OtherStatus | Change::Receipt => {
+                    let mut other = NewEvent::new(
+                        committee.clone(),
+                        Kind::Status,
+                        Address::senator(&seat),
+                        "prior",
+                    )
+                    .in_thread(event.seq)
+                    .with_meta(
+                        StatusPayload::META_KEY,
+                        json!(StatusPayload::new(StatusState::Processing)),
+                    );
+                    if matches!(change, Change::Receipt) {
+                        other.meta.remove(StatusPayload::META_KEY);
+                        other.meta.insert(meta::BATCH_RECEIPT.into(), json!({}));
+                    }
+                    lock(&api.events).push(other.into_event(Seq(94), chrono::Utc::now()));
+                }
+                Change::Unchanged => {}
+            })
+            .await;
+            assert_eq!(
+                prompts.len(),
+                usize::from(matches!(change, Change::Unchanged)),
+                "{change:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2089,59 +2334,9 @@ mod tests {
             .unwrap();
 
         // 3. Grant a BatchDispatch via TriagePayload(Agent), then revoke its BatchPlan before turn() runs.
-        let plan = senate_core::BatchPlan {
-            plan_id: plan_id.clone(),
-            committee: committee.clone(),
-            parent_root: Seq(90),
-            evaluation_id: None,
-            repo: "oops-rs/senate".into(),
-            base_sha: "0a6e8a10c0ffee0a6e8a10c0ffee0a6e8a10c0ff".into(),
-            authorized_by: "alice".parse().unwrap(),
-            authorized_caller: "caller-agent".parse().unwrap(),
-            execution_seat: seat_name.clone(),
-            allowed_batches: vec!["b1".into()],
-            allowed_actions: vec![senate_core::BatchAction::Test],
-            expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
-        };
-        let plan_root_ev = NewEvent::new(
-            committee.clone(),
-            Kind::Question,
-            Address::senator(&"alice".parse().unwrap()),
-            "plan thread",
-        )
-        .into_event(Seq(90), chrono::Utc::now());
-        let grant_ev = NewEvent::new(
-            committee.clone(),
-            Kind::Note,
-            Address::senator(&"alice".parse().unwrap()),
-            "grant",
-        )
-        .in_thread(Seq(90))
-        .with_id(plan_id.clone())
-        .with_meta(meta::BATCH_PLAN, plan.value())
-        .into_event(Seq(91), chrono::Utc::now());
-        let revoke = senate_core::BatchPlanRevocation {
-            plan_id: plan_id.clone(),
-            revoked_by: "alice".parse().unwrap(),
-            reason: Some("stop".into()),
-        };
-        let revoke_ev = NewEvent::new(
-            committee.clone(),
-            Kind::Note,
-            Address::senator(&"alice".parse().unwrap()),
-            "revoke",
-        )
-        .in_thread(Seq(90))
-        .with_meta(meta::BATCH_PLAN_REVOKE, revoke.value())
-        .into_event(Seq(92), chrono::Utc::now());
-        *lock(&api.batch_ctx) = Some(senate_core::BatchContext {
-            people: People::new(["alice".parse().unwrap(), "bob".parse().unwrap()]),
-            agents: [seat_name.clone(), "caller-agent".parse().unwrap()]
-                .into_iter()
-                .collect(),
-            plan_thread: vec![plan_root_ev, grant_ev, revoke_ev],
-            dispatch_thread: Vec::new(),
-        });
+        let (mut ctx, revoke) = batch_context(&committee, &seat_name, &plan_id);
+        ctx.plan_thread.push(revoke);
+        *lock(&api.batch_ctx) = Some(ctx);
 
         tx.send(StreamItem::Event(Box::new(batch_dispatch_event(
             &committee,
