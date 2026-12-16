@@ -206,7 +206,7 @@ impl ServerHub {
         else {
             return Ok(None);
         };
-        self.recover_task(read_task_record(value)?).await.map(Some)
+        read_task_record(value).map(Some)
     }
 
     // Under secretary_gate, before cancellation, lease expiry or a retry.
@@ -605,7 +605,7 @@ impl ServerHub {
             )
         };
         let mut out = Vec::new();
-        let batch = if kinds.contains(&IntelligentTaskKind::MemoryDigest) {
+        let mut batch = if kinds.contains(&IntelligentTaskKind::MemoryDigest) {
             self.next_digest_batch(committee, digested_through).await?
         } else {
             Vec::new()
@@ -613,13 +613,17 @@ impl ServerHub {
         // A remaining event older than the digest note was already part of
         // the backlog at commit. Recover that tail even if enqueue failed or
         // the process stopped. Fresh, sparse traffic still waits as usual.
+        let busy = batch.len() >= DIGEST_WINDOW
+            || (batch.len() >= DEFAULT_BUSY_DIGEST_MESSAGES && distinct_principals(&batch) >= 2);
+        // Sparse arrivals must not expand and invalidate a claimed tail.
         let trigger = trigger.or_else(|| {
             let (seq, reason) = previous?;
+            if !busy {
+                batch.truncate(batch.partition_point(|event| event.seq < seq));
+            }
             (batch.first()?.seq < seq).then_some(reason)
         });
-        let digest_due = trigger.is_some()
-            || batch.len() >= DIGEST_WINDOW
-            || (batch.len() >= DEFAULT_BUSY_DIGEST_MESSAGES && distinct_principals(&batch) >= 2);
+        let digest_due = trigger.is_some() || busy;
         if digest_due && let (Some(first), Some(last)) = (batch.first(), batch.last()) {
             let (from, through) = (first.seq, last.seq);
             let effective_trigger = trigger.unwrap_or(DigestTrigger::Quiet);
@@ -819,7 +823,7 @@ impl ServerHub {
         op_id: EventId,
         lease_secs: Option<u64>,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let mut record = self
+        let record = self
             .load_task_record(task_id)
             .await?
             .ok_or_else(|| missing_task(task_id))?;
@@ -836,6 +840,7 @@ impl ServerHub {
                 "{actor} is not authorized to claim task {task_id}"
             )));
         }
+        let mut record = self.recover_task(record).await?;
         self.check_discovery(&record).await?;
         if record.last_claim_op.as_ref() == Some(&(actor.clone(), op_id.clone())) {
             return Ok((record.item, true));
@@ -897,7 +902,7 @@ impl ServerHub {
         attempt: u32,
         error: String,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let mut record = self
+        let record = self
             .load_task_record(task_id)
             .await?
             .ok_or_else(|| missing_task(task_id))?;
@@ -914,6 +919,7 @@ impl ServerHub {
                 "{actor} is no longer authorized for task {task_id}"
             )));
         }
+        let mut record = self.recover_task(record).await?;
         if record.last_fail_op.as_ref() == Some(&(actor.clone(), op_id.clone())) {
             return Ok((record.item, true));
         }
@@ -952,7 +958,7 @@ impl ServerHub {
         attempt: u32,
         submission: IntelligentTaskSubmission,
     ) -> Result<(IntelligentTaskItem, bool), SecretaryWorkError> {
-        let mut record = self
+        let record = self
             .load_task_record(task_id)
             .await?
             .ok_or_else(|| missing_task(task_id))?;
@@ -971,6 +977,7 @@ impl ServerHub {
                 "{actor} is no longer authorized to submit task {task_id}"
             )));
         }
+        let mut record = self.recover_task(record).await?;
         if record.last_submit_op.as_ref() == Some(&(actor.clone(), op_id.clone()))
             && record.item.state == IntelligentTaskState::Completed
         {

@@ -554,6 +554,29 @@ async fn recover_effect_before_poll_can_cancel_a_claim_after_failed_receipt() {
     assert_eq!(hub.head(&committee()).await.unwrap(), before.next());
     conn.execute_batch("DROP TRIGGER interrupt_receipt")
         .unwrap();
+    // Denied direct operations cannot reconcile another worker's receipt.
+    let pending = task_snapshot(&conn, &task.id);
+    assert!(pending["pending_effect"].is_object());
+    for denied in [
+        Op::ClaimIntelligentTask {
+            task: task.id.clone(),
+            id: EventId::new(),
+            lease_secs: None,
+        },
+        Op::FailIntelligentTask {
+            task: task.id.clone(),
+            id: EventId::new(),
+            attempt: 1,
+            error: "stop".into(),
+        },
+        op.clone(),
+    ] {
+        assert_eq!(
+            call(&server, "worker", denied).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(task_snapshot(&conn, &task.id), pending);
+    }
     drop(conn);
     server.running.shutdown().await.unwrap();
     let server = start(&db).await;
@@ -778,6 +801,12 @@ async fn committed_digest_recovers_short_tail_after_queue_failure_and_restart() 
         last.next()
     );
     claim(&server, "desk", &tail[0]).await;
+    add_activity(&server, 1).await;
+    let claimed = list(&server, "desk", kind).await;
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].input_refs, [last]);
+    assert_eq!(claimed[0].id, tail[0].id);
+    assert!(claimed[0].claim.is_some());
     ok(
         &server,
         "desk",
@@ -790,7 +819,9 @@ async fn committed_digest_recovers_short_tail_after_queue_failure_and_restart() 
         ),
     )
     .await;
-    add_activity(&server, 1).await;
-    assert!(list(&server, "desk", kind).await.is_empty());
+    // The fresh answer was not included in the recovered window.
+    let fresh = list(&server, "desk", kind).await;
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].input_refs, [last.next().next()]);
     server.running.shutdown().await.unwrap();
 }
