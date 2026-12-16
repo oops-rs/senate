@@ -242,7 +242,12 @@ async fn acp_idle_replacement() {
         } else {
             result
         };
-        let line = json!({"ok":true,"result":reply}).to_string() + "\n";
+        let response = if op == "acp_verify" && reply.is_null() {
+            json!({"ok":false,"error":{"code":"invalid_request","message":"unknown variant acp_verify"}})
+        } else {
+            json!({"ok":true,"result":reply})
+        };
+        let line = response.to_string() + "\n";
         stream.write_all(line.as_bytes()).await.unwrap();
         req
     }
@@ -337,6 +342,13 @@ async fn acp_idle_replacement() {
             .unwrap();
         let hook = rpc(&server, "session_hook", Value::Null).await;
         let push = json!({"session_id":hook["session_id"],"expires_at_ms":i64::MAX,"text":"hello"});
+        // A legacy daemon may already return its real PID in the hook.
+        // An unsupported verification request must still prevent delivery.
+        let (receipt, _) = tokio::join!(
+            send(&hook, push.clone()),
+            rpc(&server, "acp_verify", Value::Null)
+        );
+        assert_eq!(receipt, None);
         let (receipt, _) = tokio::join!(send(&hook, push), rpc(&server, "acp_verify", json!(id())));
         assert_eq!(receipt, Some(json!("accepted")));
         rpc(&server, "session_hook", Value::Null).await;

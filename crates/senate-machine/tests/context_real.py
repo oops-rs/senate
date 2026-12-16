@@ -27,6 +27,9 @@ def main(binary):
 set -eu
 export CONTEXT_RUNTIME="$1" CONTEXT_SOURCE="$2" CONTEXT_NATIVE_ID="$3"
 export CONTEXT_FIXTURE="$(dirname "$4")" CONTEXT_STAGE="$5"
+# The verifier must use the same disposable native profile as the provider.
+unset CODEX_HOME CLAUDE_CONFIG_DIR
+export HOME="$CONTEXT_FIXTURE"
 touch "$CONTEXT_FIXTURE/isolated-fixture"
 exec {shlex.quote(binary)} --ignored --exact verify_fixture --nocapture
 """)
