@@ -12,6 +12,7 @@
 //! `--resume` and the agent's session is reopened with `session/load` when
 //! the agent offers it, else a new one starts with a handoff note.
 
+pub mod policy;
 pub mod presets;
 pub mod state;
 pub mod transcript;
