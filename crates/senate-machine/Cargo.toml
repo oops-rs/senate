@@ -32,7 +32,13 @@ updater = ["dep:zip", "dep:semver"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
-agentamer = { workspace = true, features = ["runtime", "acp"] }
+agentamer = { workspace = true, features = [
+    "runtime",
+    "acp",
+    "transcript-codex",
+    "transcript-claude",
+    "transcript-agy",
+] }
 senate-ipc.workspace = true
 senate-observe.workspace = true
 senate-observe-protocol.workspace = true
@@ -55,6 +61,7 @@ dirs = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
 sha2 = { workspace = true }
+ring.workspace = true
 hex = { workspace = true }
 strsim = { workspace = true }
 terminal_size = { workspace = true }

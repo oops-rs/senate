@@ -757,7 +757,8 @@ The Speaker and gateways reach the log only through the `Hub` seam in
 combines `senate-ipc` with the external [oops-rs/agentamer](https://github.com/oops-rs/agentamer)
 0.2.0 [host runtime](host-runtime.md). Machine enables `runtime` for process
 identity, PTY/ConPTY, terminal state and native agent protocols. It enables
-`acp` for [ACP transport and host services](acp-migration.md). On Windows,
+`acp` for [ACP transport and host services](acp-migration.md) and selects
+the three native transcript readers for [session context](context.md). On Windows,
 IPC uses the library's Windows primitives with default features disabled.
 The machine adapter owns the detached helper protocol, admission, recovery,
 approvals, delivery, hook ownership checks and localized diagnostics.

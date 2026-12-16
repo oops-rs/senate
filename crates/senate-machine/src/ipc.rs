@@ -245,6 +245,7 @@
 //! ← {"ok":true,"result":{"committee":"refund-v2","items":[…],"has_more":false,…}}
 //! ```
 
+pub use crate::context::SessionContextReport;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1901,6 +1902,18 @@ pub enum Request {
         from: chrono::NaiveDate,
         to: chrono::NaiveDate,
         tz: String,
+    },
+    /// Machine-local metadata only. The selector identifies the caller,
+    /// while target names a registered session or a committee chair.
+    SessionContext {
+        #[serde(default)]
+        session: SessionSelector,
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        history: bool,
+        #[serde(default)]
+        windows: Vec<u64>,
     },
     SessionHistory {
         #[serde(default)]

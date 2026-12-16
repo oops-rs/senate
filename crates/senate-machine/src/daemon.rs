@@ -219,6 +219,7 @@ mod seat_duty;
 mod seat_grant;
 mod secretary_work;
 mod session_attention;
+mod session_context;
 pub(crate) mod session_drop;
 mod session_history;
 mod session_ops;

@@ -128,7 +128,7 @@ impl Index {
             meta.is_file() && crate::fsmode::private(&path, &meta),
             "session search index must be private"
         );
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
@@ -163,6 +163,7 @@ impl Index {
             COMMIT;
         ")?;
         conn.execute_batch(stats::SCHEMA)?;
+        crate::context::store::initialize(&mut conn)?;
         if meta.len() == 0 {
             conn.execute(
                 "INSERT INTO terms(terms, rank) VALUES ('secure-delete', 1)",
@@ -209,6 +210,7 @@ impl Index {
         for id in ids {
             changed |= clear(&tx, id)?;
             stats::forget(&tx, id)?;
+            changed |= crate::context::store::forget(&tx, id)?;
         }
         if changed {
             bump(&tx)?;
@@ -224,9 +226,11 @@ impl Index {
 
     pub(crate) fn retain(&mut self, ids: &HashSet<&str>) -> anyhow::Result<()> {
         let removed = {
-            let mut stmt = self
-                .0
-                .prepare("SELECT session_id FROM sources UNION SELECT id FROM stat_sessions")?;
+            let mut stmt = self.0.prepare(
+                "SELECT session_id FROM sources
+                 UNION SELECT id FROM stat_sessions
+                 UNION SELECT session_id FROM context_observations",
+            )?;
             stmt.query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()

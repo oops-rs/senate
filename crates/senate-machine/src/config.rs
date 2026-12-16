@@ -158,8 +158,53 @@ impl HibernationConfig {
     }
 }
 
+/// `[context]` in `senate.toml`: metadata-only context and compaction
+/// observation for local sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Enable transcript metadata and context observation. When `false`,
+    /// zero background or on-demand transcript polling is performed.
+    pub enabled: bool,
+    /// Enable opt-in privacy-preserving per-session HMAC-SHA256 tool-result
+    /// and argument fingerprints for repeated-read analysis. Off by default.
+    pub fingerprints: bool,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fingerprints: false,
+        }
+    }
+}
+
+impl ContextConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Read `[context]` from `path` without requiring full connection settings.
+    pub fn at(path: &Path) -> Self {
+        #[derive(Deserialize, Default)]
+        struct File {
+            #[serde(default)]
+            context: ContextConfig,
+        }
+
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<File>(&text).ok())
+            .map(|file| file.context)
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeConfig {
+    #[serde(default, skip_serializing_if = "ContextConfig::is_default")]
+    pub context: ContextConfig,
     #[serde(default, skip_serializing_if = "HibernationConfig::is_default")]
     pub hibernation: HibernationConfig,
     #[serde(flatten)]
@@ -891,6 +936,7 @@ impl fmt::Debug for BridgeConfig {
             .field("chair", &self.chair)
             .field("committee_from_branch", &self.committee_from_branch)
             .field("free_after_days", &self.free_after_days)
+            .field("context", &self.context)
             .field("hibernation", &self.hibernation)
             .field("hosted_session_limit", &self.hosted_session_limit)
             .field("pause_on_shutdown", &self.pause_on_shutdown)
@@ -1506,6 +1552,7 @@ impl BridgeConfig {
             brief_chars: DEFAULT_BRIEF_CHARS,
             committee_from_branch: false,
             free_after_days: default_free_after_days(),
+            context: ContextConfig::default(),
             hibernation: Default::default(),
             hosted_session_limit: None,
             worktrees: None,

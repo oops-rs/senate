@@ -487,6 +487,7 @@ pub(crate) fn request_effect(request: &Request) -> RequestEffect {
         | Request::SessionDrop { .. }
         | Request::SessionFileRead { .. }
         | Request::Stats { .. }
+        | Request::SessionContext { .. }
         | Request::SessionHistory { .. }
         | Request::SessionSearch { .. }
         | Request::Timeline { .. }
@@ -676,6 +677,8 @@ pub(super) fn person_only_in(request: &Request, locale: Locale) -> Option<&'stat
         Request::RebindHost { .. } => {
             "Use your Senate MCP tools or ask the person to run `senate session rebind` from their own terminal"
         }
+        Request::SessionContext {session,..} if *session==SessionSelector::default() => locale.pick(
+            "请在本人的终端中查看会话上下文。", "Inspect session context from your own terminal."),
         Request::Timeline { .. }
         | Request::SessionHistory { .. }
         | Request::Stats { .. }

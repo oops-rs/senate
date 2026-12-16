@@ -433,6 +433,7 @@ impl Shared {
             Request::CommitteeThreads { committee, include_archived, limit, cursor } =>
                 wrap(on_heap(|| self.on_committee_threads(committee, include_archived, limit, cursor)).await),
             Request::Stats { from, to, tz } => wrap(on_heap(|| self.on_stats(from, to, &tz)).await),
+            Request::SessionContext { .. } => Reply::err(IpcError::bad_request("local context socket only")),
             Request::SessionHistory { committee, before, limit } =>
                 wrap(on_heap(|| self.on_history(committee, before, limit)).await),
             Request::SessionSearch { query, committee, limit, cursor } =>
@@ -1225,7 +1226,9 @@ async fn serve_connection(
                         .primary()
                         .verify_host_end(host_id, session_peer, fixture)
                         .err()
-                } else if fixture {
+                } else if fixture || matches!(decoded, Ok(Request::SessionContext { .. })) {
+                    // Context verifies a live owner in its local-only arm below.
+                    // Generic verification can revive a stale Codex registration.
                     None
                 } else {
                     decoded.as_mut().ok().and_then(|request| {
@@ -1599,6 +1602,9 @@ async fn serve_connection(
                     // The person's own acts (see approval_guard::person_only):
                     // refused from inside a coding session's process tree. One
                     // boxed arm keeps this connection's future small.
+                    Ok(Request::SessionContext {session,target,history,windows}) => (
+                        wrap(Box::pin(shared.session_context(person_peer, session_peer, session, target, history, windows)).await), false,
+                    ),
                     Ok(Request::ObserveAdmin { .. } | Request::SetCard { .. }) if !same_owner => (
                         Reply::err(IpcError::bad_request(
                             "Observe grants require the daemon's local user",
