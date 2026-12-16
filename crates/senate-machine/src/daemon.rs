@@ -267,6 +267,8 @@ const RECIPIENT_NOTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Events a `watch` connection may fall behind by before it is told it
 /// lagged.
 const WATCH_CAPACITY: usize = 256;
+/// Revocations buffered during a seat-grant check before a full recheck.
+const SEAT_REVOCATION_CAPACITY: usize = 64;
 /// Events remembered as announced to the person.
 const ANNOUNCED_CAP: usize = 1024;
 
@@ -741,6 +743,9 @@ pub(crate) struct Shared {
     /// When a batch dispatch whose delivery-time check the server could
     /// not answer is checked again ([`batch`]).
     batch_recheck: Mutex<Option<Instant>>,
+    /// Revocations observed during outstanding grant checks. Serialize
+    /// publication with the final synchronous queue claim, never an await.
+    seat_revocations: Mutex<broadcast::Sender<(CommitteeId, EventId)>>,
     hosted_approvals: hosted_approvals::Monitor,
     terminal_use: terminal_use::Monitor,
     hook_drops: Mutex<HookDrops>,
@@ -1694,6 +1699,7 @@ impl Shared {
             host_notices_ready: Notify::new(),
             active_stop_notices: Mutex::new(BTreeMap::new()),
             batch_recheck: Mutex::new(None),
+            seat_revocations: Mutex::new(broadcast::channel(SEAT_REVOCATION_CAPACITY).0),
             hosted_approvals: hosted_approvals::Monitor::default(),
             terminal_use: terminal_use::Monitor::default(),
             hook_drops: Mutex::new(HookDrops::default()),

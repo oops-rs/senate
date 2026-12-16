@@ -678,7 +678,7 @@ impl Shared {
             self.refresh_display_aliases().await;
             self.watch_claude_handoff(session).await;
         }
-        let items = self.recheck_batches(items).await?;
+        let (items, checks) = self.recheck_batches(items).await?;
         if items.is_empty() {
             return Ok(false);
         }
@@ -716,9 +716,10 @@ impl Shared {
             }
             return Ok(false);
         }
-        let claimed = self
-            .store
-            .claim_inflight_with_held(&keys, sid, session.incarnation)?;
+        let claimed = checks.claim(self, keys, |keys| {
+            self.store
+                .claim_inflight_with_held(keys, sid, session.incarnation)
+        })?;
         if self
             .observe
             .as_ref()

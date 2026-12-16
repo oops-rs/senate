@@ -893,14 +893,15 @@ impl Shared {
         }
         // A shared verdict can name several seats' grants. Only the
         // authoritative per-seat delivery check can refuse this copy.
-        if senate_core::SeatGrantRevocation::verified(event, &self.people()).is_some()
-            && self.store.waiting_for(agent)?.iter().any(|item| {
+        if let Some(revoke) = senate_core::SeatGrantRevocation::verified(event, &self.people()) {
+            let _ = lock(&self.seat_revocations).send((event.committee.clone(), revoke.grant_id));
+            if self.store.waiting_for(agent)?.iter().any(|item| {
                 item.event.committee == event.committee
                     && self.is_non_own_person_seat_request(&item.event)
-            })
-        {
-            self.batch_recheck_due(Instant::now());
-            changed = true;
+            }) {
+                self.batch_recheck_due(Instant::now());
+                changed = true;
+            }
         }
         if let Some(revoke) = senate_core::BatchPlanRevocation::verified(event, &self.people()) {
             // A person ended a plan: its dispatches not yet pushed never are,
@@ -2643,6 +2644,7 @@ mod tests {
 
     struct AuthMockState {
         preparation: Mutex<Option<Arc<Notify>>>,
+        checking_proxy: Mutex<Option<Arc<Notify>>>,
         me: Mutex<serde_json::Value>,
         seat_grants: Mutex<serde_json::Value>,
         events: Mutex<Vec<Event>>,
@@ -2654,6 +2656,7 @@ mod tests {
     ) -> (Arc<Shared>, Arc<ConferencePushes>, Arc<AuthMockState>) {
         let state = Arc::new(AuthMockState {
             preparation: Mutex::new(None),
+            checking_proxy: Mutex::new(None),
             me: Mutex::new(serde_json::json!({
                 "person": "alice",
                 "senate": "acme",
@@ -2699,7 +2702,13 @@ mod tests {
                     }
                     "/v1/committees/project/chair" => r#"{"committee":"project"}"#.to_owned(),
                     "/v1/committee-aliases" => "{}".to_owned(),
-                    "/v1/me" => lock(&mock.me).to_string(),
+                    "/v1/me" => {
+                        let gate = lock(&mock.checking_proxy).take();
+                        if let Some(gate) = gate {
+                            gate.notified().await;
+                        }
+                        lock(&mock.me).to_string()
+                    }
                     "/v1/committees/project/seat-grants" => lock(&mock.seat_grants).to_string(),
                     "/v1/committees/project/events" => {
                         let after = request
@@ -2799,16 +2808,12 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn proxy_revoked_during_hook_agenda_never_reaches_context() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
-        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
-        let agent = "worker".parse()?;
-        let project = "project".parse::<CommitteeId>()?;
-        let session =
-            shared
-                .store
-                .upsert_session(&conference_session(home.path(), &agent, &project))?;
+    fn proxy_request(
+        mock: &AuthMockState,
+        project: &CommitteeId,
+        agent: &SenatorName,
+        seq: Seq,
+    ) -> anyhow::Result<Event> {
         lock(&mock.me)["office"] = serde_json::json!({
             "speaker":"senator::alice", "kind":"person", "desk":["desk-sec"],
             "execution_proxies":[{"secretary":"desk-sec"}]
@@ -2821,15 +2826,28 @@ mod tests {
             note: None,
             target_event_id: None,
         };
-        let req = NewEvent::new(
+        Ok(NewEvent::new(
             project.clone(),
             Kind::Request,
             Address::Speaker,
             "proxy-work",
         )
-        .to(Address::senator(&agent))
+        .to(Address::senator(agent))
         .with_meta(meta::EXECUTION_AUTH, auth.value())
-        .into_event(Seq(1), chrono::Utc::now());
+        .into_event(seq, chrono::Utc::now()))
+    }
+
+    #[tokio::test]
+    async fn proxy_revoked_during_hook_agenda_never_reaches_context() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let agent = "worker".parse()?;
+        let project = "project".parse::<CommitteeId>()?;
+        let session =
+            shared
+                .store
+                .upsert_session(&conference_session(home.path(), &agent, &project))?;
+        let req = proxy_request(&mock, &project, &agent, Seq(1))?;
         shared.store.enqueue(&agent, &req)?;
         let gate = Arc::new(Notify::new());
         *lock(&mock.preparation) = Some(gate.clone());
@@ -2850,6 +2868,140 @@ mod tests {
                 .status,
             ItemStatus::Cancelled
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn seat_revocation_during_later_proxy_check_blocks_root_and_reply() -> anyhow::Result<()>
+    {
+        // An unrelated notice leaves the grant valid. Overflow must defer
+        // grant-backed work, then allow it on the next fresh check.
+        for (hook, related, overflow) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (false, false, true),
+        ] {
+            let home = tempfile::tempdir()?;
+            let (shared, pushes, mock) = auth_recheck_fixture(
+                home.path(),
+                Timing {
+                    push_spacing: Duration::ZERO,
+                    ..Timing::default()
+                },
+            );
+            let project: CommitteeId = "project".parse()?;
+            let agent: SenatorName = "worker".parse()?;
+            let session =
+                shared
+                    .store
+                    .upsert_session(&conference_session(home.path(), &agent, &project))?;
+            let now = chrono::Utc::now();
+            let grant = senate_core::MatchedSeatGrant {
+                target_seat: agent.clone(),
+                grant_id: EventId::new(),
+                granted_by: "alice".parse()?,
+                grantee: "bob".parse()?,
+            };
+            *lock(&mock.seat_grants) = serde_json::json!({
+                "committee":project,"head":5,"grants":[{
+                    "grant_id":grant.grant_id,"seq":1,"issued_at":now,
+                    "grant":{"committee":project,"target_seat":agent,"granted_by":"alice",
+                             "grantee":"bob","include_their_agents":true}
+                }]
+            });
+            let caller = Address::senator(&"bob-agent".parse()?);
+            let root = NewEvent::new(project.clone(), Kind::Request, caller.clone(), "withdrawn")
+                .to(Address::senator(&agent))
+                .into_event(Seq(2), now);
+            let note = senate_core::triage_note_event(
+                &project,
+                root.seq,
+                &senate_core::seat_grant_triage(std::slice::from_ref(&grant), Locale::En),
+                None,
+                Locale::En,
+            )
+            .into_event(Seq(3), now);
+            let reply = NewEvent::new(project.clone(), Kind::Note, caller, "also withdrawn")
+                .in_thread(root.seq)
+                .to(Address::senator(&agent))
+                .into_event(Seq(4), now);
+            let other = proxy_request(&mock, &project, &agent, Seq(5))?;
+            for e in [&root, &reply, &other] {
+                shared.store.enqueue(&agent, e)?;
+            }
+            shared.observe_task(&agent, &note)?;
+            lock(&mock.events).push(note);
+            if hook {
+                lock(&shared.triage_notes).clear();
+            }
+            let gate = Arc::new(Notify::new());
+            *lock(&mock.checking_proxy) = Some(gate.clone());
+            let pass = async {
+                if hook {
+                    let (context, count) = shared
+                        .hook_context(&session, HookEvent::UserPromptSubmit, false, None, None, 0)
+                        .await
+                        .unwrap();
+                    assert_eq!(count, 1);
+                    let text = context.unwrap();
+                    assert!(text.contains("proxy-work") && !text.contains("withdrawn"));
+                } else {
+                    shared.delivery_pass().await.unwrap();
+                    assert_eq!(
+                        seqs(&pushes),
+                        if related || overflow {
+                            vec![vec![5]]
+                        } else {
+                            vec![vec![2, 4, 5]]
+                        }
+                    );
+                }
+            };
+            tokio::pin!(pass);
+            assert!(futures::poll!(&mut pass).is_pending());
+            assert!(lock(&mock.checking_proxy).is_none());
+            let revoke = NewEvent::new(project.clone(), Kind::Note, shared.person(), "withdraw")
+                .with_meta(
+                    meta::SEAT_GRANT_REVOKE,
+                    senate_core::SeatGrantRevocation {
+                        grant_id: if related {
+                            grant.grant_id
+                        } else {
+                            EventId::new()
+                        },
+                        reason: None,
+                    }
+                    .value(),
+                )
+                .into_event(Seq(6), now);
+            lock(&mock.seat_grants)["head"] = serde_json::json!(6);
+            if related {
+                lock(&mock.seat_grants)["grants"][0]["revoked"] =
+                    serde_json::json!({"by":"alice","seq":6,"ts":now});
+            }
+            shared.observe_task(&agent, &revoke)?;
+            if overflow {
+                for _ in 0..SEAT_REVOCATION_CAPACITY {
+                    lock(&shared.seat_revocations)
+                        .send((project.clone(), EventId::new()))
+                        .unwrap();
+                }
+            }
+            gate.notify_one();
+            pass.await;
+            shared.delivery_pass().await?;
+            for e in [&root, &reply] {
+                assert_eq!(
+                    shared.store.item(&agent, &project, e.seq)?.unwrap().status,
+                    if related {
+                        ItemStatus::Cancelled
+                    } else {
+                        ItemStatus::Delivered
+                    }
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2916,7 +3068,7 @@ mod tests {
                     shared.observe_task(seat, &revoke)?;
                 }
                 let waiting = shared.store.waiting_on(&project)?;
-                let kept = shared.recheck_batches(waiting).await?;
+                let (kept, _) = shared.recheck_batches(waiting).await?;
                 assert_eq!(
                     kept.iter().map(QueueItem::key).collect::<Vec<_>>(),
                     vec![(seats[1].clone(), project.clone(), req.seq)],
@@ -3216,7 +3368,7 @@ mod tests {
                 *lock(&mock.seat_grants) = page.clone();
             }
             assert_eq!(
-                shared.recheck_batches(vec![item]).await?.len(),
+                shared.recheck_batches(vec![item]).await?.0.len(),
                 usize::from(expected),
                 "root {seq}"
             );
@@ -3563,6 +3715,7 @@ mod tests {
             shared
                 .recheck_batches(vec![hook_snapshot])
                 .await?
+                .0
                 .is_empty()
         );
         let item12 = shared.store.item(&sec2, &project, Seq(12))?.unwrap();
