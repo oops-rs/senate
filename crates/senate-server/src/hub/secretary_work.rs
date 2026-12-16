@@ -177,8 +177,68 @@ impl ServerHub {
         // Membership, the current owner and the durable operation are read
         // together. A later writer observes the stored result of this one.
         let _guard = self.secretary_gate.lock().await;
-        let roster = self.roster_now();
         let actor = request.actor;
+        match request.operation {
+            SecretaryWorkOp::ListIntelligentTasks {
+                committee,
+                kind,
+                include_closed,
+            } => {
+                let tasks = self
+                    .list_intelligent_tasks_locked(
+                        person,
+                        &actor,
+                        committee.as_ref(),
+                        kind,
+                        include_closed,
+                    )
+                    .await?;
+                return Ok(SecretaryWorkReply::IntelligentTasks { tasks });
+            }
+            SecretaryWorkOp::ClaimIntelligentTask {
+                task,
+                id,
+                lease_secs,
+            } => {
+                let (task, duplicate) = self
+                    .claim_intelligent_task_locked(person, &actor, &task, id, lease_secs)
+                    .await?;
+                return Ok(SecretaryWorkReply::IntelligentTaskSaved { task, duplicate });
+            }
+            SecretaryWorkOp::SubmitIntelligentTask {
+                task,
+                id,
+                attempt,
+                submission,
+            } => {
+                let (task, duplicate) = self
+                    .submit_intelligent_task_locked(person, &actor, &task, id, attempt, submission)
+                    .await?;
+                return Ok(SecretaryWorkReply::IntelligentTaskSaved { task, duplicate });
+            }
+            SecretaryWorkOp::FailIntelligentTask {
+                task,
+                id,
+                attempt,
+                error,
+            } => {
+                let (task, duplicate) = self
+                    .fail_intelligent_task_locked(person, &actor, &task, id, attempt, error)
+                    .await?;
+                return Ok(SecretaryWorkReply::IntelligentTaskSaved { task, duplicate });
+            }
+            SecretaryWorkOp::SetIntelligentGrant { worker, grant } => {
+                let saved = self
+                    .set_intelligent_grant_by_person(person, &actor, worker.clone(), grant)
+                    .await?;
+                return Ok(SecretaryWorkReply::IntelligentGrantSaved {
+                    worker,
+                    grant: saved,
+                });
+            }
+            _ => {}
+        }
+        let roster = self.roster_now();
         let as_person = &actor == person;
         if !as_person && session_owner(&roster, &actor) != Some(person) {
             return Err(SecretaryWorkError::Forbidden(format!(
@@ -263,6 +323,13 @@ impl ServerHub {
                     },
                 )
                 .await
+            }
+            SecretaryWorkOp::ListIntelligentTasks { .. }
+            | SecretaryWorkOp::ClaimIntelligentTask { .. }
+            | SecretaryWorkOp::SubmitIntelligentTask { .. }
+            | SecretaryWorkOp::FailIntelligentTask { .. }
+            | SecretaryWorkOp::SetIntelligentGrant { .. } => {
+                unreachable!("intelligent task operations are handled above")
             }
         }
     }

@@ -73,17 +73,45 @@ impl Shared {
             .map_err(server_error)
     }
 
+    fn published_coding_session(&self, session: &Session) -> bool {
+        if !session.is_live()
+            || Self::is_companion(session)
+            || self.hosts.unpublished(&session.session_id)
+        {
+            return false;
+        }
+        if session.runtime == Runtime::Claude
+            && let Ok(Some(true)) | Err(_) = self.store.hosted_native_retired(&session.session_id)
+        {
+            return false;
+        }
+        true
+    }
+
     pub(super) async fn on_secretary_work(
         &self,
         selector: &SessionSelector,
         principal: Option<SenatorName>,
         operation: SecretaryWorkOp,
     ) -> Result<SecretaryWorkReply, IpcError> {
-        let actor = if selector.session_id.is_none() && selector.claude_pid.is_none() {
+        let is_person_call = selector.session_id.is_none() && selector.claude_pid.is_none();
+        if matches!(operation, SecretaryWorkOp::SetIntelligentGrant { .. }) && !is_person_call {
+            return Err(IpcError::new(
+                crate::ipc::codes::NOT_A_PERSON,
+                "only the human person may grant or revoke intelligent task authority",
+            ));
+        }
+        let actor = if is_person_call {
             self.person_senator()?
         } else {
             let session = self.resolve(selector)?;
-            if !self.native_session(&session) {
+            if operation.is_intelligent_task() {
+                if !self.published_coding_session(&session) {
+                    return Err(IpcError::bad_request(
+                        "intelligent tasks need a live published coding session",
+                    ));
+                }
+            } else if !self.native_session(&session) {
                 return Err(IpcError::bad_request(
                     "team work needs a registered native coding session",
                 ));

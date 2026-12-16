@@ -1128,6 +1128,11 @@ impl Worker {
             .append(here)
             .await
             .map_err(|e| Pass::Failed(format!("bringing {} down: {e}", event.id)))?;
+        if self.hub.office().is_some()
+            && let Err(error) = self.hub.triage_deterministic_root(&stored.event).await
+        {
+            tracing::warn!(%error, "deterministic triage on uplinked event failed");
+        }
         if let Some((committee, seq, seat, person)) = answered {
             self.resume_below(parent, event, &committee, seq, &seat, &person)
                 .await?;

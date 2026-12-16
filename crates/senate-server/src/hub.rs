@@ -58,6 +58,7 @@ use crate::seats::Seats;
 mod actions;
 mod conference;
 mod governance;
+pub mod intelligent_work;
 mod joint;
 mod naming;
 pub(crate) mod orders;
@@ -68,6 +69,7 @@ pub(crate) mod triggers;
 pub use actions::ActionSweep;
 pub(crate) use actions::ResolveError;
 pub(crate) use conference::ConferenceError;
+pub use intelligent_work::NewIntelligentTask;
 pub(crate) use secretary_work::SecretaryWorkError;
 
 /// Capacity of the process-wide broadcast behind [`Hub::subscribe`]. A

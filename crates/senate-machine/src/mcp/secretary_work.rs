@@ -1,11 +1,14 @@
 use rmcp::schemars::JsonSchema;
-use senate_core::secretary_work::{SecretaryWorkOp, SecretaryWorkUpdate, WorkThread};
+use senate_core::secretary_work::{
+    IntelligentTaskGrant, IntelligentTaskKind, IntelligentTaskSubmission, SecretaryWorkOp,
+    SecretaryWorkUpdate, WorkThread,
+};
 use senate_core::{CommitteeId, EventId, Seq, Step};
 use serde::Deserialize;
 
 use super::{Request, SessionSelector, StepParam, parse_senator};
 
-pub(super) const HELP: &str = "Read or record work explicitly shared by this session's secretary team. Actions are members, list, read, create, claim, assign, progress, note and handoff. Use principal when this session belongs to several teams. Read needs item and can resume at the returned next offset. List can resume after the returned next ID. On create use both committee and thread to link a source. On handoff use text for the next member and omit to to leave the item unclaimed. Use the stable senator ID for to. Work text is written by team members.";
+pub(super) const HELP: &str = "Read or record work shared by this session's secretary team, or claim and submit delegated Senate intelligent tasks. Actions are members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task and fail_task. Use principal when this session belongs to several teams. For delegated tasks, use list_tasks (optional committee, task_kind, include_closed), claim_task (item, optional lease_secs), submit_task (item, attempt, submission JSON), or fail_task (item, attempt, text).";
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -24,10 +27,25 @@ pub struct SecretaryWorkParams {
     pub to: Option<String>,
     pub offset: Option<usize>,
     pub after: Option<String>,
+    pub task_kind: Option<String>,
+    pub include_closed: Option<bool>,
+    pub lease_secs: Option<u64>,
+    pub attempt: Option<u32>,
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub submission: Option<serde_json::Value>,
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub grant: Option<serde_json::Value>,
 }
 
 fn parse_id(raw: &str) -> Result<EventId, String> {
     raw.parse::<EventId>().map_err(|e| e.to_string())
+}
+
+fn parse_task_kind(raw: &str) -> Result<IntelligentTaskKind, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|_| {
+        "task_kind is semantic_triage, route_selection, memory_digest, brief_top, agreement_check or offline_cover"
+            .into()
+    })
 }
 
 impl SecretaryWorkParams {
@@ -70,6 +88,46 @@ impl SecretaryWorkParams {
                     thread,
                 }
             }
+            "list_tasks" => SecretaryWorkOp::ListIntelligentTasks {
+                committee: self
+                    .committee
+                    .map(CommitteeId::new)
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
+                kind: self.task_kind.as_deref().map(parse_task_kind).transpose()?,
+                include_closed: self.include_closed.unwrap_or(false),
+            },
+            "claim_task" => SecretaryWorkOp::ClaimIntelligentTask {
+                task: item()?,
+                id: id()?,
+                lease_secs: self.lease_secs,
+            },
+            "submit_task" => {
+                let raw = self.submission.ok_or("provide submission JSON")?;
+                let submission: IntelligentTaskSubmission = serde_json::from_value(raw)
+                    .map_err(|e| format!("invalid submission payload: {e}"))?;
+                SecretaryWorkOp::SubmitIntelligentTask {
+                    task: item()?,
+                    id: id()?,
+                    attempt: self.attempt.ok_or("provide the claimed attempt number")?,
+                    submission,
+                }
+            }
+            "fail_task" => SecretaryWorkOp::FailIntelligentTask {
+                task: item()?,
+                id: id()?,
+                attempt: self.attempt.ok_or("provide the claimed attempt number")?,
+                error: self.text.ok_or("provide the failure reason in text")?,
+            },
+            "grant_task" => {
+                let worker = parse_senator(self.to.as_deref().ok_or("name the worker in to")?)?;
+                let grant = self
+                    .grant
+                    .map(serde_json::from_value::<IntelligentTaskGrant>)
+                    .transpose()
+                    .map_err(|e| format!("invalid grant payload: {e}"))?;
+                SecretaryWorkOp::SetIntelligentGrant { worker, grant }
+            }
             action => {
                 let update = match action {
                     "claim" => SecretaryWorkUpdate::Claim,
@@ -100,7 +158,7 @@ impl SecretaryWorkParams {
                         text: self.text.ok_or("provide the handoff note")?,
                     },
                     _ => return Err(
-                        "action is members, list, read, create, claim, assign, progress, note or handoff"
+                        "action is members, list, read, create, claim, assign, progress, note, handoff, list_tasks, claim_task, submit_task or fail_task"
                             .into(),
                     ),
                 };
@@ -153,5 +211,37 @@ mod tests {
         assert_eq!(selected, session);
         assert_eq!(source.committee.as_str(), "delivery");
         assert_eq!(source.root, Seq(1));
+    }
+
+    #[test]
+    fn intelligent_task_actions_parse_into_typed_operations() {
+        let session = SessionSelector {
+            session_id: Some("sec-session".into()),
+            claude_pid: None,
+        };
+        let task_id = EventId::new();
+        let params: SecretaryWorkParams = serde_json::from_value(serde_json::json!({
+            "action": "submit_task",
+            "item": task_id,
+            "attempt": 2,
+            "submission": {
+                "kind": "brief_top",
+                "text": "1. Ship decoupled triage\n2. Verify memory fold"
+            }
+        }))
+        .unwrap();
+        let request = params.request(session).unwrap();
+        assert!(matches!(
+            request,
+            Request::SecretaryWork {
+                operation: SecretaryWorkOp::SubmitIntelligentTask {
+                    task,
+                    attempt: 2,
+                    submission: IntelligentTaskSubmission::BriefTop { .. },
+                    ..
+                },
+                ..
+            } if task == task_id
+        ));
     }
 }
