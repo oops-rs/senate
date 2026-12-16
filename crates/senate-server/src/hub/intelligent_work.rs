@@ -59,6 +59,30 @@ struct IntelligentTaskRecord {
     last_submit_op: Option<(senate_core::SenatorName, EventId)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_fail_op: Option<(senate_core::SenatorName, EventId)>,
+    /// Single-event decisions have exactly one possible log position under
+    /// commit_if_head. Persist only the lookup keys, never the submitted text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_effect: Option<PendingEffect>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingEffect {
+    seq: Seq,
+    event: EventId,
+    operation: EventId,
+}
+
+impl IntelligentTaskRecord {
+    fn complete(&mut self, actor: senate_core::SenatorName, operation: EventId, seq: Option<Seq>) {
+        self.item.state = IntelligentTaskState::Completed;
+        self.item.claim = None;
+        self.item.last_error = None;
+        self.item.completed_by = Some(actor.clone());
+        self.item.result_seq = seq;
+        self.item.updated_at = senate_log::now();
+        self.last_submit_op = Some((actor, operation));
+        self.pending_effect = None;
+    }
 }
 
 fn task_key(id: &EventId) -> String {
@@ -170,12 +194,40 @@ impl ServerHub {
         &self,
         id: &EventId,
     ) -> Result<Option<IntelligentTaskRecord>, HubError> {
-        self.store
+        let Some(value) = self
+            .store
             .registry_value(&task_key(id))
             .await
             .map_err(log_error)?
-            .map(read_task_record)
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        self.recover_task(value).await.map(Some)
+    }
+
+    // Under secretary_gate, before cancellation, lease expiry or a retry.
+    async fn recover_task(
+        &self,
+        value: serde_json::Value,
+    ) -> Result<IntelligentTaskRecord, HubError> {
+        let mut record = read_task_record(value)?;
+        if let Some(pending) = record.pending_effect.take() {
+            let event = self
+                .ask_writer(&record.item.committee, |reply| {
+                    super::CommitteeMsg::ReadEffect(pending.seq, reply)
+                })
+                .await?
+                .map_err(log_error)?;
+            if let (Some(event), Some(claim)) = (event, &record.item.claim)
+                && event.id == pending.event
+                && event.from == Address::Speaker
+                && event.meta.get(meta::ACTED_BY) == Some(&serde_json::json!(claim.worker))
+            {
+                record.complete(claim.worker.clone(), pending.operation, Some(event.seq));
+            }
+            self.save_task_record(&record).await?;
+        }
+        Ok(record)
     }
 
     async fn save_task_record(&self, record: &IntelligentTaskRecord) -> Result<(), HubError> {
@@ -398,7 +450,7 @@ impl ServerHub {
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
         let mut duplicate = None;
         for (_, value) in rows {
-            let mut record = read_task_record(value)?;
+            let mut record = self.recover_task(value).await?;
             if record.item.id == spec.id {
                 return Ok((record.item, true));
             }
@@ -460,6 +512,7 @@ impl ServerHub {
             last_claim_op: None,
             last_submit_op: None,
             last_fail_op: None,
+            pending_effect: None,
         };
         self.save_task_record(&record).await?;
         Ok(record.item)
@@ -662,7 +715,7 @@ impl ServerHub {
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
         let mut out = Vec::new();
         for (_, value) in rows {
-            let mut record = read_task_record(value)?;
+            let mut record = self.recover_task(value).await?;
             if committee.is_some_and(|c| c != &record.item.committee)
                 || kind.is_some_and(|k| k != record.item.kind)
                 || !self
@@ -931,7 +984,7 @@ impl ServerHub {
         }
         self.check_discovery(&record).await?;
         let result_seq = self
-            .validate_and_apply_submission(&record, person, actor, submission, head)
+            .validate_and_apply_submission(&record, person, actor, submission, head, &op_id)
             .await?;
         let completed_kind = record.item.kind;
         let completed_committee = record.item.committee.clone();
@@ -941,13 +994,7 @@ impl ServerHub {
             .get("trigger")
             .cloned()
             .and_then(|v| serde_json::from_value::<DigestTrigger>(v).ok());
-        record.item.state = IntelligentTaskState::Completed;
-        record.item.claim = None;
-        record.item.last_error = None;
-        record.item.completed_by = Some(actor.clone());
-        record.item.result_seq = result_seq;
-        record.item.updated_at = now;
-        record.last_submit_op = Some((actor.clone(), op_id));
+        record.complete(actor.clone(), op_id, result_seq);
         self.save_task_record(&record).await?;
         if self.built_in.is_none() && completed_kind == IntelligentTaskKind::MemoryDigest {
             // If more undigested events remain past this window (> DIGEST_WINDOW),
@@ -991,10 +1038,18 @@ impl ServerHub {
         actor: &senate_core::SenatorName,
         submission: IntelligentTaskSubmission,
         head: Seq,
+        operation: &EventId,
     ) -> Result<Option<Seq>, SecretaryWorkError> {
         let item = &record.item;
         let discovered = record.discovery_key().is_some();
-        let commit = async |event| {
+        let commit = async |event: NewEvent| {
+            let mut intent = record.clone();
+            intent.pending_effect = Some(PendingEffect {
+                seq: head.next(),
+                event: event.id.clone(),
+                operation: operation.clone(),
+            });
+            self.save_task_record(&intent).await?;
             if !self
                 .worker_authorized_for_task(person, actor, &item.committee, Some(item.kind))
                 .await?

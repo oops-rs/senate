@@ -363,3 +363,82 @@ async fn scope_revoke_settlement_and_return_fence_poll_and_submit() {
     drop(stream);
     server.running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn recover_effect_before_poll_can_cancel_a_claim_after_failed_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("desk.db");
+    let server = start(&db).await;
+    server
+        .heartbeat(ALICE, "away")
+        .await
+        .error_for_status()
+        .unwrap();
+    let hub = &server.running.hub;
+    hub.append(question("bob", agent_addr("away")))
+        .await
+        .unwrap();
+    let kind = Some(Task::SemanticTriage);
+    let tasks = list(&server, "desk", kind).await;
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    claim(&server, "desk", task).await;
+    let op = submit(
+        task,
+        ResultDraft::SemanticTriage {
+            verdict: TriageVerdict::Agent,
+            reason: "Information only".into(),
+        },
+    );
+    let before = hub.head(&committee()).await.unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    // An intent alone cannot complete a task when its log write failed.
+    conn.execute_batch(
+        "CREATE TRIGGER interrupt_effect BEFORE INSERT ON events
+        BEGIN SELECT RAISE(ABORT, 'no effect'); END;",
+    )
+    .unwrap();
+    assert!(
+        !call(&server, "desk", op.clone())
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(hub.head(&committee()).await.unwrap(), before);
+    conn.execute_batch("DROP TRIGGER interrupt_effect").unwrap();
+    let outstanding = list(&server, "desk", kind).await;
+    assert_eq!(outstanding.len(), 1);
+    assert_eq!(outstanding[0].id, task.id);
+    assert!(outstanding[0].claim.is_some());
+    conn.execute_batch("CREATE TRIGGER interrupt_receipt BEFORE UPDATE ON registry
+        WHEN NEW.key LIKE 'intelligent-task:%' AND json_extract(NEW.value, '$.item.state') = 'completed'
+        BEGIN SELECT RAISE(ABORT, 'lost receipt'); END;").unwrap();
+    assert!(
+        !call(&server, "desk", op.clone())
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(hub.head(&committee()).await.unwrap(), before.next());
+    conn.execute_batch("DROP TRIGGER interrupt_receipt")
+        .unwrap();
+    drop(conn);
+    server.running.shutdown().await.unwrap();
+    let server = start(&db).await;
+    assert!(list(&server, "desk", kind).await.is_empty());
+    let Reply::IntelligentTaskSaved {
+        task: recovered,
+        duplicate,
+    } = ok(&server, "desk", op).await
+    else {
+        panic!()
+    };
+    assert!(duplicate);
+    assert_eq!(recovered.id, task.id);
+    assert_eq!(recovered.result_seq, Some(before.next()));
+    assert_eq!(
+        server.running.hub.head(&committee()).await.unwrap(),
+        before.next()
+    );
+    server.running.shutdown().await.unwrap();
+}

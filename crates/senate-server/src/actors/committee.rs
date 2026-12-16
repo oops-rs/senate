@@ -113,6 +113,8 @@ pub(crate) enum CommitteeMsg {
     RetiredSeats(RpcReplyPort<Vec<(SenatorName, Seq)>>),
     /// Whether the committee is archived: the seq it was archived at.
     IsArchived(RpcReplyPort<Option<Seq>>),
+    /// Read behind any pending append, even if its RPC caller was cancelled.
+    ReadEffect(Seq, RpcReplyPort<Result<Option<Event>, LogError>>),
     /// Archive or unarchive the committee (the Speaker in person, checked
     /// by the caller). Refused while an agent is connected to it.
     SetArchive {
@@ -1266,6 +1268,12 @@ impl Actor for CommitteeActor {
                 seats.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
                 seats.truncate(12);
                 reply_or_log(reply, seats);
+            }
+            CommitteeMsg::ReadEffect(seq, reply) => {
+                reply_or_log(
+                    reply,
+                    state.args.store.get(&state.args.committee, seq).await,
+                );
             }
             CommitteeMsg::IsArchived(reply) => {
                 reply_or_log(reply, state.archive.archived());
