@@ -141,6 +141,8 @@ impl HostedSenate {
 /// Senate it serves.
 pub struct Machine {
     senates: Vec<HostedSenate>,
+    /// Logs opened by this machine and shared with its servers and uplink.
+    stores: Vec<Arc<dyn senate_log::LogStore>>,
     #[cfg(test)]
     observe: Option<Arc<senate_observe::Registry>>,
     /// The developer-machine side when no hosted Senate carries it.
@@ -531,6 +533,7 @@ impl Machine {
         };
         Ok(Self {
             senates,
+            stores,
             #[cfg(test)]
             observe,
             alone,
@@ -596,6 +599,7 @@ impl Machine {
         });
         Ok(Self {
             senates: Vec::new(),
+            stores: Vec::new(),
             #[cfg(test)]
             observe: None,
             alone: Some(Supervisor::start(crate::empty_hub::empty(), vec![side])),
@@ -694,6 +698,14 @@ impl Machine {
         for senate in self.senates {
             if let Err(e) = senate.daemon.shutdown().await {
                 tracing::warn!(senate = %senate.key, "stopping a hosted Senate: {e}");
+            }
+        }
+        // A local router clone or a cancelled query's blocking job can
+        // outlive the server. Finish closing SQLite before the next
+        // machine can race its WAL and shared-memory cleanup.
+        for store in self.stores {
+            if let Err(e) = store.close().await {
+                tracing::warn!("closing a hosted Senate log: {e}");
             }
         }
     }
