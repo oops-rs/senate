@@ -2964,6 +2964,26 @@ impl Store {
         )?)
     }
 
+    /// Live aliases are resolved from the committee table. For older seats
+    /// return only actual name matches, without a query per retained session.
+    pub(crate) fn context_candidates(
+        &self,
+        label: Option<&str>,
+    ) -> Result<Vec<Session>, StoreError> {
+        let Some(label) = label else {
+            return self.live_sessions();
+        };
+        let columns = self.session_cols();
+        let sql = format!(
+            "SELECT {columns} FROM sessions LEFT JOIN history_names USING(session_id)
+             WHERE state = 'live' OR agent = ?1 OR alias = ?1 OR shown = ?1"
+        );
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map([label], session_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub(crate) fn history_name(
         &self,
         id: &str,

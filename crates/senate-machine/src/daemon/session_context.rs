@@ -178,7 +178,15 @@ impl Front {
             tokio::task::spawn_blocking(move || {
                 let mut current = Vec::new();
                 let mut older = Vec::new();
-                for s in lookup.store.all_sessions().map_err(internal)? {
+                let candidate = role
+                    .as_ref()
+                    .map(|(_, chair)| chair.as_str())
+                    .or(label.as_deref());
+                for s in lookup
+                    .store
+                    .context_candidates(candidate)
+                    .map_err(internal)?
+                {
                     if lookup.hosts.unpublished(&s.session_id)
                         || committee.as_ref().is_some_and(|c| s.committee() != Some(c))
                         || actor.as_ref().is_some_and(|a| {
@@ -208,16 +216,8 @@ impl Front {
                             if primary || alias.is_some_and(|name| name.as_str() == label) {
                                 current.push(s);
                             }
-                        } else if primary
-                            || lookup
-                                .store
-                                .history_name(&s.session_id)
-                                .map_err(internal)?
-                                .is_some_and(|(a, shown)| {
-                                    shown == label
-                                        || a.as_ref().is_some_and(|a| a.as_str() == label)
-                                })
-                        {
+                        } else {
+                            // The joined query already matched this historical name.
                             older.push(s);
                         }
                     } else if s.is_live() {
@@ -444,10 +444,36 @@ mod tests {
             shared.store.set_session_state(id, SessionState::Ended)?;
         }
         assert!(inspect().await.is_err());
+        for i in 0..64 {
+            let id = format!("ended-{i}");
+            shared
+                .store
+                .upsert_session(&registration(home.path(), &id))?;
+            shared.store.set_session_state(&id, SessionState::Ended)?;
+        }
+        assert!(shared.store.context_candidates(Some("missing"))?.is_empty());
+        assert_eq!(shared.store.context_candidates(Some("reviewer"))?.len(), 2);
+        let exact = front
+            .session_context(
+                Some(std::process::id()),
+                None,
+                Default::default(),
+                Some("ended-42".into()),
+                false,
+                vec![],
+            )
+            .await?;
+        assert_eq!(exact.session_id, "ended-42");
         let first = SnapshotSlot::reserve(&front, Some(42)).unwrap();
         assert!(SnapshotSlot::reserve(&front, Some(42)).is_none());
         drop(first);
         assert!(SnapshotSlot::reserve(&front, Some(42)).is_some());
+        let active: Vec<_> = (1..=16)
+            .map(|peer| SnapshotSlot::reserve(&front, Some(peer)).unwrap())
+            .collect();
+        assert!(SnapshotSlot::reserve(&front, Some(17)).is_none());
+        drop(active);
+        assert!(SnapshotSlot::reserve(&front, Some(17)).is_some());
         Ok(())
     }
 

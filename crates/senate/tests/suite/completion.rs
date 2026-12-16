@@ -195,6 +195,7 @@ async fn bash_zsh_and_fish_complete_the_same_cli_and_live_choices() {
             (vec!["app", "open", "thread/webway/4"], "thread/webway/42"),
             (vec!["thread", "conference", "show", "conf-"], "conf-design"),
             (vec!["session", "acp", "--agent", "open"], "opencode"),
+            (vec!["context", "webway::r"], "webway::reviewer"),
             (vec!["senator", "unalias", "webway::r"], "webway::reviewer"),
             (
                 vec!["senator", "alias", "fresh", "--session", "test-"],
