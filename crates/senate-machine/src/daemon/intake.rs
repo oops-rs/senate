@@ -1045,9 +1045,8 @@ impl Shared {
         // A question covered for an away principal is not triaged: the
         // principal's own copy is, when it returns.
         let people = self.people();
-        let collaborator_person_request = self.is_non_own_person_seat_request(event)
-            && people.is_person_address(event.on_behalf_of.as_ref().unwrap_or(&event.from));
-        if (needs_triage(event, &people) || collaborator_person_request)
+        let seat_request = self.is_non_own_person_seat_request(event);
+        if (needs_triage(event, &people) || seat_request)
             && format::cover_principal(event).is_none()
         {
             match self.store.verdict(&event.committee, event.seq)? {
@@ -1063,9 +1062,7 @@ impl Shared {
                 }
                 Some(_) => {}
                 None if self.is_own_person_direct(event) => {}
-                None if self.is_non_own_person_seat_request(event)
-                    && !self.is_known_own_agent_request(event) =>
-                {
+                None if seat_request => {
                     let max_wait = if self.triaged.load(Ordering::Relaxed) {
                         self.timing.triage_wait
                     } else {
@@ -1080,9 +1077,7 @@ impl Shared {
                             to: target,
                         });
                     }
-                    // Fail closed: a non-own-person/non-own-agent root `Kind::Request`
-                    // without an explicit `TriageVerdict::Agent` grant is never
-                    // delivered unverified.
+                    // A missing verdict never authorizes execution.
                     self.store.cancel(
                         Some(&item.agent),
                         &event.committee,
@@ -2937,6 +2932,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sibling_request_cannot_outrun_or_bypass_the_office_verdict() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, pushes, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let project: CommitteeId = "project".parse()?;
+        let worker = "worker".parse()?;
+        let sibling = "alice-chair".parse()?;
+        let session =
+            shared
+                .store
+                .upsert_session(&conference_session(home.path(), &worker, &project))?;
+        lock(&mock.me)["agents"] = serde_json::json!([worker, sibling]);
+        lock(&mock.me)["office"] =
+            serde_json::json!({"speaker":"senator::alice", "kind":"person", "desk":[]});
+        lock(&mock.me)["triaged"] = serde_json::json!(false);
+        assert!(shared.refresh_me().await);
+        let request = |seq| {
+            NewEvent::new(
+                project.clone(),
+                Kind::Request,
+                Address::senator(&sibling),
+                "sibling work",
+            )
+            .to(Address::senator(&worker))
+            .into_event(Seq(seq), chrono::Utc::now())
+        };
+        let note = |req: &Event, verdict, rule| {
+            senate_core::triage_note_event(
+                &project,
+                req.seq,
+                &senate_core::ruled_triage(verdict, rule, String::new()),
+                None,
+                Locale::En,
+            )
+            .into_event(Seq(req.seq.0 + 1), chrono::Utc::now())
+        };
+
+        let status = |seq| -> anyhow::Result<_> {
+            Ok(shared.store.item(&worker, &project, seq)?.unwrap().status)
+        };
+        for (seq, early_pass) in [(1, false), (3, true)] {
+            let req = request(seq);
+            shared.store.enqueue(&worker, &req)?;
+            if early_pass {
+                shared.delivery_pass().await?;
+                assert_eq!(status(req.seq)?, ItemStatus::Pending);
+            }
+            shared.observe_task(
+                &worker,
+                &note(&req, TriageVerdict::NeedsHuman, senate_core::RULE_REQUEST),
+            )?;
+            shared.delivery_pass().await?;
+            assert_eq!(status(req.seq)?, ItemStatus::Cancelled);
+            assert!(seqs(&pushes).is_empty());
+        }
+        // An old own_agent note cannot turn a sibling into a human at handover.
+        let req = request(5);
+        shared.store.enqueue(&worker, &req)?;
+        shared.observe_task(
+            &worker,
+            &note(&req, TriageVerdict::Agent, senate_core::RULE_OWN_AGENT),
+        )?;
+        let (_, delivered) = shared
+            .hook_context(&session, HookEvent::UserPromptSubmit, false, None, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(delivered, 0);
+        assert_eq!(status(req.seq)?, ItemStatus::Cancelled);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn seat_grant_revoked_or_expired_while_hibernated_cancels_at_delivery()
     -> anyhow::Result<()> {
         use crate::ipc::Hibernation::*;
@@ -2985,11 +3051,11 @@ mod tests {
             .with_meta(meta::TRIAGE, triage_1.value())
             .into_event(Seq(4), chrono::Utc::now());
 
-        // Also an own-agent request from alice's sibling agent (RULE_OWN_AGENT), which needs no SeatGrant.
+        // A request from the seat's human owner needs no SeatGrant.
         let own_req = NewEvent::new(
             project.clone(),
             Kind::Request,
-            Address::senator(&"alice-chair".parse::<SenatorName>()?),
+            shared.person(),
             "own-agent work",
         )
         .to(Address::senator(&agent))
