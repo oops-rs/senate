@@ -569,12 +569,19 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
         };
         // Start with unscripted Brain (= Group E: Model Unavailable!)
         let brain = ScriptedBrain::new();
+        let mut config = SpeakerConfig::new(dir.path());
+        config.memory.busy_messages = 2;
+        config.memory.quiet_mins = 0;
+        // Keep the daily trigger away from this test even at the default digest hour.
+        config.memory.digest_at = (chrono::Local::now() + chrono::Duration::hours(12))
+            .format("%H:%M")
+            .to_string();
         let daemon = Assembly::new(base_senated_config(
             dir.path(),
             &dir.path().join("group_be.db"),
-            roster,
+            roster.clone(),
         ))
-        .speaker(SpeakerConfig::new(dir.path()))
+        .speaker(config)
         .secretary_dir(dir.path())
         .brain(brain.clone())
         .start()
@@ -617,8 +624,8 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
         assert!(!me_off.triaged);
         std::fs::write(&duties, "").unwrap();
 
-        // Now script Brain (= Group B: Model Available) and verify Digest parity!
-        let _ans = post_event_http(
+        // Group B. Script the result before a second participant arms the quiet timer.
+        let decision = post_event_http(
             &client,
             &daemon.base_url(),
             "alice-tok",
@@ -626,24 +633,88 @@ async fn groups_b_d_e_g_and_builtin_second_order_and_triage_duty_off() {
                 orchard.clone(),
                 Kind::Decision,
                 Address::Senator("alice".parse().unwrap()),
-                "Group B decision for built-in digest",
+                "The committee approved the release",
             ),
         )
         .await;
         brain.digests(Ok(DigestOut {
             points: vec![DigestPoint {
                 text: "Group B built-in digest".into(),
-                refs: vec![_ans.event.seq],
+                refs: vec![decision.event.seq],
             }],
             memory: vec![MemoryDraft {
-                text: "Built-in and external share identical MemoryFold validation".into(),
-                refs: vec![_ans.event.seq],
+                text: "The committee approved the release".into(),
+                refs: vec![decision.event.seq],
                 supersedes: vec![],
             }],
         }));
+        let mut events = daemon.hub.subscribe();
+        let answer = post_event_http(
+            &client,
+            &daemon.base_url(),
+            "bob-tok",
+            &NewEvent::new(
+                orchard.clone(),
+                Kind::Answer,
+                Address::Senator("bob".parse().unwrap()),
+                "Release acknowledged",
+            ),
+        )
+        .await;
+        // Settle alone may return before the timer fires. Wait for the actual commit.
+        let point = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.committee == orchard && senate_core::MemoryPayload::of(&event).is_some() {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("built-in digest did not commit memory");
         daemon.settle_speaker().await;
         assert!(daemon.hub.is_triaged(None));
+        let inputs = brain.digest_inputs();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].trigger, DigestTrigger::Quiet);
+        assert_eq!(
+            inputs[0].events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [decision.event.seq, answer.event.seq]
+        );
         daemon.shutdown().await.unwrap();
+
+        // Read the persisted effect without a running Speaker or its in-memory fold.
+        let reopened = Assembly::new(base_senated_config(
+            dir.path(),
+            &dir.path().join("group_be.db"),
+            roster,
+        ))
+        .without_speaker()
+        .start()
+        .await
+        .unwrap();
+        let log = reopened
+            .hub
+            .read(&orchard, decision.event.seq, 100)
+            .await
+            .unwrap();
+        let digests: Vec<_> = log
+            .iter()
+            .filter_map(senate_core::DigestPayload::of)
+            .collect();
+        assert_eq!(digests.len(), 1);
+        assert_eq!(digests[0].through, answer.event.seq);
+        assert_eq!(digests[0].points.len(), 1);
+        assert_eq!(digests[0].points[0].refs, [decision.event.seq]);
+        let brief = reopened.hub.brief(&orchard).await.unwrap();
+        assert_eq!(brief.memory.len(), 1);
+        let fact = &brief.memory[0];
+        assert_eq!(fact.seq, point.seq);
+        assert_eq!(fact.id, Some(point.id));
+        assert_eq!(fact.by, Address::Speaker);
+        assert_eq!(fact.text, "The committee approved the release");
+        assert_eq!(fact.refs, [decision.event.seq]);
+        reopened.shutdown().await.unwrap();
     }
 
     // --- GROUP D (External 1st + Built-in 2nd) & GROUP G (Personal Secretary Only) ---
