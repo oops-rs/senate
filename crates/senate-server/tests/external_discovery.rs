@@ -2,17 +2,18 @@
 
 #[path = "support/common.rs"]
 mod common;
+#[path = "support/work_call.rs"]
+mod work_call;
 
 use common::*;
-use reqwest::{Method, Response, StatusCode};
+use reqwest::{Response, StatusCode};
 use senate_core::secretary_work::{
     IntelligentTaskGrant, IntelligentTaskItem, IntelligentTaskKind as Task,
     IntelligentTaskSubmission as ResultDraft, SecretaryWorkOp as Op, SecretaryWorkReply as Reply,
-    SecretaryWorkRequest,
 };
 use senate_core::{
     Address, EventId, Hub, Kind, NewEvent, ProposalPayload, Source, TriagePayload, TriageVerdict,
-    api, is_provisional, meta,
+    is_provisional, meta,
 };
 use senate_log::SqliteStore;
 use std::sync::Arc;
@@ -32,16 +33,7 @@ async fn start(db: &std::path::Path) -> TestServer {
 }
 
 async fn call(server: &TestServer, actor: &str, operation: Op) -> Response {
-    server
-        .request(Method::POST, api::SECRETARY_WORK_PATH, ALICE)
-        .json(&SecretaryWorkRequest {
-            actor: path(actor),
-            principal: Some(path("alice")),
-            operation,
-        })
-        .send()
-        .await
-        .unwrap()
+    work_call::work_call(server, ALICE, actor, operation).await
 }
 
 async fn ok(server: &TestServer, actor: &str, op: Op) -> Reply {

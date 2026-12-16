@@ -250,7 +250,7 @@ Senate reuses and extends the durable `secretary_work` subsystem (`senate_core::
 
 `IntelligentTaskItem` (persisted under `intelligent-task:<EventId>` in the log store's SQLite registry) stores **reconstructible event references and revisions** — never full prompts or raw session transcripts:
 
-- `id: EventId` — deterministic derived ULID (e.g., `derived_event_id(&["task-digest", committee, from, through, revision])`).
+- `id: EventId` identifies one task. Memory tasks derive IDs from their input windows. Other discovered tasks use a separate deduplication key over kind, committee, evidence and candidate data. A cancelled claim cannot follow a fresh offer.
 - `kind: IntelligentTaskKind` — `SemanticTriage`, `RouteSelection`, `MemoryDigest`, `BriefTop`, `AgreementCheck`, or `OfflineCover`.
 - `committee: CommitteeId`, optional `thread: Option<Seq>`.
 - `input_revision: Seq` — snapshot revision (such as `MemoryFold::last_human_edit()`) checked at submission time to prevent stale overwrites.
@@ -261,11 +261,22 @@ Senate reuses and extends the durable `secretary_work` subsystem (`senate_core::
 
 | `SecretaryWorkOp` Variant | MCP `secretary_work` `action` | Caller Authority | Purpose |
 | :--- | :--- | :--- | :--- |
-| `ListIntelligentTasks { committee, kind, include_closed }` | `list_tasks` (`committee?`, `task_kind?`, `include_closed?`) | Authorized secretary, scoped worker, or human Speaker | Lists authorized open tasks; sweeps expired leases back to `Pending`; lazily discovers due `MemoryDigest` / `BriefTop` tasks when `built_in.is_none()`. |
+| `ListIntelligentTasks { committee, kind, include_closed }` | `list_tasks` (`committee?`, `task_kind?`, `include_closed?`) | Authorized secretary, scoped worker, or human Speaker | Lists authorized open tasks; sweeps expired leases back to `Pending`; discovers eligible work in the requested scope when Built-in is absent. |
 | `ClaimIntelligentTask { task, id, lease_secs }` | `claim_task` (`item`, `id?`, `lease_secs?`) | Authorized secretary, scoped worker, or human Speaker | Atomically claims a `Pending` (or lease-expired) task, increments `attempts`, and sets `lease_until` (default `120s`, clamped to `1..=900s`). Same worker may renew an active lease. |
 | `SubmitIntelligentTask { task, id, attempt, submission }` | `submit_task` (`item`, `attempt`, `submission`, `id?`) | Active claim holder with matching `attempt` | Re-verifies worker authorization, active lease, attempt fencing, input revision, and grounded `input_refs`, commits the validated domain event(s), and marks `Completed`. |
 | `FailIntelligentTask { task, id, attempt, error }` | `fail_task` (`item`, `attempt`, `text`, `id?`) | Active claim holder with matching `attempt` | Records truncated `last_error` (`<= 1024` chars), clears `claim`, and returns the task to `Pending` so another worker or retry can pick it up. |
 | `SetIntelligentGrant { worker, grant }` | Person-only IPC / HTTP (`grant_task` refused from agent sessions) | Strictly owning human `PrincipalKind::Person` | Grants or revokes (`grant: None` or empty `kinds`) an `IntelligentTaskGrant { kinds, committees }` on an external agent owned by that person. |
+
+### Discovery without Built-in
+
+An authorized Secretary calls `secretary_work(action="list_tasks")`, optionally filtered by committee and task kind. Use the returned task ID as `item` for `claim_task`, then submit a typed result with `submit_task` and the claimed attempt. The server applies the effect. A worker cannot publish a Speaker event directly.
+
+- A pending cross-principal question can require semantic triage. Deterministic rules run first.
+- The Speaker docket supplies unresolved routing choices and offline coverage for absent agents or an offline child. Routing is limited to current candidates. A covering answer is provisional.
+- Agreement checks consider recent real human chat in the same platform and group. A proposal needs evidence from two people. It grants no approval.
+- Memory digests advance oldest-first. Completing one batch can queue the next, and BriefTop uses the same committee's memory revision.
+
+For the four non-memory tasks, the server reconstructs eligibility at claim and submission. The committee writer compares the durable head with the one observed before validation and rejects an intervening append or archive. This relies on Senate's single writer per committee. A conflict requires checking the current task and evidence again. See `crates/senate-server/tests/external_discovery.rs` for the HTTP workflow and SQLite restart checks.
 
 ### Lifecycle State Machine
 
@@ -539,7 +550,7 @@ The following items are intentionally **not** part of this refactoring and remai
 
 1. **Extended Chat Cards & Multi-Turn Conversational Mode (`builtin-speaker` optional):** When `senated` runs without the in-process `senate-speaker` actor, `ChatCoordinator` handles `/bind`, `/unbind`, core slash commands (`/status`, `/brief`, `/memory`, `/forget`, `/correct`, `/decide`, `/tell`), `@bot` desk delegation, and text mirroring, whereas companion `[Agents]` group management, live debounced presence/pinned task cards, interactive v1 proposal voting cards in chat, 1:1 DM approval cards, and multi-turn `SpeakerMode::Agent` remain in the optional `senate-speaker` component. (All underlying governance proposals, agendas, standing orders, and approvals remain available via CLI, HTTP, MCP, and `Senate.app`.)
 2. **Containerized `/work` Runs (`senate-work`):** Headless container coding runs configured via `[work]` remain gated on the `builtin-speaker` compile-time feature; standard hosted native sessions (`senate spawn`) are unaffected.
-3. **Automatic Wall-Clock Digest Timer & Non-Memory Task Triggers Without Built-in:** When Built-in is disabled in standalone `senated`, due `MemoryDigest` and `BriefTop` tasks are discovered automatically on demand when an external secretary polls `secretary_work(action="list_tasks")` (and chained automatically across `> DIGEST_WINDOW` backlogs upon submission) or via `ServerHub::scan_due_memory_tasks`, rather than spawning an always-waking background timer on idle committees. The remaining `IntelligentTaskKind` variants (`SemanticTriage`, `RouteSelection`, `AgreementCheck`, `OfflineCover`) and `ServerHub::set_external_triager` provide complete durable grant/claim/lease/validation/commit contracts on `ServerHub` and MCP `secretary_work`, and are currently enqueued/registered explicitly via `ServerHub::enqueue_intelligent_task` / `set_external_triager` rather than automatic event hooks in standalone `senated`.
+3. **Polling without Built-in.** No idle timer wakes an external Secretary. Work appears when an authorized worker requests `list_tasks`. A poll does not register a triager or delay deterministic dispatch. Explicit enqueue and `set_external_triager` remain available to embedding hosts. The memory scan API covers memory tasks only.
 4. **Explicitly Deferred Future Features (Not Shipped):**
    - Automatic background "Dreaming" or autonomous cross-committee experience synthesis.
    - Vector database indexing, automatic wiki generation, or automatic edits to repository `AGENTS.md` files.
