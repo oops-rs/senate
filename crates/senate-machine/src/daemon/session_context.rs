@@ -3,7 +3,24 @@
 use super::*;
 use crate::context::{self, RefreshOptions, SessionContextReport, SessionSeatMetadata};
 
-static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Admission uses the kernel peer identity, never the unverified session
+/// string. A verified ACP adapter runs exactly one session per process.
+struct SnapshotSlot(Arc<Front>, u32);
+impl Drop for SnapshotSlot {
+    fn drop(&mut self) {
+        lock(&self.0.snapshot_peers).remove(&self.1);
+    }
+}
+impl SnapshotSlot {
+    fn reserve(front: &Arc<Front>, peer: Option<u32>) -> Option<Self> {
+        let pid = peer?;
+        let mut active = lock(&front.snapshot_peers);
+        if active.len() >= 16 || !active.insert(pid) {
+            return None;
+        }
+        Some(Self(front.clone(), pid))
+    }
+}
 
 impl Front {
     /// Verify the adapter process itself, not any descendant that could
@@ -16,10 +33,15 @@ impl Front {
         if !self.primary().config.context.enabled || peer.is_none() {
             return Ok(false);
         }
+        let Some(slot) = SnapshotSlot::reserve(self, peer) else {
+            return Ok(false);
+        };
         let front = self.clone();
+        let guard = self.primary().history_index.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let shared = front.primary();
-            let _guard = lock(&shared.history_index);
+            let _guard = guard;
             let id = &record.logical_session_id;
             let Some(session) = shared.store.session(id).map_err(internal)? else {
                 return Ok(false);
@@ -51,7 +73,7 @@ impl Front {
     }
 
     pub(super) async fn session_context(
-        &self,
+        self: &Arc<Self>,
         person_peer: Option<u32>,
         session_peer: Option<u32>,
         selector: SessionSelector,
@@ -67,6 +89,12 @@ impl Front {
             );
             IpcError::new(codes::NOT_CHAIRING, message)
         };
+        let _permit = self.context_readers.try_acquire().map_err(|_| {
+            IpcError::bad_request(locale.pick(
+                "上下文读取繁忙，请稍后重试。",
+                "Context readers are busy. Try again shortly.",
+            ))
+        })?;
         let (shared, caller) = if selector == SessionSelector::default() {
             self.refuse_agent_caller(
                 person_peer,
@@ -79,21 +107,18 @@ impl Front {
             .await?;
             (self.primary().clone(), None)
         } else {
-            let (shared, caller) = self
-                .locate_with_activity(&selector, false)
-                .ok_or_else(denied)?;
+            let front = self.clone();
+            let (shared, caller) =
+                tokio::task::spawn_blocking(move || front.locate_with_activity(&selector, false))
+                    .await
+                    .map_err(IpcError::internal)?
+                    .ok_or_else(denied)?;
             if !caller.is_live() || Shared::is_managed_acp(&caller) {
                 return Err(denied());
             }
             self.verify_session_instance(session_peer, &caller)?;
             (shared, Some(caller))
         };
-        let permit = READERS.try_acquire().map_err(|_| {
-            IpcError::bad_request(locale.pick(
-                "上下文读取繁忙，请稍后重试。",
-                "Context readers are busy. Try again shortly.",
-            ))
-        })?;
         let missing = || {
             IpcError::new(
                 codes::NO_SESSION,
@@ -128,74 +153,143 @@ impl Front {
         } else {
             None
         };
-        let exact = if let Some(id) = name.filter(|_| scope.is_none() && role.is_none()) {
-            shared.store.session(id).map_err(internal)?
+        let id = name
+            .filter(|_| scope.is_none() && role.is_none())
+            .map(str::to_owned);
+        let lookup = shared.clone();
+        let exact = tokio::task::spawn_blocking(move || match id {
+            Some(id) => lookup.store.session(&id).map_err(internal),
+            None => Ok(None),
+        })
+        .await
+        .map_err(IpcError::internal)??;
+        let session = if let Some(found) = exact {
+            found
         } else {
-            None
-        };
-        let session = if let Some(s) = exact {
-            s
-        } else {
-            let mut matches = Vec::new();
-            for s in shared.store.all_sessions().map_err(internal)? {
-                if shared.hosts.unpublished(&s.session_id)
-                    || committee.as_ref().is_some_and(|c| s.committee() != Some(c))
-                {
-                    continue;
-                }
-                let matched = if let Some((c, chair)) = &role {
-                    s.committee() == Some(c)
-                        && &s.agent == chair
-                        && (s.is_live()
-                            || shared
+            let aliases = if role.is_none() && label.is_some() {
+                shared.session_aliases().await
+            } else {
+                None
+            };
+            let lookup = shared.clone();
+            let role = role.clone();
+            let label = label.map(str::to_owned);
+            let actor = caller.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut current = Vec::new();
+                let mut older = Vec::new();
+                for s in lookup.store.all_sessions().map_err(internal)? {
+                    if lookup.hosts.unpublished(&s.session_id)
+                        || committee.as_ref().is_some_and(|c| s.committee() != Some(c))
+                        || actor.as_ref().is_some_and(|a| {
+                            a.session_id != s.session_id && a.committee() != s.committee()
+                        })
+                    {
+                        continue;
+                    }
+                    if let Some((c, chair)) = &role {
+                        if s.committee() == Some(c)
+                            && &s.agent == chair
+                            && (s.is_live()
+                                || lookup
+                                    .store
+                                    .sleeping_phase(&s.session_id)
+                                    .map_err(internal)?
+                                    .is_some())
+                        {
+                            current.push(s);
+                        }
+                    } else if let Some(label) = label.as_deref() {
+                        let primary = s.agent.as_str() == label;
+                        if s.is_live() {
+                            let alias = s
+                                .committee()
+                                .and_then(|c| aliases.as_ref()?.alias_of(c, &s.agent));
+                            if primary || alias.is_some_and(|name| name.as_str() == label) {
+                                current.push(s);
+                            }
+                        } else if primary
+                            || lookup
                                 .store
-                                .sleeping_phase(&s.session_id)
+                                .history_name(&s.session_id)
                                 .map_err(internal)?
-                                .is_some())
-                } else if let Some(label) = label {
-                    s.agent.as_str() == label
-                        || shared
-                            .store
-                            .history_name(&s.session_id)
-                            .map_err(internal)?
-                            .is_some_and(|(a, shown)| {
-                                shown == label || a.as_ref().is_some_and(|a| a.as_str() == label)
-                            })
-                } else {
-                    s.is_live()
-                };
-                if matched {
-                    matches.push(s);
+                                .is_some_and(|(a, shown)| {
+                                    shown == label
+                                        || a.as_ref().is_some_and(|a| a.as_str() == label)
+                                })
+                        {
+                            older.push(s);
+                        }
+                    } else if s.is_live() {
+                        current.push(s);
+                    }
                 }
-            }
-            if matches.len() != 1 {
-                return Err(missing());
-            }
-            matches.pop().ok_or_else(missing)?
+                let mut matches = if current.is_empty() { older } else { current };
+                if matches.len() != 1 {
+                    return Ok::<_, IpcError>(None);
+                }
+                Ok(matches.pop())
+            })
+            .await
+            .map_err(IpcError::internal)??
+            .ok_or_else(missing)?
         };
         if shared.hosts.unpublished(&session.session_id) {
             return Err(missing());
         }
         let authorize = || async {
-            if let Some(actor) = &caller {
-                if actor.session_id != session.session_id {
-                    let c = actor.committee().ok_or_else(denied)?;
-                    if session.committee() != Some(c)
-                        || shared.verified_chair(c).await?.as_ref() != Some(&actor.agent)
-                    {
-                        return Err(denied());
-                    }
+            if let Some(actor) = &caller
+                && actor.session_id != session.session_id
+            {
+                let c = actor.committee().ok_or_else(denied)?;
+                if session.committee() != Some(c)
+                    || shared.verified_chair(c).await?.as_ref() != Some(&actor.agent)
+                {
+                    return Err(denied());
                 }
-                self.verify_session_instance(session_peer, actor)?;
             }
             if let Some((c, chair)) = &role
                 && shared.verified_chair(c).await?.as_ref() != Some(chair)
             {
                 return Err(denied());
             }
-            shared.check_context_binding(&session, caller.as_ref())
+            let front = self.clone();
+            let lookup = shared.clone();
+            let actor = caller.clone();
+            let subject = session.clone();
+            tokio::task::spawn_blocking(move || {
+                lookup.check_context_binding(&subject, actor.as_ref())?;
+                if let Some(actor) = actor {
+                    front.verify_session_instance(session_peer, &actor)?;
+                }
+                Ok::<_, IpcError>(())
+            })
+            .await
+            .map_err(IpcError::internal)??;
+            if caller.is_none() {
+                self.refuse_agent_caller(
+                    person_peer,
+                    "session_context",
+                    locale.pick(
+                        "请在本人的终端中查看会话上下文。",
+                        "Inspect session context from your own terminal.",
+                    ),
+                )
+                .await?;
+            }
+            Ok(())
         };
         authorize().await?;
+        let guard = match shared.history_index.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                #[cfg(test)]
+                self.context_waiting.notify_one();
+                let guard = shared.history_index.clone().lock_owned().await;
+                authorize().await?;
+                guard
+            }
+        };
         let worker = shared.clone();
         let subject = session.clone();
         let actor = caller.clone();
@@ -206,8 +300,10 @@ impl Front {
             )
         };
         let report = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _guard = lock(&worker.history_index);
+            let _guard = guard;
+            if stopped.is_closed() {
+                return Err(failed());
+            }
             worker.check_context_binding(&subject, actor.as_ref())?;
             let seat = SessionSeatMetadata {
                 senator: Some(subject.agent.clone()),
@@ -267,6 +363,8 @@ impl Shared {
                             && s.runtime == saved.runtime
                             && s.agent == saved.agent
                             && s.committee() == saved.committee()
+                            && s.socket == saved.socket
+                            && s.claude_pid == saved.claude_pid
                             && s.transcript_path == saved.transcript_path
                             && s.state == saved.state
                             && s.started_at == saved.started_at
@@ -314,6 +412,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_alias_precedes_reused_history_and_snapshot_slots_are_bounded()
+    -> anyhow::Result<()> {
+        use senate_core::alias::{CommitteeAliases, KnownAliases};
+        let home = tempfile::tempdir()?;
+        let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
+        let shared = front.primary();
+        let committee = CommitteeId::new("team")?;
+        let inspect = || {
+            front.session_context(
+                Some(std::process::id()),
+                None,
+                Default::default(),
+                Some("team::reviewer".into()),
+                false,
+                vec![],
+            )
+        };
+        for id in ["first", "second"] {
+            shared
+                .store
+                .upsert_session(&registration(home.path(), id))?;
+            shared.store.join_session(id, &committee)?;
+            let mut table = CommitteeAliases::new();
+            table
+                .set(&committee, "reviewer".parse()?, id.parse()?)
+                .unwrap();
+            *lock(&shared.display_aliases) = Some((Instant::now(), KnownAliases::Scoped(table)));
+            assert_eq!(inspect().await.unwrap().session_id, id);
+            shared.remember_history_name(&shared.store.session(id)?.unwrap())?;
+            shared.store.set_session_state(id, SessionState::Ended)?;
+        }
+        assert!(inspect().await.is_err());
+        let first = SnapshotSlot::reserve(&front, Some(42)).unwrap();
+        assert!(SnapshotSlot::reserve(&front, Some(42)).is_none());
+        drop(first);
+        assert!(SnapshotSlot::reserve(&front, Some(42)).is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_disconnect_and_shutdown_release_queued_readers() -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let home = tempfile::tempdir_in("/tmp")?;
+        let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
+        let shared = front.primary();
+        shared
+            .store
+            .upsert_session(&registration(home.path(), "target"))?;
+        let _guard = shared.history_index.lock().await;
+        let path = home.path().join("test.sock");
+        let listener = crate::local::Listener::bind(&path)?;
+        for shutdown in [false, true] {
+            let mut client = crate::local::Stream::connect(&path).await?;
+            let (server, _) = listener.accept().await?;
+            let (stop, signal) = watch::channel(false);
+            let mut work = tokio::spawn(super::super::dispatch::serve_connection(
+                front.clone(),
+                server,
+                signal,
+            ));
+            client
+                .write_all(b"{\"op\":\"session_context\",\"target\":\"target\"}\n")
+                .await?;
+            tokio::select! {
+                _=front.context_waiting.notified()=>{},
+                result=&mut work=>panic!("connection closed before admission {result:?}"),
+            }
+            assert_eq!(front.context_readers.available_permits(), 1);
+            if shutdown {
+                stop.send_replace(true);
+            } else {
+                drop(client);
+            }
+            work.await?;
+            assert_eq!(front.context_readers.available_permits(), 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn retention_rechecks_membership_after_concurrent_acp_commit() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
@@ -325,7 +504,7 @@ mod tests {
             assert!(worker.store.all_sessions()?.is_empty());
             barrier.wait();
             barrier.wait();
-            let _guard = lock(&worker.history_index);
+            let _guard = worker.history_index.blocking_lock();
             let mut index = crate::timeline::Index::open(&worker.home)?;
             super::super::session_history::retain_registered(&worker, &mut index)?;
             Ok(index.0.query_row(
@@ -381,8 +560,7 @@ mod tests {
     async fn permission_changes_need_the_registered_adapter() -> anyhow::Result<()> {
         use ipc::AcpPermissionChange::*;
         let home = tempfile::tempdir()?;
-        let front = machines::tests::test_front_with(home.path(), "studio", None).await;
-        let front = Arc::new(front);
+        let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
         let mut reg = registration(home.path(), "adapter");
         let pid = std::process::id();
         reg.session_id = "acp:test".into();
@@ -458,7 +636,9 @@ mod tests {
                     .into())
             })
         });
-        let front = machines::tests::test_front_with(home.path(), "studio", Some(transport)).await;
+        let front = Arc::new(
+            machines::tests::test_front_with(home.path(), "studio", Some(transport)).await,
+        );
         let shared = front.primary();
         for (id, c) in [
             ("actor", "team"),
@@ -521,6 +701,18 @@ mod tests {
             assert_eq!(inspect(role).await.unwrap().session_id, "actor");
         }
         assert!(inspect("elsewhere::chair").await.is_err());
+        // Revoke between admission and the lock handoff, before any source work.
+        checks.store(0, Ordering::SeqCst);
+        let guard = shared.history_index.lock().await;
+        let mut queued = Box::pin(inspect("member"));
+        tokio::select! {
+            _=front.context_waiting.notified()=>{},
+            _=&mut queued=>panic!("did not queue behind history"),
+        }
+        checks.store(3, Ordering::SeqCst);
+        drop(guard);
+        assert!(queued.await.is_err());
+        assert_eq!(checks.load(Ordering::SeqCst), 4);
         assert_eq!(before, shared.store.session("actor")?.unwrap());
         assert!(
             front
@@ -544,7 +736,7 @@ mod tests {
     #[tokio::test]
     async fn hosted_compaction_then_shutdown_between_poll_and_commit() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
-        let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+        let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
         let shared = front.primary();
         let host = EventId::new();
         let reg = registration(home.path(), "busy");
@@ -630,7 +822,7 @@ mod tests {
     async fn hibernated_inspection_preserves_registration_and_forget_fences_pending_read()
     -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
-        let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+        let front = Arc::new(machines::tests::test_front_with(home.path(), "studio", None).await);
         let shared = front.primary();
         let host = EventId::new();
         let reg = registration(home.path(), "resting");

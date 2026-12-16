@@ -33,6 +33,10 @@ pub(crate) struct Front {
     pub(super) scope: Option<Arc<crate::win_scope::Scope>>,
     pub(super) user_presence_auth: bool,
     pub(super) scope_fixture: bool,
+    pub(super) context_readers: tokio::sync::Semaphore,
+    pub(super) snapshot_peers: Mutex<BTreeSet<u32>>,
+    #[cfg(test)]
+    pub(super) context_waiting: tokio::sync::Notify,
     pub(super) process_checks: tokio::sync::Semaphore,
     #[cfg(target_os = "macos")]
     pub(super) app_confirmations: Arc<crate::app_confirmation::Queue>,
@@ -93,6 +97,10 @@ impl Front {
             scope: None,
             user_presence_auth,
             scope_fixture: false,
+            context_readers: tokio::sync::Semaphore::new(2),
+            snapshot_peers: Mutex::default(),
+            #[cfg(test)]
+            context_waiting: Default::default(),
             process_checks: tokio::sync::Semaphore::new(4),
             #[cfg(target_os = "macos")]
             app_confirmations: Arc::default(),

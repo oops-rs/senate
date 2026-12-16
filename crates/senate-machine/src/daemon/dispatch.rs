@@ -1060,7 +1060,29 @@ fn protected_operator_class(request: &Request) -> bool {
     approval_guard::operator_only(request)
 }
 
-async fn serve_connection(
+async fn while_connected<T>(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    mut shutdown: watch::Receiver<bool>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    use tokio::io::AsyncBufReadExt;
+    let disconnected = async {
+        if let Ok(bytes) = reader.fill_buf().await
+            && !bytes.is_empty()
+        {
+            // Preserve pipelined requests for the connection's next read.
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _=shutdown.wait_for(|stop|*stop)=>None,
+        _=disconnected=>None,
+        output=work=>Some(output),
+    }
+}
+
+pub(super) async fn serve_connection(
     shared: Arc<Front>,
     stream: local::Stream,
     shutdown: watch::Receiver<bool>,
@@ -1526,7 +1548,10 @@ async fn serve_connection(
                                 } else {
                                     Request::Hook(report)
                                 };
-                                Box::pin(shared.dispatch(verified)).await
+                                if matches!(&verified,Request::SessionHook(r) if r.runtime==Runtime::Acp && r.event==HookEvent::SessionStart){
+                                    let Some(reply)=while_connected(&mut reader,shutdown.clone(),Box::pin(shared.dispatch(verified))).await else{return};
+                                    reply
+                                }else{Box::pin(shared.dispatch(verified)).await}
                             }
                             Err(error) => Reply::err(error),
                         };
@@ -1621,7 +1646,9 @@ async fn serve_connection(
                         })).await), false,
                     ),
                     Ok(Request::SessionContext {session,target,history,windows}) => (
-                        wrap(Box::pin(shared.session_context(person_peer, session_peer, session, target, history, windows)).await), false,
+                        match while_connected(&mut reader,shutdown.clone(),Box::pin(shared.session_context(person_peer,session_peer,session,target,history,windows))).await{
+                            Some(result)=>wrap(result),None=>return,
+                        },false,
                     ),
                     Ok(Request::ObserveAdmin { .. } | Request::SetCard { .. }) if !same_owner => (
                         Reply::err(IpcError::bad_request(

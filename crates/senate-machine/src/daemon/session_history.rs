@@ -308,7 +308,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
         status.active = Some(snapshot.clone());
     }
     let mut index = {
-        let _guard = lock(&shared.history_index);
+        let _guard = shared.history_index.blocking_lock();
         let mut index = Index::open_with_context(&shared.home, shared.config.context.enabled)?;
         crate::context::store::enforce_policy(&index.0, shared.config.context)?;
         snapshot.index = Index::identity(&shared.home);
@@ -326,7 +326,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                 break;
             }
             let (changed, more) = {
-                let _guard = lock(&shared.history_index);
+                let _guard = shared.history_index.blocking_lock();
                 // Recheck the live store under the same lock used by forget.
                 match shared.store.session(&old.session_id)? {
                     Some(mut session) => {
@@ -694,7 +694,7 @@ impl Shared {
         tokio::task::spawn_blocking(move || {
             // Wait for the current bounded batch. Reads may already be
             // current while a background pass is refreshing statistics.
-            let _guard = lock(&shared.history_index);
+            let _guard = shared.history_index.blocking_lock();
             let paths = Paths::new(&shared.home);
             let session = shared.timeline_session(&id)?;
             let host = shared.store.session_host(&id).map_err(internal)?;

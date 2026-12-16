@@ -624,6 +624,25 @@ fn history_choices(context: bool) -> Vec<CompletionCandidate> {
     if context {
         roles.retain(|role| role.ends_with("::chair"));
         roles.push("chair".to_owned());
+        let sessions = request::<SessionsReply>(&Request::Sessions).unwrap_or_default();
+        for (committee, alias) in sessions
+            .rows
+            .into_iter()
+            .map(|s| (s.committee, s.alias))
+            .chain(
+                sessions
+                    .local_rows
+                    .into_iter()
+                    .map(|s| (s.committee, s.alias)),
+            )
+        {
+            if let Some(alias) = alias {
+                roles.push(alias.to_string());
+                if let Some(c) = committee {
+                    roles.push(format!("{c}::{alias}"));
+                }
+            }
+        }
     }
     let rows = request::<ipc::SessionHistoryReply>(&Request::SessionHistory {
         committee: None,

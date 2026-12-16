@@ -767,7 +767,7 @@ pub(crate) struct Shared {
     desk_decisions: tokio::sync::Mutex<()>,
     session_titles: Arc<tokio::sync::Mutex<crate::timeline::TitleCache>>,
     history_titles: Mutex<crate::timeline::TitleCache>,
-    history_index: Mutex<()>,
+    history_index: Arc<tokio::sync::Mutex<()>>,
     history_background: session_history::Background,
     stats: personal_stats::Background,
     /// Each agent's latest checkpoint it wrote itself (the tool, not an
@@ -1692,7 +1692,7 @@ impl Shared {
             desk_decisions: tokio::sync::Mutex::new(()),
             session_titles: Arc::default(),
             history_titles: Mutex::default(),
-            history_index: Mutex::default(),
+            history_index: Arc::default(),
             history_background: session_history::Background::default(),
             stats: personal_stats::Background::default(),
             tool_checkpoints: Mutex::new(HashMap::new()),
