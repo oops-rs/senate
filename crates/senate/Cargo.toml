@@ -39,7 +39,6 @@ harness = false
 # read state.db, speak MCP and drive PTYs themselves.
 senate-machine = { workspace = true }
 senate-core = { workspace = true }
-agentamer = { workspace = true, features = ["acp", "acp-test-support"] }
 senate-a2a = { workspace = true }
 senate-observe.workspace = true
 senate-observe-protocol.workspace = true

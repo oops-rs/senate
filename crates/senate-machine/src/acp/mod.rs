@@ -676,7 +676,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                         }
                     }
                 }
-                command = from_ui.recv() => {
+                command = from_ui.recv(), if registered => {
                     match command {
                         None | Some(AcpCommand::Shutdown) => {
                             user_stopped = true;

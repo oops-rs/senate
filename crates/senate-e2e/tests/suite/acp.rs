@@ -207,18 +207,43 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
         .await;
     assert!(timeline.contains("reasoning"), "{timeline}");
 
-    // A file written and read through the client's fs, in the checkout.
+    // A file written and read through the client's fs, in the checkout:
+    // default Ask mode routes the host write through Senate approval first.
     bench.request(&seat, "files notes.txt").await;
-    bench
-        .wait_timeline(&seat.session_id, &["notes.txt", "read back:"])
+    let write_approval = bench.wait_approval(&seat.session_id).await;
+    assert_eq!(write_approval.kind, ApprovalKind::FileChange);
+    assert!(
+        !write_approval.params.to_string().contains("written by fake-acp"),
+        "host write approval must not leak file contents: {write_approval:?}"
+    );
+    let _: serde_json::Value = bench
+        .laptop()
+        .ipc(Request::ApproveSession {
+            senator: "tooler".parse().unwrap(),
+            decision: Decision::Allow,
+        })
         .await;
+    bench
+        .wait_timeline(&seat.session_id, &["notes.txt", "read back: written by fake-acp"])
+        .await;
+    bench.no_approvals().await;
     assert!(bench.laptop().work.join("notes.txt").exists());
 
-    // A command run through the client's terminal.
+    // A command run through the client's terminal also asks in default Ask mode.
     bench.request(&seat, "run echo terminal-ok").await;
+    let run_approval = bench.wait_approval(&seat.session_id).await;
+    assert_eq!(run_approval.kind, ApprovalKind::Command);
+    let _: serde_json::Value = bench
+        .laptop()
+        .ipc(Request::ApproveSession {
+            senator: "tooler".parse().unwrap(),
+            decision: Decision::Allow,
+        })
+        .await;
     bench
         .wait_timeline(&seat.session_id, &["terminal-ok"])
         .await;
+    bench.no_approvals().await;
 
     // An edit with its diff.
     bench.request(&seat, "edit lib.rs").await;
