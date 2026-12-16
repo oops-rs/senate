@@ -1506,11 +1506,7 @@ impl HostedModel {
             effort: other.effort.clone().or_else(|| self.effort.clone()),
             speed: other.speed.clone().or_else(|| self.speed.clone()),
             verification_warning: None,
-            acp: if other.acp.is_empty() {
-                self.acp.clone()
-            } else {
-                other.acp.clone()
-            },
+            acp: self.acp.overridden_by(&other.acp),
         }
     }
 

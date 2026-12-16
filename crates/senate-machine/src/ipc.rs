@@ -572,6 +572,21 @@ pub struct AcpLaunch {
 }
 
 impl AcpLaunch {
+    pub(crate) fn overridden_by(&self, other: &Self) -> Self {
+        let program = if other.command.is_empty() && other.agent.is_none() {
+            self
+        } else {
+            other
+        };
+        Self {
+            command: program.command.clone(),
+            agent: program.agent.clone(),
+            permission_mode: other.permission_mode.or(self.permission_mode),
+            trust_senate_tools: self.trust_senate_tools || other.trust_senate_tools,
+            require_resume: self.require_resume || other.require_resume,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }

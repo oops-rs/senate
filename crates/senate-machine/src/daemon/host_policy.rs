@@ -1312,6 +1312,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn acp_profile_overrides_are_independent() {
+        let mut cfg: crate::config::BridgeConfig = toml::from_str(
+            r#"
+person="alice"
+[local]
+[profiles.review]
+runtime="acp"
+permission_mode="read_only"
+command=["pinned"]
+note="review"
+"#,
+        )
+        .unwrap();
+        for strict in [false, true] {
+            cfg.profiles
+                .get_mut("review")
+                .unwrap()
+                .model
+                .acp
+                .require_resume = strict;
+            let mut requested = HostedModel::default();
+            requested.acp.require_resume = !strict;
+            if strict {
+                requested.acp.permission_mode = Some(crate::acp::PermissionMode::Ask);
+            }
+            let (_, _, model, _) =
+                settings_from_profile(&cfg.profiles, "review".into(), None, None, None, requested)
+                    .unwrap();
+            assert_eq!(model.acp.command, ["pinned"]);
+            assert!(model.acp.require_resume);
+            assert_eq!(
+                model.acp.permission_mode,
+                Some(if strict {
+                    crate::acp::PermissionMode::Ask
+                } else {
+                    crate::acp::PermissionMode::ReadOnly
+                })
+            );
+        }
+    }
+
+    #[test]
     fn a_profile_is_the_base_and_explicit_settings_override_it() {
         let config: crate::config::BridgeConfig = toml::from_str(
             "person = \"alice\"\n[local]\n[profiles.review]\nruntime = \"codex\"\n\

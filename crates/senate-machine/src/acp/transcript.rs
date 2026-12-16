@@ -21,6 +21,54 @@ use std::path::{Path, PathBuf};
 use agentamer::acp::{AcpEvent, NoticeLevel, StopReason, ToolStatus};
 use serde_json::{Value, json};
 
+/// Read checkpoint prefixes or the transcript tail without following links.
+pub(super) fn excerpt(
+    root: &Path,
+    subdir: Option<&str>,
+    name: &Path,
+    tail: bool,
+) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let root = root.canonicalize()?;
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut dir = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+        if let Some(component) = subdir {
+            dir = openat(dir, component, flags | OFlags::DIRECTORY, Mode::empty())?;
+        }
+        File::from(openat(dir, name, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let path = root.join(subdir.unwrap_or_default()).join(name);
+        if path.canonicalize()? != path || !path.symlink_metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let limit = if tail { 256 * 1024 } else { 16 * 1024 };
+    let skip = tail && meta.len() > limit;
+    if skip {
+        file.seek(SeekFrom::Start(meta.len() - limit))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(if skip {
+        text.split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .to_owned()
+    } else {
+        text.into_owned()
+    })
+}
+
 pub struct Transcript {
     path: PathBuf,
     file: Option<File>,

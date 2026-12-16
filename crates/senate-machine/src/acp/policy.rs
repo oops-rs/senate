@@ -82,13 +82,9 @@ pub fn matched_senate_mcp_tool(
     request: &PermissionRequest,
     managed_only: bool,
 ) -> Option<&'static str> {
-    if matches!(
+    if !matches!(
         request.tool_call.kind,
-        ToolKind::Execute
-            | ToolKind::Edit
-            | ToolKind::Delete
-            | ToolKind::Move
-            | ToolKind::SwitchMode
+        ToolKind::Read | ToolKind::Search | ToolKind::Think | ToolKind::Fetch
     ) {
         return None;
     }
@@ -234,7 +230,7 @@ mod tests {
 
     #[test]
     fn provenance_requires_both_opt_in_and_injected_senate_mcp() {
-        let req = request_with("other", "mcp__senate__whoami", None, standard_options());
+        let req = request_with("read", "mcp__senate__whoami", None, standard_options());
 
         // Not opted in.
         let (p1, _) = senate_policy(PermissionMode::Ask, false, &injected(), false);
@@ -245,7 +241,10 @@ mod tests {
         assert_eq!(p2.decide(&req), Verdict::Ask);
 
         let (p3, _) = senate_policy(PermissionMode::ReadOnly, true, &[], true);
-        assert_eq!(p3.decide(&req), selected("no"));
+        assert_eq!(
+            p3.decide(&req),
+            Policy::new(PermissionMode::ReadOnly).decide(&req)
+        );
 
         // Both opted in and Senate MCP injected.
         let (p4, _) = senate_policy(PermissionMode::Ask, true, &injected(), false);
@@ -267,13 +266,15 @@ mod tests {
             "senate: inbox",
             "  mcp__senate__post  ",
         ] {
-            let req = request_with("other", valid_title, None, standard_options());
+            let req = request_with("read", valid_title, None, standard_options());
             assert_eq!(interactive.decide(&req), selected("once"), "{valid_title}");
             assert_eq!(managed.decide(&req), selected("once"), "{valid_title}");
         }
 
         // Spoof attempts must never receive trust.
         for spoof in [
+            request_with("other", "mcp__senate__whoami", None, standard_options()),
+            request_with("future", "mcp__senate__whoami", None, standard_options()),
             request_with(
                 "other",
                 "custom_tool",
@@ -325,14 +326,14 @@ mod tests {
         // Managed seats exclude process, desk, role, and person tools.
         for &excluded in MANAGED_EXCLUDED_MCP_TOOLS {
             let title = format!("mcp__senate__{excluded}");
-            let req = request_with("other", &title, None, standard_options());
+            let req = request_with("read", &title, None, standard_options());
             assert_eq!(interactive.decide(&req), selected("once"), "{title}");
-            assert_eq!(managed.decide(&req), selected("no"), "{title}");
+            assert!(matched_senate_mcp_tool(&req, true).is_none());
         }
 
         // Never auto-select AllowAlways when AllowOnce is absent.
         let persistent_only = request_with(
-            "other",
+            "read",
             "mcp__senate__whoami",
             None,
             json!([{"optionId": "always", "name": "Always", "kind": "allow_always"}]),

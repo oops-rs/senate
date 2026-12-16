@@ -213,10 +213,20 @@ fn with_context(context: Option<&str>, text: &str) -> String {
 /// `a2a_secretaries` `env:VAR` header references).
 pub(crate) fn configured_secret_envs(paths: &Paths) -> anyhow::Result<BTreeSet<String>> {
     let mut secrets = BTreeSet::new();
-    let config_path = paths.senate_toml();
+    let config_path = paths.config();
+    for path in [paths.senate_toml(), paths.home().join("bridge.toml")] {
+        if !path.try_exists()? && std::fs::symlink_metadata(&path).is_ok() {
+            anyhow::bail!("broken machine configuration link");
+        }
+        if path == config_path {
+            break;
+        }
+    }
     let cfg = match crate::BridgeConfig::load_unchecked(&config_path) {
         Ok(cfg) => cfg,
-        Err(crate::config::ConfigError::Missing(_)) => return Ok(secrets),
+        Err(crate::config::ConfigError::Missing(_)) if !config_path.try_exists()? => {
+            return Ok(secrets);
+        }
         Err(_) => anyhow::bail!("cannot determine private environment variables from senate.toml"),
     };
     for secret in cfg
@@ -353,7 +363,8 @@ pub fn decision_outcome(request: &PermissionRequest, decision: Decision) -> Perm
 fn handoff(cwd: &Path, transcript: Option<&Path>) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(path) = transcript
-        && let Ok(text) = std::fs::read_to_string(path)
+        && let (Some(root), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(text) = transcript::excerpt(root, None, Path::new(name), true)
     {
         let recent: Vec<String> = text
             .lines()
@@ -378,7 +389,7 @@ fn handoff(cwd: &Path, transcript: Option<&Path>) -> Option<String> {
         }
     }
     for note in ["PROGRESS.md", "OPEN.md"] {
-        if let Ok(text) = std::fs::read_to_string(cwd.join(".senate").join(note)) {
+        if let Ok(text) = transcript::excerpt(cwd, Some(".senate"), Path::new(note), false) {
             let text: String = text.chars().take(4000).collect();
             parts.push(format!(".senate/{note}:\n\n{text}"));
         }
@@ -414,16 +425,11 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         !want_earlier || earlier.is_some(),
         "missing or invalid ACP session record"
     );
-    let mut launch = if options.launch.is_empty() {
-        earlier
-            .as_ref()
-            .map(|record| record.launch.clone())
-            .unwrap_or_default()
-    } else {
-        options.launch.clone()
-    };
-    launch.require_resume |=
-        options.require_resume || earlier.as_ref().is_some_and(|r| r.launch.require_resume);
+    let mut launch = earlier.as_ref().map_or_else(
+        || options.launch.clone(),
+        |r| r.launch.overridden_by(&options.launch),
+    );
+    launch.require_resume |= options.require_resume;
     let session_start = select_session_start(earlier.as_ref(), launch.require_resume)?;
     // A test names its agent: finding one on PATH would start a real one.
     anyhow::ensure!(
@@ -434,6 +440,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     );
     launch.command = presets::resolve(&launch.command, launch.agent.as_deref())
         .map_err(|error| anyhow::anyhow!(error))?;
+    launch.agent = None;
     let mut record = state::Record {
         launch: launch.clone(),
         agent_session: earlier.as_ref().and_then(|r| r.agent_session.clone()),
@@ -937,6 +944,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn handoff_rejects_symlinks_and_bounds_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let notes = root.join(".senate");
+        std::fs::create_dir(&notes).unwrap();
+        let path = root.join("history");
+        std::fs::write(
+            &path,
+            format!(
+                "{}{}\n",
+                r#"{"type":"user","text":"SECRET"}"#,
+                " ".repeat(300000)
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&path, notes.join("OPEN.md")).unwrap();
+        assert!(handoff(root, Some(&path)).is_none());
+        std::fs::rename(&notes, root.join("moved")).unwrap();
+        std::fs::write(root.join("moved/PROGRESS.md"), "SECRET").unwrap();
+        std::os::unix::fs::symlink(root.join("moved"), notes).unwrap();
+        assert!(handoff(root, None).is_none());
+    }
+
+    #[test]
     fn a_handoff_carries_the_last_exchanges_and_checkpoint_notes() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".senate")).unwrap();
@@ -989,6 +1021,11 @@ token_env = "A2A_BEARER_SECRET"
         assert!(secrets.contains("WEBHOOK_HMAC_SECRET"));
         assert!(secrets.contains("A2A_BEARER_SECRET"));
 
+        let legacy = paths.home().join("bridge.toml");
+        std::fs::rename(paths.senate_toml(), &legacy).unwrap();
+        assert_eq!(configured_secret_envs(&paths).unwrap(), secrets);
+        std::fs::write(legacy, "[broken").unwrap();
+        assert!(filtered_agent_env(&paths).is_err());
         std::fs::write(paths.senate_toml(), "[broken").unwrap();
         assert!(filtered_agent_env(&paths).is_err());
 

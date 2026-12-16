@@ -15,6 +15,17 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
+fn completed_turn(
+    reason: Option<agentamer::acp::StopReason>,
+    text: String,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        reason == Some(agentamer::acp::StopReason::EndTurn) && !text.trim().is_empty(),
+        "incomplete ACP turn ({reason:?})"
+    );
+    Ok(text)
+}
+
 struct Prompt {
     text: String,
     answer: oneshot::Sender<anyhow::Result<String>>,
@@ -265,12 +276,12 @@ impl Driver {
                     Some(AcpEvent::AgentMessage { text: chunk }) if active.is_some() => {
                         text.extend(chunk.chars().take(senate_a2a::seat::MAX_ANSWER_CHARS.saturating_sub(text.len())));
                     }
-                    Some(AcpEvent::TurnEnded { error, .. }) => {
+                    Some(AcpEvent::TurnEnded { error, stop_reason, .. }) => {
                         if let Some(answer) = active.take() {
                             let result = if error.is_some() {
                                 Err(anyhow::anyhow!("ACP turn failed"))
                             } else {
-                                Ok(std::mem::take(&mut text))
+                                completed_turn(stop_reason,std::mem::take(&mut text))
                             };
                             let _ = answer.send(result);
                         }
@@ -311,6 +322,20 @@ mod tests {
     use agentamer::acp::{PermissionRequest, Verdict};
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn incomplete_turns_cannot_complete_tasks() {
+        use agentamer::acp::StopReason::*;
+        for (stop, text) in [
+            (Cancelled, ""),
+            (MaxTokens, "partial"),
+            (Refusal, "no"),
+            (EndTurn, " "),
+        ] {
+            assert!(completed_turn(Some(stop), text.into()).is_err());
+        }
+        assert!(completed_turn(Some(EndTurn), "ok".into()).is_ok());
+    }
 
     fn sample_acp(command: &str, args: Vec<String>, cwd: Option<PathBuf>) -> Acp {
         Acp {
@@ -375,7 +400,7 @@ mod tests {
         let opt_in_policy = Driver::policy_for(&opt_in_agent, &[json!({"name":"senate"})]);
         assert_eq!(opt_in_policy.mode, PermissionMode::ReadOnly);
         assert_eq!(opt_in_policy.decide(&read), selected("once"));
-        assert_eq!(opt_in_policy.decide(&senate_tool), selected("once"));
+        assert_eq!(opt_in_policy.decide(&senate_tool), selected("no"));
         assert_eq!(
             opt_in_policy.decide(&forbidden_managed_tool),
             selected("no")
