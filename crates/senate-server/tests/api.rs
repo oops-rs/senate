@@ -244,7 +244,7 @@ async fn an_agent_is_seated_on_first_contact_by_any_request_that_acts_as_it() {
     assert!(seated(&server).await.is_empty());
 
     // A heartbeat, a stream, a cursor and an append each seat their agent.
-    beat(&server, ALICE, "a", 0).await;
+    beat(&server, ALICE, "a", &f).await;
     assert_eq!(seated(&server).await, ["a"]);
     let _stream = server.stream_as(ALICE, Some("b"), None, None).await;
     server
@@ -262,7 +262,7 @@ async fn an_agent_is_seated_on_first_contact_by_any_request_that_acts_as_it() {
     assert_eq!(seated(&server).await, ["a", "b", "c", "d"]);
 
     // Contact again: seated once. A refused request seats nothing.
-    beat(&server, ALICE, "a", 0).await;
+    beat(&server, ALICE, "a", &f).await;
     assert_eq!(server.act_as(BOB, "claude").await, StatusCode::OK);
     let refused = server
         .request(Method::POST, &heartbeat_path(&f), ALICE)
@@ -284,9 +284,9 @@ async fn an_agent_is_seated_on_first_contact_by_any_request_that_acts_as_it() {
     server.running.shutdown().await.unwrap();
 }
 
-async fn beat(server: &TestServer, token: &str, agent: &str, cursor: u64) {
+async fn beat(server: &TestServer, token: &str, agent: &str, target: &senate_core::CommitteeId) {
     let response = server
-        .request(Method::POST, &heartbeat_path(&committee()), token)
+        .request(Method::POST, &heartbeat_path(target), token)
         .json(&Heartbeat {
             dir: None,
             branch: None,
@@ -294,7 +294,7 @@ async fn beat(server: &TestServer, token: &str, agent: &str, cursor: u64) {
             paused: false,
             agent: path(agent),
             sessions: 1,
-            cursor: Seq(cursor),
+            cursor: Seq::ZERO,
             left: false,
         })
         .send()
@@ -1968,6 +1968,27 @@ async fn pending_acceptance_and_linked_downstream_mirror_lifecycle() {
         c.roster = cfg_roster.clone();
     })
     .await;
+
+    // Alice is delegating to Bob's agent. Without Bob's grant the
+    // deterministic escalation correctly takes precedence over acceptance.
+    beat(&server, BOB, "copilot", &dst_c).await;
+    let grant = senate_core::SeatGrant {
+        committee: dst_c.clone(),
+        target_seat: path("copilot"),
+        granted_by: name("bob"),
+        grantee: name("alice"),
+        include_their_agents: false,
+        expires_at: None,
+        note: None,
+    };
+    let granted = server
+        .post_event(
+            BOB,
+            &NewEvent::new(dst_c.clone(), Kind::Note, person_addr("bob"), "grant")
+                .with_meta(meta::SEAT_GRANT, grant.value()),
+        )
+        .await;
+    assert_eq!(granted.status(), StatusCode::OK);
 
     // 1. Downstream thread with awaiting_acceptance: true stays unsettled in PendingAcceptance.
     let dst_root = server
