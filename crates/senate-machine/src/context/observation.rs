@@ -33,7 +33,7 @@ pub const MAX_COMPARISON_WINDOW: u64 = 128;
 
 const MAX_BOUNDARIES: usize = 128;
 const MAX_WINDOW_RING: usize = 128;
-const MAX_BOUNDARY_WINDOW: usize = 64;
+const MAX_BOUNDARY_WINDOW: usize = MAX_WINDOW_RING;
 const MAX_PENDING_CALLS: usize = 128;
 const MAX_FINGERPRINT_RING: usize = 256;
 
@@ -119,9 +119,6 @@ impl TokenUsageView {
 pub enum OccupancySource {
     /// Authoritative live ACP `usage_update` (`used / size`).
     AcpLive,
-    /// Latest cache-inclusive request input in the current segment compared
-    /// against the runtime-reported model context window.
-    LastRequestInput,
 }
 
 /// Current context-window capacity and occupancy, strictly separated from
@@ -226,10 +223,6 @@ pub struct CompactionBoundaryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
     pub source: BoundaryObservationSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_window_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +356,7 @@ pub struct RequestWindowEntry {
     pub request_ordinal: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    pub model: Option<String>,
     pub segment: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
@@ -422,6 +416,7 @@ pub enum CoverageState {
 #[serde(rename_all = "snake_case")]
 pub enum ContextUnavailableReason {
     Disabled,
+    CatchingUp,
     NoTranscriptSource,
     NativeAcpOnly,
     MissingIdentity,
@@ -453,6 +448,10 @@ pub struct ObservationQualityView {
     pub order_uncertain: bool,
     #[serde(default)]
     pub diagnostics_count: u64,
+    #[serde(default)]
+    pub missing_timestamp: bool,
+    #[serde(default)]
+    pub missing_usage: bool,
     #[serde(default)]
     pub sidechain_excluded: u64,
     #[serde(default)]
@@ -501,7 +500,8 @@ pub struct ContextObservationState {
     pub unknown_boundaries: u64,
     pub total_boundaries_observed: u64,
     pub current_segment: u64,
-    pub has_boundary_since_last_request: bool,
+    pub missing_timestamp: bool,
+    pub missing_usage: bool,
     pub requests_since_last_boundary: u64,
     pub tool_calls_since_last_boundary: u64,
     pub tool_output_bytes_since_last_boundary: u64,
@@ -540,6 +540,12 @@ impl ContextObservationState {
             return;
         }
 
+        if matches!(event.kind, Kind::Usage | Kind::Compaction(_)) && event.timestamp.is_none() {
+            self.missing_timestamp = true;
+        }
+        if matches!(event.kind, Kind::Snapshot) && event.usage.is_none() {
+            self.missing_usage = true;
+        }
         if let Kind::Compaction(raw_kind) = event.kind {
             let seg_requests = self.requests_since_last_boundary;
             let seg_tools = self.tool_calls_since_last_boundary;
@@ -587,8 +593,6 @@ impl ContextObservationState {
                     .clone()
                     .or_else(|| self.snapshot.session_id.clone()),
                 source: BoundaryObservationSource::from_runtime(self.runtime),
-                window_id: event.window_id.clone(),
-                previous_window_id: event.previous_window_id.clone(),
                 before_input_tokens,
                 after_input_tokens: None,
                 previous_peak_input_tokens,
@@ -603,7 +607,7 @@ impl ContextObservationState {
             self.boundaries.push_back(record);
 
             self.current_segment += 1;
-            self.has_boundary_since_last_request = true;
+            self.pending_calls.clear();
             self.requests_since_last_boundary = 0;
             self.tool_calls_since_last_boundary = 0;
             self.tool_output_bytes_since_last_boundary = 0;
@@ -612,16 +616,17 @@ impl ContextObservationState {
         }
 
         let requests_before = self.snapshot.requests;
+        let was_uncertain = self.snapshot.order_uncertain;
         self.snapshot.observe(event);
         let requests_after = self.snapshot.requests;
 
-        if self.snapshot.order_uncertain
-            && let Some(last) = self.boundaries.back_mut()
-        {
-            last.order_uncertain = true;
-            last.before_input_tokens = None;
-            last.after_input_tokens = None;
-            last.previous_peak_input_tokens = None;
+        if self.snapshot.order_uncertain && !was_uncertain {
+            for last in &mut self.boundaries {
+                last.order_uncertain = true;
+                last.before_input_tokens = None;
+                last.after_input_tokens = None;
+                last.previous_peak_input_tokens = None;
+            }
         }
 
         match event.kind {
@@ -630,7 +635,6 @@ impl ContextObservationState {
                     return;
                 };
                 if requests_after > requests_before {
-                    self.has_boundary_since_last_request = false;
                     self.requests_since_last_boundary += 1;
                     if self.requests_since_last_boundary == 1
                         && !self.snapshot.order_uncertain
@@ -643,6 +647,7 @@ impl ContextObservationState {
                     let entry = RequestWindowEntry {
                         request_ordinal: requests_after,
                         request_id: event.request_id.clone(),
+                        model: self.snapshot.model.clone(),
                         segment: self.current_segment,
                         timestamp: event.timestamp.clone(),
                         usage: TokenUsageView::from_agentamer(raw_usage),
@@ -662,7 +667,11 @@ impl ContextObservationState {
                         self.post_boundary_window.push_back(entry);
                     }
                 } else if let Some(req_id) = event.request_id.as_deref() {
-                    for ring in [&mut self.window_ring, &mut self.post_boundary_window] {
+                    for ring in [
+                        &mut self.window_ring,
+                        &mut self.pre_boundary_window,
+                        &mut self.post_boundary_window,
+                    ] {
                         if let Some(existing) = ring
                             .iter_mut()
                             .rev()
@@ -673,10 +682,11 @@ impl ContextObservationState {
                     }
                     if !self.snapshot.order_uncertain
                         && let Some(last_boundary) = self.boundaries.back_mut()
-                        && let Some(after) =
-                            self.snapshot.last_compaction.as_ref().and_then(|b| b.after)
+                        && let Some(updated) = self.snapshot.last_compaction.as_ref()
                     {
-                        last_boundary.after_input_tokens = Some(after);
+                        last_boundary.before_input_tokens = updated.before;
+                        last_boundary.after_input_tokens = updated.after;
+                        last_boundary.previous_peak_input_tokens = updated.previous_peak;
                     }
                 }
             }
@@ -689,7 +699,9 @@ impl ContextObservationState {
                     *entry.tool_calls += 1;
                     *entry.read_calls += is_read;
                 });
-                if let Some(call_id) = event.call_id.as_ref() {
+                if self.fingerprints_enabled
+                    && let Some(call_id) = event.call_id.as_ref()
+                {
                     if self.pending_calls.len() >= MAX_PENDING_CALLS {
                         self.pending_calls.pop_front();
                     }
@@ -726,6 +738,7 @@ impl ContextObservationState {
                 let mut repeated_read_hit = 0u64;
 
                 if self.fingerprints_enabled
+                    && paired.is_some()
                     && event.status == Some(Status::Success)
                     && let Some(res_fp) = event.fingerprint
                 {
@@ -848,6 +861,9 @@ impl ContextObservationState {
     /// Compute pre- vs post-boundary request-window comparisons for the latest
     /// observed compaction or checkpoint boundary, if one exists.
     pub fn latest_boundary_comparisons(&self, windows: &[u64]) -> Vec<BoundaryWindowComparison> {
+        if self.snapshot.order_uncertain {
+            return Vec::new();
+        }
         let Some(boundary) = self.boundaries.back() else {
             return Vec::new();
         };
@@ -876,149 +892,6 @@ impl ContextObservationState {
             })
             .collect()
     }
-
-    pub(super) fn to_stored_parts(&self) -> StoredStateParts {
-        StoredStateParts {
-            snapshot: StoredSnapshotBlob {
-                snapshot: self.snapshot.clone(),
-                runtime: self.runtime,
-                semantic_compactions: self.semantic_compactions,
-                checkpoints: self.checkpoints,
-                micro_compactions: self.micro_compactions,
-                unknown_boundaries: self.unknown_boundaries,
-                total_boundaries_observed: self.total_boundaries_observed,
-                current_segment: self.current_segment,
-                has_boundary_since_last_request: self.has_boundary_since_last_request,
-                requests_since_last_boundary: self.requests_since_last_boundary,
-                tool_calls_since_last_boundary: self.tool_calls_since_last_boundary,
-                tool_output_bytes_since_last_boundary: self.tool_output_bytes_since_last_boundary,
-            },
-            boundaries: self.boundaries.clone(),
-            window_ring: StoredWindowRingBlob {
-                window_ring: self.window_ring.clone(),
-                pre_boundary_window: self.pre_boundary_window.clone(),
-                post_boundary_window: self.post_boundary_window.clone(),
-            },
-            tool_summary: StoredToolSummaryBlob {
-                categories: self.categories,
-                interrupted_results: self.interrupted_results,
-                fingerprints_enabled: self.fingerprints_enabled,
-                repeated_result_calls: self.repeated_result_calls,
-                repeated_result_bytes: self.repeated_result_bytes,
-                repeated_read_calls: self.repeated_read_calls,
-                repeated_read_equal_results: self.repeated_read_equal_results,
-                repeated_read_changed_results: self.repeated_read_changed_results,
-                pending_segment_tools: self.pending_segment_tools,
-                pending_calls: self.pending_calls.clone(),
-                recent_result_fingerprints: self.recent_result_fingerprints.clone(),
-                recent_read_pairs: self.recent_read_pairs.clone(),
-            },
-            diagnostics: StoredDiagnosticsBlob {
-                more_pending: self.more_pending,
-                pending_tail: self.snapshot.pending,
-                order_uncertain: self.snapshot.order_uncertain,
-                diagnostics_count: self.snapshot.diagnostics,
-                sidechain_excluded: self.snapshot.excluded,
-                missing_volume_events: self.snapshot.volume.missing,
-                last_observed_at: self.last_observed_at,
-            },
-        }
-    }
-
-    pub(super) fn from_stored_parts(parts: StoredStateParts) -> Self {
-        Self {
-            snapshot: parts.snapshot.snapshot,
-            runtime: parts.snapshot.runtime,
-            fingerprints_enabled: parts.tool_summary.fingerprints_enabled,
-            semantic_compactions: parts.snapshot.semantic_compactions,
-            checkpoints: parts.snapshot.checkpoints,
-            micro_compactions: parts.snapshot.micro_compactions,
-            unknown_boundaries: parts.snapshot.unknown_boundaries,
-            total_boundaries_observed: parts.snapshot.total_boundaries_observed,
-            current_segment: parts.snapshot.current_segment,
-            has_boundary_since_last_request: parts.snapshot.has_boundary_since_last_request,
-            requests_since_last_boundary: parts.snapshot.requests_since_last_boundary,
-            tool_calls_since_last_boundary: parts.snapshot.tool_calls_since_last_boundary,
-            tool_output_bytes_since_last_boundary: parts
-                .snapshot
-                .tool_output_bytes_since_last_boundary,
-            interrupted_results: parts.tool_summary.interrupted_results,
-            categories: parts.tool_summary.categories,
-            boundaries: parts.boundaries,
-            window_ring: parts.window_ring.window_ring,
-            pre_boundary_window: parts.window_ring.pre_boundary_window,
-            post_boundary_window: parts.window_ring.post_boundary_window,
-            pending_segment_tools: parts.tool_summary.pending_segment_tools,
-            pending_calls: parts.tool_summary.pending_calls,
-            recent_result_fingerprints: parts.tool_summary.recent_result_fingerprints,
-            recent_read_pairs: parts.tool_summary.recent_read_pairs,
-            repeated_result_calls: parts.tool_summary.repeated_result_calls,
-            repeated_result_bytes: parts.tool_summary.repeated_result_bytes,
-            repeated_read_calls: parts.tool_summary.repeated_read_calls,
-            repeated_read_equal_results: parts.tool_summary.repeated_read_equal_results,
-            repeated_read_changed_results: parts.tool_summary.repeated_read_changed_results,
-            more_pending: parts.diagnostics.more_pending,
-            last_observed_at: parts.diagnostics.last_observed_at,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct StoredSnapshotBlob {
-    snapshot: ContextSnapshot,
-    runtime: Runtime,
-    semantic_compactions: u64,
-    checkpoints: u64,
-    micro_compactions: u64,
-    unknown_boundaries: u64,
-    total_boundaries_observed: u64,
-    current_segment: u64,
-    has_boundary_since_last_request: bool,
-    requests_since_last_boundary: u64,
-    tool_calls_since_last_boundary: u64,
-    tool_output_bytes_since_last_boundary: u64,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub(super) struct StoredWindowRingBlob {
-    window_ring: VecDeque<RequestWindowEntry>,
-    pre_boundary_window: VecDeque<RequestWindowEntry>,
-    post_boundary_window: VecDeque<RequestWindowEntry>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub(super) struct StoredToolSummaryBlob {
-    categories: ToolCategoryCounts,
-    interrupted_results: u64,
-    fingerprints_enabled: bool,
-    repeated_result_calls: u64,
-    repeated_result_bytes: u64,
-    repeated_read_calls: u64,
-    repeated_read_equal_results: u64,
-    repeated_read_changed_results: u64,
-    pending_segment_tools: PendingSegmentTools,
-    pending_calls: VecDeque<PendingCallRecord>,
-    recent_result_fingerprints: VecDeque<[u8; 32]>,
-    recent_read_pairs: VecDeque<ReadFingerprintPair>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub(super) struct StoredDiagnosticsBlob {
-    more_pending: bool,
-    pending_tail: bool,
-    order_uncertain: bool,
-    diagnostics_count: u64,
-    sidechain_excluded: u64,
-    missing_volume_events: u64,
-    last_observed_at: Option<DateTime<Utc>>,
-}
-
-pub(super) struct StoredStateParts {
-    pub snapshot: StoredSnapshotBlob,
-    pub boundaries: VecDeque<CompactionBoundaryRecord>,
-    pub window_ring: StoredWindowRingBlob,
-    pub tool_summary: StoredToolSummaryBlob,
-    pub diagnostics: StoredDiagnosticsBlob,
 }
 
 struct PendingViewMut<'a> {

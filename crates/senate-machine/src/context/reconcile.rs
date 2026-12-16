@@ -11,10 +11,7 @@
 //!    `native_session_id`, it takes precedence for `context` occupancy while
 //!    native transcript aggregates independently populate `request_activity`,
 //!    `compaction`, and `tool_activity`.
-//! 3. Otherwise, `context` reports `OccupancySource::LastRequestInput` only
-//!    when both `context_window` capacity and a current-segment
-//!    `last_request.input` are known; unknown capacity or occupancy remains
-//!    `None` (`Context: Unknown`).
+//! 3. Native request sizes never establish live occupancy.
 
 use chrono::{DateTime, Utc};
 use senate_core::{CommitteeId, SenatorName};
@@ -55,7 +52,7 @@ impl AcpOccupancyRecord {
         }
         match (&self.native_session_id, &identity.native_session_id) {
             (Some(a), Some(b)) => a == b,
-            _ => true,
+            _ => false,
         }
     }
 }
@@ -216,16 +213,14 @@ fn build_context_window(
     acp: Option<&AcpOccupancyRecord>,
 ) -> ContextWindowView {
     let window_changes = native.map_or(0, |n| n.snapshot.window_changes);
-    if let Some(acp) = acp
-        && acp.window_size_tokens > 0
-    {
+    if let Some(acp) = acp {
         let cap = acp.window_size_tokens;
         let used = acp.used_tokens;
         return ContextWindowView {
             capacity_tokens: Some(cap),
             occupancy_tokens: Some(used),
             remaining_tokens: cap.checked_sub(used),
-            occupancy_pct: Some((used as f64 / cap as f64) * 100.0),
+            occupancy_pct: (cap > 0).then(|| (used as f64 / cap as f64) * 100.0),
             source: Some(OccupancySource::AcpLive),
             observed_at: Some(acp.observed_at),
             window_changes,
@@ -236,32 +231,21 @@ fn build_context_window(
         return ContextWindowView::default();
     };
     let capacity = native.snapshot.context_window.filter(|&c| c > 0);
-    // Never treat pre-compaction input as current post-compaction occupancy,
-    // and never use cumulative `recorded` tokens as occupancy.
-    let current_input = (!native.has_boundary_since_last_request)
-        .then(|| native.snapshot.last_request.and_then(|u| u.input))
-        .flatten();
-
-    match (capacity, current_input) {
-        (Some(cap), Some(used)) => ContextWindowView {
-            capacity_tokens: Some(cap),
-            occupancy_tokens: Some(used),
-            remaining_tokens: cap.checked_sub(used),
-            occupancy_pct: Some((used as f64 / cap as f64) * 100.0),
-            source: Some(OccupancySource::LastRequestInput),
-            observed_at: native.last_observed_at,
-            window_changes,
-        },
-        (cap, _) => ContextWindowView {
-            capacity_tokens: cap,
-            occupancy_tokens: None,
-            remaining_tokens: None,
-            occupancy_pct: None,
-            source: None,
-            observed_at: native.last_observed_at,
-            window_changes,
-        },
+    ContextWindowView {
+        capacity_tokens: capacity,
+        observed_at: native.last_observed_at,
+        window_changes,
+        ..Default::default()
     }
+}
+
+fn safe_model(model: &str) -> Option<String> {
+    (!model.is_empty()
+        && model.len() <= 100
+        && model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-:".contains(&c)))
+    .then(|| model.to_owned())
 }
 
 fn build_request_activity(
@@ -270,7 +254,7 @@ fn build_request_activity(
 ) -> RequestActivityView {
     let Some(native) = native else {
         return RequestActivityView {
-            model: acp.and_then(|a| a.model.clone()),
+            model: acp.and_then(|a| a.model.as_deref()).and_then(safe_model),
             ..RequestActivityView::default()
         };
     };
@@ -288,7 +272,9 @@ fn build_request_activity(
         model: snap
             .model
             .clone()
-            .or_else(|| acp.and_then(|a| a.model.clone())),
+            .or_else(|| acp.and_then(|a| a.model.clone()))
+            .as_deref()
+            .and_then(safe_model),
         model_changes: snap.model_changes,
     }
 }
@@ -385,6 +371,9 @@ fn build_quality(
                 (a, b) => a.or(b),
             };
             let partial = unavailable_reason.is_some()
+                || native.missing_timestamp
+                || native.missing_usage
+                || snap.requests == 0
                 || snap.incomplete_requests > 0
                 || snap.diagnostics > 0
                 || snap.pending
@@ -408,6 +397,10 @@ fn build_quality(
                 more_pending: native.more_pending,
                 order_uncertain: snap.order_uncertain,
                 diagnostics_count: snap.diagnostics,
+                missing_timestamp: native.missing_timestamp,
+                missing_usage: native.missing_usage
+                    || snap.requests == 0
+                    || snap.incomplete_requests > 0,
                 sidechain_excluded: snap.excluded,
                 missing_volume_events: snap.volume.missing,
                 acp_live_present,

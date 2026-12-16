@@ -303,6 +303,7 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
     let mut index = {
         let _guard = lock(&shared.history_index);
         let mut index = Index::open(&shared.home)?;
+        crate::context::store::enforce_policy(&index.0, shared.config.context)?;
         snapshot.index = Index::identity(&shared.home);
         index.retain(&sessions.iter().map(|s| s.session_id.as_str()).collect())?;
         index
@@ -331,7 +332,8 @@ fn refresh_index(shared: &Shared, shutdown: &watch::Receiver<bool>) -> anyhow::R
                                 &session,
                                 shared.config.context,
                                 || *shutdown.borrow(),
-                            )?;
+                            )
+                            .unwrap_or(false);
                         }
                         (changed, more)
                     }

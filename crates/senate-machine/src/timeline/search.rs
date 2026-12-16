@@ -229,8 +229,7 @@ impl Index {
             let mut stmt = self.0.prepare(
                 "SELECT session_id FROM sources
                  UNION SELECT id FROM stat_sessions
-                 UNION SELECT session_id FROM context_observations
-                 UNION SELECT session_id FROM context_keys",
+                 UNION SELECT session_id FROM context_observations",
             )?;
             stmt.query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?

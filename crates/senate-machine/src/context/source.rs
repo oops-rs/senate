@@ -9,7 +9,7 @@
 //!    source continuity (runtime, path, device/inode/size/mtime stamps, and
 //!    fingerprint mode), distinct from `native_session_id`.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -72,27 +72,6 @@ impl FileObservationStamp {
             modified_secs,
             modified_nanos,
         }
-    }
-
-    /// Verify `path` is a regular file without following symlinks or blocking on
-    /// FIFOs/devices, returning its observation stamp.
-    pub fn read_regular_no_follow(path: &Path) -> io::Result<Self> {
-        let link_meta = fs::symlink_metadata(path)?;
-        if !link_meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "transcript source is not a regular file",
-            ));
-        }
-        let file = crate::fsmode::no_follow(OpenOptions::new().read(true)).open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.dev() != link_meta.dev() || meta.ino() != link_meta.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "transcript source changed during regular-file verification",
-            ));
-        }
-        Ok(Self::from_metadata(&meta))
     }
 }
 
@@ -233,27 +212,6 @@ pub fn resolve_identity(home: &Path, session: &Session) -> SessionIdentityBindin
     }
 }
 
-fn resolve_agy_path(home: &Path, session: &Session, native_id: &str) -> Option<PathBuf> {
-    let filename = format!("{native_id}.db");
-    if let Some(hint) = session.transcript_path.as_deref().map(Path::new)
-        && hint.is_absolute()
-        && hint
-            .file_name()
-            .is_some_and(|name| name == filename.as_str())
-    {
-        return Some(hint.to_owned());
-    }
-    let fixture_profile = home.join("fixture-agy-profile");
-    if fixture_profile.is_dir()
-        && let Some(path) =
-            agentamer::harness::agy::conversation_db_path(&fixture_profile, native_id)
-        && path.exists()
-    {
-        return Some(path);
-    }
-    crate::timeline::path(session)
-}
-
 /// Authorize and resolve a transcript source strictly from a trusted [`Session`]
 /// record. Never accepts a caller-supplied filesystem path.
 pub fn resolve_authorized_source(
@@ -312,24 +270,22 @@ pub fn resolve_authorized_source(
                     return Err(ContextUnavailableReason::SessionMismatch);
                 }
             }
-            resolve_agy_path(home, session, &native_id)
-                .ok_or(ContextUnavailableReason::NoTranscriptSource)?
+            crate::timeline::path(session).ok_or(ContextUnavailableReason::NoTranscriptSource)?
         }
         Runtime::Acp => return Ok(ResolvedSessionSource::AcpOnly(identity)),
     };
 
-    let main_stamp = FileObservationStamp::read_regular_no_follow(&path)
-        .map_err(|_| ContextUnavailableReason::SourceUnavailable)?;
-    let wal_stamp = if session.runtime == Runtime::Agy {
+    // Never raw-open and close SQLite in this process. That can drop
+    // POSIX locks belonging to another connection. Agentamer opens NOFOLLOW.
+    let source_identity =
+        TranscriptSourceIdentity::peek(path.clone(), session.runtime, fingerprint_key.is_some())
+            .map_err(|_| ContextUnavailableReason::SourceUnavailable)?;
+    if session.runtime == Runtime::Agy {
         for suffix in ["-shm", "-journal"] {
-            let _ = read_optional_sidecar(&path, suffix)
+            read_optional_sidecar(&path, suffix)
                 .map_err(|_| ContextUnavailableReason::SourceUnavailable)?;
         }
-        read_optional_sidecar(&path, "-wal")
-            .map_err(|_| ContextUnavailableReason::SourceUnavailable)?
-    } else {
-        None
-    };
+    }
 
     let mut source = match session.runtime {
         Runtime::Codex => Source::codex(&path).expect_session(&native_id),
@@ -340,14 +296,6 @@ pub fn resolve_authorized_source(
     if let Some(key) = fingerprint_key {
         source = source.fingerprints(key);
     }
-
-    let source_identity = TranscriptSourceIdentity {
-        runtime: session.runtime,
-        path,
-        main_stamp,
-        wal_stamp,
-        fingerprints_enabled: fingerprint_key.is_some(),
-    };
 
     Ok(ResolvedSessionSource::Transcript(Box::new(
         AuthorizedTranscriptSource {

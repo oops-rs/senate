@@ -10,14 +10,13 @@
 //! raw serialized cursors, and HMAC keys never enter observation records, logs,
 //! diagnostics, IPC payloads, or CLI reports.
 
-pub mod cursor;
+mod cursor;
 pub mod observation;
 pub mod reconcile;
 pub mod source;
 pub mod store;
 pub mod summary;
 
-pub use cursor::{SealedCursor, SessionFingerprintKey, StoredObservation};
 pub use observation::{
     BoundaryObservationSource, BoundaryWindowComparison, CompactionBoundaryKind,
     CompactionBoundaryRecord, CompactionSummaryView, ContextObservationState,
@@ -34,11 +33,9 @@ pub use source::{
     AuthorizedTranscriptSource, FileObservationStamp, ResolvedSessionSource,
     SessionIdentityBinding, TranscriptSourceIdentity, resolve_authorized_source, resolve_identity,
 };
-pub use store::{
-    BACKGROUND_MAX_BATCHES, ON_DEMAND_MAX_BATCHES, RefreshOptions, observe_session,
-    record_acp_occupancy, rotate_fingerprint_key,
-};
-pub use summary::{
-    ShadowAccountingDifference, ShadowStatsComparison, format_bytes, format_context_report,
-    format_number, shadow_compare_stats,
-};
+pub use store::{ON_DEMAND_MAX_BATCHES, RefreshOptions, observe_session, record_acp_occupancy};
+pub use summary::{format_bytes, format_context_report, format_number};
+#[cfg(test)]
+mod shadow;
+#[cfg(test)]
+mod tests;

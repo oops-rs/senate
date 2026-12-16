@@ -2882,6 +2882,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rmcp",
+ "ring",
  "rusqlite",
  "rustix",
  "rustls",

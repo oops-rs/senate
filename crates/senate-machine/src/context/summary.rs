@@ -1,178 +1,14 @@
-//! Shadow differential statistics comparison and localized report formatting.
-//!
-//! Compares Senate's existing `stats/scan.rs` + `timeline` reader against
-//! [`agentamer::transcript`] on isolated fixtures without touching live
-//! `session-search.sqlite` or `state.db` tables, and renders
-//! [`SessionContextReport`] for `senate context`.
-
-use std::path::Path;
-
-use agentamer::transcript::{Cursor, Limits, Source, Transcript};
+//! Localized context reports.
 use chrono::{DateTime, Utc};
 use senate_core::Locale;
-use serde::{Deserialize, Serialize};
 
 use super::observation::{
-    BoundaryWindowComparison, CompactionBoundaryKind, ContextObservationState,
-    ContextUnavailableReason, CoverageState, OccupancySource, WindowStatsView,
+    BoundaryWindowComparison, CompactionBoundaryKind, ContextUnavailableReason, CoverageState,
+    OccupancySource, WindowStatsView,
 };
 use super::reconcile::SessionContextReport;
-use crate::session::Runtime;
+
 use crate::terminal::{self, Terminal};
-
-/// Documented semantic or defect difference detected during shadow comparison
-/// between `stats/scan.rs` and `agentamer::transcript`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShadowAccountingDifference {
-    /// Codex total-only `token_count` snapshot charged in legacy `stats::Scan`
-    /// while `agentamer` records `reported` totals with 0 observed requests.
-    CodexTotalOnlySnapshot,
-    /// Codex cumulative counter reset ignored without rebasing in legacy
-    /// `stats::Scan` while `agentamer` tracks `counter_resets` and per-request usage.
-    CodexCounterReset,
-    /// Codex foreign `thread_id` record filtered by `agentamer` but extracted
-    /// before thread filtering in legacy `stats::Scan`.
-    CodexForeignThreadOrInputDelta,
-    /// Claude record missing cache creation/read fields assumed `0` in legacy
-    /// `stats::Scan` while `agentamer` marks `incomplete_requests` with `input = None`.
-    ClaudeMissingCacheComponent,
-    /// Claude streaming `(requestId, message.id)` correlation vs legacy
-    /// `message.id` `max()` merge or missing-timestamp skip.
-    ClaudeStreamingOrTimestampDelta,
-    /// Agy generation lacking its own timestamp uses linked-step timestamp
-    /// fallback in legacy `stats::Scan`.
-    AgyTimestampOrRevisionDelta,
-    /// Legacy timeline counts multiple presentation notices (`compacted` +
-    /// `context_compacted`, or `compact_boundary` + `isCompactSummary`) for one
-    /// semantic compaction boundary.
-    CompactionNoticesDeduplicated,
-}
-
-/// Side-by-side result of scanning one transcript source with both Senate's
-/// legacy `stats::Scan` and `agentamer::transcript`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShadowStatsComparison {
-    pub runtime: Runtime,
-    pub legacy_input_tokens: u64,
-    pub legacy_output_tokens: u64,
-    pub legacy_token_points: u64,
-    pub legacy_compaction_notices: u64,
-    pub agentamer_recorded_input: Option<u64>,
-    pub agentamer_recorded_output: Option<u64>,
-    pub agentamer_reported_input: Option<u64>,
-    pub agentamer_reported_output: Option<u64>,
-    pub agentamer_observed_requests: u64,
-    pub agentamer_incomplete_requests: u64,
-    pub agentamer_counter_resets: u64,
-    pub agentamer_semantic_compactions: u64,
-    pub agentamer_checkpoints: u64,
-    pub agentamer_micro_compactions: u64,
-    pub agentamer_sidechains_excluded: u64,
-    pub agentamer_diagnostics: u64,
-    pub differences: Vec<ShadowAccountingDifference>,
-}
-
-/// Compare Senate's authoritative `stats/scan.rs` path against
-/// `agentamer::transcript` in memory without modifying any persistent store.
-pub fn shadow_compare_stats(
-    runtime: Runtime,
-    path: &Path,
-    expected_native_id: Option<&str>,
-) -> anyhow::Result<ShadowStatsComparison> {
-    anyhow::ensure!(
-        matches!(runtime, Runtime::Codex | Runtime::Claude | Runtime::Agy),
-        "shadow transcript comparison supports native Codex, Claude, and Agy sources"
-    );
-    let legacy = crate::timeline::legacy_stats_and_notices(runtime, path)?;
-
-    let mut source = match runtime {
-        Runtime::Codex => Source::codex(path),
-        Runtime::Claude => Source::claude(path),
-        Runtime::Agy => Source::agy_database(path),
-        Runtime::Acp => anyhow::bail!("ACP projection files are not native transcripts"),
-    };
-    if let Some(id) = expected_native_id {
-        source = source.expect_session(id);
-    }
-
-    let reader =
-        Transcript::open(source).map_err(|e| anyhow::anyhow!("opening transcript: {e}"))?;
-    let mut cursor = Cursor::default();
-    let mut state = ContextObservationState::new(runtime, false);
-    loop {
-        let batch = reader
-            .poll(&cursor, Limits::default())
-            .map_err(|e| anyhow::anyhow!("polling transcript: {e}"))?;
-        for event in &batch.events {
-            state.observe_event(event);
-        }
-        cursor = batch.next;
-        if !batch.more {
-            break;
-        }
-    }
-
-    let snap = &state.snapshot;
-    let rec_in = snap.recorded.input;
-    let rec_out = snap.recorded.output;
-    let rep_in = snap.reported.and_then(|u| u.input);
-    let rep_out = snap.reported.and_then(|u| u.output);
-
-    let mut differences = Vec::new();
-    let total_boundaries = state.semantic_compactions + state.checkpoints + state.micro_compactions;
-    if legacy.compaction_notices != total_boundaries {
-        differences.push(ShadowAccountingDifference::CompactionNoticesDeduplicated);
-    }
-
-    let input_matches = rec_in.unwrap_or(0) == legacy.input_tokens;
-    let output_matches = rec_out.unwrap_or(0) == legacy.output_tokens;
-    if !input_matches || !output_matches {
-        match runtime {
-            Runtime::Codex => {
-                if snap.requests == 0 && rep_in.is_some() && legacy.input_tokens > 0 {
-                    differences.push(ShadowAccountingDifference::CodexTotalOnlySnapshot);
-                } else if snap.counter_resets > 0 {
-                    differences.push(ShadowAccountingDifference::CodexCounterReset);
-                } else {
-                    differences.push(ShadowAccountingDifference::CodexForeignThreadOrInputDelta);
-                }
-            }
-            Runtime::Claude => {
-                if snap.incomplete_requests > 0 && rec_in.is_none() {
-                    differences.push(ShadowAccountingDifference::ClaudeMissingCacheComponent);
-                } else {
-                    differences.push(ShadowAccountingDifference::ClaudeStreamingOrTimestampDelta);
-                }
-            }
-            Runtime::Agy => {
-                differences.push(ShadowAccountingDifference::AgyTimestampOrRevisionDelta);
-            }
-            Runtime::Acp => {}
-        }
-    }
-
-    Ok(ShadowStatsComparison {
-        runtime,
-        legacy_input_tokens: legacy.input_tokens,
-        legacy_output_tokens: legacy.output_tokens,
-        legacy_token_points: legacy.token_points,
-        legacy_compaction_notices: legacy.compaction_notices,
-        agentamer_recorded_input: rec_in,
-        agentamer_recorded_output: rec_out,
-        agentamer_reported_input: rep_in,
-        agentamer_reported_output: rep_out,
-        agentamer_observed_requests: snap.requests,
-        agentamer_incomplete_requests: snap.incomplete_requests,
-        agentamer_counter_resets: snap.counter_resets,
-        agentamer_semantic_compactions: state.semantic_compactions,
-        agentamer_checkpoints: state.checkpoints,
-        agentamer_micro_compactions: state.micro_compactions,
-        agentamer_sidechains_excluded: snap.excluded,
-        agentamer_diagnostics: snap.diagnostics,
-        differences,
-    })
-}
 
 /// Format an integer with ASCII thousands separators (`152,840`).
 pub fn format_number(n: u64) -> String {
@@ -253,6 +89,7 @@ fn coverage_label(coverage: CoverageState, locale: Locale) -> &'static str {
 
 fn unavailable_reason_label(reason: ContextUnavailableReason, locale: Locale) -> &'static str {
     match reason {
+        ContextUnavailableReason::CatchingUp => locale.pick("正在重建", "rebuilding"),
         ContextUnavailableReason::Disabled => {
             locale.pick("已在 [context] 配置中禁用", "disabled in [context] config")
         }
@@ -321,9 +158,6 @@ pub fn format_context_report(
         (Some(used), Some(cap), Some(pct)) => {
             let source_note = match report.context.source {
                 Some(OccupancySource::AcpLive) => locale.pick(" [ACP 实时]", " [ACP live]"),
-                Some(OccupancySource::LastRequestInput) => {
-                    locale.pick(" [最近请求输入]", " [last request]")
-                }
                 None => "",
             };
             format!(
@@ -463,6 +297,13 @@ pub fn format_context_report(
         unknown()
     } else {
         let mut base = format_bytes(report.tools.result_bytes);
+        if has_boundary {
+            let recent = format_bytes(report.compaction.tool_output_bytes_since_last_boundary);
+            base = match locale {
+                Locale::En => format!("{recent} since last boundary ({base} total)"),
+                Locale::Zh => format!("距上次边界 {recent}（总计 {base}）"),
+            };
+        }
         if let (Some(rep_calls), Some(rep_bytes)) = (
             report.tools.repeated_result_calls,
             report.tools.repeated_result_bytes,
@@ -512,6 +353,21 @@ pub fn format_context_report(
         (locale.pick("模型", "Model"), model_text),
         (locale.pick("上下文", "Context"), context_text),
         (
+            locale.pick("窗口容量", "Capacity"),
+            report
+                .context
+                .capacity_tokens
+                .map_or_else(unknown, format_number),
+        ),
+        (
+            locale.pick("最近请求输入", "Last input"),
+            report
+                .requests
+                .last_request
+                .and_then(|u| u.input)
+                .map_or_else(unknown, format_number),
+        ),
+        (
             locale.pick("观测用量", "Observed usage"),
             observed_usage_text,
         ),
@@ -525,6 +381,12 @@ pub fn format_context_report(
     ];
 
     let mut out = terminal::fields(terminal, &rows);
+    if terminal.is_none() {
+        out = rows
+            .iter()
+            .map(|(label, value)| format!("{label}: {}\n", terminal::printable(value)))
+            .collect();
+    }
 
     if include_history && !report.compaction.boundaries.is_empty() {
         out.push('\n');

@@ -575,6 +575,7 @@ impl Reducer {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LegacyTranscriptStats {
     pub input_tokens: u64,
@@ -586,6 +587,7 @@ pub(crate) struct LegacyTranscriptStats {
 /// Run the existing timeline + `stats::Scan` path into an isolated in-memory
 /// SQLite database for shadow differential comparison without touching live
 /// persistence.
+#[cfg(test)]
 pub(crate) fn legacy_stats_and_notices(
     runtime: Runtime,
     path: &Path,
