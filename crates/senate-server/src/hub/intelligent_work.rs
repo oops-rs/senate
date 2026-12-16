@@ -1,6 +1,8 @@
 //! Replaceable intelligent task delegation, lease management, authorization
 //! re-verification, and validated result commitment on [`ServerHub`].
 
+mod discovery;
+
 use std::collections::BTreeSet;
 
 use chrono::Duration as ChronoDuration;
@@ -426,6 +428,14 @@ impl ServerHub {
         if let Some(existing) = duplicate {
             return Ok((existing, true));
         }
+        Ok((self.insert_task_locked(spec).await?, false))
+    }
+
+    async fn insert_task_locked(
+        &self,
+        spec: NewIntelligentTask,
+    ) -> Result<IntelligentTaskItem, HubError> {
+        let now = senate_log::now();
         let record = IntelligentTaskRecord {
             item: IntelligentTaskItem {
                 id: spec.id,
@@ -452,7 +462,7 @@ impl ServerHub {
             last_fail_op: None,
         };
         self.save_task_record(&record).await?;
-        Ok((record.item, false))
+        Ok(record.item)
     }
 
     /// Scan `committee` (or all open non-archived committees when `None`) for
@@ -645,11 +655,40 @@ impl ServerHub {
                 }
             }
         }
+        // Reconcile the authorized slice in one registry pass. An absence
+        // can recur, so retire stale leases and issue fresh ids on return.
+        let mut inputs = self.discover_locked(person, actor, committee, kind).await?;
         let now = senate_log::now();
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
         let mut out = Vec::new();
         for (_, value) in rows {
             let mut record = read_task_record(value)?;
+            if committee.is_some_and(|c| c != &record.item.committee)
+                || kind.is_some_and(|k| k != record.item.kind)
+                || !self
+                    .worker_authorized_for_task(
+                        person,
+                        actor,
+                        &record.item.committee,
+                        Some(record.item.kind),
+                    )
+                    .await?
+            {
+                continue;
+            }
+            if record.item.state != IntelligentTaskState::Cancelled
+                && let Some(key) = record.discovery_key()
+                && inputs.remove(key).is_none()
+                && matches!(
+                    record.item.state,
+                    IntelligentTaskState::Pending | IntelligentTaskState::Claimed
+                )
+            {
+                record.item.state = IntelligentTaskState::Cancelled;
+                record.item.claim = None;
+                record.item.updated_at = now;
+                self.save_task_record(&record).await?;
+            }
             if record.item.state == IntelligentTaskState::Claimed
                 && record
                     .item
@@ -662,16 +701,6 @@ impl ServerHub {
                 record.item.updated_at = now;
                 self.save_task_record(&record).await?;
             }
-            if let Some(c) = committee
-                && &record.item.committee != c
-            {
-                continue;
-            }
-            if let Some(k) = kind
-                && record.item.kind != k
-            {
-                continue;
-            }
             if !include_closed
                 && matches!(
                     record.item.state,
@@ -682,16 +711,14 @@ impl ServerHub {
             {
                 continue;
             }
+            out.push(record.item);
+        }
+        for spec in inputs.into_values() {
             if self
-                .worker_authorized_for_task(
-                    person,
-                    actor,
-                    &record.item.committee,
-                    Some(record.item.kind),
-                )
+                .worker_authorized_for_task(person, actor, &spec.committee, Some(spec.kind))
                 .await?
             {
-                out.push(record.item);
+                out.push(self.insert_task_locked(spec).await?);
             }
         }
         out.sort_by(|a, b| {
@@ -727,6 +754,7 @@ impl ServerHub {
                 "{actor} is not authorized to claim task {task_id}"
             )));
         }
+        self.check_discovery(&record).await?;
         if record.last_claim_op.as_ref() == Some(&(actor.clone(), op_id.clone())) {
             return Ok((record.item, true));
         }
@@ -846,11 +874,8 @@ impl ServerHub {
             .load_task_record(task_id)
             .await?
             .ok_or_else(|| missing_task(task_id))?;
-        if record.last_submit_op.as_ref() == Some(&(actor.clone(), op_id.clone()))
-            && record.item.state == IntelligentTaskState::Completed
-        {
-            return Ok((record.item, true));
-        }
+        // Include authority changes on the committee in the writer fence.
+        let head = self.head(&record.item.committee).await?;
         if !self
             .worker_authorized_for_task(
                 person,
@@ -863,6 +888,11 @@ impl ServerHub {
             return Err(SecretaryWorkError::Forbidden(format!(
                 "{actor} is no longer authorized to submit task {task_id}"
             )));
+        }
+        if record.last_submit_op.as_ref() == Some(&(actor.clone(), op_id.clone()))
+            && record.item.state == IntelligentTaskState::Completed
+        {
+            return Ok((record.item, true));
         }
         if matches!(
             record.item.state,
@@ -899,8 +929,9 @@ impl ServerHub {
             ))
             .into());
         }
+        self.check_discovery(&record).await?;
         let result_seq = self
-            .validate_and_apply_submission(&record.item, actor, submission)
+            .validate_and_apply_submission(&record, person, actor, submission, head)
             .await?;
         let completed_kind = record.item.kind;
         let completed_committee = record.item.committee.clone();
@@ -933,7 +964,8 @@ impl ServerHub {
         committee: &CommitteeId,
         allowed: &BTreeSet<Seq>,
         refs: &[Seq],
-    ) -> Result<(), SecretaryWorkError> {
+    ) -> Result<BTreeSet<Address>, SecretaryWorkError> {
+        let mut authors = BTreeSet::new();
         for r in refs {
             if !allowed.contains(r) {
                 return Err(HubError::Rejected(format!(
@@ -941,22 +973,47 @@ impl ServerHub {
                 ))
                 .into());
             }
-            if self.get(committee, *r).await?.is_none() {
+            let Some(event) = self.get(committee, *r).await? else {
                 return Err(HubError::Rejected(format!(
                     "seq {r} does not exist on committee {committee}"
                 ))
                 .into());
-            }
+            };
+            authors.insert(event.from);
         }
-        Ok(())
+        Ok(authors)
     }
 
     async fn validate_and_apply_submission(
         &self,
-        item: &IntelligentTaskItem,
+        record: &IntelligentTaskRecord,
+        person: &Name,
         actor: &senate_core::SenatorName,
         submission: IntelligentTaskSubmission,
+        head: Seq,
     ) -> Result<Option<Seq>, SecretaryWorkError> {
+        let item = &record.item;
+        let discovered = record.discovery_key().is_some();
+        let commit = async |event| {
+            if !self
+                .worker_authorized_for_task(person, actor, &item.committee, Some(item.kind))
+                .await?
+            {
+                return Err(SecretaryWorkError::Forbidden(
+                    "task authority changed during validation".into(),
+                ));
+            }
+            if !item
+                .claim
+                .as_ref()
+                .is_some_and(|claim| claim.is_active(senate_log::now()))
+            {
+                return Err(SecretaryWorkError::Conflict(
+                    "task lease expired during validation".into(),
+                ));
+            }
+            Ok(Some(self.commit_if_head(event, head).await?.event.seq))
+        };
         let allowed_refs: BTreeSet<Seq> = item.input_refs.iter().copied().collect();
         match submission {
             IntelligentTaskSubmission::SemanticTriage { verdict, reason } => {
@@ -976,12 +1033,13 @@ impl ServerHub {
                     .filter(|e| {
                         e.seq == root_seq
                             && e.thread.is_none()
-                            && matches!(e.kind, Kind::Question | Kind::Request)
+                            && e.kind == Kind::Question
+                            && senate_core::is_triage_candidate(e, &self.roster_now())
                     })
                     .cloned()
                 else {
                     return Err(SecretaryWorkError::Conflict(
-                        "target question or request root does not exist".into(),
+                        "target is not a question eligible for semantic triage".into(),
                     ));
                 };
                 // Enforce deterministic authorization rules first: an intelligent
@@ -1014,13 +1072,26 @@ impl ServerHub {
                 };
                 let note =
                     triage_note_event(&item.committee, root_seq, &triage, Some(actor), self.locale);
-                let appended = self.commit(note).await?;
-                Ok(Some(appended.event.seq))
+                commit(note).await
             }
             IntelligentTaskSubmission::RouteSelection { targets, reason } => {
                 let root_seq = item.thread.ok_or_else(|| {
                     HubError::Rejected("route selection task has no root thread".into())
                 })?;
+                if discovered
+                    && (targets.len() > 1
+                        || reason.len() > MAX_REASON_BYTES
+                        || targets.first().is_some_and(|t| {
+                            !item.payload["candidates"]
+                                .as_array()
+                                .is_some_and(|a| a.contains(&serde_json::json!(t)))
+                        }))
+                {
+                    return Err(HubError::Rejected(
+                        "choose at most one current candidate with a short reason".into(),
+                    )
+                    .into());
+                }
                 let roster = self.roster_now();
                 for target in &targets {
                     if !roster.is_person(target) && !roster.is_agent(target) {
@@ -1068,8 +1139,7 @@ impl ServerHub {
                 ]))
                 .with_meta(meta::ACTED_BY, serde_json::json!(actor));
                 relay.to = targets.iter().map(Address::senator).collect();
-                let appended = self.commit(relay).await?;
-                Ok(Some(appended.event.seq))
+                commit(relay).await
             }
             IntelligentTaskSubmission::MemoryDigest { points, memory } => {
                 for p in &points {
@@ -1188,8 +1258,18 @@ impl ServerHub {
                 Ok(Some(appended.event.seq))
             }
             IntelligentTaskSubmission::AgreementCheck { summary, refs } => {
-                self.verify_refs_on_committee(&item.committee, &allowed_refs, &refs)
+                if discovered && refs.len() > allowed_refs.len() {
+                    return Err(HubError::Rejected("too many discussion references".into()).into());
+                }
+                let authors = self
+                    .verify_refs_on_committee(&item.committee, &allowed_refs, &refs)
                     .await?;
+                if discovered && summary.is_some() && authors.len() < 2 {
+                    return Err(HubError::Rejected(
+                        "agreement needs references from two people".into(),
+                    )
+                    .into());
+                }
                 let Some(text) = summary.map(|s| one_line(&s)).filter(|s| !s.is_empty()) else {
                     return Ok(None);
                 };
@@ -1217,8 +1297,7 @@ impl ServerHub {
                         .with_meta(meta::PROPOSAL, proposal_value)
                         .with_meta("candidate_refs", serde_json::json!(refs))
                         .with_meta(meta::ACTED_BY, serde_json::json!(actor));
-                let appended = self.commit(note).await?;
-                Ok(Some(appended.event.seq))
+                commit(note).await
             }
             IntelligentTaskSubmission::OfflineCover { answer } => {
                 let root_seq = item.thread.ok_or_else(|| {
@@ -1256,8 +1335,7 @@ impl ServerHub {
                         ]))
                         .with_meta(meta::PROVISIONAL, serde_json::json!(true))
                         .with_meta(meta::ACTED_BY, serde_json::json!(actor));
-                let appended = self.commit(provisional).await?;
-                Ok(Some(appended.event.seq))
+                commit(provisional).await
             }
         }
     }
