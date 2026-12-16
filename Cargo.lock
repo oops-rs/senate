@@ -2901,9 +2901,11 @@ dependencies = [
  "toml 0.8.23",
  "toml_edit",
  "tracing",
+ "unicode-segmentation",
  "unicode-width",
  "uuid",
  "vt100",
+ "vte",
  "windows-sys 0.61.2",
  "zip",
 ]

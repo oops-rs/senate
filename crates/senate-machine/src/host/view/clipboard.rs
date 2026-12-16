@@ -69,7 +69,7 @@ impl Clipboard {
             command.args(*args);
             command
         });
-        self.deliver_with(ssh, commands).await
+        self.deliver_with(ssh, commands.collect::<Vec<_>>()).await
     }
 
     async fn deliver_with(

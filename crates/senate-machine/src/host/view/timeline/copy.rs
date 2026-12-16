@@ -6,6 +6,7 @@ use std::ops::Range;
 
 #[derive(Clone)]
 pub(in super::super) struct CopyPage {
+    pub epoch: u64,
     pub area: Rect,
     pub start: usize,
     pub lines: Arc<Vec<String>>,

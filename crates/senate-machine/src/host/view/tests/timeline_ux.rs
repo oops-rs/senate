@@ -348,3 +348,141 @@ fn sgr_mouse_reports_ignore_modifiers_and_distinguish_wheels() {
     let mut wheels = b"\x1b[<68;1;1M\x1b[<65;1;1M\x1b[<66;1;1M".to_vec();
     assert_eq!(keys(&mut wheels), [Key::Scroll(3), Key::Scroll(-3)]);
 }
+
+fn replace_reply(viewer: &Viewer, text: &str) {
+    let mut tl = timeline_state(&viewer.tiles[0].timeline);
+    let mut last = tl.items.last().unwrap().clone();
+    last.kind = TimelineKind::AssistantMessage { text: text.into() };
+    tl.apply_update(crate::ipc::TimelineUpdate {
+        items: vec![last],
+        working: false,
+        reset: false,
+    });
+}
+
+#[tokio::test]
+async fn streaming_does_not_change_the_pressed_message_or_copy_the_live_tail() {
+    let mut v = conversation();
+    v.mode = Mode::One;
+    let row = lines(&v).iter().position(|s| s.contains("bold")).unwrap() + 1;
+    v.displayed = Some(v.compose(21, 80));
+    type_in(&mut v, format!("\x1b[<0;3;{row}M").as_bytes());
+    replace_reply(&v, "different text");
+    assert!(lines(&v)[row - 1].contains("bold"));
+    v.displayed = Some(v.compose(21, 80));
+    type_in(
+        &mut v,
+        format!("\x1b[<32;6;{row}M\x1b[<0;6;{row}m").as_bytes(),
+    );
+    copied(&mut v, "bold");
+    assert!(lines(&v)[row - 1].contains("bold"));
+    type_in(&mut v, b"m");
+    copied(&mut v, "**bold** 中文");
+    type_in(&mut v, b"p");
+    copied(&mut v, "bold 中文");
+    type_in(&mut v, b"c");
+    assert!(v.clipboard.take_osc().is_none());
+    type_in(&mut v, b"\x1b");
+    assert!(lines(&v).join("").contains("different text"));
+}
+
+#[tokio::test]
+async fn keyboard_copies_exact_code_and_graphemes_without_invoking_actions() {
+    let mut v = conversation();
+    replace_reply(&v, "Example\n\n```rust\n    fn f() {}\n\n    f();\n```");
+    type_in(&mut v, b"v");
+    assert!(v.selection.is_some());
+    assert!(type_in(&mut v, b"12dax").is_none());
+    assert!(v.prompt.is_none());
+    type_in(&mut v, b"c");
+    copied(&mut v, "    fn f() {}\n\n    f();\n");
+    type_in(&mut v, b"\x1b");
+    replace_reply(&v, "中👩🏽‍💻e\u{301}!");
+    type_in(&mut v, b"v lly");
+    copied(&mut v, "中👩🏽‍💻e\u{301}");
+    v.render_mode = RenderMode::Terminal;
+    v.tiles = vec![tile("one", "甲乙 中文", false)];
+    type_in(&mut v, b"v ly");
+    copied(&mut v, "甲乙");
+    assert!(v.selection.is_none());
+}
+
+#[tokio::test]
+async fn selection_pages_over_frozen_rows_without_moving_the_live_view() {
+    let mut v = conversation();
+    let content = (0..48)
+        .map(|n| format!("row{n:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    replace_reply(&v, &content);
+    type_in(&mut v, b"v ");
+    type_in(&mut v, b"\x1b[5~");
+    let text = lines(&v).join("\n");
+    assert!(!text.contains("row47"), "{text}");
+    type_in(&mut v, b"y");
+    let osc = v.clipboard.take_osc().unwrap();
+    let data = osc
+        .strip_prefix("\x1b]52;c;")
+        .unwrap()
+        .strip_suffix("\x1b\\")
+        .unwrap();
+    let copied = String::from_utf8(STANDARD.decode(data).unwrap()).unwrap();
+    assert!(
+        copied.contains("row46") && copied.lines().count() > 15,
+        "{copied}"
+    );
+    assert!(lines(&v).join("").contains("row47"));
+    assert_eq!(timeline_state(&v.tiles[0].timeline).scroll_from_bottom, 0);
+}
+
+#[tokio::test]
+async fn selection_never_transfers_to_a_replacement_or_new_approval() {
+    let mut v = conversation();
+    type_in(&mut v, b"v ");
+    v.tiles[0].session.approval = Some(request());
+    assert!(type_in(&mut v, b"y").is_none());
+    assert!(v.clipboard.take_osc().is_none());
+    v.tiles[0].session.approval = None;
+    type_in(&mut v, b"v ");
+    v.tiles[0].viewed = Arc::new(Notify::new());
+    type_in(&mut v, b"m");
+    assert!(v.clipboard.take_osc().is_none());
+    assert!(v.selection.is_none());
+}
+
+#[tokio::test]
+async fn page_reset_invalidates_even_an_identical_snapshot_before_redraw() {
+    let mut v = conversation();
+    v.displayed = Some(v.compose(21, 80));
+    type_in(&mut v, b"v ");
+    assert!(v.selection.is_some());
+    let items = timeline_state(&v.tiles[0].timeline).items.clone();
+    timeline_state(&v.tiles[0].timeline).apply_page(crate::ipc::TimelineReply {
+        session_id: "s1".into(),
+        runtime: crate::session::Runtime::Claude,
+        available: true,
+        unavailable_reason: None,
+        items,
+        first_seq: Some(1),
+        last_seq: Some(2),
+        has_older: false,
+        has_newer: false,
+        working: false,
+        turns: Vec::new(),
+    });
+    type_in(&mut v, b"y");
+    assert!(v.selection.is_none());
+    assert!(v.clipboard.take_osc().is_none());
+}
+
+#[tokio::test]
+async fn stale_display_cannot_decide_a_request_replaced_before_mouse_down() {
+    let mut v = conversation();
+    v.tiles[0].session.approval = Some(request());
+    v.displayed = Some(v.compose(21, 80));
+    v.tiles[0].session.approval = Some(Approval::Request {
+        id: "replacement".into(),
+        summary: "cargo check".into(),
+    });
+    assert!(click_button(&mut v, "[1]").is_none());
+}

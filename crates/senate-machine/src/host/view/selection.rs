@@ -1,7 +1,18 @@
 //! Mouse gestures operate on the viewer's composed screen, never on a
 //! session's input stream or on the source Markdown.
 use super::*;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+mod body;
+use body::Body;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyKey {
+    Begin,
+    Anchor,
+    Markdown,
+    Message,
+    Code,
+}
+
 use scroll::Button;
 use std::num::NonZeroU16;
 
@@ -31,7 +42,7 @@ pub(super) struct Selection {
     area: Rect,
     anchor: Point,
     head: Point,
-    chat: bool,
+    body: Option<Body>,
     dragged: bool,
     released: bool,
     target: Option<Target>,
@@ -39,7 +50,7 @@ pub(super) struct Selection {
 
 impl Selection {
     /// The same cell spans drive both the highlight and the clipboard.
-    pub(super) fn project(&self, frame: &Frame) -> (String, String) {
+    fn project(&self, frame: &Frame) -> (String, String) {
         let (rows, cols) = frame.size;
         if self.anchor == self.head
             || self.area.row + self.area.rows > rows
@@ -109,23 +120,17 @@ impl Selection {
             line.truncate(line.trim_end_matches(' ').len());
             lines.push(line);
         }
-        if self.chat {
-            for prefix in ["  ▎ ", "  "] {
-                if lines.iter().all(|line| {
-                    line.is_empty() || line.starts_with(prefix) || line == prefix.trim_end()
-                }) {
-                    for line in &mut lines {
-                        line.drain(..line.len().min(prefix.len()));
-                    }
-                    break;
-                }
-            }
-        }
         (overlay, lines.join("\n"))
     }
 }
 
 impl TileHit {
+    fn current(&self, tile: &Tile) -> bool {
+        self.key == tile.session.key
+            && self.instance.ptr_eq(&Arc::downgrade(&tile.viewed))
+            && self.approval == tile.session.approval
+    }
+
     fn button(&self, point: Point) -> Option<Key> {
         self.buttons
             .iter()
@@ -146,7 +151,7 @@ impl Viewer {
         let (rows, cols) = frame.size;
         let side = self.visible_sidebar_width(cols);
         let mut target = None;
-        let mut chat = false;
+        let mut body = None;
         let area = if let Some(panel) = frame.modal.filter(|r| r.contains(point)) {
             panel
         } else if point.1 < side {
@@ -157,19 +162,31 @@ impl Viewer {
                 cols: side - 1,
             }
         } else if let Some(tile) = frame.tiles.iter().find(|tile| tile.area.contains(point)) {
-            let session = &self
-                .tiles
-                .iter()
-                .find(|t| t.session.key == tile.key)?
-                .session;
+            let owner = self.tiles.iter().find(|t| tile.current(t))?;
+            let session = &owner.session;
             let action = tile.button(point).zip(session.approval.clone());
             target = Some(Target {
                 key: tile.key.clone(),
                 action,
             });
             if tile.body.contains(point) {
-                chat = self.render_mode == RenderMode::Chat;
-                tile.body
+                body = Body::new(
+                    frame,
+                    owner,
+                    tile.body,
+                    point,
+                    self.widths,
+                    self.render_mode == RenderMode::Chat,
+                );
+                body.as_ref().map_or(
+                    Rect {
+                        row: point.0,
+                        col: point.1,
+                        rows: 1,
+                        cols: 1,
+                    },
+                    |b| b.area,
+                )
             } else {
                 // A header or gutter can focus a tile but cannot start a body drag.
                 Rect {
@@ -196,7 +213,7 @@ impl Viewer {
             area,
             anchor: point,
             head: point,
-            chat,
+            body,
             dragged: false,
             released: false,
             target,
@@ -211,7 +228,7 @@ impl Viewer {
     ) -> Option<(usize, Option<Key>)> {
         self.with_screen(rows, cols, |frame| {
             let tile = frame.tiles.iter().find(|tile| tile.area.contains(point))?;
-            let index = self.tiles.iter().position(|t| t.session.key == tile.key)?;
+            let index = self.tiles.iter().position(|t| tile.current(t))?;
             Some((index, tile.button(point)))
         })
     }
@@ -232,7 +249,13 @@ impl Viewer {
             return None;
         }
         let mut selection = self.selection.take()?;
-        selection.dragged |= selection.anchor != point;
+        if !self.with_screen(rows, cols, |frame| selection.valid(self, frame)) {
+            return None;
+        }
+        selection.dragged |= event == Button::Drag || selection.anchor != point;
+        if let Some(b) = &mut selection.body {
+            b.drag(point, event == Button::Drag);
+        }
         selection.head = selection.area.clamp(point);
         if event == Button::Release {
             if !selection.dragged {
@@ -252,11 +275,11 @@ impl Viewer {
                 }
                 return None;
             }
-            if selection.head == selection.anchor {
+            if !selection.has_range() {
                 return None;
             }
             selection.released = true;
-            let text = self.with_screen(rows, cols, |frame| selection.project(frame).1);
+            let text = self.with_screen(rows, cols, |frame| selection.text(frame));
             self.clipboard.copy(text, true, self.locale);
         }
         self.selection = Some(selection);
@@ -264,9 +287,15 @@ impl Viewer {
     }
 
     pub(super) fn copy_reply(&mut self, rows: u16, cols: u16) {
-        let selection = self.selection.take().filter(|s| s.anchor != s.head);
+        let selection = self.selection.take();
         let text = if let Some(s) = &selection {
-            self.with_screen(rows, cols, |frame| s.project(frame).1)
+            self.with_screen(rows, cols, |frame| {
+                if s.valid(self, frame) {
+                    s.text(frame)
+                } else {
+                    String::new()
+                }
+            })
         } else {
             self.selected_session_index()
                 .filter(|_| self.pane(cols).is_none())
@@ -288,85 +317,125 @@ impl Viewer {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Clipboard {
-    pending: Option<String>,
-    flash: Option<(Instant, &'static str)>,
-}
+impl Selection {
+    fn has_range(&self) -> bool {
+        self.body
+            .as_ref()
+            .map_or(self.anchor != self.head, Body::has_range)
+    }
 
-impl Clipboard {
-    fn copy(&mut self, text: String, selection: bool, locale: Locale) {
-        let message = if text.trim().is_empty() {
-            locale.pick("暂无可复制回复", "Nothing to copy")
-        } else if text.len() > 1024 * 1024 {
-            // Never silently truncate a command or split a UTF-8 character.
-            locale.pick("内容过长，无法复制", "Too large to copy")
-        } else {
-            self.pending = Some(text);
-            if selection {
-                locale.pick("已复制选中内容", "Copied selection")
-            } else {
-                locale.pick("已复制最新回复", "Copied last reply")
+    fn text(&self, frame: &Frame) -> String {
+        self.body
+            .as_ref()
+            .map_or_else(|| self.project(frame).1, Body::text)
+    }
+
+    pub(super) fn valid(&self, viewer: &Viewer, frame: &Frame) -> bool {
+        let (Some(body), Some(target)) = (&self.body, &self.target) else {
+            return true;
+        };
+        viewer.prompt.is_none()
+            && !viewer.help
+            && viewer.finder.is_none()
+            && !viewer.secretary.expanded
+            && viewer
+                .tiles
+                .iter()
+                .any(|t| t.session.key == target.key && body.valid(t))
+            && frame.tiles.iter().any(|t| {
+                t.key == target.key
+                    && if viewer.render_mode == RenderMode::Chat {
+                        frame.copy_pages.iter().any(|p| {
+                            p.area == body.area
+                                && p.area.col == t.body.col
+                                && p.area.row == t.body.row
+                        })
+                    } else {
+                        t.body == body.area
+                    }
+            })
+    }
+
+    pub(super) fn paint(&self, viewer: &Viewer, frame: &mut Frame) {
+        if let Some(body) = &self.body {
+            if self.valid(viewer, frame) {
+                body.paint(frame, self.dragged || body.keyboard);
+                frame.cursor = None;
             }
-        };
-        self.flash = Some((Instant::now() + Duration::from_secs(2), message));
-    }
-
-    pub(super) fn clear_notice(&mut self) -> bool {
-        self.flash.take().is_some()
-    }
-
-    pub(super) fn next_tick(&self, now: Instant) -> Option<Duration> {
-        self.flash?.0.checked_duration_since(now)
-    }
-
-    pub(super) fn notice(&self) -> Option<&'static str> {
-        self.next_tick(Instant::now())?;
-        Some(self.flash?.1)
-    }
-
-    pub(super) fn take_osc(&mut self) -> Option<String> {
-        let text = self.pending.take()?;
-        let osc = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text.as_bytes()));
-        #[cfg(not(test))]
-        if std::env::var_os("SSH_TTY").is_none() && std::env::var_os("SSH_CONNECTION").is_none() {
-            tokio::task::spawn_blocking(move || local_copy(&text));
+        } else {
+            frame.highlight = self.project(frame).0;
         }
-        Some(osc)
+    }
+
+    pub(super) fn hints(&self, locale: Locale, mode: RenderMode) -> Option<&'static str> {
+        let body = self.body.as_ref()?;
+        if !body.keyboard && !self.dragged {
+            return None;
+        }
+        Some(match mode {
+            RenderMode::Chat => locale.pick(
+                "选取 · 空格 定锚 · y 复制 · p 正文 · m 原文 · c 代码 · Esc 退出",
+                "Select · Space anchor · y copy · p text · m Markdown · c code · Esc exit",
+            ),
+            RenderMode::Terminal => locale.pick(
+                "选取 · 方向键 移动 · 空格 定锚 · y 复制 · Esc 退出",
+                "Select · arrows move · Space anchor · y copy · Esc exit",
+            ),
+        })
     }
 }
 
-#[cfg(not(test))]
-fn local_copy(text: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let programs: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("/usr/bin/pbcopy", &[])]
-    } else if cfg!(windows) {
-        &[("clip.exe", &[])]
-    } else {
-        &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ]
-    };
-    for &(program, args) in programs {
-        let Ok(mut child) = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let sent = child
-            .stdin
-            .take()
-            .is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
-        if child.wait().is_ok_and(|exit| exit.success()) && sent {
-            break;
+impl Viewer {
+    fn keyboard_selection(&self, rows: u16, cols: u16) -> Option<Selection> {
+        let key = &self.tiles[self.selected_session_index()?].session.key;
+        self.with_screen(rows, cols, |frame| {
+            let rect = frame.tiles.iter().find(|t| t.key == *key)?.body;
+            let mut selection = self.begin_selection((rect.row, rect.col), frame)?;
+            selection.body.as_mut()?.begin_keyboard();
+            selection.released = true;
+            Some(selection)
+        })
+    }
+
+    pub(super) fn copy_key(&mut self, key: Key, rows: u16, cols: u16) -> bool {
+        if self.prompt.is_some() || self.help || self.finder.is_some() || self.secretary.expanded {
+            return false;
         }
+        if let Some(selection) = &self.selection
+            && !self.with_screen(rows, cols, |f| selection.valid(self, f))
+        {
+            self.selection = None;
+            return true;
+        }
+        if key == Key::Copy(CopyKey::Begin)
+            && self.pane(cols).is_none()
+            && !self.sidebar_focused(cols)
+        {
+            self.selection = self.keyboard_selection(rows, cols);
+            self.count = None;
+            return true;
+        }
+        if let Some(selection) = &mut self.selection
+            && let Some(body) = &mut selection.body
+        {
+            if (body.keyboard || !selection.released) && body.navigate(key) {
+                selection.dragged = true;
+                return true;
+            }
+            if let Key::Copy(action @ (CopyKey::Markdown | CopyKey::Code | CopyKey::Message)) = key
+            {
+                let text = body.whole(action).unwrap_or_default();
+                self.clipboard.copy(text, true, self.locale);
+                return true;
+            }
+            if body.keyboard && !matches!(key, Key::Yes | Key::Quit | Key::Detach) {
+                return true;
+            }
+        }
+        if key == Key::Yes && (self.selection.is_some() || self.render_mode == RenderMode::Chat) {
+            self.copy_reply(rows, cols);
+            return true;
+        }
+        false
     }
 }

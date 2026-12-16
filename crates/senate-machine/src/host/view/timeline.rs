@@ -187,6 +187,7 @@ pub(super) struct TimelineState {
     pub(super) working: bool,
     pub(super) tools_expanded: bool,
     generation: u64,
+    pub(super) epoch: u64,
     pub(super) scroll_from_bottom: usize,
     last_viewport_rows: usize,
     cache: Option<CachedLines>,
@@ -194,6 +195,7 @@ pub(super) struct TimelineState {
 
 impl TimelineState {
     pub(super) fn apply_page(&mut self, page: TimelineReply) {
+        self.epoch = self.epoch.wrapping_add(1);
         if !page.available {
             self.status = TimelineStatus::Unavailable;
             self.items.clear();
@@ -493,6 +495,7 @@ pub(super) fn paint_timeline(
     let viewport = usize::from(content_rows);
     timeline.last_viewport_rows = viewport;
     let scroll = timeline.scroll_from_bottom;
+    let epoch = timeline.epoch;
     let working = timeline.working;
     let cache = timeline.lines_for(area.cols, dim, locale, widths, labels);
     let lines = &cache.lines;
@@ -503,6 +506,7 @@ pub(super) fn paint_timeline(
     let start = end.saturating_sub(viewport);
 
     frame.copy_pages.push(CopyPage {
+        epoch,
         area: Rect {
             rows: content_rows,
             ..area
@@ -1395,8 +1399,10 @@ mod tests {
 
     #[test]
     fn copy_snapshot_is_shared_until_a_render_change() {
-        let mut state = TimelineState::default();
-        state.items = vec![text(1, true, "hello world"), text(2, false, "old")];
+        let mut state = TimelineState {
+            items: vec![text(1, true, "hello world"), text(2, false, "old")],
+            ..Default::default()
+        };
         let old = snapshot(&mut state, 12);
         assert_eq!(old.prefix(1), 4);
         assert_eq!(old.joiner(1), " ");

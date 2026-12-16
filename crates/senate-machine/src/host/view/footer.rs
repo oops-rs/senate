@@ -34,8 +34,14 @@ impl Viewer {
         }
         if self.mode == Mode::One {
             return match self.render_mode {
-                RenderMode::Chat => l.pick("Ctrl-] 离开 · t 终端", "Ctrl-] leave · t terminal"),
-                RenderMode::Terminal => l.pick("Ctrl-] 离开 · t 对话", "Ctrl-] leave · t chat"),
+                RenderMode::Chat => l.pick(
+                    "Ctrl-] 离开 · t 终端 · v 选取",
+                    "Ctrl-] leave · t terminal · v select",
+                ),
+                RenderMode::Terminal => l.pick(
+                    "Ctrl-] 离开 · t 对话 · v 选取",
+                    "Ctrl-] leave · t chat · v select",
+                ),
             };
         }
         if let Some(pane) = self.pane(cols) {
@@ -150,6 +156,14 @@ impl Viewer {
 
         if let Some(notice) = self.clipboard.notice() {
             out.push_str(&fit_with(notice, width, self.widths));
+            return;
+        }
+        if let Some(hints) = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.hints(self.locale, self.render_mode))
+        {
+            out.push_str(&fit_with(hints, width, self.widths));
             return;
         }
         if !self.secretary.expanded && self.finder.is_none() && !self.help {
@@ -373,7 +387,11 @@ mod tests {
             viewer.mode = Mode::One;
             let row = footer(&viewer, COLS);
             assert!(row.contains(locale.pick("只读", "read-only")), "{row:?}");
-            check(&viewer, "Ctrl-] 离开 · t 对话", "Ctrl-] leave · t chat");
+            check(
+                &viewer,
+                "Ctrl-] 离开 · t 对话 · v 选取",
+                "Ctrl-] leave · t chat · v select",
+            );
             assert!(matches!(
                 input(&mut viewer, b"\x1d", COLS),
                 Some(Left::Quit)
