@@ -167,27 +167,43 @@ impl Runner {
     }
 
     // A queued notification can lag a rebind, even one back to this committee.
-    // Check the durable log at delivery. As in BindingTable, any bind supersedes
-    // ours, but only an unbind from our committee can revoke our binding.
-    async fn still_bound(&self, committee: &CommitteeId, group: &str) -> Result<bool, HubError> {
+    async fn group_history(&self, group: &str) -> Result<Vec<(Event, BindingAction)>, HubError> {
+        Ok(self
+            .hub
+            .bindings()
+            .await?
+            .into_iter()
+            .filter_map(|e| {
+                let binding = super::binding_of(&e, self.platform())?;
+                (binding.group_id == group).then_some((e, binding.action))
+            })
+            .collect())
+    }
+
+    // As in BindingTable, any bind supersedes ours, but only an unbind
+    // from our committee can revoke our binding.
+    fn same_epoch(
+        &self,
+        committee: &CommitteeId,
+        group: &str,
+        history: &[(Event, BindingAction)],
+    ) -> bool {
         let Some(&since) = self
             .historical
             .get(committee)
             .and_then(|groups| groups.get(group))
         else {
-            return Ok(false);
+            return false;
         };
-        let bindings = self.hub.bindings().await?;
-        let latest = bindings
+        history
             .iter()
-            .filter(|event| {
-                super::binding_of(event, self.platform()).is_some_and(|binding| {
-                    binding.group_id == group
-                        && (binding.action == BindingAction::Bind || &event.committee == committee)
-                })
-            })
-            .max_by_key(|event| (event.ts, event.seq));
-        Ok(latest.is_some_and(|event| &event.committee == committee && event.seq == since))
+            .filter(|(e, action)| *action == BindingAction::Bind || &e.committee == committee)
+            .max_by_key(|(e, _)| (e.ts, e.seq))
+            .is_some_and(|(e, _)| &e.committee == committee && e.seq == since)
+    }
+
+    async fn still_bound(&self, committee: &CommitteeId, group: &str) -> Result<bool, HubError> {
+        Ok(self.same_epoch(committee, group, &self.group_history(group).await?))
     }
 
     async fn catch_up_all(&mut self) -> Result<(), HubError> {
@@ -497,10 +513,6 @@ impl Runner {
         if !addressed && slash.is_none() {
             return Ok(());
         }
-        // A replayed command can expose committee data directly in a reply.
-        if !self.still_bound(&event.committee, &source.group_id).await? {
-            return Ok(());
-        }
         let Some(mirror) = &event.mirror else {
             return Ok(());
         };
@@ -508,6 +520,19 @@ impl Runner {
             message_ref: mirror.message_ref.clone(),
             in_thread: true,
         };
+        // A stale command cannot authorize a reply. Only a switch interrupted
+        // after its own unbind can still have work to finish.
+        if !self.still_bound(&event.committee, &source.group_id).await? {
+            if let Some(cmd) = slash
+                && cmd.verb.eq_ignore_ascii_case("bind")
+                && let Ok(next) = CommitteeId::new(cmd.args)
+                && let Some(markdown) = self.finish_rebind(event, source, mirror, &next).await?
+            {
+                self.reply_once(event, reply_target, "cmd", &markdown)
+                    .await?;
+            }
+            return Ok(());
+        }
         let roster = self.hub.roster().await?;
         if let Some(senator) = event.from.as_senator()
             && roster.is_principal(senator)
@@ -995,11 +1020,7 @@ impl Runner {
                     Address::Speaker,
                     l.pick(format!("解绑群 {label}"), format!("Unbound group {label}")),
                 )
-                .with_id(derived_event_id(&[
-                    "coord-rebind-old",
-                    committee.as_str(),
-                    &seq_s,
-                ]))
+                .with_id(rebind_unbind_id(event))
                 .on_behalf_of(event.from.clone())
                 .with_binding(&BindingPayload {
                     action: BindingAction::Unbind,
@@ -1010,32 +1031,7 @@ impl Runner {
                 });
                 self.hub.append(unbind).await?;
 
-                let bind = NewEvent::new(
-                    next_committee.clone(),
-                    Kind::Binding,
-                    Address::Speaker,
-                    l.pick(format!("绑定群 {label}"), format!("Bound group {label}")),
-                )
-                .with_id(derived_event_id(&[
-                    "coord-rebind-new",
-                    next_committee.as_str(),
-                    &seq_s,
-                ]))
-                .on_behalf_of(event.from.clone())
-                .with_binding(&BindingPayload {
-                    action: BindingAction::Bind,
-                    platform: source.platform.clone(),
-                    group_id: source.group_id.clone(),
-                    group_name: source.group_name.clone(),
-                    role: GroupRole::People,
-                })
-                .with_mirror(mirror.clone())
-                .with_source(source.clone());
-                self.hub.append(bind).await?;
-                Ok(Some(l.pick(
-                    format!("已切换到委员会 {next_committee}。"),
-                    format!("Bound to committee {next_committee}."),
-                )))
+                self.finish_rebind(event, source, mirror, &next_committee).await
             }
             "tell" => {
                 let Some(at) = cmd.args.find(char::is_whitespace) else {
@@ -1109,6 +1105,73 @@ impl Runner {
                 .into(),
             )),
         }
+    }
+
+    // Used both immediately after the unbind and when replay finds only
+    // that first append. Never borrow an unrelated unbind to resume a switch.
+    async fn finish_rebind(
+        &self,
+        event: &Event,
+        source: &Source,
+        mirror: &Mirror,
+        next_committee: &CommitteeId,
+    ) -> Result<Option<String>, HubError> {
+        let committee = &event.committee;
+        let roster = self.hub.roster().await?;
+        if event.is_simulated()
+            || committee == next_committee
+            || !roster.is_human_person_address(&event.from)
+            || !event.from.as_senator().is_some_and(|s| {
+                roster.can_read_committee(s.name(), committee)
+                    && roster.can_read_committee(s.name(), next_committee)
+            })
+            || self.hub.is_committee_private(committee).await?
+            || self.hub.is_committee_private(next_committee).await?
+        {
+            return Ok(None);
+        }
+        let mut history = self.group_history(&source.group_id).await?;
+        history.sort_by_key(|(e, _)| (e.ts, e.seq));
+        let Some((unbind, BindingAction::Unbind)) = history.pop() else {
+            return Ok(None);
+        };
+        if &unbind.committee != committee
+            || unbind.seq <= event.seq
+            || unbind.id != rebind_unbind_id(event)
+            || unbind.on_behalf_of.as_ref() != Some(&event.from)
+            || !self.same_epoch(committee, &source.group_id, &history)
+        {
+            return Ok(None);
+        }
+        let l = self.locale;
+        let label = source.group_name.as_deref().unwrap_or(&source.group_id);
+        let bind = NewEvent::new(
+            next_committee.clone(),
+            Kind::Binding,
+            Address::Speaker,
+            l.pick(format!("绑定群 {label}"), format!("Bound group {label}")),
+        )
+        .with_id(derived_event_id(&[
+            "coord-rebind-new",
+            next_committee.as_str(),
+            committee.as_str(),
+            &event.id.to_string(),
+        ]))
+        .on_behalf_of(event.from.clone())
+        .with_binding(&BindingPayload {
+            action: BindingAction::Bind,
+            platform: source.platform.clone(),
+            group_id: source.group_id.clone(),
+            group_name: source.group_name.clone(),
+            role: GroupRole::People,
+        })
+        .with_mirror(mirror.clone())
+        .with_source(source.clone());
+        self.hub.append(bind).await?;
+        Ok(Some(l.pick(
+            format!("已切换到委员会 {next_committee}。"),
+            format!("Bound to committee {next_committee}."),
+        )))
     }
 
     async fn resolve_tell_target(
@@ -1268,6 +1331,15 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+// Keep the original key so interrupted switches from older logs can resume.
+fn rebind_unbind_id(event: &Event) -> senate_core::EventId {
+    derived_event_id(&[
+        "coord-rebind-old",
+        event.committee.as_str(),
+        &event.seq.to_string(),
+    ])
 }
 
 fn format_outbound(event: &Event) -> String {

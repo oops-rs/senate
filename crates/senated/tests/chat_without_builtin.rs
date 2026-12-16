@@ -14,7 +14,7 @@ use senate_core::{
     Address,
     BindingAction::{self, Bind, Unbind},
     BindingPayload, CommitteeId, GroupRole, Hub as _, Kind, MemoryPayload, Mirror, NewEvent, Seq,
-    Source, meta,
+    Source, derived_event_id, meta,
 };
 use senate_log::{CursorOwner, LogStore, SqliteStore};
 use senated::testing::{FakeChat, Message, Post};
@@ -92,15 +92,42 @@ async fn wait_for_replay(fake: &FakeChat) {
 }
 
 fn binding(c: &CommitteeId, action: BindingAction) -> NewEvent {
+    group_binding(c, action, GROUP)
+}
+
+fn group_binding(c: &CommitteeId, action: BindingAction, group: &str) -> NewEvent {
     NewEvent::new(c.clone(), Kind::Binding, Address::Speaker, "binding").with_binding(
         &BindingPayload {
             action,
             platform: "chat".into(),
-            group_id: GROUP.into(),
+            group_id: group.into(),
             group_name: None,
             role: GroupRole::People,
         },
     )
+}
+
+fn chat_command(c: &CommitteeId, group: &str, sender: &str, body: &str) -> NewEvent {
+    NewEvent::new(
+        c.clone(),
+        Kind::Chat,
+        format!("senator::{sender}").parse().unwrap(),
+        body,
+    )
+    .with_source(Source {
+        platform: "chat".into(),
+        group_id: group.into(),
+        group_name: None,
+        sender_is_bot: false,
+        sender_bot_id: None,
+        simulated: false,
+        simulated_by: None,
+    })
+    .with_mirror(Mirror {
+        platform: "chat".into(),
+        message_ref: format!("cmd-{group}"),
+        thread_ref: None,
+    })
 }
 
 fn decision(c: &CommitteeId, body: &str) -> NewEvent {
@@ -118,6 +145,140 @@ async fn start_chat(db: &std::path::Path) -> (Arc<FakeChat>, senated::Senated) {
         .await
         .unwrap();
     (fake, daemon)
+}
+
+// The cursor still points to the opening bind when the command's first
+// append commits. A crash here leaves the destination bind unwritten.
+async fn seed_switch(
+    store: &SqliteStore,
+    group: &str,
+    sender: &str,
+    target: &str,
+    interrupted: bool,
+) {
+    let c = CommitteeId::new(group).unwrap();
+    let opening = store.append(group_binding(&c, Bind, group)).await.unwrap();
+    store
+        .set_cursor(&c, &CursorOwner::Hub, "speaker", opening.event.seq)
+        .await
+        .unwrap();
+    let cmd = store
+        .append(chat_command(&c, group, sender, &format!("/bind {target}")))
+        .await
+        .unwrap()
+        .event;
+    if interrupted {
+        store
+            .append(
+                group_binding(&c, Unbind, group)
+                    .with_id(derived_event_id(&[
+                        "coord-rebind-old",
+                        c.as_str(),
+                        &cmd.seq.to_string(),
+                    ]))
+                    .on_behalf_of(cmd.from),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn same_sequence_rebinds_from_different_committees_do_not_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("senate.db");
+    {
+        let store = SqliteStore::open(&db).await.unwrap();
+        for group in ["left", "right"] {
+            seed_switch(&store, group, "alice", "next", false).await;
+        }
+    }
+    let (fake, daemon) = start_chat(&db).await;
+    wait_for_replay(&fake).await;
+    let groups: Vec<_> = daemon
+        .hub
+        .bindings()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.committee.as_str() == "next")
+        .map(|e| e.binding().unwrap().group_id)
+        .collect();
+    assert_eq!(groups, ["left", "right"]);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_rebind_requires_current_authority_and_latest_unbind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("senate.db");
+    {
+        let store = SqliteStore::open(&db).await.unwrap();
+        for (group, sender, target) in [
+            ("valid", "alice", "next"),
+            ("stale", "alice", "next"),
+            ("allowed-only", "carol", "next"),
+            ("revoked", "carol", "allowed-only"),
+            ("team", "ops", "next"),
+            ("hidden", "alice", "private"),
+        ] {
+            seed_switch(&store, group, sender, target, true).await;
+        }
+        seed_switch(&store, "manual", "alice", "next", false).await;
+        store
+            .append(
+                group_binding(&CommitteeId::new("manual").unwrap(), Unbind, "manual")
+                    .on_behalf_of("senator::alice".parse().unwrap()),
+            )
+            .await
+            .unwrap();
+        store
+            .append(group_binding(
+                &CommitteeId::new("newer").unwrap(),
+                Bind,
+                "stale",
+            ))
+            .await
+            .unwrap();
+        store
+            .append(
+                senate_core::CommitteeVisibility {
+                    private: true,
+                    owner: Some("alice".parse().unwrap()),
+                    members: vec!["alice".parse().unwrap()],
+                    by: "alice".parse().unwrap(),
+                }
+                .event(
+                    CommitteeId::new("private").unwrap(),
+                    senate_core::EventId::new(),
+                    "private".into(),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    for restart in 0..2 {
+        let (fake, daemon) = start_chat(&db).await;
+        wait_for_replay(&fake).await;
+        let recovered: Vec<_> = daemon
+            .hub
+            .bindings()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.source.is_some())
+            .map(|e| (e.committee.to_string(), e.binding().unwrap().group_id))
+            .collect();
+        assert_eq!(recovered, [("next".to_string(), "valid".to_string())]);
+        let replies: Vec<_> = fake
+            .posts()
+            .into_iter()
+            .filter(|p| !p.replies_to("probe"))
+            .collect();
+        assert_eq!(replies.len(), usize::from(restart == 0), "{replies:#?}");
+        assert!(replies.iter().all(|p| p.replies_to("cmd-valid")));
+        daemon.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -169,26 +330,7 @@ async fn zero_cursor_only_mirrors_the_current_binding_epoch() {
             decision(&c, "before first bind"),
             binding(&c, Bind),
             decision(&c, "previous epoch"),
-            NewEvent::new(
-                c.clone(),
-                Kind::Chat,
-                "senator::alice".parse().unwrap(),
-                "/brief",
-            )
-            .with_source(Source {
-                platform: "chat".into(),
-                group_id: GROUP.into(),
-                group_name: None,
-                sender_is_bot: false,
-                sender_bot_id: None,
-                simulated: false,
-                simulated_by: None,
-            })
-            .with_mirror(Mirror {
-                platform: "chat".into(),
-                message_ref: "expired".into(),
-                thread_ref: None,
-            }),
+            chat_command(&c, GROUP, "alice", "/brief"),
             binding(&c, Unbind),
             decision(&c, "between bindings"),
             binding(&c, Bind),
