@@ -6,6 +6,40 @@ use crate::context::{self, RefreshOptions, SessionContextReport, SessionSeatMeta
 static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 impl Front {
+    /// Verify the adapter process itself, not any descendant that could
+    /// otherwise speak for the session. Recheck after waiting for forget.
+    pub(super) async fn acp_usage(
+        self: &Arc<Self>,
+        peer: Option<u32>,
+        record: context::AcpOccupancyRecord,
+    ) -> Result<bool, IpcError> {
+        if !self.primary().config.context.enabled || peer.is_none() {
+            return Ok(false);
+        }
+        let front = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let shared = front.primary();
+            let _guard = lock(&shared.history_index);
+            let id = &record.logical_session_id;
+            let Some(session) = shared.store.session(id).map_err(internal)? else {
+                return Ok(false);
+            };
+            if session.runtime != Runtime::Acp
+                || !session.is_live()
+                || session.claude_pid != peer
+                || shared.hosts.unpublished(id)
+                || !record.matches_identity(&context::resolve_identity(&shared.home, &session))
+            {
+                return Ok(false);
+            }
+            front.verify_session_instance(peer, &session)?;
+            context::record_acp_occupancy(&shared.home, record, shared.config.context, false)
+                .map_err(|_| IpcError::bad_request("ACP context unavailable"))
+        })
+        .await
+        .map_err(IpcError::internal)?
+    }
+
     pub(super) async fn session_context(
         &self,
         person_peer: Option<u32>,
@@ -364,6 +398,91 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosted_compaction_then_shutdown_between_poll_and_commit() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let front = machines::tests::test_front_with(home.path(), "studio", None).await;
+        let shared = front.primary();
+        let host = EventId::new();
+        let reg = registration(home.path(), "busy");
+        std::fs::write(
+            home.path().join("busy.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"busy\"}}\n",
+        )?;
+        let s = shared.store.register_hosted_session(
+            &reg,
+            &host,
+            &CommitteeId::new("team")?,
+            HostedRegistration {
+                cursor: None,
+                model: &ipc::HostedModel::default(),
+                review_mode: None,
+                private_codex: false,
+                project: Default::default(),
+            },
+        )?;
+        let inspect = || {
+            front.session_context(
+                Some(std::process::id()),
+                None,
+                Default::default(),
+                Some("busy".into()),
+                true,
+                vec![],
+            )
+        };
+        let before = inspect().await.unwrap();
+        assert!(before.live);
+        let path = home.path().join("busy.jsonl");
+        use std::io::Write;
+        let mut writer = std::fs::OpenOptions::new().append(true).open(path)?;
+        writeln!(
+            writer,
+            "{}",
+            serde_json::json!({"type":"compacted","payload":{"window_id":"one"}})
+        )?;
+        let after = inspect().await.unwrap();
+        assert!(after.live);
+        assert_eq!(after.compaction.semantic_compactions, 1);
+        assert_eq!(after.incarnation, s.incarnation);
+
+        writeln!(
+            writer,
+            "{}",
+            serde_json::json!({"type":"compacted","payload":{"window_id":"two"}})
+        )?;
+        let entered = std::cell::Cell::new(false);
+        let cancelled = context::observe_session(
+            home.path(),
+            &s,
+            RefreshOptions {
+                config: shared.config.context,
+                seat: Default::default(),
+                limits: Default::default(),
+                max_batches: 1,
+                include_history: true,
+                requested_windows: &[],
+                now: chrono::Utc::now(),
+            },
+            || {
+                if !entered.replace(true) {
+                    return false;
+                }
+                shared
+                    .store
+                    .set_session_state("busy", SessionState::Ended)
+                    .unwrap();
+                true
+            },
+        )?;
+        assert_eq!(cancelled.compaction.semantic_compactions, 1);
+        assert!(shared.check_context_binding(&s, None).is_err());
+        let historical = inspect().await.unwrap();
+        assert!(!historical.live);
+        assert_eq!(historical.compaction.semantic_compactions, 2);
         Ok(())
     }
 

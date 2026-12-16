@@ -908,6 +908,7 @@ impl Shared {
                     None
                 };
                 return Ok(HookReply {
+                    observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
                     agy_bootstrap: bootstrap,
                     session,
                     context: note,
@@ -974,6 +975,7 @@ impl Shared {
         }
         if !hand_over {
             return Ok(HookReply {
+                observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
                 agy_bootstrap: None,
                 session,
                 context: None,
@@ -1111,6 +1113,7 @@ impl Shared {
             self.on_host_hook_processed(id, began);
         }
         Ok(HookReply {
+            observe_acp: session.runtime == Runtime::Acp && self.config.context.enabled,
             agy_bootstrap: bootstrap,
             session,
             context,

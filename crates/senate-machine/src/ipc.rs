@@ -2028,6 +2028,14 @@ pub enum Request {
         session_id: String,
         host_id: EventId,
     },
+    /// Local, live adapter snapshot. No provider accounting or transcript content.
+    AcpUsage {
+        session_id: String,
+        native_id: String,
+        incarnation: u64,
+        size: u64,
+        used: u64,
+    },
     /// From `senate acp`: a permission request of its agent now waits for a
     /// person, or no longer does. Waiting ones are listed with the other
     /// approvals and answered through the session's socket.
@@ -3904,6 +3912,9 @@ pub enum AgyBootstrap {
 /// auto_register_unmanaged`) gets `null`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookReply {
+    /// Only a supporting daemon with observation enabled requests live updates.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observe_acp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_bootstrap: Option<AgyBootstrap>,
     pub session: Session,

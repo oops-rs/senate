@@ -71,6 +71,45 @@ pub struct Options {
     pub authorization_timeout: Option<Duration>,
 }
 
+/// One in-flight IPC call and one replaceable snapshot. A busy history
+/// index must not stall approval, delivery or cancellation on the event loop.
+struct UsageReporter {
+    latest: tokio::sync::watch::Sender<(u64, u64)>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UsageReporter {
+    fn start(socket: PathBuf, session_id: String, native_id: String, incarnation: u64) -> Self {
+        let (latest, mut updates) = tokio::sync::watch::channel((0, 0));
+        let task = tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                let (size, used) = *updates.borrow_and_update();
+                let request = Request::AcpUsage {
+                    session_id: session_id.clone(),
+                    native_id: native_id.clone(),
+                    incarnation,
+                    size,
+                    used,
+                };
+                let _: Result<bool, _> =
+                    ipc::request(&socket, &request, LOCAL_TIMEOUT, LOCAL_TIMEOUT).await;
+            }
+        });
+        Self { latest, task }
+    }
+
+    async fn finish(mut self) {
+        drop(self.latest);
+        if tokio::time::timeout(LOCAL_TIMEOUT, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = self.task.await;
+        }
+    }
+}
+
 struct Registration<'a> {
     paths: &'a Paths,
     session_id: &'a str,
@@ -479,6 +518,8 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     let mut registered = false;
     let mut incarnation: u64 = 0;
     let mut active_turn: Option<u64> = None;
+    let mut reporter = None;
+    let mut replaying = true;
     let mut saw_ready = false;
     let mut user_stopped = false;
     let mut pre_ready_error: Option<String> = None;
@@ -548,11 +589,24 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             registered = true;
                             state::save(paths, &session_id, &record)?;
                             incarnation = ready.session.incarnation;
+                            replaying = false;
+                            if ready.observe_acp {
+                                reporter = Some(UsageReporter::start(
+                                    paths.socket(), session_id.clone(), info.session_id.clone(), incarnation,
+                                ));
+                            }
                             context = match (ready.context, fallback_handoff) {
                                 (Some(a), Some(b)) => Some(format!("{b}\n\n{a}")),
                                 (a, b) => b.or(a),
                             };
                             show(tui::Input::Senator(ready.session.agent.to_string()))?;
+                        }
+                        AcpEvent::Replaying => replaying = true,
+                        AcpEvent::Usage { .. } if replaying => continue,
+                        AcpEvent::Usage { size, used } if *size > 0 => {
+                            if let Some(reporter) = &reporter {
+                                reporter.latest.send_replace((*size, *used));
+                            }
                         }
                         AcpEvent::TurnStarted { turn, .. } => {
                             active_turn = Some(*turn);
@@ -761,6 +815,9 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         }
     })
     .await;
+    if let Some(reporter) = reporter {
+        reporter.finish().await;
+    }
     if registered {
         registration.end().await;
     }

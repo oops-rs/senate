@@ -1431,6 +1431,7 @@ macro_rules! request_selector {
             | Request::SessionEnd { .. }
             | Request::HostedSessionEnd { .. }
             | Request::HostedClaudeApproval { .. }
+            | Request::AcpUsage { .. }
             | Request::AcpPermission { .. }
             | Request::OpenCommittee { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })

@@ -433,7 +433,7 @@ impl Shared {
             Request::CommitteeThreads { committee, include_archived, limit, cursor } =>
                 wrap(on_heap(|| self.on_committee_threads(committee, include_archived, limit, cursor)).await),
             Request::Stats { from, to, tz } => wrap(on_heap(|| self.on_stats(from, to, &tz)).await),
-            Request::SessionContext { .. } => Reply::err(IpcError::bad_request("local context socket only")),
+            Request::AcpUsage { .. } | Request::SessionContext { .. } => Reply::err(IpcError::bad_request("local context socket only")),
             Request::SessionHistory { committee, before, limit } =>
                 wrap(on_heap(|| self.on_history(committee, before, limit)).await),
             Request::SessionSearch { query, committee, limit, cursor } =>
@@ -1226,7 +1226,12 @@ async fn serve_connection(
                         .primary()
                         .verify_host_end(host_id, session_peer, fixture)
                         .err()
-                } else if fixture || matches!(decoded, Ok(Request::SessionContext { .. })) {
+                } else if fixture
+                    || matches!(
+                        decoded,
+                        Ok(Request::SessionContext { .. } | Request::AcpUsage { .. })
+                    )
+                {
                     // Context verifies a live owner in its local-only arm below.
                     // Generic verification can revive a stale Codex registration.
                     None
@@ -1508,7 +1513,11 @@ async fn serve_connection(
                             .and_then(|()| {
                                 // A session Senate does not serve claims no
                                 // process: its hook is answered with nothing.
-                                if fixture || !shared.primary().serves_hook(&report)? {
+                                // External ACP fixture adapters run as real child
+                                // processes. Bind them exactly as in production.
+                                let adapter = native && report.runtime == Runtime::Acp
+                                    && session_peer != Some(std::process::id());
+                                if (fixture && !adapter) || !shared.primary().serves_hook(&report)? {
                                     Ok(())
                                 } else {
                                     shared.record_hook_owner(session_peer, &report, native)
@@ -1602,6 +1611,17 @@ async fn serve_connection(
                     // The person's own acts (see approval_guard::person_only):
                     // refused from inside a coding session's process tree. One
                     // boxed arm keeps this connection's future small.
+                    Ok(Request::AcpUsage {session_id,native_id,incarnation,size,used}) => (
+                        wrap(Box::pin(shared.acp_usage(session_peer, crate::context::AcpOccupancyRecord {
+                            logical_session_id: session_id,
+                            native_session_id: Some(native_id),
+                            incarnation,
+                            used_tokens: used,
+                            window_size_tokens: size,
+                            model: None,
+                            observed_at: chrono::Utc::now(),
+                        })).await), false,
+                    ),
                     Ok(Request::SessionContext {session,target,history,windows}) => (
                         wrap(Box::pin(shared.session_context(person_peer, session_peer, session, target, history, windows)).await), false,
                     ),
