@@ -8,24 +8,14 @@ the process. These distinctions determine the library boundary.
 
 ## External dependency
 
-Senate uses [oops-rs/agentamer](https://github.com/oops-rs/agentamer) 0.1.0
-with default features disabled. Machine enables `runtime` and adds
-`test-support` for tests. IPC uses `agentamer::win` only on Windows.
-Packaging and standalone consumer tests live upstream.
-
-During Stage A, with a sibling checkout of `oops-rs/agentamer`, run from the
-Senate workspace root and pass the patch on each Cargo invocation.
-For Clippy, place `--config` after `clippy` so the subcommand receives it.
-
-```sh
-cargo --config 'patch.crates-io.agentamer.path="../agentamer"' test --locked -p senate-machine --lib
-cargo clippy --config 'patch.crates-io.agentamer.path="../agentamer"' --locked --workspace --all-targets -- -D warnings
-```
-
-The patched lock entry has no registry source or checksum. After publishing
-agentamer 0.1.0 to crates.io, run `cargo update -p agentamer` in Senate without
-the patch, verify the registry source and checksum and commit the lockfile
-before [Senate regression and release](release.md#native-host-dependency).
+Senate uses the published [Agentamer](https://github.com/oops-rs/agentamer)
+0.2.0 crate with default features disabled. Machine enables `runtime`, `acp` and
+the three [native transcript readers](context.md). Bridge requests only
+`acp` directly for CLI types. Cargo unifies these features in builds that
+include Machine. Tests can enable `test-support`
+and `acp-test-support`. IPC uses only the Windows primitives on Windows.
+See [release order](release.md#native-host-dependency) and
+[ACP migration](acp-migration.md) for the package and permission changes.
 
 ## Audit and dependency direction
 
@@ -52,8 +42,7 @@ senate -> senate-bridge -> senate-machine
 senated                 -> senate-machine
 senate-app-core (UniFFI) -> senate-machine
 senate-machine -> senate-ipc -> senate-a2a, senate-core, HTTP/SSE
-               -> senate-acp
-               -> agentamer (runtime) -> third-party crates only
+               -> agentamer (runtime, acp, transcript-codex/claude/agy) -> third-party crates only
 senate-ipc     -> agentamer (Windows only, default features off)
 independent-consumer -> agentamer (runtime)
 ```
@@ -65,7 +54,8 @@ policy. The machine adapter translates native choices, times and evidence
 into domain types. Rust types shared with the old API use re-exports, including
 the Windows helpers, Claude permission observations, Codex WebSocket module,
 trust functions and terminal program status. Existing `senate_machine::host`
-and bridge re-exports remain. There is no new wire format or SQLite migration.
+and bridge re-exports remain. The local context operations and history
+index table are additive. The committee log format stays unchanged.
 
 ## What moved and who owns it
 
@@ -91,6 +81,12 @@ upload and file access checks, and worktree authorization. Linux, macOS and
 Windows scope modules enforce official containment. Moving those choices into
 the runtime would require the caller's machine configuration or its full
 security model. Only the common kernel and process operations moved.
+
+The ACP v1 protocol client lives in `agentamer::acp`. Machine's `acp/` and
+managed ACP support own Senate's UI, session identity, prompt handoff,
+restoration, host authorization, MCP configuration and shutdown. A hosted
+PTY runs Senate's interactive client. Managed seats supply an already
+supervised stdio connection to Agentamer.
 
 ### Receiver-side delivery authorization re-verification
 
@@ -126,12 +122,6 @@ Whenever the server cannot be reached to complete a required `BatchPlan`,
 `SeatGrant`, or `SecretaryProxy` recheck, the item stays held (`Recheck::Unchecked`,
 retried after `BATCH_RECHECK = 5s`) and is never injected unchecked into a
 hosted session.
-
-The ACP protocol already has its own client in `senate-acp`. Machine's
-`acp/` and managed ACP support own the official UI, session, prompt, resume,
-permission, MCP and shutdown flows. The host launches their supplied
-executable on the same PTY. An embedder can select another ACP client.
-There is no second ACP implementation or bundled ACP backend in this library.
 
 ## Process lifecycle and recovery
 

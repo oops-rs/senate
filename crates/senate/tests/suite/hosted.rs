@@ -681,6 +681,17 @@ done
     )
     .await;
     assert_eq!(restored, launched);
+    let report: ipc::SessionContextReport = call(
+        &h,
+        &Request::SessionContext {
+            session: Default::default(),
+            target: Some(format!("{}::fixture", restored.committee)),
+            history: false,
+            windows: vec![],
+        },
+    )
+    .await;
+    assert_eq!(report.session_id, restored.session_id);
     let socket: PathBuf = call(&h, &attach_target).await;
     let args = hosted_fixture_argv(&socket, &project, TIMEOUT).await;
     assert_eq!(args[0], format!("--resume={}", restored.session_id));
@@ -3086,6 +3097,12 @@ async fn fixture_daemon(limit: usize) -> (Harness, PathBuf, PathBuf) {
 }
 
 async fn fixture_daemon_in(limit: usize, root: &std::path::Path) -> (Harness, PathBuf, PathBuf) {
+    let (mut h, project, typed) = fixture_home(limit, root).await;
+    start(&mut h).await;
+    (h, project, typed)
+}
+
+async fn fixture_home(limit: usize, root: &std::path::Path) -> (Harness, PathBuf, PathBuf) {
     let mut h = Harness::new().await;
     h.config.hosted_session_limit = Some(limit);
     // Fixture TUIs never write a checkpoint: a graceful stop takes the
@@ -3124,7 +3141,6 @@ async fn fixture_daemon_in(limit: usize, root: &std::path::Path) -> (Harness, Pa
     )
     .unwrap();
     h.config.committees.push(committee());
-    start(&mut h).await;
     (h, project, typed)
 }
 
@@ -4967,6 +4983,120 @@ note = "Use for review."
     );
     assert!(!argv.contains(&"--effort=low".to_owned()), "{argv:?}");
     h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_preview_matches_hosted_aliases_on_the_real_server() {
+    use senate_core::{Hub, Principal, RosterConfig, SeatDutyPolicy};
+    use senate_server::{Server, ServerConfig, TokenConfig};
+
+    let mut alice = Principal::new(common::name("alice"));
+    alice.names = vec!["李明".into()];
+    let mut config = ServerConfig::new(
+        RosterConfig {
+            principals: vec![alice],
+            ..Default::default()
+        },
+        vec![TokenConfig::with_token(common::name("alice"), "tok-alice")],
+    );
+    config.seat_duty_policy = SeatDutyPolicy::Off;
+    config.seat_policy =
+        toml::from_str(r#"default_alias_template = "{display_name}·{dir}""#).unwrap();
+    let server = Server::start(config, std::sync::Arc::new(senate_log::MemoryStore::new()))
+        .await
+        .unwrap();
+    let (mut h, project, _) = fixture_home(3, std::path::Path::new("/tmp")).await;
+    h.config.server_url = server.base_url();
+    h.config.committees.clear();
+    start(&mut h).await;
+    let fresh = senate_core::CommitteeId::new("fresh-work").unwrap();
+    let join = async |extra: &[&str]| {
+        let mut cmd = tokio::process::Command::new(BIN);
+        testenv::isolate_async(&mut cmd, h.dir.path());
+        let out = cmd
+            .args(["join", fresh.as_str()])
+            .args(extra)
+            .current_dir(&project)
+            .env("SENATE_HOME", h.paths.home())
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let preview = join(&["--preview"]).await;
+    assert!(preview.contains("李明·watched"), "{preview}");
+    assert!(preview.contains("李明 watched"), "{preview}");
+    assert!(!project.join(".senate/committee").exists());
+    assert!(!server.hub.committees().await.unwrap().contains(&fresh));
+    assert!(server.hub.aliases().await.unwrap().is_empty());
+    join(&[]).await;
+    assert!(server.hub.committees().await.unwrap().contains(&fresh));
+    let mut joins = server.hub.subscribe_joins().unwrap();
+    let mut targets = Vec::new();
+    for (alias, expected) in [
+        (None, "李明·watched"),
+        (None, "李明·watched-2"),
+        (Some(path("reviewer")), "reviewer"),
+    ] {
+        let spawned: SpawnReply = call(
+            &h,
+            &Request::Spawn {
+                remote_caller: None,
+                attempt_id: None,
+                session: Default::default(),
+                runtime: Some(HostedRuntime::Claude),
+                profile: None,
+                committee: fresh.clone(),
+                alias,
+                duty: None,
+                cwd: project.clone().into(),
+                chair: false,
+                secretary: false,
+                prompt: None,
+                model: Default::default(),
+                machine: None,
+            },
+        )
+        .await;
+        // Spawn can return before the first heartbeat assigns the alias.
+        let joined = tokio::time::timeout(TIMEOUT, joins.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(joined, (fresh.clone(), spawned.senator.clone()));
+        targets.push((expected, spawned.session_id));
+        let aliases = server.hub.aliases().await.unwrap();
+        assert_eq!(
+            aliases.alias_of(&fresh, &spawned.senator),
+            Some(&path(expected)),
+            "{aliases:?}"
+        );
+    }
+    let context = |name: &str| Request::SessionContext {
+        session: Default::default(),
+        target: Some(format!("{fresh}::{name}")),
+        history: false,
+        windows: vec![],
+    };
+    for (name, id) in targets {
+        let report: ipc::SessionContextReport = call(&h, &context(name)).await;
+        assert_eq!(report.session_id, id);
+    }
+    let error = ipc::request::<ipc::SessionContextReport>(
+        &h.socket(),
+        &context("李明 watched"),
+        TIMEOUT,
+        TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, ipc::ClientError::Remote(e) if e.code == ipc::codes::NO_SESSION),
+        "{error}"
+    );
+    h.stop().await;
+    server.shutdown().await.unwrap();
 }
 
 /// `senate join` on a name the server has no event of opens the committee

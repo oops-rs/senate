@@ -76,6 +76,7 @@ pub mod cleanup;
 pub use senate_ipc::client;
 pub mod companion;
 pub mod config;
+pub mod context;
 pub mod daemon;
 pub mod delivery;
 pub mod doctor;

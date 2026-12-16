@@ -36,6 +36,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
             "directory",
             "thread",
             "session",
+            "context",
             "senator",
             "desk",
             "batch",
@@ -158,6 +159,7 @@ fn command(terminal: Option<Terminal>) -> Command {
             ("join", "将当前工作树绑定到委员会。"),
             ("committee", "列出和管理委员会、绑定、记忆与统计。"),
             ("session", "管理托管会话和启动配置。"),
+            ("context", "查看会话上下文、观测用量和压缩边界。"),
             ("senator", "管理参议员、别名和职责。"),
             ("desk", "处理议长待办事项并管理秘书和工作凭据。"),
             ("batch", "授予或撤销批次计划。"),
@@ -285,6 +287,7 @@ mod tests {
             alias,
             duty,
             private,
+            ..
         }) = join.command
         else {
             panic!("not a join");
@@ -302,6 +305,7 @@ mod tests {
                 alias: None,
                 duty: None,
                 private: false,
+                ..
             })
         ));
         assert_eq!(

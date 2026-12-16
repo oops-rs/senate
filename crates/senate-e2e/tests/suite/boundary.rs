@@ -236,6 +236,39 @@ async fn send(desk: &Desk, session: &str, at: &str, body: &str) -> SendReply {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_asker_archives_its_own_task_through_the_local_bridge() {
+    use senate_core::{StatusPayload, StatusState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path(), "alice", Locale::En, "[local]\n");
+    desk.start().await;
+    let assignee = desk.inbox("assignee");
+    desk.session_start_as("assignee", &assignee, "codex")
+        .await
+        .unwrap();
+    let asker = desk.inbox("asker");
+    desk.session_start_as("asker", &asker, "claude")
+        .await
+        .unwrap();
+
+    let task = desk
+        .request("asker", senator("codex"), "Review the change.")
+        .await;
+    assert_eq!(task.to, [senator("codex")]);
+    let archive = StatusPayload::new(StatusState::Archived);
+    let posted = desk.status("asker", task.seq, archive.clone()).await;
+    let hub = &desk.senate().daemon.hub;
+    let event = hub.get(&committee(), posted.seq).await.unwrap().unwrap();
+    assert_eq!(event.from, senator("claude"));
+    assert_eq!(event.thread, Some(task.seq));
+    assert_eq!(event.meta["verified_origin"], "session");
+    assert_eq!(StatusPayload::of(&event), Some(archive));
+    let board = hub.tasks(&committee()).await.unwrap();
+    assert_eq!(board.get(task.seq).unwrap().state, StatusState::Archived);
+    desk.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_request_author_can_follow_up_with_the_assignee_and_other_writers() {
     use senate_bridge::ipc::{ClientError, Posted, codes};
 

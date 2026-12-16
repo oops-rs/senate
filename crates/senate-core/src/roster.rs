@@ -227,16 +227,20 @@ impl Principal {
     /// character, a bracket (it would read as part of a mention), `│` (a
     /// pushed body's fence) or ` · ` (a header's separator).
     pub fn display_name(&self) -> Option<&str> {
+        self.workspace_display_name()
+            .filter(|name| !name.eq_ignore_ascii_case(self.handle.as_str()))
+    }
+
+    /// Workspace labels keep the spelling supplied by the roster, including
+    /// a capitalization-only difference such as Alice for the handle alice.
+    pub fn workspace_display_name(&self) -> Option<&str> {
         let name = self.names.first()?.trim();
         let unsafe_char = |c: char| {
             crate::worker::is_display_control(c)
                 || matches!(c, '[' | ']' | '│' | '\u{2028}' | '\u{2029}')
         };
-        (!name.is_empty()
-            && !name.eq_ignore_ascii_case(self.handle.as_str())
-            && !name.chars().any(unsafe_char)
-            && !name.contains(" · "))
-        .then_some(name)
+        (!name.is_empty() && !name.chars().any(unsafe_char) && !name.contains(" · "))
+            .then_some(name)
     }
 
     /// The principal as a senator.

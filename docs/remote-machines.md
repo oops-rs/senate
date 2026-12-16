@@ -7,6 +7,30 @@ Direct LAN or mesh access is experimental and off by default. A target needs adm
 experimental = true
 ```
 
+## Working over SSH
+
+After SSH login, run `senate attach` on the host to use its local bridge.
+You can leave the experimental listener disabled for this workflow. SSH
+and the paired-device listener are separate. The local bridge starts first
+and can stop even if the remote host key is unavailable.
+
+Installing or restarting the service does not read the listener's TLS
+private key. The daemon checks the public host pin against administrator
+policy before binding. It requests the key only after a remote TLS client
+sends a recognized server name and there is a live device grant or an open
+pairing offer for that connection type. This happens before the client has
+proved its identity. The normal TLS and enrollment checks still apply.
+
+Concurrent connections share the first lookup. The listener keeps the
+validated signer in memory for both pairing and normal traffic. On macOS,
+Keychain reads request no UI. A handshake waits up to three seconds for
+the host key. A timeout ends that handshake, while the next connection
+can use a late result from the same lookup. If the lookup returns an error,
+a connection after 30 seconds can try again. There is no background polling.
+Until the key is available, remote TLS fails closed and local IPC keeps
+running. A paired client or compute node that initiates an outbound
+connection needs its own device key separately.
+
 ## Installing the Root Helper
 
 Use matching builds on both machines. On the target, inspect the helper artifact from the trusted release or build:
@@ -132,6 +156,6 @@ Revoke a node like any device: `senate setup remote revoke <device-id>` on the c
 - **TLS 1.3 & comparison digest:** TLS 1.3 pins the offered host certificate and authenticates device public keys by SPKI hash. Client and daemon verify a TLS-exporter proof for offer and approval fields; the typed 100-bit digest binds the approved host key, device key, name, scopes, expiry (a permanent grant under its own domain tag, so no expiry time can stand for `never`), and approval deadline. Administrator authentication and terminal control remain the authorization boundary.
 - **Protected policy store:** The root helper owns `/etc/senate/remote`. Editing same-user files cannot authorize the official daemon's listener, add a grant, or restore a revoked grant.
 - **Sudo isolation:** Printed commands use `sudo -k` and the sudoers rule sets `timestamp_timeout=0`. Keep the helper out of passwordless sudo rules, run it in a native terminal outside tmux/editors/hosted sessions, and never authenticate an unexpected sudo or Touch ID prompt.
-- **Client/host keys:** Key references live in `$SENATE_HOME/remote/host.json` and `remote/machines/<name>.json`. On macOS, TLS private keys are stored in the login Keychain under `dev.senate.remote`; other platforms use mode-`0600` files.
+- **Client/host keys:** Key references live in `$SENATE_HOME/remote/host.json` and `remote/machines/<name>.json`. New macOS CLI and daemon keys use the Keychain service `dev.senate.remote`. A failed write does not fall back to a file. The separate macOS app uses `ai.elata.senate.macos.machines`. Existing file-backed identities remain readable without migrating or rotating a pairing. File-based keys on Unix require private files (mode `0600`) and directories (`0700`). Windows uses owner-only ACLs.
 - **Audit logs:** Routine records go to `remote/audit.jsonl`, sampled attach records (and every attach a device confirmed with Face ID / Touch ID under its `attach` + `app_speaker` grants) to `remote/audit-attach.jsonl`, and pair/revoke records to `remote/audit-important.jsonl`. `senate status` and `senate setup doctor` show the latest protected entry.
 - **Scope:** Use a private LAN or mesh network. This opt-in sends session metadata and approved terminal content only; timeline bodies, replies, approvals, lifecycle, and relay remain outside this API.

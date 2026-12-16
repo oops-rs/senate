@@ -8,12 +8,22 @@ Search [existing issues](https://github.com/oops-rs/senate/issues) first. Includ
 
 Issues and pull requests are public. Remove tokens, pairing codes, personal paths and private conversation content. For a suspected vulnerability, request a private contact without posting technical details.
 
+## Project boundaries
+
+Can an independent application implement this integration with the existing [extension points](docs/setup.md#extensibility--custom-daemons)? For example, Senate provides a chat gateway and a way to authenticate callers. An application supplies its platform transport, identity provider, service addresses and business rules. If a public API is missing, describe the smallest capability another application could reuse.
+
+Keep standalone workflows usable without an outside account. For changes to network access or data sharing, update [Privacy & Network Endpoints](docs/privacy.md) with the destination, trigger, data sent, default behavior and user controls. Check both the unconfigured case and an explicitly configured service using a loopback fixture.
+
 ## Make a change
 
 1. Branch from the latest `main` in your fork or checkout. Keep the change focused and preserve unrelated edits.
 2. Read the relevant part of [the architecture](docs/architecture.md). Senate owns coordination and policy. Generic native hosting lives in [Agentamer](https://github.com/oops-rs/agentamer).
 3. For a bug, add a regression test that fails before the fix. For a feature, cover its expected behavior and an important failure path.
 4. Update affected docs and help. Keep user-facing messages in English and Chinese. Keep protocol identifiers, addresses and tool names stable across locales.
+
+## Local builds on macOS
+
+[Run the CLI and daemon from source](docs/self-built.md) with the usual Cargo build and service install commands. Local development must work without the project's release certificate.
 
 ## Verification
 
@@ -30,6 +40,20 @@ cargo test --locked --workspace --no-fail-fast -- --test-threads=4
 ```
 
 For tests that launch subprocesses, use temporary homes and the [test environment helpers](crates/senate-machine/src/testenv.rs). An inherited hook or socket can send test traffic to a real session. The [release guide](docs/release.md) lists additional checks that require installed harnesses. Report which ran and which skipped.
+
+For [ACP](docs/acp-migration.md) or [context](docs/context.md) changes, check the
+local adapter, replay and storage together in the isolated environment above.
+
+```sh
+cargo test --locked -p senate-machine --lib context
+cargo test --locked -p senate-e2e --test acp_lifecycle
+cargo test --locked -p senate-e2e --test suite acp
+cargo test --locked -p senate --test context_cli
+```
+
+The [integration measurements](docs/agentamer-validation.md) include synthetic
+workloads. Select ignored tests by exact name. The separate live ACP smoke test
+requires an account and may incur charges.
 
 For native app changes, see the [macOS](apps/macos/README.md) and [iOS](apps/ios/README.md) guides. For documentation changes, check links and examples against the current implementation.
 

@@ -3,27 +3,7 @@
 use super::*;
 use senate_core::{CommitteeSeatPolicy, SeatNamingContext};
 
-/// Even with a numeric suffix, codex-*, claude-*, etc. are reserved
-/// primaries. Keep runtime-first templates usable without impersonating one.
-fn numbered(base: &str, index: u32) -> Option<SenatorName> {
-    let suffix = if index == 1 {
-        String::new()
-    } else {
-        format!("-{index}")
-    };
-    let format_name = |stem: &str| {
-        let end = stem.floor_char_boundary(Name::MAX_BYTES - suffix.len());
-        format!("{}{suffix}", stem[..end].trim_end_matches('-'))
-            .parse::<SenatorName>()
-            .ok()
-    };
-    let name = format_name(base)?;
-    if name.is_session_name() {
-        format_name(&format!("agent-{base}"))
-    } else {
-        Some(name)
-    }
-}
+use senate_core::committee_seat::numbered_alias as numbered;
 
 fn matches_default(base: &str, old: &SenatorName) -> bool {
     if numbered(base, 1).as_ref() == Some(old) {
@@ -109,12 +89,18 @@ impl ServerHub {
         if roster.built_in() == Some(agent) || !roster.is_agent(agent) {
             return Ok(());
         }
-        let Some(base) = policy.render_default_alias(&SeatNamingContext {
-            dir: beat.and_then(|b| b.dir.as_deref()),
-            branch: beat.and_then(|b| b.branch.as_deref()),
-            owner: roster.owner_of(agent).map(Name::as_str),
-            runtime: runtime(agent),
-        }) else {
+        let owner = roster.owner_of(agent);
+        let Some(base) = policy.render_default_alias_with_display(
+            &SeatNamingContext {
+                dir: beat.and_then(|b| b.dir.as_deref()),
+                branch: beat.and_then(|b| b.branch.as_deref()),
+                owner: owner.map(Name::as_str),
+                runtime: runtime(agent),
+            },
+            owner
+                .and_then(|o| roster.principal(o))
+                .and_then(|p| p.display_name()),
+        ) else {
             return Ok(());
         };
         let children = self.children();
@@ -212,12 +198,16 @@ pub(super) fn name_child_seats(
         let Some(policy) = policies.get(&seat.committee) else {
             continue;
         };
-        let Some(base) = policy.render_default_alias(&SeatNamingContext {
-            dir: seat.dir.as_deref(),
-            branch: seat.branch.as_deref(),
-            owner: Some(known.speaker.as_str()),
-            runtime: runtime(&seat.senator),
-        }) else {
+        let owner = known.speaker.name();
+        let Some(base) = policy.render_default_alias_with_display(
+            &SeatNamingContext {
+                dir: seat.dir.as_deref(),
+                branch: seat.branch.as_deref(),
+                owner: Some(owner.as_str()),
+                runtime: runtime(&seat.senator),
+            },
+            roster.principal(owner).and_then(|p| p.display_name()),
+        ) else {
             continue;
         };
         let used = taken.entry(seat.committee.clone()).or_default();

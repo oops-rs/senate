@@ -905,6 +905,7 @@ impl Shared {
                     if !self.store.record_transport(session, false)? {
                         return Ok(true);
                     }
+                    self.relay.drop_acp(session);
                     self.no_longer_working(sid);
                     lock(&self.pushes).remove(sid);
                     self.committees_changed.notify_one();

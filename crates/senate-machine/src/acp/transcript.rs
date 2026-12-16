@@ -18,8 +18,56 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use senate_acp::{AcpEvent, NoticeLevel, StopReason, ToolStatus};
+use agentamer::acp::{AcpEvent, NoticeLevel, StopReason, ToolStatus};
 use serde_json::{Value, json};
+
+/// Read checkpoint prefixes or the transcript tail without following links.
+pub(super) fn excerpt(
+    root: &Path,
+    subdir: Option<&str>,
+    name: &Path,
+    tail: bool,
+) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let root = root.canonicalize()?;
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut dir = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+        if let Some(component) = subdir {
+            dir = openat(dir, component, flags | OFlags::DIRECTORY, Mode::empty())?;
+        }
+        File::from(openat(dir, name, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let path = root.join(subdir.unwrap_or_default()).join(name);
+        if path.canonicalize()? != path || !path.symlink_metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let limit = if tail { 256 * 1024 } else { 16 * 1024 };
+    let skip = tail && meta.len() > limit;
+    if skip {
+        file.seek(SeekFrom::Start(meta.len() - limit))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(if skip {
+        text.split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .to_owned()
+    } else {
+        text.into_owned()
+    })
+}
 
 pub struct Transcript {
     path: PathBuf,
@@ -35,11 +83,13 @@ impl Transcript {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        crate::fsmode::set_mode(path, 0o600)?;
+        use crate::fsmode::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true).mode(0o600);
+        let file = crate::fsmode::no_follow(&mut options).open(path)?;
+        anyhow::ensure!(file.metadata()?.is_file(), "expected a regular transcript");
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         Ok(Self {
             path: path.to_path_buf(),
             file: Some(file),
@@ -133,6 +183,8 @@ impl Transcript {
                 self.write(json!({"type": "notice", "level": level, "text": text}));
             }
             AcpEvent::Closed { .. } => self.flush_open(),
+            // Never persist raw Usage events into historical transcript JSONL.
+            AcpEvent::Usage { .. } => {}
             _ => {}
         }
     }
@@ -141,5 +193,98 @@ impl Transcript {
 impl Drop for Transcript {
     fn drop(&mut self) {
         self.flush_open();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use agentamer::acp::{PromptOrigin, SessionInfo, ToolCall};
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_rejects_symlinks_for_append_and_excerpt() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let target = home.path().join("target");
+        let link = home.path().join("s.jsonl");
+        std::fs::write(&target, "private")?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(Transcript::open(&link).is_err());
+        assert!(excerpt(home.path(), None, Path::new("s.jsonl"), true).is_err());
+        assert_eq!(std::fs::read_to_string(target)?, "private");
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_suppresses_replay_ignores_usage_and_keeps_historical_jsonl_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut t = Transcript::open(&path).unwrap();
+
+        // Replay interval must write zero records.
+        t.record(&AcpEvent::Replaying);
+        t.record(&AcpEvent::UserMessage {
+            text: "old user".into(),
+        });
+        t.record(&AcpEvent::AgentMessage {
+            text: "old reply".into(),
+        });
+        t.record(&AcpEvent::Usage {
+            size: 4096,
+            used: 120,
+        });
+        t.record(&AcpEvent::Ready(SessionInfo {
+            session_id: "s1".into(),
+            loaded: true,
+            ..Default::default()
+        }));
+
+        // Live usage must also write zero records.
+        t.record(&AcpEvent::Usage {
+            size: 4096,
+            used: 250,
+        });
+        t.record(&AcpEvent::TurnStarted {
+            turn: 1,
+            origin: PromptOrigin::Host,
+            text: "please inspect lib.rs".into(),
+        });
+        t.record(&AcpEvent::Thought {
+            text: "thinking".into(),
+        });
+        t.record(&AcpEvent::AgentMessage {
+            text: "done".into(),
+        });
+        let call = ToolCall::parse(&json!({
+            "toolCallId": "tc-1",
+            "title": "Read a.rs",
+            "kind": "read",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "fn main() {}"}}]
+        }))
+        .unwrap();
+        t.record(&AcpEvent::ToolCall(call));
+        t.record(&AcpEvent::TurnEnded {
+            turn: 1,
+            stop_reason: Some(StopReason::EndTurn),
+            error: None,
+        });
+        drop(t);
+
+        let lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<&str> = lines.iter().filter_map(|v| v["type"].as_str()).collect();
+        assert_eq!(kinds, vec!["user", "reasoning", "assistant", "tool_result"]);
+        assert!(!lines.iter().any(|v| v.to_string().contains("old reply")));
+        let mut reader =
+            crate::timeline::Transcript::open(path, crate::session::Runtime::Acp).unwrap();
+        let page = reader
+            .page(crate::ipc::TimelineDirection::Tail, None, 50)
+            .unwrap();
+        assert_eq!(page.items.len(), 4);
     }
 }

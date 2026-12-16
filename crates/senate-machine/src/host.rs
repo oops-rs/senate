@@ -1506,11 +1506,7 @@ impl HostedModel {
             effort: other.effort.clone().or_else(|| self.effort.clone()),
             speed: other.speed.clone().or_else(|| self.speed.clone()),
             verification_warning: None,
-            acp: if other.acp.is_empty() {
-                self.acp.clone()
-            } else {
-                other.acp.clone()
-            },
+            acp: self.acp.overridden_by(&other.acp),
         }
     }
 
@@ -1653,6 +1649,11 @@ fn configure_runtime_command(ctx: &LaunchContext<'_>) -> anyhow::Result<Launch> 
                 .arg(session.session_id);
             if session.resume {
                 command = command.arg("--resume");
+                if acp.require_resume {
+                    command = command.arg("--require-resume");
+                }
+            } else if acp.require_resume {
+                command = command.arg("--strict-on-restore");
             }
             if let Some(agent) = &acp.agent {
                 command = command.arg("--agent").arg(agent);

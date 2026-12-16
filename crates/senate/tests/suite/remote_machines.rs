@@ -536,6 +536,17 @@ async fn remote_test_child() {
     admin(&target, &["enable", &enable], "enable");
     target.stop().await;
 
+    // Isolated tests use a file-backed key. Withhold it across startup
+    // and local IPC, then restore it only for the first TLS handshake.
+    let remote_dir = target.paths.home().join("remote");
+    let host_key = std::fs::read_dir(&remote_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("key-"))
+        .unwrap();
+    let withheld = remote_dir.join("withheld");
+    std::fs::rename(&host_key, &withheld).unwrap();
+
     // A user-owned legacy registry is outside the authority store.
     std::fs::write(
         target.paths.home().join("remote/devices-v2.json"),
@@ -610,6 +621,9 @@ async fn remote_test_child() {
         },
     )
     .await;
+    let devices: Vec<Device> = control(&target, Control::Devices).await;
+    assert!(devices.is_empty());
+    std::fs::rename(&withheld, &host_key).unwrap();
     let (device, used) = pair(
         &target,
         &client,
@@ -623,8 +637,11 @@ async fn remote_test_child() {
         },
     )
     .await;
+    // Ordinary traffic must reuse the signer loaded during pairing.
+    std::fs::rename(&host_key, &withheld).unwrap();
     let remote = Client::open(&client.paths, &name("target")).unwrap();
     let rows = remote.list().await.unwrap();
+    std::fs::rename(&withheld, &host_key).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].label, "refund-v2::main");
     let session = rows[0].session.clone();

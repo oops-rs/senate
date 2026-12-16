@@ -433,6 +433,7 @@ impl Shared {
             Request::CommitteeThreads { committee, include_archived, limit, cursor } =>
                 wrap(on_heap(|| self.on_committee_threads(committee, include_archived, limit, cursor)).await),
             Request::Stats { from, to, tz } => wrap(on_heap(|| self.on_stats(from, to, &tz)).await),
+            Request::AcpUsage { .. } | Request::SessionContext { .. } => Reply::err(IpcError::bad_request("local context socket only")),
             Request::SessionHistory { committee, before, limit } =>
                 wrap(on_heap(|| self.on_history(committee, before, limit)).await),
             Request::SessionSearch { query, committee, limit, cursor } =>
@@ -577,11 +578,7 @@ impl Shared {
                 session_id,
                 host_id,
             } => wrap(on_heap(|| self.on_session_end(&session_id, Some(&host_id))).await),
-            Request::AcpPermission {
-                session_id,
-                permission,
-                change,
-            } => wrap(self.on_acp_permission(&session_id, permission, change)),
+            Request::AcpVerify { .. } | Request::AcpPermission { .. } => Reply::err(IpcError::bad_request("local ACP socket only")),
             Request::HostedClaudeApproval {
                 session_id,
                 host_id,
@@ -1063,12 +1060,48 @@ fn protected_operator_class(request: &Request) -> bool {
     approval_guard::operator_only(request)
 }
 
-async fn serve_connection(
+type ConnectionReader =
+    tokio::io::Chain<std::io::Cursor<Vec<u8>>, tokio::io::BufReader<local::OwnedReadHalf>>;
+
+async fn while_connected<T>(
+    reader: ConnectionReader,
+    mut shutdown: watch::Receiver<bool>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<(T, ConnectionReader)> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let (mut pending, mut socket) = reader.into_inner();
+    // Drain read-ahead so that EOF can wake a queued handler even after a
+    // pipelined request. Bound the backlog to one maximum-sized frame.
+    let disconnected = async {
+        while let Ok(bytes) = socket.fill_buf().await {
+            let n = bytes.len();
+            let consumed = pending.position() as usize;
+            if n == 0 || pending.get_ref().len() - consumed + n > ipc::MAX_LINE + 1 {
+                break;
+            }
+            if consumed > 0 {
+                pending.get_mut().drain(..consumed);
+                pending.set_position(0);
+            }
+            pending.get_mut().extend_from_slice(bytes);
+            socket.consume(n);
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stop| *stop) => return None,
+        _ = disconnected => return None,
+        output = work => output,
+    };
+    Some((result, pending.chain(socket)))
+}
+
+pub(super) async fn serve_connection(
     shared: Arc<Front>,
     stream: local::Stream,
     shutdown: watch::Receiver<bool>,
 ) {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Who is calling, from the socket: for the requests only a person makes.
     #[cfg(unix)]
@@ -1094,7 +1127,7 @@ async fn serve_connection(
         None
     };
     let (read, mut write) = stream.into_split();
-    let mut reader = tokio::io::BufReader::new(read);
+    let mut reader = std::io::Cursor::new(Vec::new()).chain(tokio::io::BufReader::new(read));
     loop {
         let (reply, last) = match ipc::read_line(&mut reader).await {
             Ok(None) => return,
@@ -1225,7 +1258,16 @@ async fn serve_connection(
                         .primary()
                         .verify_host_end(host_id, session_peer, fixture)
                         .err()
-                } else if fixture {
+                } else if fixture
+                    || matches!(
+                        decoded,
+                        Ok(Request::AcpVerify { .. }
+                            | Request::SessionContext { .. }
+                            | Request::AcpUsage { .. })
+                    )
+                {
+                    // Context verifies a live owner in its local-only arm below.
+                    // Generic verification can revive a stale Codex registration.
                     None
                 } else {
                     decoded.as_mut().ok().and_then(|request| {
@@ -1505,7 +1547,11 @@ async fn serve_connection(
                             .and_then(|()| {
                                 // A session Senate does not serve claims no
                                 // process: its hook is answered with nothing.
-                                if fixture || !shared.primary().serves_hook(&report)? {
+                                // External ACP fixture adapters run as real child
+                                // processes. Bind them exactly as in production.
+                                let adapter = native && report.runtime == Runtime::Acp
+                                    && session_peer != Some(std::process::id());
+                                if (fixture && !adapter) || !shared.primary().serves_hook(&report)? {
                                     Ok(())
                                 } else {
                                     shared.record_hook_owner(session_peer, &report, native)
@@ -1518,7 +1564,11 @@ async fn serve_connection(
                                 } else {
                                     Request::Hook(report)
                                 };
-                                Box::pin(shared.dispatch(verified)).await
+                                if matches!(&verified,Request::SessionHook(r) if r.runtime==Runtime::Acp && r.event==HookEvent::SessionStart){
+                                    let Some((reply, next))=while_connected(reader,shutdown.clone(),Box::pin(shared.dispatch(verified))).await else{return};
+                                    reader = next;
+                                    reply
+                                }else{Box::pin(shared.dispatch(verified)).await}
                             }
                             Err(error) => Reply::err(error),
                         };
@@ -1599,6 +1649,27 @@ async fn serve_connection(
                     // The person's own acts (see approval_guard::person_only):
                     // refused from inside a coding session's process tree. One
                     // boxed arm keeps this connection's future small.
+                    Ok(Request::AcpVerify {session_id, incarnation, socket}) => (
+                        wrap(shared.verify_acp_adapter(session_peer, &session_id, incarnation, &socket)
+                            .map(|()| std::process::id())), false),
+                    Ok(Request::AcpPermission {session_id, permission, incarnation, socket, change}) => (
+                        wrap(Box::pin(shared.on_acp_permission(session_peer,&session_id,permission,incarnation,&socket,change)).await),false),
+                    Ok(Request::AcpUsage {session_id,native_id,incarnation,size,used}) => (
+                        wrap(Box::pin(shared.acp_usage(session_peer, crate::context::AcpOccupancyRecord {
+                            logical_session_id: session_id,
+                            native_session_id: Some(native_id),
+                            incarnation,
+                            used_tokens: used,
+                            window_size_tokens: size,
+                            model: None,
+                            observed_at: chrono::Utc::now(),
+                        })).await), false,
+                    ),
+                    Ok(Request::SessionContext {session,target,history,windows}) => (
+                        match while_connected(reader,shutdown.clone(),Box::pin(shared.session_context(person_peer,session_peer,session,target,history,windows))).await{
+                            Some((result, next))=>{reader = next; wrap(result)},None=>return,
+                        },false,
+                    ),
                     Ok(Request::ObserveAdmin { .. } | Request::SetCard { .. }) if !same_owner => (
                         Reply::err(IpcError::bad_request(
                             "Observe grants require the daemon's local user",

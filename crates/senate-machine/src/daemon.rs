@@ -219,6 +219,7 @@ mod seat_duty;
 mod seat_grant;
 mod secretary_work;
 mod session_attention;
+mod session_context;
 pub(crate) mod session_drop;
 mod session_history;
 mod session_ops;
@@ -766,7 +767,7 @@ pub(crate) struct Shared {
     desk_decisions: tokio::sync::Mutex<()>,
     session_titles: Arc<tokio::sync::Mutex<crate::timeline::TitleCache>>,
     history_titles: Mutex<crate::timeline::TitleCache>,
-    history_index: Mutex<()>,
+    history_index: Arc<tokio::sync::Mutex<()>>,
     history_background: session_history::Background,
     stats: personal_stats::Background,
     /// Each agent's latest checkpoint it wrote itself (the tool, not an
@@ -1400,13 +1401,6 @@ async fn start_bridge(
     verify_person(&shared).await?;
     shared.recover_hibernation()?;
     let recovering = shared.store.begin_delivery_recovery()?;
-    let remote = match crate::remote::Service::open(&paths).await {
-        Ok(remote) => remote,
-        Err(error) => {
-            tracing::warn!(%error, "remote access disabled; local bridge remains available");
-            None
-        }
-    };
     let mut front = Front::new(shared.clone(), relay, watch, app_clients);
     if let Some(registry) = &observe {
         registry.attach_machine(Arc::new(observe::Source {
@@ -1425,7 +1419,6 @@ async fn start_bridge(
     }
     front.scope_fixture = fixture;
     front.observe = observe;
-    front.remote = remote.as_ref().map(|(service, _)| service.clone());
     front.hub = hub.map(Arc::new);
     let front = Arc::new(front);
 
@@ -1490,15 +1483,12 @@ async fn start_bridge(
             rx.clone(),
         )));
     }
-    if let Some((service, listener)) = remote {
-        let front = front.clone();
-        let shutdown = rx.clone();
-        tasks.push(tokio::spawn(async move {
-            if let Err(error) = service.serve(listener, front, shutdown).await {
-                tracing::error!(%error, "remote machine listener stopped");
-            }
-        }));
-    }
+    // Local IPC and shutdown must never depend on optional remote credentials.
+    tasks.push(tokio::spawn(serve_remote(
+        front.clone(),
+        async move { crate::remote::Service::open(&paths).await },
+        rx.clone(),
+    )));
     for shared in front.senates() {
         let secretaries =
             shared.config.a2a_secretaries.iter().map(|decl| {
@@ -1554,6 +1544,31 @@ async fn start_bridge(
         tasks,
         socket,
     })
+}
+
+async fn serve_remote(
+    front: Arc<Front>,
+    open: impl std::future::Future<
+        Output = anyhow::Result<Option<(Arc<crate::remote::Service>, tokio::net::TcpListener)>>,
+    >,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let opened = tokio::select! {
+        biased;
+        _ = shutdown.changed() => return,
+        opened = open => opened,
+    };
+    match opened {
+        Ok(Some((service, listener))) => {
+            if let Err(error) = service.serve(listener, front, shutdown).await {
+                tracing::error!(%error, "remote machine listener stopped");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "remote access disabled; local bridge remains available")
+        }
+    }
 }
 
 /// What every Senate's half of the daemon shares: one Codex transport and
@@ -1697,7 +1712,7 @@ impl Shared {
             desk_decisions: tokio::sync::Mutex::new(()),
             session_titles: Arc::default(),
             history_titles: Mutex::default(),
-            history_index: Mutex::default(),
+            history_index: Arc::default(),
             history_background: session_history::Background::default(),
             stats: personal_stats::Background::default(),
             tool_checkpoints: Mutex::new(HashMap::new()),
@@ -2622,6 +2637,7 @@ impl Shared {
                         self.store.clear_session_host(&s.session_id, &id)?;
                     } else {
                         if self.store.mark_host_gone(&s.session_id, &id)? {
+                            self.relay.drop_acp(&s);
                             changed = true;
                             if let Err(error) = self.remember_history_name(&s) {
                                 tracing::warn!(%error, "recording the stopped session's display name");
@@ -2639,6 +2655,7 @@ impl Shared {
                     .store
                     .set_session_state(&s.session_id, SessionState::Stale)?
                 {
+                    self.relay.drop_acp(&s);
                     changed = true;
                     if let Err(error) = self.remember_history_name(&s) {
                         tracing::warn!(%error, "recording the ended session's display name");

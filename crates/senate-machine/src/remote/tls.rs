@@ -25,6 +25,28 @@ fn key(
     ))
 }
 
+/// Both TLS configurations share a single parsed signer.
+pub(super) async fn host_key(
+    dir: &Path,
+    identity: &Identity,
+) -> anyhow::Result<Arc<rustls::sign::CertifiedKey>> {
+    let load = |dir: &Path, identity: &Identity| {
+        let (cert, secret) = key(dir, identity)?;
+        Ok(Arc::new(rustls::sign::CertifiedKey::from_der(
+            cert,
+            secret,
+            &ring_provider(),
+        )?))
+    };
+    #[cfg(target_os = "macos")]
+    if identity.keychain {
+        let identity = identity.clone();
+        let dir = dir.to_owned();
+        return super::read_host_key(move || load(&dir, &identity)).await;
+    }
+    load(dir, identity)
+}
+
 /// `rustls 0.23.48` deprecated the `ring` provider in favour of post-quantum
 /// `aws-lc-rs`; Senate intentionally keeps the pure-Rust/ring feature set.
 #[allow(deprecated)]
@@ -36,7 +58,7 @@ pub(super) fn client(dir: &Path, machine: &Machine) -> anyhow::Result<Arc<Client
     client_with(
         &machine.host,
         &machine.identity.cert,
-        machine.identity.secret(dir)?,
+        machine.identity.client_secret(dir)?,
     )
 }
 
@@ -122,10 +144,85 @@ impl ClientCertVerifier for Clients {
     }
 }
 
-pub(super) fn server(service: &Arc<Service>, pairing: bool) -> anyhow::Result<Arc<ServerConfig>> {
+type ConfigPair = (Arc<ServerConfig>, Arc<ServerConfig>);
+type Lookup = futures::future::Shared<
+    futures::future::BoxFuture<'static, Result<ConfigPair, tokio::time::Instant>>,
+>;
+
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub(super) struct ServerConfigs {
+    service: Arc<Service>,
+    lookup: std::sync::Mutex<Lookup>,
+    slow: std::sync::Once,
+}
+
+pub(super) fn server_configs(service: &Arc<Service>) -> Arc<ServerConfigs> {
+    Arc::new(ServerConfigs {
+        service: service.clone(),
+        lookup: std::sync::Mutex::new(lookup(service.clone())),
+        slow: std::sync::Once::new(),
+    })
+}
+
+fn lookup(service: Arc<Service>) -> Lookup {
+    use futures::FutureExt;
+    async move {
+        load_configs(&service).await.map_err(|error| {
+            tracing::warn!(%error, "remote TLS key unavailable; next connection may retry in 30 seconds");
+            tokio::time::Instant::now() + RETRY_DELAY
+        })
+    }
+    .boxed()
+    .shared()
+}
+
+impl ServerConfigs {
+    pub(super) fn ready(&self) -> bool {
+        matches!(super::locked(&self.lookup).peek(), Some(Ok(_)))
+    }
+
+    pub(super) async fn get(&self) -> anyhow::Result<ConfigPair> {
+        let pending = {
+            let mut current = super::locked(&self.lookup);
+            if let Some(Err(retry)) = current.peek()
+                && tokio::time::Instant::now() >= *retry
+            {
+                *current = lookup(self.service.clone());
+            }
+            current.clone()
+        };
+        // Bound this handshake, not the shared operation. Keep the original
+        // receiver alive so a late result can satisfy a reconnect. A hung OS
+        // call cannot cause a second worker to start, even after the cooldown.
+        let result = tokio::time::timeout(KEY_WAIT, pending).await.map_err(|_| {
+            self.slow.call_once(|| {
+                tracing::warn!(
+                    "remote TLS key still pending; subsequent connections will share the lookup"
+                );
+            });
+            anyhow::anyhow!("remote host key lookup timed out")
+        })?;
+        result.map_err(|_| anyhow::anyhow!("remote TLS unavailable"))
+    }
+}
+
+async fn load_configs(service: &Arc<Service>) -> anyhow::Result<ConfigPair> {
+    let signer = host_key(&service.dir, &service.identity).await?;
+    Ok((
+        server(service, false, signer.clone())?,
+        server(service, true, signer)?,
+    ))
+}
+
+fn server(
+    service: &Arc<Service>,
+    pairing: bool,
+    signer: Arc<rustls::sign::CertifiedKey>,
+) -> anyhow::Result<Arc<ServerConfig>> {
     let provider = ring_provider();
     let algorithms = provider.signature_verification_algorithms;
-    let (cert, secret) = key(&service.dir, &service.identity)?;
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(Clients {
@@ -133,7 +230,7 @@ pub(super) fn server(service: &Arc<Service>, pairing: bool) -> anyhow::Result<Ar
             pairing,
             algorithms,
         }))
-        .with_single_cert(cert, secret)?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(signer)));
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.max_early_data_size = 0;
     config.send_tls13_tickets = 0;
@@ -152,6 +249,37 @@ pub(super) fn enrollment_name(name: Option<&str>) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
     use crate::remote::{State, audit, authority, locked, now};
+
+    #[tokio::test(start_paused = true)]
+    async fn late_host_key_survives_handshake_timeout_and_reconnect() -> anyhow::Result<()> {
+        use futures::FutureExt;
+        let dir = tempfile::tempdir()?;
+        let (service, _listener) = Service::for_test(&dir.path().join("remote")).await?;
+        let configs = server_configs(&service);
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        *super::super::locked(&configs.lookup) =
+            async move { Ok(blocked.await.expect("release delayed key")) }
+                .boxed()
+                .shared();
+
+        let (a, b) = tokio::join!(configs.get(), configs.get());
+        assert!(a.unwrap_err().to_string().contains("timed out"));
+        assert!(b.is_err());
+        tokio::time::advance(RETRY_DELAY).await;
+        assert!(
+            configs.get().await.is_err(),
+            "still waiting for the same read"
+        );
+        let pair = load_configs(&service).await?;
+        release
+            .send(pair.clone())
+            .expect("lookup survives peer timeouts");
+        let (ordinary, pairing) = configs.get().await?;
+        assert!(Arc::ptr_eq(&ordinary, &pair.0));
+        assert!(Arc::ptr_eq(&pairing, &pair.1));
+        assert!(configs.ready());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn listener_refuses_legacy_tls_missing_and_unenrolled_certificates() -> anyhow::Result<()>
@@ -184,7 +312,7 @@ mod tests {
             speaks: crate::remote::VERSION.into(),
         });
 
-        let config = server(&service, false)?;
+        let (config, _) = server_configs(&service).get().await?;
         let host_cert: CertificateDer<'static> =
             URL_SAFE_NO_PAD.decode(&service.identity.cert)?.into();
         let mut roots = RootCertStore::empty();

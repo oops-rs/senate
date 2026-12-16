@@ -602,6 +602,35 @@ Senates nested under an agent (`[[preside]]`, `senates/under-<agent>/`) are
 no longer hosted. Their logs stay on disk untouched, and the machine says
 so once, in its language.
 
+### SQLite ownership at restart
+
+A machine owns the log stores it opens. After stopping its components and
+hosted servers it closes those stores under the same mutex as blocking log
+operations. An active operation can finish even if its async caller was
+cancelled. Closing takes the connection out of the shared slot. A queued
+job that reaches the slot later fails closed, and retaining a hub no longer
+keeps an open database. Shutdown logs close failures. An embedding that
+supplies its own store keeps responsibility for its lifetime.
+
+Keep the log in a private, trusted directory. On Unix the primary must
+keep its device and inode across recognition. SQLite opens it without
+permission to create it again. Until the first read, another client's last
+close can checkpoint and remove the WAL and shared memory. Senate checks
+the paths before that read, refuses visible substitutions and checks a
+new nonempty WAL header. It snapshots the pair again after the read and
+checks it through schema recognition and permission repair. Transitions
+require WAL mode and a complete pair. Changed files must be private and
+are never chmod targets. For a recognized legacy database whose new
+sidecar inherited broad permissions, Senate tightens the primary and
+closes the recognition connection before one checked operational open.
+It refuses unsafe files that persist.
+
+File checks preserve SQLite's POSIX reader locks by avoiding extra opens
+of the primary and shared memory. Metadata and WAL checksums cannot prove
+the origin of valid files supplied by another process with the same account.
+The machine log has a separate lifetime from the local history index and
+the provider-owned transcript sources described in [context](context.md).
+
 ### Three profiles
 
 ```toml
@@ -704,6 +733,42 @@ keeps the same inbox, byline, and roles. `senate senator list` lists the table a
 office). Aliases kept Senate-wide by an older server move, at its first start
 after the upgrade, to every committee their agent sits in; one whose agent sits
 nowhere is dropped and named in the server log.
+
+### Workspace labels and routing aliases
+
+Workspace labels use the roster name (or handle), directory and attached
+branch, for example `Wendell Senate main`. They preserve case and omit
+missing parts. The server can configure the display and address independently.
+
+```toml
+[seat_policy]
+workspace_display_template = "{display_name} {dir} {branch}"
+default_alias_template = "{owner}-{dir}-{branch}"
+```
+
+The display template defaults to the first line above. Use
+`"{dir} · {branch} · {display_name}"` to reorder the fields. A missing
+field drops its preceding separator, so a detached checkout still reads
+`Senate · Wendell`. Choose from the same fields as aliases. The display
+name can include spaces and falls back to the handle. Use spaces, middle
+dots, hyphens, dashes, slashes, periods or colons between fields. The
+template is limited to 256 bytes. A label never grants authority or
+reserves an address. The Speaker still prefers an assigned alias.
+
+Automatic routing aliases remain opt-in. Set
+`default_alias_template = "{owner}-{dir}-{branch}"` under `[seat_policy]`
+for addresses such as `wendell-senate-main`. A committee inherits that
+setting even before its first event. A per-committee template overrides
+the Senate default, and a runtime template overrides both. Existing aliases
+stay in place. For a child Senate the parent's generated name is only a
+directory label. Keep using the child's qualified address for delivery.
+
+Templates accept `{dir}`, `{branch}`, `{runtime}`, `{owner}` (the handle)
+and `{display_name}` (a registered name valid in an address, otherwise the
+handle). A literal `·` separates fields. It never selects an identity.
+Deployments that relied on the old implicit display-name behavior should
+change `{owner}·{dir}·{branch}` to `{display_name}·{dir}·{branch}` when
+upgrading the server.
 
 ### A home written when senators were paths
 
@@ -816,13 +881,21 @@ The Speaker and gateways reach the log only through the `Hub` seam in
 `senate-core`. Only `senated` assembles them. On a developer machine,
 `senated`, `senate-app-core` and `senate-bridge` use `senate-machine`, which
 combines `senate-ipc` with the external [oops-rs/agentamer](https://github.com/oops-rs/agentamer)
-0.1.0 [host runtime](host-runtime.md). Machine enables `runtime` for process
-identity, PTY/ConPTY, terminal state and native agent protocols. On Windows,
+0.2.0 [host runtime](host-runtime.md). Machine enables `runtime` for process
+identity, PTY/ConPTY, terminal state and native agent protocols. It enables
+`acp` for [ACP transport and host services](acp-migration.md) and selects
+the three native transcript readers for [session context](context.md). On Windows,
 IPC uses the library's Windows primitives with default features disabled.
 The machine adapter owns the detached helper protocol, admission, recovery,
 approvals, delivery, hook ownership checks and localized diagnostics.
-See the [release order](release.md#native-host-dependency) for local development
-and the switch to the published crate.
+For interactive and hosted ACP, the daemon requests live occupancy at
+registration. Only the registered client process may send snapshots over
+local IPC. The daemon rechecks the live session, native ID and incarnation
+under the history lock shared with deletion. Native accounting and ACP
+occupancy have separate encrypted fields in the search index. Neither
+can acknowledge a delivery or amend the committee log.
+
+See the [release order](release.md#native-host-dependency) for dependency updates.
 The daemon and apps never build the command line.
 
 ```text

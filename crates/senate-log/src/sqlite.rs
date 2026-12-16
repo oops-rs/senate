@@ -24,7 +24,7 @@
 //! `PRAGMA user_version` counts the migrations applied; opening a file runs
 //! the ones after it, in one transaction each.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fs, io, path::Path};
 
@@ -63,7 +63,7 @@ pub const PRE_FLAT_NAMES: &str = "pre-flat-names";
 /// A [`LogStore`] over one SQLite file.
 #[derive(Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<Option<Connection>>>,
 }
 
 // SQLite derives Unix sidecar permissions from the database. Reserve
@@ -96,6 +96,9 @@ fn validate_owner(meta: &fs::Metadata) -> io::Result<()> {
             "SQLite file has a different owner",
         ));
     }
+    if meta.nlink() != 1 {
+        return Err(io::Error::other("expected one link to SQLite file"));
+    }
     Ok(())
 }
 
@@ -115,60 +118,67 @@ fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
 struct SqliteFile {
     path: std::path::PathBuf,
     before: Option<fs::Metadata>,
-    is_sidecar: bool,
 }
 
 fn check_files(path: &Path) -> io::Result<Vec<SqliteFile>> {
     let mut files = Vec::new();
     for suffix in ["", "-wal", "-shm"] {
-        let is_sidecar = !suffix.is_empty();
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         let path = std::path::PathBuf::from(name);
         let before = match checked_metadata(&path) {
             Ok(meta) => Some(meta),
-            Err(e) if is_sidecar && e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        files.push(SqliteFile {
-            path,
-            before,
-            is_sidecar,
-        });
+        files.push(SqliteFile { path, before });
     }
     Ok(files)
 }
 
+#[cfg(unix)]
+fn identity(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
 impl SqliteFile {
-    fn tighten(self) -> io::Result<()> {
+    #[cfg(unix)]
+    fn same_file(&self, other: &Self) -> bool {
+        self.before.as_ref().map(identity) == other.before.as_ref().map(identity)
+    }
+
+    fn verify(&self) -> io::Result<Option<fs::Metadata>> {
         let meta = match checked_metadata(&self.path) {
-            Ok(meta) => meta,
-            // Transient `-wal`/`-shm` sidecars may be absent before the first
-            // write or unlinked by SQLite when the last peer handle closes.
-            Err(e)
-                if (self.is_sidecar || self.before.is_none())
-                    && e.kind() == io::ErrorKind::NotFound =>
-            {
-                return Ok(());
-            }
+            Ok(meta) => Some(meta),
+            Err(e) if self.before.is_none() && e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
         #[cfg(unix)]
+        if self.before.as_ref().map(identity) != meta.as_ref().map(identity) {
+            return Err(io::Error::other("SQLite file replaced during open"));
+        }
+        Ok(meta)
+    }
+
+    #[cfg(unix)]
+    fn require_private(meta: Option<&fs::Metadata>) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if meta.is_some_and(|m| m.mode() & 0o777 != 0o600) {
+            return Err(io::Error::other("expected private SQLite sidecar"));
+        }
+        Ok(())
+    }
+
+    fn tighten(&self) -> io::Result<()> {
+        let Some(meta) = self.verify()? else {
+            return Ok(());
+        };
+        #[cfg(not(unix))]
+        let _ = meta;
+        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let identity = |m: &fs::Metadata| (m.dev(), m.ino());
-            // The main database file's inode must never be swapped across open.
-            // Ephemeral `-wal`/`-shm` sidecars can legitimately be unlinked and
-            // recreated by SQLite when a closing peer checkpoints WAL; `meta`
-            // above already re-verified regular-file type and UID ownership.
-            if !self.is_sidecar
-                && self
-                    .before
-                    .as_ref()
-                    .is_some_and(|before| identity(before) != identity(&meta))
-            {
-                return Err(io::Error::other("SQLite file replaced during open"));
-            }
             if meta.mode() & 0o077 != 0 {
                 chmod_private(&self.path)?;
                 let after = checked_metadata(&self.path)?;
@@ -225,6 +235,173 @@ fn chmod_private(path: &Path) -> io::Result<()> {
     }
 }
 
+// SQLite can silently discard a malformed WAL during recovery. For a
+// nonempty WAL that appeared since preflight, verify the header *before*
+// handing it to SQLite. Never open an extra descriptor for the primary
+// or SHM: those files carry the process-wide POSIX locks.
+#[cfg(unix)]
+fn verify_new_wal(file: &SqliteFile, expected: &fs::Metadata) -> io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut wal = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&file.path)
+    {
+        Ok(wal) => wal,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let meta = wal.metadata()?;
+    validate_owner(&meta)?;
+    if !meta.is_file() || identity(&meta) != identity(expected) {
+        return Err(io::Error::other("SQLite WAL changed before inspection"));
+    }
+    SqliteFile::require_private(Some(&meta))?;
+    // SQLite WAL format, walIndexRecover and walChecksumBytes. The low
+    // magic bit selects the word order for the checksum of the first 24 bytes.
+    let mut bytes = [0u8; 32];
+    wal.read_exact(&mut bytes)?;
+    let word = |i: usize| [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
+    let be = |i| u32::from_be_bytes(word(i));
+    let magic = be(0);
+    let page = be(8);
+    let native = |i| {
+        if magic & 1 == 0 {
+            u32::from_le_bytes(word(i))
+        } else {
+            be(i)
+        }
+    };
+    let (mut a, mut b) = (0u32, 0u32);
+    for offset in [0, 8, 16] {
+        a = a.wrapping_add(native(offset)).wrapping_add(b);
+        b = b.wrapping_add(native(offset + 4)).wrapping_add(a);
+    }
+    if magic & !1 != 0x377f_0682
+        || be(4) != 3_007_000
+        || !(512..=65536).contains(&page)
+        || !page.is_power_of_two()
+        || (a, b) != (be(24), be(28))
+    {
+        return Err(io::Error::other("invalid new SQLite WAL header"));
+    }
+    Ok(())
+}
+
+// The last SQLite client may checkpoint and unlink both sidecars until
+// our first read takes a shared lock. Keep the original primary throughout.
+// Paths must live in a trusted directory. Metadata cannot authenticate a
+// same-uid writer replacing private files before SQLite acquires its lock.
+fn recognize(
+    file: &Path,
+    original: &[SqliteFile],
+) -> Result<(Connection, Vec<SqliteFile>), LogError> {
+    // No URI interpretation or permission to recreate a removed database.
+    let conn = Connection::open_with_flags(
+        file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    original[0].verify()?;
+    #[cfg(unix)]
+    {
+        // Last-close removes sidecars. It cannot install a different file.
+        // Refuse a visible substitution *before* SQLite can resize or unlink
+        // it. Another opener may create a private WAL pair where none
+        // existed (or a still-empty file while assembling that pair).
+        let current = check_files(file)?;
+        let pair = current[1..].iter().all(|f| f.before.is_some());
+        // The bundled SQLite uses a 32-byte WAL header and 32 KiB
+        // wal-index regions. Reject impossible new files without opening
+        // extra descriptors (closing one would release POSIX locks).
+        const WAL_HEADER: u64 = 32;
+        const SHM_REGION: u64 = 32 * 1024;
+        for ((old, now), minimum) in original[1..]
+            .iter()
+            .zip(&current[1..])
+            .zip([WAL_HEADER, SHM_REGION])
+        {
+            if !old.same_file(now)
+                && let Some(meta) = &now.before
+            {
+                if old.before.is_some() || (meta.len() != 0 && (!pair || meta.len() < minimum)) {
+                    return Err(
+                        io::Error::other("unexpected SQLite sidecar before first read").into(),
+                    );
+                }
+                SqliteFile::require_private(Some(meta))?;
+                if minimum == WAL_HEADER && meta.len() != 0 {
+                    verify_new_wal(now, meta)?;
+                }
+            }
+        }
+    }
+    let version = read_version(&conn)?;
+    let pinned = check_files(file)?;
+    refuse_foreign(&conn, version)?;
+    original[0].verify()?;
+    #[cfg(unix)]
+    if !original[0].same_file(&pinned[0]) {
+        return Err(io::Error::other("SQLite file replaced during open").into());
+    }
+    for sidecar in &pinned[1..] {
+        sidecar.verify()?;
+    }
+    #[cfg(unix)]
+    if original[1..]
+        .iter()
+        .zip(&pinned[1..])
+        .any(|(old, new)| !old.same_file(new))
+    {
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if mode != "wal" || pinned[1..].iter().any(|f| f.before.is_none()) {
+            return Err(io::Error::other("unexpected SQLite sidecar change").into());
+        }
+    }
+    Ok((conn, pinned))
+}
+
+fn open_reserved(file: &Path, original: &[SqliteFile]) -> Result<Connection, LogError> {
+    let (conn, pinned) = recognize(file, original)?;
+    #[cfg(unix)]
+    let conn = {
+        use std::os::unix::fs::MetadataExt;
+        let primary = original[0].before.as_ref().expect("primary is required");
+        // SQLite can regenerate either sidecar with the old primary's
+        // permissions, including SHM during WAL-only recovery. Never chmod these newly observed files. Close
+        // the recognition handle so SQLite can remove them, then
+        // require private files on the operational connection.
+        let (conn, pinned) = if primary.mode() & 0o077 != 0
+            && original[1..].iter().zip(&pinned[1..]).any(|(old, new)| {
+                !old.same_file(new)
+                    && new
+                        .before
+                        .as_ref()
+                        .is_some_and(|m| m.mode() & 0o777 == primary.mode() & 0o777)
+            }) {
+            original[0].tighten()?;
+            drop(conn);
+            original[0].verify()?;
+            recognize(file, original)?
+        } else {
+            (conn, pinned)
+        };
+        for (old, new) in original[1..].iter().zip(&pinned[1..]) {
+            if old.same_file(new) {
+                new.tighten()?;
+            } else {
+                SqliteFile::require_private(new.verify()?.as_ref())?;
+            }
+        }
+        conn
+    };
+    #[cfg(not(unix))]
+    let _ = pinned;
+    original[0].tighten()?;
+    Ok(conn)
+}
+
 impl SqliteStore {
     /// Open (creating it when missing) the database at `path` and apply the
     /// embedded migrations. `":memory:"` gives a private in-memory database.
@@ -238,26 +415,15 @@ impl SqliteStore {
         let path = path.as_ref().to_path_buf();
         let file = (path.as_os_str() != ":memory:").then(|| path.clone());
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection, LogError> {
-            let (mut conn, files) = if let Some(file) = &file {
+            let mut conn = if let Some(file) = &file {
                 reserve(file)?;
                 let files = check_files(file)?;
-                // Open exactly the reserved path, without URI interpretation
-                // or permission to recreate a file removed in the meantime.
-                let conn = Connection::open_with_flags(
-                    file,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )?;
-                (conn, files)
+                open_reserved(file, &files)?
             } else {
-                (Connection::open_in_memory()?, Vec::new())
+                let conn = Connection::open_in_memory()?;
+                conn.busy_timeout(Duration::from_secs(5))?;
+                conn
             };
-            conn.busy_timeout(Duration::from_secs(5))?;
-            // Before anything is written, not even the journal mode.
-            refuse_foreign(&conn)?;
-            for file in files {
-                file.tighten()?;
-            }
             // Journal mode answers with a row, so it is read, not executed.
             let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -267,7 +433,7 @@ impl SqliteStore {
         .await
         .map_err(task_failed)??;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(Some(conn))),
         })
     }
 
@@ -285,8 +451,8 @@ impl SqliteStore {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             conn.busy_timeout(Duration::from_secs(5))?;
-            refuse_foreign(&conn)?;
-            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let version = read_version(&conn)?;
+            refuse_foreign(&conn, version)?;
             let epoch = conn
                 .query_row("SELECT epoch FROM log_meta", [], |r| r.get::<_, String>(0))
                 .optional()
@@ -308,9 +474,10 @@ impl SqliteStore {
     ) -> Result<T, LogError> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn: MutexGuard<'_, Connection> =
-                conn.lock().unwrap_or_else(PoisonError::into_inner);
-            f(&mut conn)
+            let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            f(conn
+                .as_mut()
+                .ok_or_else(|| LogError::Invalid("SQLite store closed".into()))?)
         })
         .await
         .map_err(task_failed)?
@@ -321,12 +488,22 @@ fn task_failed(error: tokio::task::JoinError) -> LogError {
     LogError::Task(error.to_string())
 }
 
+fn read_version(conn: &Connection) -> Result<i64, LogError> {
+    match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            Err(foreign::foreign("it is not a SQLite database"))
+        }
+        result => Ok(result?),
+    }
+}
+
 /// Refuse a file that is not a Senate log, reading only: a file that is not
 /// a SQLite database at all, one with tables of someone else's, or one at a
 /// schema Senate does not know.
-fn refuse_foreign(conn: &Connection) -> Result<(), LogError> {
+fn refuse_foreign(conn: &Connection, version: i64) -> Result<(), LogError> {
     let inspected = (|| -> rusqlite::Result<(i64, Vec<String>, Option<Vec<String>>)> {
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let mut statement = conn.prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         )?;
@@ -577,6 +754,25 @@ fn decode_mirror(row: &Row<'_>) -> Result<MirrorRef, LogError> {
 
 #[async_trait]
 impl LogStore for SqliteStore {
+    async fn close(&self) -> Result<(), LogError> {
+        // Aborting a caller cannot stop its spawn_blocking job. Serialize
+        // the final SQLite close with those jobs, even when actors retain
+        // handles. A queued job that acquires the mutex later sees None.
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(db) = guard.take()
+                && let Err((db, error)) = db.close()
+            {
+                *guard = Some(db);
+                return Err(LogError::from(error));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(task_failed)?
+    }
+
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
         check_storable(&event)?;
         self.run(move |conn| {
@@ -1077,6 +1273,48 @@ mod file_tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_drains_cancelled_work_and_retires_retained_handles() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let store = Arc::new(SqliteStore::open(&path).await?);
+        let epoch = store.epoch().await?;
+        let retained = store.clone();
+        let worker = store.clone();
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            worker
+                .run(move |conn| {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    conn.execute_batch("SELECT 1")?;
+                    Ok(())
+                })
+                .await
+        });
+        running.recv().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // The cancelled caller is gone but its blocking work still owns
+        // the mutex. Start closing before letting that operation finish.
+        let mut closing = std::pin::pin!(store.close());
+        tokio::select! {
+            biased;
+            result = &mut closing => panic!("closed while SQLite work was active: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        closing.await?;
+        assert!(retained.epoch().await.is_err());
+        retained.close().await?;
+        assert!(!dir.path().join("log-wal").exists());
+        assert!(!dir.path().join("log-shm").exists());
+        let reopened = SqliteStore::open(&path).await?;
+        assert_eq!(reopened.epoch().await?, epoch);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rejects_redirected_database_and_sidecars() -> Result<(), LogError> {
         for name in ["log", "log-wal", "log-shm"] {
@@ -1110,8 +1348,254 @@ mod file_tests {
         fs::rename(&path, dir.path().join("original"))?;
         reserve(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        assert!(files.into_iter().try_for_each(SqliteFile::tighten).is_err());
+        assert!(files.iter().try_for_each(SqliteFile::tighten).is_err());
         assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o644);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_commits_and_cursors_while_another_writer_is_busy()
+    -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let store = SqliteStore::open(&path).await?;
+        let epoch = store.epoch().await?;
+        let committee = CommitteeId::new("demo").unwrap();
+        let actor: SenatorName = "demo".parse().unwrap();
+        let owner = CursorOwner::from(actor.clone());
+        let reader = Connection::open(&path)?;
+        reader.execute_batch("BEGIN; SELECT * FROM events")?;
+        let event = store
+            .append(NewEvent::new(
+                committee.clone(),
+                senate_core::Kind::Note,
+                senate_core::Address::Senator(actor),
+                "committed",
+            ))
+            .await?
+            .event;
+        store
+            .set_cursor(&committee, &owner, "seen", event.seq)
+            .await?;
+        let writer = Connection::open(&path)?;
+        writer.execute_batch("BEGIN IMMEDIATE; DELETE FROM events")?;
+
+        // The writer is parked. Capture the committed database and WAL
+        // without a checkpoint or an SHM file, as after an interrupted run.
+        let recovered = dir.path().join("recovered");
+        fs::copy(&path, &recovered)?;
+        fs::copy(dir.path().join("log-wal"), dir.path().join("recovered-wal"))?;
+        for file in [&recovered, &dir.path().join("recovered-wal")] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+        }
+        let mut busy = open_reserved(&path, &check_files(&path)?)?;
+        busy.busy_timeout(Duration::ZERO)?;
+        assert!(matches!(migrate(&mut busy, Some(&path)),
+            Err(LogError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy));
+        drop(busy);
+        writer.execute_batch("ROLLBACK")?;
+        reader.execute_batch("COMMIT")?;
+        drop((reader, writer));
+        store.close().await?;
+
+        for db in [path, recovered] {
+            let reopened = SqliteStore::open(&db).await?;
+            assert_eq!(reopened.epoch().await?, epoch);
+            assert_eq!(
+                reopened.get(&committee, event.seq).await?.as_ref(),
+                Some(&event)
+            );
+            assert_eq!(
+                reopened.cursor(&committee, &owner, "seen").await?,
+                Some(event.seq)
+            );
+            reopened.close().await?;
+            assert_eq!(fs::metadata(db)?.permissions().mode() & 0o777, 0o600);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn last_close_between_snapshot_and_read_recreates_private_wal() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let first = SqliteStore::open(&path).await?;
+        assert!(!reserve(&path)?);
+        let original = check_files(&path)?;
+        assert!(original[1..].iter().all(|f| f.before.is_some()));
+        drop(first);
+        assert!(check_files(&path)?[1..].iter().all(|f| f.before.is_none()));
+
+        let second = open_reserved(&path, &original)?;
+        second.execute_batch("SELECT * FROM log_meta")?;
+        original[0].verify()?;
+        for sidecar in &check_files(&path)?[1..] {
+            // Filesystems may reuse an inode immediately after unlink.
+            assert_eq!(
+                sidecar.before.as_ref().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_last_close_preserves_epoch_and_private_sidecars() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let first = SqliteStore::open(&path).await?;
+        let epoch = first.epoch().await?;
+        for file in check_files(&path)? {
+            fs::set_permissions(file.path, fs::Permissions::from_mode(0o644))?;
+        }
+        let original = check_files(&path)?;
+        first.close().await?;
+        let second = open_reserved(&path, &original)?;
+        assert_eq!(
+            second.query_row("SELECT epoch FROM log_meta", [], |row| row
+                .get::<_, String>(0))?,
+            epoch
+        );
+        for file in check_files(&path)? {
+            assert_eq!(file.before.unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_database_is_never_recreated_or_redirected() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        reserve(&path)?;
+        let original = check_files(&path)?;
+        fs::rename(&path, dir.path().join("moved"))?;
+        assert!(open_reserved(&path, &original).is_err());
+        assert!(!path.try_exists()?);
+        reserve(&path)?;
+        assert!(matches!(
+            open_reserved(&path, &original),
+            Err(LogError::Io(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_hard_links_before_sqlite_opens_files() -> io::Result<()> {
+        for name in ["log", "log-wal", "log-shm"] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("log");
+            if name != "log" {
+                reserve(&path)?;
+            }
+            let target = dir.path().join("outside");
+            fs::write(&target, b"outside")?;
+            fs::hard_link(&target, dir.path().join(name))?;
+            assert!(check_files(&path).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn never_repairs_new_or_substituted_sidecars() -> Result<(), LogError> {
+        for name in ["log-wal", "log-shm"] {
+            for (existed, mode) in [(false, 0o600), (true, 0o600), (false, 0o644), (true, 0o644)] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("log");
+                drop(SqliteStore::open(&path).await?);
+                let sidecar = dir.path().join(name);
+                if existed {
+                    reserve(&sidecar)?;
+                }
+                let original = check_files(&path)?;
+                if existed {
+                    fs::rename(&sidecar, dir.path().join("old"))?;
+                }
+                fs::write(&sidecar, b"unrelated")?;
+                fs::set_permissions(&sidecar, fs::Permissions::from_mode(mode))?;
+                assert!(matches!(
+                    open_reserved(&path, &original),
+                    Err(LogError::Io(_))
+                ));
+                assert_eq!(fs::read(&sidecar)?, b"unrelated");
+                assert_eq!(fs::metadata(&sidecar)?.permissions().mode() & 0o777, mode);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn distinguish_new_peer_sidecars_from_invalid_private_files() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        SqliteStore::open(&path).await?.close().await?;
+        let original = check_files(&path)?;
+        let peer = SqliteStore::open(&path).await?;
+        peer.put_registry("peer", Some(serde_json::json!(1)))
+            .await?;
+        let concurrent = open_reserved(&path, &original)?;
+        peer.close().await?;
+        drop(concurrent);
+        for (wal, shm) in [(9, 9), (9, 32768), (32, 9), (32, 32768)] {
+            let original = check_files(&path)?;
+            let files = [
+                (dir.path().join("log-wal"), wal),
+                (dir.path().join("log-shm"), shm),
+            ];
+            for (file, size) in &files {
+                assert!(reserve(file)?);
+                fs::write(file, vec![b'x'; *size])?;
+            }
+            assert!(matches!(
+                open_reserved(&path, &original),
+                Err(LogError::Io(_))
+            ));
+            for (file, size) in files {
+                assert_eq!(fs::read(&file)?, vec![b'x'; size]);
+                assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+                fs::remove_file(file)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_pair_needs_an_actual_wal() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        reserve(&path)?;
+        let original = check_files(&path)?;
+        for name in ["log-wal", "log-shm"] {
+            reserve(&dir.path().join(name))?;
+        }
+        assert!(matches!(
+            open_reserved(&path, &original),
+            Err(LogError::Io(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pinned_sidecars_must_keep_their_identity() -> Result<(), LogError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        let first = SqliteStore::open(&path).await?;
+        let original = check_files(&path)?;
+        let (second, pinned) = recognize(&path, &original)?;
+        drop(first);
+        for file in &pinned[1..] {
+            let saved = file.path.with_extension("saved");
+            fs::rename(&file.path, &saved)?;
+            fs::write(&file.path, b"unrelated")?;
+            fs::set_permissions(&file.path, fs::Permissions::from_mode(0o644))?;
+            assert!(file.tighten().is_err());
+            assert_eq!(
+                fs::metadata(&file.path)?.permissions().mode() & 0o777,
+                0o644
+            );
+            fs::rename(saved, &file.path)?;
+        }
+        drop(second);
         Ok(())
     }
 

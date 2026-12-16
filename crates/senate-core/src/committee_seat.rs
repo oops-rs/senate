@@ -1,5 +1,15 @@
 //! An explicit change to one agent's seat on a committee.
 
+/// A handle-based workspace template. Separators never select identity fields.
+pub const WORKSPACE_ALIAS: &str = "{owner}-{dir}-{branch}";
+
+/// Only display names that are valid address components can replace a handle.
+pub fn workspace_owner<'a>(owner: &'a Name, display: Option<&'a str>) -> &'a str {
+    display
+        .filter(|s| Name::new(*s).is_ok())
+        .unwrap_or(owner.as_str())
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +18,31 @@ use crate::{
     Address, CommitteeId, Event, EventId, Kind, Name, NewEvent, PresencePayload, PresenceState,
     SenatorName, Seq, meta,
 };
+
+/// Convert a rendered alias to the server's one-based candidate. Preview
+/// uses index 1. Only the server can resolve collisions and reserve a name.
+///
+/// Even with a numeric suffix, codex-*, claude-*, etc. are reserved
+/// primaries. Keep runtime-first templates usable without impersonating one.
+pub fn numbered_alias(base: &str, index: u32) -> Option<SenatorName> {
+    let suffix = if index == 1 {
+        String::new()
+    } else {
+        format!("-{index}")
+    };
+    let format_name = |stem: &str| {
+        let end = stem.floor_char_boundary(Name::MAX_BYTES - suffix.len());
+        format!("{}{suffix}", stem[..end].trim_end_matches(['-', '·']))
+            .parse::<SenatorName>()
+            .ok()
+    };
+    let name = format_name(base)?;
+    if name.is_session_name() {
+        format_name(&format!("agent-{base}"))
+    } else {
+        Some(name)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -272,6 +307,59 @@ impl VisibilityFold {
     }
 }
 
+/// The display format is separate from the address. Missing fields drop
+/// their preceding delimiter. No placeholder is expanded more than once.
+pub const WORKSPACE_DISPLAY: &str = "{display_name} {dir} {branch}";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct WorkspaceDisplayTemplate(String);
+
+impl TryFrom<String> for WorkspaceDisplayTemplate {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let ctx = SeatNamingContext::default();
+        let fields = ctx.fields(None);
+        if value.is_empty() || value.len() > 256 || !value.ends_with('}') {
+            return Err("expected a workspace display template of at most 256 bytes");
+        }
+        for (index, part) in value.split_inclusive('}').enumerate() {
+            let (separator, token) = display_part(part);
+            if (index == 0 && !separator.is_empty())
+                || !separator
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '·' | '-' | '/' | '.' | ':' | '—' | '–'))
+                || !fields.iter().any(|(key, _)| *key == token)
+            {
+                return Err("expected workspace fields separated by spaces or punctuation");
+            }
+        }
+        Ok(Self(value))
+    }
+}
+
+fn display_part(part: &str) -> (&str, &str) {
+    part.split_at(part.find('{').unwrap_or(part.len()))
+}
+
+/// Keep workspace hints short and out of mention, control and Markdown syntax.
+fn clean_hint(value: &str) -> Option<String> {
+    let text: String = value
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '.' | '_' | '/') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
 /// Session hints and authenticated identity for a committee's default alias.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SeatNamingContext<'a> {
@@ -279,6 +367,40 @@ pub struct SeatNamingContext<'a> {
     pub branch: Option<&'a str>,
     pub owner: Option<&'a str>,
     pub runtime: Option<&'a str>,
+}
+
+impl SeatNamingContext<'_> {
+    fn fields<'a>(&'a self, display: Option<&'a str>) -> [(&'static str, Option<&'a str>); 5] {
+        [
+            ("{dir}", self.dir),
+            ("{branch}", self.branch),
+            ("{owner}", self.owner),
+            ("{display_name}", display.or(self.owner)),
+            ("{runtime}", self.runtime),
+        ]
+    }
+
+    /// A human-readable label only. Never use this as a routing key.
+    pub fn render_display(
+        &self,
+        template: Option<&WorkspaceDisplayTemplate>,
+        display: Option<&str>,
+    ) -> Option<String> {
+        let template = template.map_or(WORKSPACE_DISPLAY, |t| t.0.as_str());
+        let fields = self.fields(display);
+        let mut label = String::new();
+        for part in template.split_inclusive('}') {
+            let (separator, token) = display_part(part);
+            let value = fields.iter().find(|(key, _)| *key == token)?.1;
+            if let Some(value) = value.and_then(clean_hint) {
+                if !label.is_empty() {
+                    label.push_str(separator);
+                }
+                label.push_str(&value);
+            }
+        }
+        (!label.is_empty()).then_some(label)
+    }
 }
 
 /// Seat admission and duplicate-duty policy for a committee (or server default).
@@ -326,18 +448,27 @@ impl CommitteeSeatPolicy {
     /// Expand once (a branch may itself contain braces), treating punctuation
     /// and runs of missing parts as a single separator. Never split UTF-8.
     pub fn render_default_alias(&self, ctx: &SeatNamingContext<'_>) -> Option<String> {
+        self.render_default_alias_with_display(ctx, None)
+    }
+
+    /// Render with the owner's registered display name, when available.
+    /// `{owner}` is always the handle. Only `{display_name}` can use a
+    /// display name, and falls back to the handle for invalid address parts.
+    pub fn render_default_alias_with_display(
+        &self,
+        ctx: &SeatNamingContext<'_>,
+        display: Option<&str>,
+    ) -> Option<String> {
         let mut template = self.alias_template()?;
+        let fields = ctx.fields(display.filter(|s| Name::new(*s).is_ok()));
         let mut alias = String::new();
-        let mut separator = false;
+        let mut separator = None;
         'parts: while !template.is_empty() {
-            let part = if let Some((token, value)) = [
-                ("{dir}", ctx.dir),
-                ("{branch}", ctx.branch),
-                ("{owner}", ctx.owner),
-                ("{runtime}", ctx.runtime),
-            ]
-            .into_iter()
-            .find(|(token, _)| template.starts_with(token))
+            // Only template literals separate fields. A '·' in a branch is data.
+            let field_break = template.starts_with('·');
+            let part = if let Some((token, value)) = fields
+                .into_iter()
+                .find(|(token, _)| template.starts_with(token))
             {
                 template = &template[token.len()..];
                 value.unwrap_or_default()
@@ -348,15 +479,18 @@ impl CommitteeSeatPolicy {
             };
             for c in part.chars().map(|c| c.to_ascii_lowercase()) {
                 if !(c.is_ascii_alphanumeric() || crate::ids::uncased_letter(c)) {
-                    separator = !alias.is_empty();
+                    if !alias.is_empty() && (field_break || separator.is_none()) {
+                        separator = Some(if field_break { '·' } else { '-' });
+                    }
                     continue;
                 }
-                if alias.len() + usize::from(separator) + c.len_utf8() > Name::MAX_BYTES {
+                if alias.len() + separator.map_or(0, char::len_utf8) + c.len_utf8()
+                    > Name::MAX_BYTES
+                {
                     break 'parts;
                 }
-                if separator {
-                    alias.push('-');
-                    separator = false;
+                if let Some(sep) = separator.take() {
+                    alias.push(sep);
                 }
                 alias.push(c);
             }
@@ -603,6 +737,115 @@ mod archive_tests {
         assert!(!fold.is_private());
         assert!(fold.allows_person(&bob));
         assert_eq!(fold.changed_at(), Some(Seq(3)));
+    }
+
+    #[test]
+    fn workspace_alias_separators_come_only_from_the_template() {
+        let policy = CommitteeSeatPolicy {
+            default_alias_template: Some("{owner}·{dir}·{branch}".into()),
+            ..Default::default()
+        };
+        let mut ctx = SeatNamingContext {
+            owner: Some("李小明"),
+            dir: Some("Senate"),
+            branch: Some("feat/native-commons-cli"),
+            runtime: None,
+        };
+        assert_eq!(
+            policy.render_default_alias(&ctx).unwrap(),
+            "李小明·senate·feat-native-commons-cli"
+        );
+        ctx.dir = None;
+        ctx.branch = Some("fix/·42");
+        assert_eq!(policy.render_default_alias(&ctx).unwrap(), "李小明·fix-42");
+        ctx.branch = None;
+        assert_eq!(policy.render_default_alias(&ctx).unwrap(), "李小明");
+    }
+
+    #[test]
+    fn labels_preserve_case_and_do_not_change_addresses() {
+        let ctx = SeatNamingContext {
+            owner: Some("wendell"),
+            dir: Some("Senate"),
+            branch: Some("main"),
+            runtime: None,
+        };
+        let policy = CommitteeSeatPolicy {
+            default_alias_template: Some(WORKSPACE_ALIAS.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.render_default_alias(&ctx).as_deref(),
+            Some("wendell-senate-main")
+        );
+        assert_eq!(
+            ctx.render_display(None, Some("Wendell")).as_deref(),
+            Some("Wendell Senate main")
+        );
+        for (pattern, expected) in [
+            ("{display_name}·{dir}·{branch}", "Wendell·Senate·main"),
+            ("{dir} / {runtime} / {owner}", "Senate / wendell"),
+            ("{runtime} - {branch} · {display_name}", "main · Wendell"),
+        ] {
+            let template = WorkspaceDisplayTemplate::try_from(pattern.to_owned()).unwrap();
+            assert_eq!(
+                ctx.render_display(Some(&template), Some("Wendell"))
+                    .as_deref(),
+                Some(expected)
+            );
+            let json = serde_json::to_string(&template).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WorkspaceDisplayTemplate>(&json).unwrap(),
+                template
+            );
+        }
+        for invalid in [
+            "",
+            "{unknown}",
+            "{dir}\n{owner}",
+            "{dir}[{owner}]",
+            "{dir} / ",
+        ] {
+            assert!(WorkspaceDisplayTemplate::try_from(invalid.to_owned()).is_err());
+        }
+        let detached = SeatNamingContext {
+            branch: None,
+            ..ctx
+        };
+        assert_eq!(
+            detached.render_display(None, None).as_deref(),
+            Some("wendell Senate")
+        );
+    }
+
+    #[test]
+    fn alias_fields_are_independent_of_punctuation() {
+        let ctx = SeatNamingContext {
+            owner: Some("alice"),
+            dir: Some("Repo"),
+            ..Default::default()
+        };
+        let render = |template: &str, display: Option<&str>| {
+            CommitteeSeatPolicy {
+                default_alias_template: Some(template.into()),
+                ..Default::default()
+            }
+            .render_default_alias_with_display(&ctx, display)
+            .unwrap()
+        };
+        for sep in ["-", "·"] {
+            let template = format!("{{owner}}{sep}{{display_name}}{sep}{{dir}}");
+            assert_eq!(
+                render(&template, Some("李明")),
+                format!("alice{sep}李明{sep}repo")
+            );
+            for display in [None, Some("Alice Smith"), Some("a·b")] {
+                assert_eq!(
+                    render(&template, display),
+                    format!("alice{sep}alice{sep}repo")
+                );
+            }
+        }
     }
 
     #[test]

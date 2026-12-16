@@ -245,6 +245,7 @@
 //! ← {"ok":true,"result":{"committee":"refund-v2","items":[…],"has_more":false,…}}
 //! ```
 
+pub use crate::context::SessionContextReport;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -543,11 +544,9 @@ pub struct HostedModel {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AcpPermissionChange {
     Opened {
-        /// The tool call's title, one line.
-        summary: String,
-        kind: senate_acp::ToolKind,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        input: Option<serde_json::Value>,
+        kind: agentamer::acp::ToolKind,
+        #[serde(default)]
+        decisions: Vec<Decision>,
     },
     Closed,
 }
@@ -561,13 +560,31 @@ pub struct AcpLaunch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<senate_acp::PermissionMode>,
+    pub permission_mode: Option<agentamer::acp::PermissionMode>,
     /// Allow calls of Senate's own MCP tools without asking.
     #[serde(default, skip_serializing_if = "is_false")]
     pub trust_senate_tools: bool,
+    /// Require exact native `session/load` restoration when resuming; never fall back to a fresh session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_resume: bool,
 }
 
 impl AcpLaunch {
+    pub(crate) fn overridden_by(&self, other: &Self) -> Self {
+        let program = if other.command.is_empty() && other.agent.is_none() {
+            self
+        } else {
+            other
+        };
+        Self {
+            command: program.command.clone(),
+            agent: program.agent.clone(),
+            permission_mode: other.permission_mode.or(self.permission_mode),
+            trust_senate_tools: self.trust_senate_tools || other.trust_senate_tools,
+            require_resume: self.require_resume || other.require_resume,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }
@@ -1899,6 +1916,18 @@ pub enum Request {
         to: chrono::NaiveDate,
         tz: String,
     },
+    /// Machine-local metadata only. The selector identifies the caller,
+    /// while target names a registered session or a committee chair.
+    SessionContext {
+        #[serde(default)]
+        session: SessionSelector,
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        history: bool,
+        #[serde(default)]
+        windows: Vec<u64>,
+    },
     SessionHistory {
         #[serde(default)]
         committee: Option<CommitteeId>,
@@ -2012,12 +2041,31 @@ pub enum Request {
         session_id: String,
         host_id: EventId,
     },
+    /// Read-only authentication for a private ACP connection. Returns the
+    /// serving daemon's PID only for the registered adapter process.
+    AcpVerify {
+        session_id: String,
+        incarnation: u64,
+        socket: PathBuf,
+    },
+    /// Local, live adapter snapshot. No provider accounting or transcript content.
+    AcpUsage {
+        session_id: String,
+        native_id: String,
+        incarnation: u64,
+        size: u64,
+        used: u64,
+    },
     /// From `senate acp`: a permission request of its agent now waits for a
     /// person, or no longer does. Waiting ones are listed with the other
     /// approvals and answered through the session's socket.
     AcpPermission {
         session_id: String,
         permission: u64,
+        #[serde(default)]
+        incarnation: u64,
+        #[serde(default)]
+        socket: PathBuf,
         change: AcpPermissionChange,
     },
     /// An observation from a Claude hook installed by its terminal host.
@@ -3888,6 +3936,11 @@ pub enum AgyBootstrap {
 /// auto_register_unmanaged`) gets `null`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookReply {
+    /// Only a supporting daemon with observation enabled requests live updates.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observe_acp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_daemon_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_bootstrap: Option<AgyBootstrap>,
     pub session: Session,
@@ -4880,12 +4933,16 @@ impl IpcClient {
             }
             Err(_) => return Err(ClientError::Timeout),
         };
+        Ok(Self::from_stream(path, stream))
+    }
+
+    pub(crate) fn from_stream(path: &Path, stream: crate::local::Stream) -> Self {
         let (r, w) = stream.into_split();
-        Ok(Self {
+        Self {
             socket: path.to_path_buf(),
             reader: BufReader::new(r),
             writer: w,
-        })
+        }
     }
 
     /// Send one request; decode its result as `T`.

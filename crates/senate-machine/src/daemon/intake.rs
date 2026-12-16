@@ -1905,6 +1905,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(request.contains("unconfirmed_audit"));
+            owner.unlock().unwrap();
             drop(owner);
             stream.write_all(&[1, 1]).await.unwrap();
         };
@@ -1953,6 +1954,7 @@ mod tests {
         assert!(shared.store.paused(&agent)?.is_none());
         // 3. Owner exited without an end hook or final phase write.
         assert!(shared.store.begin_hibernation(&s, &id)?);
+        owner.unlock()?;
         drop(owner);
         drop(shared);
         let shared = reopen()?;

@@ -76,6 +76,12 @@ mod cli_session;
 mod cli_setup;
 #[path = "cli_thread.rs"]
 mod cli_thread;
+#[path = "cli_commons.rs"]
+mod commons;
+#[path = "cli_enroll.rs"]
+mod enroll;
+#[path = "cli_workspace.rs"]
+mod workspace;
 
 use cli_attach::*;
 use cli_committee::*;
@@ -244,6 +250,8 @@ enum Cmd {
   senate senator alias reviewer --session <id>
                                  Name a session from another terminal")]
     Join {
+        #[command(flatten)]
+        workspace: workspace::Options,
         /// The committee (default: derived from repository and branch).
         #[arg(add = ArgValueCandidates::new(completion::committees))]
         committee: Option<CommitteeId>,
@@ -259,6 +267,17 @@ enum Cmd {
         /// you and members you explicitly add).
         #[arg(long)]
         private: bool,
+    },
+    #[command(about=cli_help::locale().pick("查看本机会话的上下文、观测用量和压缩边界。","Inspect session context, observed usage and compactions."))]
+    Context {
+        #[arg(add=ArgValueCandidates::new(completion::context),help=cli_help::locale().pick("会话 ID、名称、chair 或 <委员会>::chair。","Session ID, name, chair or <committee>::chair."))]
+        session: Option<String>,
+        #[arg(long,help=cli_help::locale().pick("显示边界历史和请求窗口。","Show boundary history and request windows."))]
+        history: bool,
+        #[arg(long="window",value_name="N",value_parser=clap::value_parser!(u64).range(1..=crate::context::MAX_COMPARISON_WINDOW),help=cli_help::locale().pick("比较最近 N 个请求，可重复指定。","Compare N observed requests. Repeat for multiple windows."))]
+        windows: Vec<u64>,
+        #[arg(long,help=cli_help::locale().pick("输出 JSON。","Print JSON."))]
+        json: bool,
     },
     /// List, stop or resume this machine's hosted sessions.
     Session {
@@ -941,6 +960,44 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
         Cmd::Hook { .. } => Ok(()),
         Cmd::Watch(args) => run_watch(args, output),
         Cmd::Secretary(args) => cli_secretary::run_prompt(args, output),
+        Cmd::Context {
+            session: mut target,
+            history,
+            windows,
+            json,
+        } => {
+            let paths = Paths::from_env()?;
+            let mut report: ipc::SessionContextReport = runtime(false)?.block_on(async {
+                let session = ipc::caller_selector(&paths.socket()).await?;
+                if target.as_deref() == Some("chair") && session == ipc::SessionSelector::default()
+                {
+                    target = Some(format!("{}::chair", committee_here(None).await?));
+                }
+                daemon_call(
+                    &paths,
+                    &Request::SessionContext {
+                        session,
+                        target,
+                        history,
+                        windows,
+                    },
+                )
+                .await
+            })?;
+            report.redact_private_labels();
+            if json {
+                print_json(&report)
+            } else {
+                output.print(&crate::context::format_context_report(
+                    &report,
+                    history,
+                    output.terminal,
+                    chrono::Utc::now(),
+                    cli_locale(),
+                ));
+                Ok(())
+            }
+        }
         Cmd::Session { command } => run_session(command, output),
         Cmd::Senator { command } => run_senator(command, output),
         Cmd::Terminal(args) => cli_terminal::run(args),
@@ -958,11 +1015,12 @@ fn run(command: Cmd, output: Output) -> anyhow::Result<()> {
             onboarding,
         } => onboarding::run(onboarding, output),
         Cmd::Join {
+            workspace,
             committee,
             alias,
             duty,
             private,
-        } => run_join(committee, alias, duty, private, output),
+        } => workspace::join(workspace, committee, alias, duty, private, output),
         Cmd::Inbox {
             action,
             committee,

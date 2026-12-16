@@ -118,6 +118,7 @@ pub struct ServerHub {
     supervisor: ActorRef<SupervisorMsg>,
     registry: Arc<Registry>,
     events: broadcast::Sender<Event>,
+    joins: broadcast::Sender<(CommitteeId, SenatorName)>,
     presence: Arc<Presence>,
     seats: Arc<Seats>,
     locale: Locale,
@@ -353,6 +354,7 @@ impl ServerHub {
             supervisor,
             registry,
             events,
+            joins: broadcast::channel(1024).0,
             presence,
             seats,
             locale,
@@ -1748,14 +1750,18 @@ impl ServerHub {
         committee: &CommitteeId,
         heartbeat: Heartbeat,
     ) -> Result<(), HubError> {
-        self.ask_writer(committee, |reply| {
-            CommitteeMsg::Heartbeat(heartbeat.clone(), reply)
-        })
-        .await?
-        .map_err(log_error)?;
+        let fresh = self
+            .ask_writer(committee, |reply| {
+                CommitteeMsg::Heartbeat(heartbeat.clone(), reply)
+            })
+            .await?
+            .map_err(log_error)?;
         if !heartbeat.left {
             self.name_session(committee, &heartbeat.agent, Some(&heartbeat))
                 .await;
+            if fresh {
+                let _ = self.joins.send((committee.clone(), heartbeat.agent));
+            }
         }
         Ok(())
     }
@@ -1936,6 +1942,8 @@ impl ServerHub {
             effective.owners = Some(vec![binder]);
         }
         senate_core::api::CommitteeSeatPolicyInfo {
+            workspace_identity: None,
+            workspace_display_template: self.seat_policy.workspace_display_template.clone(),
             committee: committee.clone(),
             effective,
             override_policy: snap.override_policy,
@@ -2089,7 +2097,7 @@ impl ServerHub {
         id: EventId,
         keep_alias: bool,
     ) -> Result<CommitteeSeatInfo, HubError> {
-        let mut info = self
+        let (mut info, fresh) = self
             .ask_writer(committee, |reply| CommitteeMsg::SetSeat {
                 change: change.clone(),
                 id: id.clone(),
@@ -2100,6 +2108,9 @@ impl ServerHub {
             .map_err(log_error)?;
         if info.action == senate_core::CommitteeSeatAction::Join {
             self.name_session(committee, &info.senator, None).await;
+            if fresh && !info.duplicate {
+                let _ = self.joins.send((committee.clone(), info.senator.clone()));
+            }
         } else {
             if let Err(error) = self.close_gone_seat_questions(committee).await {
                 tracing::warn!(%committee, %error, "closing gone seat questions on unseat failed");
@@ -2609,6 +2620,10 @@ impl Hub for ServerHub {
         self.store.get(committee, seq).await.map_err(log_error)
     }
 
+    fn subscribe_joins(&self) -> Option<broadcast::Receiver<(CommitteeId, SenatorName)>> {
+        Some(self.joins.subscribe())
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
     }
@@ -2793,8 +2808,12 @@ impl Hub for ServerHub {
         Ok(cached.fold.latest(agent).cloned())
     }
 
-    /// The writer's leases, `lag` measured against its head now, with each
-    /// seat's duty from the log.
+    fn workspace_display_template(
+        &self,
+    ) -> Option<&senate_core::committee_seat::WorkspaceDisplayTemplate> {
+        self.seat_policy.workspace_display_template.as_ref()
+    }
+
     fn seat_duty_policy(&self) -> senate_core::SeatDutyPolicy {
         self.seat_duty_policy
     }

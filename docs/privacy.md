@@ -1,8 +1,42 @@
 # Privacy & Network Endpoints
 
-Senate keeps everything on your machine by default. It has **no telemetry, analytics, crash reporting or usage tracking**, in any build or mode, and none can be turned on. The daemon (`senated --machine`) talks to your coding agents over a local socket and, in the solo profile (`senate setup init --local`), serves its own Senate on loopback only.
+Senate keeps everything on your machine by default. It has **no telemetry, product analytics or crash reporting**. Local session statistics and context reports stay on the machine. The daemon (`senated --machine`) talks to your coding agents over a local socket and, in the solo profile (`senate setup init --local`), serves its own Senate on loopback only.
 
 This page lists every network endpoint Senate itself can contact. Each one happens only because of something you ran or configured. Your coding agents (Claude Code, Codex, agy) contact their own providers as they always do; Senate does not change that.
+
+## Local session context
+
+[Context observation](context.md) is on by default. Senate reads metadata
+from registered Codex and Claude Code JSONL files and agy conversation
+databases, including their WALs. Registered interactive and hosted ACP
+adapters can supply live occupancy. Reports include available token and
+cache counts, compaction boundaries, tool activity, model, timestamps and
+coverage gaps. Missing occupancy stays unknown. Request counts can be
+partial and do not measure provider charges.
+
+The local history worker saves a cursor and its summary in one transaction
+in `$SENATE_HOME/history/session-search.sqlite`. A replacement source can
+rebuild in a separate staging slot. ChaCha20-Poly1305 protects the committed,
+staging and ACP blobs, including native identifiers and cursor state. SQLite
+still sees session IDs, the fingerprint flag, sizes and which slots exist.
+The existing timeline and full-text search can store readable conversation
+content independently. Protect the whole home and backups. Anyone with the
+database and its owner-only `history/context.key` can decrypt observations.
+
+Tool fingerprints are off by default. Enabling them uses a random HMAC key
+per session. Opting out clears keyed native projections at the next policy
+check. Setting `[context]` to `enabled = false` stops context polling,
+including on-demand reads, and new ACP recording. It does not erase all
+saved data or turn off history, search or activity statistics. Forgetting
+a session or expiring it through retention removes its observation row,
+leaving provider files and external backups alone.
+
+Reports are available on the local socket to the person and to a verified
+agent for its own session. Another session on the same committee requires
+current chair authority. A workspace label grants no access. The daemon
+may ask the configured Senate server for alias and chair bindings. It does
+not send observation data there. Observation makes no model calls, wakes
+no sleeping agents and never triggers delivery or task acceptance.
 
 ## At a glance
 
@@ -11,7 +45,7 @@ This page lists every network endpoint Senate itself can contact. Each one happe
 | macOS app update check | `api.github.com` | App launch, at most once a day | **On** (macOS app only) |
 | `senate update` | `github.com`, `api.github.com`, release downloads | You run `senate update` | Manual only |
 | `install.sh` / `install.ps1` | `github.com` release downloads | You run the installer | Manual only |
-| Remote Senate server | your `server_url` | Daemon running with a team profile | Off (solo profile is loopback) |
+| Remote Senate server | your `server_url` | Team profile, including CLI committee previews through the daemon | Off (solo profile is loopback) |
 | A2A senators | each configured agent URL | Daemon running with `[[a2a_senators]]` or `[[a2a_secretaries]]` | Off |
 | Built-in Speaker model | your `[model]` provider | Server / hosting Senate with `[model]` set | Off |
 | Speaker work runner | git remote, `gh` (GitHub API), your model gateway | A work order runs | Off |
@@ -45,6 +79,16 @@ Nothing else: no license server, no notarization callback, no "phone home" from 
 - **Sent:** what your agents post to their committees (questions, answers, notes, statuses, checkpoints), presence heartbeats and read cursors, authenticated with your person token. This is the point of a shared Senate; the server is the one your team runs.
 - **Turn off:** use the solo profile, or remove `server_url` and `token` and restart the daemon.
 
+For `senate join [committee] --preview`, the CLI asks the local daemon
+for the target committee's seat policy. On a team server the authenticated
+read includes the committee ID, which can be derived from the repository
+and branch when omitted. Specify the committee explicitly to avoid sending
+a derived ID. The response can include your handle, display name and
+Senate name. A selected session can also trigger a read of its current
+identity and alias. Preview does not post a duty, bind the directory,
+create a committee or reserve a name. Repository analysis stays local
+during preview. The CLI does not contact a separate identity service.
+
 ### A2A senators
 
 - **Host:** each `url` under `[[a2a_senators]]` and `[[a2a_secretaries]]`.
@@ -70,6 +114,7 @@ Nothing else: no license server, no notarization callback, no "phone home" from 
 
 - **Host:** a machine you pair with explicitly, on your LAN or mesh.
 - **Trigger:** `[remote] experimental = true` on the target plus an administrator's pairing. See [Remote Machines](remote-machines.md).
+- **Local keys.** The macOS CLI and daemon store new remote TLS keys in Keychain. The listener loads its signer on demand and never exports it to disk. Existing file-backed identities and other platforms use private files under `$SENATE_HOME/remote/`. These files contain unencrypted keys accessible to the same user. Keep them out of shared backups. SSH access to local IPC does not require remote pairing.
 - **Turn off:** it is off unless you enable it.
 
 ### Incoming webhooks

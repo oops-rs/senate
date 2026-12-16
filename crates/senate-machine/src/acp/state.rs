@@ -43,7 +43,16 @@ pub fn transcript_path(paths: &Paths, session_key: &str) -> Option<PathBuf> {
 
 pub fn load(paths: &Paths, session_key: &str) -> Option<Record> {
     let text = std::fs::read_to_string(record_path(paths, session_key)?).ok()?;
-    serde_json::from_str(&text).ok()
+    let mut record: Record = serde_json::from_str(&text).ok()?;
+    if let Some(name) = &record.launch.agent
+        && !record.launch.command.is_empty()
+    {
+        if super::presets::command(name)? != record.launch.command {
+            return None;
+        }
+        record.launch.agent = None;
+    }
+    Some(record)
 }
 
 pub fn save(paths: &Paths, session_key: &str, record: &Record) -> anyhow::Result<()> {
@@ -77,7 +86,13 @@ mod tests {
             agent_name: None,
         };
         save(&paths, &key, &record).unwrap();
+        let mut legacy = record.clone();
+        legacy.launch.agent = Some("agy".into());
+        save(&paths, &key, &legacy).unwrap();
         assert_eq!(load(&paths, &key), Some(record));
+        legacy.launch.agent = Some("pi".into());
+        save(&paths, &key, &legacy).unwrap();
+        assert!(load(&paths, &key).is_none());
         assert!(record_path(&paths, "acp:../x").is_none());
         assert!(record_path(&paths, "claude:abc").is_none());
     }

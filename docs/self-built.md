@@ -6,6 +6,21 @@ A plain release build of `senate` and `senated`, from `cargo install senate
 senated` or `cargo build --release`, needs no feature flag, environment
 variable or manual `codesign`. It works with the official `Senate.app`.
 
+From a checkout, run the same install command from your own terminal, even
+when the previous service came from an official release.
+
+```sh
+cargo build --locked --release -p senate -p senated --bin senate --bin senated
+./target/release/senate setup service install --yes
+```
+
+The installer trusts the local programs you select. Review their paths by
+omitting `--yes`. This replaces the service copies in the Senate home and
+restarts the daemon. It leaves other copies on PATH alone. Use the same
+CLI for subsequent commands. Official updates still verify release signatures.
+A local daemon without the official signature cannot perform unattended
+or remote updates.
+
 - **`Senate.app` stays strictly verified.** Every release build requires
   Senate's Developer ID (team `C9389K29F8`) for both `ai.elata.senate.macos`
   and the legacy `dev.senate.app`. The service installer pins the app's exact

@@ -25,7 +25,7 @@ pub(crate) struct Front {
     pub(super) observe: Option<Arc<senate_observe::Registry>>,
     #[cfg(target_os = "macos")]
     observe_consent: Option<Arc<senate_observe::AppConsentedGrants>>,
-    pub(super) remote: Option<Arc<crate::remote::Service>>,
+    pub(super) remote: std::sync::OnceLock<Arc<crate::remote::Service>>,
     relay: Arc<Relay>,
     #[cfg(target_os = "macos")]
     pub(super) scope: Option<Arc<crate::mac_scope::Scope>>,
@@ -33,6 +33,10 @@ pub(crate) struct Front {
     pub(super) scope: Option<Arc<crate::win_scope::Scope>>,
     pub(super) user_presence_auth: bool,
     pub(super) scope_fixture: bool,
+    pub(super) context_readers: tokio::sync::Semaphore,
+    pub(super) snapshot_peers: Mutex<BTreeSet<u32>>,
+    #[cfg(test)]
+    pub(super) context_waiting: tokio::sync::Notify,
     pub(super) process_checks: tokio::sync::Semaphore,
     #[cfg(target_os = "macos")]
     pub(super) app_confirmations: Arc<crate::app_confirmation::Queue>,
@@ -84,7 +88,7 @@ impl Front {
             observe: None,
             #[cfg(target_os = "macos")]
             observe_consent: None,
-            remote: None,
+            remote: Default::default(),
             senates: vec![senate],
             relay,
             #[cfg(target_os = "macos")]
@@ -93,6 +97,10 @@ impl Front {
             scope: None,
             user_presence_auth,
             scope_fixture: false,
+            context_readers: tokio::sync::Semaphore::new(2),
+            snapshot_peers: Mutex::default(),
+            #[cfg(test)]
+            context_waiting: Default::default(),
             process_checks: tokio::sync::Semaphore::new(4),
             #[cfg(target_os = "macos")]
             app_confirmations: Arc::default(),
@@ -136,7 +144,7 @@ impl Front {
         self.locate_with_activity(selector, true)
     }
 
-    fn locate_with_activity(
+    pub(super) fn locate_with_activity(
         &self,
         selector: &SessionSelector,
         touch: bool,
@@ -528,7 +536,8 @@ impl Front {
             Some(process)
         } else {
             let ancestry = kernel_process::ancestors(peer, 64).map_err(|_| no_owner())?;
-            let candidate = if privileged {
+            // A waking seat needs its configured runtime, even when an unrelated ancestor shares its process name.
+            let candidate = if privileged || sleeping {
                 let expected = self
                     .native_runtime_path(report.runtime)
                     .ok_or_else(no_owner)?;
@@ -586,8 +595,12 @@ impl Front {
             }
         }
         let Some(root) = root else {
+            // A retained claim authenticates historical reads, never a new
+            // transcript hint. Even the first hint can survive a later
+            // verified registration that omits the path.
             if sleeping
                 || privileged
+                || report.transcript_path.is_some()
                 || shared
                     .store
                     .verified_native_owner(&report.session_id)
@@ -949,13 +962,17 @@ impl Front {
         }
     }
 
+    pub(crate) fn publish_remote(&self, service: Arc<crate::remote::Service>) {
+        self.remote.get_or_init(|| service);
+    }
+
     pub(super) fn dispatch_remote_control(&self, command: crate::remote::Control) -> Reply {
         match command {
             crate::remote::Control::PrepareEnable { listen } => wrap(
                 crate::remote::prepare_enable(&Paths::new(&self.primary().home), listen)
                     .map_err(|error| IpcError::bad_request(error.to_string())),
             ),
-            command => match &self.remote {
+            command => match self.remote.get() {
                 Some(remote) => wrap(
                     remote
                         .control(command)
@@ -1330,6 +1347,7 @@ macro_rules! request_selector {
             | Request::Send { session, .. }
             | Request::Secretaries { session, .. }
             | Request::SecretaryWork { session, .. }
+            | Request::SessionContext { session, .. }
             | Request::ChairDocket { session, .. }
             | Request::ChairLedger { session, .. }
             | Request::ChairRoute { session, .. }
@@ -1430,6 +1448,8 @@ macro_rules! request_selector {
             | Request::SessionEnd { .. }
             | Request::HostedSessionEnd { .. }
             | Request::HostedClaudeApproval { .. }
+            | Request::AcpVerify { .. }
+            | Request::AcpUsage { .. }
             | Request::AcpPermission { .. }
             | Request::OpenCommittee { .. }
             | Request::Joint(ipc::JointRequest::Open { .. } | ipc::JointRequest::Dissolve { .. })

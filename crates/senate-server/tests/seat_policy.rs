@@ -134,6 +134,7 @@ async fn admission_allowlist_and_runtime_policy_override_and_reset() {
         SeatPolicyConfig {
             default: CommitteeSeatPolicy::default(),
             committees: per_committee,
+            ..Default::default()
         },
         Some("alice"),
     )
@@ -247,7 +248,7 @@ async fn duplicate_duty_replace_own_replaces_offline_seat_and_refuses_online_or_
                 duplicate_duty: Some(DuplicateDutyPolicy::ReplaceOwn),
                 ..Default::default()
             },
-            committees: BTreeMap::new(),
+            ..Default::default()
         };
     })
     .await;
@@ -348,7 +349,7 @@ async fn duplicate_duty_reject_blocks_duty_notes_and_keep_alias_flag_works() {
                 duplicate_duty: Some(DuplicateDutyPolicy::Reject),
                 ..Default::default()
             },
-            committees: BTreeMap::new(),
+            ..Default::default()
         },
         Some("alice"),
     )
@@ -474,6 +475,96 @@ async fn senate_owners_and_committee_owners_can_unseat_and_update_policy() {
     assert_eq!(info.senator, path("codex-bob"));
     assert_eq!(info.removed_aliases, vec![path("bob-worker")]);
 
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn join_feed_survives_reconnects_and_only_rearms_on_unseat() {
+    let store = Arc::new(MemoryStore::new());
+    let server = TestServer::start_with(store.clone(), None).await;
+    let mut joins = server.running.hub.subscribe_joins().unwrap();
+    let c = committee();
+    let agent = "codex-abc";
+    for _ in 0..2 {
+        assert!(server.heartbeat(ALICE, agent).await.status().is_success());
+    }
+    assert_eq!(joins.try_recv().unwrap(), (c.clone(), path(agent)));
+    assert!(joins.try_recv().is_err());
+    server.running.shutdown().await.unwrap();
+
+    let server = TestServer::start_with(store, None).await;
+    let mut joins = server.running.hub.subscribe_joins().unwrap();
+    assert!(server.heartbeat(ALICE, agent).await.status().is_success());
+    assert!(joins.try_recv().is_err());
+    assert!(
+        unseat(&server, ALICE, &c, agent, false)
+            .await
+            .status()
+            .is_success()
+    );
+    for _ in 0..2 {
+        assert!(
+            join_seat(&server, ALICE, &c, agent, None)
+                .await
+                .status()
+                .is_success()
+        );
+    }
+    assert!(server.heartbeat(ALICE, agent).await.status().is_success());
+    assert_eq!(joins.try_recv().unwrap(), (c, path(agent)));
+    assert!(joins.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn new_committee_inherits_the_senate_template_before_its_first_heartbeat() {
+    let server = TestServer::start_configured(Arc::new(MemoryStore::new()), |config| {
+        config.roster.principals[0].names = vec!["李小明".into()];
+        config.seat_duty_policy = SeatDutyPolicy::Off;
+        config.seat_policy =
+            toml::from_str(r#"default_alias_template = "{owner}·{display_name}-{dir}·{branch}""#)
+                .unwrap();
+    })
+    .await;
+    let c = committee();
+    let policy: CommitteeSeatPolicyInfo = server
+        .request(Method::GET, &api::committee_seat_policy_path(&c), ALICE)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        policy.effective.default_alias_template.as_deref(),
+        Some("{owner}·{display_name}-{dir}·{branch}")
+    );
+    let identity = policy.workspace_identity.unwrap();
+    assert_eq!(identity.person, name("alice"));
+    assert_eq!(identity.display_name.as_deref(), Some("李小明"));
+    assert!(!server.running.hub.committees().await.unwrap().contains(&c));
+    let agent = path("codex-1");
+    let response = server
+        .request(Method::POST, &api::heartbeat_path(&c), ALICE)
+        .json(&api::Heartbeat {
+            agent: agent.clone(),
+            sessions: 1,
+            cursor: Seq::ZERO,
+            left: false,
+            paused: false,
+            hosted: Some(true),
+            dir: Some("senate".into()),
+            branch: Some("feat/native-commons-cli".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let alias = path("alice·李小明-senate·feat-native-commons-cli");
+    let table = server.running.hub.aliases().await.unwrap();
+    assert_eq!(table.alias_of(&c, &agent), Some(&alias));
+    assert_eq!(table.get(&c, &alias), Some(&agent));
     server.running.shutdown().await.unwrap();
 }
 

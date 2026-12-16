@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::local::{OwnedReadHalf, OwnedWriteHalf};
+use crate::local::OwnedWriteHalf;
 use tokio::io::{
     AsyncBufRead, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
 };
@@ -497,7 +497,7 @@ pub(super) async fn serve(
     front: &Front,
     peer: Option<u32>,
     request: Request,
-    mut read: BufReader<OwnedReadHalf>,
+    mut read: impl AsyncRead + Unpin,
     mut write: OwnedWriteHalf,
 ) {
     let Request::SessionDrop {

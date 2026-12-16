@@ -768,7 +768,7 @@ impl Front {
     }
 
     fn audit_node_act(&self, node: &str, request: &Request, caller_is_agent: bool, reply: &Reply) {
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote.get() {
             remote.audit_node_act(
                 node,
                 &crate::remote::app_kind(request),
@@ -1151,7 +1151,7 @@ impl Front {
         let online = self.machines.machines();
         let mut offline: Vec<MachineInfo> = self
             .remote
-            .as_ref()
+            .get()
             .map(|remote| remote.node_devices())
             .unwrap_or_default()
             .into_iter()

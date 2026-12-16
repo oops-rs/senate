@@ -525,3 +525,27 @@ fn a_seat_departing_on_purpose_leaves_without_the_grace() {
     let (kept, _) = Departures::default().keep([(ended.clone(), true)], &explicit, t0, grace);
     assert!(kept.contains(&ended));
 }
+
+#[tokio::test]
+#[ignore = "measure the supervised task set in isolated daemon fixtures"]
+async fn context_task_costs() -> anyhow::Result<()> {
+    for enabled in [false, true] {
+        let home = tempfile::tempdir()?;
+        let paths = Paths::new(home.path());
+        let mut config = BridgeConfig::new("http://127.0.0.1:1", "fixture", "bench".parse()?);
+        config.context.enabled = enabled;
+        let handle = start_with_host_binary(
+            DaemonOptions {
+                paths,
+                config,
+                timing: Timing::default(),
+                desktop: None,
+            },
+            std::env::current_exe()?,
+        )
+        .await?;
+        eprintln!("enabled {enabled} supervised tasks {}", handle.tasks.len());
+        handle.shutdown().await;
+    }
+    Ok(())
+}

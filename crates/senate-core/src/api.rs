@@ -473,10 +473,24 @@ pub struct ExternalBotSeatsPage {
     pub seats: Vec<crate::ExternalBotSeat>,
 }
 
+/// The authenticated caller, only on an authorized seat-policy GET.
+/// No credentials or other roster entries are included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceIdentity {
+    pub senate: Name,
+    pub person: Name,
+    pub display_name: Option<String>,
+}
+
 /// Effective seat policy for one committee, alongside its runtime override and
 /// static server default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitteeSeatPolicyInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_identity: Option<WorkspaceIdentity>,
+    /// Server presentation preference, independent of the alias template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_display_template: Option<crate::committee_seat::WorkspaceDisplayTemplate>,
     pub committee: CommitteeId,
     pub effective: crate::CommitteeSeatPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]

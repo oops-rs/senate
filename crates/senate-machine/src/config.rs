@@ -158,8 +158,38 @@ impl HibernationConfig {
     }
 }
 
+/// `[context]` in `senate.toml`: metadata-only context and compaction
+/// observation for local sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Enable transcript metadata and context observation. When `false`,
+    /// zero background or on-demand transcript polling is performed.
+    pub enabled: bool,
+    /// Enable opt-in privacy-preserving per-session HMAC-SHA256 tool-result
+    /// and argument fingerprints for repeated-read analysis. Off by default.
+    pub fingerprints: bool,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fingerprints: false,
+        }
+    }
+}
+
+impl ContextConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeConfig {
+    #[serde(default, skip_serializing_if = "ContextConfig::is_default")]
+    pub context: ContextConfig,
     #[serde(default, skip_serializing_if = "HibernationConfig::is_default")]
     pub hibernation: HibernationConfig,
     #[serde(flatten)]
@@ -732,6 +762,15 @@ pub const SHUTDOWN_PAUSE_SECS: u64 = 90;
 /// `[agent]`: defaults for every agent this machine seats.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDefaults {
+    /// Team label for repository-derived seat duties. Grants no access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// Enable repository analysis for a custom Commons server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_analysis: Option<bool>,
+    /// Exact directory name to duty text, supplied by the local profile.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub workspace_duties: std::collections::BTreeMap<String, String>,
     /// The seat's duty ([`senate_core::duty`]) the bridge posts when an
     /// agent joins a committee where its seat has none. A duty set on the
     /// seat (by the agent, its person or the chair) wins.
@@ -742,6 +781,9 @@ pub struct AgentDefaults {
 impl AgentDefaults {
     pub fn is_empty(&self) -> bool {
         self.duty.is_none()
+            && self.team.is_none()
+            && self.workspace_analysis.is_none()
+            && self.workspace_duties.is_empty()
     }
 
     /// The default duty, normalized; `None` when unset or blank.
@@ -879,6 +921,7 @@ impl fmt::Debug for BridgeConfig {
             .field("chair", &self.chair)
             .field("committee_from_branch", &self.committee_from_branch)
             .field("free_after_days", &self.free_after_days)
+            .field("context", &self.context)
             .field("hibernation", &self.hibernation)
             .field("hosted_session_limit", &self.hosted_session_limit)
             .field("pause_on_shutdown", &self.pause_on_shutdown)
@@ -1494,6 +1537,7 @@ impl BridgeConfig {
             brief_chars: DEFAULT_BRIEF_CHARS,
             committee_from_branch: false,
             free_after_days: default_free_after_days(),
+            context: ContextConfig::default(),
             hibernation: Default::default(),
             hosted_session_limit: None,
             worktrees: None,
@@ -1808,7 +1852,7 @@ mod tests {
         assert_eq!(profile.model.acp.command, ["opencode", "acp"]);
         assert_eq!(
             profile.model.acp.permission_mode,
-            Some(senate_acp::PermissionMode::AutoEdits)
+            Some(agentamer::acp::PermissionMode::AutoEdits)
         );
         std::fs::write(
             &path,

@@ -32,6 +32,11 @@ struct Bench {
 }
 
 async fn bench() -> Bench {
+    // Keep the host socket path short for sockaddr_un.
+    bench_in(tempfile::tempdir_in("/tmp").unwrap()).await
+}
+
+async fn bench_in(root: tempfile::TempDir) -> Bench {
     let world = Setup::new()
         .without_speaker()
         .server(|c| c.roster.speaker = Some("senator::alice".parse().unwrap()))
@@ -48,8 +53,6 @@ async fn bench() -> Bench {
         ))
         .await
         .unwrap();
-    // Host sockets live below this root: keep it short for sockaddr_un.
-    let root = tempfile::tempdir_in("/tmp").unwrap();
     let mut desk = Desk::new(root.path(), "alice", Locale::En, "");
     let laptop = &mut desk.laptop;
     laptop.config = BridgeConfig::new(&world.server_url(), "tok-alice", name("alice"));
@@ -121,6 +124,17 @@ impl Bench {
             )
             .await
             .unwrap();
+    }
+
+    async fn context(&self, id: &str) -> senate_bridge::ipc::SessionContextReport {
+        self.laptop()
+            .ipc(Request::SessionContext {
+                session: Default::default(),
+                target: Some(id.to_owned()),
+                history: true,
+                windows: vec![],
+            })
+            .await
     }
 
     async fn timeline(&self, session_id: &str) -> String {
@@ -207,18 +221,72 @@ async fn a_hosted_acp_agent_takes_deliveries_and_shows_its_tool_calls_in_the_tim
         .await;
     assert!(timeline.contains("reasoning"), "{timeline}");
 
-    // A file written and read through the client's fs, in the checkout.
+    // A file written and read through the client's fs, in the checkout:
+    // default Ask mode routes the host write through Senate approval first.
     bench.request(&seat, "files notes.txt").await;
-    bench
-        .wait_timeline(&seat.session_id, &["notes.txt", "read back:"])
+    let write_approval = bench.wait_approval(&seat.session_id).await;
+    assert_eq!(write_approval.kind, ApprovalKind::FileChange);
+    let report = bench.context(&seat.session_id).await;
+    assert_eq!(report.context.occupancy_tokens, Some(37));
+    assert_eq!(report.context.capacity_tokens, Some(4096));
+    assert_eq!(report.requests.observed_requests, 0);
+    assert!(!bench.laptop().work.join("notes.txt").exists());
+    assert!(report.native_session_id.is_none());
+    // A different local process cannot report usage.
+    let accepted: bool = bench
+        .laptop()
+        .ipc(Request::AcpUsage {
+            session_id: seat.session_id.clone(),
+            native_id: "unverified".into(),
+            incarnation: report.incarnation,
+            size: 4096,
+            used: 99,
+        })
         .await;
+    assert!(!accepted);
+    assert_eq!(
+        bench.context(&seat.session_id).await.context,
+        report.context
+    );
+    assert!(
+        !write_approval
+            .params
+            .to_string()
+            .contains("written by fake-acp"),
+        "host write approval must not leak file contents: {write_approval:?}"
+    );
+    let _: serde_json::Value = bench
+        .laptop()
+        .ipc(Request::ApproveSession {
+            senator: "tooler".parse().unwrap(),
+            decision: Decision::Allow,
+        })
+        .await;
+    bench
+        .wait_timeline(
+            &seat.session_id,
+            &["notes.txt", "read back: written by fake-acp"],
+        )
+        .await;
+    bench.no_approvals().await;
     assert!(bench.laptop().work.join("notes.txt").exists());
 
-    // A command run through the client's terminal.
+    // A command run through the client's terminal also asks in default Ask mode.
     bench.request(&seat, "run echo terminal-ok").await;
+    let run_approval = bench.wait_approval(&seat.session_id).await;
+    assert_eq!(run_approval.kind, ApprovalKind::Command);
+    assert!(!run_approval.params.to_string().contains("terminal-ok"));
+    let _: serde_json::Value = bench
+        .laptop()
+        .ipc(Request::ApproveSession {
+            senator: "tooler".parse().unwrap(),
+            decision: Decision::Allow,
+        })
+        .await;
     bench
         .wait_timeline(&seat.session_id, &["terminal-ok"])
         .await;
+    bench.no_approvals().await;
 
     // An edit with its diff.
     bench.request(&seat, "edit lib.rs").await;
@@ -234,7 +302,8 @@ async fn an_acp_permission_is_answered_remotely_once_and_for_the_session() {
     bench.request(&seat, "permit edit").await;
     let approval = bench.wait_approval(&seat.session_id).await;
     assert_eq!(approval.kind, ApprovalKind::FileChange);
-    assert!(approval.summary.contains("edit something"), "{approval:?}");
+    assert_eq!(approval.summary, "ACP Edit");
+    assert!(approval.params.is_null());
     // `senate session approve <alias>` (the app's buttons): a hosted
     // session's prompt is answered by its seat, not by the request's ID.
     let _: serde_json::Value = bench
@@ -326,7 +395,15 @@ async fn a_hosted_acp_session_stops_restores_pauses_and_resumes_into_its_agent_s
     let timeline = bench
         .wait_timeline(&seat.session_id, &["echo: echo after restore"])
         .await;
-    assert!(timeline.contains("Hello from fake-acp."), "{timeline}");
+    assert_eq!(
+        timeline.matches("Hello from fake-acp.").count(),
+        1,
+        "{timeline}"
+    );
+    assert!(!timeline.contains("(replayed "), "{timeline}");
+    let report = bench.context(&seat.session_id).await;
+    assert_eq!(report.context.occupancy_tokens, None);
+    assert_eq!(report.requests.observed_requests, 0);
 
     let _: PauseReply = bench
         .laptop()
@@ -394,17 +471,72 @@ async fn an_agent_without_load_session_is_handed_its_checkpoint_on_restore() {
     // A fresh agent session, handed what came before with the next prompt.
     bench.request(&seat, "carry on").await;
     bench
-        .wait_timeline(&seat.session_id, &["Hello from fake-acp.", "carry on"])
+        .wait_timeline(
+            &seat.session_id,
+            &["Hello from fake-acp.", "echo: carry on"],
+        )
+        .await;
+    bench.request(&seat, "next request").await;
+    bench
+        .wait_timeline(&seat.session_id, &["echo: next request"])
         .await;
     let transcript =
         senate_bridge::acp::state::transcript_path(&bench.laptop().paths, &seat.session_id)
             .unwrap();
     let transcript = std::fs::read_to_string(transcript).unwrap();
     assert!(
-        transcript.contains("cannot reload its earlier conversation")
+        transcript
+            .matches("cannot reload its earlier conversation")
+            .count()
+            == 1
             && transcript.contains("You: Hello from fake-acp."),
         "{transcript}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_restore_never_publishes_a_fresh_agent_when_load_is_unsupported() {
+    let bench = bench().await;
+    let alias = "strict";
+    let seat = bench
+        .spawn(
+            alias,
+            HostedModel::default().with_acp(AcpLaunch {
+                command: vec!["env".into(), "FAKE_ACP_NO_LOAD=1".into(), FAKE.into()],
+                require_resume: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+    bench.request(&seat, "hello").await;
+    bench
+        .wait_timeline(&seat.session_id, &["Hello from fake-acp."])
+        .await;
+    let senator: AliasName = alias.parse().unwrap();
+    let _: StopReply = bench
+        .laptop()
+        .ipc(Request::Stop {
+            session: Default::default(),
+            senator: senator.clone(),
+            cleanup_worktree: false,
+            force: true,
+        })
+        .await;
+    let path =
+        senate_bridge::acp::state::record_path(&bench.laptop().paths, &seat.session_id).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let restore = bench
+        .laptop()
+        .try_ipc::<serde_json::Value>(Request::Restore {
+            session: Default::default(),
+            senator,
+            model: Default::default(),
+        })
+        .await;
+    assert!(restore.is_err(), "{restore:?}");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert!(bench.attach_info(alias).await.tty.is_none());
+    bench.no_approvals().await;
 }
 
 /// `senate acp` on a pipe: the plain frontend answers a permission by
@@ -472,6 +604,19 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
     until(&mut lines, &mut seen, "permission: allow").await;
     bench.no_approvals().await;
 
+    stdin.write_all(b"files denied.txt\n").await.unwrap();
+    let target = bench
+        .laptop()
+        .work
+        .canonicalize()
+        .unwrap()
+        .join("denied.txt");
+    until(&mut lines, &mut seen, &format!("Write {target:?}")).await;
+    stdin.write_all(b"2\n").await.unwrap();
+    until(&mut lines, &mut seen, "write refused").await;
+    assert!(!bench.laptop().work.join("denied.txt").exists());
+    bench.no_approvals().await;
+
     // The next one is answered elsewhere (`senate inbox`): the terminal's
     // prompt closes with it.
     stdin.write_all(b"permit execute\n").await.unwrap();
@@ -483,6 +628,8 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    let current = bench.context(&approval.session_id).await;
+    assert_eq!(current.context.occupancy_tokens, Some(37));
     let answered: ApproveReply = bench
         .laptop()
         .ipc(Request::Approve {
@@ -506,8 +653,13 @@ async fn a_local_acp_session_answers_its_own_permission_and_cancels_a_turn() {
     );
 
     stdin.write_all(b"wait\n").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    stdin.write_all(b"/cancel\n").await.unwrap();
+    until(&mut lines, &mut seen, "› wait").await;
+    let (sent, during) = tokio::join!(
+        stdin.write_all(b"/cancel\n"),
+        bench.context(&approval.session_id),
+    );
+    sent.unwrap();
+    assert_eq!(during.context, current.context);
     until(&mut lines, &mut seen, "cancelled").await;
 
     stdin.write_all(b"/quit\n").await.unwrap();
@@ -721,4 +873,207 @@ async fn unanimous_conference_approval_stops_only_the_hosted_ephemeral_delegate(
             &["Conference adjourned", "Lifecycle approved"],
         )
         .await;
+}
+
+#[cfg(target_os = "macos")]
+mod real;
+
+/// Real daemon and PTY, synthetic local data. Check that a historical
+/// reader can make progress alongside a delivery and an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "four 100 MiB synthetic histories and hosted fake agents"]
+async fn large_context_during_hosted_work() {
+    use senate_bridge::{
+        agent::AgentSource,
+        session::{Runtime, SessionState},
+        state::{SessionUpsert, Store},
+    };
+    use std::{io::Write, time::Instant};
+    // The in-process daemon authorizes native paths against its own
+    // profile. Give only this workload a disposable Codex home.
+    let Some(profile) = std::env::var_os("SENATE_LARGE_CONTEXT_CHILD") else {
+        let root = testenv::short_tempdir().unwrap();
+        let home = root.path();
+        std::fs::create_dir(home.join("sessions")).unwrap();
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        let status = testenv::isolate_async(&mut cmd, home)
+            .env("SENATE_LARGE_CONTEXT_CHILD", home)
+            .env("HOME", home)
+            .env("CODEX_HOME", home)
+            .env("TMPDIR", home)
+            .args([
+                "--exact",
+                "acp::large_context_during_hosted_work",
+                "--ignored",
+                "--nocapture",
+            ])
+            .kill_on_drop(true)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    for key in [testenv::CONFINE_ENV, "CODEX_HOME", "HOME", "TMPDIR"] {
+        assert!(
+            std::env::var_os(key).as_ref() == Some(&profile),
+            "unconfined context fixture"
+        );
+    }
+    let profile = std::path::PathBuf::from(profile);
+    let sessions = tempfile::tempdir_in(profile.join("sessions")).unwrap();
+    let bench = bench_in(tempfile::tempdir_in(&profile).unwrap()).await;
+    for i in 0..4 {
+        let path = sessions.path().join(format!("past{i}.jsonl"));
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"type":"session_meta","payload":{"id":format!("past{i}")}})
+        )
+        .unwrap();
+        let body = "x".repeat(64 << 10);
+        for i in 0..1600 {
+            writeln!(file, r#"{{"type":"response_item","payload":{{"type":"function_call_output","call_id":"call{i}","output":"{body}"}}}}"#).unwrap();
+        }
+        file.flush().unwrap();
+    }
+    let store = Store::open(&bench.laptop().paths.state_db()).unwrap();
+    for i in 0..4 {
+        let id = format!("past{i}");
+        let path = sessions.path().join(format!("{id}.jsonl"));
+        store
+            .upsert_session(&SessionUpsert {
+                session_id: id.clone(),
+                cwd: bench.root.path().into(),
+                git_root: None,
+                branch: None,
+                inferred_committee: None,
+                socket: None,
+                token: None,
+                claude_pid: None,
+                transcript_path: Some(path.display().to_string()),
+                ancestor_pids: vec![],
+                runtime: Runtime::Codex,
+                agent: "past".parse().unwrap(),
+                agent_source: AgentSource::Session,
+            })
+            .unwrap();
+        store.set_session_state(&id, SessionState::Ended).unwrap();
+    }
+    // Even an authorized path needs a verified runtime registration.
+    assert_eq!(
+        bench.context("past0").await.quality.unavailable_reason,
+        Some(senate_bridge::context::ContextUnavailableReason::MissingIdentity)
+    );
+    {
+        let db = rusqlite::Connection::open(bench.laptop().paths.state_db()).unwrap();
+        let owner = testenv::fixture_process_json().unwrap();
+        for i in 0..4 {
+            db.execute(
+                "INSERT INTO native_process_claims(session_id,owner) VALUES (?1,?2)",
+                rusqlite::params![format!("past{i}"), owner],
+            )
+            .unwrap();
+        }
+    }
+    let seat = bench.spawn("reader", fake_launch(&[])).await;
+    bench.request(&seat, "permit edit").await;
+    let pending = bench.wait_approval(&seat.session_id).await;
+    // Separate historical sources keep the reader busy while control
+    // requests use the same daemon. All four contain synthetic data only.
+    let history = async {
+        let start = Instant::now();
+        let mut slices = 0;
+        for i in 0..4 {
+            loop {
+                let r = bench.context(&format!("past{i}")).await;
+                slices += 1;
+                if !r.quality.more_pending {
+                    assert_eq!(r.tools.tool_results, 1600);
+                    break;
+                }
+            }
+        }
+        eprintln!("history {slices} queries {:?}", start.elapsed());
+    };
+    let work = async {
+        let start = Instant::now();
+        let other = bench.spawn("other", fake_launch(&[])).await;
+        eprintln!("spawn and connect {:?}", start.elapsed());
+        let start = Instant::now();
+        bench.request(&other, "hello").await;
+        bench
+            .wait_timeline(&other.session_id, &["Hello from fake-acp."])
+            .await;
+        eprintln!("delivery to timeline {:?}", start.elapsed());
+        assert_eq!(
+            bench
+                .context(&other.session_id)
+                .await
+                .context
+                .occupancy_tokens,
+            Some(37)
+        );
+        assert_eq!(
+            bench
+                .context(&seat.session_id)
+                .await
+                .context
+                .occupancy_tokens,
+            None
+        );
+        assert_eq!(bench.wait_approval(&seat.session_id).await.id, pending.id);
+        let start = Instant::now();
+        let _: serde_json::Value = bench
+            .laptop()
+            .ipc(Request::ApproveSession {
+                senator: "reader".parse().unwrap(),
+                decision: Decision::Allow,
+            })
+            .await;
+        eprintln!("approval {:?}", start.elapsed());
+        use tokio::io::AsyncReadExt as _;
+        let socket: std::path::PathBuf = bench
+            .laptop()
+            .ipc(Request::Attach {
+                senator: other.senator.clone().into(),
+            })
+            .await;
+        let mut viewer = senate_bridge::host::open_fixture_viewer(&socket, true)
+            .await
+            .unwrap();
+        assert_eq!(viewer.read_u8().await.unwrap(), 4);
+        let start = Instant::now();
+        // Resize to 80x24, then type a ten-byte prompt through the hosted PTY.
+        viewer
+            .write_all(b"\x01\0\x18\0\x50\x02\0\x0aecho ping\r")
+            .await
+            .unwrap();
+        bench
+            .wait_timeline(&other.session_id, &["echo: echo ping"])
+            .await;
+        eprintln!("terminal to timeline {:?}", start.elapsed());
+        drop(viewer);
+        bench
+            .wait_timeline(&seat.session_id, &["permission: allow"])
+            .await;
+        bench.no_approvals().await;
+        let start = Instant::now();
+        let _: StopReply = bench
+            .laptop()
+            .ipc(Request::Stop {
+                session: Default::default(),
+                senator: "other".parse().unwrap(),
+                cleanup_worktree: false,
+                force: true,
+            })
+            .await;
+        eprintln!("stop {:?}", start.elapsed());
+    };
+    tokio::time::timeout(WAIT, async {
+        tokio::join!(history, work);
+    })
+    .await
+    .unwrap();
 }
