@@ -10,8 +10,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use senate_core::{Address, CommitteeId, Hub as _, Kind, MemoryPayload, NewEvent, Seq, meta};
-use senate_log::SqliteStore;
+use senate_core::{
+    Address,
+    BindingAction::{self, Bind, Unbind},
+    BindingPayload, CommitteeId, GroupRole, Hub as _, Kind, MemoryPayload, Mirror, NewEvent, Seq,
+    Source, meta,
+};
+use senate_log::{CursorOwner, LogStore, SqliteStore};
 use senated::testing::{FakeChat, Message, Post};
 use senated::{Assembly, SenatedConfig};
 
@@ -86,21 +91,131 @@ async fn wait_for_replay(fake: &FakeChat) {
     wait_post(fake, "startup replay", |p| p.replies_to("probe")).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("senate.db");
+fn binding(c: &CommitteeId, action: BindingAction) -> NewEvent {
+    NewEvent::new(c.clone(), Kind::Binding, Address::Speaker, "binding").with_binding(
+        &BindingPayload {
+            action,
+            platform: "chat".into(),
+            group_id: GROUP.into(),
+            group_name: None,
+            role: GroupRole::People,
+        },
+    )
+}
 
+fn decision(c: &CommitteeId, body: &str) -> NewEvent {
+    NewEvent::new(c.clone(), Kind::Decision, Address::Speaker, body)
+}
+
+async fn start_chat(db: &std::path::Path) -> (Arc<FakeChat>, senated::Senated) {
     let (fake, gateway) = FakeChat::new();
-    let store = Arc::new(SqliteStore::open(&db).await.unwrap());
-    let daemon = Assembly::new(zero_builtin_config(&db))
-        .store(store)
+    let daemon = Assembly::new(zero_builtin_config(db))
+        .store(Arc::new(SqliteStore::open(db).await.unwrap()))
         .without_speaker()
         .chat_gateway(gateway)
         .unwrap()
         .start()
         .await
         .unwrap();
+    (fake, daemon)
+}
+
+#[tokio::test]
+async fn reverse_rebind_survives_restart_with_advanced_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("senate.db");
+    let a = CommitteeId::new("a").unwrap();
+    let z = CommitteeId::new("z").unwrap();
+    // SQLite replays a before z. Both bindings were already processed.
+    {
+        let store = SqliteStore::open(&db).await.unwrap();
+        store.append(binding(&z, Bind)).await.unwrap();
+        for (c, action) in [(&z, Unbind), (&a, Bind)] {
+            let seq = store.append(binding(c, action)).await.unwrap().event.seq;
+            store
+                .set_cursor(c, &CursorOwner::Hub, "speaker", seq)
+                .await
+                .unwrap();
+        }
+    }
+    let (fake, daemon) = start_chat(&db).await;
+    wait_for_replay(&fake).await;
+    daemon
+        .hub
+        .append(decision(&a, "after restart"))
+        .await
+        .unwrap();
+    wait_post(&fake, "new committee decision", |p| {
+        p.is_root_in(GROUP) && p.markdown.contains("after restart")
+    })
+    .await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn zero_cursor_only_mirrors_the_current_binding_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("senate.db");
+    let c = CommitteeId::new("refund").unwrap();
+    {
+        let store = SqliteStore::open(&db).await.unwrap();
+        let old = CommitteeId::new("z").unwrap();
+        let mut forged = binding(&c, Unbind);
+        forged.from = "senator::claude-worker".parse().unwrap();
+        for event in [
+            // A newer bind supersedes another committee even without an unbind.
+            binding(&old, Bind),
+            decision(&old, "former committee"),
+            decision(&c, "before first bind"),
+            binding(&c, Bind),
+            decision(&c, "previous epoch"),
+            NewEvent::new(
+                c.clone(),
+                Kind::Chat,
+                "senator::alice".parse().unwrap(),
+                "/brief",
+            )
+            .with_source(Source {
+                platform: "chat".into(),
+                group_id: GROUP.into(),
+                group_name: None,
+                sender_is_bot: false,
+                sender_bot_id: None,
+                simulated: false,
+                simulated_by: None,
+            })
+            .with_mirror(Mirror {
+                platform: "chat".into(),
+                message_ref: "expired".into(),
+                thread_ref: None,
+            }),
+            binding(&c, Unbind),
+            decision(&c, "between bindings"),
+            binding(&c, Bind),
+            forged,
+            decision(&c, "current epoch"),
+        ] {
+            store.append(event).await.unwrap();
+        }
+    }
+    let (fake, daemon) = start_chat(&db).await;
+    wait_for_replay(&fake).await;
+    let posts: Vec<_> = fake
+        .posts()
+        .into_iter()
+        .filter(|p| !p.replies_to("probe"))
+        .collect();
+    assert_eq!(posts.len(), 1, "{posts:#?}");
+    assert!(posts[0].is_root_in(GROUP) && posts[0].markdown.contains("current epoch"));
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("senate.db");
+
+    let (fake, daemon) = start_chat(&db).await;
     assert!(daemon.built_in_session().is_none());
 
     // 1. Guest cannot bind an unbound group; roster person binds deterministically.
@@ -323,16 +438,7 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
     daemon.shutdown().await.unwrap();
 
     // 6. Restart over the same SQLite database: zero duplicate posts re-emitted!
-    let (fake2, gateway2) = FakeChat::new();
-    let store2 = Arc::new(SqliteStore::open(&db).await.unwrap());
-    let daemon2 = Assembly::new(zero_builtin_config(&db))
-        .store(store2)
-        .without_speaker()
-        .chat_gateway(gateway2)
-        .unwrap()
-        .start()
-        .await
-        .unwrap();
+    let (fake2, daemon2) = start_chat(&db).await;
     wait_for_replay(&fake2).await;
     assert!(
         fake2.posts().len() == 1,

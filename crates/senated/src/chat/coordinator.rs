@@ -84,12 +84,11 @@ impl Component for ChatCoordinator {
             surface: self.surface.clone(),
             locale: self.locale,
             epoch,
-            bound: BTreeMap::new(),
+            historical: BTreeMap::new(),
             visibility: BTreeMap::new(),
             loaded: BTreeMap::new(),
         };
         let mut log_rx = runner.hub.subscribe();
-        runner.rebuild_bindings().await?;
         runner.catch_up_all().await?;
 
         loop {
@@ -117,7 +116,6 @@ impl Component for ChatCoordinator {
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            runner.rebuild_bindings().await?;
                             runner.catch_up_all().await?;
                         }
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -140,8 +138,8 @@ struct Runner {
     surface: Arc<dyn ChatSurface>,
     locale: Locale,
     epoch: String,
-    /// Active `(group_id -> committee)` bindings on `surface.platform()`.
-    bound: BTreeMap<String, CommitteeId>,
+    /// Group -> opening bind seq at each committee's replay cursor.
+    historical: BTreeMap<CommitteeId, BTreeMap<String, Seq>>,
     /// Folded privacy state per committee so private windows are never mirrored.
     visibility: BTreeMap<CommitteeId, senate_core::VisibilityFold>,
     /// Loaded `"speaker"` cursor per committee after private-window lookahead.
@@ -153,43 +151,47 @@ impl Runner {
         self.surface.platform()
     }
 
-    async fn rebuild_bindings(&mut self) -> Result<(), HubError> {
-        let mut map = BTreeMap::new();
-        for event in self.hub.bindings().await? {
-            self.apply_binding_event(&mut map, &event);
-        }
-        self.bound = map;
-        Ok(())
-    }
-
-    fn apply_binding_event(&self, map: &mut BTreeMap<String, CommitteeId>, event: &Event) {
-        let Some(payload) = event.binding() else {
+    fn observe_binding(&mut self, event: &Event) {
+        let Some(binding) = super::binding_of(event, self.platform()) else {
             return;
         };
-        if payload.platform != self.platform() {
-            return;
-        }
-        match payload.action {
+        let groups = self.historical.entry(event.committee.clone()).or_default();
+        match binding.action {
             BindingAction::Bind => {
-                map.insert(payload.group_id, event.committee.clone());
+                groups.insert(binding.group_id, event.seq);
             }
             BindingAction::Unbind => {
-                if map.get(&payload.group_id) == Some(&event.committee) {
-                    map.remove(&payload.group_id);
-                }
+                groups.remove(&binding.group_id);
             }
         }
     }
 
-    fn groups_of(&self, committee: &CommitteeId) -> Vec<String> {
-        self.bound
+    // A queued notification can lag a rebind, even one back to this committee.
+    // Check the durable log at delivery. As in BindingTable, any bind supersedes
+    // ours, but only an unbind from our committee can revoke our binding.
+    async fn still_bound(&self, committee: &CommitteeId, group: &str) -> Result<bool, HubError> {
+        let Some(&since) = self
+            .historical
+            .get(committee)
+            .and_then(|groups| groups.get(group))
+        else {
+            return Ok(false);
+        };
+        let bindings = self.hub.bindings().await?;
+        let latest = bindings
             .iter()
-            .filter(|(_, c)| *c == committee)
-            .map(|(group, _)| group.clone())
-            .collect()
+            .filter(|event| {
+                super::binding_of(event, self.platform()).is_some_and(|binding| {
+                    binding.group_id == group
+                        && (binding.action == BindingAction::Bind || &event.committee == committee)
+                })
+            })
+            .max_by_key(|event| (event.ts, event.seq));
+        Ok(latest.is_some_and(|event| &event.committee == committee && event.seq == since))
     }
 
     async fn catch_up_all(&mut self) -> Result<(), HubError> {
+        self.historical.clear();
         self.visibility.clear();
         self.loaded.clear();
         for committee in self.hub.committees().await? {
@@ -212,9 +214,7 @@ impl Runner {
             };
             after = last.seq;
             for event in page.iter().filter(|e| e.seq <= cursor) {
-                let mut map = self.bound.clone();
-                self.apply_binding_event(&mut map, event);
-                self.bound = map;
+                self.observe_binding(event);
                 vis.observe(event);
             }
         }
@@ -249,9 +249,7 @@ impl Runner {
                 };
                 replay_after = last.seq;
                 for event in page.iter().filter(|e| e.seq <= target) {
-                    let mut map = self.bound.clone();
-                    self.apply_binding_event(&mut map, event);
-                    self.bound = map;
+                    self.observe_binding(event);
                     vis.observe(event);
                 }
             }
@@ -271,9 +269,7 @@ impl Runner {
                 break;
             }
             for event in page {
-                let mut map = self.bound.clone();
-                self.apply_binding_event(&mut map, &event);
-                self.bound = map;
+                self.observe_binding(&event);
                 let skip_private = {
                     let vis = self.visibility.entry(committee.clone()).or_default();
                     let was_private = vis.is_private();
@@ -307,7 +303,7 @@ impl Runner {
         Ok(())
     }
 
-    async fn on_unbound(&mut self, mention: UnboundMention) -> Result<(), HubError> {
+    async fn on_unbound(&self, mention: UnboundMention) -> Result<(), HubError> {
         if mention.sender_is_bot || mention.sender_bot_id.is_some() {
             return Ok(());
         }
@@ -402,8 +398,6 @@ impl Runner {
         })
         .with_source(source);
         let appended = self.hub.append(bind_event).await?;
-        self.bound
-            .insert(mention.group_id.clone(), committee.clone());
         self.hub
             .put_mirror(MirrorRef {
                 committee: committee.clone(),
@@ -434,14 +428,14 @@ impl Runner {
         Ok(())
     }
 
-    async fn process_event(&mut self, event: &Event) -> Result<(), HubError> {
+    async fn process_event(&self, event: &Event) -> Result<(), HubError> {
         if event.kind == Kind::Chat {
             return self.on_chat_event(event).await;
         }
         self.mirror_committee_event(event).await
     }
 
-    async fn on_private_chat_event(&mut self, event: &Event) -> Result<(), HubError> {
+    async fn on_private_chat_event(&self, event: &Event) -> Result<(), HubError> {
         let Some(source) = &event.source else {
             return Ok(());
         };
@@ -458,6 +452,9 @@ impl Runner {
         let roster = self.hub.roster().await?;
         let is_person = roster.is_human_person_address(&event.from);
         if let Some(cmd) = parse_slash(&event.body) {
+            if !self.still_bound(&event.committee, &source.group_id).await? {
+                return Ok(());
+            }
             if cmd.verb.eq_ignore_ascii_case("unbind") {
                 if let Some(markdown) = self
                     .execute_slash(event, source, mirror, &cmd, &roster, is_person)
@@ -478,7 +475,7 @@ impl Runner {
         Ok(())
     }
 
-    async fn on_chat_event(&mut self, event: &Event) -> Result<(), HubError> {
+    async fn on_chat_event(&self, event: &Event) -> Result<(), HubError> {
         if self.hub.is_committee_private(&event.committee).await? {
             return self.on_private_chat_event(event).await;
         }
@@ -498,6 +495,10 @@ impl Runner {
             );
         let slash = parse_slash(&event.body);
         if !addressed && slash.is_none() {
+            return Ok(());
+        }
+        // A replayed command can expose committee data directly in a reply.
+        if !self.still_bound(&event.committee, &source.group_id).await? {
             return Ok(());
         }
         let Some(mirror) = &event.mirror else {
@@ -600,7 +601,7 @@ impl Runner {
     }
 
     async fn execute_slash(
-        &mut self,
+        &self,
         event: &Event,
         source: &Source,
         mirror: &Mirror,
@@ -937,7 +938,6 @@ impl Runner {
                     role: GroupRole::People,
                 });
                 self.hub.append(unbind).await?;
-                self.bound.remove(&source.group_id);
                 Ok(Some(l.pick(
                     format!("已解除与委员会 `{committee}` 的绑定。"),
                     format!("Unbound from committee `{committee}`."),
@@ -1032,8 +1032,6 @@ impl Runner {
                 .with_mirror(mirror.clone())
                 .with_source(source.clone());
                 self.hub.append(bind).await?;
-                self.bound
-                    .insert(source.group_id.clone(), next_committee.clone());
                 Ok(Some(l.pick(
                     format!("已切换到委员会 {next_committee}。"),
                     format!("Bound to committee {next_committee}."),
@@ -1193,7 +1191,9 @@ impl Runner {
         if !should_mirror {
             return Ok(());
         }
-        let groups = self.groups_of(&event.committee);
+        let Some(groups) = self.historical.get(&event.committee) else {
+            return Ok(());
+        };
         if groups.is_empty() {
             return Ok(());
         }
@@ -1227,16 +1227,16 @@ impl Runner {
         };
 
         let markdown = format_outbound(event);
-        for group in groups {
+        for group in groups.keys() {
             if existing
                 .iter()
-                .any(|m| m.target == group || m.target.starts_with(&format!("{group}#")))
+                .any(|m| m.target == *group || m.target.starts_with(&format!("{group}#")))
             {
                 continue;
             }
             let reply_ref = root_mirrors
                 .iter()
-                .find(|m| m.target == group || m.target.starts_with(&format!("{group}#")))
+                .find(|m| m.target == *group || m.target.starts_with(&format!("{group}#")))
                 .map(|m| m.message_ref.clone());
             let target = match reply_ref {
                 Some(message_ref) => PostTarget::Reply {
@@ -1247,7 +1247,10 @@ impl Runner {
                     group_id: group.clone(),
                 },
             };
-            let op = operation_id(&self.epoch, &event.committee, event.seq, &group);
+            if !self.still_bound(&event.committee, group).await? {
+                continue;
+            }
+            let op = operation_id(&self.epoch, &event.committee, event.seq, group);
             if let Some(posted) =
                 post_allowing_definitive(&*self.surface, target, &markdown, &op).await?
             {
@@ -1256,7 +1259,7 @@ impl Runner {
                         committee: event.committee.clone(),
                         seq: event.seq,
                         platform: self.platform().to_owned(),
-                        target: group,
+                        target: group.clone(),
                         message_ref: posted.message_ref,
                         thread_ref: posted.thread_ref,
                     })
