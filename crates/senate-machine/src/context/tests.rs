@@ -1015,6 +1015,70 @@ fn identical_native_ids_never_share_logical_occupancy() {
     }
 }
 
+#[test]
+fn disabled_observation_and_unidentified_usage_leave_no_projection() {
+    let (home, session, path) = fixture(Runtime::Codex);
+    append(&path, &[count(100, 20, 100, 20)]);
+    let home = home.path();
+    let disabled = ContextConfig {
+        enabled: false,
+        fingerprints: false,
+    };
+    let mut empty = Connection::open_in_memory().unwrap();
+    assert!(
+        !store::refresh_background_slice(home, &mut empty, &session, disabled, || panic!(
+            "unexpected poll"
+        ))
+        .unwrap()
+    );
+    let off = observe_session(
+        home,
+        &session,
+        RefreshOptions {
+            config: disabled,
+            ..opts()
+        },
+        || panic!("unexpected poll"),
+    )
+    .unwrap();
+    assert_eq!(off.quality.coverage, CoverageState::Disabled);
+    let snapshot = AcpOccupancyRecord {
+        logical_session_id: session.session_id.clone(),
+        incarnation: session.incarnation,
+        native_session_id: Some(ID.into()),
+        used_tokens: 37,
+        window_size_tokens: 4096,
+        model: None,
+        observed_at: Utc::now(),
+    };
+    assert!(!record_acp_occupancy(home, snapshot.clone(), disabled, false).unwrap());
+    assert!(
+        !record_acp_occupancy(
+            home,
+            AcpOccupancyRecord {
+                native_session_id: None,
+                ..snapshot
+            },
+            Default::default(),
+            false
+        )
+        .unwrap()
+    );
+    assert!(!Index::exists(home));
+    let unknown = report(home, &session);
+    assert!(!unknown.quality.native_transcript_present);
+    assert_eq!(unknown.context.occupancy_tokens, None);
+    assert_eq!(unknown.requests.observed_requests, 0);
+    assert_eq!(unknown.requests.recorded_cumulative.input, None);
+    let db = Index::open_read(home).unwrap().0;
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM context_observations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
 /// Opt-in cost comparison. No wall-clock assertions or production inputs.
 #[test]
 #[ignore = "writes a synthetic 100 MiB transcript"]
@@ -1042,8 +1106,19 @@ fn context_poll_costs() {
         baseline.batches_polled
     );
     assert_eq!(baseline.state.snapshot.tool_results, 1600);
-    let mut index = Index::open(home).unwrap();
+    let initial_len = fs::metadata(&path).unwrap().len();
     for (enabled, fingerprints) in [(false, false), (true, false), (true, true)] {
+        // Compare cold projections of the same bytes. Reusing the first
+        // projection here would time a staged rebuild only for keyed mode.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(initial_len)
+            .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let home = cache.path();
+        let mut index = Index::open(home).unwrap();
         let config = ContextConfig {
             enabled,
             fingerprints,
@@ -1066,7 +1141,7 @@ fn context_poll_costs() {
         }
         eprintln!("unchanged per call {:?}", start.elapsed() / 20);
         if enabled {
-            let i = if fingerprints { 3 } else { 2 };
+            let i = 2;
             append(&path, &[count(i * 10, i, 10, 1)]);
             let start = Instant::now();
             assert!(!refresh());

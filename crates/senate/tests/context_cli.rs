@@ -50,6 +50,7 @@ async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
     let listener = tokio::net::UnixListener::bind(root.join("bridge.sock"))?;
     for args in [
         &[][..],
+        &[], // Repeat the same query after the first process and index open.
         &["demo", "--history", "--window", "2", "--window", "5"],
         &["team::chair", "--json"],
     ] {
@@ -67,6 +68,9 @@ async fn cli_context_current_named_history_and_json() -> anyhow::Result<()> {
             let (socket, _) =
                 tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
                     .await??;
+            if op == "caller_session" {
+                eprintln!("CLI to first IPC {:?}", started.elapsed());
+            }
             let mut reader = BufReader::new(socket);
             let mut line = String::new();
             reader.read_line(&mut line).await?;

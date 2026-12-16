@@ -3,6 +3,7 @@ from contextlib import closing
 import http.server
 import json
 import os
+import pwd
 from pathlib import Path
 import secrets
 import select
@@ -87,10 +88,17 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 def sandbox(agy, port):
     home = root / "agy"
     home.mkdir(exist_ok=True)
+    # HOME already names a disposable fixture. Protect the login account's
+    # profiles too, even if a child resolves its home from the OS.
+    login = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    private = " ".join(f"(subpath {json.dumps(str(login / p))})" for p in
+                       (".senate", ".gemini", ".codex", ".claude", ".claude.json",
+                        ".ssh", "Library/Keychains"))
     profile = f"""(version 1)(allow default)
     (deny network*)(allow network-outbound (remote ip "localhost:*") (remote unix-socket (subpath "{root}")))
     (allow network-bind network-inbound (local ip "localhost:*"))
     (deny file-write*)(allow file-write* (subpath "{root}") (literal "/dev/null"))
+    (deny file-read* {private})
     (deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.secd"))"""
     env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(home), TMPDIR=str(home),
                LANG="en_US.UTF-8", SHELL="/bin/bash", AGY_CLI_FORCE_FILE_TOKEN_STORAGE="true",

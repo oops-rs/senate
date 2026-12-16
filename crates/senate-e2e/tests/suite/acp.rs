@@ -973,6 +973,28 @@ async fn large_context_during_hosted_work() {
             })
             .await;
         eprintln!("approval {:?}", start.elapsed());
+        use tokio::io::AsyncReadExt as _;
+        let socket: std::path::PathBuf = bench
+            .laptop()
+            .ipc(Request::Attach {
+                senator: other.senator.clone().into(),
+            })
+            .await;
+        let mut viewer = senate_bridge::host::open_fixture_viewer(&socket, true)
+            .await
+            .unwrap();
+        assert_eq!(viewer.read_u8().await.unwrap(), 4);
+        let start = Instant::now();
+        // Resize to 80x24, then type a ten-byte prompt through the hosted PTY.
+        viewer
+            .write_all(b"\x01\0\x18\0\x50\x02\0\x0aecho ping\r")
+            .await
+            .unwrap();
+        bench
+            .wait_timeline(&other.session_id, &["echo: echo ping"])
+            .await;
+        eprintln!("terminal to timeline {:?}", start.elapsed());
+        drop(viewer);
         bench
             .wait_timeline(&seat.session_id, &["permission: allow"])
             .await;
