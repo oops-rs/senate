@@ -5,7 +5,7 @@
 //! session on Senate, takes deliveries and remote permission answers on a
 //! private socket ([`crate::delivery::acp`]), records the transcript the
 //! timeline reads ([`transcript`]), brokers both agent and host approvals
-//! through the daemon and local UI ([`broker`]), and feeds a front end: the
+//! through the daemon and local UI, and feeds a front end: the
 //! inline terminal UI ([`tui`]), or plain lines without a terminal.
 //!
 //! Hosted (`senate spawn acp`), the daemon runs this command in a
@@ -13,8 +13,8 @@
 //! `--resume` (`SessionStart::PreferResume`, or `--require-resume` for strict
 //! `SessionStart::RequireResume`).
 
-pub mod broker;
-pub mod policy;
+mod broker;
+pub(crate) mod policy;
 pub mod presets;
 pub mod state;
 pub mod transcript;
@@ -50,10 +50,6 @@ const DEFAULT_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 const FOREIGN_HARNESS_SESSION_MARKERS: &[&str] = &[
     "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_MESSAGING_SOCKET",
-    "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_PID",
     "CODEX_THREAD_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
@@ -118,20 +114,31 @@ impl Registration<'_> {
     }
 
     /// Tell the daemon a permission request now waits, or no longer does.
-    fn permission(&self, permission: u64, change: AcpPermissionChange) {
+    async fn permission(&self, permission: u64, change: AcpPermissionChange) {
         let socket = self.paths.socket();
         let request = Request::AcpPermission {
             session_id: self.session_id.to_owned(),
             permission,
             change,
         };
-        tokio::spawn(async move {
-            let sent: Result<Value, _> =
-                ipc::request(&socket, &request, LOCAL_TIMEOUT, REGISTER_TIMEOUT).await;
-            if let Err(error) = sent {
-                tracing::debug!(%error, "reporting an ACP permission request to the daemon");
-            }
-        });
+        // Serialize Opened and Closed. A detached Opened arriving after
+        // Closed would resurrect a prompt that can never be answered.
+        let sent: Result<Value, _> =
+            ipc::request(&socket, &request, LOCAL_TIMEOUT, REGISTER_TIMEOUT).await;
+        if let Err(error) = sent {
+            tracing::debug!(%error, "reporting an ACP permission request to the daemon");
+        }
+    }
+
+    async fn settled(&self, settled: broker::SettledHostApproval) -> tui::Input {
+        self.permission(settled.id, AcpPermissionChange::Closed)
+            .await;
+        tui::Input::Event(AcpEvent::PermissionResolved {
+            id: settled.id,
+            request: settled.ui_request,
+            outcome: settled.outcome,
+            resolver: settled.resolver,
+        })
     }
 
     async fn end(&self) {
@@ -165,73 +172,38 @@ fn with_context(context: Option<&str>, text: &str) -> String {
 /// Collect configured secret environment variable names from `senate.toml`
 /// (webhook `secret_env`, managed `a2a_senators` `token_env`, and
 /// `a2a_secretaries` `env:VAR` header references).
-pub(crate) fn configured_secret_envs(paths: &Paths) -> BTreeSet<String> {
+pub(crate) fn configured_secret_envs(paths: &Paths) -> anyhow::Result<BTreeSet<String>> {
     let mut secrets = BTreeSet::new();
     let config_path = paths.senate_toml();
-    if let Ok(cfg) = crate::BridgeConfig::load_unchecked(&config_path) {
-        for secret in cfg
-            .triggers
-            .webhooks
-            .iter()
-            .filter_map(|w| w.secret_env.as_ref())
-        {
-            secrets.insert(secret.clone());
-        }
-        for secret in cfg
-            .managed
-            .a2a_senators
-            .iter()
-            .filter_map(|a| a.token_env.as_ref())
-        {
-            secrets.insert(secret.clone());
-        }
-        for sec in &cfg.a2a_secretaries {
-            for value in sec.headers.values() {
-                if let Some(var) = value.strip_prefix("env:").filter(|v| !v.is_empty()) {
-                    secrets.insert(var.to_owned());
-                }
-            }
-        }
-        return secrets;
-    }
-    if let Ok(raw) = std::fs::read_to_string(&config_path)
-        && let Ok(doc) = raw.parse::<toml::Value>()
+    let cfg = match crate::BridgeConfig::load_unchecked(&config_path) {
+        Ok(cfg) => cfg,
+        Err(crate::config::ConfigError::Missing(_)) => return Ok(secrets),
+        Err(_) => anyhow::bail!("cannot determine private environment variables from senate.toml"),
+    };
+    for secret in cfg
+        .triggers
+        .webhooks
+        .iter()
+        .filter_map(|w| w.secret_env.as_ref())
     {
-        let webhooks = doc
-            .get("webhooks")
-            .or_else(|| doc.get("triggers").and_then(|t| t.get("webhooks")))
-            .and_then(toml::Value::as_array);
-        if let Some(webhooks) = webhooks {
-            for hook in webhooks {
-                if let Some(name) = hook.get("secret_env").and_then(toml::Value::as_str) {
-                    secrets.insert(name.to_owned());
-                }
-            }
-        }
-        let a2a = doc
-            .get("a2a_senators")
-            .or_else(|| doc.get("managed").and_then(|m| m.get("a2a_senators")))
-            .and_then(toml::Value::as_array);
-        if let Some(senators) = a2a {
-            for senator in senators {
-                if let Some(name) = senator.get("token_env").and_then(toml::Value::as_str) {
-                    secrets.insert(name.to_owned());
-                }
-            }
-        }
-        if let Some(secretaries) = doc.get("a2a_secretaries").and_then(toml::Value::as_array) {
-            for sec in secretaries {
-                if let Some(headers) = sec.get("headers").and_then(toml::Value::as_table) {
-                    for val in headers.values().filter_map(toml::Value::as_str) {
-                        if let Some(var) = val.strip_prefix("env:").filter(|v| !v.is_empty()) {
-                            secrets.insert(var.to_owned());
-                        }
-                    }
-                }
+        secrets.insert(secret.clone());
+    }
+    for secret in cfg
+        .managed
+        .a2a_senators
+        .iter()
+        .filter_map(|a| a.token_env.as_ref())
+    {
+        secrets.insert(secret.clone());
+    }
+    for sec in &cfg.a2a_secretaries {
+        for value in sec.headers.values() {
+            if let Some(var) = value.strip_prefix("env:").filter(|v| !v.is_empty()) {
+                secrets.insert(var.to_owned());
             }
         }
     }
-    secrets
+    Ok(secrets)
 }
 
 pub(crate) fn filter_env_pairs(
@@ -244,10 +216,15 @@ pub(crate) fn filter_env_pairs(
             if upper.starts_with("SENATE_") || upper.starts_with("SENATED_") {
                 return false;
             }
-            if secret_envs.contains(key) {
+            if secret_envs
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key))
+            {
                 return false;
             }
-            if FOREIGN_HARNESS_SESSION_MARKERS.contains(&key.as_str()) {
+            if FOREIGN_HARNESS_SESSION_MARKERS.contains(&upper.as_str())
+                || upper.starts_with("CLAUDE_CODE_")
+            {
                 return false;
             }
             true
@@ -256,9 +233,11 @@ pub(crate) fn filter_env_pairs(
         .collect()
 }
 
-fn filtered_agent_env(paths: &Paths) -> Vec<(OsString, OsString)> {
-    let secrets = configured_secret_envs(paths);
-    filter_env_pairs(std::env::vars(), &secrets)
+fn filtered_agent_env(paths: &Paths) -> anyhow::Result<Vec<(OsString, OsString)>> {
+    let secrets = configured_secret_envs(paths)?;
+    let vars = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
+    Ok(filter_env_pairs(vars, &secrets))
 }
 
 pub(crate) fn senate_mcp_server_entry_with_confine(
@@ -292,39 +271,34 @@ fn senate_mcp_server_entry(exe: &Path, paths: &Paths, session_id: &str) -> Value
     senate_mcp_server_entry_with_confine(exe, paths, session_id, confine.as_deref())
 }
 
-pub(crate) fn select_session_start(
-    options_resume: bool,
-    options_require_resume: bool,
-    launch_require_resume: bool,
+fn select_session_start(
     earlier: Option<&state::Record>,
-) -> anyhow::Result<(bool, SessionStart)> {
-    let strict_resume = options_require_resume || (options_resume && launch_require_resume);
-    let resuming = options_resume || strict_resume;
-    if !resuming {
-        return Ok((false, SessionStart::New));
-    }
-    let saved_id = earlier
-        .and_then(|r| r.agent_session.clone())
-        .filter(|id| !id.trim().is_empty());
-    if strict_resume {
-        let Some(session_id) = saved_id else {
-            anyhow::bail!("strict ACP resume requires an existing recorded native session ID");
-        };
-        return Ok((true, SessionStart::RequireResume { session_id }));
-    }
-    match saved_id {
-        Some(session_id) => Ok((true, SessionStart::PreferResume { session_id })),
-        None => Ok((true, SessionStart::New)),
-    }
+    strict: bool,
+) -> anyhow::Result<SessionStart> {
+    let Some(record) = earlier else {
+        return Ok(SessionStart::New);
+    };
+    // An incomplete local record says nothing about whether the agent
+    // still has this conversation. Only an explicit load can establish that.
+    let session_id = record
+        .agent_session
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .context("ACP resume requires a recorded native session ID")?;
+    Ok(if strict {
+        SessionStart::RequireResume { session_id }
+    } else {
+        SessionStart::PreferResume { session_id }
+    })
 }
 
 /// What the person or Senate chose, as one of the request's options.
 pub fn decision_outcome(request: &PermissionRequest, decision: Decision) -> PermissionOutcome {
     use PermissionOptionKind::*;
     let order: &[PermissionOptionKind] = match decision {
-        Decision::Allow => &[AllowOnce, AllowAlways],
+        Decision::Allow => &[AllowOnce],
         Decision::AllowForSession => &[AllowAlways, AllowOnce],
-        Decision::Deny => &[RejectOnce, RejectAlways],
+        Decision::Deny => &[RejectOnce],
         Decision::Cancel => &[],
     };
     order.iter().find_map(|kind| request.option(*kind)).map_or(
@@ -381,6 +355,10 @@ fn handoff(cwd: &Path, transcript: Option<&Path>) -> Option<String> {
 /// Run an ACP agent as a Senate session until it ends or the person quits.
 pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<()> {
     paths.ensure_home()?;
+    anyhow::ensure!(
+        !(options.resume || options.require_resume) || options.session.is_some(),
+        "ACP resume requires --session"
+    );
     let session_id = match options.session.clone() {
         Some(key) => key,
         None => Runtime::Acp.session_key(&uuid::Uuid::new_v4().to_string()),
@@ -393,6 +371,10 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     let earlier = want_earlier
         .then(|| state::load(paths, &session_id))
         .flatten();
+    anyhow::ensure!(
+        !want_earlier || earlier.is_some(),
+        "missing or invalid ACP session record"
+    );
     let mut launch = if options.launch.is_empty() {
         earlier
             .as_ref()
@@ -401,12 +383,9 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     } else {
         options.launch.clone()
     };
-    let (resuming, session_start) = select_session_start(
-        options.resume,
-        options.require_resume,
-        launch.require_resume,
-        earlier.as_ref(),
-    )?;
+    launch.require_resume |=
+        options.require_resume || earlier.as_ref().is_some_and(|r| r.launch.require_resume);
+    let session_start = select_session_start(earlier.as_ref(), launch.require_resume)?;
     // A test names its agent: finding one on PATH would start a real one.
     anyhow::ensure!(
         !(launch.command.is_empty()
@@ -423,14 +402,11 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         agent_name: earlier.as_ref().and_then(|r| r.agent_name.clone()),
     };
 
-    let nonce = Runtime::Acp
-        .native_id(&session_id)
-        .unwrap_or_default()
-        .to_owned();
+    // Never unlink another incarnation's socket or let a stale answer
+    // reconnect to a new process with the same logical session key.
     let path = paths
         .home()
-        .join(format!("acp-{}.sock", &nonce[..nonce.len().min(36)]));
-    let _ = std::fs::remove_file(&path);
+        .join(format!("acp-{}.sock", uuid::Uuid::new_v4()));
     let listener = local::Listener::bind(&path).context("bind the private ACP delivery socket")?;
     let socket = SocketPath(path);
     crate::fsmode::set_mode(&socket.0, 0o600)?;
@@ -439,15 +415,15 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         .canonicalize()
         .context("ACP working directory unavailable")?;
     let mode = launch.permission_mode.unwrap_or_default();
-    let (policy, mode_description) =
-        policy::senate_policy(mode, launch.trust_senate_tools, true, false);
-    let policy_label = format!("{mode} ({mode_description})");
 
     let exe = std::env::current_exe()?;
     let command: Vec<OsString> = launch.command.iter().map(OsString::from).collect();
     let (host_tx, mut host_rx) = mpsc::unbounded_channel();
     let mut config = Config::new(canonical_cwd.clone());
     config.mcp_servers = vec![senate_mcp_server_entry(&exe, paths, &session_id)];
+    let (policy, description) =
+        policy::senate_policy(mode, launch.trust_senate_tools, &config.mcp_servers, false);
+    let policy_label = format!("{mode} ({description})");
     config.policy = policy;
     config.session = session_start;
     if let Some(setup_timeout) = options.setup_timeout {
@@ -457,12 +433,17 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         .authorization_timeout
         .unwrap_or(DEFAULT_AUTHORIZATION_TIMEOUT);
     config.clear_env = true;
-    config.env = filtered_agent_env(paths);
+    config.env = filtered_agent_env(paths)?;
     config.client_name = "senate".into();
     config.client_version = env!("CARGO_PKG_VERSION").into();
     broker::configure_host_capabilities(&mut config, mode);
     broker::enforce_readonly_invariants(&mut config, mode)?;
     broker::install_host_authorizer(&mut config, mode, canonical_cwd.clone(), host_tx);
+
+    #[cfg(unix)]
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     let mut spawned = agentamer::acp::spawn(&command, config)?;
     let handle = spawned.handle.clone();
@@ -476,7 +457,13 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         transcript: None,
     };
 
-    let (ui_send, ui_inputs) = mpsc::unbounded_channel();
+    // Keep the projection bounded even when the terminal stops draining.
+    let (ui_send, ui_inputs) = mpsc::channel(128);
+    let show = |input| {
+        ui_send
+            .try_send(input)
+            .map_err(|_| anyhow::anyhow!("ACP display unavailable"))
+    };
     let (ui_commands, mut from_ui) = mpsc::unbounded_channel();
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut frontend = tokio::spawn(async move {
@@ -488,15 +475,9 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
         tui::run_plain(ui_inputs, ui_commands, policy_label).await
     });
 
-    #[cfg(unix)]
-    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-
     let mut context: Option<String> = None;
     let mut registered = false;
     let mut incarnation: u64 = 0;
-    let mut busy = false;
     let mut active_turn: Option<u64> = None;
     let mut saw_ready = false;
     let mut user_stopped = false;
@@ -514,6 +495,13 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
             };
             #[cfg(not(unix))]
             let stop = tokio::signal::ctrl_c();
+            let scope = broker::Scope {
+                session_id: &session_id,
+                incarnation,
+                native: record.agent_session.as_deref(),
+                turn: active_turn,
+                workspace: &canonical_cwd,
+            };
             tokio::select! {
                 biased;
                 _ = stop => {
@@ -537,7 +525,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                     match &event {
                         AcpEvent::Ready(info) => {
                             saw_ready = true;
-                            let fallback_handoff = (resuming && !info.loaded)
+                            let fallback_handoff = info.fallback.is_some()
                                 .then(|| handoff(cwd, transcript_path.as_deref()))
                                 .flatten();
                             transcript = match transcript_path
@@ -556,36 +544,25 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             record.agent_session = Some(info.session_id.clone());
                             record.load_session = info.load_session;
                             record.agent_name = info.agent_name.clone();
-                            // Persist state::Record ONLY after Ready succeeded.
-                            state::save(paths, &session_id, &record)?;
                             let ready = registration.refresh(HookEvent::SessionStart).await?;
                             registered = true;
+                            state::save(paths, &session_id, &record)?;
                             incarnation = ready.session.incarnation;
                             context = match (ready.context, fallback_handoff) {
                                 (Some(a), Some(b)) => Some(format!("{b}\n\n{a}")),
                                 (a, b) => b.or(a),
                             };
-                            let _ = ui_send.send(tui::Input::Senator(ready.session.agent.to_string()));
+                            show(tui::Input::Senator(ready.session.agent.to_string()))?;
                         }
                         AcpEvent::TurnStarted { turn, .. } => {
-                            busy = true;
                             active_turn = Some(*turn);
                         }
                         AcpEvent::TurnEnded { turn, .. } => {
-                            busy = false;
                             if active_turn == Some(*turn) {
                                 active_turn = None;
                             }
                             for settled in approvals.cancel_host_for_turn(*turn) {
-                                registration.permission(settled.id, AcpPermissionChange::Closed);
-                                let _ = ui_send.send(tui::Input::Event(
-                                    AcpEvent::PermissionResolved {
-                                        id: settled.id,
-                                        request: settled.ui_request,
-                                        outcome: settled.outcome,
-                                        resolver: settled.resolver,
-                                    },
-                                ));
+                                show(registration.settled(settled).await)?;
                             }
                             if let Ok(reply) = registration.refresh(HookEvent::UserPromptSubmit).await
                                 && let Some(new) = reply.context
@@ -599,16 +576,16 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 summary: crate::host_approval::tool_label(&request.summary()),
                                 kind: request.tool_call.kind,
                                 input: request.tool_call.raw_input.clone(),
-                            });
+                            }).await;
                         }
                         AcpEvent::PermissionResolved { id, resolver, .. } => {
                             if approvals.remove_agent(*id).is_some() && *resolver != Resolver::Policy {
-                                registration.permission(*id, AcpPermissionChange::Closed);
+                                registration.permission(*id, AcpPermissionChange::Closed).await;
                             }
                         }
                         AcpEvent::Closed { error } => {
                             let err_copy = error.clone();
-                            let _ = ui_send.send(tui::Input::Event(event));
+                            show(tui::Input::Event(event))?;
                             if !saw_ready {
                                 pre_ready_error = err_copy.or_else(|| {
                                     Some("ACP session closed before becoming ready".into())
@@ -621,10 +598,9 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                         }
                         _ => {}
                     }
-                    let _ = ui_send.send(tui::Input::Event(event));
+                    show(tui::Input::Event(event))?;
                 }
-                host_event = host_rx.recv() => {
-                    let Some(host_event) = host_event else { continue };
+                Some(host_event) = host_rx.recv() => {
                     match host_event {
                         broker::HostApprovalEvent::Requested { id, request, reply } => {
                             if let Some(opened) = approvals.record_host_requested(
@@ -632,11 +608,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 request,
                                 reply,
                                 registered,
-                                &session_id,
-                                incarnation,
-                                record.agent_session.as_deref(),
-                                active_turn,
-                                &canonical_cwd,
+                                scope,
                             ) {
                                 registration.permission(
                                     opened.id,
@@ -645,13 +617,13 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                         kind: opened.ipc_kind,
                                         input: opened.ipc_input,
                                     },
-                                );
-                                let _ = ui_send.send(tui::Input::Event(
+                                ).await;
+                                show(tui::Input::Event(
                                     AcpEvent::PermissionRequested {
                                         id: opened.id,
                                         request: opened.ui_request,
                                     },
-                                ));
+                                ))?;
                             }
                         }
                         broker::HostApprovalEvent::Abandoned {
@@ -663,15 +635,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             if let Some(settled) =
                                 approvals.abandon_host(id, connection_id, operation_id, turn)
                             {
-                                registration.permission(settled.id, AcpPermissionChange::Closed);
-                                let _ = ui_send.send(tui::Input::Event(
-                                    AcpEvent::PermissionResolved {
-                                        id: settled.id,
-                                        request: settled.ui_request,
-                                        outcome: settled.outcome,
-                                        resolver: settled.resolver,
-                                    },
-                                ));
+                                show(registration.settled(settled).await)?;
                             }
                         }
                     }
@@ -693,7 +657,6 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             let outcome = handle.prompt(combined, origin).await;
                             if let Ok(turn) = outcome {
                                 context = None;
-                                busy = true;
                                 active_turn = Some(turn);
                             }
                             if let Some(reply) = reply {
@@ -710,23 +673,12 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 id,
                                 outcome,
                                 resolver,
-                                &session_id,
-                                incarnation,
-                                record.agent_session.as_deref(),
-                                active_turn,
-                                &canonical_cwd,
+                                scope,
                             ) {
                                 Some(settled) => {
-                                    registration.permission(settled.id, AcpPermissionChange::Closed);
-                                    let _ = ui_send.send(tui::Input::Event(
-                                        AcpEvent::PermissionResolved {
-                                            id: settled.id,
-                                            request: settled.ui_request,
-                                            outcome: settled.outcome,
-                                            resolver: settled.resolver,
-                                        },
-                                    ));
-                                    settled.accepted
+                                    let accepted = settled.accepted;
+                                    show(registration.settled(settled).await)?;
+                                    accepted
                                 }
                                 None => false,
                             };
@@ -735,7 +687,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             }
                         }
                         Some(other) => {
-                            handle.send(other);
+                            anyhow::ensure!(handle.send(other), "ACP command queue unavailable");
                         }
                     }
                 }
@@ -756,7 +708,7 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             }
                             if push.session_id != session_id {
                                 Receipt::WrongSession
-                            } else if busy || !registered {
+                            } else if active_turn.is_some() || !registered {
                                 Receipt::Busy
                             } else {
                                 // Acceptance is the handoff to the agent:
@@ -766,7 +718,6 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                                 match handle.prompt(combined, PromptOrigin::Host).await {
                                     Ok(turn) => {
                                         context = None;
-                                        busy = true;
                                         active_turn = Some(turn);
                                         Receipt::Accepted
                                     }
@@ -775,16 +726,15 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
                             }
                         }
                         SocketRequest::Answer { answer } => {
+                            if matches!(stream.get_ref().try_read(&mut [0]), Ok(0)) {
+                                continue;
+                            }
                             remote_answer(
                                 &handle,
                                 &mut approvals,
                                 &registration,
                                 &ui_send,
-                                &session_id,
-                                incarnation,
-                                record.agent_session.as_deref(),
-                                active_turn,
-                                &canonical_cwd,
+                                scope,
                                 answer,
                             )
                             .await
@@ -798,25 +748,36 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     .await;
 
     handle.send(AcpCommand::Shutdown);
-    let task_outcome = tokio::time::timeout(Duration::from_secs(3), spawned.task).await;
-    for id in approvals.open_ids() {
-        registration.permission(id, AcpPermissionChange::Closed);
+    let task_outcome = tokio::time::timeout(Duration::from_secs(4), &mut spawned.task).await;
+    if task_outcome.is_err() {
+        spawned.task.abort();
+        let _ = spawned.task.await;
     }
+    let _ = tokio::time::timeout(REGISTER_TIMEOUT, async {
+        for id in approvals.open_ids() {
+            registration
+                .permission(id, AcpPermissionChange::Closed)
+                .await;
+        }
+    })
+    .await;
     if registered {
         registration.end().await;
     }
     if !frontend.is_finished() {
         frontend.abort();
+        let _ = frontend.await;
     }
     // The terminal must be usable again even when the front end was aborted.
     if interactive {
         let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x1b[<u\x1b[?2004l");
     }
     result?;
+    let task_result = task_outcome.context("ACP shutdown timed out")??;
+    if !user_stopped {
+        task_result?;
+    }
     if !saw_ready && !user_stopped {
-        if let Ok(Ok(Err(task_error))) = task_outcome {
-            return Err(task_error);
-        }
         let message =
             pre_ready_error.unwrap_or_else(|| "ACP session failed before becoming ready".into());
         anyhow::bail!("{message}");
@@ -824,20 +785,15 @@ pub async fn run(paths: &Paths, cwd: &Path, options: Options) -> anyhow::Result<
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn remote_answer(
     handle: &AcpHandle,
     approvals: &mut broker::ApprovalBroker,
     registration: &Registration<'_>,
-    ui_send: &mpsc::UnboundedSender<tui::Input>,
-    session_id: &str,
-    incarnation: u64,
-    current_native_session: Option<&str>,
-    active_turn: Option<u64>,
-    canonical_cwd: &Path,
+    ui_send: &mpsc::Sender<tui::Input>,
+    scope: broker::Scope<'_>,
     answer: RemoteAnswer,
 ) -> Receipt {
-    if answer.session_id != session_id {
+    if answer.session_id != scope.session_id {
         return Receipt::WrongSession;
     }
     if broker::is_host_approval_id(answer.permission) {
@@ -848,26 +804,13 @@ async fn remote_answer(
         let resolver = Resolver::Remote {
             actor: answer.actor.clone(),
         };
-        let Some(settled) = approvals.resolve_host(
-            answer.permission,
-            outcome,
-            resolver,
-            session_id,
-            incarnation,
-            current_native_session,
-            active_turn,
-            canonical_cwd,
-        ) else {
+        let Some(settled) = approvals.resolve_host(answer.permission, outcome, resolver, scope)
+        else {
             return Receipt::NotWaiting;
         };
-        registration.permission(settled.id, AcpPermissionChange::Closed);
-        let _ = ui_send.send(tui::Input::Event(AcpEvent::PermissionResolved {
-            id: settled.id,
-            request: settled.ui_request,
-            outcome: settled.outcome,
-            resolver: settled.resolver,
-        }));
-        if !settled.accepted {
+        let accepted = settled.accepted;
+        let _ = ui_send.try_send(registration.settled(settled).await);
+        if !accepted {
             return Receipt::NotWaiting;
         }
         if answer.decision == Decision::Cancel {
@@ -877,7 +820,7 @@ async fn remote_answer(
     }
 
     let Some(request) = approvals
-        .agent_request(answer.permission, active_turn)
+        .agent_request(answer.permission, scope.turn)
         .cloned()
     else {
         return Receipt::NotWaiting;
@@ -918,6 +861,18 @@ mod tests {
             selected("a")
         );
         assert_eq!(decision_outcome(&request, Decision::Deny), selected("r"));
+        let persistent = PermissionRequest::parse(&json!({
+            "toolCall": {"toolCallId": "c", "kind": "edit"},
+            "options": [{"optionId":"always","name":"Always","kind":"allow_always"}]}))
+        .unwrap();
+        assert_eq!(
+            decision_outcome(&persistent, Decision::Allow),
+            PermissionOutcome::Cancelled
+        );
+        assert_eq!(
+            decision_outcome(&persistent, Decision::AllowForSession),
+            selected("always")
+        );
         assert_eq!(
             decision_outcome(&request, Decision::Cancel),
             PermissionOutcome::Cancelled
@@ -973,9 +928,12 @@ token_env = "A2A_BEARER_SECRET"
         .unwrap();
         assert!(crate::BridgeConfig::load_unchecked(&paths.senate_toml()).is_ok());
 
-        let secrets = configured_secret_envs(&paths);
+        let secrets = configured_secret_envs(&paths).unwrap();
         assert!(secrets.contains("WEBHOOK_HMAC_SECRET"));
         assert!(secrets.contains("A2A_BEARER_SECRET"));
+
+        std::fs::write(paths.senate_toml(), "[broken").unwrap();
+        assert!(filtered_agent_env(&paths).is_err());
 
         let filtered = filter_env_pairs(
             [
@@ -1028,40 +986,20 @@ token_env = "A2A_BEARER_SECRET"
             load_session: true,
             agent_name: None,
         };
-        let empty_record = state::Record::default();
-
-        // Fresh launch (even if profile carries launch.require_resume = true).
-        let (resuming, start) = select_session_start(false, false, true, None).unwrap();
-        assert!(!resuming);
-        assert!(matches!(start, SessionStart::New));
-
-        // Standard resume with recorded native ID -> PreferResume.
-        let (resuming, start) = select_session_start(true, false, false, Some(&record)).unwrap();
-        assert!(resuming);
-        assert!(
-            matches!(start, SessionStart::PreferResume { session_id } if session_id == "native-123")
-        );
-
-        // Standard resume without recorded native ID -> New.
-        let (resuming, start) =
-            select_session_start(true, false, false, Some(&empty_record)).unwrap();
-        assert!(resuming);
-        assert!(matches!(start, SessionStart::New));
-
-        // Strict resume (--require-resume or launch.require_resume on resume) -> RequireResume.
-        let (resuming, start) = select_session_start(false, true, false, Some(&record)).unwrap();
-        assert!(resuming);
-        assert!(
-            matches!(start, SessionStart::RequireResume { session_id } if session_id == "native-123")
-        );
-        let (resuming, start) = select_session_start(true, false, true, Some(&record)).unwrap();
-        assert!(resuming);
-        assert!(
-            matches!(start, SessionStart::RequireResume { session_id } if session_id == "native-123")
-        );
-
-        // Strict resume without recorded native ID -> fails closed!
-        assert!(select_session_start(true, true, false, None).is_err());
-        assert!(select_session_start(true, true, false, Some(&empty_record)).is_err());
+        for strict in [false, true] {
+            assert!(matches!(
+                select_session_start(None, strict).unwrap(),
+                SessionStart::New
+            ));
+            assert!(select_session_start(Some(&state::Record::default()), strict).is_err());
+        }
+        assert!(matches!(
+            select_session_start(Some(&record), false).unwrap(),
+            SessionStart::PreferResume { session_id } if session_id == "native-123"
+        ));
+        assert!(matches!(
+            select_session_start(Some(&record), true).unwrap(),
+            SessionStart::RequireResume { session_id } if session_id == "native-123"
+        ));
     }
 }

@@ -9,7 +9,7 @@
 //! - `PermissionMode::ReadOnly` never enables `write_files` or `terminal`, and its
 //!   host authorizer unconditionally denies `HostAction::Write`, `HostAction::Terminal`,
 //!   and any unknown `#[non_exhaustive]` `HostAction` variant.
-//! - Host approval IDs are allocated from [`HOST_APPROVAL_ID_BASE`] (`1_000_000_000..`),
+//! - Host approval IDs are allocated from [`HOST_APPROVAL_ID_BASE`] (`high bit set`),
 //!   disjoint from `agentamer::acp`'s agent permission IDs (`1..`).
 //! - Every pending host approval is bound to `(session_id, incarnation, connection_id,
 //!   native_session_id, turn, operation_id, workspace)` and validated at resolution time.
@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 /// Disjoint ID space for host-service approvals (`fs/write_text_file`, `terminal/create`).
-pub const HOST_APPROVAL_ID_BASE: u64 = 1_000_000_000;
+pub const HOST_APPROVAL_ID_BASE: u64 = 1 << 63;
 
 static NEXT_HOST_APPROVAL: AtomicU64 = AtomicU64::new(HOST_APPROVAL_ID_BASE);
 
@@ -64,14 +64,12 @@ pub fn enforce_readonly_invariants(
     config: &mut Config,
     mode: PermissionMode,
 ) -> anyhow::Result<()> {
-    if mode == PermissionMode::ReadOnly {
-        if config.write_files || config.terminal {
-            config.write_files = false;
-            config.terminal = false;
-            anyhow::bail!(
-                "ReadOnly ACP session invariant violated: host writes and terminals must remain disabled"
-            );
-        }
+    if mode == PermissionMode::ReadOnly && (config.write_files || config.terminal) {
+        config.write_files = false;
+        config.terminal = false;
+        anyhow::bail!(
+            "ReadOnly ACP session invariant violated: host writes and terminals must remain disabled"
+        );
     }
     Ok(())
 }
@@ -124,21 +122,28 @@ impl Drop for CancelOnDrop {
 pub fn evaluate_host_request(
     mode: PermissionMode,
     canonical_cwd: &Path,
-    request: &HostRequest,
+    workspace: &Path,
+    action: &HostAction,
 ) -> Option<HostDecision> {
-    if request.workspace != canonical_cwd {
+    if workspace != canonical_cwd {
         return Some(HostDecision::Deny);
     }
-    match &request.action {
+    let confined = |path: &Path| {
+        path.starts_with(canonical_cwd)
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+    };
+    match action {
         HostAction::Read { path, .. } => {
-            if path.starts_with(&request.workspace) {
+            if confined(path) {
                 Some(HostDecision::Allow)
             } else {
                 Some(HostDecision::Deny)
             }
         }
         HostAction::Write { path, .. } => {
-            if mode == PermissionMode::ReadOnly || !path.starts_with(&request.workspace) {
+            if mode == PermissionMode::ReadOnly || !confined(path) {
                 return Some(HostDecision::Deny);
             }
             match mode {
@@ -148,7 +153,7 @@ pub fn evaluate_host_request(
             }
         }
         HostAction::Terminal { cwd, .. } => {
-            if mode == PermissionMode::ReadOnly || !cwd.starts_with(&request.workspace) {
+            if mode == PermissionMode::ReadOnly || !confined(cwd) {
                 return Some(HostDecision::Deny);
             }
             match mode {
@@ -172,7 +177,9 @@ pub fn install_host_authorizer(
         let canonical_cwd = canonical_cwd.clone();
         let tx = tx.clone();
         async move {
-            if let Some(decision) = evaluate_host_request(mode, &canonical_cwd, &request) {
+            if let Some(decision) =
+                evaluate_host_request(mode, &canonical_cwd, &request.workspace, &request.action)
+            {
                 return decision;
             }
             let id = NEXT_HOST_APPROVAL.fetch_add(1, Ordering::Relaxed);
@@ -215,6 +222,17 @@ pub struct SettledHostApproval {
     pub outcome: PermissionOutcome,
     pub resolver: Resolver,
     pub accepted: bool,
+}
+
+/// Live state is sampled again for each answer. The oneshot belongs to
+/// exactly one Agentamer connection and validated operation.
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    pub session_id: &'a str,
+    pub incarnation: u64,
+    pub native: Option<&'a str>,
+    pub turn: Option<u64>,
+    pub workspace: &'a Path,
 }
 
 struct PendingHostApproval {
@@ -270,7 +288,7 @@ fn redacted_projection(
                 "path": rel,
                 "bytes": bytes,
             }));
-            let title = format!("Write {rel} ({bytes} bytes)");
+            let title = format!("Write {rel:?} ({bytes} bytes)");
             let ipc_summary = crate::host_approval::tool_label(&format!("Write {rel}"));
             let ui_request = PermissionRequest {
                 tool_call: ToolCall {
@@ -291,17 +309,21 @@ fn redacted_projection(
             command,
             args,
             cwd,
-            env: _,
+            env,
             output_byte_limit: _,
         } => {
-            let argv: Vec<String> = std::iter::once(command.clone())
-                .chain(args.iter().cloned())
-                .collect();
-            let joined = argv.join(" ");
-            let title = format!("Run {joined}");
-            let ipc_summary = crate::host_approval::tool_label(&title);
+            // Only the local terminal shows literal arguments. Environment
+            // values and command arguments must not travel in notifications.
+            let title = format!("Run {command:?} {args:?} in {cwd:?} ({} env)", env.len());
+            let ipc_summary = crate::host_approval::tool_label(&format!(
+                "Run {command} ({} args, {} env)",
+                args.len(),
+                env.len()
+            ));
             let ipc_input = Some(json!({
-                "command": argv,
+                "command": command,
+                "argument_count": args.len(),
+                "environment_count": env.len(),
                 "cwd": cwd,
             }));
             let ui_request = PermissionRequest {
@@ -346,23 +368,19 @@ impl ApprovalBroker {
         Some(&entry.request)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record_host_requested(
         &mut self,
         id: u64,
         request: HostRequest,
         reply: oneshot::Sender<HostDecision>,
         registered: bool,
-        session_id: &str,
-        incarnation: u64,
-        current_native_session: Option<&str>,
-        active_turn: Option<u64>,
-        canonical_cwd: &Path,
+        scope: Scope<'_>,
     ) -> Option<OpenedHostApproval> {
         if !registered
-            || request.workspace != canonical_cwd
-            || current_native_session != Some(request.session_id.as_str())
-            || active_turn != Some(request.turn)
+            || reply.is_closed()
+            || request.workspace != scope.workspace
+            || scope.native != Some(request.session_id.as_str())
+            || scope.turn != Some(request.turn)
         {
             let _ = reply.send(HostDecision::Deny);
             return None;
@@ -375,8 +393,8 @@ impl ApprovalBroker {
         self.host_waiting.insert(
             id,
             PendingHostApproval {
-                session_id: session_id.to_owned(),
-                incarnation,
+                session_id: scope.session_id.to_owned(),
+                incarnation: scope.incarnation,
                 connection_id: request.connection_id,
                 native_session_id: request.session_id,
                 turn: request.turn,
@@ -442,24 +460,19 @@ impl ApprovalBroker {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn resolve_host(
         &mut self,
         id: u64,
         outcome: PermissionOutcome,
         resolver: Resolver,
-        session_id: &str,
-        incarnation: u64,
-        current_native_session: Option<&str>,
-        active_turn: Option<u64>,
-        canonical_cwd: &Path,
+        scope: Scope<'_>,
     ) -> Option<SettledHostApproval> {
         let entry = self.host_waiting.get(&id)?;
-        let context_valid = entry.session_id == session_id
-            && entry.incarnation == incarnation
-            && Some(entry.native_session_id.as_str()) == current_native_session
-            && Some(entry.turn) == active_turn
-            && entry.workspace == canonical_cwd;
+        let context_valid = entry.session_id == scope.session_id
+            && entry.incarnation == scope.incarnation
+            && Some(entry.native_session_id.as_str()) == scope.native
+            && Some(entry.turn) == scope.turn
+            && entry.workspace == scope.workspace;
         if !context_valid {
             return None;
         }
@@ -520,6 +533,69 @@ mod tests {
     use super::*;
     use agentamer::acp::{AcpEvent, PromptOrigin, SessionStart, fake, start};
     use std::time::Duration;
+
+    #[test]
+    fn each_mode_authorizes_only_its_confined_operations() {
+        use HostDecision::*;
+        use PermissionMode::*;
+        let root = Path::new("/work");
+        for (mode, write, terminal) in [
+            (ReadOnly, Some(Deny), Some(Deny)),
+            (Ask, None, None),
+            (AutoEdits, Some(Allow), None),
+            (AllowAll, Some(Allow), Some(Allow)),
+        ] {
+            let mut config = Config::new(root.into());
+            configure_host_capabilities(&mut config, mode);
+            assert!(config.read_files);
+            assert_eq!(config.write_files, cfg!(unix) && mode != ReadOnly);
+            assert_eq!(config.terminal, mode != ReadOnly);
+            for path in [
+                "/work/file",
+                "/work/../secret",
+                "/workspace/file",
+                "relative",
+            ] {
+                let valid = path == "/work/file";
+                for (action, expected) in [
+                    (
+                        HostAction::Read {
+                            path: path.into(),
+                            line: 1,
+                            limit: None,
+                        },
+                        Some(Allow),
+                    ),
+                    (
+                        HostAction::Write {
+                            path: path.into(),
+                            content: "private".into(),
+                        },
+                        write,
+                    ),
+                    (
+                        HostAction::Terminal {
+                            command: "echo".into(),
+                            args: vec![],
+                            cwd: path.into(),
+                            env: vec![],
+                            output_byte_limit: 1,
+                        },
+                        terminal,
+                    ),
+                ] {
+                    assert_eq!(
+                        evaluate_host_request(mode, root, root, &action),
+                        if valid { expected } else { Some(Deny) }
+                    );
+                    assert_eq!(
+                        evaluate_host_request(mode, root, Path::new("/elsewhere"), &action),
+                        Some(Deny)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn readonly_invariants_reject_writes_and_terminals() {
@@ -611,7 +687,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut cfg = Config::new(cwd.clone());
         cfg.session = SessionStart::New;
-        cfg.authorization_timeout = Duration::from_millis(120);
+        cfg.authorization_timeout = Duration::from_secs(30);
         configure_host_capabilities(&mut cfg, PermissionMode::Ask);
         install_host_authorizer(&mut cfg, PermissionMode::Ask, cwd.clone(), tx);
 
@@ -625,6 +701,13 @@ mod tests {
         };
 
         let mut broker = ApprovalBroker::default();
+        let current = |turn| Scope {
+            session_id: "acp:s1",
+            incarnation: 1,
+            native: Some(&info.session_id),
+            turn: Some(turn),
+            workspace: &cwd,
+        };
 
         // 1. First write request expires -> CancelOnDrop emits Abandoned and late resolution fails.
         let turn1 = app
@@ -637,17 +720,7 @@ mod tests {
         };
         assert!(is_host_approval_id(id));
         let opened = broker
-            .record_host_requested(
-                id,
-                request,
-                reply,
-                true,
-                "acp:s1",
-                1,
-                Some(&info.session_id),
-                Some(turn1),
-                &cwd,
-            )
+            .record_host_requested(id, request, reply, true, current(turn1))
             .unwrap();
         // IPC input must NEVER contain the file contents ("written by fake-acp").
         let serialized_ipc = serde_json::to_string(&opened.ipc_input).unwrap();
@@ -668,7 +741,10 @@ mod tests {
                 .all(|o| o.kind != PermissionOptionKind::AllowAlways)
         );
 
-        // Wait for authorization_timeout to drop the future and trigger CancelOnDrop.
+        // Advance only after the broker has actually received the request.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
         let Some(HostApprovalEvent::Abandoned {
             id: abandoned_id,
             connection_id,
@@ -689,11 +765,7 @@ mod tests {
                     option_id: "allow".into(),
                 },
                 Resolver::Local,
-                "acp:s1",
-                1,
-                Some(&info.session_id),
-                Some(turn1),
-                &cwd,
+                current(turn1),
             )
             .unwrap();
         assert!(!late.accepted);
@@ -726,17 +798,7 @@ mod tests {
             panic!("expected second host write request");
         };
         broker
-            .record_host_requested(
-                id2,
-                req2,
-                reply2,
-                true,
-                "acp:s1",
-                1,
-                Some(&info.session_id),
-                Some(turn2),
-                &cwd,
-            )
+            .record_host_requested(id2, req2, reply2, true, current(turn2))
             .unwrap();
 
         // Wrong session_id -> None.
@@ -748,11 +810,10 @@ mod tests {
                         option_id: "allow".into()
                     },
                     Resolver::Local,
-                    "acp:other",
-                    1,
-                    Some(&info.session_id),
-                    Some(turn2),
-                    &cwd,
+                    Scope {
+                        session_id: "acp:other",
+                        ..current(turn2)
+                    },
                 )
                 .is_none()
         );
@@ -765,14 +826,30 @@ mod tests {
                         option_id: "allow".into()
                     },
                     Resolver::Local,
-                    "acp:s1",
-                    1,
-                    Some(&info.session_id),
-                    Some(turn1),
-                    &cwd,
+                    current(turn1),
                 )
                 .is_none()
         );
+        for scope in [
+            Scope {
+                incarnation: 2,
+                ..current(turn2)
+            },
+            Scope {
+                native: Some("replacement"),
+                ..current(turn2)
+            },
+            Scope {
+                workspace: Path::new("/different"),
+                ..current(turn2)
+            },
+        ] {
+            assert!(
+                broker
+                    .resolve_host(id2, PermissionOutcome::Cancelled, Resolver::Local, scope)
+                    .is_none()
+            );
+        }
         // Valid resolution succeeds once.
         let settled = broker
             .resolve_host(
@@ -783,11 +860,7 @@ mod tests {
                 Resolver::Remote {
                     actor: Some("alice".into()),
                 },
-                "acp:s1",
-                1,
-                Some(&info.session_id),
-                Some(turn2),
-                &cwd,
+                current(turn2),
             )
             .unwrap();
         assert!(settled.accepted);
@@ -800,11 +873,7 @@ mod tests {
                         option_id: "reject".into()
                     },
                     Resolver::Local,
-                    "acp:s1",
-                    1,
-                    Some(&info.session_id),
-                    Some(turn2),
-                    &cwd,
+                    current(turn2),
                 )
                 .is_none()
         );

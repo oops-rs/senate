@@ -88,22 +88,12 @@ impl BridgeContext {
         session_id: &str,
         confine_to: Option<&str>,
     ) -> serde_json::Value {
-        let mut env = vec![serde_json::json!({
-            "name": crate::paths::HOME_ENV,
-            "value": crate::paths::without_verbatim(&self.home),
-        })];
-        if let Some(confine) = confine_to.filter(|v| !v.is_empty()) {
-            env.push(serde_json::json!({
-                "name": crate::testenv::CONFINE_ENV,
-                "value": confine,
-            }));
-        }
-        serde_json::json!({
-            "name": "senate",
-            "command": crate::paths::without_verbatim(&self.host_binary),
-            "args": ["mcp", "--acp-session", session_id],
-            "env": env,
-        })
+        crate::acp::senate_mcp_server_entry_with_confine(
+            &self.host_binary,
+            &crate::paths::Paths::new(&self.home),
+            session_id,
+            confine_to,
+        )
     }
 
     pub(crate) fn register(

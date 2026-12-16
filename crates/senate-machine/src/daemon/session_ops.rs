@@ -800,6 +800,13 @@ impl Shared {
             self.hosts.name_agy(host_id, &report.session_id);
         }
         if let Some(mut publication) = self.hosts.hook_gate(&report.session_id) {
+            if report.runtime == Runtime::Acp
+                && report.event == HookEvent::SessionStart
+                && let Some(peer) = report.claude_pid
+                && report.socket.is_some()
+            {
+                self.hosts.acp_ready(&report.session_id, peer);
+            }
             publication
                 .wait_for(|published| *published)
                 .await

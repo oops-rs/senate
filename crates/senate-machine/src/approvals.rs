@@ -367,6 +367,7 @@ impl Relay {
         &self,
         session_id: &str,
         permission: u64,
+        incarnation: u64,
         socket: std::path::PathBuf,
         request: AcpRequest<'_>,
     ) {
@@ -388,7 +389,7 @@ impl Relay {
             kind if kind.is_edit() => (ApprovalKind::FileChange, None),
             _ => (ApprovalKind::Tool, None),
         };
-        let id = format!("{session_id}:acp-{permission}");
+        let id = format!("{session_id}:acp-{incarnation}-{permission}");
         let approval = Approval {
             id: id.clone(),
             session_id: session_id.to_owned(),
@@ -419,7 +420,7 @@ impl Relay {
             )
             .is_none();
         if fresh {
-            tracing::info!(id, summary, "an ACP approval is waiting");
+            tracing::info!(id, "an ACP approval is waiting");
             if let Some(observer) = &self.hosted {
                 let _ = observer.send(CodexApprovalSignal::Opened(prompt));
             }
@@ -429,8 +430,8 @@ impl Relay {
 
     /// The `senate acp` session settled the request itself (its terminal,
     /// its policy, or a cancelled turn).
-    pub(crate) fn acp_closed(&self, session_id: &str, permission: u64) {
-        let id = format!("{session_id}:acp-{permission}");
+    pub(crate) fn acp_closed(&self, session_id: &str, permission: u64, incarnation: u64) {
+        let id = format!("{session_id}:acp-{incarnation}-{permission}");
         if lock(&self.pending).remove(&id).is_some() {
             self.resolved_for_host(
                 session_id,

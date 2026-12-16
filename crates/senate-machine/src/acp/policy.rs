@@ -114,12 +114,12 @@ pub fn matched_senate_mcp_tool(
 pub fn senate_policy(
     mode: PermissionMode,
     trust_senate_tools: bool,
-    senate_mcp_injected: bool,
+    servers: &[serde_json::Value],
     managed_only: bool,
 ) -> (Policy, String) {
     let base = Policy::new(mode);
     let description = base.describe().to_string();
-    if !trust_senate_tools || !senate_mcp_injected {
+    if !trust_senate_tools || !servers.iter().any(|s| s["name"] == "senate") {
         return (base, description);
     }
     let fallback = Policy::new(mode);
@@ -147,6 +147,10 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
+
+    fn injected() -> Vec<Value> {
+        vec![json!({"name": "senate"})]
+    }
 
     fn request_with(
         kind: &str,
@@ -219,8 +223,8 @@ mod tests {
     fn description_is_preserved_before_attaching_decider() {
         for mode in PermissionMode::ALL {
             let expected = Policy::new(mode).describe().to_string();
-            let (_, plain_desc) = senate_policy(mode, false, true, false);
-            let (trusted_policy, trusted_desc) = senate_policy(mode, true, true, false);
+            let (_, plain_desc) = senate_policy(mode, false, &injected(), false);
+            let (trusted_policy, trusted_desc) = senate_policy(mode, true, &injected(), false);
             assert_eq!(plain_desc, expected);
             assert_eq!(trusted_desc, expected);
             assert_ne!(trusted_desc, "host decision");
@@ -233,25 +237,25 @@ mod tests {
         let req = request_with("other", "mcp__senate__whoami", None, standard_options());
 
         // Not opted in.
-        let (p1, _) = senate_policy(PermissionMode::Ask, false, true, false);
+        let (p1, _) = senate_policy(PermissionMode::Ask, false, &injected(), false);
         assert_eq!(p1.decide(&req), Verdict::Ask);
 
         // Opted in, but Senate MCP was NOT injected into the session.
-        let (p2, _) = senate_policy(PermissionMode::Ask, true, false, false);
+        let (p2, _) = senate_policy(PermissionMode::Ask, true, &[], false);
         assert_eq!(p2.decide(&req), Verdict::Ask);
 
-        let (p3, _) = senate_policy(PermissionMode::ReadOnly, true, false, true);
+        let (p3, _) = senate_policy(PermissionMode::ReadOnly, true, &[], true);
         assert_eq!(p3.decide(&req), selected("no"));
 
         // Both opted in and Senate MCP injected.
-        let (p4, _) = senate_policy(PermissionMode::Ask, true, true, false);
+        let (p4, _) = senate_policy(PermissionMode::Ask, true, &injected(), false);
         assert_eq!(p4.decide(&req), selected("once"));
     }
 
     #[test]
     fn accepts_exact_prefixes_and_rejects_spoofs_dangerous_kinds_and_persistent_grants() {
-        let (interactive, _) = senate_policy(PermissionMode::Ask, true, true, false);
-        let (managed, _) = senate_policy(PermissionMode::ReadOnly, true, true, true);
+        let (interactive, _) = senate_policy(PermissionMode::Ask, true, &injected(), false);
+        let (managed, _) = senate_policy(PermissionMode::ReadOnly, true, &injected(), true);
 
         for valid_title in [
             "mcp__senate__whoami",

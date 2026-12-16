@@ -1515,7 +1515,7 @@ fn terminal_size() -> (usize, usize) {
 /// agent ends. Prompts and answers go out on `commands`.
 #[cfg(unix)]
 pub async fn run(
-    mut inputs: mpsc::UnboundedReceiver<Input>,
+    mut inputs: mpsc::Receiver<Input>,
     commands: mpsc::UnboundedSender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {
@@ -1594,7 +1594,7 @@ pub async fn run(
 /// Without a terminal: replies as plain text on stdout, each stdin line a
 /// prompt, and a permission request answered with its option's number.
 pub async fn run_plain(
-    mut inputs: mpsc::UnboundedReceiver<Input>,
+    mut inputs: mpsc::Receiver<Input>,
     commands: mpsc::UnboundedSender<AcpCommand>,
     policy: String,
 ) -> anyhow::Result<()> {

@@ -57,11 +57,11 @@ impl Drop for Driver {
 }
 
 impl Driver {
-    fn policy_for(agent: &Acp, senate_mcp_injected: bool) -> Policy {
+    fn policy_for(agent: &Acp, servers: &[serde_json::Value]) -> Policy {
         crate::acp::policy::senate_policy(
             PermissionMode::ReadOnly,
             agent.trust_senate_tools,
-            senate_mcp_injected,
+            servers,
             true,
         )
         .0
@@ -96,7 +96,7 @@ impl Driver {
             .canonicalize()
             .context("ACP working directory unavailable")?;
         let mut config = agentamer::acp::Config::new(canonical_cwd);
-        config.policy = Self::policy_for(agent, bridge.is_some());
+        config.policy = Self::policy_for(agent, &mcp_servers);
         config.read_files = false;
         config.write_files = false;
         config.terminal = false;
@@ -357,7 +357,7 @@ mod tests {
         let exec = permission_request("execute", "senate: rm -rf /");
 
         let default_agent = sample_acp("goose", vec![], None);
-        let default_policy = Driver::policy_for(&default_agent, true);
+        let default_policy = Driver::policy_for(&default_agent, &[json!({"name":"senate"})]);
         assert_eq!(default_policy.mode, PermissionMode::ReadOnly);
         assert_eq!(default_policy.decide(&read), selected("once"));
         assert_eq!(default_policy.decide(&senate_tool), selected("no"));
@@ -369,10 +369,10 @@ mod tests {
         opt_in_agent.trust_senate_tools = true;
 
         // Without Senate MCP injected, opt-in still does not trust peer-claimed Senate tools.
-        let uninjected_policy = Driver::policy_for(&opt_in_agent, false);
+        let uninjected_policy = Driver::policy_for(&opt_in_agent, &[]);
         assert_eq!(uninjected_policy.decide(&senate_tool), selected("no"));
 
-        let opt_in_policy = Driver::policy_for(&opt_in_agent, true);
+        let opt_in_policy = Driver::policy_for(&opt_in_agent, &[json!({"name":"senate"})]);
         assert_eq!(opt_in_policy.mode, PermissionMode::ReadOnly);
         assert_eq!(opt_in_policy.decide(&read), selected("once"));
         assert_eq!(opt_in_policy.decide(&senate_tool), selected("once"));
