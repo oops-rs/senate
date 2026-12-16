@@ -40,23 +40,48 @@ wait, kill and release use existing session-local terminal IDs.
 An approval binds the Senate session and incarnation to the connection,
 native session, turn, workspace and validated operation. Local and remote
 answers compete for one reply. Expiry, cancellation or disconnect invalidates
-a pending reply. Cancellation cannot undo completed work. For host actions
-the daemon receives a description with the path and byte count or the
-executable, cwd and argument and environment counts. File bodies, argument
-values and environment values stay out of this message. Inspect the arguments
-locally before approving a command.
+a pending reply. Cancellation cannot undo completed work. Check the local
+prompt for the exact write path and size, or the executable, literal arguments,
+working directory and environment key names. Environment values and file
+bodies are omitted. Protect the terminal and its scrollback. The remote
+summary gives only the tool category and available decisions. It cannot
+distinguish different commands in the same category. Inspect the local
+request before granting access. Decline if you cannot verify the action.
+
+The adapter checks the registered daemon PID on each private socket connection.
+The daemon binds open and close notices to the live adapter PID, incarnation
+and socket. A replacement invalidates pending requests. A remote answer
+must match an offered option. The adapter acknowledges the effective choice
+before sending the separate close notice. Agent-supplied titles, raw inputs
+and command details stay out of routine approval IPC and the committee audit.
 
 The optional `--trust-senate-tools` exception requires the Senate MCP
 descriptor injected for this session and a recognized server prefix plus an
 exact catalog entry. A bare server name or a claim in tool input is insufficient.
-Edit, execute, delete, move and mode changes get no exception. Other requests
-follow the selected mode. A peer controls its tool labels, so enable this only
-for a trusted agent. The daemon still verifies the caller and its authority.
+Only read, search, think and fetch qualify. Other kinds, including `Other`
+and unknown values, follow the selected mode. A peer controls its tool
+labels, so enable this only for a trusted agent. The daemon still verifies
+the caller and its authority.
 
 Managed ACP starts a fresh, read-only conversation on each launch. It disables
 all host file and terminal services, including formerly available reads, and
 cancels unresolved permission requests. Its process binding and restrictions on
-administrative and person-only operations also apply to MCP.
+administrative and person-only operations also apply to MCP. Only a normal
+`EndTurn` with a substantive reply completes managed work. A cancellation,
+refusal, token limit or empty response leaves it incomplete.
+
+Senate strips configured secret variables using the active `senate.toml` or
+legacy `bridge.toml`. An unreadable or invalid configuration blocks launch.
+On Unix a standalone adapter owns cleanup of the agent's process group.
+Agentamer owns the child and its pipes. Hosted agents remain in their
+terminal host's group. A descendant that creates its own group can escape
+this cleanup. The standalone group guarantee applies only to Unix.
+
+Plain input accepts lines up to 256 KiB. Terminal history retains at most
+64 prompts. A digit answers only the plain prompt visible when the line was
+read. If output stops draining, shutdown can abandon the final frame. If the
+frontend queue overflows, the session closes and an already accepted
+decision stands.
 
 ## Restore and history
 
@@ -68,11 +93,22 @@ equivalent launch field is `require_resume`, which defaults to false for
 older records. To request strict restore directly, give `senate session acp`
 both `--session <recorded-key>` and `--require-resume`.
 
+The executable or preset and permission mode inherit independently from the
+profile. A mode override preserves strict restore. A strict launch preserves
+the configured command, permission mode and trust setting. Senate saves the
+resolved command and normalizes older records containing a matching preset.
+Fallback reads at most the last 256 KiB of history and the first 16 KiB of
+each `.senate/PROGRESS.md` and `.senate/OPEN.md` under the canonical workspace.
+It skips linked or nonregular notes.
+
 Missing or invalid records, rejected loads, partial replay, timeouts,
 identity mismatches and ambiguous failures stop restoration. Senate waits
 for native readiness before registering or replacing the record. The hosted
 launcher waits up to ten seconds after PTY readiness for the adapter to reach
-registration. New and restored sessions receive current MCP configuration.
+registration. The adapter allows 15 seconds for its start request, covering
+the seven-second publication phase including up to five seconds for alias
+assignment. Publication checks that the child is alive and still waiting.
+New and restored sessions receive current MCP configuration.
 
 Senate keeps its JSON record and append-only JSONL under `$SENATE_HOME/acp`.
 Replay is display-only. Timeline continues to fold tool results by ID and
@@ -83,6 +119,22 @@ live snapshot via local `acp_usage` IPC. Older replies omit the flag and
 leave reporting off. Neither usage events nor raw capabilities enter JSONL.
 A delivery receipt confirms local acceptance of a prompt. Completion of a
 Senate task requires separate application evidence.
+
+## Delivery and rollback limits
+
+A lost `Accepted` receipt after a successful write is ambiguous. The normal
+hook queue may deliver that prompt a second time, without a redelivery
+marker. Check the committee log and application state before repeating a
+side effect. Preventing this across restarts needs a stable delivery identity
+and durable reconciliation shared by the push and hook paths.
+
+Upgrade the CLI, daemon and any remote node together before relying on
+`--require-resume`. Spawn has no strict-restore capability negotiation. An
+older daemon can ignore the optional field, and a rollback client can drop
+it when rewriting a record and silently start a new conversation. Avoid
+restoring a strict session on an older build. A new adapter also refuses
+private pushes and remote decisions without a registered daemon PID. Matching
+package version strings alone cannot establish these capabilities.
 
 ## Rust consumers
 
@@ -97,7 +149,7 @@ machine before bridge and then their dependents.
 
 | Old surface | Replacement and Senate responsibility | Regression coverage |
 | --- | --- | --- |
-| `senate_acp::spawn`, `start`, `AcpHandle`, `Spawned` | `agentamer::acp` equivalents. Managed uses `start` on Senate-owned pipes. Local and hosted use `spawn`. | Managed driver and hosted lifecycle |
+| `senate_acp::spawn`, `start`, `AcpHandle`, `Spawned` | `agentamer::acp` equivalents. Managed and standalone Unix use `start` on Senate-owned pipes. Hosted and other local launches use `spawn`. | Managed driver and hosted lifecycle |
 | `Config::resume`, session metadata | `Config::new` and `SessionStart`. Senate retains the launch record, fallback and registration. | Load failure matrix, strict restore and replay |
 | `PermissionMode`, `Policy`, `Verdict`, permission and tool types | Agentamer types with Senate policy, approval routing and MCP binding. Serialized modes and kinds stay compatible. | Catalog, spoof, broker and old-record tests |
 | `AcpCommand`, `AcpEvent`, `PromptOrigin::Senate` | Agentamer commands and events with `PromptOrigin::Host`. Senate keeps the visible `senate` label, delivery receipts, UI and timeline. | Queue, transcript and terminal tests |

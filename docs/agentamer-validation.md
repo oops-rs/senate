@@ -5,6 +5,13 @@ sizes are in bytes. Runtime tests used debug builds, temporary homes and
 synthetic data. The [ACP](acp-migration.md) and [context](context.md)
 guides describe permissions, privacy and differences in usage accounting.
 
+The review pass on 2026-12-16 covers production commit `795b332e`. It
+repeated the release size measurement, formatting, version check, Clippy,
+rustdoc and the seven targeted test commands identified below. Dependency
+counts, physical line counts, installed-agent runs, external packaging
+probes and runtime measurements describe the earlier integration through
+`4821eef8`. The lockfile and manifests did not change during review.
+
 ## Build and dependency cost
 
 | Build | Workspace crates | Normal packages | Raw tree lines | senate | senated |
@@ -12,8 +19,9 @@ guides describe permissions, privacy and differences in usage accounting.
 | Baseline `c9c403fd` | 21 | 314 | 413 | 30,894,240 | 48,766,304 |
 | Foundation `d2f412f0` | 21 | 314 | 413 | 30,894,336 | 48,784,592 |
 | ACP only `b0400074` | 20 | 313 | 412 | 31,070,224 | 48,887,968 |
-| Integrated | 20 | 314 | 414 | 31,272,112 | 49,498,320 |
-| Change from baseline | −1 | 0 | +1 | +377,872 | +732,016 |
+| Integrated before review | 20 | 314 | 414 | 31,272,112 | 49,498,320 |
+| After review `795b332e` | 20 | 314 | 414 | 31,351,664 | 49,584,944 |
+| After review vs baseline | −1 | 0 | +1 | +457,424 | +818,640 |
 
 Baseline and foundation sizes came from the prior measurements. The
 foundation lock change only replaces Agentamer. Local ACP-only and combined
@@ -82,14 +90,26 @@ launch defaults and deserialized the old `session_history` request. Package
 publication and installation from a registry were outside this check.
 Of 438 resolved packages, 343 declared Rust requirements at or below 1.95
 and 95 declared none. No Rust 1.95 toolchain was installed, so compiler
-compatibility at the unchanged MSRV remains unverified.
+compatibility at the unchanged MSRV remains unverified. The review host has
+Rust 1.99.1 and 1.100.1 plus stable. Release verification still needs a
+locked build on 1.95 and installation of normalized packages from an
+isolated registry. The earlier file inventory and path consumer do not
+exercise that installation.
 
 Run each row with `cargo test --locked` followed by the arguments shown.
-Counts overlap. All listed final runs had zero failures.
+Counts overlap. The review repeated the first six rows and the full
+`senate --test suite` row. A fixture that relaunches its own test binary
+counts as one logical test. The CLI suite used a neutral process parent.
+Even with an empty environment the person-only fixtures detect an ancestor
+named Codex. The setup fixture reproduced this refusal with the original
+parent and passed under the neutral parent with the same guard enabled.
+During concurrent compilation, one run of the full suite failed its
+one-second attach picker bound at 1.069 s. The final suite ran separately
+from builds with the original bound and four test threads.
 
 | Arguments | Passed | Ignored |
 | --- | ---: | ---: |
-| `-p senate-machine --lib -- --test-threads=4` | 1,161 | 5 |
+| `-p senate-machine --lib -- --test-threads=4` | 1,183 | 5 |
 | `-p senate-bridge --lib` | 182 | 0 |
 | `-p senate-ipc` | 18 | 0 |
 | `-p senate-e2e --test acp_lifecycle` | 3 | 0 |
@@ -108,7 +128,7 @@ saw a Codex ancestor and passed under a neutral parent with the assertion
 unchanged. The CLI join failure reproduced on the baseline. Preserving the
 fixture connection config alongside the companion override fixed it.
 
-### Installed agents
+### Installed agents before review
 
 With `SENATE_REQUIRE_REAL_HARNESSES=1`, offline Cargo, disposable homes,
 loopback providers and macOS sandbox profiles, these checks passed.
@@ -183,7 +203,13 @@ Append the test name to `cargo test --locked -p senate-machine --lib` (M),
 | 8. Inspect sleeping seat | M `hibernated_inspection_preserves_registration_and_forget_fences_pending_read` | No wake or stale read after forget |
 | 9. Disable observation | M `disabled_observation_and_unidentified_usage_leave_no_projection` | No poll, index creation or ACP write |
 
-## Runtime
+## Runtime before review
+
+These samples cover a single development machine and synthetic clients.
+The empty-daemon sample measures idle resource use only. It establishes
+neither active-session overhead nor a latency distribution under load.
+Paired on/off scheduler measurements with retained sessions, active CPU,
+RSS, descriptors, wakeups and shutdown under mixed load remain unmeasured.
 
 Build debug binaries and run the [local benchmark](../scripts/perf/acp.py)
 with a separately built baseline. Both builds use the same fake peer.
@@ -234,16 +260,23 @@ as service guarantees.
 
 | Synthetic workload | Elapsed |
 | --- | ---: |
-| Mean tick over ten, 1/1 active | 0.353416 ms |
+| Mean direct refresh pass over ten, 1/1 active | 0.353416 ms |
 | 10/10 active | 3.458924 ms |
 | 1/25 active | 2.965491 ms |
 | 1/50 active | 5.024625 ms |
-| 50 unchanged file stamps at 1 / 5 / 10 s per simulated minute | 2.795917 / 0.572583 / 0.289917 ms |
+| 50 metadata peeks every 1 / 5 / 10 s per simulated minute | 2.795917 / 0.572583 / 0.289917 ms |
 | 100 concurrent in-memory ACP clients ready / turns | 10.093166 / 10.922458 ms |
-| 100 sequential snapshot writes / 100 client joins | 72.312291 / 2.3295 ms |
+| 100 sequential direct snapshot writes / 100 client joins | 72.312291 / 2.3295 ms |
 | Simulated sleeping history, 200 compactions, 128 retained | 20.535583 ms |
 | Mean agy WAL read and persisted query after each of 20 appends | 1.81097 ms |
 | CLI current / repeat / history / JSON with fixture IPC | 989.468417 / 14.498625 / 12.711708 / 10.178208 ms |
+
+Each active/retained row calls refresh for every fixture session on each
+pass. The production worker can skip unchanged sessions. The cadence rows
+time repeated metadata checks without running the scheduler or waiting
+between checks. The 100 clients use in-memory transports. The serial SQLite
+writes bypass adapter IPC and admission, and the join timer is separate.
+These samples cannot predict throughput for 100 hosted seats.
 
 The first CLI call spent 966.679417 ms reaching the first IPC connection,
 before the fixture ran the observation. The repeated call used the same
@@ -266,15 +299,19 @@ individual samples. Rows 11–12 share the same 2,000 Codex usage records.
 | 1. Baseline | 314 packages, 12.039 ms ACP init |
 | 2. Foundation only | 314 packages, +96 / +18,288 bytes vs baseline |
 | 3. ACP migration only | 313 packages, +175,888 / +103,376 bytes vs foundation |
-| 4. Context compiled, disabled | 2.333 µs first disabled call, 31 ns per repeat |
+| 4. Disabled early return in the observation function | 2.333 µs first disabled call, 31 ns per repeat |
 | 5. Active metadata, no persistence | 509.432042 ms in seven batches |
 | 6. With persistence | 519.85725 ms in seven slices, +10.425208 ms including slice overhead |
 | 7. With keyed fingerprints | 2,453.86525 ms, unchanged 85.318 µs, append 516.75 µs |
-| 8. Combined ACP and observation | 1.921 ms hello vs 1.498 ms off, 72.312291 ms for 100 persisted snapshots |
+| 8. Separate ACP hello and serial snapshot samples | 1.921 ms hello vs 1.498 ms off, 72.312291 ms for 100 persisted snapshots |
 | 9. Full scan control | 509.432042 ms rereading all 1,600 results, same control as row 5 |
 | 10. Incremental default | 96.462 µs unchanged, 364.042 µs after one appended request |
 | 11. Existing statistics scanner | 50.750666 ms including legacy statistics and notices |
 | 12. Agentamer metadata shadow | 15.602917 ms, 2,000 requests and the same 20,000 input tokens |
+
+Rows 5 and 9 reuse one measurement. The difference in row 6 includes
+different call boundaries. Row 8 combines two independent timers. None
+measures the cost of a full scheduler cycle or a concurrent IPC burst.
 
 The keyed full scan cost about 4.72 times as much as ordinary persistence.
 Keep fingerprints opt-in, retain five-second metadata checks and resume
