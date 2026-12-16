@@ -110,6 +110,36 @@ Older daemons can interpret the extended rows as ordinary startup pauses.
 Wake or explicitly stop those seats before downgrading. App-core and the macOS/iOS Swift views supply the `Hibernated` sidebar status
 mark, badge and localized label.
 
+### Secretary availability, failover, and post-wake re-verification
+
+Appointed desk workers and personal secretaries share one deterministic
+availability model (`senate_core::secretary_dispatch`,
+[Built-in session decoupling](builtin-session-decoupling.md)):
+
+- **Appointment order preserved while wakeable:** `SecretaryAvailability::Hibernated { wakeable: true }`
+  and `Waking` satisfy `is_logically_available()` and `maintains_logical_presence()`.
+  Under `DispatchUrgency::Ordered`, candidate selection returns
+  `DispatchDecision::WakeAndAssign` for a higher-priority wakeable hibernated
+  secretary and triggers a single-flight wake rather than skipping its turn or
+  revoking its appointment.
+- **Immediate presence detachment and failover on non-recoverable states:**
+  `Failed`, `ExplicitlyStopped`, `Offline`, and `Hibernated { wakeable: false }`
+  (for example when `[hibernation] wake_on_message = false`) return
+  `maintains_logical_presence() == false`. The daemon detaches the logical SSE
+  seat stream immediately instead of holding a stale lease, so server away-cover
+  and local `desk_pusher()` fail over at once to the next appointed secretary.
+  Undelivered Speaker-desk (`SPEAKER_META`) queue items are reconciled onto the
+  new active worker (`"desk-moved"` / `"desk-revoked"`) without duplicating
+  items already `Inflight` or `Delivered`.
+- **Post-wake authorization re-verification:** Waking from hibernation never
+  restores authority that expired or was revoked while the seat slept. Before
+  triggering a wake for a desk-only item — and again inside `deliver_to` /
+  `recheck_batches` right before push or hook handover to the woken session —
+  the daemon cancels revoked `SPEAKER_META` items (`"desk-revoked"`) and
+  re-verifies `BatchPlan` dispatches, `ActionDispatch` TTLs, collaborator
+  `SeatGrant`s, and `ExecutionAuthMode::SecretaryProxy` grants against the
+  server.
+
 ## Validation
 
 Run [the resource ablation](hibernation-benchmark.md) with

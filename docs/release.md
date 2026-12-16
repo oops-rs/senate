@@ -21,8 +21,18 @@ clean run of the gate:
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked -p senated --no-default-features --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast -- --test-threads=4
 ```
+
+`senated` gates the optional in-process built-in model Speaker/Secretary
+(`senate-speaker`, `senate-work`, `ractor`, and transitive `basis`/`mentra`
+LLM SDKs) behind the `builtin-speaker` Cargo feature, which is enabled by
+default in official releases ([Built-in session decoupling](builtin-session-decoupling.md)).
+Building `senated` with `--no-default-features` produces a model-SDK-free
+daemon and library while keeping core governance, deterministic triage,
+secretary dispatch, lifecycle maintenance, and `ChatCoordinator` intact; run the
+`--no-default-features` Clippy check above so feature-gated builds never drift.
 
 Install agy 1.x (at least 1.5.30) and the other supported harnesses on the
 release runner and require the native PTY tests to run. The agy tests use

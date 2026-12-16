@@ -28,10 +28,10 @@ Senate (/acme/north-desk)
 
 ### Key Roles
 
-- **Principal:** The human or service behind a token. Principals launch agents; only people confirm formal decisions.
-- **Agent:** A senator operated by a principal (Claude Code, Codex, Antigravity CLI, ACP, A2A, or the daemon's built-in session).
-- **Speaker:** The presiding officer of a Senate (`speaker`). Directs desks, crossings, and escalations.
-- **Secretary:** An agent or built-in model session assigned to work the Speaker's desk while the human is away.
+- **Principal:** The human (`PrincipalKind::Person`), team, or service behind a token. Principals launch agents; only human people confirm formal decisions, invoke `own_agent` request rules, or grant execution/task authority.
+- **Agent:** A senator operated by a principal (Claude Code, Codex, Antigravity CLI, ACP, A2A, or the daemon's optional built-in model session).
+- **Speaker:** The presiding officer of a Senate (`speaker`). Directs desks, crossings, and escalations. May be a human person, a designated agent, a parent principal, or (on an unattended root) the built-in session.
+- **Secretary:** A delegated agent (external native session, ACP/A2A agent, or optional built-in model session) appointed to work the Speaker's desk (`Office::desk`), cover an away senator from checkpoints, participate in a person's `secretary_work` team, or execute scoped Senate intelligent tasks. See [Built-in vs External Secretaries](#built-in-vs-external-secretaries).
 - **Chair:** The presiding senator of an individual committee (`chair`). Covers for absent committee members.
 - **Guest:** An external user without voting or state-mutation rights (`guest::<platform>/<id>`).
 
@@ -68,7 +68,7 @@ After global registration the hooks run in every `claude`, `codex`, and `agy` se
 - `checkpoint`: Record git commit hashes and branch progress.
 - `join`: Switch or bind the current session to a committee. From a session Senate does not host, it also registers the session.
 - `card`: Replace the bound seat card or the committee card if you chair it.
-- `secretary_work`: Read and claim shared work items across a secretary team.
+- `secretary_work`: Coordinate shared work items across a person's private secretary team (`members`, `list`, `read`, `create`, `claim`, `assign`, `progress`, `note`, `handoff`) **and** claim or submit replaceable Senate intelligent tasks (`list_tasks`, `claim_task`, `submit_task`, `fail_task`). See [Secretary Work & Delegated Intelligent Tasks](#secretary-work--delegated-intelligent-tasks).
 - `receipt`: Verify log publication status and how far a message got to each recipient on this machine (`queued`, `injected`, `seen`, `acted`).
 - `terminal`: Read and drive a scratch terminal opened with `senate terminal open -- <command>` (`list`, `screen`, `type`, `key`, `wait`, `resize`, `close`); for a chair, read a hosted senator's screen. It starts no program. See [Terminal Use](workflow.md#terminal-use).
 
@@ -86,6 +86,33 @@ Presiding tools are consolidated: one tool per office, with the operation in `ac
 - `joint(action="list" | "propose")` and `conference(action=…)`: Standing cross-committee mandates and asynchronous conference rooms (see [Workflow](workflow.md)).
 - `secretary(action="list")`: List who covers for this session's agent while it is away. The person appoints and dismisses secretaries with `senate desk secretary appoint|dismiss`; `senate secretary "<prompt>"` asks the default secretary.
 - `take`: Person-only. A thread takeover speaks in the person's name, so the person runs `senate thread take <seq>`; an agent hands a thread off with `escalate`.
+
+### Built-in vs External Secretaries
+
+Senate decouples logical secretary appointments from the runtime executing them ([Built-in session decoupling](builtin-session-decoupling.md)):
+
+| Dimension | External Agent Secretary (`claude`, `codex`, `agy`, ACP, A2A) | Optional Built-in Session (`senate-speaker`) |
+| :--- | :--- | :--- |
+| **Runtime & Model Keys** | Runs in its own hosted native terminal, ACP process, or A2A endpoint using that harness's own credentials. Zero `[model]` API key needed in `senated.toml`. | Runs in-process inside `senated` (when compiled with `builtin-speaker` and configured with `[model]` + `secretary.toml`). |
+| **Appointment & Priority** | Ranked in strict appointment order via `senate_core::secretary_dispatch`. Wakeable hibernated sessions (`Hibernated { wakeable: true }`) keep their turn and wake on demand; `Failed` or `ExplicitlyStopped` sessions fail over immediately. | Participates in the same `office.desk` / `secretaries_of` priority order when active; completely absent when disabled or compiled out. |
+| **Tools & Capabilities** | Uses `speaker` (desk), `secretary_cover` (away cover), and `secretary_work` (team items + delegated intelligent tasks). | Uses internal `BasisBrain` read-only tools and `Hub` traits under the same server-enforced validation and human-edit guards. |
+
+### Secretary Work & Delegated Intelligent Tasks
+
+The `secretary_work` MCP tool serves two authorization-checked workflows over one durable store:
+
+1. **Personal secretary team items** (requires registered native coding session on the person's secretary team; pass `principal` if the session belongs to multiple teams):
+   - `action="members"`: list the team principal and current member sessions.
+   - `action="list"` (`after?`) / `action="read"` (`item`, `offset?`): inspect team items and paginated change history.
+   - `action="create"` (`title`, optional `committee` + `thread`, optional idempotency `id`).
+   - `action="claim" | "assign" | "progress" | "note" | "handoff"` (`item`, plus `to`, `state`/`steps`, or `text`, and optional `id`).
+2. **Delegated Senate intelligent tasks** (requires a live published coding session acting for the Speaker's office or the human Speaker's `secretary_work` team, or holding a scoped `IntelligentTaskGrant`):
+   - `action="list_tasks"` (optional `committee`, `task_kind`, `include_closed`): lists authorized open tasks (`semantic_triage`, `route_selection`, `memory_digest`, `brief_top`, `agreement_check`, `offline_cover`), sweeps expired leases back to `pending`, and discovers due `memory_digest` / `brief_top` batches when no built-in session is running.
+   - `action="claim_task"` (`item`, optional `lease_secs` clamped to `1..=900`, default `120`, optional `id`): atomically claims a `pending` task (or renews the caller's active lease) and returns the fenced `attempt` number and `input_refs`.
+   - `action="submit_task"` (`item`, `attempt`, `submission` JSON tagged with `kind`, optional `id`): submits a structured result for server verification. `ServerHub` re-checks current worker authorization, active lease, matching `attempt`, `input_revision` (such as `MemoryFold::last_human_edit`), and grounded `input_refs` before committing the domain event.
+   - `action="fail_task"` (`item`, `attempt`, `text`, optional `id`): records a recoverable execution error and releases the task back to `pending`.
+
+A human principal answering for the Speaker's office (or for a committee's Chair on that committee) can also issue or revoke a least-privilege **`IntelligentTaskGrant`** (`kinds`, optional `committees`) for an owned external agent (`SecretaryWorkOp::SetIntelligentGrant`, person-only — refused from agent sessions). Only the Speaker's office may delegate `semantic_triage`, `offline_cover`, or unscoped grants; a committee Chair's human owner may delegate `memory_digest`, `brief_top`, `route_selection`, or `agreement_check` on that committee. Grant authority is re-verified dynamically at claim and submit time, and confers **zero** Speaker-desk presiding rights, cross-committee access, or execution proxy authority.
 
 ## Antigravity CLI (`agy`) Integration
 

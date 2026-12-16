@@ -92,6 +92,41 @@ Windows scope modules enforce official containment. Moving those choices into
 the runtime would require the caller's machine configuration or its full
 security model. Only the common kernel and process operations moved.
 
+### Receiver-side delivery authorization re-verification
+
+Because a queued message may wait on a human terminal conversation hold, a
+daemon restart, or a cold hibernation wake before reaching its hosted or joined
+session, `senate-machine` (`daemon/batch.rs` and `daemon/delivery.rs`)
+independently re-verifies execution authority right before push or hook handover
+([Built-in session decoupling](builtin-session-decoupling.md)):
+
+- **`BatchPlan` dispatches (`recheck_batch`):** re-checked against the parent
+  thread and roster on the server; out-of-scope, expired, or revoked plans are
+  cancelled (`plan_revalidation_refused`), and dispatches with ambiguous prior
+  handover state fail closed (`reconcile_needed`) so a runner never starts twice
+  on one grant.
+- **`ActionDispatch` expiry:** approved v1 action dispatches whose
+  `ActionSpec::expired(now)` TTL elapsed while waiting are cancelled
+  (`action_dispatch_expired`).
+- **Collaborator `SeatGrant`s:** non-own-person root `request`s released under
+  `seat_grant` re-query `GET /v1/committees/{c}/seat-grants` before handover and
+  cancel (`seat_grant_revalidation_refused`) if the grant expired or was revoked
+  while queued or sleeping.
+- **Secretary execution proxies (`ExecutionAuthMode::SecretaryProxy`):**
+  forwarded requests relying on a desk secretary's proxy re-query `/v1/me` to
+  confirm `office.has_active_execution_proxy` (falling back to checking the
+  thread for a direct human follow-up `ExecutionAuthPayload` grant) and cancel
+  (`execution_proxy_revoked`) if the proxy was revoked or expired.
+- **Speaker-desk revocation (`"desk-revoked"`):** desk-only (`SPEAKER_META`)
+  items not directly addressed to `senator::<agent>` are cancelled both before
+  triggering a hibernation wake and right before `deliver_to` if the session's
+  agent no longer presides on `Office::desk`.
+
+Whenever the server cannot be reached to complete a required `BatchPlan`,
+`SeatGrant`, or `SecretaryProxy` recheck, the item stays held (`Recheck::Unchecked`,
+retried after `BATCH_RECHECK = 5s`) and is never injected unchecked into a
+hosted session.
+
 The ACP protocol already has its own client in `senate-acp`. Machine's
 `acp/` and managed ACP support own the official UI, session, prompt, resume,
 permission, MCP and shutdown flows. The host launches their supplied

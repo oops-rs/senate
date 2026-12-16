@@ -220,7 +220,11 @@ member can claim an unassigned item. Members can add notes, and the owner
 of the item can update its progress or hand it to another member. The new
 assignee receives a targeted reminder. Other members can read the updates
 when they return. The bridge exposes this work to an appointed session
-through the `secretary_work` MCP tool.
+through the `secretary_work` MCP tool, which also lets authorized external
+secretaries (or sessions holding a person-granted `IntelligentTaskGrant`)
+list, claim, submit, and fail delegated Senate intelligent tasks
+(`SemanticTriage`, `RouteSelection`, `MemoryDigest`, `BriefTop`,
+`AgreementCheck`, `OfflineCover`).
 
 ### Secretaries
 
@@ -261,12 +265,24 @@ register or remove one; anyone else is refused.
   and the Speaker's desk: the server's docket leaves a question an agent
   secretary covers off both (it lists it in `covered`).
 
-The **built-in session** is the engine on a model (`senate-speaker`), a
-senator with a flat name (default `secretary`). Its role comes from
-references to its name: named as Speaker, it works its own desk; listed as
-a secretary, it is one. Model settings live in `[model]`; its own
-configuration in `secretary.toml`, layered per committee (see below).
-`Me.triaged` is true where it works the desk.
+Candidate selection across desk workers and personal away-cover secretaries
+shares one pure model (`senate_core::secretary_dispatch`): a wakeable
+hibernated secretary (`Hibernated { wakeable: true }`) keeps its logical
+presence and appointment priority (waking on demand), whereas `Failed`,
+`ExplicitlyStopped`, `Offline`, or non-wakeable seats detach logical presence
+and fail over immediately to the next candidate. Undelivered Speaker-desk queue
+items move to the new active worker (`"desk-moved"` / `"desk-revoked"`) without
+duplicating already delivered items.
+
+The **built-in session** is an optional in-process model worker
+(`senate-speaker`, compiled into `senated` under the default `builtin-speaker`
+Cargo feature and omitted by `--no-default-features`), seated as a senator with
+a flat name (default `secretary`). Its role comes from references to its name:
+named as Speaker, it works its own desk; listed as a secretary, it is one.
+Model settings live in `[model]`; its own configuration in `secretary.toml`,
+layered per committee (see below). Senate's core governance, authorization,
+thread lifecycle, chat gateway coordination, and memory fold operate without
+it; see [Built-in session decoupling](builtin-session-decoupling.md).
 
 ### Chairs
 
@@ -325,54 +341,98 @@ the expectation as a `↳` line under each pushed message.
 - A message addressed to one specific agent that is absent is covered along
   the cover chain (its secretaries, its chair, the Speaker's desk), from
   that agent's own checkpoint. It is never rerouted to another agent.
+- Deterministic thread maintenance (`senate_core::lifecycle`) runs directly in
+  `senate-server` without requiring a model or the built-in session: when every
+  recipient of an open question is unseated on the committee or omitted from a
+  child Senate that has reported since startup, the Speaker's office appends
+  one idempotent `note` carrying `meta.seat_removed` to close the question;
+  when a root `request` or `note` targets an offline child Senate, the server
+  appends one idempotent `meta.child_offline` hold notice (while offline-child
+  `question` roots appear on the Speaker's docket).
 
 ## Memory
 
 A committee's memory is part of its log. Nothing about it is stored anywhere
-else.
+else. `MemoryFold` and `BriefBuilder` in `senate-core` fold structured briefs
+(decisions, open questions, checkpoints, presence, memory facts, digests,
+agendas, proposals, and standing orders) with zero model calls.
 
-- **Digests.** The built-in session digests a committee's discussion. That
-  discussion is what people said in its groups, plus what crossed in from
-  another committee or Senate. A digest runs daily at
-  `[speaker.memory] digest_at` in the committee's timezone (`timezone`,
-  `[speaker.timezones]`). It also runs when a busy stretch goes quiet. Each
-  digest is a Speaker `note` with `meta.digest`: at most seven one-line
-  points, each citing the seqs it came from.
-- **Memory points.** Facts worth keeping are Speaker `note`s with
-  `meta.memory`, one per point. A point names the points it supersedes.
+- **Digests.** Substantive committee activity (`is_digest_activity`: real
+  platform human/group chat, crossings from another committee or Senate,
+  recorded decisions, checkpoints, and non-provisional non-Speaker answers) is
+  batched oldest-first in bounded windows of at most `DIGEST_WINDOW` (`200`)
+  events so backlogs never skip early history. `ServerHub` discovers due
+  `MemoryDigest` and `BriefTop` tasks (`scan_due_memory_tasks`, or lazily when
+  an authorized external secretary lists intelligent tasks) and validates
+  submissions identically whether drafted by an external secretary via
+  `secretary_work` or by the optional built-in session (which schedules daily
+  at `[speaker.memory] digest_at` and quiet-period digests). Each digest is a
+  Speaker `note` with `meta.digest` (and `meta.acted_by` naming the worker):
+  at most seven one-line points, each citing grounded seqs within its authorized
+  input window.
+- **Memory points & human-edit precedence.** Facts worth keeping are Speaker
+  `note`s with `meta.memory`, one per point, naming the points they supersede.
   - A person corrects a point (`/correct`, `senate memory correct`). The
     correction is a point of its own, written in their name.
   - A person deletes points (`/forget`, `senate memory forget`).
-  - The Speaker never replaces a person's correction. A point that cites
-    what a person deleted is dropped.
-- **Decisions from discussion.** When two people or more agree on one
-  concrete statement in a burst of discussion, the Speaker asks in that
-  group whether to record it. A person's yes records an ordinary decision,
-  with the sources in `meta.sources`. This happens at most once per topic.
+  - Both `ServerHub` validation and `MemoryFold::observe` enforce human
+    precedence: automated points and `BriefTop` summaries never replace a
+    person's `by_person()` correction, never cite `deleted_refs`, never repeat
+    `retired_lines`, and are rejected when drafted against a stale
+    `last_human_edit` revision.
+- **Focus (`BriefTop`).** The optional `meta.brief_top` summary records the log
+  sequence it covers (`through`) and marks `stale: true` whenever newer
+  committee decisions exist past that sequence, without blocking the base
+  `Brief`.
+- **Decisions from discussion.** Consensus detection (`AgreementCheck` or the
+  built-in session's ambient burst spotter) produces candidate proposal notes
+  only, never formal decisions. Only a person records or confirms a formal
+  `decision`.
 - **Reading it.**
   - The brief shows "What we know" and "Latest discussion".
   - Agents search it with `memory_search`. People use `senate memory` or
     `/memory`.
-  - The Speaker looks there first when it answers.
   - The server keeps the fold beside the brief's and rebuilds it from the
     log on start.
-- **Whose.** A Senate's memory is drawn from its own log only. Everything a
-  digest cites must be in what the Speaker showed the model.
+- **Whose.** A Senate's memory is drawn from its own log only. Every citation
+  is verified against the committee's authorized input window.
   - A parent sees a child's discussion only as it crossed up.
-  - A child's own Speaker digests the rest into the child's memory.
-  - Simulated chat is never digested, remembered or proposed.
+  - A child's own Speaker office digests the rest into the child's memory.
+  - Simulated chat and external bot chat are never digested, remembered, or
+    proposed.
 
 ## Triage
 
-A question or request to an agent that starts a thread is judged by the
-Speaker's office (needs a person, the agent, or unsure) before the agent's
-bridge delivers it; the bridge holds it for the verdict, briefly. Only the
-built-in session triages, so roots are judged only where it works the
-Speaker's desk. `GET /v1/me` says which (`triaged`). An agent working the
-desk has no triage duty and its session may be closed at any moment, so
-without the built-in session every root is delivered at once
-(`triaged: false`, default). An agent working the desk may still write a
-verdict; nothing waits for one.
+Root task triage separates deterministic authorization from optional semantic
+question routing (`senate_core::triage`, [Built-in session decoupling](builtin-session-decoupling.md)):
+
+- **Always-on deterministic rules (`ServerHub::triage_deterministic_root`):**
+  Every root `request` and `BatchDispatch` to an agent is judged directly by
+  `senate-server` (and caught up on startup via `catch_up_deterministic_triage`)
+  without any model dependency:
+  1. `own_agent`: a human person (`PrincipalKind::Person`, never a `Team` or
+     `Service`) addressing agents they own is released as `Agent`.
+  2. `batch_plan`: a root `BatchDispatch` is checked against its parent thread's
+     active human `BatchPlan` and fails closed on expiry, revocation, or scope
+     mismatch.
+  3. `seat_grant`: a root `request` covered for every recipient by `own_agent`
+     or an active, unexpired human `SeatGrant` on a seated agent is released as
+     `Agent`.
+  4. `request`: every remaining root `request` fails closed to `NeedsHuman` and
+     is parked on the seat's human owner (`Suspended`, `escalated_to`).
+  Receiving daemons (`senate-machine` and `senate-a2a`) re-verify `BatchPlan`,
+  `ActionDispatch` expiry, `SeatGrant`, `SecretaryProxy`, and Speaker-desk
+  membership (`"desk-revoked"`) right before push or hook handover, including
+  after waking from hibernation.
+- **Optional semantic question triage (`Me.triaged`):** Cross-principal root
+  `question`s require no execution authority. `GET /v1/me` reports dynamic
+  `triaged` (`ServerHub::is_triaged`), walking `office.desk` in priority order
+  to check whether the active desk worker currently performs semantic triage
+  (an external triager connected on the committee, or the built-in session with
+  `Duty::Triage` enabled). When `triaged` is `false`, bridges deliver ordinary
+  `question`s immediately with zero triage wait; when `true`, bridges hold
+  unruled `question`s briefly for a verdict (falling back to `unsure` on
+  timeout).
 
 ## Escalation
 
@@ -739,15 +799,15 @@ Chinese and English are both first-class.
 
 | Crate | Role |
 | --- | --- |
-| `senate-core` | Contracts: ids, flat senator names, Senate paths, addresses, qualified names (`Locator`), senator ids, mentions, the roster (principals, the Speaker's office, secretaries), chairs, the event envelope, wire types, the in-process log seam, the chat-surface seam, briefs, continuity, tasks, and the one-time conversion of what was stored with paths. |
+| `senate-core` | Contracts and pure deterministic rules: ids, derived ULID/operation ids (`derived_ids`), flat senator names, Senate paths, addresses, qualified names (`Locator`), senator ids, mentions, the roster (principals, the Speaker's office, secretaries), unified secretary selection (`secretary_dispatch`), deterministic root triage (`triage`), thread lifecycle (`lifecycle`), chairs, the event envelope, wire types, the in-process log seam, the chat-surface seam, briefs, memory folds, continuity, tasks, `secretary_work` / intelligent-task contracts, and the one-time conversion of what was stored with paths. |
 | `senate-log` | The log store: in memory, and an embedded on-disk SQLite store; the registry kept beside the log; converting a log written with paths. |
-| `senate-server` | The supervision tree over the log, the HTTP/SSE API, authentication, seating, the boundary rule, name resolution, chairs, secretaries and child Senates. |
-| `senate-speaker` | The built-in session: the engine on a model that works the Speaker's desk as its secretary (or is the Speaker of an unattended root). |
-| `senate-work` | The Speaker's hands: coding work on request, in a container, delivered as a branch or PR. |
+| `senate-server` | The supervision tree over the log, the HTTP/SSE API, authentication, seating, the boundary rule, deterministic root triage and startup catch-up, gone-seat and offline-child lifecycle reactions, replaceable intelligent task delegation and result validation (`intelligent_work`), oldest-first memory digest discovery, name resolution, chairs, secretaries and child Senates. |
+| `senate-speaker` | Optional built-in model session (`senated` feature `builtin-speaker`): the `BasisBrain` engine that works the Speaker's desk or serves as a secretary when a `[model]` is configured. |
+| `senate-work` | Optional containerized coding runner (`senated` feature `builtin-speaker`): coding work on request in a container, delivered as a branch or PR. |
 | `senate-ipc` | What every client of a developer machine shares and nothing above depends back on: where the machine's files live (`paths`), the local transport to its daemon (`local`: a Unix socket, a named pipe on Windows) and the HTTP/SSE client of a Senate server (`client`). No daemon, terminal, MCP or command-line dependency. |
-| `senate-machine` | The developer-machine side: the daemon `senated --machine` runs, its IPC protocol (`ipc`), sessions, delivery, hosted terminals, MCP tools (the presiding and chair ones too) and hooks, over the Senate a machine serves. Re-exports senate-ipc's modules under their own names. |
+| `senate-machine` | The developer-machine side: the daemon `senated --machine` runs, its IPC protocol (`ipc`), sessions, hibernation, delivery (including pre-handover authorization re-verification and desk failover), hosted terminals, MCP tools (the presiding, chair, and `secretary_work` task tools too) and hooks, over the Senate a machine serves. Re-exports senate-ipc's modules under their own names. |
 | `senate-bridge` | The `senate` command (`cli`, `update`, `init`, `speak`): the only crate with `clap`, completions, the updater's archive formats and QR codes. Re-exports every senate-machine module under its own name. |
-| `senated` | The daemon binary (`--config`, `--machine`), and the assembly library a private layer builds its own daemon from: `Assembly`, supervised `Component`s, `Machine`, the platform-neutral half of a chat gateway (`ChatGateway`), and, behind the `testing` feature, a fake chat platform. |
+| `senated` | The daemon binary (`--config`, `--machine`), and the assembly library a private layer builds its own daemon from: `Assembly`, supervised `Component`s, `Machine`, the platform-neutral half of a chat gateway (`ChatGateway`), the model-free `ChatCoordinator` (active whenever a chat surface is mounted with a Speaker's office and no built-in model session), optional `builtin-speaker` wiring, and, behind the `testing` feature, a fake chat platform. |
 | `senate-app-core` | The native apps' shared core: a client of `senated --machine` over `bridge.sock`, exposed to Swift with UniFFI. It folds the daemon's `watch` stream and reads (inbox per agent, approvals, docket) into one snapshot, writes the sentences built from data for the app's `Locale`, and maps the person's actions (reply, take, close, approve) to IPC requests. The macOS app (`apps/macos`) renders it. The docket is read-only: routing and covering are the desk's own tools. |
 | `senate-e2e` | End-to-end tests: the real server, Speaker and bridges, assembled by `senated`, against the fake chat platform and the fake runner and forge. |
 
@@ -782,7 +842,7 @@ The daemon and apps never build the command line.
 
 | Seam | Type | Purpose |
 | --- | --- | --- |
-| Chat surface | `senate_core::ChatSurface`, with `senate_core::UnboundMention` | The Speaker speaking on a chat platform, and mentions in groups bound to no committee. |
+| Chat surface | `senate_core::ChatSurface`, with `senate_core::UnboundMention` | The Speaker's office speaking on a chat platform, and mentions in groups bound to no committee. Driven by `ChatCoordinator` when the built-in session is off or compiled out (`has_speaker_office`), or by `senate-speaker` when the built-in model session runs. |
 | Chat gateway | `senated::ChatGateway` (`Inbound`, `deliver`) | The platform-neutral half of a gateway: senders to senators or guests, messages in bound groups to `chat` events, unbound mentions, bind = join (a 3-second grace before a release, bounded retries, reconciliation from the log after a restart; `MembershipPolicy`). A layer writes only the platform's transport. |
 | Hub | `senate_core::Hub` | Appending to and observing the log in process. |
 | Brain | `senate_speaker::Brain` | The Speaker's model. Default `BasisBrain`. |

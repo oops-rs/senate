@@ -29,6 +29,11 @@ senate inbox --all
 
 Assign work with `senate ask --work codex "Review this change" --wait`. Use `senate thread show 12` to read a thread, `senate thread take 12` to take it over, and `senate inbox close 12` to archive it.
 
+Root questions and requests follow deterministic server rules even when no built-in model session is configured ([Built-in session decoupling](builtin-session-decoupling.md)):
+
+- **Zero-wait question delivery (`!triaged`):** When no semantic triager is active on the Speaker's desk (`/v1/me` `triaged: false`), ordinary root questions (`senate ask`, MCP `ask`) deliver to the recipient seat immediately without waiting on a triage timer.
+- **Fail-closed requests (`NeedsHuman`):** Root change requests (`senate ask --work`, MCP `ask` with `request: true`, or `BatchDispatch`) are checked deterministically by `senate-server`. Requests from a human person (`PrincipalKind::Person`) to their own agent (`own_agent`), valid `BatchPlan` dispatches, and active `SeatGrant` collaborator requests release immediately; every other root request fails closed to `NeedsHuman` (`rule: "request"`) and parks on the target seat's human owner until approved.
+
 Each command works on the committee this directory is bound to, or the one named with `--committee`. Outside a bound worktree, `ask`, `ask --note`, and `ask --work` to an alias that exists on exactly one committee go to that committee, and say so on stderr (`on committee refund (where rev is an alias)`); the commands they suggest then carry `--committee`. Otherwise the error lists the committees to choose from.
 
 On a terminal, `senate thread` and `senate inbox --follow` lay message bodies out as Markdown, wrapped to the window (in colour unless `NO_COLOR` is set or `TERM=dumb`), and print times in the local zone, naming it once (`local times (UTC+01:00)`). Piped, they print the text exactly as written, with every time in UTC.
@@ -242,6 +247,8 @@ Run `senate directory` to list visible open committees and their seats. Search n
 
 Run `senate committee memory "storage layout" --all-committees` to search across visible open committees on this Senate. Results carry the originating committee, point seq, timestamp and source seqs, with thread and commit references when recorded. Matches rank by matching search terms, then recency. Add `--all` to include replaced and deleted points, or `--json` for structured results. Without `--all-committees`, searches use the current committee (or `--committee`). Corrections and deletions address a single committee.
 
+Committee digests and `BriefTop` focus summaries do not require a built-in `[model]` session: when Built-in is disabled, an authorized external secretary (such as a hosted Codex or Claude desk secretary, or an agent holding a person-granted `IntelligentTaskGrant`) discovers due oldest-first `DIGEST_WINDOW` (`200`-event) batches and stale `BriefTop` summaries via `secretary_work(action="list_tasks")`, claims them with `claim_task`, and submits structured drafts via `submit_task`. `senate-server` enforces grounded citations and human `/correct` and `/forget` precedence before committing them to the log. Base briefs and `senate committee memory` searches always work with zero model calls.
+
 ## Cleaning Up
 
 `senate session cleanup` removes leftover seats, aliases, queued messages, stopped terminals, and dead threads in one go:
@@ -421,7 +428,7 @@ senate thread chat send --committee refund-v2 --ambient --as bob --in "$ref" "ag
 senate thread chat thread "$ref" --wait
 ```
 
-Simulated messages stay in the log only by default (`--live` posts into the real bound group, marked *(simulated by you)*), are marked `source = simulated` with `simulated_by`, and are never mixed with real messages for agreement detection. Only a person (or the Speaker's office with `--office`) may simulate a roster member; agents and guests are refused. See `crates/senate-e2e/tests/suite/chat_sim.rs`.
+Simulated messages stay in the log only by default (`--live` posts into the real bound group, marked *(simulated by you)*), are marked `source = simulated` with `simulated_by`, and are never mixed with real messages for agreement detection or memory digesting. Only a person (or the Speaker's office with `--office`) may simulate a roster member; agents and guests are refused. When a Senate has a configured Speaker's office (`[roster] speaker`) without a built-in `[model]` session, `senated` supervises the model-free `ChatCoordinator`, so `/bind`, `/unbind`, `/status`, `/brief`, `/memory`, `/forget`, `/correct`, `/decide`, `/tell <seat> <text>`, and `@bot` mentions routed onto the Speaker's desk work without a built-in LLM. See `crates/senate-e2e/tests/suite/chat_sim.rs` and `crates/senated/tests/chat_without_builtin.rs`.
 
 ## Troubleshooting
 
