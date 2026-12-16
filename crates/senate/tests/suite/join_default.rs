@@ -100,6 +100,55 @@ fn bound(wd: &Path) -> String {
     std::fs::read_to_string(wd.join(".senate/committee")).unwrap()
 }
 
+#[test]
+fn preview_preserves_bindings_and_join_checks_the_local_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let wd = repo(root, "api-test", "main");
+    let config = root.join("home/senate.toml");
+    std::fs::create_dir(root.join("home")).unwrap();
+    let join = |args: &[&str]| senate(root, &wd, args);
+    ok(&join(&["join", "old", "--alias", "original"]));
+    let before = snapshot(&wd);
+    assert!(!config.exists());
+    ok(&join(&["join", "fresh", "--preview"]));
+    assert!(!config.exists());
+    assert_eq!(snapshot(&wd), before);
+    assert!(failed(&join(&["join", "fresh", "--owner", "alice"])).contains("signed-in account"));
+    for (profile, inferred) in [
+        ("person='alice'", false),
+        ("[companion]\nclaude_bin='fixture'", false),
+        ("server_url='http://127.0.0.1:1'", false),
+        ("server_url='https://example.invalid'", false),
+        ("[agent]\nworkspace_analysis=true", true),
+    ] {
+        std::fs::write(&config, profile).unwrap();
+        let text = ok(&join(&[
+            "join",
+            "fresh",
+            "--preview",
+            "--alias",
+            "reviewer",
+        ]));
+        assert!(text.contains("reviewer"), "{text}");
+        assert_eq!(text.contains("接口自动化"), inferred, "{text}");
+        assert_eq!(snapshot(&wd), before);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), profile);
+    }
+    for profile in ["person=[", "[agent]\nworkspace_analysis='yes'"] {
+        std::fs::write(&config, profile).unwrap();
+        for args in [&["join", "fresh"][..], &["join", "fresh", "--preview"]] {
+            assert!(failed(&join(args)).contains("Invalid workspace settings"));
+            assert_eq!(snapshot(&wd), before);
+        }
+    }
+    std::fs::write(&config, "person='alice'").unwrap();
+    assert!(failed(&join(&["join", "fresh", "--owner", "bob"])).contains("signed-in account"));
+    assert_eq!(snapshot(&wd), before);
+    ok(&join(&["join", "fresh", "--owner", "alice"]));
+    assert_eq!(bound(&wd).trim(), "fresh");
+}
+
 fn speak_chinese(dir: &Path) {
     std::fs::create_dir_all(dir.join("home")).unwrap();
     std::fs::write(
