@@ -800,6 +800,8 @@ pub(crate) struct Shared {
     triage_notes: Mutex<BTreeMap<(CommitteeId, Seq), TriagePayload>>,
     /// Agents owned by this person across all machines, as `/v1/me` last said.
     server_own_agents: Mutex<BTreeSet<SenatorName>>,
+    /// Kind of this machine's authenticated principal (`Person` vs `Team`/`Service`).
+    person_kind: Mutex<senate_core::PrincipalKind>,
     /// Agents whose work on a committee is reassigned to one of mine
     /// ([`routing::Covering`]).
     covering: Mutex<routing::Covering>,
@@ -1712,6 +1714,7 @@ impl Shared {
             thread_roots: Mutex::new(BTreeMap::new()),
             triage_notes: Mutex::new(BTreeMap::new()),
             server_own_agents: Mutex::new(BTreeSet::new()),
+            person_kind: Mutex::new(senate_core::PrincipalKind::Person),
             covering: Mutex::new(routing::Covering::new()),
             duties: Mutex::new(BTreeMap::new()),
             index,
@@ -2188,6 +2191,7 @@ impl Shared {
         self.note_seat_duty_policy(me.seat_duty_policy);
         lock(&self.server_managed).clone_from(&me.managed_senators);
         *lock(&self.server_own_agents) = me.agents.iter().cloned().collect();
+        *lock(&self.person_kind) = me.person_kind;
         let private_changed = {
             let mut cur = lock(&self.private_committees);
             if *cur != me.private {

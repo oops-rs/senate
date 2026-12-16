@@ -631,3 +631,101 @@ async fn dynamic_me_triaged_sticky_latch_duty_toggle_and_desk_priority() {
     drop(watcher);
     server.running.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn in_process_append_service_principal_grants_and_per_committee_triage_override() {
+    use senate_core::api::SECRETARY_WORK_PATH;
+    use senate_core::secretary_work::{
+        IntelligentTaskGrant, IntelligentTaskKind, SecretaryWorkOp, SecretaryWorkRequest,
+    };
+
+    let server = start_server(Arc::new(MemoryStore::new()), Some("secretary"), |c| {
+        c.roster.speaker = Some("senator::alice".parse().unwrap());
+        c.roster
+            .secretaries
+            .insert(path("alice"), vec![path("secretary")]);
+        c.roster
+            .principals
+            .push(Principal::of_kind(name("ci-svc"), PrincipalKind::Service));
+        c.tokens
+            .push(TokenConfig::with_token(name("ci-svc"), SVC_TOKEN));
+        c.roster.agents.push(seated("alice-worker", "alice"));
+        c.roster.agents.push(seated("svc-chair", "ci-svc"));
+    })
+    .await;
+
+    // 1. `/v1/me` reports `person_kind == Service` for `ci-svc` and `Person` for `alice`.
+    assert_eq!(
+        get_me(&server, SVC_TOKEN, None).await.person_kind,
+        PrincipalKind::Service
+    );
+    assert_eq!(
+        get_me(&server, ALICE, None).await.person_kind,
+        PrincipalKind::Person
+    );
+
+    // 2. Direct in-process `Hub::append` of an ungranted cross-owner `Kind::Request`
+    //    automatically runs `triage_deterministic_root` -> `NeedsHuman` (`RULE_REQUEST`)!
+    let in_proc_req = server
+        .running
+        .hub
+        .append(
+            NewEvent::new(
+                committee(),
+                Kind::Request,
+                agent_addr("svc-chair"),
+                "in-process ungranted cross-owner request",
+            )
+            .to(agent_addr("alice-worker")),
+        )
+        .await
+        .unwrap();
+    let thread = thread_events(&server, in_proc_req.event.seq).await;
+    let verdicts = speaker_verdicts(&thread, in_proc_req.event.seq);
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].verdict, TriageVerdict::NeedsHuman);
+    assert_eq!(verdicts[0].rule.as_deref(), Some(RULE_REQUEST));
+    let statuses = speaker_statuses(&thread, in_proc_req.event.seq);
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].escalated_to, Some(name("alice")));
+
+    // 3. Even if `svc-chair` chairs committee `ops`, `ci-svc` (`PrincipalKind::Service`)
+    //    is strictly forbidden from calling `SetIntelligentGrant`!
+    let ops = senate_core::CommitteeId::new("ops").unwrap();
+    server
+        .running
+        .hub
+        .set_chair(&ops, path("svc-chair"))
+        .await
+        .unwrap();
+    let grant_resp = server
+        .request(Method::POST, SECRETARY_WORK_PATH, SVC_TOKEN)
+        .json(&SecretaryWorkRequest {
+            actor: path("ci-svc"),
+            principal: None,
+            operation: SecretaryWorkOp::SetIntelligentGrant {
+                worker: path("svc-chair"),
+                grant: Some(IntelligentTaskGrant {
+                    kinds: [IntelligentTaskKind::BriefTop].into_iter().collect(),
+                    committees: Some([ops.clone()].into_iter().collect()),
+                }),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grant_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Per-committee `set_built_in_committee_triage(&ops, false)` sets `triaged == false`
+    //    on `ops` while keeping global `/v1/me` `triaged == true`!
+    assert!(get_me(&server, ALICE, Some("ops")).await.triaged);
+    server
+        .running
+        .hub
+        .set_built_in_committee_triage(&ops, false);
+    assert!(!get_me(&server, ALICE, Some("ops")).await.triaged);
+    assert!(get_me(&server, ALICE, None).await.triaged);
+    assert!(get_me(&server, ALICE, Some("refund-v2")).await.triaged);
+
+    server.running.shutdown().await.unwrap();
+}

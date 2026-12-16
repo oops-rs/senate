@@ -184,7 +184,7 @@ impl InboundHandler {
         };
         let roster = self.hub.roster().await?;
         let sender = sender_address(&roster, &self.platform, &message.sender);
-        let (binding, reply) = if !roster.is_person_address(&sender) {
+        let (binding, reply) = if !roster.is_human_person_address(&sender) {
             (
                 None,
                 self.locale
@@ -195,11 +195,27 @@ impl InboundHandler {
                     .into(),
             )
         } else if let Ok(committee) = CommitteeId::new(raw) {
-            let reply = self.locale.pick(
-                format!("已绑定到委员会 {committee}。"),
-                format!("Bound to committee {committee}."),
-            );
-            (Some((committee, sender)), reply)
+            let person_ok = sender
+                .as_senator()
+                .is_some_and(|s| roster.can_read_committee(s.name(), &committee));
+            let is_private = self.hub.is_committee_private(&committee).await?;
+            if !person_ok || is_private {
+                (
+                    None,
+                    self.locale
+                        .pick(
+                            "无法将外部群绑定到私有或无权访问的委员会。",
+                            "Cannot bind an external chat group to a private or unauthorized committee.",
+                        )
+                        .into(),
+                )
+            } else {
+                let reply = self.locale.pick(
+                    format!("已绑定到委员会 {committee}。"),
+                    format!("Bound to committee {committee}."),
+                );
+                (Some((committee, sender)), reply)
+            }
         } else {
             (
                 None,

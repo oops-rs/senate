@@ -115,20 +115,26 @@ fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
 struct SqliteFile {
     path: std::path::PathBuf,
     before: Option<fs::Metadata>,
+    is_sidecar: bool,
 }
 
 fn check_files(path: &Path) -> io::Result<Vec<SqliteFile>> {
     let mut files = Vec::new();
     for suffix in ["", "-wal", "-shm"] {
+        let is_sidecar = !suffix.is_empty();
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         let path = std::path::PathBuf::from(name);
         let before = match checked_metadata(&path) {
             Ok(meta) => Some(meta),
-            Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if is_sidecar && e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        files.push(SqliteFile { path, before });
+        files.push(SqliteFile {
+            path,
+            before,
+            is_sidecar,
+        });
     }
     Ok(files)
 }
@@ -137,17 +143,29 @@ impl SqliteFile {
     fn tighten(self) -> io::Result<()> {
         let meta = match checked_metadata(&self.path) {
             Ok(meta) => meta,
-            Err(e) if self.before.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            // Transient `-wal`/`-shm` sidecars may be absent before the first
+            // write or unlinked by SQLite when the last peer handle closes.
+            Err(e)
+                if (self.is_sidecar || self.before.is_none())
+                    && e.kind() == io::ErrorKind::NotFound =>
+            {
+                return Ok(());
+            }
             Err(e) => return Err(e),
         };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let identity = |m: &fs::Metadata| (m.dev(), m.ino());
-            if self
-                .before
-                .as_ref()
-                .is_some_and(|before| identity(before) != identity(&meta))
+            // The main database file's inode must never be swapped across open.
+            // Ephemeral `-wal`/`-shm` sidecars can legitimately be unlinked and
+            // recreated by SQLite when a closing peer checkpoints WAL; `meta`
+            // above already re-verified regular-file type and UID ownership.
+            if !self.is_sidecar
+                && self
+                    .before
+                    .as_ref()
+                    .is_some_and(|before| identity(before) != identity(&meta))
             {
                 return Err(io::Error::other("SQLite file replaced during open"));
             }

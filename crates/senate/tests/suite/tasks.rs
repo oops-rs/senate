@@ -1253,3 +1253,55 @@ async fn an_agents_process_cannot_grant_or_revoke_a_seat_grant() {
     );
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unverified_cross_owner_request_and_simulated_relay_fail_closed() {
+    let mut h = Harness::new().await;
+    h.server.state.inner.lock().unwrap().triaged = false;
+    let inbox = joined(&mut h, gated(Duration::from_millis(200))).await;
+
+    // 1. Cross-owner `Kind::Request` without any TriageVerdict::Agent or SeatGrant
+    //    fails closed after the wait window instead of pushing unverified!
+    let unverified = h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Request,
+            claude("bob"),
+            "unauthorized mutation without verdict",
+        )
+        .to(claude("alice")),
+    );
+    eventually("unverified cross-owner request cancelled", WAIT, || {
+        let item = h.item(unverified.seq.0)?;
+        (item.status == ItemStatus::Cancelled).then_some(())
+    })
+    .await;
+
+    // 2. Simulated Speaker relay `on_behalf_of: alice` is NOT treated as own-person direct!
+    let sim_relay = h.server.append(
+        NewEvent::new(
+            committee(),
+            Kind::Request,
+            Address::Speaker,
+            "simulated relay request",
+        )
+        .on_behalf_of(person("alice"))
+        .with_source(senate_core::Source {
+            platform: "chat".into(),
+            group_id: "g1".into(),
+            group_name: None,
+            simulated: true,
+            sender_is_bot: false,
+            sender_bot_id: None,
+            simulated_by: Some(name("alice")),
+        })
+        .to(claude("alice")),
+    );
+    eventually("simulated Speaker relay request cancelled", WAIT, || {
+        let item = h.item(sim_relay.seq.0)?;
+        (item.status == ItemStatus::Cancelled).then_some(())
+    })
+    .await;
+    assert!(inbox.messages().is_empty());
+    h.stop().await;
+}

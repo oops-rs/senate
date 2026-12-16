@@ -293,8 +293,6 @@ async fn append_local(
 ) -> Result<Appended, ApiFailure> {
     let event = put_to_pick(state, roster, event).await?;
     let appended = state.hub.resolve_and_append(event).await?;
-    state.hub.triage_deterministic_root(&appended.event).await?;
-    state.hub.note_offline_child_hold(&appended.event).await?;
     Ok(appended)
 }
 

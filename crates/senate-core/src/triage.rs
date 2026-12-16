@@ -332,7 +332,7 @@ pub fn triage_note_event(
 }
 
 /// Construct the idempotent Speaker `status` (`Suspended`, `escalated_to` the
-/// first addressed agent's owner) when `triage.verdict == NeedsHuman`.
+/// first unapproved addressed agent's human owner) when `triage.verdict == NeedsHuman`.
 pub fn park_on_owner_event(
     root: &Event,
     roster: &Roster,
@@ -341,15 +341,31 @@ pub fn park_on_owner_event(
     locale: Locale,
 ) -> Option<NewEvent> {
     let people = roster.people();
+    let caller = human_request_caller(
+        &root.from,
+        root.on_behalf_of.as_ref(),
+        root.source.as_ref(),
+        roster,
+    );
+    let human_owner_of = |agent: &SenatorName| {
+        roster
+            .owner_of(agent)
+            .filter(|owner| roster.principal(owner).is_some_and(|p| p.kind.is_person()))
+    };
     let owner = root
         .to
         .iter()
         .filter_map(|a| people.as_agent(a))
         .find_map(|agent| {
-            roster
-                .owner_of(agent)
-                .filter(|owner| roster.principal(owner).is_some_and(|p| p.kind.is_person()))
+            human_owner_of(agent)
+                .filter(|o| Some(*o) != caller)
                 .cloned()
+        })
+        .or_else(|| {
+            root.to
+                .iter()
+                .filter_map(|a| people.as_agent(a))
+                .find_map(|agent| human_owner_of(agent).cloned())
         })
         .or_else(|| {
             root.to
@@ -561,5 +577,39 @@ mod tests {
         .unwrap();
         assert_eq!(expired.verdict, TriageVerdict::NeedsHuman);
         assert_eq!(expired.rule.as_deref(), Some(RULE_REQUEST));
+    }
+
+    #[test]
+    fn multi_recipient_request_parks_on_unapproved_foreign_owner_not_caller() {
+        let roster = test_roster();
+        let now = Utc::now();
+        let fold = SeatGrantFold::with_human_people(roster.people(), roster.human_people());
+        // Alice owns `claude`, Bob owns `codex`. Alice requests `[claude, codex]`
+        // without a SeatGrant from Bob: `park_on_owner_event` must escalate to
+        // Bob (the unapproved seat's owner), NOT back to Alice!
+        let req = NewEvent::new(
+            committee(),
+            Kind::Request,
+            Address::Senator(seat("alice")),
+            "modify both repos",
+        )
+        .to(Address::Senator(seat("claude")))
+        .to(Address::Senator(seat("codex")))
+        .into_event(Seq(1), now);
+        let verdict = deterministic_root_triage(
+            &req,
+            &roster,
+            &[],
+            &fold,
+            &[seat("claude"), seat("codex")],
+            Locale::En,
+            now,
+        )
+        .unwrap();
+        assert_eq!(verdict.verdict, TriageVerdict::NeedsHuman);
+        let parked = park_on_owner_event(&req, &roster, &verdict, None, Locale::En).unwrap();
+        let status: StatusPayload =
+            serde_json::from_value(parked.meta.get(meta::STATUS).unwrap().clone()).unwrap();
+        assert_eq!(status.escalated_to, Some(name("bob")));
     }
 }

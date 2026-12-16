@@ -39,9 +39,9 @@ use senate_core::{
     Address, AgentPresence, Appended, Awaiting, Brief, BriefBuilder, ChairSource, CheckpointFacts,
     CheckpointRecord, Checkpoints, CommitteeId, CommitteeSeatChange, DocketItem, DocketPage,
     DutyFold, Event, EventId, Hub, HubError, Kind, Locale, Locator, MemoryHit, MirrorRef, Name,
-    NewEvent, Office, Origin, People, Principal, Roster, RosterError, SeatFacts, SeatGrantFold,
-    SenatePath, SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard,
-    TriagePayload, TriageVerdict, meta,
+    NewEvent, Office, Origin, Principal, Roster, RosterError, SeatFacts, SeatGrantFold, SenatePath,
+    SenatorName, Seq, SpeakerDocket, SpeakerSeat, StatusState, TaskBoard, TriagePayload,
+    TriageVerdict, meta,
 };
 use senate_log::{CursorOwner, LogError, LogStore};
 use tokio::sync::{broadcast, mpsc};
@@ -129,6 +129,7 @@ pub struct ServerHub {
     speaker: Option<SpeakerSeat>,
     built_in: Option<SenatorName>,
     built_in_triages: AtomicBool,
+    built_in_committee_triage: RwLock<HashMap<CommitteeId, bool>>,
     external_triagers: RwLock<BTreeSet<SenatorName>>,
     notes: Vec<String>,
     children: RwLock<BTreeMap<Name, ChildSenate>>,
@@ -162,13 +163,13 @@ pub struct ServerHub {
 /// Something folded from a committee's log, in seq order, that ignores what it
 /// already saw.
 trait Fold: Send + 'static {
-    fn fresh(committee: &CommitteeId, people: &People) -> Self;
+    fn fresh(committee: &CommitteeId, roster: &Roster) -> Self;
     fn head(&self) -> Seq;
     fn observe(&mut self, event: &Event);
 }
 
 impl Fold for BriefBuilder {
-    fn fresh(committee: &CommitteeId, _: &People) -> Self {
+    fn fresh(committee: &CommitteeId, _: &Roster) -> Self {
         BriefBuilder::new(committee.clone())
     }
     fn head(&self) -> Seq {
@@ -180,8 +181,8 @@ impl Fold for BriefBuilder {
 }
 
 impl Fold for TaskBoard {
-    fn fresh(_: &CommitteeId, people: &People) -> Self {
-        TaskBoard::new(people.clone())
+    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
+        TaskBoard::new(roster.people())
     }
     fn head(&self) -> Seq {
         TaskBoard::head(self)
@@ -194,8 +195,8 @@ impl Fold for TaskBoard {
 struct DiscussionBoard(TaskBoard);
 
 impl Fold for DiscussionBoard {
-    fn fresh(_: &CommitteeId, people: &People) -> Self {
-        Self(TaskBoard::with_discussions(people.clone()))
+    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
+        Self(TaskBoard::with_discussions(roster.people()))
     }
     fn head(&self) -> Seq {
         self.0.head()
@@ -206,8 +207,8 @@ impl Fold for DiscussionBoard {
 }
 
 impl Fold for SpeakerDocket {
-    fn fresh(_: &CommitteeId, people: &People) -> Self {
-        SpeakerDocket::with_people(people.clone())
+    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
+        SpeakerDocket::with_people(roster.people())
     }
     fn head(&self) -> Seq {
         SpeakerDocket::head(self)
@@ -218,8 +219,8 @@ impl Fold for SpeakerDocket {
 }
 
 impl Fold for ChairView {
-    fn fresh(_: &CommitteeId, people: &People) -> Self {
-        ChairView::new(people.clone())
+    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
+        ChairView::new(roster.people())
     }
     fn head(&self) -> Seq {
         ChairView::head(self)
@@ -230,8 +231,8 @@ impl Fold for ChairView {
 }
 
 impl Fold for ChairDocket {
-    fn fresh(_: &CommitteeId, people: &People) -> Self {
-        ChairDocket::new(people.clone())
+    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
+        ChairDocket::new(roster.people())
     }
     fn head(&self) -> Seq {
         ChairDocket::head(self)
@@ -242,7 +243,7 @@ impl Fold for ChairDocket {
 }
 
 impl Fold for DutyFold {
-    fn fresh(_: &CommitteeId, _: &People) -> Self {
+    fn fresh(_: &CommitteeId, _: &Roster) -> Self {
         DutyFold::new()
     }
     fn head(&self) -> Seq {
@@ -254,7 +255,7 @@ impl Fold for DutyFold {
 }
 
 impl Fold for Checkpoints {
-    fn fresh(_: &CommitteeId, _: &People) -> Self {
+    fn fresh(_: &CommitteeId, _: &Roster) -> Self {
         Checkpoints::new()
     }
     fn head(&self) -> Seq {
@@ -266,7 +267,7 @@ impl Fold for Checkpoints {
 }
 
 impl Fold for senate_core::GovernanceFold {
-    fn fresh(_: &CommitteeId, _: &People) -> Self {
+    fn fresh(_: &CommitteeId, _: &Roster) -> Self {
         senate_core::GovernanceFold::new()
     }
     fn head(&self) -> Seq {
@@ -278,8 +279,8 @@ impl Fold for senate_core::GovernanceFold {
 }
 
 impl Fold for SeatGrantFold {
-    fn fresh(_: &CommitteeId, people: &People) -> Self {
-        SeatGrantFold::new(people.clone())
+    fn fresh(_: &CommitteeId, roster: &Roster) -> Self {
+        SeatGrantFold::with_human_people(roster.people(), roster.human_people())
     }
     fn head(&self) -> Seq {
         SeatGrantFold::head(self)
@@ -361,6 +362,7 @@ impl ServerHub {
             speaker,
             built_in,
             built_in_triages,
+            built_in_committee_triage: RwLock::default(),
             external_triagers: RwLock::default(),
             notes,
             children: RwLock::new(children),
@@ -429,6 +431,21 @@ impl ServerHub {
         }
     }
 
+    /// Record a per-committee `<committee>.secretary.toml` `Duty::Triage`
+    /// override for the built-in session. Emits an office notification when changed.
+    pub fn set_built_in_committee_triage(&self, committee: &CommitteeId, enabled: bool) {
+        let changed = {
+            let mut map = self
+                .built_in_committee_triage
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            map.insert(committee.clone(), enabled) != Some(enabled)
+        };
+        if changed {
+            self.seats.notify_office();
+        }
+    }
+
     /// Declare or clear active semantic triage capability for an external
     /// desk secretary. Emits an office notification when changed.
     pub fn set_external_triager(&self, senator: SenatorName, enabled: bool) {
@@ -465,6 +482,15 @@ impl ServerHub {
         };
         for worker in &office.desk {
             if Some(worker) == office.built_in.as_ref() {
+                if let Some(c) = committee
+                    && let Some(&override_val) = self
+                        .built_in_committee_triage
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(c)
+                {
+                    return override_val;
+                }
                 return self.built_in_triages.load(Ordering::Acquire);
             }
             if external.contains(worker) {
@@ -1411,7 +1437,7 @@ impl ServerHub {
                 .or_insert_with(|| {
                     Arc::new(tokio::sync::Mutex::new(Cached {
                         epoch: String::new(),
-                        fold: T::fresh(committee, &self.seats.snapshot().people()),
+                        fold: T::fresh(committee, &self.seats.snapshot()),
                     }))
                 })
                 .clone()
@@ -1421,7 +1447,7 @@ impl ServerHub {
         if cached.epoch != epoch {
             *cached = Cached {
                 epoch,
-                fold: T::fresh(committee, &self.seats.snapshot().people()),
+                fold: T::fresh(committee, &self.seats.snapshot()),
             };
         }
         loop {
@@ -2539,14 +2565,30 @@ impl Hub for ServerHub {
                 .await;
         }
         self.deliver_secretary_summon(&appended.event).await?;
-        if !appended.duplicate
-            && let Err(e) = self.relay_answer(&appended.event).await
-        {
-            tracing::warn!(
-                committee = %appended.event.committee,
-                seq = %appended.event.seq,
-                "relaying the answer back to where it was asked: {e}"
-            );
+        if !appended.duplicate {
+            if self.office().is_some()
+                && let Err(e) = self.triage_deterministic_root(&appended.event).await
+            {
+                tracing::warn!(
+                    committee = %appended.event.committee,
+                    seq = %appended.event.seq,
+                    "deterministic root triage on append failed: {e}"
+                );
+            }
+            if let Err(e) = self.note_offline_child_hold(&appended.event).await {
+                tracing::warn!(
+                    committee = %appended.event.committee,
+                    seq = %appended.event.seq,
+                    "offline child hold notice on append failed: {e}"
+                );
+            }
+            if let Err(e) = self.relay_answer(&appended.event).await {
+                tracing::warn!(
+                    committee = %appended.event.committee,
+                    seq = %appended.event.seq,
+                    "relaying the answer back to where it was asked: {e}"
+                );
+            }
         }
         Ok(appended)
     }
@@ -2759,6 +2801,14 @@ impl Hub for ServerHub {
 
     fn set_built_in_triage(&self, enabled: bool) {
         ServerHub::set_built_in_triage(self, enabled);
+    }
+
+    fn set_built_in_committee_triage(&self, committee: &CommitteeId, enabled: bool) {
+        ServerHub::set_built_in_committee_triage(self, committee, enabled);
+    }
+
+    async fn is_committee_private(&self, committee: &CommitteeId) -> Result<bool, HubError> {
+        ServerHub::is_committee_private(self, committee).await
     }
 
     async fn set_committee_seat(

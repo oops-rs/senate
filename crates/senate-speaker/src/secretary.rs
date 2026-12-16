@@ -831,6 +831,26 @@ impl SecretaryConfigs {
         out
     }
 
+    /// Committee IDs that currently have a `<committee>.secretary.toml`
+    /// override file in this configuration directory.
+    pub fn committee_override_names(&self) -> Vec<CommitteeId> {
+        let Some(dir) = &self.dir else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let s = name.to_str()?;
+                let stem = s.strip_suffix(".secretary.toml")?;
+                (!stem.is_empty()).then(|| CommitteeId::new(stem).ok())?
+            })
+            .collect()
+    }
+
     /// The configuration in force for `committee` (`None`: groups bound to
     /// none), re-read first if one of its files changed. A few `stat`
     /// calls when nothing did.

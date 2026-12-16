@@ -46,19 +46,42 @@ pub(super) enum Recheck {
 
 impl Shared {
     pub(super) fn is_own_person_direct(&self, event: &Event) -> bool {
-        let own_person =
-            event.from.as_senator().map(SenatorName::name) == Some(&self.config.person);
-        let relayed_own_person = event
-            .on_behalf_of
-            .as_ref()
-            .and_then(Address::as_senator)
-            .map(SenatorName::name)
-            == Some(&self.config.person)
-            && (event.source.is_some() || !event.meta.contains_key(meta::ACTED_BY));
+        if !lock(&self.person_kind).is_person()
+            || event.is_simulated()
+            || event
+                .source
+                .as_ref()
+                .is_some_and(|s| s.simulated || s.sender_is_bot)
+        {
+            return false;
+        }
+        let own_person = event.on_behalf_of.is_none()
+            && event.from.as_senator().map(SenatorName::name) == Some(&self.config.person);
+        let relayed_own_person = event.from == Address::Speaker
+            && event
+                .on_behalf_of
+                .as_ref()
+                .and_then(Address::as_senator)
+                .map(SenatorName::name)
+                == Some(&self.config.person)
+            && (event
+                .source
+                .as_ref()
+                .is_some_and(|s| !s.simulated && !s.sender_is_bot)
+                || !event.meta.contains_key(meta::ACTED_BY));
         own_person || relayed_own_person
     }
 
     pub(super) fn is_known_own_agent_request(&self, event: &Event) -> bool {
+        if !lock(&self.person_kind).is_person()
+            || event.is_simulated()
+            || event
+                .source
+                .as_ref()
+                .is_some_and(|s| s.simulated || s.sender_is_bot)
+        {
+            return false;
+        }
         if lock(&self.triage_notes)
             .get(&(event.committee.clone(), event.seq))
             .and_then(|t| t.rule.as_deref())
@@ -66,12 +89,10 @@ impl Shared {
         {
             return true;
         }
-        let Some(caller) = event
-            .on_behalf_of
-            .as_ref()
-            .unwrap_or(&event.from)
-            .as_senator()
-        else {
+        if event.on_behalf_of.is_some() {
+            return false;
+        }
+        let Some(caller) = event.from.as_senator() else {
             return false;
         };
         if lock(&self.server_own_agents).contains(caller) {
@@ -100,13 +121,7 @@ impl Shared {
             && senate_core::ExecutionAuthPayload::of(event).is_none()
             && senate_core::standing_order::OrderRunPayload::of(event).is_none()
             && senate_core::ActionDispatchPayload::of(event).is_none()
-            && event.from.as_senator().map(SenatorName::name) != Some(&self.config.person)
-            && event
-                .on_behalf_of
-                .as_ref()
-                .and_then(Address::as_senator)
-                .map(SenatorName::name)
-                != Some(&self.config.person)
+            && !self.is_own_person_direct(event)
             && !(event.from == Address::Speaker && event.on_behalf_of.is_none())
     }
 
@@ -151,11 +166,10 @@ impl Shared {
             return self.cancel_batch(item, ACTION_DISPATCH_EXPIRED, "action dispatch expired");
         }
 
-        // b) SeatGrant revocation / expiry while waiting or hibernated.
-        if self.is_non_own_person_seat_request(event)
-            && self.store.verdict(&event.committee, event.seq)? == Some(TriageVerdict::Agent)
-            && !self.is_known_own_agent_request(event)
-        {
+        // b) SeatGrant verification & revocation / expiry check for every
+        // non-own-person/non-own-agent root request, regardless of whether a
+        // triage note arrived before wait expiry.
+        if self.is_non_own_person_seat_request(event) && !self.is_known_own_agent_request(event) {
             let page = match self.api.seat_grants(&event.committee).await {
                 Ok(page) => page,
                 Err(error) => {

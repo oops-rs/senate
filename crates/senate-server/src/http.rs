@@ -849,6 +849,9 @@ async fn me(
         triaged: state.triaged || state.hub.is_triaged(caller.0.as_ref()),
         office,
         children,
+        person_kind: roster
+            .principal(&person.0)
+            .map_or(senate_core::PrincipalKind::Person, |p| p.kind),
         person: person.0,
         committees,
         archived,

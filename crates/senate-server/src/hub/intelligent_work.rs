@@ -203,6 +203,9 @@ impl ServerHub {
         committee: Option<&CommitteeId>,
         kinds: &BTreeSet<IntelligentTaskKind>,
     ) -> Result<bool, HubError> {
+        if !roster.principal(person).is_some_and(|p| p.kind.is_person()) {
+            return Ok(false);
+        }
         let answers_for_speaker = roster.office().is_some_and(|o| {
             o.speaker.senate().is_none() && roster.may_act_as(person, o.speaker.name()).is_ok()
         });
@@ -234,7 +237,7 @@ impl ServerHub {
         grant: Option<IntelligentTaskGrant>,
     ) -> Result<Option<IntelligentTaskGrant>, SecretaryWorkError> {
         let roster = self.roster_now();
-        if actor != person || !roster.is_person(actor) {
+        if actor != person || !roster.is_human_person(actor) {
             return Err(SecretaryWorkError::Forbidden(
                 "only a human principal may grant or revoke intelligent task authority".into(),
             ));

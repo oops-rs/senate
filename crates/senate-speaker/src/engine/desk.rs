@@ -218,6 +218,16 @@ impl Engine {
             Some(_) => self.secretary.refresh(None).may(Duty::Triage),
         };
         self.hub.set_built_in_triage(global_may_triage);
+        if let Some(c) = committee {
+            self.hub
+                .set_built_in_committee_triage(c, effective.may(Duty::Triage));
+        } else {
+            for c in self.secretary.committee_override_names() {
+                let c_eff = self.secretary.refresh(Some(&c));
+                self.hub
+                    .set_built_in_committee_triage(&c, c_eff.may(Duty::Triage));
+            }
+        }
         if let Some(committee) = committee
             && let Some(state) = self.committees.get_mut(committee)
         {

@@ -428,11 +428,12 @@ question routing (`senate_core::triage`, [Built-in session decoupling](builtin-s
   `question`s require no execution authority. `GET /v1/me` reports dynamic
   `triaged` (`ServerHub::is_triaged`), walking `office.desk` in priority order
   to check whether the active desk worker currently performs semantic triage
-  (an external triager connected on the committee, or the built-in session with
-  `Duty::Triage` enabled). When `triaged` is `false`, bridges deliver ordinary
-  `question`s immediately with zero triage wait; when `true`, bridges hold
-  unruled `question`s briefly for a verdict (falling back to `unsure` on
-  timeout).
+  (an external triager registered via `ServerHub::set_external_triager` and
+  connected on the committee, or the built-in session with global or
+  per-committee `Duty::Triage` enabled). When `triaged` is `false`, bridges
+  deliver ordinary `question`s immediately with zero triage wait; when `true`,
+  bridges hold unruled `question`s briefly for a verdict (falling back to
+  `unsure` on timeout).
 
 ## Escalation
 

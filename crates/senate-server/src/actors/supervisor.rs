@@ -78,7 +78,7 @@ pub(crate) struct SupervisorArgs {
 
 pub(crate) struct SupervisorState {
     args: SupervisorArgs,
-    children: HashMap<ActorId, CommitteeId>,
+    children: HashMap<ActorId, (CommitteeId, tokio::task::JoinHandle<()>)>,
 }
 
 pub(crate) struct SenateSupervisor;
@@ -97,10 +97,11 @@ impl SupervisorState {
             leases: self.args.leases,
             seats: self.args.seats.clone(),
         };
-        let (writer, _) = Actor::spawn_linked(None, CommitteeActor, args, myself.get_cell())
+        let (writer, handle) = Actor::spawn_linked(None, CommitteeActor, args, myself.get_cell())
             .await
             .map_err(|e| format!("starting the writer for {committee}: {e}"))?;
-        self.children.insert(writer.get_id(), committee.clone());
+        self.children
+            .insert(writer.get_id(), (committee.clone(), handle));
         self.args.registry.insert(committee.clone(), writer.clone());
         Ok(writer)
     }
@@ -151,9 +152,10 @@ impl Actor for SenateSupervisor {
         match event {
             SupervisionEvent::ActorFailed(cell, error) => {
                 let id = cell.get_id();
-                let Some(committee) = state.children.remove(&id) else {
+                let Some((committee, handle)) = state.children.remove(&id) else {
                     return Ok(());
                 };
+                let _ = handle.await;
                 // Restart only if this was still the registered writer; a
                 // newer one may already have replaced it.
                 if state.args.registry.current_id(&committee) != Some(id) {
@@ -168,12 +170,30 @@ impl Actor for SenateSupervisor {
             }
             SupervisionEvent::ActorTerminated(cell, _, reason) => {
                 let id = cell.get_id();
-                if let Some(committee) = state.children.remove(&id) {
+                if let Some((committee, handle)) = state.children.remove(&id) {
+                    let _ = handle.await;
                     tracing::debug!(%committee, ?reason, "committee writer stopped");
                     state.args.registry.remove_if(&committee, id);
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    async fn post_stop(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        state: &mut SupervisorState,
+    ) -> Result<(), ActorProcessingErr> {
+        for (id, (committee, handle)) in state.children.drain() {
+            if let Some(writer) = state.args.registry.get(&committee)
+                && writer.get_id() == id
+            {
+                writer.stop(Some("shutdown".into()));
+            }
+            state.args.registry.remove_if(&committee, id);
+            let _ = handle.await;
         }
         Ok(())
     }

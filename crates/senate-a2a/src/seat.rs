@@ -277,6 +277,7 @@ struct Inner {
     config: SeatConfig,
     me: Address,
     person: senate_core::Name,
+    person_kind: std::sync::RwLock<senate_core::PrincipalKind>,
     people: std::sync::RwLock<People>,
     own_agents: std::sync::RwLock<std::collections::BTreeSet<SenatorName>>,
     triaged: std::sync::atomic::AtomicBool,
@@ -377,6 +378,7 @@ impl A2aSenator {
         let inner = Arc::new(Inner {
             me: Address::senator(&self.config.senator),
             person: me.person,
+            person_kind: std::sync::RwLock::new(me.person_kind),
             people: std::sync::RwLock::new(me.people),
             own_agents: std::sync::RwLock::new(me.agents.into_iter().collect()),
             triaged: std::sync::atomic::AtomicBool::new(me.triaged),
@@ -428,11 +430,29 @@ impl Inner {
     }
 
     fn is_own_person_direct(&self, event: &Event) -> bool {
+        let is_human = self
+            .person_kind
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_person();
+        if !is_human
+            || event.is_simulated()
+            || event
+                .source
+                .as_ref()
+                .is_some_and(|s| s.simulated || s.sender_is_bot)
+        {
+            return false;
+        }
         let own = Address::senior(&self.person);
-        event.from == own
+        (event.from == own && event.on_behalf_of.is_none())
             || (event.from == Address::Speaker
                 && event.on_behalf_of.as_ref() == Some(&own)
-                && (event.source.is_some() || !event.meta.contains_key(meta::ACTED_BY)))
+                && (event
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| !s.simulated && !s.sender_is_bot)
+                    || !event.meta.contains_key(meta::ACTED_BY)))
     }
 
     /// Refresh `/v1/me` after an `office` SSE notice; returns `true` when
@@ -445,6 +465,7 @@ impl Inner {
                 return false;
             }
         };
+        *self.person_kind.write().unwrap_or_else(|e| e.into_inner()) = me.person_kind;
         *self.people.write().unwrap_or_else(|e| e.into_inner()) = me.people;
         *self.own_agents.write().unwrap_or_else(|e| e.into_inner()) =
             me.agents.into_iter().collect();
@@ -1209,6 +1230,8 @@ impl Inner {
             if let senate_core::ExecutionAuthMode::SecretaryProxy { ref secretary } = auth.mode {
                 let active = match self.api.me().await {
                     Ok(me) => {
+                        *self.person_kind.write().unwrap_or_else(|e| e.into_inner()) =
+                            me.person_kind;
                         *self.people.write().unwrap_or_else(|e| e.into_inner()) = me.people;
                         *self.own_agents.write().unwrap_or_else(|e| e.into_inner()) =
                             me.agents.into_iter().collect();
@@ -1267,14 +1290,26 @@ impl Inner {
             && !self.is_own_person_direct(event)
             && !(event.from == Address::Speaker && event.on_behalf_of.is_none())
         {
-            let is_own_agent = TriagePayload::of(event).and_then(|t| t.rule).as_deref()
-                == Some(senate_core::RULE_OWN_AGENT)
-                || author(event).as_senator().is_some_and(|caller| {
-                    self.own_agents
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(caller)
-                });
+            let is_human = self
+                .person_kind
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_person();
+            let is_own_agent = is_human
+                && !event.is_simulated()
+                && !event
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.simulated || s.sender_is_bot)
+                && (TriagePayload::of(event).and_then(|t| t.rule).as_deref()
+                    == Some(senate_core::RULE_OWN_AGENT)
+                    || (event.on_behalf_of.is_none()
+                        && event.from.as_senator().is_some_and(|caller| {
+                            self.own_agents
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains(caller)
+                        })));
             if !is_own_agent {
                 let page = match self.api.seat_grants(&event.committee).await {
                     Ok(page) => page,

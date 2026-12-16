@@ -318,3 +318,304 @@ async fn chat_gateway_operates_end_to_end_without_builtin_and_recovers_cleanly()
     );
     daemon2.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_committees_acl_team_principals_guest_notes_and_at_bot_slash_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("security_chat.db");
+
+    let config_str = format!(
+        r#"
+listen = "127.0.0.1:0"
+database_url = 'sqlite:{}'
+locale = "en"
+
+[roster]
+speaker = "senator::alice"
+
+[roster.secretaries]
+alice = ["codex-desk"]
+
+[[roster.principals]]
+handle = "alice"
+accounts = [{{ platform = "chat", id = "{ALICE_USER}" }}]
+
+[[roster.principals]]
+handle = "ops"
+kind = "team"
+accounts = [{{ platform = "chat", id = "u_ops_team" }}]
+
+[[roster.principals]]
+handle = "carol"
+committees = ["allowed-only"]
+accounts = [{{ platform = "chat", id = "u_carol" }}]
+
+[[roster.agents]]
+name = "codex-desk"
+owner = "alice"
+
+[[roster.agents]]
+name = "claude-worker"
+owner = "alice"
+
+[[tokens]]
+person = "alice"
+token = "tok-alice"
+"#,
+        db.display()
+    );
+    let make_cfg = || SenatedConfig::from_toml_str(&config_str).unwrap();
+
+    let (fake, gateway) = FakeChat::new();
+    let daemon = Assembly::new(make_cfg())
+        .without_speaker()
+        .chat_gateway(gateway)
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+
+    // 1. Seed a private committee `stealth`: external `/bind stealth` MUST fail closed!
+    let stealth = CommitteeId::new("stealth").unwrap();
+    daemon
+        .hub
+        .append(
+            senate_core::CommitteeVisibility {
+                private: true,
+                owner: Some("alice".parse().unwrap()),
+                members: vec!["alice".parse().unwrap()],
+                by: "alice".parse().unwrap(),
+            }
+            .event(
+                stealth.clone(),
+                senate_core::EventId::new(),
+                "private".into(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    fake.deliver(Message::mention(
+        "g_priv",
+        ALICE_USER,
+        "m_bind_priv",
+        "@SenateBot /bind stealth",
+    ))
+    .await
+    .unwrap();
+    let priv_refused = wait_post(&fake, "private committee bind refusal", |p| {
+        p.replies_to("m_bind_priv")
+    })
+    .await;
+    assert!(
+        priv_refused
+            .markdown
+            .contains("private or unauthorized committee"),
+        "{}",
+        priv_refused.markdown
+    );
+
+    // 2. Team principal (`ops`) and restricted principal (`carol`) cannot `/bind refund-v2`!
+    fake.deliver(Message::mention(
+        GROUP,
+        "u_ops_team",
+        "m_team_bind",
+        "@SenateBot /bind refund-v2",
+    ))
+    .await
+    .unwrap();
+    let team_refused = wait_post(&fake, "team bind refusal", |p| p.replies_to("m_team_bind")).await;
+    assert!(team_refused.markdown.contains("Only a person"));
+
+    fake.deliver(Message::mention(
+        GROUP,
+        "u_carol",
+        "m_carol_bind",
+        "@SenateBot /bind refund-v2",
+    ))
+    .await
+    .unwrap();
+    let carol_refused = wait_post(&fake, "carol acl bind refusal", |p| {
+        p.replies_to("m_carol_bind")
+    })
+    .await;
+    assert!(
+        carol_refused
+            .markdown
+            .contains("private or unauthorized committee")
+    );
+
+    // 3. `@SenateBot /bind refund-v2` (with leading `@bot` mention!) succeeds for human `alice`!
+    fake.deliver(Message::mention(
+        GROUP,
+        ALICE_USER,
+        "m_alice_at_bind",
+        "@SenateBot /bind refund-v2",
+    ))
+    .await
+    .unwrap();
+    let bound_ok = wait_post(&fake, "alice @bot bind", |p| {
+        p.replies_to("m_alice_at_bind")
+    })
+    .await;
+    assert!(bound_ok.markdown.contains("Bound to committee refund-v2"));
+
+    let refund = CommitteeId::new("refund-v2").unwrap();
+
+    // 4. In bound group: `@SenateBot /decide ...` fails for `ops` (Team), succeeds for `alice` (Person)!
+    fake.deliver(Message::mention(
+        GROUP,
+        "u_ops_team",
+        "m_team_dec",
+        "@SenateBot /decide Team cannot confirm formal decisions",
+    ))
+    .await
+    .unwrap();
+    let team_dec_refused =
+        wait_post(&fake, "team decide refusal", |p| p.replies_to("m_team_dec")).await;
+    assert!(team_dec_refused.markdown.contains("Only a person"));
+    assert!(
+        daemon
+            .hub
+            .brief(&refund)
+            .await
+            .unwrap()
+            .decisions
+            .is_empty()
+    );
+
+    fake.deliver(Message::mention(
+        GROUP,
+        ALICE_USER,
+        "m_alice_at_dec",
+        "@SenateBot: /decide Public decision via @bot mention",
+    ))
+    .await
+    .unwrap();
+    let alice_dec_ok = wait_post(&fake, "alice @bot decide", |p| {
+        p.replies_to("m_alice_at_dec")
+    })
+    .await;
+    assert!(alice_dec_ok.markdown.contains("Decision recorded"));
+    assert_eq!(daemon.hub.brief(&refund).await.unwrap().decisions.len(), 1);
+
+    // 5. Restricted principal `carol` cannot read `/brief` on `refund-v2`!
+    fake.deliver(Message::mention(
+        GROUP,
+        "u_carol",
+        "m_carol_brief",
+        "/brief",
+    ))
+    .await
+    .unwrap();
+    let carol_brief = wait_post(&fake, "carol brief acl refusal", |p| {
+        p.replies_to("m_carol_brief")
+    })
+    .await;
+    assert!(carol_brief.markdown.contains("not authorized"));
+
+    // 6. Guest `/tell claude-worker stop everything` (imperative non-question) is REFUSED without appending Kind::Note!
+    let before_len = daemon
+        .hub
+        .read(&refund, Seq::ZERO, 200)
+        .await
+        .unwrap()
+        .len();
+    fake.deliver(Message::mention(
+        GROUP,
+        GUEST_USER,
+        "m_guest_note",
+        "/tell claude-worker stop everything and switch endpoint",
+    ))
+    .await
+    .unwrap();
+    let guest_note_refused = wait_post(&fake, "guest note refusal", |p| {
+        p.replies_to("m_guest_note")
+    })
+    .await;
+    assert!(
+        guest_note_refused
+            .markdown
+            .contains("Guests may only ask questions")
+    );
+    let after_events = daemon.hub.read(&refund, Seq::ZERO, 200).await.unwrap();
+    assert!(
+        !after_events[before_len..]
+            .iter()
+            .any(|e| e.kind == Kind::Note && e.body.contains("switch endpoint")),
+        "guest imperative /tell must never append Kind::Note"
+    );
+
+    // 7. Privatizing bound `refund-v2` suppresses all outbound mirroring & external `/brief`,
+    //    and restarting `senated` never backfills private-era decisions!
+    daemon
+        .hub
+        .append(
+            senate_core::CommitteeVisibility {
+                private: true,
+                owner: Some("alice".parse().unwrap()),
+                members: vec!["alice".parse().unwrap()],
+                by: "alice".parse().unwrap(),
+            }
+            .event(
+                refund.clone(),
+                senate_core::EventId::new(),
+                "private".into(),
+            ),
+        )
+        .await
+        .unwrap();
+    let posts_at_priv = fake.posts().len();
+    daemon
+        .hub
+        .append(NewEvent::new(
+            refund.clone(),
+            Kind::Decision,
+            "senator::alice".parse().unwrap(),
+            "TOP SECRET PRIVATE DECISION",
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        fake.posts().len(),
+        posts_at_priv,
+        "private decision must never mirror to external chat group"
+    );
+
+    fake.deliver(Message::mention(
+        GROUP,
+        ALICE_USER,
+        "m_priv_brief",
+        "/brief",
+    ))
+    .await
+    .unwrap();
+    let priv_cmd_refused = wait_post(&fake, "private group command refusal", |p| {
+        p.replies_to("m_priv_brief")
+    })
+    .await;
+    assert!(priv_cmd_refused.markdown.contains("Private committees"));
+    assert!(!priv_cmd_refused.markdown.contains("TOP SECRET"));
+
+    daemon.shutdown().await.unwrap();
+
+    // Restart over SQLite: private-era decision must STILL never be backfilled!
+    let (fake2, gateway2) = FakeChat::new();
+    let daemon2 = Assembly::new(make_cfg())
+        .without_speaker()
+        .chat_gateway(gateway2)
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !fake2
+            .posts()
+            .iter()
+            .any(|p| p.markdown.contains("TOP SECRET")),
+        "restart must never backfill private-era events"
+    );
+    daemon2.shutdown().await.unwrap();
+}

@@ -1015,12 +1015,14 @@ impl Shared {
             let verdict = self.store.verdict(&event.committee, event.seq)?;
             match verdict {
                 Some(TriageVerdict::Agent) => {}
+                None if self.triaged.load(Ordering::Relaxed) => {
+                    return Ok(Route::Wait {
+                        until: Instant::now() + self.timing.triage_wait,
+                        to: None,
+                    });
+                }
                 None => {
-                    let max_wait = if self.triaged.load(Ordering::Relaxed) {
-                        self.timing.triage_wait
-                    } else {
-                        self.timing.triage_wait.min(Duration::from_secs(2))
-                    };
+                    let max_wait = self.timing.triage_wait.min(Duration::from_secs(2));
                     let waited = (chrono::Utc::now() - item.enqueued_at)
                         .to_std()
                         .unwrap_or_default();
@@ -1084,6 +1086,35 @@ impl Shared {
                 }
                 Some(_) => {}
                 None if self.is_own_person_direct(event) => {}
+                None if self.is_non_own_person_seat_request(event)
+                    && !self.is_known_own_agent_request(event) =>
+                {
+                    let max_wait = if self.triaged.load(Ordering::Relaxed) {
+                        self.timing.triage_wait
+                    } else {
+                        self.timing.triage_wait.min(Duration::from_millis(250))
+                    };
+                    let waited = (chrono::Utc::now() - item.enqueued_at)
+                        .to_std()
+                        .unwrap_or_default();
+                    if waited < max_wait {
+                        return Ok(Route::Wait {
+                            until: Instant::now() + (max_wait - waited),
+                            to: target,
+                        });
+                    }
+                    // Fail closed: a non-own-person/non-own-agent root `Kind::Request`
+                    // without an explicit `TriageVerdict::Agent` grant is never
+                    // delivered unverified.
+                    self.store.cancel(
+                        Some(&item.agent),
+                        &event.committee,
+                        event.seq,
+                        false,
+                        "unverified_request",
+                    )?;
+                    return Ok(Route::Nowhere);
+                }
                 None if self.triaged.load(Ordering::Relaxed) && needs_triage(event, &people) => {
                     let waited = (chrono::Utc::now() - item.enqueued_at)
                         .to_std()
@@ -1091,18 +1122,6 @@ impl Shared {
                     if waited < self.timing.triage_wait {
                         return Ok(Route::Wait {
                             until: Instant::now() + (self.timing.triage_wait - waited),
-                            to: target,
-                        });
-                    }
-                }
-                None if event.kind == Kind::Request && !self.is_known_own_agent_request(event) => {
-                    let max_wait = self.timing.triage_wait.min(Duration::from_millis(250));
-                    let waited = (chrono::Utc::now() - item.enqueued_at)
-                        .to_std()
-                        .unwrap_or_default();
-                    if waited < max_wait {
-                        return Ok(Route::Wait {
-                            until: Instant::now() + (max_wait - waited),
                             to: target,
                         });
                     }

@@ -844,6 +844,14 @@ pub struct Me {
     pub managed_senators: Vec<crate::managed::Status>,
     /// The authenticated person.
     pub person: Name,
+    /// Kind of the authenticated principal (`person` by default; `team` or
+    /// `service` for non-human tokens). Omitted on the wire when `person` so
+    /// older readers see an unchanged payload.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::roster::PrincipalKind::is_person_ref"
+    )]
+    pub person_kind: crate::roster::PrincipalKind,
     /// This Senate's name (`senate` when its configuration gives none; a
     /// server that does not say is taken to be that one).
     #[serde(default = "default_senate_name")]
@@ -1135,6 +1143,7 @@ mod tests {
         let me = Me {
             managed_senators: vec![],
             person: Name::new("wendell").unwrap(),
+            person_kind: crate::roster::PrincipalKind::Person,
             senate: Name::new("north-desk").unwrap(),
             parent: Some("acme".parse().unwrap()),
             people: People::new([Name::new("wendell").unwrap()]),

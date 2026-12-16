@@ -647,7 +647,16 @@ fn sender_of(event: &Event, reader: &Reader) -> Sender {
     let classify = |agent: &SenatorName| {
         if agent == me {
             Sender::Other
-        } else if reader.chairs.get(&event.committee) == Some(agent) {
+        } else if reader.chairs.get(&event.committee) == Some(agent)
+            && (event.kind != Kind::Request
+                || reader.own.contains(agent)
+                || TriagePayload::of(event)
+                    .is_some_and(|t| t.verdict == senate_core::TriageVerdict::Agent)
+                || senate_core::ExecutionAuthPayload::of(event).is_some()
+                || senate_core::is_dispatch(event)
+                || senate_core::ActionDispatchPayload::of(event).is_some()
+                || senate_core::standing_order::OrderRunPayload::of(event).is_some())
+        {
             Sender::Chair
         } else if reader.own.contains(agent) {
             Sender::OwnAgent

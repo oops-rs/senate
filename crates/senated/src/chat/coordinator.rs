@@ -85,6 +85,8 @@ impl Component for ChatCoordinator {
             locale: self.locale,
             epoch,
             bound: BTreeMap::new(),
+            visibility: BTreeMap::new(),
+            loaded: BTreeMap::new(),
         };
         let mut log_rx = runner.hub.subscribe();
         runner.rebuild_bindings().await?;
@@ -140,6 +142,10 @@ struct Runner {
     epoch: String,
     /// Active `(group_id -> committee)` bindings on `surface.platform()`.
     bound: BTreeMap<String, CommitteeId>,
+    /// Folded privacy state per committee so private windows are never mirrored.
+    visibility: BTreeMap<CommitteeId, senate_core::VisibilityFold>,
+    /// Loaded `"speaker"` cursor per committee after private-window lookahead.
+    loaded: BTreeMap<CommitteeId, Seq>,
 }
 
 impl Runner {
@@ -184,14 +190,81 @@ impl Runner {
     }
 
     async fn catch_up_all(&mut self) -> Result<(), HubError> {
+        self.visibility.clear();
+        self.loaded.clear();
         for committee in self.hub.committees().await? {
             self.catch_up_committee(&committee).await?;
         }
         Ok(())
     }
 
-    async fn catch_up_committee(&mut self, committee: &CommitteeId) -> Result<(), HubError> {
+    async fn ensure_committee_loaded(&mut self, committee: &CommitteeId) -> Result<Seq, HubError> {
+        if let Some(&cursor) = self.loaded.get(committee) {
+            return Ok(cursor);
+        }
         let mut cursor = self.hub.cursor(committee, CURSOR_NAME).await?;
+        let mut vis = senate_core::VisibilityFold::default();
+        let mut after = Seq::ZERO;
+        while after < cursor {
+            let page = self.hub.read(committee, after, READ_PAGE).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = last.seq;
+            for event in page.iter().filter(|e| e.seq <= cursor) {
+                let mut map = self.bound.clone();
+                self.apply_binding_event(&mut map, event);
+                self.bound = map;
+                vis.observe(event);
+            }
+        }
+        // Look ahead past `cursor` for private windows so restarting never
+        // backfills private-era events to external chat groups.
+        let mut scan_after = cursor;
+        let mut skip_to: Option<Seq> = None;
+        let mut scan_vis = vis.clone();
+        loop {
+            let page = self.hub.read(committee, scan_after, READ_PAGE).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            scan_after = last.seq;
+            for event in &page {
+                let was_private = scan_vis.is_private();
+                let is_vis = senate_core::CommitteeVisibility::of(event).is_some();
+                scan_vis.observe(event);
+                if was_private || scan_vis.is_private() || is_vis {
+                    skip_to = Some(event.seq);
+                }
+            }
+        }
+        if let Some(target) = skip_to
+            && target > cursor
+        {
+            let mut replay_after = cursor;
+            while replay_after < target {
+                let page = self.hub.read(committee, replay_after, READ_PAGE).await?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                replay_after = last.seq;
+                for event in page.iter().filter(|e| e.seq <= target) {
+                    let mut map = self.bound.clone();
+                    self.apply_binding_event(&mut map, event);
+                    self.bound = map;
+                    vis.observe(event);
+                }
+            }
+            cursor = target;
+            self.hub.set_cursor(committee, CURSOR_NAME, cursor).await?;
+        }
+        self.visibility.insert(committee.clone(), vis);
+        self.loaded.insert(committee.clone(), cursor);
+        Ok(cursor)
+    }
+
+    async fn catch_up_committee(&mut self, committee: &CommitteeId) -> Result<(), HubError> {
+        let mut cursor = self.ensure_committee_loaded(committee).await?;
         loop {
             let page = self.hub.read(committee, cursor, READ_PAGE).await?;
             if page.is_empty() {
@@ -201,8 +274,23 @@ impl Runner {
                 let mut map = self.bound.clone();
                 self.apply_binding_event(&mut map, &event);
                 self.bound = map;
-                self.process_event(&event).await?;
+                let skip_private = {
+                    let vis = self.visibility.entry(committee.clone()).or_default();
+                    let was_private = vis.is_private();
+                    let is_vis = senate_core::CommitteeVisibility::of(&event).is_some();
+                    vis.observe(&event);
+                    let now_private = vis.is_private();
+                    was_private || now_private || is_vis
+                };
+                if skip_private {
+                    if event.kind == Kind::Chat {
+                        self.on_private_chat_event(&event).await?;
+                    }
+                } else {
+                    self.process_event(&event).await?;
+                }
                 cursor = event.seq;
+                self.loaded.insert(committee.clone(), cursor);
                 self.hub.set_cursor(committee, CURSOR_NAME, cursor).await?;
             }
         }
@@ -246,7 +334,7 @@ impl Runner {
         }
 
         let roster = self.hub.roster().await?;
-        if !roster.is_person_address(&mention.sender) {
+        if !roster.is_human_person_address(&mention.sender) {
             let refused = self.locale.pick(
                 "只有名册上的人可以绑定群。",
                 "Only a person on the roster can bind a group.",
@@ -261,6 +349,19 @@ impl Runner {
             post_allowing_definitive(&*self.surface, target, usage, &op).await?;
             return Ok(());
         };
+        let can_read = mention
+            .sender
+            .as_senator()
+            .is_some_and(|s| roster.can_read_committee(s.name(), &committee));
+        let is_private = self.hub.is_committee_private(&committee).await?;
+        if !can_read || is_private {
+            let refused = self.locale.pick(
+                "无法将外部群绑定到私有或无权访问的委员会。",
+                "Cannot bind an external chat group to a private or unauthorized committee.",
+            );
+            post_allowing_definitive(&*self.surface, target, refused, &op).await?;
+            return Ok(());
+        }
 
         let source = Source {
             platform: self.platform().to_owned(),
@@ -340,7 +441,47 @@ impl Runner {
         self.mirror_committee_event(event).await
     }
 
+    async fn on_private_chat_event(&mut self, event: &Event) -> Result<(), HubError> {
+        let Some(source) = &event.source else {
+            return Ok(());
+        };
+        if source.platform != self.platform() || event.is_bot_chat() {
+            return Ok(());
+        }
+        let Some(mirror) = &event.mirror else {
+            return Ok(());
+        };
+        let reply_target = PostTarget::Reply {
+            message_ref: mirror.message_ref.clone(),
+            in_thread: true,
+        };
+        let roster = self.hub.roster().await?;
+        let is_person = roster.is_human_person_address(&event.from);
+        if let Some(cmd) = parse_slash(&event.body) {
+            if cmd.verb.eq_ignore_ascii_case("unbind") {
+                if let Some(markdown) = self
+                    .execute_slash(event, source, mirror, &cmd, &roster, is_person)
+                    .await?
+                {
+                    self.reply_once(event, reply_target, "cmd", &markdown)
+                        .await?;
+                }
+            } else {
+                let refused = self.locale.pick(
+                    "私有委员会不支持在外部群中执行操作；如需解除群绑定请发送 `/unbind`。",
+                    "Private committees cannot be accessed from external chat groups; use `/unbind` to detach this group.",
+                );
+                self.reply_once(event, reply_target, "private-refused", refused)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn on_chat_event(&mut self, event: &Event) -> Result<(), HubError> {
+        if self.hub.is_committee_private(&event.committee).await? {
+            return self.on_private_chat_event(event).await;
+        }
         let Some(source) = &event.source else {
             return Ok(());
         };
@@ -367,7 +508,19 @@ impl Runner {
             in_thread: true,
         };
         let roster = self.hub.roster().await?;
-        let is_person = roster.is_person_address(&event.from);
+        if let Some(senator) = event.from.as_senator()
+            && roster.is_principal(senator)
+            && !roster.can_read_committee(senator.name(), &event.committee)
+        {
+            let refused = self.locale.pick(
+                "你无权访问此委员会。",
+                "You are not authorized to access this committee.",
+            );
+            self.reply_once(event, reply_target, "acl-refused", refused)
+                .await?;
+            return Ok(());
+        }
+        let is_person = roster.is_human_person_address(&event.from);
 
         if let Some(cmd) = slash {
             let response = self
@@ -815,6 +968,20 @@ impl Runner {
                             .into(),
                     ));
                 };
+                let can_read = event
+                    .from
+                    .as_senator()
+                    .is_some_and(|s| roster.can_read_committee(s.name(), &next_committee));
+                let next_private = self.hub.is_committee_private(&next_committee).await?;
+                if !can_read || next_private {
+                    return Ok(Some(
+                        l.pick(
+                            "无法将外部群绑定到私有或无权访问的委员会。",
+                            "Cannot bind an external chat group to a private or unauthorized committee.",
+                        )
+                        .into(),
+                    ));
+                }
                 if &next_committee == committee {
                     return Ok(Some(l.pick(
                         format!("此群已绑定到委员会 {committee}。"),
@@ -894,7 +1061,17 @@ impl Runner {
                         format!("Unknown seat or member `{raw_target}`."),
                     )));
                 };
-                let kind = if looks_like_question(body) {
+                let is_question = looks_like_question(body);
+                if event.from.as_guest().is_some() && !is_question {
+                    return Ok(Some(
+                        l.pick(
+                            "访客只能向席位提问（请以问号结尾），不能下达指令或更改状态。",
+                            "Guests may only ask questions (end with `?`), not send instructions or notes to seats.",
+                        )
+                        .into(),
+                    ));
+                }
+                let kind = if is_question {
                     Kind::Question
                 } else {
                     Kind::Note
@@ -1006,7 +1183,7 @@ impl Runner {
     }
 
     async fn mirror_committee_event(&self, event: &Event) -> Result<(), HubError> {
-        if event.is_simulated() {
+        if event.is_simulated() || self.hub.is_committee_private(&event.committee).await? {
             return Ok(());
         }
         let should_mirror = (event.kind == Kind::Answer && !is_provisional(event))
@@ -1124,8 +1301,30 @@ struct Slash<'a> {
     args: &'a str,
 }
 
+fn strip_leading_mentions(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let Some(after_at) = trimmed.strip_prefix('@') else {
+            return trimmed;
+        };
+        if after_at.is_empty() || after_at.starts_with(char::is_whitespace) {
+            return trimmed;
+        }
+        let end = after_at
+            .find(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，'))
+            .unwrap_or(after_at.len());
+        let next = after_at[end..]
+            .trim_start_matches([':', '：', ',', '，'])
+            .trim_start();
+        if next.is_empty() {
+            return trimmed;
+        }
+        s = next;
+    }
+}
+
 fn parse_slash(text: &str) -> Option<Slash<'_>> {
-    let trimmed = text.trim();
+    let trimmed = strip_leading_mentions(text.trim());
     let rest = trimmed
         .strip_prefix('/')
         .or_else(|| trimmed.strip_prefix('／'))?;

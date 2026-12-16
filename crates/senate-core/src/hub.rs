@@ -224,6 +224,22 @@ pub trait Hub: Send + Sync + 'static {
     /// whether cross-principal questions will be judged by a model.
     fn set_built_in_triage(&self, _enabled: bool) {}
 
+    /// Record a per-committee `<committee>.secretary.toml` `Duty::Triage`
+    /// override for the built-in session.
+    fn set_built_in_committee_triage(&self, _committee: &CommitteeId, _enabled: bool) {}
+
+    /// Whether `committee` is currently marked private (`CommitteeVisibility`).
+    async fn is_committee_private(&self, committee: &CommitteeId) -> Result<bool, HubError> {
+        let vis = scan(
+            self,
+            committee,
+            crate::VisibilityFold::default(),
+            crate::VisibilityFold::observe,
+        )
+        .await?;
+        Ok(vis.is_private())
+    }
+
     /// Explicitly seat or unseat an agent on `committee`. When unseating with
     /// `keep_alias == false`, the hub also releases the agent's aliases on
     /// `committee`. The default refuses; the server implements it so the

@@ -700,6 +700,10 @@ async fn me(State(st): St, headers: HeaderMap) -> Response {
                 seat_duty_policy: Default::default(),
                 managed_senators: vec![],
                 private: vec![],
+                person_kind: inner
+                    .roster
+                    .principal(&name(&h))
+                    .map_or(senate_core::PrincipalKind::Person, |p| p.kind),
                 person: name(&h),
                 senate: inner.senate.clone(),
                 parent: inner.parent.clone(),

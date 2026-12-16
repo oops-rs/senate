@@ -162,6 +162,10 @@ impl PrincipalKind {
     pub fn is_person(self) -> bool {
         matches!(self, Self::Person)
     }
+
+    pub fn is_person_ref(&self) -> bool {
+        self.is_person()
+    }
 }
 
 fn is_default_kind(kind: &PrincipalKind) -> bool {
@@ -1245,6 +1249,14 @@ impl Roster {
     /// Whether `address` names a person here.
     pub fn is_person_address(&self, address: &Address) -> bool {
         address.as_senator().is_some_and(|s| self.is_person(s))
+    }
+
+    /// Whether `address` names a human person (`PrincipalKind::Person`) here,
+    /// excluding `Team`, `Service`, agents, and guests.
+    pub fn is_human_person_address(&self, address: &Address) -> bool {
+        address
+            .as_senator()
+            .is_some_and(|s| self.is_human_person(s))
     }
 
     /// Whether `address` names an agent: a senator that is not a person

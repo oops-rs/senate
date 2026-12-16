@@ -161,6 +161,17 @@ impl SeatGrant {
     /// `event.committee == grant.committee`, expiry within `(0, 90d]` from
     /// `event.ts`, `grantee` is a person, and `target_seat` is not a person.
     pub fn grant_of(event: &Event, people: &People) -> Option<Self> {
+        Self::grant_of_with_humans(event, people, people)
+    }
+
+    /// Like [`SeatGrant::grant_of`], distinguishing all listed principals
+    /// (`people`, none of whom may be `target_seat`) from strictly human
+    /// principals (`human_people`, required for both `granted_by` and `grantee`).
+    pub fn grant_of_with_humans(
+        event: &Event,
+        people: &People,
+        human_people: &People,
+    ) -> Option<Self> {
         if event.kind != Kind::Note
             || event.thread.is_some()
             || event.on_behalf_of.is_some()
@@ -169,11 +180,14 @@ impl SeatGrant {
             return None;
         }
         let grant = Self::of(event)?;
-        let author = event.from.as_senator().filter(|s| people.is_person(s))?;
+        let author = event
+            .from
+            .as_senator()
+            .filter(|s| human_people.is_person(s))?;
         (author.name() == &grant.granted_by
             && event.committee == grant.committee
             && grant.check_bounds(event.ts).is_ok()
-            && people.contains(&grant.grantee)
+            && human_people.contains(&grant.grantee)
             && !people.is_person(&grant.target_seat))
         .then_some(grant)
     }
@@ -309,6 +323,7 @@ pub struct SeatGrantsPage {
 #[derive(Debug, Clone, Default)]
 pub struct SeatGrantFold {
     people: People,
+    human_people: People,
     head: Seq,
     grants: BTreeMap<EventId, SeatGrantRecord>,
     /// Verified revocations by people other than `granted_by`/`grantee`,
@@ -319,8 +334,14 @@ pub struct SeatGrantFold {
 
 impl SeatGrantFold {
     pub fn new(people: People) -> Self {
+        let human_people = people.clone();
+        Self::with_human_people(people, human_people)
+    }
+
+    pub fn with_human_people(people: People, human_people: People) -> Self {
         Self {
             people,
+            human_people,
             head: Seq::ZERO,
             grants: BTreeMap::new(),
             other_revocations: Vec::new(),
@@ -345,7 +366,8 @@ impl SeatGrantFold {
         }
         self.head = event.seq;
         if event.meta.contains_key(meta::SEAT_GRANT)
-            && let Some(grant) = SeatGrant::grant_of(event, &self.people)
+            && let Some(grant) =
+                SeatGrant::grant_of_with_humans(event, &self.people, &self.human_people)
         {
             let pre_revoked = self
                 .other_revocations
@@ -372,7 +394,7 @@ impl SeatGrantFold {
                 });
         }
         if event.meta.contains_key(meta::SEAT_GRANT_REVOKE)
-            && let Some(rev) = SeatGrantRevocation::verified(event, &self.people)
+            && let Some(rev) = SeatGrantRevocation::verified(event, &self.human_people)
         {
             if let Some(record) = self.grants.get_mut(&rev.grant_id) {
                 if record.grant.committee == rev.committee && record.revoked.is_none() {
