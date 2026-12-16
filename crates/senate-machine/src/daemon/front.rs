@@ -136,7 +136,7 @@ impl Front {
         self.locate_with_activity(selector, true)
     }
 
-    fn locate_with_activity(
+    pub(super) fn locate_with_activity(
         &self,
         selector: &SessionSelector,
         touch: bool,
@@ -1330,6 +1330,7 @@ macro_rules! request_selector {
             | Request::Send { session, .. }
             | Request::Secretaries { session, .. }
             | Request::SecretaryWork { session, .. }
+            | Request::SessionContext { session, .. }
             | Request::ChairDocket { session, .. }
             | Request::ChairLedger { session, .. }
             | Request::ChairRoute { session, .. }

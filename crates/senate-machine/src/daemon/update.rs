@@ -344,7 +344,8 @@ pub(crate) fn counts_as_write(request: &Request) -> bool {
             | Request::Machines
             | Request::Sessions
             | Request::Stats { .. }
-            | Request::SessionHistory { .. }
+            | Request::SessionContext { .. }
+        | Request::SessionHistory { .. }
             | Request::SessionSearch { .. }
             | Request::Timeline { .. }
             | Request::CommitteeThreads { .. }

@@ -444,6 +444,7 @@ pub(super) fn refusal(request: &Request) -> Option<IpcError> {
         | Request::SessionDrop { .. }
         | Request::SessionFileRead { .. }
         | Request::Stats { .. }
+        | Request::SessionContext { .. }
         | Request::SessionHistory { .. }
         | Request::SessionSearch { .. }
         | Request::SessionForget { .. }

@@ -611,6 +611,12 @@ pub(super) fn prefix_option<T: Clone + Send + Sync + 'static>(name: &str) -> Opt
     action.try_get_one::<T>(name).ok().flatten().cloned()
 }
 
+pub(super) fn context() -> Vec<CompletionCandidate> {
+    let mut choices = history();
+    choices.push(CompletionCandidate::new("chair"));
+    choices
+}
+
 pub(super) fn history() -> Vec<CompletionCandidate> {
     let roles = request::<Vec<String>>(&Request::SessionRoleNames).unwrap_or_default();
     let rows = request::<ipc::SessionHistoryReply>(&Request::SessionHistory {

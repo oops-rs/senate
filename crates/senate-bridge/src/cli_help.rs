@@ -36,6 +36,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
             "directory",
             "thread",
             "session",
+            "context",
             "senator",
             "desk",
             "batch",
