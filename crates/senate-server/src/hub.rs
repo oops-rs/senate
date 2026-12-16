@@ -536,6 +536,7 @@ impl ServerHub {
     /// Register (or register again) a child Senate, kept in the store.
     /// The caller has checked who may.
     pub async fn register_child(&self, child: ChildSenate) -> Result<ChildSenate, HubError> {
+        let _guard = self.secretary_gate.lock().await;
         registry::put_child(self.store.as_ref(), &child)
             .await
             .map_err(log_error)?;
@@ -568,6 +569,9 @@ impl ServerHub {
         mut seats: Vec<ChildSeat>,
     ) -> Option<ChildSenate> {
         let policies = self.child_policies(&seats).await;
+        // Child presence isn't a log event. Order its publication with
+        // Secretary validation and append, always before taking aliases.
+        let guard = self.secretary_gate.lock().await;
         let aliases = self.aliases.read().await;
         let updated = {
             let mut children = self
@@ -590,6 +594,7 @@ impl ServerHub {
             child.clone()
         };
         drop(aliases);
+        drop(guard);
         if let Ok(open) = self.committees().await {
             for committee in open {
                 if let Err(error) = self.close_gone_seat_questions(&committee).await {

@@ -320,6 +320,38 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
+    async fn returning_child_cannot_change_presence_mid_submission() {
+        let alice = Name::new("alice").unwrap();
+        let roster = RosterConfig {
+            principals: vec![Principal::new(alice.clone())],
+            ..Default::default()
+        };
+        let running = Server::start(
+            ServerConfig::new(roster, Vec::new()),
+            Arc::new(MemoryStore::new()),
+        )
+        .await
+        .unwrap();
+        let hub = running.hub.clone();
+        let name = Name::new("south").unwrap();
+        let mut child =
+            senate_core::ChildSenate::new(name.clone(), SenatorName::new(alice).unwrap());
+        let offline = chrono::Utc::now() - ChronoDuration::minutes(10);
+        child.last_seen = Some(offline);
+        hub.register_child(child).await.unwrap();
+        // secretary_work holds this from discovery validation through append.
+        let submitting = hub.secretary_gate.lock().await;
+        let returning = hub.set_child_seats(&name, vec![]);
+        tokio::pin!(returning);
+        assert!(futures::poll!(&mut returning).is_pending());
+        assert_eq!(hub.child(&name).unwrap().last_seen, Some(offline));
+        drop(submitting);
+        assert!(returning.await.unwrap().last_seen > Some(offline));
+        running.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
     async fn writer_rejects_intervening_append_but_accepts_current_head() {
         let roster = RosterConfig {
             principals: vec![Principal::new(Name::new("alice").unwrap())],
