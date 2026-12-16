@@ -24,6 +24,7 @@ bench = false
 
 [dependencies]
 senate-bridge = { workspace = true }
+agentamer = { workspace = true, features = ["acp-test-support"] }
 senate-acp = { workspace = true, features = ["fake"] }
 anyhow = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "io-std"] }

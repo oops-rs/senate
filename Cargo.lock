@@ -2625,6 +2625,7 @@ dependencies = [
 name = "senate"
 version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -2640,7 +2641,6 @@ dependencies = [
  "rusqlite",
  "rustix",
  "senate-a2a",
- "senate-acp",
  "senate-bridge",
  "senate-core",
  "senate-log",
@@ -2728,6 +2728,7 @@ dependencies = [
 name = "senate-bridge"
 version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -2785,6 +2786,7 @@ dependencies = [
 name = "senate-e2e"
 version = "0.38.0"
 dependencies = [
+ "agentamer",
  "anyhow",
  "chrono",
  "ractor",
