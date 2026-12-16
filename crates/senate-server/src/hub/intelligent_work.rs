@@ -710,6 +710,7 @@ impl ServerHub {
         }
         // Reconcile the authorized slice in one registry pass. An absence
         // can recur, so retire stale leases and issue fresh ids on return.
+        let mut completed_bursts = BTreeSet::new();
         let mut inputs = self.discover_locked(person, actor, committee, kind).await?;
         let now = senate_log::now();
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
@@ -728,6 +729,13 @@ impl ServerHub {
                     .await?
             {
                 continue;
+            }
+            // Aging older chat out of the lookback changes the evidence key,
+            // but the proposal identity depends only on the last chat.
+            if record.item.kind == IntelligentTaskKind::AgreementCheck
+                && record.item.state == IntelligentTaskState::Completed
+            {
+                completed_bursts.insert((record.item.committee.clone(), record.item.through_seq));
             }
             if record.item.state != IntelligentTaskState::Cancelled
                 && let Some(key) = record.discovery_key()
@@ -767,6 +775,11 @@ impl ServerHub {
             out.push(record.item);
         }
         for spec in inputs.into_values() {
+            if spec.kind == IntelligentTaskKind::AgreementCheck
+                && completed_bursts.contains(&(spec.committee.clone(), spec.through_seq))
+            {
+                continue;
+            }
             if self
                 .worker_authorized_for_task(person, actor, &spec.committee, Some(spec.kind))
                 .await?
@@ -1067,7 +1080,13 @@ impl ServerHub {
                     "task lease expired during validation".into(),
                 ));
             }
-            Ok(Some(self.commit_if_head(event, head).await?.event.seq))
+            let appended = self.commit_if_head(event, head).await?;
+            if appended.duplicate {
+                return Err(SecretaryWorkError::Conflict(
+                    "a prior decision already occupies this effect".into(),
+                ));
+            }
+            Ok(Some(appended.event.seq))
         };
         let allowed_refs: BTreeSet<Seq> = item.input_refs.iter().copied().collect();
         match submission {

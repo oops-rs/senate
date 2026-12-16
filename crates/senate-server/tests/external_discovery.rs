@@ -87,6 +87,18 @@ fn submit(item: &IntelligentTaskItem, submission: ResultDraft) -> Op {
     }
 }
 
+fn chat(who: &str, group: &str) -> NewEvent {
+    NewEvent::new(committee(), Kind::Chat, person_addr(who), "Friday works").with_source(Source {
+        platform: "chat".into(),
+        group_id: group.into(),
+        group_name: None,
+        simulated: false,
+        sender_is_bot: false,
+        sender_bot_id: None,
+        simulated_by: None,
+    })
+}
+
 fn question(from: &str, to: Address) -> NewEvent {
     NewEvent::new(
         committee(),
@@ -128,16 +140,7 @@ async fn desk_discovers_four_kinds_and_replays_effects_after_restart() {
         .seq;
     let mut refs = Vec::new();
     for (who, group) in [("bob", "room"), ("carol", "other"), ("alice", "room")] {
-        let chat = NewEvent::new(committee(), Kind::Chat, person_addr(who), "Friday works")
-            .with_source(Source {
-                platform: "chat".into(),
-                group_id: group.into(),
-                group_name: None,
-                simulated: false,
-                sender_is_bot: false,
-                sender_bot_id: None,
-                simulated_by: None,
-            });
+        let chat = chat(who, group);
         let event = hub.append(chat).await.unwrap().event;
         if group == "room" {
             refs.push(event.seq);
@@ -569,5 +572,46 @@ async fn recover_effect_before_poll_can_cancel_a_claim_after_failed_receipt() {
         server.running.hub.head(&committee()).await.unwrap(),
         before.next()
     );
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn aging_out_an_old_chat_does_not_reoffer_the_same_agreement() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir.path().join("desk.db")).await;
+    let hub = &server.running.hub;
+    for who in ["alice", "bob", "alice"] {
+        hub.append(chat(who, "room")).await.unwrap();
+    }
+    for _ in 3..400 {
+        hub.append(note("unrelated")).await.unwrap();
+    }
+    let kind = Some(Task::AgreementCheck);
+    let tasks = list(&server, "desk", kind).await;
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.input_refs.len(), 3);
+    claim(&server, "desk", task).await;
+    let op = submit(
+        task,
+        ResultDraft::AgreementCheck {
+            summary: Some("Friday".into()),
+            refs: task.input_refs.clone(),
+        },
+    );
+    let Reply::IntelligentTaskSaved { task, duplicate } = ok(&server, "desk", op).await else {
+        panic!()
+    };
+    assert!(!duplicate);
+    let seq = task.result_seq.unwrap();
+    assert_eq!(seq.0, 401);
+    let event = hub.get(&committee(), seq).await.unwrap().unwrap();
+    assert_eq!(event.body, "Friday");
+    assert_eq!(event.meta[meta::ACTED_BY], "desk");
+    assert!(list(&server, "desk", kind).await.is_empty());
+    hub.append(chat("bob", "room")).await.unwrap();
+    let fresh = list(&server, "desk", kind).await;
+    assert_eq!(fresh.len(), 1);
+    assert_ne!(fresh[0].id, task.id);
     server.running.shutdown().await.unwrap();
 }
