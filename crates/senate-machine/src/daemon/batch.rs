@@ -72,45 +72,6 @@ impl Shared {
         own_person || relayed_own_person
     }
 
-    pub(super) fn is_known_own_agent_request(&self, event: &Event) -> bool {
-        if !lock(&self.person_kind).is_person()
-            || event.is_simulated()
-            || event
-                .source
-                .as_ref()
-                .is_some_and(|s| s.simulated || s.sender_is_bot)
-        {
-            return false;
-        }
-        if lock(&self.triage_notes)
-            .get(&(event.committee.clone(), event.seq))
-            .and_then(|t| t.rule.as_deref())
-            == Some(senate_core::RULE_OWN_AGENT)
-        {
-            return true;
-        }
-        if event.on_behalf_of.is_some() {
-            return false;
-        }
-        let Some(caller) = event.from.as_senator() else {
-            return false;
-        };
-        if lock(&self.server_own_agents).contains(caller) {
-            return true;
-        }
-        if self.config.managed.seats().any(|s| &s.name == caller)
-            || self
-                .config
-                .a2a_secretaries
-                .iter()
-                .any(|s| &s.name == caller)
-        {
-            return true;
-        }
-        self.served_agents()
-            .is_ok_and(|agents| agents.contains(caller))
-    }
-
     /// Whether `event` is a root `Kind::Request` that has no separate
     /// server-verified execution envelope and was not written by this
     /// machine's own human person.
@@ -167,10 +128,9 @@ impl Shared {
             return self.cancel_batch(item, ACTION_DISPATCH_EXPIRED, "action dispatch expired");
         }
 
-        // b) SeatGrant verification & revocation / expiry check for every
-        // non-own-person/non-own-agent root request, regardless of whether a
-        // triage note arrived before wait expiry.
-        if self.is_non_own_person_seat_request(event) && !self.is_known_own_agent_request(event) {
+        // Sharing an owner does not let an agent act as that person, even
+        // if an old triage note says own_agent.
+        if self.is_non_own_person_seat_request(event) {
             // The persisted verdict outlives the bounded triage cache. Recover
             // the Speaker note before fetching current grants after a restart.
             let people = self.people();
