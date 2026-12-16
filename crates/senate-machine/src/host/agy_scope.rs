@@ -569,6 +569,7 @@ mod tests {
             let status = git(&cwd, &["status", "--porcelain", "-uall"])?;
             assert!(status.contains("?? .senate/notes"), "{status}");
             assert!(!status.contains(".senate/runtime"), "{status}");
+            owner.unlock()?;
             drop(owner);
             assert!(super::super::remove_if_ended(&private)?);
             assert!(!senate.join("runtime").exists());
