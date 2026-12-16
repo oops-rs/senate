@@ -5,12 +5,12 @@ sizes are in bytes. Runtime tests used debug builds, temporary homes and
 synthetic data. The [ACP](acp-migration.md) and [context](context.md)
 guides describe permissions, privacy and differences in usage accounting.
 
-The review pass on 2026-12-16 covers production commit `795b332e`. It
-repeated the release size measurement, formatting, version check, Clippy,
-rustdoc and the seven targeted test commands identified below. Dependency
-counts, physical line counts, installed-agent runs, external packaging
-probes and runtime measurements describe the earlier integration through
-`4821eef8`. The lockfile and manifests did not change during review.
+The final review on 2026-12-16 covers production commit `50fc4a42`. It
+repeated the release size measurement, dependency counts, formatting,
+version check, Clippy, rustdoc and the seven targeted test commands below.
+Physical line counts, installed-agent runs, external packaging probes and
+runtime measurements describe the earlier integration through `4821eef8`.
+The lockfile and manifests did not change during review.
 
 ## Build and dependency cost
 
@@ -21,7 +21,8 @@ probes and runtime measurements describe the earlier integration through
 | ACP only `b0400074` | 20 | 313 | 412 | 31,070,224 | 48,887,968 |
 | Integrated before review | 20 | 314 | 414 | 31,272,112 | 49,498,320 |
 | After review `795b332e` | 20 | 314 | 414 | 31,351,664 | 49,584,944 |
-| After review vs baseline | −1 | 0 | +1 | +457,424 | +818,640 |
+| Final review `50fc4a42` | 20 | 314 | 414 | 31,352,048 | 49,594,160 |
+| Final review vs baseline | −1 | 0 | +1 | +457,808 | +827,856 |
 
 Baseline and foundation sizes came from the prior measurements. The
 foundation lock change only replaces Agentamer. Local ACP-only and combined
@@ -109,7 +110,7 @@ from builds with the original bound and four test threads.
 
 | Arguments | Passed | Ignored |
 | --- | ---: | ---: |
-| `-p senate-machine --lib -- --test-threads=4` | 1,183 | 5 |
+| `-p senate-machine --lib -- --test-threads=4` | 1,190 | 5 |
 | `-p senate-bridge --lib` | 182 | 0 |
 | `-p senate-ipc` | 18 | 0 |
 | `-p senate-e2e --test acp_lifecycle` | 3 | 0 |
