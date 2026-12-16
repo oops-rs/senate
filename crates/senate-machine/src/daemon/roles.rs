@@ -1182,8 +1182,9 @@ impl Shared {
     /// event queued for `agent` to cover, so the push carries what to
     /// answer from ([`format::COVER_NOTES_META`]). None found: the push
     /// says so.
-    pub(crate) async fn with_cover_notes(&self, events: &mut [Event]) {
-        for event in events {
+    pub(super) async fn with_cover_notes(&self, items: &mut [QueueItem]) {
+        for item in items {
+            let event = &mut item.event;
             let Some(principal) = format::cover_principal(event) else {
                 continue;
             };

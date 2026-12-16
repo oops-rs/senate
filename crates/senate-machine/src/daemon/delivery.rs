@@ -647,12 +647,6 @@ impl Shared {
     /// session is its agent's. Returns whether another pass is needed
     /// (items held back, or the session turned out gone).
     async fn deliver_to(&self, session: &Session, items: Vec<QueueItem>) -> anyhow::Result<bool> {
-        // A batch dispatch is checked against its plan again right before
-        // it is handed over, and at most once ([`super::batch`]).
-        let items = self.recheck_batches(items).await?;
-        if items.is_empty() {
-            return Ok(false);
-        }
         let _binding = self.session_bindings.read().await;
         let sid = session.session_id.as_str();
         let agent = &session.agent;
@@ -673,12 +667,27 @@ impl Shared {
         }) {
             return Ok(true);
         }
+        let push = self.can_push(session)?;
+        let mut items = items;
+        if push {
+            // Keep the items cancellable throughout asynchronous preparation.
+            // Nothing awaits between the final check, claim and transport.
+            items.iter_mut().for_each(Self::clear_delivery_notes);
+            self.with_cover_notes(&mut items).await;
+            self.with_ledger_hint(agent, &mut items).await;
+            self.refresh_display_aliases().await;
+            self.watch_claude_handoff(session).await;
+        }
+        let items = self.recheck_batches(items).await?;
+        if items.is_empty() {
+            return Ok(false);
+        }
         let keys: Vec<ItemKey> = items
             .iter()
             .filter(|i| &i.agent == agent && self.can_deliver_conference_item(i))
             .map(QueueItem::key)
             .collect();
-        if !self.can_push(session)? {
+        if !push {
             // Nothing can be pushed to it, so what is routed to it waits for
             // its next hook. Hold it straight from pending: were it in
             // flight first, a hook running just then would find nothing and
@@ -739,8 +748,6 @@ impl Shared {
             .map(|i| self.annotate(agent, i.event))
             .collect();
         events.sort_by(|a, b| (&a.committee, a.seq).cmp(&(&b.committee, b.seq)));
-        self.with_cover_notes(&mut events).await;
-        self.with_ledger_hint(agent, &mut events).await;
         let Some(committee) = events.first().map(|e| e.committee.clone()) else {
             return Ok(false);
         };
@@ -754,7 +761,6 @@ impl Shared {
                 .iter()
                 .any(|k| resent.contains(k)),
         };
-        self.refresh_display_aliases().await;
         let rendered = format::render_push_noting(
             &events[..take],
             &self.reader(agent),
@@ -776,7 +782,6 @@ impl Shared {
             events,
             text: rendered.text,
         };
-        self.watch_claude_handoff(session).await;
         self.note_attempt(sid);
         let report = self.ladder.deliver(session, &batch).await;
         tracing::debug!(session = sid, attempts = ?report.attempts, "delivery ladder");
@@ -1039,7 +1044,7 @@ impl Shared {
     /// Code session on its committee. The item is in flight for it until it
     /// exits. A question for an agent with no Claude Code session on record
     /// (a Codex agent) waits: only Claude Code sessions can be forked.
-    fn spawn_companion(self: &Arc<Self>, item: QueueItem) -> Result<(), StoreError> {
+    fn spawn_companion(self: &Arc<Self>, mut item: QueueItem) -> Result<(), StoreError> {
         let key = item.key();
         lock(&self.companion_tried).insert(key.clone());
         let committee = item.event.committee.clone();
@@ -1070,6 +1075,7 @@ impl Shared {
             redelivered: item.redelivered,
             ..format::PushNotes::default()
         };
+        Self::clear_delivery_notes(&mut item);
         let event = self.annotate(&agent, item.event);
         let pushed = format::render_push_noting(
             std::slice::from_ref(&event),

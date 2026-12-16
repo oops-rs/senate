@@ -1026,23 +1026,7 @@ impl Shared {
             .map_or(0, |(_, text)| text.chars().count() + 2)
             + owed.as_ref().map_or(0, |(_, room)| *room);
         self.refresh_display_aliases().await;
-        let (mut context, delivered) = self
-            .hook_context(
-                &session,
-                context_event,
-                first_turn,
-                brief.as_ref(),
-                chair.as_ref(),
-                reserved,
-            )
-            .await?;
-        if let Some((owed, _)) = owed {
-            context = Some(match context {
-                Some(text) => format!("{text}\n\n{owed}"),
-                None => owed,
-            });
-        }
-        if native
+        let alias_note = if native
             && !changed_host_context
             && (source != AgentSource::Harness || hint.as_str() != report.runtime.as_str())
         {
@@ -1055,7 +1039,7 @@ impl Shared {
             if matches!(alias, Ok(Ok(_))) {
                 self.forget_aliases();
             }
-            let note = match alias {
+            match alias {
                 Ok(Ok(name)) if report.event == HookEvent::SessionStart => {
                     Some(match self.locale {
                         Locale::En => format!(
@@ -1085,13 +1069,31 @@ impl Shared {
                         ),
                     })
                 }
-            };
-            if let Some(note) = note {
-                context = Some(match context {
-                    Some(text) => format!("{text}\n\n{note}"),
-                    None => note,
-                });
             }
+        } else {
+            None
+        };
+        let (mut context, delivered) = self
+            .hook_context(
+                &session,
+                context_event,
+                first_turn,
+                brief.as_ref(),
+                chair.as_ref(),
+                reserved,
+            )
+            .await?;
+        if let Some((owed, _)) = owed {
+            context = Some(match context {
+                Some(text) => format!("{text}\n\n{owed}"),
+                None => owed,
+            });
+        }
+        if let Some(note) = alias_note {
+            context = Some(match context {
+                Some(text) => format!("{text}\n\n{note}"),
+                None => note,
+            });
         }
         // The worktree's branch changed under this session since it last
         // spoke: say what it is bound to now.
@@ -1106,6 +1108,9 @@ impl Shared {
             }
             _ => context,
         };
+        // The queue handoff commits at claim_for_hook. Only then acknowledge
+        // the separate reminder: the server rechecks team membership and
+        // clears its durable pending record, so a failed claim must precede it.
         if let Some((reminder, text)) = reminder
             && context.as_ref().map_or(0, |body| body.chars().count()) + reserved
                 <= HOOK_CONTEXT_MAX
@@ -1337,7 +1342,7 @@ impl Shared {
         })
     }
 
-    async fn hook_context(
+    pub(super) async fn hook_context(
         &self,
         session: &Session,
         event: HookEvent,
@@ -1360,13 +1365,10 @@ impl Shared {
         let hosted_start = !first_turn
             && event == HookEvent::SessionStart
             && self.store.session_host(sid).map_err(internal)?.is_some();
-        let items = if hosted_start {
+        let mut items = if hosted_start {
             Vec::new()
         } else {
-            let items = self.hook_items(session, &committee)?;
-            // A batch dispatch is checked against its plan again right
-            // before a hook hands it over ([`super::batch`]).
-            self.recheck_batches(items).await.map_err(internal)?
+            self.hook_items(session, &committee)?
         };
 
         let mut parts = Vec::new();
@@ -1439,18 +1441,20 @@ impl Shared {
         let mut delivered = 0;
         if !items.is_empty() {
             self.watch_claude_handoff(session).await;
+            items.iter_mut().for_each(Self::clear_delivery_notes);
+            self.with_ledger_hint(agent, &mut items).await;
+            let items = self.recheck_batches(items).await.map_err(internal)?;
             let dropped = self.store.dropped(agent, &committee).map_err(internal)?;
             let resent: Vec<ItemKey> = items
                 .iter()
                 .filter(|i| &i.agent == agent && i.redelivered)
                 .map(QueueItem::key)
                 .collect();
-            let mut events: Vec<Event> = items
+            let events: Vec<Event> = items
                 .into_iter()
                 .filter(|i| &i.agent == agent)
                 .map(|i| self.annotate(agent, i.event))
                 .collect();
-            self.with_ledger_hint(agent, &mut events).await;
             // Sized with the note when anything offered was re-sent, so the
             // batch still fits once it is said.
             let fit = format::render_push_noting(

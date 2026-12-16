@@ -891,39 +891,16 @@ impl Shared {
             }
             changed = true;
         }
-        if let Some(revoke) = senate_core::SeatGrantRevocation::verified(event, &self.people()) {
-            let grant_needle = revoke.grant_id.to_string();
-            for item in self.store.waiting_for(agent)? {
-                if item.event.committee == event.committee
+        // A shared verdict can name several seats' grants. Only the
+        // authoritative per-seat delivery check can refuse this copy.
+        if senate_core::SeatGrantRevocation::verified(event, &self.people()).is_some()
+            && self.store.waiting_for(agent)?.iter().any(|item| {
+                item.event.committee == event.committee
                     && self.is_non_own_person_seat_request(&item.event)
-                {
-                    let matched_revoked_grant = lock(&self.triage_notes)
-                        .get(&(item.event.committee.clone(), item.event.seq))
-                        .and_then(|t| t.reason.as_deref())
-                        .is_some_and(|why| why.contains(&grant_needle));
-                    if matched_revoked_grant {
-                        let cancelled = self.store.cancel(
-                            Some(agent),
-                            &item.event.committee,
-                            item.event.seq,
-                            true,
-                            super::batch::SEAT_GRANT_REFUSED,
-                        )?;
-                        if !cancelled.is_empty() {
-                            tracing::info!(
-                                %agent,
-                                committee = %event.committee,
-                                root = %item.event.seq,
-                                grant_id = %revoke.grant_id,
-                                "a person revoked the seat grant; its waiting request is not pushed"
-                            );
-                        }
-                    } else {
-                        self.batch_recheck_due(Instant::now());
-                    }
-                    changed = true;
-                }
-            }
+            })
+        {
+            self.batch_recheck_due(Instant::now());
+            changed = true;
         }
         if let Some(revoke) = senate_core::BatchPlanRevocation::verified(event, &self.people()) {
             // A person ended a plan: its dispatches not yet pushed never are,
@@ -1162,6 +1139,20 @@ impl Shared {
         Ok(routing::choose(event, cands, routing::cwd_contains))
     }
 
+    /// Strip untrusted enrichment before local preparation. Keep the desk
+    /// routing mark intact until the last authorization check.
+    pub(super) fn clear_delivery_notes(item: &mut QueueItem) {
+        let event = &mut item.event;
+        event.meta.remove(format::LEDGER_HINT_META);
+        // The daemon's own mark on a question queued for a secretary to
+        // cover stands; on anything addressed to the agent itself it is
+        // not ours.
+        if event.is_directed_to(&Address::senator(&item.agent)) {
+            event.meta.remove(format::COVER_META);
+        }
+        event.meta.remove(format::COVER_NOTES_META);
+    }
+
     /// The event as pushed to `agent`: for reassigned work it says whose
     /// message it was; a root that went through triage carries the verdict
     /// in `meta.triage`, so its header can say so (`unsure` when none came
@@ -1187,14 +1178,6 @@ impl Shared {
         event.meta.remove(format::COVERING_META);
         event.meta.remove(format::SPEAKER_META);
         event.meta.remove(format::CHAIR_META);
-        event.meta.remove(format::LEDGER_HINT_META);
-        // The daemon's own mark on a question queued for a secretary to
-        // cover stands; on anything addressed to the agent itself it is
-        // not ours.
-        if event.is_directed_to(&Address::senator(agent)) {
-            event.meta.remove(format::COVER_META);
-        }
-        event.meta.remove(format::COVER_NOTES_META);
         if !event.is_directed_to(&Address::senator(agent)) && self.for_chair(agent, &event) {
             event.meta.insert(
                 format::CHAIR_META.into(),
@@ -2664,6 +2647,7 @@ mod tests {
     }
 
     struct AuthMockState {
+        preparation: Mutex<Option<Arc<Notify>>>,
         me: Mutex<serde_json::Value>,
         seat_grants: Mutex<serde_json::Value>,
         events: Mutex<Vec<Event>>,
@@ -2674,6 +2658,7 @@ mod tests {
         timing: Timing,
     ) -> (Arc<Shared>, Arc<ConferencePushes>, Arc<AuthMockState>) {
         let state = Arc::new(AuthMockState {
+            preparation: Mutex::new(None),
             me: Mutex::new(serde_json::json!({
                 "person": "alice",
                 "senate": "acme",
@@ -2704,7 +2689,19 @@ mod tests {
         let local: client::LocalTransport = Arc::new(move |request| {
             let mock = mock.clone();
             async move {
+                if matches!(
+                    request.url().path(),
+                    "/v1/committee-aliases" | "/v1/committees/office/agendas"
+                ) {
+                    let gate = lock(&mock.preparation).take();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                }
                 let body = match request.url().path() {
+                    "/v1/committees/office/agendas" => {
+                        r#"{"committee":"office","agendas":[]}"#.to_owned()
+                    }
                     "/v1/committees/project/chair" => r#"{"committee":"project"}"#.to_owned(),
                     "/v1/committee-aliases" => "{}".to_owned(),
                     "/v1/me" => lock(&mock.me).to_string(),
@@ -2763,6 +2760,180 @@ mod tests {
         let me: senate_core::api::Me = serde_json::from_value(lock(&state.me).clone()).unwrap();
         shared.note_senate(&me);
         (shared, pushes, state)
+    }
+
+    #[tokio::test]
+    async fn desk_revoked_during_alias_refresh_never_reaches_transport() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, pushes, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let agent: SenatorName = "worker".parse()?;
+        let project = "project".parse::<CommitteeId>()?;
+        shared
+            .store
+            .upsert_session(&conference_session(home.path(), &agent, &project))?;
+        shared.set_office(Some(senate_core::Office {
+            speaker: "senator::alice".parse()?,
+            kind: senate_core::SenatorKind::Person,
+            desk: vec![agent.clone()],
+            built_in: None,
+            execution_proxies: Vec::new(),
+        }));
+        let desk = NewEvent::new(project.clone(), Kind::Question, shared.person(), "desk")
+            .to(Address::Speaker)
+            .with_meta(format::SPEAKER_META, serde_json::json!("senate"))
+            .into_event(Seq(1), chrono::Utc::now());
+        shared.store.enqueue(&agent, &desk)?;
+        let gate = Arc::new(Notify::new());
+        *lock(&mock.preparation) = Some(gate.clone());
+        let pass = shared.delivery_pass();
+        tokio::pin!(pass);
+        assert!(futures::poll!(&mut pass).is_pending());
+        assert!(lock(&mock.preparation).is_none());
+        shared.set_office(None);
+        gate.notify_one();
+        pass.await?;
+        assert!(seqs(&pushes).is_empty());
+        assert_eq!(
+            shared
+                .store
+                .item(&agent, &project, desk.seq)?
+                .unwrap()
+                .status,
+            ItemStatus::Cancelled
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_revoked_during_hook_agenda_never_reaches_context() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let agent = "worker".parse()?;
+        let project = "project".parse::<CommitteeId>()?;
+        let session =
+            shared
+                .store
+                .upsert_session(&conference_session(home.path(), &agent, &project))?;
+        lock(&mock.me)["office"] = serde_json::json!({
+            "speaker":"senator::alice", "kind":"person", "desk":["desk-sec"],
+            "execution_proxies":[{"secretary":"desk-sec"}]
+        });
+        let auth = senate_core::ExecutionAuthPayload {
+            authorized_by: "alice".parse()?,
+            mode: senate_core::ExecutionAuthMode::SecretaryProxy {
+                secretary: "desk-sec".parse()?,
+            },
+            note: None,
+            target_event_id: None,
+        };
+        let req = NewEvent::new(
+            project.clone(),
+            Kind::Request,
+            Address::Speaker,
+            "proxy-work",
+        )
+        .to(Address::senator(&agent))
+        .with_meta(meta::EXECUTION_AUTH, auth.value())
+        .into_event(Seq(1), chrono::Utc::now());
+        shared.store.enqueue(&agent, &req)?;
+        let gate = Arc::new(Notify::new());
+        *lock(&mock.preparation) = Some(gate.clone());
+        let hook = shared.hook_context(&session, HookEvent::SessionStart, true, None, None, 0);
+        tokio::pin!(hook);
+        assert!(futures::poll!(&mut hook).is_pending());
+        assert!(lock(&mock.preparation).is_none());
+        lock(&mock.me)["office"]["execution_proxies"] = serde_json::json!([]);
+        gate.notify_one();
+        let (text, delivered) = hook.await.unwrap();
+        assert_eq!(delivered, 0);
+        assert!(!text.unwrap_or_default().contains("proxy-work"));
+        assert_eq!(
+            shared
+                .store
+                .item(&agent, &project, req.seq)?
+                .unwrap()
+                .status,
+            ItemStatus::Cancelled
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_seat_revocation_only_refuses_the_affected_seat() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (shared, _, mock) = auth_recheck_fixture(home.path(), Timing::default());
+        let project: CommitteeId = "project".parse()?;
+        let now = chrono::Utc::now();
+        let seats: [SenatorName; 2] = ["worker".parse()?, "other".parse()?];
+        let grants = seats
+            .clone()
+            .map(|target_seat| senate_core::MatchedSeatGrant {
+                target_seat,
+                grant_id: EventId::new(),
+                granted_by: "alice".parse().unwrap(),
+                grantee: "bob".parse().unwrap(),
+            });
+        *lock(&mock.seat_grants) = serde_json::json!({
+            "committee":project,"head":20, "grants": grants.each_ref().map(|g| serde_json::json!({
+                "grant_id":g.grant_id, "seq":1, "issued_at":now,
+                "grant":{"committee":project,"target_seat":g.target_seat,"granted_by":"alice",
+                         "grantee":"bob","include_their_agents":true}
+            }))
+        });
+        lock(&mock.seat_grants)["grants"][0]["revoked"] =
+            serde_json::json!({"by":"alice","seq":20,"ts":now});
+        let revoke = NewEvent::new(project.clone(), Kind::Note, shared.person(), "revoke")
+            .with_meta(
+                meta::SEAT_GRANT_REVOKE,
+                senate_core::SeatGrantRevocation {
+                    grant_id: grants[0].grant_id.clone(),
+                    reason: None,
+                }
+                .value(),
+            )
+            .into_event(Seq(20), now);
+        let mut seq = 2;
+        for locale in Locale::ALL {
+            for cached in [true, false] {
+                let req = NewEvent::new(
+                    project.clone(),
+                    Kind::Request,
+                    Address::senator(&"bob-agent".parse()?),
+                    "work",
+                )
+                .to(Address::senator(&seats[0]))
+                .to(Address::senator(&seats[1]))
+                .into_event(Seq(seq), now);
+                let note = NewEvent::new(project.clone(), Kind::Note, Address::Speaker, "granted")
+                    .in_thread(req.seq)
+                    .with_meta(
+                        meta::TRIAGE,
+                        senate_core::seat_grant_triage(&grants, locale).value(),
+                    )
+                    .into_event(Seq(seq + 1), now);
+                lock(&mock.events).push(note.clone());
+                for seat in &seats {
+                    shared.store.enqueue(seat, &req)?;
+                    shared.observe_task(seat, &note)?;
+                    if !cached {
+                        lock(&shared.triage_notes).clear();
+                    }
+                    shared.observe_task(seat, &revoke)?;
+                }
+                let waiting = shared.store.waiting_on(&project)?;
+                let kept = shared.recheck_batches(waiting).await?;
+                assert_eq!(
+                    kept.iter().map(QueueItem::key).collect::<Vec<_>>(),
+                    vec![(seats[1].clone(), project.clone(), req.seq)],
+                    "{locale:?} cached={cached}"
+                );
+                shared
+                    .store
+                    .cancel(Some(&seats[1]), &project, req.seq, false, "test")?;
+                seq += 2;
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
