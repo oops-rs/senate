@@ -1911,6 +1911,7 @@ async fn digest_is_one_typed_turn_that_cites_seqs_and_marks_a_persons_points() {
         supersedes: vec![],
         by: user("alice"),
         kind: Some(senate_core::PointKind::Fact),
+        through: None,
     };
     let out = digested
         .brain

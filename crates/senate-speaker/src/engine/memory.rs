@@ -46,7 +46,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use senate_core::memory::{MAX_DIGEST_POINTS, MemoryFold, one_line};
+pub(super) use senate_core::memory::{
+    DIGEST_WINDOW, MAX_DIGEST_POINTS, MAX_NEW_POINTS, MemoryFold, is_digest_activity, one_line,
+    retired_lines, summary_edits,
+};
 use senate_core::{DigestPayload, DigestPoint, DigestTrigger, MemoryPayload};
 
 use super::{
@@ -56,11 +59,6 @@ use super::{
 use crate::actor::SpeakerMsg;
 use crate::brain::{BrainError, DigestInput, DigestOut, MemoryDraft};
 use crate::render;
-
-/// Most discussion events one digest is drafted from (the latest ones).
-pub(super) const DIGEST_WINDOW: usize = 200;
-/// Most memory points one digest adds.
-const MAX_NEW_POINTS: usize = 7;
 
 /// One committee's discussion since its last digest, and the timers that
 /// digest it.
@@ -113,21 +111,10 @@ impl Discussion {
     }
 }
 
-/// People's messages in the committee's groups, and what crossed in from
-/// elsewhere; never a simulated one.
+/// Substantive committee discussion and deliveries eligible for digesting;
+/// never a simulated one.
 pub(super) fn is_discussion(event: &Event) -> bool {
-    if event.is_simulated() {
-        return false;
-    }
-    match event.kind {
-        Kind::Chat => event.source.is_some() && !event.is_bot_chat(),
-        // What crossed in: from another committee or Senate, or a child
-        // Senate's answer coming up.
-        Kind::Question | Kind::Answer | Kind::Note | Kind::Request => {
-            event.meta.contains_key(meta::ORIGIN) || matches!(event.from, Address::Child { .. })
-        }
-        _ => false,
-    }
+    is_digest_activity(event)
 }
 
 fn principal(event: &Event) -> Address {
@@ -135,45 +122,6 @@ fn principal(event: &Event) -> Address {
         .on_behalf_of
         .clone()
         .unwrap_or_else(|| event.from.clone())
-}
-
-/// Human changes are instructions for subsequent summaries, even when a decision
-/// or an older discussion message still contains the original wording.
-pub(super) fn summary_edits(memory: &MemoryFold) -> String {
-    use std::fmt::Write;
-    let mut edits = String::new();
-    for (seq, old, replacement) in memory.human_edits() {
-        if edits.is_empty() {
-            edits.push_str("Human edits in order. These override conflicting claims anywhere above, including their source decisions. Never repeat a retired claim. Preserve unrelated facts.\n");
-        }
-        let refs: Vec<_> = old.refs.iter().map(ToString::to_string).collect();
-        let _ = writeln!(
-            edits,
-            "Edit seq {seq}: retired wording of seq {} (source seqs: {}): {}",
-            old.seq,
-            refs.join(", "),
-            old.text
-        );
-        if let Some(new) = replacement {
-            let _ = writeln!(edits, "Corrected wording: {}", new.text);
-        }
-    }
-    edits
-}
-
-/// Exact lines a person removed, excluding wording preserved or restored
-/// in a subsequent correction. Paraphrases are handled by the prompt.
-pub(super) fn retired_lines(memory: &MemoryFold) -> BTreeSet<&str> {
-    let mut lines = BTreeSet::new();
-    for (_, old, replacement) in memory.human_edits() {
-        lines.extend(old.text.lines().map(str::trim));
-        if let Some(new) = replacement {
-            for line in new.text.lines() {
-                lines.remove(line.trim());
-            }
-        }
-    }
-    lines
 }
 
 /// What may be written of `out`, given the seqs the Brain was shown and the
@@ -391,8 +339,9 @@ impl Engine {
         });
     }
 
-    /// The discussion after `through` in `committee`'s log, the latest
-    /// [`DIGEST_WINDOW`] of it, oldest first.
+    /// The next oldest [`DIGEST_WINDOW`] discussion/activity events after
+    /// `through` in `committee`'s log, oldest first (forward batching so early
+    /// messages are never skipped when > [`DIGEST_WINDOW`] accumulate).
     async fn discussion_after(
         &self,
         committee: &CommitteeId,
@@ -404,9 +353,11 @@ impl Engine {
             let page = self.hub.read(committee, after, PAGE).await?;
             let Some(last) = page.last() else { break };
             after = last.seq;
-            events.extend(page.into_iter().filter(is_discussion));
-            if events.len() > DIGEST_WINDOW {
-                events.drain(..events.len() - DIGEST_WINDOW);
+            for ev in page.into_iter().filter(is_discussion) {
+                events.push(ev);
+                if events.len() >= DIGEST_WINDOW {
+                    return Ok(events);
+                }
             }
         }
         Ok(events)
@@ -439,8 +390,9 @@ impl Engine {
             self.arm_quiet(&committee);
             return;
         }
+        let intentionally_empty = out.points.is_empty() && out.memory.is_empty();
         let (points, drafts) = checked(out, &shown, memory);
-        if points.is_empty() {
+        if !intentionally_empty && points.is_empty() && drafts.is_empty() {
             warn!(%committee, "the digest had no usable point; next time");
             return;
         }
@@ -486,6 +438,20 @@ impl Engine {
                 );
             if let Err(stall) = self.append(point).await {
                 warn!(%committee, error = %stall, "cannot write a memory point; skipping it");
+            }
+        }
+        self.catch_up(&committee).await;
+        if self
+            .committees
+            .get(&committee)
+            .is_some_and(|s| !s.discussion.since.is_empty())
+        {
+            if trigger == DigestTrigger::Daily {
+                let _ = self
+                    .myself
+                    .cast(SpeakerMsg::DigestDue { committee, trigger });
+            } else {
+                self.arm_quiet(&committee);
             }
         }
     }

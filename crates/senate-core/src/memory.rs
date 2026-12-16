@@ -47,8 +47,12 @@ use crate::address::Address;
 use crate::event::{Event, Kind, meta};
 use crate::ids::{EventId, Seq};
 
+/// At most this many discussion/activity events one digest batch covers.
+pub const DIGEST_WINDOW: usize = 200;
 /// At most this many points in a digest.
 pub const MAX_DIGEST_POINTS: usize = 7;
+/// At most this many new memory points distilled from one digest batch.
+pub const MAX_NEW_POINTS: usize = 7;
 /// Characters of one digest or memory point kept.
 pub const POINT_CHARS: usize = 200;
 /// Memory points in force shown in the brief ("What we know").
@@ -188,6 +192,10 @@ pub struct MemoryPoint {
     /// server from before it was given (0.14.1 and older).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<PointKind>,
+    /// For [`PointKind::Focus`]: the log `seq` covered when it was drafted,
+    /// when recorded (`meta.brief_top_through`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<Seq>,
 }
 
 /// What a [`MemoryPoint`] is. A correction is of the kind it corrects
@@ -278,14 +286,36 @@ impl MemoryFold {
             if event.body.trim().is_empty() {
                 return;
             }
+            if event
+                .meta
+                .get("brief_top_revision")
+                .and_then(Value::as_u64)
+                .is_some_and(|rev| Seq(rev) < self.last_human_edit)
+            {
+                return;
+            }
+            let retired = retired_lines(self);
+            if event
+                .body
+                .lines()
+                .any(|line| !line.trim().is_empty() && retired.contains(line.trim()))
+            {
+                return;
+            }
+            let through = event
+                .meta
+                .get("brief_top_through")
+                .and_then(Value::as_u64)
+                .map(Seq);
             let previous = self.focus.into_iter().collect();
-            self.add(
+            self.add_with_through(
                 event,
                 event.body.clone(),
                 Vec::new(),
                 previous,
                 Address::Speaker,
                 PointKind::Focus,
+                through,
             );
             self.focus = Some(event.seq);
             return;
@@ -342,14 +372,18 @@ impl MemoryFold {
                 if event.from != Address::Speaker || event.on_behalf_of.is_some() {
                     return;
                 }
-                self.add(
-                    event,
-                    one_line(&event.body),
-                    refs,
-                    supersedes,
-                    by,
-                    PointKind::Fact,
-                );
+                let text = one_line(&event.body);
+                if text.is_empty()
+                    || refs.iter().any(|r| self.is_deleted_ref(*r))
+                    || supersedes.iter().any(|seq| {
+                        self.is_in_force(*seq)
+                            && self.points.get(seq).is_some_and(MemoryPoint::by_person)
+                    })
+                    || retired_lines(self).contains(text.as_str())
+                {
+                    return;
+                }
+                self.add(event, text, refs, supersedes, by, PointKind::Fact);
             }
             MemoryPayload::Correct { target, refs } => {
                 if by == Address::Speaker {
@@ -421,6 +455,20 @@ impl MemoryFold {
         by: Address,
         kind: PointKind,
     ) {
+        self.add_with_through(event, text, refs, supersedes, by, kind, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_with_through(
+        &mut self,
+        event: &Event,
+        text: String,
+        refs: Vec<Seq>,
+        supersedes: Vec<Seq>,
+        by: Address,
+        kind: PointKind,
+        through: Option<Seq>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -445,6 +493,7 @@ impl MemoryFold {
                 supersedes,
                 by,
                 kind: Some(kind),
+                through,
             },
         );
     }
@@ -629,6 +678,75 @@ pub fn one_line(text: &str) -> String {
     match line.char_indices().nth(POINT_CHARS) {
         None => line,
         Some((i, _)) => format!("{}…", &line[..i]),
+    }
+}
+
+/// Human changes rendered as explicit instructions for subsequent summaries,
+/// overriding conflicting claims in older discussion or decisions.
+pub fn summary_edits(memory: &MemoryFold) -> String {
+    use std::fmt::Write as _;
+    let mut edits = String::new();
+    for (seq, old, replacement) in memory.human_edits() {
+        if edits.is_empty() {
+            edits.push_str("Human edits in order. These override conflicting claims anywhere above, including their source decisions. Never repeat a retired claim. Preserve unrelated facts.\n");
+        }
+        let refs: Vec<_> = old.refs.iter().map(ToString::to_string).collect();
+        let _ = writeln!(
+            edits,
+            "Edit seq {seq}: retired wording of seq {} (source seqs: {}): {}",
+            old.seq,
+            refs.join(", "),
+            old.text
+        );
+        if let Some(new) = replacement {
+            let _ = writeln!(edits, "Corrected wording: {}", new.text);
+        }
+    }
+    edits
+}
+
+/// Exact lines a person removed, excluding wording preserved or restored in a
+/// subsequent correction.
+pub fn retired_lines(memory: &MemoryFold) -> BTreeSet<&str> {
+    let mut lines = BTreeSet::new();
+    for (_, old, replacement) in memory.human_edits() {
+        lines.extend(old.text.lines().map(str::trim));
+        if let Some(new) = replacement {
+            for line in new.text.lines() {
+                lines.remove(line.trim());
+            }
+        }
+    }
+    lines
+}
+
+/// Whether `event` counts as substantive committee activity eligible for
+/// digesting into committee memory:
+/// - platform-sourced human/group `chat` (never simulated or external bot),
+/// - events crossing in from another committee, parent, or child Senate,
+/// - local committee `decision`s, non-provisional non-Speaker `answer`
+///   deliveries, and structured `checkpoint`s.
+pub fn is_digest_activity(event: &Event) -> bool {
+    if event.is_simulated() {
+        return false;
+    }
+    match event.kind {
+        Kind::Chat => event.source.is_some() && !event.is_bot_chat(),
+        Kind::Decision => !event.body.trim().is_empty(),
+        Kind::Checkpoint => {
+            !event.body.trim().is_empty() || crate::CheckpointPayload::of(event).is_some()
+        }
+        Kind::Answer => {
+            event.meta.contains_key(meta::ORIGIN)
+                || matches!(event.from, Address::Child { .. })
+                || (!crate::is_provisional(event)
+                    && event.from != Address::Speaker
+                    && !event.body.trim().is_empty())
+        }
+        Kind::Question | Kind::Note | Kind::Request => {
+            event.meta.contains_key(meta::ORIGIN) || matches!(event.from, Address::Child { .. })
+        }
+        _ => false,
     }
 }
 
@@ -902,5 +1020,105 @@ mod tests {
     fn terms_split_words_and_cjk_bigrams() {
         assert_eq!(terms("Ship v2 发布日"), ["ship", "v2", "发布", "布日"]);
         assert_eq!(terms("单"), ["单"]);
+    }
+
+    #[test]
+    fn fold_blocks_resurrected_deletions_human_correction_overrides_and_stale_focus() {
+        let initial_focus = note(
+            5,
+            Address::Speaker,
+            "1. Use flash tier",
+            meta::BRIEF_TOP,
+            serde_json::json!(true),
+        );
+        let p_deleted = point(10, "Cache is shared globally", &[2], &[]);
+        let p_corrected = point(11, "Deploys run at noon", &[3], &[]);
+        let human_correct_fact = note(
+            20,
+            person(),
+            "Deploys run at midnight",
+            meta::MEMORY,
+            MemoryPayload::Correct {
+                target: Seq(11),
+                refs: vec![Seq(3)],
+            }
+            .to_value(),
+        );
+        let human_correct_focus = note(
+            21,
+            person(),
+            "1. Use pro tier",
+            meta::MEMORY,
+            MemoryPayload::Correct {
+                target: Seq(5),
+                refs: vec![],
+            }
+            .to_value(),
+        );
+        let human_delete = note(
+            22,
+            person(),
+            "",
+            meta::MEMORY,
+            MemoryPayload::Delete {
+                targets: vec![Seq(10)],
+            }
+            .to_value(),
+        );
+        // Speaker attempts that violate human authority:
+        let resurrect_deleted_ref = point(30, "Global cache enabled", &[2], &[]);
+        let override_human_fact = point(31, "Deploys back to morning", &[9], &[20]);
+        let repeat_retired_wording = point(32, "Deploys run at noon", &[9], &[]);
+        let mut stale_focus = note(
+            33,
+            Address::Speaker,
+            "1. Stale focus from old snapshot",
+            meta::BRIEF_TOP,
+            serde_json::json!(true),
+        );
+        stale_focus
+            .meta
+            .insert("brief_top_revision".into(), serde_json::json!(0));
+        let retired_line_focus = note(
+            34,
+            Address::Speaker,
+            "1. Use flash tier",
+            meta::BRIEF_TOP,
+            serde_json::json!(true),
+        );
+        let mut valid_fresh_focus = note(
+            35,
+            Address::Speaker,
+            "1. Use pro tier\n2. Ship decoupled memory",
+            meta::BRIEF_TOP,
+            serde_json::json!(true),
+        );
+        valid_fresh_focus
+            .meta
+            .insert("brief_top_revision".into(), serde_json::json!(22));
+        valid_fresh_focus
+            .meta
+            .insert("brief_top_through".into(), serde_json::json!(34));
+
+        let folded = fold(&[
+            initial_focus,
+            p_deleted,
+            p_corrected,
+            human_correct_fact,
+            human_correct_focus,
+            human_delete,
+            resurrect_deleted_ref,
+            override_human_fact,
+            repeat_retired_wording,
+            stale_focus,
+            retired_line_focus,
+            valid_fresh_focus,
+        ]);
+
+        let facts: Vec<_> = folded.facts().map(|p| p.text.as_str()).collect();
+        assert_eq!(facts, ["Deploys run at midnight"]);
+        let focus = folded.focus().expect("valid fresh focus");
+        assert_eq!(focus.seq, Seq(35));
+        assert_eq!(focus.through, Some(Seq(34)));
     }
 }

@@ -3113,24 +3113,29 @@ impl Engine {
                 String::new()
             }
         };
-        let usable = self
+        let revision = self
             .committees
             .get(&committee)
             .and_then(|s| s.brief.as_ref())
-            .is_some_and(|b| {
+            .and_then(|b| {
                 let memory = b.memory();
                 let retired = memory::retired_lines(memory);
-                memory.last_human_edit() <= head
-                    && !body.lines().any(|line| retired.contains(line.trim()))
+                (memory.last_human_edit() <= head
+                    && !body.lines().any(|line| retired.contains(line.trim())))
+                .then(|| memory.last_human_edit())
             });
-        if !body.is_empty() && usable {
+        if !body.is_empty()
+            && let Some(revision) = revision
+        {
             let note = NewEvent::new(committee.clone(), Kind::Note, Address::Speaker, body)
                 .with_id(derived_event_id(&[
                     "brief-top",
                     committee.as_str(),
                     &basis.to_string(),
                 ]))
-                .with_meta(meta::BRIEF_TOP, json!(true));
+                .with_meta(meta::BRIEF_TOP, json!(true))
+                .with_meta("brief_top_revision", json!(revision.0))
+                .with_meta("brief_top_through", json!(head.0));
             if let Err(stall) = self.append(note).await {
                 warn!(%committee, error = %stall, "cannot append the brief's top; skipping it");
             }

@@ -4,7 +4,11 @@
 use std::collections::BTreeSet;
 
 use chrono::Duration as ChronoDuration;
-use senate_core::memory::{MAX_DIGEST_POINTS, MemoryFold, one_line};
+use senate_core::hub::SCAN_PAGE;
+use senate_core::memory::{
+    DIGEST_WINDOW, MAX_DIGEST_POINTS, MAX_NEW_POINTS, MemoryFold, is_digest_activity, one_line,
+    retired_lines, summary_edits,
+};
 use senate_core::secretary_work::{
     DEFAULT_INTELLIGENT_LEASE_SECS, IntelligentMemoryDraft, IntelligentTaskClaim,
     IntelligentTaskGrant, IntelligentTaskItem, IntelligentTaskKind, IntelligentTaskState,
@@ -25,7 +29,7 @@ const GRANT_PREFIX: &str = "intelligent-grant:";
 const MAX_ERROR_BYTES: usize = 1024;
 const MAX_REASON_BYTES: usize = 1024;
 const MAX_TOP_LINES: usize = 5;
-const MAX_NEW_MEMORY_POINTS: usize = 7;
+const DEFAULT_BUSY_DIGEST_MESSAGES: usize = 12;
 
 #[derive(Debug, Clone)]
 pub struct NewIntelligentTask {
@@ -69,19 +73,6 @@ fn read_task_record(value: serde_json::Value) -> Result<IntelligentTaskRecord, H
 
 fn missing_task(id: &EventId) -> HubError {
     HubError::NotFound(format!("no intelligent task {id}"))
-}
-
-fn retired_lines(memory: &MemoryFold) -> BTreeSet<&str> {
-    let mut lines = BTreeSet::new();
-    for (_, old, replacement) in memory.human_edits() {
-        lines.extend(old.text.lines().map(str::trim));
-        if let Some(new) = replacement {
-            for line in new.text.lines() {
-                lines.remove(line.trim());
-            }
-        }
-    }
-    lines
 }
 
 fn format_top_lines(raw: &str) -> String {
@@ -159,9 +150,17 @@ fn checked_digest_drafts(
                 supersedes,
             })
         })
-        .take(MAX_NEW_MEMORY_POINTS)
+        .take(MAX_NEW_POINTS)
         .collect();
     (points, drafts)
+}
+
+fn distinct_principals(events: &[senate_core::Event]) -> usize {
+    events
+        .iter()
+        .map(|e| e.on_behalf_of.as_ref().unwrap_or(&e.from))
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 impl ServerHub {
@@ -384,6 +383,151 @@ impl ServerHub {
         Ok((record.item, false))
     }
 
+    /// Scan `committee` (or all open non-archived committees when `None`) for
+    /// due [`IntelligentTaskKind::MemoryDigest`] and [`IntelligentTaskKind::BriefTop`]
+    /// work without requiring the built-in session.
+    ///
+    /// Uses oldest-first forward batching of at most [`DIGEST_WINDOW`] events so
+    /// large backlogs never skip early messages.
+    pub async fn scan_due_memory_tasks(
+        &self,
+        committee: Option<&CommitteeId>,
+        trigger: DigestTrigger,
+    ) -> Result<Vec<IntelligentTaskItem>, HubError> {
+        let targets = match committee {
+            Some(c) => vec![c.clone()],
+            None => self.committees_by_archive().await?.0,
+        };
+        let _guard = self.secretary_gate.lock().await;
+        let mut discovered = Vec::new();
+        for c in &targets {
+            let min_events = match trigger {
+                DigestTrigger::Daily => 1,
+                DigestTrigger::Quiet => 1,
+            };
+            discovered.extend(
+                self.discover_committee_memory_tasks_locked(c, Some(trigger), min_events)
+                    .await?,
+            );
+        }
+        Ok(discovered)
+    }
+
+    /// Read at most the next [`DIGEST_WINDOW`] oldest undigested substantive
+    /// events after `through` on `committee`.
+    async fn next_digest_batch(
+        &self,
+        committee: &CommitteeId,
+        through: Seq,
+    ) -> Result<Vec<senate_core::Event>, HubError> {
+        let mut events = Vec::new();
+        let mut after = through;
+        loop {
+            let page = self.read(committee, after, SCAN_PAGE).await?;
+            let Some(last) = page.last() else { break };
+            after = last.seq;
+            for ev in page.into_iter().filter(is_digest_activity) {
+                events.push(ev);
+                if events.len() >= DIGEST_WINDOW {
+                    return Ok(events);
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    pub(crate) async fn discover_committee_memory_tasks_locked(
+        &self,
+        committee: &CommitteeId,
+        trigger: Option<DigestTrigger>,
+        min_digest_events: usize,
+    ) -> Result<Vec<IntelligentTaskItem>, HubError> {
+        let (digested_through, revision, edits, top_basis, decision_seqs, needs_top) = {
+            let guard = self.folded(&self.briefs, committee).await?;
+            let mem = guard.fold.memory();
+            let brief = guard.fold.brief();
+            let needs_top = !brief.decisions.is_empty()
+                && (brief.top.is_none() || brief.top.as_ref().is_some_and(|t| t.stale));
+            let decision_seqs: Vec<Seq> = brief.decisions.iter().map(|d| d.seq).collect();
+            let latest_decision = decision_seqs.last().copied().unwrap_or(Seq::ZERO);
+            let revision = mem.last_human_edit();
+            (
+                mem.digested_through(),
+                revision,
+                summary_edits(mem),
+                latest_decision.max(revision),
+                decision_seqs,
+                needs_top,
+            )
+        };
+        let mut out = Vec::new();
+        let batch = self.next_digest_batch(committee, digested_through).await?;
+        let digest_due = !batch.is_empty()
+            && batch.len() >= min_digest_events
+            && (trigger.is_some()
+                || batch.len() >= DIGEST_WINDOW
+                || distinct_principals(&batch) >= 2);
+        if digest_due && let (Some(first), Some(last)) = (batch.first(), batch.last()) {
+            let (from, through) = (first.seq, last.seq);
+            let effective_trigger = trigger.unwrap_or(DigestTrigger::Quiet);
+            let id = derived_event_id(&[
+                "task-digest",
+                committee.as_str(),
+                &from.to_string(),
+                &through.to_string(),
+                &revision.to_string(),
+            ]);
+            let (task, _) = self
+                .enqueue_intelligent_task_locked(NewIntelligentTask {
+                    id,
+                    dedup_key: Some(format!("digest:{committee}:{from}:{through}:rev{revision}")),
+                    supersede_prefix: Some(format!("digest:{committee}:{from}:")),
+                    kind: IntelligentTaskKind::MemoryDigest,
+                    committee: committee.clone(),
+                    thread: None,
+                    input_revision: revision,
+                    from_seq: from,
+                    through_seq: through,
+                    input_refs: batch.iter().map(|e| e.seq).collect(),
+                    payload: serde_json::json!({
+                        "trigger": effective_trigger,
+                        "edits": edits,
+                    }),
+                })
+                .await?;
+            out.push(task);
+        }
+        if needs_top && top_basis > Seq::ZERO {
+            let id = derived_event_id(&[
+                "task-brief-top",
+                committee.as_str(),
+                &top_basis.to_string(),
+                &revision.to_string(),
+            ]);
+            let (task, _) = self
+                .enqueue_intelligent_task_locked(NewIntelligentTask {
+                    id,
+                    dedup_key: Some(format!(
+                        "brief-top:{committee}:basis{top_basis}:rev{revision}"
+                    )),
+                    supersede_prefix: Some(format!("brief-top:{committee}:")),
+                    kind: IntelligentTaskKind::BriefTop,
+                    committee: committee.clone(),
+                    thread: None,
+                    input_revision: revision,
+                    from_seq: Seq(1),
+                    through_seq: top_basis,
+                    input_refs: decision_seqs,
+                    payload: serde_json::json!({
+                        "edits": edits,
+                    }),
+                })
+                .await?;
+            out.push(task);
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn list_intelligent_tasks_locked(
         &self,
         person: &Name,
@@ -401,6 +545,33 @@ impl ServerHub {
             return Err(SecretaryWorkError::Forbidden(format!(
                 "{actor} is not authorized for intelligent tasks on {c}"
             )));
+        }
+        if self.built_in.is_none()
+            && kind.is_none_or(|k| {
+                matches!(
+                    k,
+                    IntelligentTaskKind::MemoryDigest | IntelligentTaskKind::BriefTop
+                )
+            })
+        {
+            let candidates = match committee {
+                Some(c) => vec![c.clone()],
+                None => self.committees_by_archive().await?.0,
+            };
+            for c in &candidates {
+                if self
+                    .worker_authorized_for_task(person, actor, c, kind)
+                    .await?
+                {
+                    let _ = self
+                        .discover_committee_memory_tasks_locked(
+                            c,
+                            None,
+                            DEFAULT_BUSY_DIGEST_MESSAGES,
+                        )
+                        .await;
+                }
+            }
         }
         let now = senate_log::now();
         let rows = self.store.registry(TASK_PREFIX).await.map_err(log_error)?;
@@ -659,6 +830,14 @@ impl ServerHub {
         let result_seq = self
             .validate_and_apply_submission(&record.item, actor, submission)
             .await?;
+        let completed_kind = record.item.kind;
+        let completed_committee = record.item.committee.clone();
+        let completed_trigger = record
+            .item
+            .payload
+            .get("trigger")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<DigestTrigger>(v).ok());
         record.item.state = IntelligentTaskState::Completed;
         record.item.claim = None;
         record.item.last_error = None;
@@ -667,6 +846,13 @@ impl ServerHub {
         record.item.updated_at = now;
         record.last_submit_op = Some((actor.clone(), op_id));
         self.save_task_record(&record).await?;
+        if self.built_in.is_none() && completed_kind == IntelligentTaskKind::MemoryDigest {
+            // If more undigested events remain past this window (> DIGEST_WINDOW),
+            // queue the next forward batch immediately so backlogs drain cleanly.
+            let _ = self
+                .discover_committee_memory_tasks_locked(&completed_committee, completed_trigger, 1)
+                .await;
+        }
         Ok((record.item, false))
     }
 

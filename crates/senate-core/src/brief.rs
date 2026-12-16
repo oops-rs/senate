@@ -182,6 +182,12 @@ pub struct BriefTop {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<EventId>,
     pub ts: DateTime<Utc>,
+    /// The log `seq` covered when this summary was drafted, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<Seq>,
+    /// True when newer committee decisions exist past this summary's coverage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     pub body: String,
 }
 
@@ -602,15 +608,21 @@ impl BriefBuilder {
         } else {
             Vec::new()
         };
+        let latest_decision_seq = decisions.last().map_or(Seq::ZERO, |d| d.seq);
         Brief {
             committee: self.committee.clone(),
             head: self.head,
             decision_notes,
-            top: self.memory.focus().map(|p| BriefTop {
-                seq: p.seq,
-                id: p.id.clone(),
-                ts: p.ts,
-                body: p.text.clone(),
+            top: self.memory.focus().map(|p| {
+                let covered = p.through.unwrap_or(p.seq);
+                BriefTop {
+                    seq: p.seq,
+                    id: p.id.clone(),
+                    ts: p.ts,
+                    through: p.through,
+                    stale: !p.by_person() && latest_decision_seq > covered,
+                    body: p.text.clone(),
+                }
             }),
             decisions,
             open_questions,
@@ -747,9 +759,38 @@ impl Brief {
             Locale::En => format!("# Brief: {committee} (through seq {head})\n"),
         };
         if let Some(top) = &self.top {
-            let heading = match locale {
-                Locale::Zh => format!("当前最关键的三件事（seq {}）", top.seq),
-                Locale::En => format!("Top of mind (seq {})", top.seq),
+            let heading = match (locale, top.through, top.stale) {
+                (Locale::Zh, None, false) => format!("当前最关键的三件事（seq {}）", top.seq),
+                (Locale::En, None, false) => format!("Top of mind (seq {})", top.seq),
+                (Locale::Zh, Some(through), false) => {
+                    format!(
+                        "当前最关键的三件事（seq {}，覆盖至 seq {through}）",
+                        top.seq
+                    )
+                }
+                (Locale::En, Some(through), false) => {
+                    format!("Top of mind (seq {}, through seq {through})", top.seq)
+                }
+                (Locale::Zh, Some(through), true) => format!(
+                    "当前最关键的三件事（seq {}，覆盖至 seq {through}，已过期——其后有新决定）",
+                    top.seq
+                ),
+                (Locale::En, Some(through), true) => format!(
+                    "Top of mind (seq {}, through seq {through}, stale — newer decisions recorded)",
+                    top.seq
+                ),
+                (Locale::Zh, None, true) => {
+                    format!(
+                        "当前最关键的三件事（seq {}，已过期——其后有新决定）",
+                        top.seq
+                    )
+                }
+                (Locale::En, None, true) => {
+                    format!(
+                        "Top of mind (seq {}, stale — newer decisions recorded)",
+                        top.seq
+                    )
+                }
             };
             let _ = write!(out, "\n## {heading}\n\n{}\n", top.body.trim());
         }
