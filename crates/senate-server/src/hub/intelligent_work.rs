@@ -1108,7 +1108,7 @@ impl ServerHub {
                 let events = self.thread(&item.committee, root_seq).await?;
                 if events.iter().any(|e| {
                     TriagePayload::of(e).is_some()
-                        || e.kind == Kind::Answer
+                        || (e.kind == Kind::Answer && !senate_core::is_provisional(e))
                         || StatusPayload::of(e).is_some_and(|s| s.state == StatusState::Archived)
                 }) {
                     return Err(SecretaryWorkError::Conflict(
@@ -1365,13 +1365,13 @@ impl ServerHub {
                     return Ok(None);
                 };
                 let events = self.thread(&item.committee, root_seq).await?;
-                if !events.first().is_some_and(|e| {
+                let Some(root) = events.first().filter(|e| {
                     e.seq == root_seq && e.thread.is_none() && e.kind == Kind::Question
-                }) {
+                }) else {
                     return Err(SecretaryWorkError::Conflict(
                         "target question root does not exist".into(),
                     ));
-                }
+                };
                 if events.iter().any(|e| {
                     e.kind == Kind::Answer
                         || StatusPayload::of(e).is_some_and(|s| s.state == StatusState::Archived)
@@ -1379,6 +1379,39 @@ impl ServerHub {
                     return Err(SecretaryWorkError::Conflict(
                         "question thread is already answered or archived".into(),
                     ));
+                }
+                // Only a current child docket offer authorizes speaking for its desk.
+                // A host-enqueued payload alone cannot confer that authority.
+                if discovered && let Some(name) = item.payload.get("child") {
+                    let Some((child, desk)) = senate_core::offline_child_target(
+                        root,
+                        &self.children(),
+                        senate_log::now(),
+                    )
+                    .filter(|(child, _)| name.as_str() == Some(child.name.as_str())) else {
+                        return Err(SecretaryWorkError::Conflict(
+                            "child is no longer offline or addressed".into(),
+                        ));
+                    };
+                    let mut answer = NewEvent::new(
+                        item.committee.clone(),
+                        Kind::Answer,
+                        Address::Speaker,
+                        senate_core::docket::child_offline_answer(self.locale, &child.name, &text),
+                    )
+                    .in_thread(root_seq)
+                    .with_id(derived_event_id(&[
+                        "child-offline",
+                        item.committee.as_str(),
+                        &root_seq.to_string(),
+                    ]))
+                    .with_meta(meta::CHILD_OFFLINE, serde_json::json!(child.name))
+                    .with_meta(meta::ACTED_BY, serde_json::json!(actor));
+                    let asker = root.on_behalf_of.as_ref().unwrap_or(&root.from);
+                    if *asker != Address::Speaker {
+                        answer = answer.to(asker.clone());
+                    }
+                    return commit(answer.on_behalf_of(desk.clone()).to(desk)).await;
                 }
                 let provisional =
                     NewEvent::new(item.committee.clone(), Kind::Answer, Address::Speaker, text)

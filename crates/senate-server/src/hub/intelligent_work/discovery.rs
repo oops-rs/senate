@@ -284,7 +284,8 @@ impl ServerHub {
     ) -> Result<(), HubError> {
         let events = self.thread(&root.committee, root.seq).await?;
         if events.iter().any(|e| {
-            e.kind == Kind::Answer
+            (e.kind == Kind::Answer
+                && (kind != Task::SemanticTriage || !senate_core::is_provisional(e)))
                 || TriagePayload::of(e).is_some_and(|t| {
                     kind == Task::SemanticTriage
                         || t.verdict == senate_core::TriageVerdict::NeedsHuman
