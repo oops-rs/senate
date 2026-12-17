@@ -50,6 +50,11 @@ pub struct ThreadView {
     pub next_owner: Option<String>,
     pub awaiting_acceptance: bool,
     pub events: Vec<ThreadEvent>,
+    /// When its root is a request to one senator: where it stands on
+    /// execution, and what the person decides on
+    /// ([`crate::ffi::AppCore::decide_execution`]).
+    #[uniffi(default = None)]
+    pub execution: Option<crate::execution::ExecutionRequest>,
 }
 
 /// One event in a thread.
@@ -325,6 +330,7 @@ pub(crate) fn thread_view(reply: ThreadReply, person: Option<&Name>, locale: Loc
             .and_then(|t| t.next_owner.as_ref())
             .map(Address::in_text),
         awaiting_acceptance: summary.is_some_and(|t| t.awaiting_acceptance),
+        execution: crate::execution::request(&reply.events, reply.root, None, locale),
         events: thread_events(&reply.events, me.as_ref(), locale),
     }
 }
@@ -521,7 +527,7 @@ fn committee_origin_attribution(e: &Event, locale: Locale) -> Option<(String, Op
     Some((origin.locator.in_text(), via))
 }
 
-fn thread_event(e: &Event, me: Option<&Address>, locale: Locale) -> ThreadEvent {
+pub(crate) fn thread_event(e: &Event, me: Option<&Address>, locale: Locale) -> ThreadEvent {
     let carried = e.carried();
     let committee_origin = if carried.is_none() {
         committee_origin_attribution(e, locale)

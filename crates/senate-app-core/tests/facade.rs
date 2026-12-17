@@ -2539,3 +2539,171 @@ async fn update_status_confirm_and_apply_speak_the_daemons_terms() {
     );
     drop(daemon);
 }
+
+/// Authorize and Refuse in a request's own thread: the server's thread
+/// operation, as the person, sealed by one id a retry reuses; the state it
+/// leaves read back from the thread.
+#[tokio::test]
+async fn the_person_authorizes_or_refuses_a_pending_request_once() {
+    use senate_app_core::ExecutionState;
+    use senate_core::api::ThreadOperation;
+    let (dir, socket, world) = setup();
+    common::execution_fixture(&mut world.lock().unwrap());
+    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    core.start(Arc::new(Listener::default())).unwrap();
+    let committee = "refund-v2".to_owned();
+
+    // What the person sees before deciding.
+    let pending = core.thread(committee.clone(), 300).await.unwrap();
+    let request = pending.execution.expect("a request to one senator");
+    assert_eq!(request.state, ExecutionState::Pending);
+    assert_eq!(request.scope, "Write the CSV exporter");
+    assert_eq!(request.requester, "[senator::lead]");
+    assert_eq!(request.destination, "[senator::codex]");
+    let parent = request.parent.expect("its typed parent record");
+    assert_eq!(parent.seq, 280);
+    assert_eq!(parent.scope, "refund-export/csv");
+    let legacy = core.thread(committee.clone(), 310).await.unwrap();
+    assert_eq!(legacy.execution.unwrap().parent, None, "an old record");
+    assert_eq!(
+        core.thread(committee.clone(), 330).await.unwrap().execution,
+        None,
+        "no execution decision for a request to two senators"
+    );
+
+    // Authorize, then the same decision retried with the same id.
+    let id = core.new_desk_action_id();
+    let first = core
+        .decide_execution(committee.clone(), 300, id.clone(), false, false)
+        .await
+        .unwrap();
+    assert_eq!(first.state, ExecutionState::Authorized);
+    assert!(!first.duplicate);
+    let again = core
+        .decide_execution(committee.clone(), 300, id.clone(), false, false)
+        .await
+        .unwrap();
+    assert_eq!(again.seq, first.seq, "a retry is the same decision");
+    let sent: Vec<_> = world
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter_map(|r| match r {
+            Request::ThreadMutate {
+                session,
+                thread,
+                id,
+                operation,
+                ..
+            } => Some((session.clone(), *thread, id.to_string(), operation.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 2);
+    for (session, thread, sent_id, operation) in &sent {
+        assert_eq!(*session, Default::default(), "as the person, not a session");
+        assert_eq!(*thread, Seq(300));
+        assert_eq!(*sent_id, id);
+        assert_eq!(*operation, ThreadOperation::Authorize { refuse: false });
+    }
+    let grants = world.lock().unwrap().execution[&300].len() - 1;
+    assert_eq!(grants, 1, "applied once");
+    let read = core.thread(committee.clone(), 300).await.unwrap();
+    assert_eq!(read.execution.unwrap().state, ExecutionState::Authorized);
+
+    // A fresh decision the other way on a decided request is stale: the
+    // app is told what it now is, and nothing is written.
+    let stale = core
+        .decide_execution(
+            committee.clone(),
+            300,
+            core.new_desk_action_id(),
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&stale, CoreError::Stale { message } if message.contains("#300") && message.contains("authorized")),
+        "{stale:?}"
+    );
+    assert_eq!(world.lock().unwrap().execution[&300].len(), 2);
+
+    // Closed before anyone decided: stale too.
+    let closed = core
+        .decide_execution(
+            committee.clone(),
+            340,
+            core.new_desk_action_id(),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&closed, CoreError::Stale { message } if message.contains("closed")),
+        "{closed:?}"
+    );
+
+    // Offline: the daemon's own failure, not stale. The retry, with the
+    // same id once it is back, refuses the request once.
+    daemon.stop();
+    let id = core.new_desk_action_id();
+    let offline = core
+        .decide_execution(committee.clone(), 310, id.clone(), true, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(offline, CoreError::Failed { .. }), "{offline:?}");
+    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match core
+                .decide_execution(committee.clone(), 310, id.clone(), true, false)
+                .await
+            {
+                Ok(outcome) => break outcome,
+                Err(CoreError::Failed { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(refused.state, ExecutionState::Refused);
+    assert_eq!(
+        world.lock().unwrap().execution[&310].len(),
+        2,
+        "refused once"
+    );
+    let read = core.thread(committee.clone(), 310).await.unwrap();
+    assert_eq!(read.execution.unwrap().state, ExecutionState::Refused);
+    daemon.stop();
+}
+
+/// A child authorized through its parent's delegation shows as authorized,
+/// and as revoked once the parent's authority is withdrawn: never as
+/// pending, so the app offers no second approval.
+#[tokio::test]
+async fn a_delegated_child_reads_as_authorized_or_revoked_never_pending() {
+    use senate_app_core::ExecutionState;
+    let (dir, socket, world) = setup();
+    common::execution_fixture(&mut world.lock().unwrap());
+    let daemon = FakeDaemon::start(&socket, Arc::clone(&world));
+    let core = AppCore::new(Some(dir.path().display().to_string()), Some("en".into())).unwrap();
+    core.start(Arc::new(Listener::default())).unwrap();
+
+    let child = core.thread("refund-v2".into(), 320).await.unwrap();
+    let request = child.execution.unwrap();
+    assert_eq!(request.state, ExecutionState::Revoked);
+    assert_eq!(request.parent.unwrap().seq, 280);
+
+    // Before the revocation it reads as authorized.
+    world.lock().unwrap().execution.get_mut(&280).unwrap().pop();
+    let child = core.thread_peek("refund-v2".into(), 320).await.unwrap();
+    assert_eq!(child.execution.unwrap().state, ExecutionState::Authorized);
+    daemon.stop();
+}

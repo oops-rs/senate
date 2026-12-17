@@ -756,32 +756,7 @@ impl AppCore {
     /// again afterwards (the result arrives as state).
     pub async fn thread(&self, committee: String, thread: u64) -> Result<ThreadView, CoreError> {
         let committee = self.committee_id(&committee)?;
-        let request = Request::Thread {
-            session: SessionSelector::default(),
-            committee: Some(committee.clone()),
-            thread: Seq(thread),
-            mark_seen: true,
-        };
-        let locale = self.locale();
-        let reply: ThreadReply = self
-            .on_runtime(move |driver| async move {
-                let reply = driver.read::<ThreadReply>(&request).await;
-                if reply.is_ok() {
-                    // Its read state changed: the inboxes follow, in the
-                    // background, so the thread shows without waiting.
-                    let again = Arc::clone(&driver);
-                    tokio::spawn(async move { again.refresh_committee(&committee).await });
-                }
-                reply
-            })
-            .await?;
-        let person = self
-            .driver()?
-            .model()
-            .senates()
-            .next()
-            .map(|s| s.person.clone());
-        Ok(reads::thread_view(reply, person.as_ref(), locale))
+        self.thread_read(&committee, thread, true).await
     }
 
     /// The thread as [`AppCore::thread`] shows it, without reading it: the
@@ -793,23 +768,7 @@ impl AppCore {
         thread: u64,
     ) -> Result<ThreadView, CoreError> {
         let committee = self.committee_id(&committee)?;
-        let request = Request::Thread {
-            session: SessionSelector::default(),
-            committee: Some(committee),
-            thread: Seq(thread),
-            mark_seen: false,
-        };
-        let locale = self.locale();
-        let reply: ThreadReply = self
-            .on_runtime(move |driver| async move { driver.read::<ThreadReply>(&request).await })
-            .await?;
-        let person = self
-            .driver()?
-            .model()
-            .senates()
-            .next()
-            .map(|s| s.person.clone());
-        Ok(reads::thread_view(reply, person.as_ref(), locale))
+        self.thread_read(&committee, thread, false).await
     }
 
     pub async fn desk_item(&self, committee: String, seq: u64) -> Result<DeskItemView, CoreError> {
@@ -2063,6 +2022,31 @@ impl AppCore {
                 Locale::En => format!("committee {committee:?}: {e}"),
             },
         })
+    }
+
+    /// A thread as the page shows it; `mark_seen` moves the read marker.
+    async fn thread_read(
+        &self,
+        committee: &CommitteeId,
+        thread: u64,
+        mark_seen: bool,
+    ) -> Result<ThreadView, CoreError> {
+        let locale = self.locale();
+        let (reply, parent) = self.read_thread(committee, thread, mark_seen).await?;
+        let execution = parent.as_deref().map(|parent| {
+            crate::execution::request(&reply.events, reply.root, Some(parent), locale)
+        });
+        let person = self
+            .driver()?
+            .model()
+            .senates()
+            .next()
+            .map(|s| s.person.clone());
+        let mut view = reads::thread_view(reply, person.as_ref(), locale);
+        if let Some(execution) = execution {
+            view.execution = execution;
+        }
+        Ok(view)
     }
 
     async fn act(&self, action: Action) -> Result<(), CoreError> {

@@ -42,6 +42,7 @@ pub mod activity;
 pub mod app_link;
 #[cfg(feature = "desktop")]
 pub mod config_edit;
+pub mod execution;
 pub mod ffi;
 pub mod governance;
 pub mod history;
@@ -66,6 +67,7 @@ pub mod update;
 pub mod working_set;
 
 pub use app_link::{AppLinkRoute, AppRoute, parse_app_link};
+pub use execution::{ExecutionOutcome, ExecutionParent, ExecutionRequest, ExecutionState};
 #[cfg(feature = "desktop")]
 pub use ffi::TerminalCommand;
 pub use ffi::{
