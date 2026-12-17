@@ -74,6 +74,13 @@ pub(crate) struct SeatPolicySnapshot {
 pub(crate) const PROPOSAL_CONFLICT: &str = "proposal conflict: ";
 
 pub(crate) enum CommitteeMsg {
+    /// Check a bearer before handling a queued mutation. The original RPC
+    /// ports have different reply types, some without an error variant.
+    Guarded(
+        Arc<crate::auth::Proof>,
+        tokio::sync::oneshot::Sender<()>,
+        Box<Self>,
+    ),
     Append(
         Box<NewEvent>,
         Option<(
@@ -179,6 +186,28 @@ pub(crate) enum CommitteeMsg {
         by: Name,
         reply: RpcReplyPort<Result<Option<Event>, String>>,
     },
+}
+
+impl CommitteeMsg {
+    pub(crate) fn guard(self, denied: tokio::sync::oneshot::Sender<()>) -> Self {
+        match self {
+            // Append checks closer to storage, after proposal validation.
+            Self::Append(..)
+            | Self::PresenceTick
+            | Self::IsUnseated(..)
+            | Self::RetiredSeats(_)
+            | Self::IsArchived(_)
+            | Self::ReadEffect(..)
+            | Self::Visibility(_)
+            | Self::SeatPolicy(_)
+            | Self::ExternalBotSeats(_)
+            | Self::Presence(_) => self,
+            _ => match crate::auth::Proof::current() {
+                Some(proof) => Self::Guarded(proof, denied, Box::new(self)),
+                None => self,
+            },
+        }
+    }
 }
 
 pub(crate) struct CommitteeArgs {
@@ -1100,7 +1129,18 @@ impl Actor for CommitteeActor {
         message: CommitteeMsg,
         state: &mut CommitteeState,
     ) -> Result<(), ActorProcessingErr> {
+        let message = if let CommitteeMsg::Guarded(proof, denied, inner) = message {
+            if !proof.valid(|| state.args.seats.snapshot()).await {
+                // Signal before dropping the inner reply port.
+                let _ = denied.send(());
+                return Ok(());
+            }
+            *inner
+        } else {
+            message
+        };
         match message {
+            CommitteeMsg::Guarded(..) => unreachable!("only ask_writer wraps a command"),
             CommitteeMsg::Append(event, expected, proof, reply) => {
                 // Serialized with all committee appends. A lost store reply can
                 // leave the fan-out watermark behind the durable head.

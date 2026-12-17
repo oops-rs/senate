@@ -41,8 +41,11 @@ impl Authenticate for Directory {
     }
 }
 async fn start() -> (Arc<Directory>, TestServer) {
+    start_with_roster(common::roster()).await
+}
+
+async fn start_with_roster(mut roster: senate_core::RosterConfig) -> (Arc<Directory>, TestServer) {
     let directory = Arc::new(Directory::default());
-    let mut roster = common::roster();
     let mut robot = Principal::new(name("robot"));
     robot.kind = PrincipalKind::Service;
     roster.principals.push(robot);
@@ -171,5 +174,30 @@ async fn service_can_route_only_its_threads_without_execution_authority() {
             assert_eq!(s.running.hub.head(&committee()).await.unwrap(), seq);
         }
     }
+    s.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn revoked_speaker_cannot_archive_after_a_stale_lookup() {
+    let mut roster = common::roster();
+    roster.speaker = Some("senator::alice".parse().unwrap());
+    let (auth, s) = start_with_roster(roster).await;
+    let note = s.append("initial").await;
+    let url = senate_core::api::committee_archive_path(&committee());
+    let change = senate_core::api::SetCommitteeArchive {
+        archived: true,
+        id: EventId::new(),
+    };
+    let archive = || s.request(Method::PUT, &url, ALICE).json(&change).send();
+    auth.pause.store(true, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(archive(), async {
+        auth.observed.notified().await;
+        auth.revoked.store(true, Ordering::SeqCst);
+        auth.resume.notify_one();
+    });
+    assert_eq!(result.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(s.running.hub.head(&committee()).await.unwrap(), note.seq);
+    auth.revoked.store(false, Ordering::SeqCst);
+    assert!(archive().await.unwrap().status().is_success());
     s.running.shutdown().await.unwrap();
 }

@@ -1525,7 +1525,14 @@ impl ServerHub {
     {
         for _ in 0..2 {
             let writer = self.writer(committee).await?;
-            match writer.call(&build, Some(CALL_TIMEOUT)).await {
+            let (denied, mut refusal) = tokio::sync::oneshot::channel();
+            match writer
+                .call(|reply| build(reply).guard(denied), Some(CALL_TIMEOUT))
+                .await
+            {
+                Ok(CallResult::SenderError) if refusal.try_recv().is_ok() => {
+                    return Err(HubError::Rejected(crate::auth::REVOKED.into()));
+                }
                 Ok(CallResult::Success(value)) => return Ok(value),
                 Ok(CallResult::Timeout) => {
                     return Err(HubError::Unavailable(format!(
