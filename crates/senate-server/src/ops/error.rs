@@ -1,13 +1,29 @@
-use axum::Json;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+//! Why an operation was refused, as a transport-neutral value.
+//!
+//! The HTTP layer answers it as a non-2xx response with an [`ApiError`]
+//! body; the embedded API hands it to the caller as it is. Both carry the
+//! same status, code and message for the same refusal.
+
 use senate_core::api::{ApiError, code};
 use senate_core::{HubError, Locator, SenatorName, Seq};
 
-/// A non-2xx response with an [`ApiError`] body.
-#[derive(Debug)]
-pub(crate) struct ApiFailure {
-    status: StatusCode,
+/// The HTTP status codes a refusal is answered with.
+mod status {
+    pub(super) const BAD_REQUEST: u16 = 400;
+    pub(super) const UNAUTHORIZED: u16 = 401;
+    pub(super) const FORBIDDEN: u16 = 403;
+    pub(super) const NOT_FOUND: u16 = 404;
+    pub(super) const METHOD_NOT_ALLOWED: u16 = 405;
+    pub(super) const CONFLICT: u16 = 409;
+    pub(super) const INTERNAL_SERVER_ERROR: u16 = 500;
+    pub(super) const SERVICE_UNAVAILABLE: u16 = 503;
+}
+
+/// A refused operation: the HTTP status it is answered with, and the
+/// [`ApiError`] that says why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiFailure {
+    status: u16,
     code: &'static str,
     message: String,
     /// With `ambiguous_recipient`: the agents to choose from.
@@ -17,9 +33,13 @@ pub(crate) struct ApiFailure {
 }
 
 impl ApiFailure {
-    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        status: impl Into<u16>,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
-            status,
+            status: status.into(),
             code,
             message: message.into(),
             candidates: Vec::new(),
@@ -31,13 +51,13 @@ impl ApiFailure {
     pub(crate) fn ambiguous_name(message: impl Into<String>, locators: Vec<Locator>) -> Self {
         Self {
             locators,
-            ..Self::new(StatusCode::CONFLICT, code::AMBIGUOUS_NAME, message)
+            ..Self::new(status::CONFLICT, code::AMBIGUOUS_NAME, message)
         }
     }
 
     pub(crate) fn unauthorized() -> Self {
         Self::new(
-            StatusCode::UNAUTHORIZED,
+            status::UNAUTHORIZED,
             code::UNAUTHORIZED,
             "missing or unknown bearer token",
         )
@@ -45,39 +65,39 @@ impl ApiFailure {
 
     pub(crate) fn machine_unauthorized() -> Self {
         Self::new(
-            StatusCode::UNAUTHORIZED,
+            status::UNAUTHORIZED,
             code::UNAUTHORIZED,
             "This machine Senate uses the local Senate CLI or app. Its former person token no longer authorizes HTTP.",
         )
     }
 
     pub(crate) fn forbidden(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::FORBIDDEN, code::FORBIDDEN, message)
+        Self::new(status::FORBIDDEN, code::FORBIDDEN, message)
     }
 
     pub(crate) fn bad_request(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, code::BAD_REQUEST, message)
+        Self::new(status::BAD_REQUEST, code::BAD_REQUEST, message)
     }
 
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_FOUND, code::NOT_FOUND, message)
+        Self::new(status::NOT_FOUND, code::NOT_FOUND, message)
     }
 
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::CONFLICT, code::CONFLICT, message)
+        Self::new(status::CONFLICT, code::CONFLICT, message)
     }
 
     /// A person's message for a seat outside this Senate and its children:
     /// their own machine posts it above.
     pub(crate) fn elsewhere(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::CONFLICT, code::ELSEWHERE, message)
+        Self::new(status::CONFLICT, code::ELSEWHERE, message)
     }
 
     /// The client's cursor is beyond the committee's head: it belongs to
     /// another epoch of the log (see `senate_core::api`).
     pub(crate) fn cursor_ahead(after: Seq, head: Seq) -> Self {
         Self::new(
-            StatusCode::CONFLICT,
+            status::CONFLICT,
             code::CURSOR_AHEAD,
             format!(
                 "cursor {after} is beyond the committee's head {head}: it is from another \
@@ -88,7 +108,7 @@ impl ApiFailure {
 
     pub(crate) fn method_not_allowed() -> Self {
         Self::new(
-            StatusCode::METHOD_NOT_ALLOWED,
+            status::METHOD_NOT_ALLOWED,
             code::BAD_REQUEST,
             "method not allowed on this path",
         )
@@ -114,9 +134,9 @@ impl From<HubError> for ApiFailure {
             HubError::Unresolved(error) => {
                 let api = ApiError::from(&error);
                 let status = if api.code == code::AMBIGUOUS_RECIPIENT {
-                    StatusCode::CONFLICT
+                    status::CONFLICT
                 } else {
-                    StatusCode::BAD_REQUEST
+                    status::BAD_REQUEST
                 };
                 Self {
                     status,
@@ -133,12 +153,12 @@ impl From<HubError> for ApiFailure {
             HubError::NotFound(message) => Self::not_found(message),
             HubError::Unavailable(message) => {
                 tracing::warn!(%message, "request failed: log unavailable");
-                Self::new(StatusCode::SERVICE_UNAVAILABLE, code::INTERNAL, message)
+                Self::new(status::SERVICE_UNAVAILABLE, code::INTERNAL, message)
             }
             HubError::Other(source) => {
                 tracing::error!(error = %source, "request failed");
                 Self::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    status::INTERNAL_SERVER_ERROR,
                     code::INTERNAL,
                     "internal error",
                 )
@@ -147,20 +167,75 @@ impl From<HubError> for ApiFailure {
     }
 }
 
-impl IntoResponse for ApiFailure {
-    fn into_response(self) -> Response {
-        let body = Json(ApiError {
-            code: self.code.to_string(),
-            message: self.message,
-            candidates: self.candidates,
-            locators: self.locators,
-        });
-        let mut response = (self.status, body).into_response();
-        if self.status == StatusCode::UNAUTHORIZED {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+/// What a client reads: the status, and the body an HTTP response carries.
+impl ApiFailure {
+    /// The HTTP status this refusal is answered with (`401`, `403`, `404`,
+    /// ...).
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// One of [`senate_core::api::code`].
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// For whoever is debugging the client. English.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// With `ambiguous_recipient`: the agents to choose from.
+    pub fn candidates(&self) -> &[SenatorName] {
+        &self.candidates
+    }
+
+    /// With `ambiguous_name`: the qualified names to choose from.
+    pub fn locators(&self) -> &[Locator] {
+        &self.locators
+    }
+}
+
+impl From<ApiFailure> for ApiError {
+    fn from(failure: ApiFailure) -> Self {
+        ApiError {
+            code: failure.code.to_string(),
+            message: failure.message,
+            candidates: failure.candidates,
+            locators: failure.locators,
         }
-        response
+    }
+}
+
+impl std::fmt::Display for ApiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: {}", self.status, self.code, self.message)
+    }
+}
+
+impl std::error::Error for ApiFailure {}
+
+#[cfg(feature = "http")]
+mod response {
+    use axum::Json;
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use senate_core::api::ApiError;
+
+    use super::ApiFailure;
+
+    impl IntoResponse for ApiFailure {
+        fn into_response(self) -> Response {
+            let status =
+                StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let unauthorized = status == StatusCode::UNAUTHORIZED;
+            let mut response = (status, Json(ApiError::from(self))).into_response();
+            if unauthorized {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            }
+            response
+        }
     }
 }

@@ -49,6 +49,7 @@ mod config;
 mod http;
 mod hub;
 mod office;
+mod ops;
 mod registry;
 mod rules;
 mod seats;
@@ -64,6 +65,7 @@ pub use hub::{
     ActionSweep, BROADCAST_CAPACITY, LiveStream, NewIntelligentTask, STREAM_BUFFER, ServerHub,
 };
 pub use office::{DEFAULT_BUILT_IN_NAME, default_built_in_name};
+pub use ops::ApiFailure;
 pub use server::{LocalBridge, Running, Server, ServerBuilder, ServerError};
 pub use watchdog::{Watchdog, WatchdogReport};
 

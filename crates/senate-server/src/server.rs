@@ -386,18 +386,20 @@ impl ServerBuilder {
         let managed = senate_core::managed::Health::default();
         let app_orders = orders.clone();
         let mut app = http::router(AppState {
-            managed: managed.clone(),
+            ops: crate::ops::Context {
+                managed: managed.clone(),
+                machine: local_person.is_some(),
+                hub: hub.clone(),
+                auth,
+                ping_every: config.sse_ping_interval(),
+                triaged,
+            },
             cards: observe.clone(),
             triggers,
             orders: app_orders,
-            machine: local_person.is_some(),
             bound: local_addr,
             workers,
-            hub: hub.clone(),
-            auth,
-            epoch: epoch_header,
-            ping_every: config.sse_ping_interval(),
-            triaged,
+            epoch_header,
             simulator,
         });
         let seat_transports = managed_owners

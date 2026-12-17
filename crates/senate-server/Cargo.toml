@@ -7,6 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "The Senate server: supervision tree over the log, HTTP/SSE API for bridges, authentication and roster seams, and the Hub for in-process components."
 
+[features]
+default = ["http"]
+# The HTTP/SSE transport: the API bridges call, its listener, and the
+# observer cards. Without it the server starts only embedded
+# (`ServerBuilder::start_embedded`) and is called in process.
+http = []
+
 [dependencies]
 senate-observe.workspace = true
 senate-observe-protocol.workspace = true
