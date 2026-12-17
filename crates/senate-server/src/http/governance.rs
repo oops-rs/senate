@@ -11,26 +11,9 @@ use senate_core::{
     Address, AgendaRecord, AgendaSpec, CommitteeId, Kind, Name, NewEvent, ProposalState, Seq, meta,
 };
 
-use crate::hub::ResolveError;
+pub(super) use crate::ops::require_person;
 
 use super::{ApiFailure, AppState, CallerCommittee, Person, committee_id, json_body, query};
-
-/// A principal of kind person: never a team, a service, an agent or a
-/// guest.
-pub(super) fn require_person(state: &AppState, person: &Person) -> Result<(), ApiFailure> {
-    if state
-        .hub
-        .roster_now()
-        .principal(&person.0)
-        .is_some_and(|p| p.kind.is_person())
-    {
-        return Ok(());
-    }
-    Err(ApiFailure::forbidden(format!(
-        "{} is not a person: only a person does this",
-        person.0
-    )))
-}
 
 fn seq_path(raw: &str) -> Result<Seq, ApiFailure> {
     raw.parse::<u64>()
@@ -123,30 +106,9 @@ pub(super) async fn resolve(
     let committee = committee_id(&raw)?;
     let root = seq_path(&root)?;
     let request = json_body(body)?;
-    state
-        .require_committee_access(&person, &committee, caller.0.as_ref())
-        .await?;
-    require_person(&state, &person)?;
-    let (resolved, enacted) = state
-        .hub
-        .resolve_governance(&person.0, &committee, root, request, chrono::Utc::now())
-        .await?;
-    if enacted {
-        state.orders.wake();
-    }
-    Ok(Json(resolved))
-}
-
-impl From<ResolveError> for ApiFailure {
-    fn from(error: ResolveError) -> Self {
-        match error {
-            ResolveError::BadRequest(message) => Self::bad_request(message),
-            ResolveError::Forbidden(message) => Self::forbidden(message),
-            ResolveError::NotFound(message) => Self::not_found(message),
-            ResolveError::Conflict(message) => Self::conflict(message),
-            ResolveError::Hub(error) => error.into(),
-        }
-    }
+    crate::ops::resolve_proposal(&state, &person, caller.0.as_ref(), committee, root, request)
+        .await
+        .map(Json)
 }
 
 pub(super) async fn agendas(
