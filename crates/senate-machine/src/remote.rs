@@ -24,6 +24,7 @@ mod bonjour;
 #[cfg(feature = "fake-proofs")]
 #[doc(hidden)]
 pub mod fake;
+pub mod keystore;
 mod limits;
 pub mod node;
 pub mod node_api;
@@ -742,70 +743,42 @@ fn locked<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-// This service name is part of the persisted credential lookup, independent
-// of the GUI bundle identifier and the signed daemon's identifier.
-#[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "dev.senate.remote";
-
-// An existing credential may be inaccessible after an ad-hoc signature changes.
-// Do not prompt, export it to disk, or silently generate a different identity.
-#[cfg(target_os = "macos")]
-fn keychain_secret(account: &str) -> anyhow::Result<Vec<u8>> {
-    use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
-    let mut results = ItemSearchOptions::new()
-        .class(ItemClass::generic_password())
-        .service(KEYCHAIN_SERVICE)
-        .account(account)
-        .skip_authenticated_items(true)
-        .load_data(true)
-        .search()
-        .context("remote key unavailable without Keychain interaction")?;
-    match results.pop() {
-        Some(SearchResult::Data(bytes)) => Ok(bytes),
-        _ => bail!("remote key unavailable without Keychain interaction"),
-    }
-}
-
 impl Identity {
-    fn create(dir: &Path, _isolated_test: bool) -> anyhow::Result<Self> {
+    fn create(dir: &Path, kind: keystore::Kind) -> anyhow::Result<Self> {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
         let id = uuid::Uuid::new_v4().to_string();
-        let secret = signing_key.serialize_der();
-        #[cfg(all(target_os = "macos", not(test)))]
-        if !_isolated_test {
-            security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, &id, &secret)
-                .context("store remote private key in macOS Keychain")?;
-            return Ok(Self {
-                cert: URL_SAFE_NO_PAD.encode(cert.der()),
-                key: id,
-                keychain: true,
-            });
-        }
-        save_new(
-            &dir.join(format!("key-{id}.json")),
-            &URL_SAFE_NO_PAD.encode(secret),
-        )?;
+        keystore::create(kind.store(dir), &id, &signing_key.serialize_der())?;
         Ok(Self {
             cert: URL_SAFE_NO_PAD.encode(cert.der()),
             key: id,
-            keychain: false,
+            keychain: kind == keystore::Kind::Keychain,
         })
     }
 
-    fn secret(&self, dir: &Path) -> anyhow::Result<Vec<u8>> {
-        ensure!(
-            uuid::Uuid::parse_str(&self.key).is_ok(),
-            "invalid key reference"
-        );
+    fn kind(&self) -> keystore::Kind {
         if self.keychain {
-            #[cfg(target_os = "macos")]
-            return keychain_secret(&self.key);
-            #[cfg(not(target_os = "macos"))]
-            bail!("this key is in a macOS Keychain");
+            keystore::Kind::Keychain
+        } else {
+            keystore::Kind::File
         }
-        let encoded: String = read(&dir.join(format!("key-{}.json", self.key)))?;
-        Ok(URL_SAFE_NO_PAD.decode(encoded)?)
+    }
+
+    fn secret(&self, dir: &Path) -> anyhow::Result<Vec<u8>> {
+        keystore::read(self.kind().store(dir), &self.key)
+    }
+
+    /// Whether `secret` is the private key of this identity's certificate.
+    fn check(&self, secret: &[u8]) -> anyhow::Result<()> {
+        let key = rustls::sign::CertifiedKey::from_der(
+            vec![URL_SAFE_NO_PAD.decode(&self.cert)?.into()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(secret.to_vec()).into(),
+            &tls::ring_provider(),
+        )
+        .context("the stored key does not belong to this identity")?;
+        key.keys_match()
+            .context("the stored key does not belong to this identity")?;
+        Ok(())
     }
 
     // Client::open is synchronous, including when a compute node starts.
@@ -829,14 +802,317 @@ impl Identity {
     }
 
     fn remove(&self, dir: &Path) {
-        if self.keychain {
-            #[cfg(target_os = "macos")]
-            let _ =
-                security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &self.key);
+        let _ = keystore::delete(self.kind().store(dir), &self.key);
+    }
+}
+
+/// Where a person's key store choice for new remote keys is kept: in the
+/// private remote state, written only by `senate setup remote key-store`,
+/// because hosted agents can edit senate.toml.
+fn choice_path(dir: &Path) -> PathBuf {
+    dir.join("key-store.json")
+}
+
+/// What the key store choice says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyStoreSource {
+    /// No choice made: the platform default.
+    Default,
+    /// The person's choice.
+    Chosen,
+    /// The choice could not be read: the platform default, never files.
+    Invalid,
+}
+
+fn chosen_kind(dir: &Path) -> (keystore::Kind, KeyStoreSource) {
+    let path = choice_path(dir);
+    let default = keystore::Kind::platform_default();
+    if !keychain_here() {
+        return (keystore::Kind::File, KeyStoreSource::Default);
+    }
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (default, KeyStoreSource::Default)
+        }
+        _ => match read::<keystore::Kind>(&path) {
+            Ok(kind) => (kind, KeyStoreSource::Chosen),
+            Err(_) => (default, KeyStoreSource::Invalid),
+        },
+    }
+}
+
+fn keychain_here() -> bool {
+    keystore::keychain_available()
+}
+
+/// The store a new key goes to: a file in an isolated test home, else the
+/// person's choice.
+fn new_key_kind(dir: &Path, isolated: bool) -> keystore::Kind {
+    if isolated {
+        return keystore::Kind::File;
+    }
+    chosen_kind(dir).0
+}
+
+/// A file that holds one remote identity: the host key (`host.json`) or
+/// this device's key for a paired machine (`machines/<name>.json`).
+struct Holder {
+    label: String,
+    path: PathBuf,
+    machine: Option<Machine>,
+    identity: Identity,
+}
+
+impl Holder {
+    /// Point the reference at `kind`, atomically.
+    fn point_to(&self, kind: keystore::Kind) -> anyhow::Result<()> {
+        let mut identity = self.identity.clone();
+        identity.keychain = kind == keystore::Kind::Keychain;
+        let file = match &self.machine {
+            Some(machine) => durable(
+                &self.path,
+                &Machine {
+                    identity,
+                    ..machine.clone()
+                },
+            )?,
+            None => durable(&self.path, &identity)?,
+        };
+        file.persist(&self.path)?;
+        #[cfg(unix)]
+        std::fs::File::open(self.path.parent().context("no directory")?)?.sync_all()?;
+        Ok(())
+    }
+}
+
+fn holders(dir: &Path) -> anyhow::Result<Vec<Holder>> {
+    let mut found = Vec::new();
+    let host = dir.join("host.json");
+    if host.exists() {
+        found.push(Holder {
+            label: "host key".into(),
+            identity: read(&host).context("host.json")?,
+            path: host,
+            machine: None,
+        });
+    }
+    let machines = match std::fs::read_dir(dir.join("machines")) {
+        Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut machines: Vec<_> = machines
+        .into_iter()
+        .filter_map(|entry| {
+            let name = entry
+                .file_name()
+                .to_str()?
+                .strip_suffix(".json")?
+                .to_owned();
+            Name::new(&name).ok().map(|_| (name, entry.path()))
+        })
+        .collect();
+    machines.sort();
+    for (name, path) in machines {
+        let machine: Machine = read(&path).with_context(|| format!("paired machine {name}"))?;
+        found.push(Holder {
+            label: format!("paired machine {name}"),
+            identity: machine.identity.clone(),
+            machine: Some(machine),
+            path,
+        });
+    }
+    Ok(found)
+}
+
+/// The store new remote keys go to here and where the existing ones are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyStoreStatus {
+    pub kind: keystore::Kind,
+    pub source: KeyStoreSource,
+    pub keychain_keys: usize,
+    pub file_keys: usize,
+    /// The identities could not be listed (a remote state file is not
+    /// private or does not parse).
+    pub unreadable: bool,
+}
+
+pub fn key_store_status(paths: &Paths) -> KeyStoreStatus {
+    let dir = state_dir(paths);
+    let (kind, source) = chosen_kind(&dir);
+    let (keychain_keys, file_keys, unreadable) = match holders(&dir) {
+        Ok(found) => {
+            let keychain = found.iter().filter(|held| held.identity.keychain).count();
+            (keychain, found.len() - keychain, false)
+        }
+        Err(_) => (0, 0, true),
+    };
+    KeyStoreStatus {
+        kind,
+        source,
+        keychain_keys,
+        file_keys,
+        unreadable,
+    }
+}
+
+impl KeyStoreStatus {
+    /// Nothing to report: no remote identity and no choice made.
+    fn unused(&self) -> bool {
+        self.keychain_keys + self.file_keys == 0
+            && self.source == KeyStoreSource::Default
+            && !self.unreadable
+    }
+}
+
+/// `remote.keys` for `senate setup doctor`, `senate status` and `senate
+/// setup remote status`: where new remote keys go and where the existing
+/// ones are. `None` while this machine has no remote identity and no
+/// choice.
+pub fn key_store_check(paths: &Paths) -> Option<crate::doctor::Check> {
+    use crate::doctor::Check;
+    let status = key_store_status(paths);
+    if status.unused() {
+        return None;
+    }
+    let kind = status.kind.as_str();
+    let origin = match status.source {
+        KeyStoreSource::Default => "default",
+        KeyStoreSource::Chosen => "chosen",
+        KeyStoreSource::Invalid => "choice unreadable, default",
+    };
+    let found = format!(
+        "new keys: {kind} ({origin}); {} in private files, {} in the Keychain{}",
+        status.file_keys,
+        status.keychain_keys,
+        if status.kind == keystore::Kind::File {
+            "; key files are unencrypted and readable by this user"
         } else {
-            let _ = std::fs::remove_file(dir.join(format!("key-{}.json", self.key)));
+            ""
+        }
+    );
+    let fix = "run `senate setup remote key-store file` or `senate setup remote key-store keychain` in your own terminal";
+    Some(if status.unreadable {
+        Check::warn(
+            "remote.keys",
+            "remote identities could not be listed (a state file is not private or does not parse)",
+            Some("check $SENATE_HOME/remote"),
+        )
+    } else if status.source == KeyStoreSource::Invalid {
+        Check::warn("remote.keys", found, Some(fix))
+    } else if (status.kind == keystore::Kind::File && status.keychain_keys > 0)
+        || (status.kind == keystore::Kind::Keychain && status.file_keys > 0 && keychain_here())
+    {
+        Check::info("remote.keys", format!("{found}; {fix} to move them"))
+    } else {
+        Check::ok("remote.keys", found)
+    })
+}
+
+/// What `senate setup remote key-store` did.
+#[derive(Debug, Default)]
+pub struct KeyStoreReport {
+    /// The identities whose keys moved, by label.
+    pub moved: Vec<String>,
+    /// The identities already in the chosen store.
+    pub unchanged: Vec<String>,
+    /// Copies an interrupted earlier run left in the other store, removed.
+    pub cleaned: Vec<String>,
+    /// Moved, but the old copy could not be removed: label and reason.
+    pub left_behind: Vec<(String, String)>,
+    /// The audit entry could not be written.
+    pub audit_error: Option<String>,
+}
+
+/// Make `kind` the store for new remote keys here and move every existing
+/// remote identity there with the same key: no new pin, no re-pairing.
+/// Every key to move is read and checked against its certificate before
+/// anything changes, so an unreadable key (a denied or locked Keychain)
+/// changes nothing. Then each key is written to `kind`, read back, its
+/// reference repointed, and the old copy deleted. Running it again after
+/// an interruption finishes the move.
+pub fn set_key_store(paths: &Paths, kind: keystore::Kind) -> anyhow::Result<KeyStoreReport> {
+    ensure!(
+        kind == keystore::Kind::File || keychain_here(),
+        "this machine has no macOS Keychain; its remote keys are always private files"
+    );
+    paths.ensure_home()?;
+    let dir = state_dir(paths);
+    create_private_dir(&dir)?;
+    let found = holders(&dir)?;
+    let mut report = KeyStoreReport::default();
+    let mut moves = Vec::new();
+    for held in &found {
+        let identity = &held.identity;
+        if identity.kind() == kind {
+            report.unchanged.push(held.label.clone());
+            continue;
+        }
+        // An interrupted run may have written the key file already; one
+        // that holds any other key is never replaced.
+        let file = dir.join(format!("key-{}.json", identity.key));
+        let secret = if kind == keystore::Kind::File && file.exists() {
+            keystore::read(keystore::Store::File(&dir), &identity.key)
+                .and_then(|secret| identity.check(&secret).map(|()| secret))
+                .with_context(|| format!("{} exists; move it aside and run again", file.display()))
+        } else {
+            keystore::read_to_move(identity.kind().store(&dir), &identity.key)
+                .and_then(|secret| identity.check(&secret).map(|()| secret))
+        }
+        .with_context(|| format!("{}: nothing was changed", held.label))?;
+        moves.push((held, secret));
+    }
+    let choice = choice_path(&dir);
+    durable(&choice, &kind)?.persist(&choice)?;
+    #[cfg(unix)]
+    std::fs::File::open(&dir)?.sync_all()?;
+    for (held, secret) in moves {
+        let identity = &held.identity;
+        let removed = keystore::migrate(
+            identity.kind().store(&dir),
+            kind.store(&dir),
+            &identity.key,
+            &secret,
+            || held.point_to(kind),
+        )
+        .with_context(|| format!("{}: its key stays where it was", held.label))?;
+        if let Err(error) = removed {
+            report
+                .left_behind
+                .push((held.label.clone(), format!("{error:#}")));
+        }
+        report.moved.push(held.label.clone());
+    }
+    if keychain_here() {
+        for held in found.iter().filter(|held| held.identity.kind() == kind) {
+            if leftover_removed(&dir, &held.identity) {
+                report.cleaned.push(held.label.clone());
+            }
         }
     }
+    report.audit_error = audit::key_store(&dir, kind.as_str(), &report.moved, &report.cleaned)
+        .err()
+        .map(|error| error.to_string());
+    Ok(report)
+}
+
+/// Remove the copy of `identity`'s key an interrupted move left in the
+/// other store, once its own store holds that key.
+fn leftover_removed(dir: &Path, identity: &Identity) -> bool {
+    let other = match identity.kind() {
+        keystore::Kind::Keychain => {
+            if !dir.join(format!("key-{}.json", identity.key)).exists() {
+                return false;
+            }
+            keystore::Kind::File
+        }
+        keystore::Kind::File => keystore::Kind::Keychain,
+    };
+    identity
+        .secret(dir)
+        .and_then(|secret| identity.check(&secret))
+        .and_then(|()| keystore::delete(other.store(dir), &identity.key))
+        .unwrap_or(false)
 }
 
 #[derive(Deserialize, Default)]
@@ -1024,7 +1300,7 @@ fn host_identity(dir: &Path, isolated: bool) -> anyhow::Result<Identity> {
     if path.exists() {
         return read(&path);
     }
-    let identity = Identity::create(dir, isolated)?;
+    let identity = Identity::create(dir, new_key_kind(dir, isolated))?;
     if let Err(error) = save_new(&path, &identity) {
         identity.remove(dir);
         return Err(error);
@@ -1199,7 +1475,7 @@ impl Service {
     #[cfg(test)]
     pub(crate) async fn for_test(dir: &Path) -> anyhow::Result<(Arc<Self>, TcpListener)> {
         create_private_dir(dir)?;
-        let identity = Identity::create(dir, true)?;
+        let identity = Identity::create(dir, keystore::Kind::File)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let at = listener.local_addr()?;
         let host_pin = fingerprint(&URL_SAFE_NO_PAD.decode(&identity.cert)?.into())?;
@@ -2681,7 +2957,7 @@ impl Client {
         let machine = Machine {
             at: offer.at,
             host: offer.host,
-            identity: Identity::create(&dir, isolated_test)?,
+            identity: Identity::create(&dir, new_key_kind(&dir, isolated_test))?,
         };
         let result = async {
             let client = Client {
@@ -4444,6 +4720,304 @@ mod default_machine_tests {
             "[remote]\ndefault_machine = \"Not A Name\"\n",
         )?;
         assert!(default_machine(&paths).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod key_store_tests {
+    use super::*;
+    use keystore::{Kind, keychain};
+
+    struct Home {
+        _tmp: tempfile::TempDir,
+        paths: Paths,
+        dir: PathBuf,
+    }
+
+    fn home() -> anyhow::Result<Home> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths::new(tmp.path().join("home"));
+        paths.ensure_home()?;
+        let dir = state_dir(&paths);
+        create_private_dir(&dir)?;
+        create_private_dir(&dir.join("machines"))?;
+        Ok(Home {
+            _tmp: tmp,
+            paths,
+            dir,
+        })
+    }
+
+    /// An identity as Senate before the key store choice wrote it: its key
+    /// in the Keychain, its reference `{cert, key, keychain: true}`.
+    fn old_identity() -> anyhow::Result<(serde_json::Value, String, Vec<u8>)> {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![tls::HOST.into(), tls::PAIR.into()])?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let secret = signing_key.serialize_der();
+        keychain::put(&id, &secret);
+        let value = serde_json::json!({
+            "cert": URL_SAFE_NO_PAD.encode(cert.der()),
+            "key": id,
+            "keychain": true,
+        });
+        Ok((value, id, secret))
+    }
+
+    /// The host key and one paired machine, both in the Keychain, in the
+    /// persisted form of c48ff84a.
+    /// A key id and its private key.
+    type Key = (String, Vec<u8>);
+
+    fn old_home() -> anyhow::Result<(Home, [Key; 2])> {
+        let home = home()?;
+        let (host, host_id, host_secret) = old_identity()?;
+        save_new(&home.dir.join("host.json"), &host)?;
+        let (device, device_id, device_secret) = old_identity()?;
+        let host_cert = host["cert"].clone();
+        save_new(
+            &home.dir.join("machines").join("studio.json"),
+            &serde_json::json!({
+                "at": "127.0.0.1:9443",
+                "host": host_cert,
+                "identity": device,
+            }),
+        )?;
+        Ok((home, [(host_id, host_secret), (device_id, device_secret)]))
+    }
+
+    fn pin(identity: &Identity) -> anyhow::Result<String> {
+        Ok(fingerprint(
+            &URL_SAFE_NO_PAD.decode(&identity.cert)?.into(),
+        )?)
+    }
+
+    fn snapshot(dir: &Path) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        for sub in [dir.to_owned(), dir.join("machines")] {
+            for entry in std::fs::read_dir(sub)? {
+                let path = entry?.path();
+                if path.is_file() {
+                    files.insert(path.display().to_string(), std::fs::read(&path)?);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    #[test]
+    fn a_new_key_follows_the_person_choice_and_never_falls_back_to_files() -> anyhow::Result<()> {
+        let home = home()?;
+        let default = Kind::platform_default();
+        assert_eq!(new_key_kind(&home.dir, false), default);
+        assert_eq!(new_key_kind(&home.dir, true), Kind::File);
+        save_new(&choice_path(&home.dir), &Kind::File)?;
+        assert_eq!(new_key_kind(&home.dir, false), Kind::File);
+        let identity = Identity::create(&home.dir, new_key_kind(&home.dir, false))?;
+        assert!(!identity.keychain);
+        assert_eq!(keychain::calls(&identity.key), 0);
+        let key = home.dir.join(format!("key-{}.json", identity.key));
+        assert!(crate::fsmode::private(
+            &key,
+            &std::fs::symlink_metadata(&key)?
+        ));
+        identity.check(&identity.secret(&home.dir)?)?;
+        // An unreadable choice is the default: on macOS the Keychain.
+        std::fs::write(choice_path(&home.dir), b"\"plain\"")?;
+        assert_eq!(
+            chosen_kind(&home.dir),
+            (
+                default,
+                if keychain_here() {
+                    KeyStoreSource::Invalid
+                } else {
+                    KeyStoreSource::Default
+                }
+            )
+        );
+        assert_eq!(new_key_kind(&home.dir, false), default);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moving_old_keychain_identities_keeps_cert_pin_and_key() -> anyhow::Result<()> {
+        let (home, [(host_id, host_secret), (device_id, device_secret)]) = old_home()?;
+        // Old data still loads and reads as before.
+        let host: Identity = read(&home.dir.join("host.json"))?;
+        assert!(host.keychain);
+        assert_eq!(host.secret(&home.dir)?, host_secret);
+        let machine: Machine = read(&home.dir.join("machines").join("studio.json"))?;
+        assert_eq!(machine.identity.secret(&home.dir)?, device_secret);
+        assert_eq!(
+            key_store_status(&home.paths).keychain_keys,
+            2,
+            "both identities are counted in the Keychain"
+        );
+
+        let report = set_key_store(&home.paths, Kind::File)?;
+        assert_eq!(report.moved, ["host key", "paired machine studio"]);
+        assert!(report.left_behind.is_empty() && report.audit_error.is_none());
+
+        let moved: Identity = read(&home.dir.join("host.json"))?;
+        assert!(!moved.keychain);
+        assert_eq!((&moved.cert, &moved.key), (&host.cert, &host.key));
+        assert_eq!(pin(&moved)?, pin(&host)?);
+        assert_eq!(moved.secret(&home.dir)?, host_secret);
+        let paired: Machine = read(&home.dir.join("machines").join("studio.json"))?;
+        assert!(!paired.identity.keychain);
+        assert_eq!(paired.identity.cert, machine.identity.cert);
+        assert_eq!((paired.at, &paired.host), (machine.at, &machine.host));
+        assert_eq!(paired.identity.secret(&home.dir)?, device_secret);
+        assert!(!keychain::holds(&host_id) && !keychain::holds(&device_id));
+        #[cfg(unix)]
+        for id in [&host_id, &device_id] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.dir.join(format!("key-{id}.json")))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let status = key_store_status(&home.paths);
+        assert_eq!(
+            (status.kind, status.file_keys, status.keychain_keys),
+            (Kind::File, 2, 0)
+        );
+        if keychain_here() {
+            assert_eq!(status.source, KeyStoreSource::Chosen);
+        }
+        let audit = std::fs::read_to_string(home.dir.join("audit-important.jsonl"))?;
+        assert!(audit.contains("\"key_store\"") && audit.contains("paired machine studio"));
+        let encoded = URL_SAFE_NO_PAD.encode(&host_secret);
+        assert!(!audit.contains(&encoded));
+
+        // Again: nothing left to move.
+        let again = set_key_store(&home.paths, Kind::File)?;
+        assert!(again.moved.is_empty() && again.unchanged.len() == 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_daemon_never_asks_the_keychain_for_a_moved_identity() -> anyhow::Result<()> {
+        let (home, [(host_id, _), (device_id, _)]) = old_home()?;
+        set_key_store(&home.paths, Kind::File)?;
+        let before = (keychain::calls(&host_id), keychain::calls(&device_id));
+        let host: Identity = read(&home.dir.join("host.json"))?;
+        tls::host_key(&home.dir, &host).await?;
+        let machine: Machine = read(&home.dir.join("machines").join("studio.json"))?;
+        for node in [false, true] {
+            tls::ClientTls::open(&home.dir, &machine, node)?
+                .get()
+                .await?;
+        }
+        machine.identity.client_secret(&home.dir)?;
+        assert_eq!(
+            (keychain::calls(&host_id), keychain::calls(&device_id)),
+            before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_move_finishes_with_one_identity() -> anyhow::Result<()> {
+        let (home, [(host_id, host_secret), (device_id, device_secret)]) = old_home()?;
+        // The host key's run stopped after its key file was written; the
+        // machine's after its reference moved, before the Keychain delete.
+        save_new(
+            &home.dir.join(format!("key-{host_id}.json")),
+            &URL_SAFE_NO_PAD.encode(&host_secret),
+        )?;
+        let path = home.dir.join("machines").join("studio.json");
+        let mut machine: Machine = read(&path)?;
+        machine.identity.keychain = false;
+        save_new(
+            &home.dir.join(format!("key-{device_id}.json")),
+            &URL_SAFE_NO_PAD.encode(&device_secret),
+        )?;
+        durable(&path, &machine)?.persist(&path)?;
+        // A Keychain that now refuses the host key does not matter: its
+        // file already holds it.
+        keychain::deny(&host_id);
+
+        let report = set_key_store(&home.paths, Kind::File)?;
+        assert_eq!(report.moved, ["host key"]);
+        let host: Identity = read(&home.dir.join("host.json"))?;
+        assert!(!host.keychain);
+        assert_eq!(host.secret(&home.dir)?, host_secret);
+        let machine: Machine = read(&path)?;
+        assert_eq!(machine.identity.secret(&home.dir)?, device_secret);
+        if keychain_here() {
+            assert_eq!(report.cleaned, ["paired machine studio"]);
+            assert!(!keychain::holds(&device_id));
+        }
+        let key_files = std::fs::read_dir(&home.dir)?
+            .filter(|entry| {
+                entry.as_ref().is_ok_and(|entry| {
+                    entry.file_name().to_string_lossy().starts_with("key-")
+                        && entry.file_name() != "key-store.json"
+                })
+            })
+            .count();
+        assert_eq!(key_files, 2, "one key file per identity");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_keychain_key_changes_nothing() -> anyhow::Result<()> {
+        let (home, [(host_id, _), (device_id, _)]) = old_home()?;
+        keychain::deny(&device_id);
+        let before = snapshot(&home.dir)?;
+        let error = set_key_store(&home.paths, Kind::File).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("paired machine studio: nothing was changed"));
+        assert!(message.contains("not over SSH") && message.contains("pair again"));
+        assert_eq!(snapshot(&home.dir)?, before);
+        assert!(!choice_path(&home.dir).exists());
+        assert!(keychain::holds(&host_id) && keychain::holds(&device_id));
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_that_does_not_match_its_certificate_is_not_moved() -> anyhow::Result<()> {
+        let (home, [(host_id, _), _]) = old_home()?;
+        let (_, _, other) = old_identity()?;
+        keychain::put(&host_id, &other);
+        let before = snapshot(&home.dir)?;
+        assert!(set_key_store(&home.paths, Kind::File).is_err());
+        assert_eq!(snapshot(&home.dir)?, before);
+
+        // Nor is a stray key file that holds another key replaced.
+        let (home, [(host_id, _), _]) = old_home()?;
+        save_new(
+            &home.dir.join(format!("key-{host_id}.json")),
+            &URL_SAFE_NO_PAD.encode(&other),
+        )?;
+        let before = snapshot(&home.dir)?;
+        let error = set_key_store(&home.paths, Kind::File).unwrap_err();
+        assert!(format!("{error:#}").contains("move it aside"), "{error:#}");
+        assert_eq!(snapshot(&home.dir)?, before);
+        assert!(keychain::holds(&host_id));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keys_move_back_to_the_keychain_unchanged() -> anyhow::Result<()> {
+        let (home, [(host_id, host_secret), (device_id, device_secret)]) = old_home()?;
+        set_key_store(&home.paths, Kind::File)?;
+        let report = set_key_store(&home.paths, Kind::Keychain)?;
+        assert_eq!(report.moved.len(), 2);
+        let host: Identity = read(&home.dir.join("host.json"))?;
+        assert!(host.keychain);
+        assert_eq!(host.secret(&home.dir)?, host_secret);
+        assert!(!home.dir.join(format!("key-{host_id}.json")).exists());
+        assert!(!home.dir.join(format!("key-{device_id}.json")).exists());
+        let machine: Machine = read(&home.dir.join("machines").join("studio.json"))?;
+        assert_eq!(machine.identity.secret(&home.dir)?, device_secret);
+        assert_eq!(
+            chosen_kind(&home.dir),
+            (Kind::Keychain, KeyStoreSource::Chosen)
+        );
         Ok(())
     }
 }

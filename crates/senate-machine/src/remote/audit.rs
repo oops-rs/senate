@@ -196,6 +196,25 @@ impl Audit {
     }
 }
 
+/// A person chose where this machine's remote keys are kept
+/// (`senate setup remote key-store`): which store, and the identities that
+/// moved, by label. Kept with the important entries; never a key.
+pub(super) fn key_store(
+    dir: &Path,
+    store: &str,
+    moved: &[String],
+    cleaned: &[String],
+) -> io::Result<()> {
+    append(
+        &dir.join("audit-important.jsonl"),
+        &json!({
+            "at": chrono::Utc::now(), "action": "key_store", "store": store,
+            "moved": moved, "cleaned": cleaned,
+        }),
+        CRITICAL_FILE_LIMIT,
+    )
+}
+
 fn open(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).mode(0o600);

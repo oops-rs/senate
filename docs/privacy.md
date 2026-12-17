@@ -146,7 +146,7 @@ during preview. The CLI does not contact a separate identity service.
 
 - **Host:** a machine you pair with explicitly, on your LAN or mesh.
 - **Trigger:** `[remote] experimental = true` on the target plus an administrator's pairing. See [Remote Machines](remote-machines.md).
-- **Local keys.** The macOS CLI and daemon store new remote TLS keys in Keychain. The listener loads its signer on demand and never exports it to disk. Existing file-backed identities and other platforms use private files under `$SENATE_HOME/remote/`. These files contain unencrypted keys accessible to the same user. Keep them out of shared backups. SSH access to local IPC does not require remote pairing.
+- **Local keys.** By default the macOS CLI and daemon store new remote TLS keys in the Keychain. The listener loads its signer on demand and never exports a Keychain key to disk on its own. Running `senate setup remote key-store file` yourself, which agent sessions cannot do, moves this Mac's remote keys into private files under `$SENATE_HOME/remote/` and keeps new keys there. Existing file-backed identities and other platforms also use these files. They contain unencrypted keys that any process running as the same user can read, coding agents included. Keep them out of shared backups. `senate setup remote key-store keychain` moves them back. Nothing is sent anywhere: the move is local. SSH access to local IPC does not require remote pairing.
 - **Turn off:** it is off unless you enable it.
 
 ### Incoming webhooks

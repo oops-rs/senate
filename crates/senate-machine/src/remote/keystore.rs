@@ -1,0 +1,403 @@
+//! Where a remote identity's private key lives: the macOS Keychain (service
+//! [`SERVICE`], the key id as the account) or `key-<id>.json` in the
+//! private remote state directory. Plain synchronous calls, no logging and
+//! no network. Tests build against an in-memory Keychain instead of the
+//! real one, so no test can read or write the person's login Keychain.
+
+use std::path::Path;
+
+use anyhow::{Context, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+
+/// The Keychain service: part of the persisted credential lookup,
+/// independent of the GUI bundle identifier and the signed daemon's.
+#[cfg(any(target_os = "macos", test))]
+const SERVICE: &str = "dev.senate.remote";
+
+/// Where one key is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Store<'a> {
+    /// The login Keychain (macOS only).
+    Keychain,
+    /// `key-<id>.json` in this private directory.
+    File(&'a Path),
+}
+
+/// Which store new keys go to: a person's choice, persisted as the
+/// lowercase name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Keychain,
+    File,
+}
+
+impl Kind {
+    /// Keychain on macOS, file elsewhere.
+    pub fn platform_default() -> Self {
+        if keychain_available() {
+            Self::Keychain
+        } else {
+            Self::File
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keychain => "keychain",
+            Self::File => "file",
+        }
+    }
+
+    pub(crate) fn store(self, dir: &Path) -> Store<'_> {
+        match self {
+            Self::Keychain => Store::Keychain,
+            Self::File => Store::File(dir),
+        }
+    }
+}
+
+/// Whether this platform has a Keychain to hold keys.
+pub fn keychain_available() -> bool {
+    cfg!(target_os = "macos")
+}
+
+fn path(dir: &Path, id: &str) -> std::path::PathBuf {
+    dir.join(format!("key-{id}.json"))
+}
+
+fn valid(id: &str) -> anyhow::Result<()> {
+    ensure!(uuid::Uuid::parse_str(id).is_ok(), "invalid key reference");
+    Ok(())
+}
+
+/// Store a new key. Never replaces one: a key file is created exclusively.
+pub(crate) fn create(store: Store<'_>, id: &str, secret: &[u8]) -> anyhow::Result<()> {
+    valid(id)?;
+    match store {
+        Store::Keychain => keychain::write(id, secret),
+        Store::File(dir) => super::save_new(&path(dir, id), &URL_SAFE_NO_PAD.encode(secret)),
+    }
+}
+
+/// Read a key without any user interaction: a Keychain item that would
+/// need a prompt is an error, as is a key file that is not private.
+pub(crate) fn read(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
+    valid(id)?;
+    match store {
+        Store::Keychain => keychain::read(id),
+        Store::File(dir) => read_file(dir, id),
+    }
+}
+
+fn read_file(dir: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
+    let encoded: String = super::read(&path(dir, id))?;
+    Ok(URL_SAFE_NO_PAD.decode(encoded)?)
+}
+
+/// Remove a key; whether it was there.
+pub(crate) fn delete(store: Store<'_>, id: &str) -> anyhow::Result<bool> {
+    valid(id)?;
+    match store {
+        Store::Keychain => keychain::delete(id),
+        Store::File(dir) => match std::fs::remove_file(path(dir, id)) {
+            Ok(()) => {
+                sync_dir(dir)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        },
+    }
+}
+
+/// Read a key to move it: the one read that may show the Keychain's
+/// password prompt. A locked Keychain (an SSH login) or a denied prompt is
+/// an error.
+pub(crate) fn read_to_move(store: Store<'_>, id: &str) -> anyhow::Result<Vec<u8>> {
+    valid(id)?;
+    match store {
+        Store::Keychain => keychain::read_allowing_prompt(id),
+        Store::File(dir) => read_file(dir, id),
+    }
+}
+
+/// Move key `id`, whose bytes the caller has read (and checked) already,
+/// from `from` to `to` without changing it:
+///
+/// 1. write it to `to`, or find the same bytes there from an earlier,
+///    interrupted run, and read it back;
+/// 2. `commit`: the caller points its reference at `to`;
+/// 3. delete it from `from`.
+///
+/// An interruption before 2 leaves the reference on `from`, which still
+/// holds the key; after 2, the reference names `to`, which does. A
+/// different key already at `to` is an error and nothing changes. Returns
+/// whether 3 removed the old copy; an error there leaves the moved key in
+/// use and the old copy behind.
+pub(crate) fn migrate(
+    from: Store<'_>,
+    to: Store<'_>,
+    id: &str,
+    secret: &[u8],
+    commit: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<anyhow::Result<bool>> {
+    valid(id)?;
+    match to {
+        Store::File(dir) => {
+            match read_file(dir, id) {
+                Ok(existing) => {
+                    ensure!(
+                        existing == secret,
+                        "{} holds a different key; move it aside and run again",
+                        path(dir, id).display()
+                    );
+                }
+                Err(_) if !path(dir, id).exists() => {
+                    create(to, id, secret)?;
+                }
+                Err(error) => return Err(error),
+            }
+            sync_dir(dir)?;
+        }
+        Store::Keychain => keychain::write(id, secret)?,
+    }
+    ensure!(
+        read(to, id).context("read the moved key back")? == secret,
+        "the moved key did not read back unchanged"
+    );
+    commit()?;
+    Ok(delete(from, id))
+}
+
+/// Make the directory entry of a file just created or removed durable.
+fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+mod keychain {
+    use super::SERVICE;
+    use anyhow::{Context, bail};
+    use security_framework::passwords;
+
+    const NOT_FOUND: i32 = -25300;
+
+    // An existing credential may be inaccessible after an ad-hoc signature
+    // changes. Do not prompt, export it to disk, or silently generate a
+    // different identity.
+    pub(super) fn read(account: &str) -> anyhow::Result<Vec<u8>> {
+        use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
+        let mut results = ItemSearchOptions::new()
+            .class(ItemClass::generic_password())
+            .service(SERVICE)
+            .account(account)
+            .skip_authenticated_items(true)
+            .load_data(true)
+            .search()
+            .context("remote key unavailable without Keychain interaction")?;
+        match results.pop() {
+            Some(SearchResult::Data(bytes)) => Ok(bytes),
+            _ => bail!("remote key unavailable without Keychain interaction"),
+        }
+    }
+
+    pub(super) fn read_allowing_prompt(account: &str) -> anyhow::Result<Vec<u8>> {
+        passwords::get_generic_password(SERVICE, account).map_err(|error| {
+            anyhow::anyhow!(
+                "the Keychain did not release remote key {account} ({error}); run this in the Mac's own login session (not over SSH) and allow access, or forget the pairing and pair again"
+            )
+        })
+    }
+
+    pub(super) fn write(account: &str, secret: &[u8]) -> anyhow::Result<()> {
+        passwords::set_generic_password(SERVICE, account, secret)
+            .context("store remote private key in macOS Keychain")
+    }
+
+    pub(super) fn delete(account: &str) -> anyhow::Result<bool> {
+        match passwords::delete_generic_password(SERVICE, account) {
+            Ok(()) => Ok(true),
+            Err(error) if error.code() == NOT_FOUND => Ok(false),
+            Err(error) => Err(error).context("delete remote key from macOS Keychain"),
+        }
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(test)))]
+mod keychain {
+    use anyhow::bail;
+
+    pub(super) fn read(_: &str) -> anyhow::Result<Vec<u8>> {
+        bail!("this key is in a macOS Keychain")
+    }
+
+    pub(super) fn read_allowing_prompt(_: &str) -> anyhow::Result<Vec<u8>> {
+        bail!("this key is in a macOS Keychain")
+    }
+
+    pub(super) fn write(_: &str, _: &[u8]) -> anyhow::Result<()> {
+        bail!("there is no macOS Keychain here")
+    }
+
+    pub(super) fn delete(_: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
+
+/// The Keychain tests see: an in-memory map that counts every call per
+/// account, and can refuse an account as a locked or denied Keychain
+/// would.
+#[cfg(test)]
+pub(crate) mod keychain {
+    use super::SERVICE;
+    use anyhow::{bail, ensure};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Item {
+        secret: Option<Vec<u8>>,
+        denied: bool,
+        calls: usize,
+    }
+
+    static ITEMS: Mutex<BTreeMap<String, Item>> = Mutex::new(BTreeMap::new());
+
+    fn with<T>(account: &str, count: bool, f: impl FnOnce(&mut Item) -> T) -> T {
+        let mut items = crate::remote::locked(&ITEMS);
+        let item = items.entry(account.to_owned()).or_default();
+        if count {
+            item.calls += 1;
+        }
+        f(item)
+    }
+
+    pub(super) fn read(account: &str) -> anyhow::Result<Vec<u8>> {
+        with(account, true, |item| {
+            ensure!(
+                !item.denied,
+                "remote key unavailable without Keychain interaction"
+            );
+            item.secret.clone().ok_or_else(|| {
+                anyhow::anyhow!("remote key unavailable without Keychain interaction")
+            })
+        })
+    }
+
+    pub(super) fn read_allowing_prompt(account: &str) -> anyhow::Result<Vec<u8>> {
+        with(account, true, |item| match (&item.secret, item.denied) {
+            (Some(secret), false) => Ok(secret.clone()),
+            _ => bail!(
+                "the Keychain did not release remote key {account}; run this in the Mac's own login session (not over SSH) and allow access, or forget the pairing and pair again"
+            ),
+        })
+    }
+
+    pub(super) fn write(account: &str, secret: &[u8]) -> anyhow::Result<()> {
+        let _ = SERVICE;
+        with(account, true, |item| {
+            ensure!(!item.denied, "Keychain write refused");
+            item.secret = Some(secret.to_vec());
+            Ok(())
+        })
+    }
+
+    pub(super) fn delete(account: &str) -> anyhow::Result<bool> {
+        with(account, true, |item| Ok(item.secret.take().is_some()))
+    }
+
+    /// Put an item, as an earlier version would have, without counting.
+    pub(crate) fn put(account: &str, secret: &[u8]) {
+        with(account, false, |item| item.secret = Some(secret.to_vec()));
+    }
+
+    /// Refuse every later call for `account`.
+    pub(crate) fn deny(account: &str) {
+        with(account, false, |item| item.denied = true);
+    }
+
+    pub(crate) fn holds(account: &str) -> bool {
+        with(account, false, |item| item.secret.is_some())
+    }
+
+    /// How many calls reached the Keychain for `account`.
+    pub(crate) fn calls(account: &str) -> usize {
+        with(account, false, |item| item.calls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_id() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    fn private_dir() -> anyhow::Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        #[cfg(windows)]
+        crate::win::OwnerOnly::current()?.apply(dir.path())?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn migrate_resumes_after_each_step_without_changing_the_key() -> anyhow::Result<()> {
+        let dir = private_dir()?;
+        let to = Store::File(dir.path());
+        let id = new_id();
+        keychain::put(&id, b"secret");
+
+        // Interrupted after the file was written: the next run finds it.
+        let crash = migrate(Store::Keychain, to, &id, b"secret", || {
+            anyhow::bail!("crash")
+        });
+        assert!(crash.is_err());
+        assert!(keychain::holds(&id), "the source stays until the commit");
+        assert_eq!(read(to, &id)?, b"secret");
+        let mut committed = false;
+        let removed = migrate(Store::Keychain, to, &id, b"secret", || {
+            committed = true;
+            Ok(())
+        })??;
+        assert!(committed && removed && !keychain::holds(&id));
+        assert_eq!(read(to, &id)?, b"secret");
+
+        // A different key already at the destination is never replaced.
+        let other = new_id();
+        keychain::put(&other, b"one");
+        create(to, &other, b"two")?;
+        let refused = migrate(Store::Keychain, to, &other, b"one", || Ok(()));
+        assert!(refused.is_err());
+        assert!(keychain::holds(&other));
+        assert_eq!(read(to, &other)?, b"two");
+        Ok(())
+    }
+
+    #[test]
+    fn a_denied_keychain_read_is_an_error_and_counts_as_a_call() {
+        let id = new_id();
+        keychain::put(&id, b"secret");
+        keychain::deny(&id);
+        assert!(read(Store::Keychain, &id).is_err());
+        assert!(read_to_move(Store::Keychain, &id).is_err());
+        assert_eq!(keychain::calls(&id), 2);
+    }
+
+    #[test]
+    fn the_choice_persists_as_its_lowercase_name() -> anyhow::Result<()> {
+        assert_eq!(serde_json::to_string(&Kind::File)?, "\"file\"");
+        assert_eq!(
+            serde_json::from_str::<Kind>("\"keychain\"")?,
+            Kind::Keychain
+        );
+        assert!(serde_json::from_str::<Kind>("\"plain\"").is_err());
+        Ok(())
+    }
+}

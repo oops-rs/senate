@@ -466,6 +466,15 @@ pub(super) fn run_status(
     if let Some(note) = crate::remote::experimental_notice(&paths) {
         println!("{note}");
     }
+    if let Some(check) = crate::remote::key_store_check(&paths) {
+        println!(
+            "{}",
+            view.locale.pick(
+                format!("远程密钥：{}", check.found),
+                format!("Remote keys: {}", check.found)
+            )
+        );
+    }
     if let Some(line) = crate::remote::authority::latest_history(&paths) {
         println!("{line}");
     }

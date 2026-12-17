@@ -94,6 +94,30 @@ pub(super) enum Command {
         /// Device ID from the local device list.
         device: String,
     },
+    /// Choose where this machine keeps its remote TLS private keys, for new
+    /// keys and the existing ones, which move with the same keys: no new
+    /// pin, no re-pairing. Without a store, show where they are.
+    KeyStore {
+        /// `file`: unencrypted private files under the Senate home's
+        /// `remote` directory, readable by your user. `keychain`: the
+        /// macOS login Keychain (the default on macOS).
+        store: Option<KeyStoreArg>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum KeyStoreArg {
+    File,
+    Keychain,
+}
+
+impl From<KeyStoreArg> for remote::keystore::Kind {
+    fn from(store: KeyStoreArg) -> Self {
+        match store {
+            KeyStoreArg::File => Self::File,
+            KeyStoreArg::Keychain => Self::Keychain,
+        }
+    }
 }
 
 /// `--expires never`: the grant has no end.
@@ -159,6 +183,22 @@ fn local<T: serde::de::DeserializeOwned>(
     ))
 }
 
+/// Changes to this host's listener and authority store, and to where its
+/// remote keys are kept, are the person's: they use the host operator guard.
+fn needs_host_operator(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Enable { .. } | Command::KeyStore { store: Some(_) }
+    ) || (cfg!(windows)
+        && matches!(
+            command,
+            Command::Enroll { .. }
+                | Command::Disable
+                | Command::Pair { .. }
+                | Command::Revoke { .. }
+        ))
+}
+
 pub(super) fn run(command: Command) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let locale = BridgeConfig::locale_at(&paths.config());
@@ -170,17 +210,7 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
             locale,
         ))?;
     }
-    // Changes to this host's listener and authority store use its guard.
-    if matches!(command, Command::Enable { .. })
-        || (cfg!(windows)
-            && matches!(
-                command,
-                Command::Enroll { .. }
-                    | Command::Disable
-                    | Command::Pair { .. }
-                    | Command::Revoke { .. }
-            ))
-    {
+    if needs_host_operator(&command) {
         super::require_host_operator()?;
     }
     match command {
@@ -489,6 +519,16 @@ pub(super) fn run(command: Command) -> anyhow::Result<()> {
                 )
             );
         }
+        Command::KeyStore { store: None } => {
+            println!("{}", key_store_line(&paths, locale));
+        }
+        Command::KeyStore { store: Some(store) } => {
+            let kind = store.into();
+            let report = remote::set_key_store(&paths, kind)?;
+            for line in key_store_report(&paths, kind, &report, locale) {
+                println!("{line}");
+            }
+        }
         Command::Devices => {
             let devices: Vec<Device> = local(&rt, &paths, Control::Devices)?;
             for device in devices {
@@ -664,6 +704,7 @@ fn status_lines_in(paths: &Paths, is_windows: bool, locale: Locale) -> Vec<Strin
     if let Some(line) = remote::authority::latest_history(paths) {
         lines.push(line);
     }
+    lines.push(key_store_line(paths, locale));
     let mut paired = remote::names(paths);
     paired.sort();
     if paired.is_empty() {
@@ -681,6 +722,111 @@ fn status_lines_in(paths: &Paths, is_windows: bool, locale: Locale) -> Vec<Strin
     }
     lines
 }
+/// Where new remote keys go and where the existing ones are.
+fn key_store_line(paths: &Paths, locale: Locale) -> String {
+    match remote::key_store_check(paths) {
+        Some(check) => locale.pick(
+            format!("远程密钥：{}", check.found),
+            format!("Remote keys: {}", check.found),
+        ),
+        None => locale.pick(
+            format!(
+                "远程密钥：尚无；新密钥存入 {}",
+                remote::key_store_status(paths).kind.as_str()
+            ),
+            format!(
+                "Remote keys: none yet; new keys go to {}",
+                remote::key_store_status(paths).kind.as_str()
+            ),
+        ),
+    }
+}
+
+/// What `key-store <store>` did, the trade-off of key files, and what to
+/// do next.
+fn key_store_report(
+    paths: &Paths,
+    kind: remote::keystore::Kind,
+    report: &remote::KeyStoreReport,
+    locale: Locale,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let dir = paths.home().join("remote");
+    lines.push(match kind {
+        remote::keystore::Kind::File => locale.pick(
+            format!("本机远程密钥（含新密钥）保存在 {} 下的私有文件中。", dir.display()),
+            format!(
+                "This machine's remote keys, new ones included, are kept in private files under {}.",
+                dir.display()
+            ),
+        ),
+        remote::keystore::Kind::Keychain => locale.pick(
+            "本机远程密钥（含新密钥）保存在 macOS 登录钥匙串中。".to_owned(),
+            "This machine's remote keys, new ones included, are kept in the macOS login Keychain."
+                .to_owned(),
+        ),
+    });
+    if report.moved.is_empty() {
+        lines.push(
+            locale
+                .pick("无需移动密钥。", "No key needed to move.")
+                .to_owned(),
+        );
+    } else {
+        lines.push(locale.pick(
+            format!(
+                "已移动（密钥、证书和指纹不变，无需重新配对）：{}",
+                report.moved.join("，")
+            ),
+            format!(
+                "Moved, with the same key, certificate and pin (no re-pairing): {}",
+                report.moved.join(", ")
+            ),
+        ));
+    }
+    if !report.cleaned.is_empty() {
+        lines.push(locale.pick(
+            format!("已删除上次中断留下的旧副本：{}", report.cleaned.join("，")),
+            format!(
+                "Removed old copies an interrupted run left: {}",
+                report.cleaned.join(", ")
+            ),
+        ));
+    }
+    for (label, reason) in &report.left_behind {
+        lines.push(locale.pick(
+            format!("warn: {label} 已移动，但旧副本未能删除（{reason}）；再次运行此命令可清除。"),
+            format!(
+                "warn: {label} moved, but its old copy could not be removed ({reason}); run this command again to remove it."
+            ),
+        ));
+    }
+    if let Some(error) = &report.audit_error {
+        lines.push(format!("warn: remote audit: {error}"));
+    }
+    if kind == remote::keystore::Kind::File {
+        lines.push(locale.pick(
+            "注意：这些文件保存未加密的私钥（目录 0700、文件 0600）。以你的用户身份运行的任何进程（包括你的编码代理）都能读取它们，钥匙串不再保护它们。".to_owned(),
+            "Note: these files hold unencrypted private keys (directory 0700, files 0600). Any process running as your user, your coding agents included, can read them; the Keychain no longer guards them.".to_owned(),
+        ));
+    } else if !report.moved.is_empty() {
+        lines.push(locale.pick(
+            "守护进程读取钥匙串时不会弹出提示。如果重启后远程 TLS 仍然离线，请改回文件：`senate setup remote key-store file`。".to_owned(),
+            "The daemon reads the Keychain without prompting. If remote TLS stays offline after the restart, move the keys back with `senate setup remote key-store file`.".to_owned(),
+        ));
+    }
+    if !report.moved.is_empty() {
+        lines.push(
+            locale.pick(
+                "请重启守护进程以使用移动后的密钥：`senate setup service restart`。".to_owned(),
+                "Restart the daemon so it uses the moved keys: `senate setup service restart`."
+                    .to_owned(),
+            ),
+        );
+    }
+    lines
+}
+
 fn validate_admin_argument(argument: Option<&str>) -> anyhow::Result<()> {
     if let Some(argument) = argument {
         ensure!(
@@ -1031,6 +1177,65 @@ mod tests {
                 && joined.contains("OwnerOnly SID DACL"),
             "{joined}"
         );
+    }
+
+    #[test]
+    fn choosing_the_key_store_is_the_person_s_and_showing_it_is_not() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let parse = |args: &[&str]| Wrapper::try_parse_from(args).unwrap().cmd;
+        let file = parse(&["remote", "key-store", "file"]);
+        assert!(matches!(
+            file,
+            Command::KeyStore {
+                store: Some(KeyStoreArg::File)
+            }
+        ));
+        assert!(needs_host_operator(&file));
+        assert!(needs_host_operator(&parse(&[
+            "remote",
+            "key-store",
+            "keychain"
+        ])));
+        let show = parse(&["remote", "key-store"]);
+        assert!(matches!(show, Command::KeyStore { store: None }));
+        assert!(!needs_host_operator(&show));
+        assert!(Wrapper::try_parse_from(["remote", "key-store", "plain"]).is_err());
+    }
+
+    #[test]
+    fn remote_status_says_where_keys_go_and_warns_about_key_files() -> anyhow::Result<()> {
+        // This home has no remote identity, so nothing here reaches the
+        // Keychain (this crate builds senate-machine without its fake one).
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path().join("home"));
+        let lines = status_lines(&paths, false).join("\n");
+        assert!(
+            lines.contains("Remote keys: none yet; new keys go to"),
+            "{lines}"
+        );
+        let report = remote::set_key_store(&paths, remote::keystore::Kind::File)?;
+        let lines = status_lines(&paths, false).join("\n");
+        if remote::keystore::keychain_available() {
+            assert!(
+                lines.contains("Remote keys: new keys: file (chosen)"),
+                "{lines}"
+            );
+            assert!(lines.contains("unencrypted"), "{lines}");
+        } else {
+            assert!(lines.contains("new keys go to file"), "{lines}");
+        }
+        let said =
+            key_store_report(&paths, remote::keystore::Kind::File, &report, Locale::En).join("\n");
+        assert!(
+            said.contains("unencrypted private keys") && said.contains("No key needed to move"),
+            "{said}"
+        );
+        Ok(())
     }
 
     #[test]
