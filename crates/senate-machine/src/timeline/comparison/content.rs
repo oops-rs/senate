@@ -13,6 +13,8 @@ pub(super) struct Shadow {
     live: ContentCursor,
     fold: Reducer,
     cwd: Option<String>,
+    /// Agy steps rechecked on each poll. Any width but two needs fresh cursors.
+    pub agy_window: usize,
     pub items: BTreeMap<u64, TimelineItem>,
 }
 
@@ -30,6 +32,7 @@ impl Shadow {
             live: ContentCursor::default(),
             fold: Reducer::default(),
             cwd: None,
+            agy_window: 2,
             items: BTreeMap::new(),
         })
     }
@@ -45,7 +48,7 @@ impl Shadow {
         {
             return Err(Error::Reset);
         }
-        Native::open(current.source)
+        Native::open(current.source.agy_step_window(self.agy_window))
     }
 
     fn check(&self, page: &ContentPage) -> Result<(), Error> {
@@ -301,6 +304,11 @@ fn events(runtime: Runtime, r: &ContentRecord, cwd: Option<&str>) -> Vec<Event> 
     });
     let notification = r.origin == ContentOrigin::CodexNotification;
     match e.kind {
+        // Both Claude summaries carry this role. Like the Timeline, show the
+        // injected compact summary as a notice and hide the stored record.
+        Kind::Message(Role::Summary) if r.origin == ContentOrigin::ClaudeCompactSummary => {
+            vec![parse::notice("info", "Context compacted")]
+        }
         Kind::Message(_) if notification => vec![], // response_item is authoritative
         Kind::Message(Role::User) => text.flat_map(parse::user_text).collect(),
         Kind::Message(Role::Assistant) => {
@@ -471,7 +479,8 @@ fn agy_tool(step: u64, call: &ContentRecord, result: Option<&ContentRecord>) -> 
                 })
                 .or_else(|| parse::string(&args, &["CommandLine"]))
                 .unwrap_or_default(),
-            cwd: parse::string(&args, &["Cwd"]),
+            // The typed RunCommand cwd wins over the requested one.
+            cwd: directory(call).or_else(|| parse::string(&args, &["Cwd"])),
             exit_code: result.and_then(|r| r.event.exit_code).map(i64::from),
             output: output.take(),
         },

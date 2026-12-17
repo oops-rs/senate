@@ -184,6 +184,18 @@ available. It does not change production observation, delivery, search
 or retention. The tests use independent content cursors and disposable
 fixtures. Never use those cursors to update usage or confirm delivery.
 
+Agentamer 0.3.1 adds content evidence that closes two comparison gaps.
+Claude's injected compact summary has its own origin, so the comparison
+shows the Timeline's "Context compacted" notice and still hides the stored
+summary record. An agy command carries the working directory from its
+typed result, which takes precedence over the requested `Cwd` as in the
+Timeline. The comparison still requires an explicit Claude leaf. The tests
+also cover a wider agy step window, which detects changes to older steps.
+Any width other than the default two changes the cursor binding and needs
+fresh cursors and a rebuilt projection. Production readers keep the
+default, because usage comes from generations, which are still checked two
+deep. Senate's metadata projections need no rebuild for 0.3.1.
+
 ### Checking the reader upgrade
 
 Although Agentamer 0.3 can decode 0.2.0 metadata cursors, an older

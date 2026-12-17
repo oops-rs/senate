@@ -408,8 +408,8 @@ fn jsonl_regrowth_and_rotation_invalidate_both_readers() {
 }
 
 #[test]
-fn agy_changes_outside_two_row_window_require_rescan() {
-    for distance in [0, 1, 2] {
+fn agy_changes_outside_the_step_window_require_rescan() {
+    for (window, distance) in [(2, 0), (2, 1), (2, 2), (3, 2), (3, 3)] {
         let f = Fixture::new(Runtime::Agy);
         let conn = f.db.as_ref().unwrap();
         db::tool(conn, 0, 2, "run_command", SHELL, None);
@@ -418,6 +418,7 @@ fn agy_changes_outside_two_row_window_require_rescan() {
         }
         let mut watch = agy::Watch::open(f.path.clone(), 0).unwrap();
         let mut view = Shadow::open(&f).unwrap();
+        view.agy_window = window as usize;
         let initial = watch.updates(&f.path).unwrap();
         view.refresh(&f, ONE).unwrap();
         assert!(view.items.values().eq(initial.iter()));
@@ -434,7 +435,7 @@ fn agy_changes_outside_two_row_window_require_rescan() {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].seq, agy::SLOTS);
         let result = view.refresh(&f, ONE);
-        if distance < 2 {
+        if distance < window {
             assert_eq!(result, Err(Error::Reset));
             assert!(view.items.is_empty());
         } else {
@@ -523,16 +524,22 @@ fn redacted_reasoning_shifts_jsonl_search_positions_but_not_agy_slots() {
 
 #[test]
 fn native_source_gaps_are_detectable_before_cutover() {
-    // Claude maps a summary to the same role whether or not it is a
-    // compacted user message. The Timeline still emits a dedicated notice.
+    // Claude summary origins match the Timeline: a notice for the injected
+    // compact summary and nothing for the stored summary record.
     let f = Fixture::new(Runtime::Claude);
-    f.append(&[json!({"type":"user","isCompactSummary":true,"message":{"content":"summary"}})]);
+    f.append(&[
+        json!({"type":"user","uuid":"a","isCompactSummary":true,"message":{"content":"summary"}}),
+        json!({"type":"summary","summary":"stored","leafUuid":"a"}),
+    ]);
     let view = Shadow::reverse(&f, ONE).unwrap();
-    assert!(view.items.is_empty());
     assert!(matches!(
-        f.page(Tail, None, 1).items[0].kind,
-        TimelineKind::Notice { .. }
+        view.items.values().collect::<Vec<_>>()[..],
+        [TimelineItem {
+            kind: TimelineKind::Notice { .. },
+            ..
+        }]
     ));
+    compare_page(&f, &view, Tail, None, MAX_ITEMS);
 
     // Codex scope is inherited even when the selected file itself describes
     // a child. Existing Timeline shows the file, this projection excludes it.
@@ -544,6 +551,7 @@ fn native_source_gaps_are_detectable_before_cutover() {
     assert!(Shadow::reverse(&f, ONE).unwrap().items.is_empty());
 
     // The typed agy result can carry a cwd absent from the original input.
+    // Content pages expose it as a working-directory block.
     let f = Fixture::new(Runtime::Agy);
     db::tool(
         f.db.as_ref().unwrap(),
@@ -554,21 +562,14 @@ fn native_source_gaps_are_detectable_before_cutover() {
         Some(db::shell_result(0, "done")),
     );
     let view = Shadow::reverse(&f, ONE).unwrap();
-    let old = f.page(Tail, None, 1);
     assert!(matches!(
-        old.items[0].kind,
+        &view.items[&agy::SLOTS].kind,
         TimelineKind::ToolCall {
-            detail: TimelineToolDetail::Shell { cwd: Some(_), .. },
+            detail: TimelineToolDetail::Shell { cwd: Some(cwd), .. },
             ..
-        }
+        } if cwd == "/tmp/fixtures"
     ));
-    assert!(matches!(
-        view.items[&agy::SLOTS].kind,
-        TimelineKind::ToolCall {
-            detail: TimelineToolDetail::Shell { cwd: None, .. },
-            ..
-        }
-    ));
+    compare_page(&f, &view, Tail, None, MAX_ITEMS);
     assert_eq!(
         hits(&indexed(&f), &f.session.session_id, "/tmp/fixtures").len(),
         1
