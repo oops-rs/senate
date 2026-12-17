@@ -199,11 +199,15 @@ async fn existing_receipt(
     if !root.meta.contains_key(meta::JOINT) {
         return Ok(None);
     }
+    crate::hub::AppendReceipt::check_replay(hub, &root).await?;
     if root.from != event.from
         || root.kind != event.kind
         || root.body != event.body
         || root.refs != event.refs
         || root.meta.get(meta::INTENDED) != event.meta.get(meta::INTENDED)
+        || crate::rules::BRIDGE_KEYS
+            .iter()
+            .any(|&key| root.meta.get(key) != event.meta.get(key))
     {
         return Err(conflict(hub));
     }

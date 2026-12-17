@@ -2156,14 +2156,23 @@ impl ServerHub {
         Ok(info)
     }
 
-    /// Send `event` to its committee's writer.
+    /// Internal producers deliberately deduplicate by event ID alone.
     async fn commit(&self, event: NewEvent) -> Result<Appended, HubError> {
+        self.commit_scoped(event, None).await
+    }
+
+    async fn commit_scoped(
+        &self,
+        event: NewEvent,
+        receipt: Option<Arc<AppendReceipt>>,
+    ) -> Result<Appended, HubError> {
         let committee = event.committee.clone();
         self.ask_writer(&committee, |reply| {
             CommitteeMsg::Append(
                 Box::new(event.clone()),
                 None,
                 crate::auth::Proof::current(),
+                receipt.clone(),
                 reply,
             )
         })
@@ -2185,6 +2194,7 @@ impl ServerHub {
                 Box::new(event.clone()),
                 Some((head, lease_until, guard.clone())),
                 crate::auth::Proof::current(),
+                None,
                 reply,
             )
         })
@@ -2594,6 +2604,177 @@ impl ServerHub {
     }
 }
 
+// Routing may rewrite the committee, sender, recipients or even the entire
+// event. Carry the authenticated input to the writer without putting the
+// credential, command or fingerprint on the public log.
+tokio::task_local! {
+    static APPEND_RECEIPT: Arc<AppendReceipt>;
+}
+
+pub(crate) struct AppendReceipt {
+    committee: CommitteeId,
+    id: EventId,
+    digest: String,
+    command: bool,
+}
+
+impl AppendReceipt {
+    pub(crate) fn new(principal: &Name, request: &NewEvent) -> Result<Self, HubError> {
+        use sha2::{Digest, Sha256};
+        let mut input =
+            serde_json::to_value((principal, request)).map_err(|e| HubError::Other(Box::new(e)))?;
+        // Also stable if a downstream consumer enables serde_json/preserve_order.
+        input.sort_all_objects();
+        let bytes = serde_json::to_vec(&input).map_err(|e| HubError::Other(Box::new(e)))?;
+        Ok(Self {
+            committee: request.committee.clone(),
+            id: request.id.clone(),
+            digest: hex::encode(Sha256::digest(bytes)),
+            command: request
+                .meta
+                .contains_key(senate_core::api::ThreadOperation::META_KEY),
+        })
+    }
+
+    pub(crate) async fn scope<F: Future>(self, future: F) -> F::Output {
+        APPEND_RECEIPT.scope(Arc::new(self), future).await
+    }
+
+    fn conflict() -> LogError {
+        LogError::Invalid(crate::actors::committee::APPEND_CONFLICT.into())
+    }
+
+    fn key(&self, committee: &CommitteeId) -> String {
+        format!("append-receipt:{committee}:{}", self.id)
+    }
+
+    fn value(&self, target: &CommitteeId) -> serde_json::Value {
+        serde_json::json!({"v1": self.digest, "target": target})
+    }
+
+    async fn check_binding(
+        &self,
+        store: &dyn LogStore,
+        target: &CommitteeId,
+    ) -> Result<(), LogError> {
+        let expected = self.value(target);
+        for key in self.keys(target) {
+            if let Some(binding) = store.registry_value(&key).await?
+                && binding != expected
+            {
+                return Err(Self::conflict());
+            }
+        }
+        Ok(())
+    }
+
+    // A direct send consumes the ID at both ends. Its resolved destination
+    // event must not double as the receipt of a local command there.
+    fn keys(&self, target: &CommitteeId) -> impl Iterator<Item = String> {
+        std::iter::once(self.key(&self.committee))
+            .chain((target != &self.committee).then(|| self.key(target)))
+    }
+
+    async fn reserve(&self, store: &dyn LogStore, target: &CommitteeId) -> Result<(), LogError> {
+        let value = self.value(target);
+        let mut claimed = None;
+        for key in self.keys(target) {
+            if store.insert_registry(&key, value.clone()).await? {
+                claimed = Some(key);
+            } else if store.registry_value(&key).await?.as_ref() != Some(&value) {
+                // Another route won the destination key. Undo only our
+                // fresh source reservation. A matching request can run only
+                // on this same destination writer, behind us in its mailbox.
+                if let Some(source) = claimed {
+                    store.put_registry(&source, None).await?;
+                }
+                return Err(Self::conflict());
+            }
+        }
+        Ok(())
+    }
+
+    /// A fully delivered joint can replay directly without calling append.
+    pub(crate) async fn check_replay(hub: &ServerHub, prior: &Event) -> Result<(), HubError> {
+        if let Ok(receipt) = APPEND_RECEIPT.try_with(Arc::clone) {
+            receipt
+                .check_binding(hub.store.as_ref(), &prior.committee)
+                .await
+                .map_err(log_error)?;
+        }
+        Ok(())
+    }
+
+    // Older logs have only the resolved event. Compare every field other
+    // than the store's stamp. A discussion keeps the originally pinned chair
+    // when the same intended chair is resolved again after a succession.
+    pub(crate) fn matches(mut expected: NewEvent, stored: &Event) -> bool {
+        if expected.thread.is_none()
+            && stored.is_chair_discussion()
+            && let Some(marker) = expected.meta.get_mut(meta::CHAIR_DISCUSSION)
+            && marker.is_string()
+            && let Some(pin) = stored.meta.get(meta::CHAIR_DISCUSSION)
+        {
+            *marker = pin.clone();
+        }
+        expected.into_event(stored.seq, stored.ts) == *stored
+    }
+
+    pub(crate) async fn append(
+        &self,
+        store: &dyn LogStore,
+        event: NewEvent,
+    ) -> Result<Appended, LogError> {
+        // Refuse unrepresentable SQL thread numbers before reserving an ID.
+        if let Some(seq) = event.thread
+            && i64::try_from(seq.0).is_err()
+        {
+            return Err(LogError::Invalid(format!("seq {seq} exceeds i64::MAX")));
+        }
+        let prior = store.get_by_id(&event.committee, &event.id).await?;
+        if let Some(stored) = &prior
+            && !Self::matches(event.clone(), stored)
+        {
+            return Err(Self::conflict());
+        }
+        // A close writes its optional decision first. Authorization uses a
+        // single derived ID across issuers. Other derived deliveries are
+        // checked against their own stored event, never bound as new inputs.
+        let decision = self.command && event.kind == Kind::Decision;
+        let grant = self.command
+            && (event.meta.contains_key(meta::EXECUTION_REFUSED)
+                || (event.thread.is_some() && event.meta.contains_key(meta::EXECUTION_AUTH)));
+        if event.id == self.id || decision || grant {
+            let redirected = event.committee != self.committee || event.id != self.id;
+            if redirected
+                && (!decision || prior.is_none())
+                && store.get_by_id(&self.committee, &self.id).await?.is_some()
+            {
+                return Err(Self::conflict());
+            }
+            // A prior event without a binding predates scoped receipts. A
+            // bad retry must not claim its key. Reserve a new command before
+            // the first effect, even if the client drops its reply channel.
+            if prior.is_some() && !grant {
+                self.check_binding(store, &event.committee).await?;
+            } else {
+                self.reserve(store, &event.committee).await?;
+            }
+        }
+        if let Some(event) = prior {
+            return Ok(Appended {
+                event,
+                duplicate: true,
+            });
+        }
+        let result = store.append(event.clone()).await?;
+        if result.duplicate && !Self::matches(event, &result.event) {
+            return Err(Self::conflict());
+        }
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl Hub for ServerHub {
     /// A stored event names concrete senators, so one still holding
@@ -2633,7 +2814,8 @@ impl Hub for ServerHub {
             ));
         }
         check_may_change_state(&event).map_err(HubError::Rejected)?;
-        let appended = self.commit(event).await?;
+        let receipt = APPEND_RECEIPT.try_with(Arc::clone).ok();
+        let appended = self.commit_scoped(event, receipt).await?;
         if !appended.duplicate
             && let Some(agent) = appended.event.from.as_senator()
         {

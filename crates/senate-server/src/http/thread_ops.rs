@@ -7,12 +7,34 @@ use senate_core::{
 };
 
 use super::{ApiFailure, AppState, Person, asked_it, is_current_chair};
+use crate::hub::AppendReceipt;
 
 pub(super) async fn execute(
     state: &AppState,
     person: &Person,
     caller: Option<&CommitteeId>,
+    mut command: NewEvent,
+) -> Result<AppendResponse, ApiFailure> {
+    let operation: ThreadOperation =
+        serde_json::from_value(command.meta[ThreadOperation::META_KEY].clone())
+            .map_err(|e| ApiFailure::bad_request(format!("invalid thread operation: {e}")))?;
+    // Bind the typed operation, including its defaults, before converting
+    // it to an event whose shape can be identical to a plain append.
+    command.meta.insert(
+        ThreadOperation::META_KEY.into(),
+        serde_json::json!(operation),
+    );
+    AppendReceipt::new(&person.0, &command)?
+        .scope(apply(state, person, caller, command, operation))
+        .await
+}
+
+async fn apply(
+    state: &AppState,
+    person: &Person,
+    caller: Option<&CommitteeId>,
     command: NewEvent,
+    operation: ThreadOperation,
 ) -> Result<AppendResponse, ApiFailure> {
     let actor = command
         .from
@@ -33,9 +55,6 @@ pub(super) async fn execute(
                 && command.body.is_empty()
         })
         .ok_or_else(|| ApiFailure::bad_request("invalid thread operation envelope"))?;
-    let operation: ThreadOperation =
-        serde_json::from_value(command.meta[ThreadOperation::META_KEY].clone())
-            .map_err(|e| ApiFailure::bad_request(format!("invalid thread operation: {e}")))?;
     state
         .require_committee_access(person, &command.committee, caller)
         .await?;
@@ -139,6 +158,32 @@ pub(super) async fn execute(
                     "use the hosted approval workflow for this thread",
                 ));
             }
+            let mut status = StatusPayload::new(if hold {
+                StatusState::Suspended
+            } else {
+                StatusState::Archived
+            });
+            status.reason = reason;
+            let decision_id = derived_id(&root, "thread-close-decision", &command.id);
+            let status = status_event(&root, from.clone(), command.id, &status);
+            // A legacy close has no separate command fingerprint. Check
+            // both parts before allowing a retry to record a new decision.
+            let prior = state.hub.get_by_id(&root.committee, &status.id).await?;
+            let decided = state
+                .hub
+                .get_by_id(&root.committee, &decision_id)
+                .await?
+                .is_some();
+            if (decided && decision.is_none())
+                || prior.is_some_and(|stored| {
+                    !AppendReceipt::matches(status.clone(), &stored)
+                        || decided != decision.is_some()
+                })
+            {
+                return Err(ApiFailure::conflict(
+                    crate::actors::committee::APPEND_CONFLICT,
+                ));
+            }
             if let Some(summary) = decision {
                 if !human {
                     return Err(ApiFailure::forbidden("only people record decisions"));
@@ -153,19 +198,10 @@ pub(super) async fn execute(
                     summary,
                 )
                 .in_thread(root.seq)
-                .with_id(derived_id(&root, "thread-close-decision", &command.id));
+                .with_id(decision_id);
                 state.hub.append(decision).await?;
             }
-            let mut status = StatusPayload::new(if hold {
-                StatusState::Suspended
-            } else {
-                StatusState::Archived
-            });
-            status.reason = reason;
-            state
-                .hub
-                .append(status_event(&root, from, command.id, &status))
-                .await?
+            state.hub.append(status).await?
         }
     };
     Ok(AppendResponse {
@@ -388,6 +424,24 @@ async fn forward(
         event = event.with_meta(meta::EXECUTION_AUTH, auth.value());
     }
     let receipt_id = derived_id(root, "thread-forward-receipt", &event.id);
+    // Older forwards used the command ID only at the destination. If the
+    // source already has a receipt, a retry must not create a second root
+    // elsewhere before discovering that the receipt belongs to another send.
+    if state
+        .hub
+        .get_by_id(&root.committee, &receipt_id)
+        .await?
+        .is_some()
+        && state
+            .hub
+            .get_by_id(&event.committee, &event.id)
+            .await?
+            .is_none()
+    {
+        return Err(ApiFailure::conflict(
+            crate::actors::committee::APPEND_CONFLICT,
+        ));
+    }
     let expected = event.clone();
     if let Some(auth) = &auth {
         require_current_proxy(state, auth)?;
@@ -474,17 +528,14 @@ async fn decide_execution(
         ExecutionAuthPayload::grant_of(event).is_some()
             || event.meta.contains_key(meta::EXECUTION_REFUSED)
     }) {
-        if matches_decision(prior, root, refuse) {
-            return Ok(Appended {
-                event: prior.clone(),
-                duplicate: true,
-            });
+        if prior.id != id || prior.from != from || !matches_decision(prior, root, refuse) {
+            return Err(ApiFailure::conflict(
+                "the request already has a different execution decision",
+            ));
         }
-        return Err(ApiFailure::conflict(
-            "the request already has a different execution decision",
-        ));
-    }
-    if history
+        // Retry through the writer to check the authenticated command as
+        // well as the original issuer and grant, even after a lost reply.
+    } else if history
         .iter()
         .filter(|event| senate_core::task::mailbox_assignee(event).is_none())
         .filter_map(StatusPayload::of)

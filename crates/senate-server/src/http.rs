@@ -1019,7 +1019,9 @@ async fn append(
     check_companion(&roster, &event)?;
     check_status(&state, &roster, &event).await?;
     check_proposal(&state, &person, &event).await?;
-    let appended = roles::append_routed(&state, &roster, sender, event).await?;
+    let appended = crate::hub::AppendReceipt::new(&person.0, &event)?
+        .scope(roles::append_routed(&state, &roster, sender, event))
+        .await?;
     if action_outcome {
         // A verified terminal receipt: remember the outcome now. The order
         // engine's sweep writes it later should this fail.

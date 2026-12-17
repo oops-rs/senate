@@ -72,6 +72,7 @@ pub(crate) struct SeatPolicySnapshot {
 /// How the writer's refusal of a stale proposal write starts: the HTTP
 /// API answers it 409.
 pub(crate) const PROPOSAL_CONFLICT: &str = "proposal conflict: ";
+pub(crate) const APPEND_CONFLICT: &str = "event id already used for a different operation";
 
 pub(crate) enum CommitteeMsg {
     /// Check a bearer before handling a queued mutation. The original RPC
@@ -89,6 +90,7 @@ pub(crate) enum CommitteeMsg {
             crate::hub::DecisionGuard,
         )>,
         Option<Arc<crate::auth::Proof>>,
+        Option<Arc<crate::hub::AppendReceipt>>,
         RpcReplyPort<Result<Appended, LogError>>,
     ),
     SetChair {
@@ -313,13 +315,27 @@ impl CommitteeState {
 
     /// Commit one event and fan it out (see the module docs on `fanned`).
     async fn commit(&mut self, event: NewEvent) -> Result<Appended, LogError> {
+        self.commit_scoped(event, None).await
+    }
+
+    async fn commit_scoped(
+        &mut self,
+        event: NewEvent,
+        receipt: Option<&crate::hub::AppendReceipt>,
+    ) -> Result<Appended, LogError> {
         if event.committee != self.args.committee {
             return Err(LogError::Invalid(format!(
                 "event for {} sent to the writer of {}",
                 event.committee, self.args.committee
             )));
         }
-        let result = self.args.store.append(event).await;
+        // Only reserve after the writer's checks. A cancelled caller may
+        // have left a committed event that has yet to be fanned out. Never
+        // let a conflicting caller trigger that fan-out or other effects.
+        let result = match receipt {
+            Some(receipt) => receipt.append(self.args.store.as_ref(), event).await,
+            None => self.args.store.append(event).await,
+        };
         if let Ok(appended) = &result {
             let seq = appended.event.seq;
             self.observe_seat(&appended.event);
@@ -1138,7 +1154,7 @@ impl Actor for CommitteeActor {
         };
         match message {
             CommitteeMsg::Guarded(..) => unreachable!("only ask_writer wraps a command"),
-            CommitteeMsg::Append(event, expected, proof, reply) => {
+            CommitteeMsg::Append(event, expected, proof, receipt, reply) => {
                 // Serialized with all committee appends. A lost store reply can
                 // leave the fan-out watermark behind the durable head.
                 if let Some((expected, lease_until, _)) = &expected {
@@ -1261,7 +1277,7 @@ impl Actor for CommitteeActor {
                         .people()
                         .as_agent(&event.from)
                         .is_some();
-                let result = state.commit(*event).await;
+                let result = state.commit_scoped(*event, receipt.as_deref()).await;
                 if by_agent && result.is_ok() {
                     state.seat_logged = true;
                 }

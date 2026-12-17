@@ -100,7 +100,8 @@ impl From<HubError> for ApiFailure {
         match error {
             HubError::Rejected(message) if message == crate::auth::REVOKED => Self::unauthorized(),
             HubError::Rejected(message)
-                if message.starts_with(crate::actors::committee::PROPOSAL_CONFLICT) =>
+                if message.starts_with(crate::actors::committee::PROPOSAL_CONFLICT)
+                    || message == crate::actors::committee::APPEND_CONFLICT =>
             {
                 Self::conflict(message)
             }
