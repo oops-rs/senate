@@ -7816,6 +7816,486 @@ async fn replace_moves_the_seat_to_another_runtime_with_only_the_model_given() {
     assert!(h.store().replacements().unwrap().is_empty());
 }
 
+/// An agy seat `studio` that chairs the committee, works the person's
+/// desk and has a duty, as `vellux::studio-vellux` did, in a home where
+/// `--runtime claude` starts the fixture TUI. The server refuses a duty
+/// that another online seat holds, as its default `duplicate_duty` does.
+async fn agy_chair_seat() -> (Harness, PathBuf, SpawnReply) {
+    let (mut h, project, _typed) = fixture_home(3, std::path::Path::new("/tmp")).await;
+    h.config.hooks = Default::default();
+    let agy = common::agy_fixture(h.dir.path(), "7d2e4f60-1a3b-4c5d-8e9f-0a1b2c3d4e5f");
+    let config = std::fs::read_to_string(h.paths.config()).unwrap();
+    std::fs::write(
+        h.paths.config(),
+        format!("{config}\n[agy]\nbin = {:?}\n", agy.to_str().unwrap()),
+    )
+    .unwrap();
+    start(&mut h).await;
+    let old: SpawnReply = call(
+        &h,
+        &Request::Spawn {
+            remote_caller: None,
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Agy),
+            profile: None,
+            committee: committee(),
+            alias: Some(path("studio")),
+            duty: None,
+            cwd: project.clone().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: Default::default(),
+            machine: None,
+        },
+    )
+    .await;
+    seat_duty(&h, &old, "chairs the framework").await;
+    {
+        let mut inner = h.server.state.inner.lock().unwrap();
+        inner.chair = Some((old.senator.clone(), true));
+        inner
+            .secretaries
+            .insert(path("alice"), vec![old.senator.clone()]);
+        inner.duplicate_duty = true;
+    }
+    (h, project, old)
+}
+
+/// Append `events` and wait until each waits, not pushed, for `agent`.
+async fn waiting_for(
+    h: &Harness,
+    agent: &senate_core::SenatorName,
+    events: Vec<senate_core::NewEvent>,
+) -> Vec<senate_core::Event> {
+    let events: Vec<_> = events.into_iter().map(|e| h.server.append(e)).collect();
+    eventually("the old seat to have them waiting", TIMEOUT, || {
+        let waiting = h.store().waiting_for(agent).ok()?;
+        events
+            .iter()
+            .all(|e| waiting.iter().any(|i| i.event.seq == e.seq))
+            .then_some(())
+    })
+    .await;
+    events
+}
+
+/// The seat a replacement started: the session that is not `old`.
+async fn new_seat(h: &Harness, old: &SpawnReply) -> ipc::SessionRow {
+    let rows: ipc::SessionsReply = call(h, &Request::Sessions).await;
+    assert_eq!(rows.rows.len(), 2, "one new session, not two: {rows:?}");
+    rows.rows
+        .into_iter()
+        .find(|r| r.primary != old.senator)
+        .unwrap()
+}
+
+/// The duties set for `senator`, in log order.
+fn duties_of(h: &Harness, senator: &senate_core::SenatorName) -> Vec<String> {
+    h.server
+        .events(committee().as_str())
+        .iter()
+        .filter_map(senate_core::DutyPayload::of)
+        .filter(|d| &d.senator == senator)
+        .map(|d| d.duty)
+        .collect()
+}
+
+/// agy -> claude, interrupted at each step after the alias in turn. The
+/// duty step no longer stops for good while the old seat is still online:
+/// the duty moves off it first. Each run stops at one step and the same
+/// command resumes there, so nothing is started, moved, set, handed over or
+/// sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_from_agy_to_claude_resumes_at_each_step_after_the_alias() {
+    use senate_core::{Address, Kind, meta};
+    let (h, _project, old) = agy_chair_seat().await;
+    let [open] = waiting_for(
+        &h,
+        &old.senator,
+        vec![common::question(
+            common::person("bob"),
+            Address::senator(&old.senator),
+            "Which retry limit did you settle on?",
+        )],
+    )
+    .await
+    .try_into()
+    .unwrap();
+    let command = [
+        "session",
+        "replace",
+        "studio",
+        "--runtime",
+        "claude",
+        "--model",
+        "opus",
+        "--effort",
+        "high",
+        "--prompt",
+        "Verify the inherited chair",
+    ];
+    for step in ["duty", "desk", "chair", "handover", "prompt", "unseat"] {
+        {
+            let mut inner = h.server.state.inner.lock().unwrap();
+            inner.reject_append_containing = match step {
+                "duty" => Some("Duty of".into()),
+                "handover" => Some("Which retry limit".into()),
+                "prompt" => Some("Verify the inherited chair".into()),
+                _ => None,
+            };
+            inner.refuse_secretaries = usize::from(step == "desk");
+            inner.refuse_chair = usize::from(step == "chair");
+            inner.refuse_seats = usize::from(step == "unseat");
+        }
+        let (ok, out) = senate(&h, &command).await;
+        assert!(!ok, "{step}: {out}");
+        assert!(
+            out.contains(&format!("stopped at the {step} step"))
+                && out.contains("Run the same command again"),
+            "{step}: {out}"
+        );
+    }
+    h.server
+        .state
+        .inner
+        .lock()
+        .unwrap()
+        .reject_append_containing = None;
+    let (ok, out) = senate(&h, &command).await;
+    assert!(ok, "{out}");
+    assert!(out.contains("agy -> claude"), "{out}");
+    for step in [
+        "spawn", "alias", "duty", "desk", "chair", "handover", "prompt", "stop", "unseat",
+    ] {
+        assert!(out.contains(&format!("\n  {step} ")), "{step} in {out}");
+    }
+
+    let new = new_seat(&h, &old).await;
+    assert_eq!(new.runtime, senate_bridge::session::Runtime::Claude);
+    assert_eq!(duties_of(&h, &new.primary), ["chairs the framework"]);
+    assert_eq!(
+        duties_of(&h, &old.senator),
+        ["chairs the framework", ""],
+        "the duty moved off the old seat, once"
+    );
+    let events = h.server.events(committee().as_str());
+    let handed: Vec<_> = events
+        .iter()
+        .filter(|e| e.thread == Some(open.seq) && e.meta.contains_key(meta::HANDED_TO))
+        .collect();
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert_eq!(handed[0].kind, Kind::Question);
+    let prompts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == Kind::Request && e.body == "Verify the inherited chair")
+        .collect();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert_eq!(prompts[0].to, [Address::senator(&new.primary)]);
+    // The question's own handover stands for it: the original is not
+    // queued for the new seat as well.
+    assert!(
+        h.store()
+            .item(&new.primary, &committee(), open.seq)
+            .unwrap()
+            .is_none()
+    );
+    {
+        let inner = h.server.state.inner.lock().unwrap();
+        assert_eq!(
+            inner.aliases.alias_of(&committee(), &new.primary),
+            Some(&path("studio"))
+        );
+        assert_eq!(inner.aliases.alias_of(&committee(), &old.senator), None);
+        assert_eq!(inner.chair.as_ref().map(|c| &c.0), Some(&new.primary));
+        assert_eq!(
+            &inner.secretaries[&path("alice")],
+            std::slice::from_ref(&new.primary)
+        );
+        assert_eq!(inner.unseated.as_ref(), Some(&old.senator));
+    }
+    assert!(h.store().waiting_for(&old.senator).unwrap().is_empty());
+    assert!(h.store().replacements().unwrap().is_empty());
+}
+
+/// What waits, not yet pushed, for the replaced seat is the new seat's, once
+/// each, with its sender: the watchdog's notes to the chair and the old seat
+/// (as `vellux` #1592 and #1594), the person's own request and another
+/// person's question as they were sent. A request another person made
+/// reaches it as the person's note naming who asked, without the person's
+/// authority. A message for the old seat that comes after the handover is
+/// handed over when the seat is unseated. Resumed, nothing goes twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_hands_what_waits_for_the_old_seat_to_the_new_one_once() {
+    use senate_core::{Address, Kind, NewEvent, meta};
+    let (h, _project, old) = agy_chair_seat().await;
+    let seat = Address::senator(&old.senator);
+    // The old seat's own delegation, done and awaiting its acceptance.
+    let task = h.server.append(
+        NewEvent::new(committee(), Kind::Request, seat.clone(), "Etch Stage 1A")
+            .to(common::person("bob")),
+    );
+    let in_task = |kind: Kind, from: Address, body: &str| {
+        NewEvent::new(committee(), kind, from, body)
+            .in_thread(task.seq)
+            .to(seat.clone())
+    };
+    let [watchdog, own, others, asked]: [senate_core::Event; 4] = waiting_for(
+        &h,
+        &old.senator,
+        vec![
+            in_task(
+                Kind::Note,
+                Address::Committee,
+                "Watchdog: the delivery has awaited acceptance for 1d0h.",
+            )
+            .to(Address::Chair),
+            in_task(Kind::Request, common::person("alice"), "Rebase it on main."),
+            in_task(Kind::Request, common::person("bob"), "Ship it tonight."),
+            in_task(Kind::Question, common::person("bob"), "Is it benchmarked?"),
+        ],
+    )
+    .await
+    .try_into()
+    .unwrap();
+    let command = [
+        "session",
+        "replace",
+        "studio",
+        "--runtime",
+        "claude",
+        "--prompt",
+        "Verify the inherited chair",
+    ];
+    // Stopped after the handover; something more comes for the old seat.
+    h.server
+        .state
+        .inner
+        .lock()
+        .unwrap()
+        .reject_append_containing = Some("Verify the inherited chair".into());
+    let (ok, out) = senate(&h, &command).await;
+    assert!(!ok && out.contains("stopped at the prompt step"), "{out}");
+    let new = new_seat(&h, &old).await.primary;
+    let [late]: [senate_core::Event; 1] = waiting_for(
+        &h,
+        &old.senator,
+        vec![
+            in_task(
+                Kind::Note,
+                Address::Committee,
+                "Watchdog: still awaiting acceptance.",
+            )
+            .to(Address::Chair),
+        ],
+    )
+    .await
+    .try_into()
+    .unwrap();
+    h.server
+        .state
+        .inner
+        .lock()
+        .unwrap()
+        .reject_append_containing = None;
+    let (ok, out) = senate(&h, &command).await;
+    assert!(ok, "{out}");
+
+    // As sent, from whoever sent it, queued once for the new seat.
+    for sent in [&watchdog, &own, &asked, &late] {
+        let item = h
+            .store()
+            .item(&new, &committee(), sent.seq)
+            .unwrap()
+            .unwrap_or_else(|| panic!("seq {} is not the new seat's", sent.seq));
+        assert_eq!(item.event.from, sent.from);
+        assert_eq!(item.event.kind, sent.kind);
+        assert_eq!(item.event.id, sent.id);
+    }
+    // Another person's request: the person's note naming who asked, once.
+    assert!(
+        h.store()
+            .item(&new, &committee(), others.seq)
+            .unwrap()
+            .is_none()
+    );
+    let events = h.server.events(committee().as_str());
+    let handed: Vec<_> = events
+        .iter()
+        .filter(|e| e.meta.contains_key(meta::HANDED_TO) && e.body.contains("Ship it tonight."))
+        .collect();
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert_eq!(handed[0].kind, Kind::Note);
+    assert_eq!(handed[0].from, common::person("alice"));
+    assert_eq!(handed[0].thread, Some(task.seq));
+    assert_eq!(handed[0].to, [Address::senator(&new)]);
+    assert!(
+        handed[0].body.contains("[senator::bob]"),
+        "{}",
+        handed[0].body
+    );
+    // Nothing else went through the log twice.
+    for body in ["Rebase it on main.", "Is it benchmarked?", "Watchdog"] {
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.meta.contains_key(meta::HANDED_TO) && e.body.contains(body)),
+            "{body}"
+        );
+    }
+    // Nothing is left waiting for the old seat.
+    assert!(h.store().waiting_for(&old.senator).unwrap().is_empty());
+    for sent in [&watchdog, &own, &others, &asked, &late] {
+        let item = h
+            .store()
+            .item(&old.senator, &committee(), sent.seq)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            item.status,
+            senate_bridge::state::ItemStatus::Cancelled,
+            "seq {}",
+            sent.seq
+        );
+    }
+}
+
+/// The state a replacement from before this fix left behind, as on `vellux`:
+/// the claude session started and seated, the alias moved, the duty note's
+/// id chosen, and the duty refused because the old agy seat, still online,
+/// held it. The same command resumes from that record: it starts nothing,
+/// moves nothing twice, writes the duty with the id it chose, and hands the
+/// watchdog's waiting notes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_resumes_a_record_from_before_the_fix() {
+    use senate_core::{Address, EventId, Kind, NewEvent};
+    let (h, project, old) = agy_chair_seat().await;
+    let seat = Address::senator(&old.senator);
+    let task = h.server.append(
+        NewEvent::new(committee(), Kind::Request, seat.clone(), "Etch Stage 1A")
+            .to(common::person("bob")),
+    );
+    let notes = waiting_for(
+        &h,
+        &old.senator,
+        [
+            "Stage 1A has awaited acceptance",
+            "Stage 1B has awaited acceptance",
+        ]
+        .into_iter()
+        .map(|body| {
+            NewEvent::new(committee(), Kind::Note, Address::Committee, body)
+                .in_thread(task.seq)
+                .to(Address::Chair)
+                .to(seat.clone())
+        })
+        .collect(),
+    )
+    .await;
+    let new: SpawnReply = call(
+        &h,
+        &Request::Spawn {
+            remote_caller: None,
+            attempt_id: None,
+            session: Default::default(),
+            runtime: Some(HostedRuntime::Claude),
+            profile: None,
+            committee: committee(),
+            alias: None,
+            duty: None,
+            cwd: project.clone().into(),
+            chair: false,
+            secretary: false,
+            prompt: None,
+            model: HostedModel::new(Some("opus".into()), Some("high".into()), None),
+            machine: None,
+        },
+    )
+    .await;
+    h.wait_stream_of(committee().as_str(), new.senator.as_str())
+        .await;
+    {
+        let mut inner = h.server.state.inner.lock().unwrap();
+        inner.aliases.remove(&committee(), &path("studio"));
+        inner
+            .aliases
+            .set(&committee(), path("studio"), new.senator.clone())
+            .unwrap();
+    }
+    let duty_id = EventId::new();
+    let record = serde_json::json!({
+        "old": old.senator,
+        "committee": committee(),
+        "runtime": "claude",
+        "cwd": project,
+        "model": {"model": "opus", "effort": "high"},
+        "review_mode": null,
+        "prompt": "Verify the inherited chair",
+        "alias": "studio",
+        "duty": "chairs the framework",
+        "chair": true,
+        "new": {"senator": new.senator, "session_id": new.session_id, "adopted": false},
+        "done": [
+            {"step": "spawn", "earlier": false, "detail": "started"},
+            {"step": "alias", "earlier": false, "detail": "moved"}
+        ],
+        "ids": {"duty": duty_id},
+        "from_runtime": "agy"
+    });
+    h.store()
+        .save_replacement(&old.senator, &record.to_string())
+        .unwrap();
+
+    let (ok, out) = senate(
+        &h,
+        &[
+            "session",
+            "replace",
+            "studio",
+            "--runtime",
+            "claude",
+            "--model",
+            "opus",
+            "--effort",
+            "high",
+        ],
+    )
+    .await;
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("started (done earlier)") && out.contains("moved (done earlier)"),
+        "{out}"
+    );
+    assert_eq!(new_seat(&h, &old).await.primary, new.senator);
+    let events = h.server.events(committee().as_str());
+    let duty = events
+        .iter()
+        .find(|e| senate_core::DutyPayload::of(e).is_some_and(|d| d.senator == new.senator))
+        .unwrap();
+    assert_eq!(duty.id, duty_id, "the id the first run chose");
+    assert_eq!(duties_of(&h, &new.senator), ["chairs the framework"]);
+    let prompts = events
+        .iter()
+        .filter(|e| e.body == "Verify the inherited chair")
+        .count();
+    assert_eq!(prompts, 1);
+    for note in &notes {
+        let item = h
+            .store()
+            .item(&new.senator, &committee(), note.seq)
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.event.from, Address::Committee);
+    }
+    assert!(h.store().waiting_for(&old.senator).unwrap().is_empty());
+    let inner = h.server.state.inner.lock().unwrap();
+    assert_eq!(inner.chair.as_ref().map(|c| &c.0), Some(&new.senator));
+    assert_eq!(inner.unseated.as_ref(), Some(&old.senator));
+    drop(inner);
+    assert!(h.store().replacements().unwrap().is_empty());
+}
+
 // ---- pause and resume -------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
