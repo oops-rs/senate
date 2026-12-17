@@ -595,7 +595,9 @@ Once the successor is seated and connected it takes the old seat's alias on \
 the committee (in place of its own), its duty, its place among the desk \
 workers, the chair if the old seat held it, and its open questions and \
 requests, each handed over in its own thread. A request someone else made is \
-handed over as a note that keeps that sender's authority. Only then is the old \
+handed over as a note that keeps that sender's authority. Messages waiting for \
+the old seat, not yet delivered, go to the new seat once each, from their \
+original sender, under the same rule. Only then is the old \
 session stopped and unseated. Each step is reported. If one fails, the command \
 says where; run it again to resume from there. If the successor cannot be \
 started or verified, nothing is handed over, and an adopted session is never \
@@ -616,7 +618,8 @@ runtime 的设置不会带过去。
 
 接替者落座并连接之后，依次接过旧席位在委员会上的别名（替代它自己的别名）、职责、\
 在 desk 名单中的位置、主席（若旧席位是主席），以及发给旧席位的未结问题和请求（每个\
-都在它自己的讨论串里移交）。别人提出的请求以备注形式移交，保留原发送者的权限。之\
+都在它自己的讨论串里移交）。别人提出的请求以备注形式移交，保留原发送者的权限。还\
+在等着送给旧席位、尚未送达的消息，每条只转给新席位一次，保留原发送者，规则同上。之\
 后才停止并撤下旧会话。每一步都会报告。某一步失败时，命令会说明停在哪里；再运行同\
 一条命令即从那一步继续。如果接替者无法启动或核验，什么都不会移交，被接管的会话也\
 绝不会被停止。";

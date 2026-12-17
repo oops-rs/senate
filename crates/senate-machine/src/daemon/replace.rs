@@ -20,7 +20,10 @@
 //! 2. **alias** — the old seat's alias on the committee moves to it, only
 //!    now, so a message to the alias never goes to a session that did not
 //!    start.
-//! 3. **duty** — its duty is the old seat's.
+//! 3. **duty** — its duty is the old seat's. It moves: it is cleared from
+//!    the old seat first, since the server refuses a duty that a seat still
+//!    online holds (`duplicate_duty`, `replace_own` by default). Under
+//!    `seat_duty_policy = "require"` it was given with the spawn instead.
 //! 4. **desk** — where the old seat stood among the desk workers (the
 //!    person's secretaries, and the Speaker's when it presides here), the
 //!    new one stands, at the same place.
@@ -31,13 +34,18 @@
 //!    the asker's thread. The message is the person's: a request someone
 //!    else made is handed over as a note naming who asked, so it carries
 //!    that sender's authority and not the person's ([`handover_kind`]).
+//!    What waits here for the old seat, not yet pushed, is then the new
+//!    seat's, each item once ([`Shared::inherit_waiting`]): queued for it as
+//!    it was sent, from whoever sent it, except a request someone else made,
+//!    which is handed over as such a note.
 //! 7. **prompt** — the starting prompt, as an ordinary request from the
 //!    person, as `senate spawn --prompt` sends it.
 //! 8. **stop** — the old session's terminal is stopped (skipped when it no
 //!    longer runs).
-//! 9. **unseat** — the old seat is unseated. What could not move is closed
-//!    by the Speaker's gone-seat rule; a question handed over is not, since
-//!    the brief counts the new seat among its recipients.
+//! 9. **unseat** — the old seat is unseated, and what came for it after the
+//!    handover is handed on as there. What could not move is closed by the
+//!    Speaker's gone-seat rule; a question handed over is not, since the
+//!    brief counts the new seat among its recipients.
 //!
 //! The replacement is recorded in `state.db` (`replacements`) before the
 //! spawn and after every step, with the event ids each step writes, so a
@@ -480,6 +488,19 @@ impl Shared {
                     return Ok(duty);
                 }
                 let new = record.new_seat()?.senator.clone();
+                // The duty moves: the old seat still sits, and the server
+                // refuses a duty an online seat holds (`duplicate_duty`).
+                // Under `require` a seated agent's duty is not cleared.
+                if !self.seat_duty_policy().is_require() {
+                    let id = self.id_for(record, "duty-old".into())?;
+                    let clear = DutyPayload {
+                        senator: record.old.clone(),
+                        duty: String::new(),
+                    }
+                    .note(record.committee.clone(), auth.sender.clone())
+                    .with_id(id);
+                    self.post(clear).await?;
+                }
                 let id = self.id_for(record, "duty".into())?;
                 let event = DutyPayload {
                     senator: new,
@@ -563,8 +584,10 @@ impl Shared {
                 timed(self.api.set_committee_seat(&record.committee, &request)).await?;
                 self.forget_aliases();
                 self.seed_chair(&record.committee).await;
+                // What came for the old seat after the handover.
+                let late = self.inherit_waiting(record, auth).await?;
                 Ok(format!(
-                    "{} ({})",
+                    "{} ({}){late}",
                     Address::senator(&record.old).in_text(),
                     record.committee
                 ))
@@ -759,26 +782,86 @@ impl Shared {
         let mut handed = Vec::new();
         for thread in open {
             let root = self.root_event(&committee, thread.root).await?;
-            let id = self.id_for(record, format!("handover-{}", thread.root))?;
-            let kind = handover_kind(&thread.kind, &root.from, &auth.sender);
-            let asker = (kind != thread.kind).then_some(&root.from);
-            let body = handover_body(&record.old, &new, &root.body, asker, self.locale);
-            let event = auth
-                .event(committee.clone(), kind, body)
-                .in_thread(thread.root)
-                .to(Address::senator(&new))
-                .with_meta(meta::HANDED_TO, serde_json::json!(new.to_string()))
-                .with_id(id);
-            self.post(event).await?;
+            self.hand_over_message(record, auth, &new, thread.root, &root)
+                .await?;
             handed.push(format!("seq {}", thread.root));
         }
-        if handed.is_empty() {
-            return Ok(self
-                .locale
+        let mut detail = if handed.is_empty() {
+            self.locale
                 .pick("没有未结的讨论串", "no open threads")
-                .into());
+                .to_owned()
+        } else {
+            handed.join(", ")
+        };
+        detail.push_str(&self.inherit_waiting(record, auth).await?);
+        Ok(detail)
+    }
+
+    /// One message from the person, to the new seat in `thread`, handing
+    /// over `source`: of [`handover_kind`], written once whatever the retries.
+    async fn hand_over_message(
+        &self,
+        record: &mut Record,
+        auth: &HostAuthority,
+        new: &SenatorName,
+        thread: Seq,
+        source: &Event,
+    ) -> Result<(), IpcError> {
+        let id = self.id_for(record, handover_key(source.seq))?;
+        let kind = handover_kind(&source.kind, &source.from, &auth.sender);
+        let asker = (kind != source.kind).then_some(&source.from);
+        let body = handover_body(&record.old, new, &source.body, asker, self.locale);
+        let event = auth
+            .event(record.committee.clone(), kind, body)
+            .in_thread(thread)
+            .to(Address::senator(new))
+            .with_meta(meta::HANDED_TO, serde_json::json!(new.to_string()))
+            .with_id(id);
+        self.post(event).await?;
+        Ok(())
+    }
+
+    /// What waits here for the old seat, not yet pushed, goes to the new
+    /// one, each item once: as it was sent, from whoever sent it, queued for
+    /// the new seat, or, for a request someone other than the person made, as
+    /// the person's note naming who asked ([`handover_kind`]). An item whose
+    /// thread was handed over already ([`Self::replace_handover`]) is left to
+    /// that message. Withdrawn from the old seat before it is handed on, so
+    /// a session still running there is not pushed it as well; a resumed
+    /// run hands on what an interrupted one withdrew. Returns what to add to
+    /// the step's report.
+    async fn inherit_waiting(
+        &self,
+        record: &mut Record,
+        auth: &HostAuthority,
+    ) -> Result<String, IpcError> {
+        let new = record.new_seat()?.senator.clone();
+        let items = self
+            .store
+            .withdraw_replaced(&record.old, &record.committee)
+            .map_err(internal)?;
+        let mut moved = 0;
+        for item in items {
+            let event = item.event;
+            if handover_kind(&event.kind, &event.from, &auth.sender) != event.kind {
+                let thread = event.thread.unwrap_or(event.seq);
+                self.hand_over_message(record, auth, &new, thread, &event)
+                    .await?;
+                moved += 1;
+            } else if !record.ids.contains_key(&handover_key(event.seq))
+                && self.store.enqueue(&new, &event).map_err(internal)?
+            {
+                moved += 1;
+            }
         }
-        Ok(handed.join(", "))
+        if moved == 0 {
+            return Ok(String::new());
+        }
+        self.work.notify_one();
+        Ok(self.locale.pick(
+            format!("；{moved} 条未送达的消息转给新席位"),
+            format!("; {moved} undelivered message(s) moved to the new seat"),
+        ))
     }
 
     async fn root_event(&self, committee: &CommitteeId, root: Seq) -> Result<Event, IpcError> {
@@ -1155,6 +1238,11 @@ fn resume_conflict(
             record.old
         ),
     ))
+}
+
+/// The key of the id the handover of seq `seq` is written with.
+fn handover_key(seq: Seq) -> String {
+    format!("handover-{seq}")
 }
 
 /// The kind of the person's handover message: the thread's own, except

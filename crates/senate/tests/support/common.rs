@@ -318,6 +318,14 @@ pub struct Inner {
     pub secretaries: senate_core::api::Secretaries,
     /// Refuse this many `PUT /v1/secretaries/…` with a 503 first.
     pub refuse_secretaries: usize,
+    /// Refuse this many `PUT …/chair` with a 503 first.
+    pub refuse_chair: usize,
+    /// Refuse this many `PUT …/seat` with a 503 first.
+    pub refuse_seats: usize,
+    /// As the server's default `duplicate_duty = "replace_own"` does for an
+    /// online seat: refuse a duty note that gives a seat the duty another
+    /// seat holds while that one has a stream open and is not unseated.
+    pub duplicate_duty: bool,
     pub unseated: Option<SenatorName>,
     /// What `/v1/me` says about a Speaker judging roots here.
     pub triaged: bool,
@@ -614,6 +622,17 @@ async fn set_seat(
         Ok(person) => person,
         Err(error) => return error,
     };
+    {
+        let mut inner = st.inner.lock().unwrap();
+        if inner.refuse_seats > 0 {
+            inner.refuse_seats -= 1;
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "injected seat refusal",
+            );
+        }
+    }
     let change = senate_core::CommitteeSeatChange {
         senator: request.senator.clone(),
         action: request.action,
@@ -644,7 +663,17 @@ async fn set_chair(
     if let Err(error) = auth(&st, &headers) {
         return error;
     }
-    st.inner.lock().unwrap().chair = Some((request.senator.clone(), true));
+    let mut inner = st.inner.lock().unwrap();
+    if inner.refuse_chair > 0 {
+        inner.refuse_chair -= 1;
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "injected chair refusal",
+        );
+    }
+    inner.chair = Some((request.senator.clone(), true));
+    drop(inner);
     Json(senate_core::api::ChairInfo {
         committee,
         chair: Some(request.senator),
@@ -906,6 +935,13 @@ async fn append(
             inner.hosted_approval_appends += 1;
             std::mem::take(&mut inner.lose_approval_ack)
         };
+    if let Some(conflict) = duplicate_duty(&st.inner.lock().unwrap(), &committee, &ev) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "conflict",
+            &format!("committee `{committee}` already has a seat with the same duty: {conflict}"),
+        );
+    }
     let (event, duplicate) = st.store(ev, true);
     if lose_ack {
         return api_error(
@@ -915,6 +951,33 @@ async fn append(
         );
     }
     Json(AppendResponse { event, duplicate }).into_response()
+}
+
+/// The online seat that already holds the duty `ev` sets, when
+/// [`Inner::duplicate_duty`] is on.
+fn duplicate_duty(inner: &Inner, committee: &str, ev: &NewEvent) -> Option<SenatorName> {
+    if !inner.duplicate_duty || ev.kind != Kind::Note {
+        return None;
+    }
+    let payload = senate_core::DutyPayload::from_value(ev.meta.get(senate_core::meta::DUTY)?)?;
+    let key = senate_core::duty_dedup_key(&payload.duty);
+    if key.is_empty() {
+        return None;
+    }
+    let mut duties = senate_core::DutyFold::new();
+    for event in inner.events.get(committee).into_iter().flatten() {
+        duties.observe(event);
+    }
+    duties.duties().into_iter().find_map(|(other, duty)| {
+        (other != payload.senator
+            && inner.unseated.as_ref() != Some(&other)
+            && senate_core::duty_dedup_key(&duty) == key
+            && inner
+                .active
+                .get(&(committee.to_owned(), other.to_string()))
+                .is_some_and(|n| *n > 0))
+        .then_some(other)
+    })
 }
 
 async fn seat_status(
@@ -1662,6 +1725,9 @@ impl FakeServer {
                 batch_contexts: 0,
                 secretaries: Default::default(),
                 refuse_secretaries: 0,
+                refuse_chair: 0,
+                refuse_seats: 0,
+                duplicate_duty: false,
                 archived: Vec::new(),
                 brief_gate: None,
                 resolves: Vec::new(),

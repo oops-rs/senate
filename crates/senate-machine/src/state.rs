@@ -370,8 +370,9 @@ pub enum ItemStatus {
     Delivered,
     /// Never to be pushed: triage parked it on a person, a person took the
     /// thread over, the Speaker answered it for this agent while it had
-    /// taken over, or the chair moved to another agent ([`CHAIR_MOVED`]).
-    /// `via` says which (`parked`, `takeover`, `answered`, `chair-moved`).
+    /// taken over, the chair moved to another agent ([`CHAIR_MOVED`]), or
+    /// another session took the agent's seat ([`REPLACED`]). `via` says
+    /// which (`parked`, `takeover`, `answered`, `chair-moved`, `replaced`).
     Cancelled,
 }
 
@@ -401,6 +402,10 @@ impl ItemStatus {
 /// `via` of an item addressed to `chair` that was withdrawn from an agent
 /// because the chair moved to another.
 pub const CHAIR_MOVED: &str = "chair-moved";
+
+/// `via` of an item withdrawn from an agent whose seat another session
+/// took (`senate session replace`): the new seat has it instead.
+pub const REPLACED: &str = "replaced";
 
 /// `(agent, committee, seq)`: a queue item's identity.
 pub type ItemKey = (SenatorName, CommitteeId, Seq);
@@ -4122,6 +4127,40 @@ impl Store {
             Some(reason),
             "status IN ('pending', 'queued')",
             None,
+        )
+    }
+
+    /// Withdraw what waits for `agent` on `committee` (pending, or held for
+    /// hooks) because another session took its seat ([`REPLACED`]). Returns
+    /// every item withdrawn so, by this call or an earlier one, so a resumed
+    /// replacement hands over what an interrupted one withdrew. An item
+    /// pushed meanwhile is the agent's and is not withdrawn.
+    pub fn withdraw_replaced(
+        &self,
+        agent: &SenatorName,
+        committee: &CommitteeId,
+    ) -> Result<Vec<QueueItem>, StoreError> {
+        let agent = agent_text(agent);
+        let mine: [&dyn rusqlite::ToSql; 3] = [&agent, &committee.as_str(), &REPLACED];
+        let keys: Vec<ItemKey> = self
+            .items(
+                "agent = ?1 AND committee = ?2 AND status IN ('pending', 'queued')",
+                &mine[..2],
+            )?
+            .iter()
+            .map(QueueItem::key)
+            .collect();
+        self.transition(
+            &keys,
+            ItemStatus::Cancelled,
+            None,
+            Some(REPLACED),
+            "status IN ('pending', 'queued')",
+            None,
+        )?;
+        self.items(
+            "agent = ?1 AND committee = ?2 AND status = 'cancelled' AND via = ?3",
+            &mine,
         )
     }
 
