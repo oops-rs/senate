@@ -6,11 +6,12 @@ use senate_core::{
     Kind, Locator, NewEvent, Origin, Roster, SenatorName, StatusPayload, StatusState, meta,
 };
 
-use super::{ApiFailure, AppState, Person, asked_it, is_current_chair};
+use super::append::{asked_it, is_current_chair};
+use super::{ApiFailure, Context, Person};
 use crate::hub::AppendReceipt;
 
-pub(super) async fn execute(
-    state: &AppState,
+pub(crate) async fn execute(
+    state: &Context,
     person: &Person,
     caller: Option<&CommitteeId>,
     mut command: NewEvent,
@@ -30,7 +31,7 @@ pub(super) async fn execute(
 }
 
 async fn apply(
-    state: &AppState,
+    state: &Context,
     person: &Person,
     caller: Option<&CommitteeId>,
     command: NewEvent,
@@ -119,7 +120,7 @@ async fn apply(
                 .in_thread(root.seq)
                 .with_id(command.id)
                 .to(to);
-            super::roles::append_routed(state, &roster, super::Sender::Senator, event).await?
+            super::routing::append_routed(state, &roster, super::Sender::Senator, event).await?
         }
         ThreadOperation::Assign { to } => {
             require_thread_editor(state, &roster, &root, &from, human).await?;
@@ -211,7 +212,7 @@ async fn apply(
 }
 
 async fn require_thread_editor(
-    state: &AppState,
+    state: &Context,
     roster: &Roster,
     root: &Event,
     from: &Address,
@@ -281,7 +282,7 @@ fn execution_authority(
 }
 
 /// Recheck proxy authority after routing and thread reads, before writing.
-fn require_current_proxy(state: &AppState, auth: &ExecutionAuthPayload) -> Result<(), ApiFailure> {
+fn require_current_proxy(state: &Context, auth: &ExecutionAuthPayload) -> Result<(), ApiFailure> {
     let ExecutionAuthMode::SecretaryProxy { secretary } = &auth.mode else {
         return Ok(());
     };
@@ -308,7 +309,7 @@ fn require_current_proxy(state: &AppState, auth: &ExecutionAuthPayload) -> Resul
 }
 
 async fn resolve_forward(
-    state: &AppState,
+    state: &Context,
     from: &CommitteeId,
     target: &Locator,
 ) -> Result<(CommitteeId, Address), ApiFailure> {
@@ -329,7 +330,7 @@ async fn resolve_forward(
 }
 
 async fn resolve(
-    state: &AppState,
+    state: &Context,
     from: &CommitteeId,
     target: &Locator,
 ) -> Result<(CommitteeId, Address), ApiFailure> {
@@ -338,7 +339,7 @@ async fn resolve(
 }
 
 async fn resolved_seat(
-    state: &AppState,
+    state: &Context,
     target: &Locator,
     result: Resolved,
 ) -> Result<(CommitteeId, Address), ApiFailure> {
@@ -378,7 +379,7 @@ fn derived_id(root: &Event, purpose: &str, key: &EventId) -> EventId {
 }
 
 async fn forward(
-    state: &AppState,
+    state: &Context,
     root: &Event,
     id: EventId,
     from: Address,
@@ -505,7 +506,7 @@ async fn forward(
 }
 
 async fn decide_execution(
-    state: &AppState,
+    state: &Context,
     roster: &Roster,
     root: &Event,
     from: Address,

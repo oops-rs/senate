@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::ApiFailure;
 use crate::hub::ServerHub;
 
-pub(super) fn can_start(roster: &Roster, event: &NewEvent) -> bool {
+pub(crate) fn can_start(roster: &Roster, event: &NewEvent) -> bool {
     event.thread.is_none()
         && matches!(event.kind, Kind::Question | Kind::Note)
         && event.on_behalf_of.is_none()
@@ -20,7 +20,7 @@ pub(super) fn can_start(roster: &Roster, event: &NewEvent) -> bool {
         && event.from.as_senator().is_some_and(|s| roster.is_agent(s))
 }
 
-pub(super) async fn start(
+pub(crate) async fn start(
     hub: &ServerHub,
     event: NewEvent,
     target: CommitteeId,
@@ -57,8 +57,8 @@ fn pinned_chair(root: &Event) -> Option<Locator> {
     .then_some(pinned)
 }
 
-pub(super) struct ReplyPeer {
-    pub(super) committee: CommitteeId,
+pub(crate) struct ReplyPeer {
+    pub(crate) committee: CommitteeId,
     recipient: Address,
     thread: Seq,
 }
@@ -66,7 +66,7 @@ pub(super) struct ReplyPeer {
 /// A numbered thread can be read by others, but only the two participants
 /// may send a copy to the other committee. Each side learns its peer from
 /// the root stored on its own committee.
-pub(super) async fn reply_peer(
+pub(crate) async fn reply_peer(
     hub: &ServerHub,
     event: &NewEvent,
 ) -> Result<Option<ReplyPeer>, ApiFailure> {
@@ -146,7 +146,7 @@ fn discussion_meta_only(event: &NewEvent, key: &str) -> bool {
     })
 }
 
-pub(super) async fn reply(
+pub(crate) async fn reply(
     hub: &ServerHub,
     event: NewEvent,
     peer: ReplyPeer,

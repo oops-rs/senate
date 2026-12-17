@@ -11,15 +11,23 @@
 //! bearer a person was identified by ([`identify`]) is checked again where
 //! the committee's writer admits the write.
 
+mod append;
+pub(crate) mod chair_discussion;
 mod error;
+pub(crate) mod joint;
+mod routing;
+pub(crate) mod seat_duty;
+mod thread_ops;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use senate_core::{Address, CommitteeId, Kind, Name, NewEvent, SenatorName, meta};
+use senate_core::api::{DEFAULT_PAGE, EventsPage, EventsQuery, MAX_PAGE, Me};
+use senate_core::{Address, CommitteeId, Hub, Kind, Name, NewEvent, SenatorName, Seq, meta};
 
 use crate::auth::Authenticate;
 use crate::hub::ServerHub;
+pub(crate) use append::{Sender, append};
 pub use error::ApiFailure;
 
 /// What every operation needs: the hub, how bearers are checked, and the
@@ -369,4 +377,143 @@ impl Context {
         self.connect_as(person, &senator).await?;
         Ok(senator)
     }
+}
+
+/// `GET /v1/me`: who `person` is here, and the committees, seats and
+/// Senates they may see from `caller`.
+pub(crate) async fn me(
+    state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+) -> Result<Me, ApiFailure> {
+    // Every person can join every committee in the log that is not archived
+    // and that they have access to.
+    let (all_committees, all_archived) = state.hub.committees_by_archive().await?;
+    let mut committees = Vec::new();
+    let mut archived = Vec::new();
+    let mut private = Vec::new();
+    for committee in all_committees {
+        if !state
+            .hub
+            .can_access_committee(&person.0, &committee, caller)
+            .await?
+        {
+            continue;
+        }
+        let vis = state.hub.committee_visibility(&committee).await?;
+        if vis.private {
+            private.push(vis);
+        }
+        committees.push(committee);
+    }
+    for committee in all_archived {
+        if !state
+            .hub
+            .can_access_committee(&person.0, &committee, caller)
+            .await?
+        {
+            continue;
+        }
+        let vis = state.hub.committee_visibility(&committee).await?;
+        if vis.private {
+            private.push(vis);
+        }
+        archived.push(committee);
+    }
+    let roster = state.hub.roster().await?;
+    let office = roster.office();
+    let mut managed_senators = Vec::new();
+    for s in state.managed.snapshot() {
+        if state
+            .hub
+            .can_access_committee(&person.0, &s.committee, caller)
+            .await?
+        {
+            managed_senators.push(s);
+        }
+    }
+    let mut children = state.hub.children();
+    for child in &mut children {
+        let mut kept = Vec::new();
+        for seat in child.seats.drain(..) {
+            if state
+                .hub
+                .can_access_committee(&person.0, &seat.committee, caller)
+                .await?
+            {
+                kept.push(seat);
+            }
+        }
+        child.seats = kept;
+    }
+    Ok(Me {
+        managed_senators,
+        agents: roster.agents_of(&person.0).into_iter().cloned().collect(),
+        senate: state.hub.senate_name().clone(),
+        parent: state.hub.parent(),
+        people: roster.people(),
+        person_names: roster.person_names(),
+        speaker: state.hub.desk_seat(),
+        triaged: state.triaged || state.hub.is_triaged(caller),
+        office,
+        children,
+        person_kind: roster
+            .principal(&person.0)
+            .map_or(senate_core::PrincipalKind::Person, |p| p.kind),
+        person: person.0.clone(),
+        committees,
+        archived,
+        private,
+        epoch: state.hub.epoch().await?,
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        seat_duty_policy: state.hub.seat_duty_policy(),
+    })
+}
+
+/// `GET .../events`: a page of `committee`'s log after `params.after`,
+/// for a reader with access to it from `caller`. A secretary notice is
+/// shown as its reader may read it. `params` is checked only once the
+/// committee is known to be readable, as the HTTP route always has.
+pub(crate) async fn events(
+    state: &Context,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    committee: CommitteeId,
+    params: Result<EventsQuery, ApiFailure>,
+) -> Result<EventsPage, ApiFailure> {
+    require_committee(&committee)?;
+    state
+        .require_committee_access(person, &committee, caller)
+        .await?;
+    let params = params?;
+    let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let mut events = state.hub.read(&committee, params.after, limit + 1).await?;
+    if events.is_empty() {
+        // Only an empty page can be a cursor from another epoch.
+        reject_cursor_ahead(state, &committee, params.after).await?;
+    }
+    let has_more = events.len() > limit;
+    events.truncate(limit);
+    for event in &mut events {
+        state.hub.read_secretary_notice(&person.0, event).await?;
+    }
+    Ok(EventsPage { events, has_more })
+}
+
+/// 409 `cursor_ahead` when `after` is beyond the committee's head (a committee
+/// with no events has head 0): the client's cursor belongs to another epoch
+/// of the log.
+pub(crate) async fn reject_cursor_ahead(
+    state: &Context,
+    committee: &CommitteeId,
+    after: Seq,
+) -> Result<(), ApiFailure> {
+    if after == Seq::ZERO {
+        return Ok(());
+    }
+    let head = state.hub.head(committee).await?;
+    if after > head {
+        return Err(ApiFailure::cursor_ahead(after, head));
+    }
+    Ok(())
 }
