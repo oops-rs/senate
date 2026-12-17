@@ -54,6 +54,11 @@ These remain, and the scenarios did not need them:
 - **Roster changes at run time.** People and agents come from the roster
   the host starts with. Changing them later is `ServerHub::set_principals`,
   which the client does not expose. A host restarts with the new roster.
+- **Joining and heartbeats.** An agent joins its committee only through a
+  heartbeat, which the client does not expose. A person's direct approval
+  still issues the chair's delegation budget. Delegated child tasks,
+  however, need both the chair and the worker to have joined, so an
+  embedded host cannot use them yet.
 - **Committee administration.** Visibility (private committees), explicit
   seats, archive, seat policy and chair are HTTP routes only. An embedded
   host cannot make a committee private, except by seeding the log before it
