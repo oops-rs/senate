@@ -22,10 +22,17 @@
 use async_trait::async_trait;
 use senate_core::Name;
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
 
 use crate::config::{ConfigError, TokenConfig};
 
 /// Turns a bearer token into the person it names.
+///
+/// Bearer event appends and stream frames repeat this lookup before
+/// admission. Implementations must support repeated checks, perform bounded
+/// asynchronous work, and never wait on the same committee writer. Revocation
+/// after the last successful lookup cannot withdraw a write or frame already
+/// handed off. Internal Hub calls and private bridges have separate authority.
 ///
 /// An implementation must not reveal through timing which part of a token
 /// was wrong: compare secrets in constant time, as [`StaticTokens`] does.
@@ -105,6 +112,77 @@ impl StaticTokens {
 impl Authenticate for StaticTokens {
     async fn authenticate(&self, token: &str) -> Option<Name> {
         self.lookup(token)
+    }
+}
+
+// A bearer proof lives only as long as the request, queued append or feed.
+// Keep it out of events, tracing and Debug. Local bridge identities do not
+// use bearer authentication.
+
+pub(crate) struct Proof {
+    verifier: Arc<dyn Authenticate>,
+    token: String,
+    person: Name,
+    kind: Option<senate_core::roster::PrincipalKind>,
+    committees: Option<std::collections::BTreeSet<senate_core::CommitteeId>>,
+}
+
+pub(crate) const REVOKED: &str = "bearer no longer identifies the admitted principal";
+
+tokio::task_local! {
+    static REQUEST: OnceLock<Arc<Proof>>;
+}
+
+pub(crate) async fn request<T>(operation: impl std::future::Future<Output = T>) -> T {
+    REQUEST.scope(OnceLock::new(), operation).await
+}
+
+impl Proof {
+    pub(crate) async fn identify(
+        verifier: &Arc<dyn Authenticate>,
+        hub: &crate::ServerHub,
+        token: &str,
+    ) -> Option<Name> {
+        let person = verifier.authenticate(token).await?;
+        let roster = hub.roster_now();
+        // A recognized token without a seat must still reach the roster
+        // policy and receive its usual forbidden response.
+        let principal = roster.principal(&person);
+        // Bind once. Neither nested work nor a second extractor may switch
+        // the principal of a request that has already been admitted.
+        REQUEST
+            .try_with(|slot| {
+                let proof = slot.get_or_init(|| {
+                    Arc::new(Self {
+                        verifier: verifier.clone(),
+                        token: token.to_owned(),
+                        person: person.clone(),
+                        kind: principal.map(|p| p.kind),
+                        committees: principal.and_then(|p| p.committees.clone()),
+                    })
+                });
+                (Arc::ptr_eq(&proof.verifier, verifier)
+                    && proof.person == person
+                    && constant_time_eq(&sha256(&proof.token), &sha256(token)))
+                .then_some(person)
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn current() -> Option<Arc<Self>> {
+        REQUEST.try_with(|slot| slot.get().cloned()).ok().flatten()
+    }
+
+    pub(crate) async fn valid(&self, roster: impl FnOnce() -> senate_core::Roster) -> bool {
+        // A remote verifier must not hold the serialized writer indefinitely.
+        let check = self.verifier.authenticate(&self.token);
+        matches!(
+            tokio::time::timeout(crate::hub::CALL_TIMEOUT, check).await,
+            Ok(Some(person)) if person == self.person
+        ) && roster()
+            .principal(&self.person)
+            .is_some_and(|now| Some(now.kind) == self.kind && now.committees == self.committees)
     }
 }
 

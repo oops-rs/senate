@@ -21,6 +21,7 @@ use senate_log::{CursorOwner, HeartbeatRecord, LogError, LogStore, MemoryStore};
 use tokio::sync::broadcast::error::TryRecvError;
 
 const NO_FAULT: u8 = 0;
+const HOLD_IN_STORE: u8 = 3;
 /// The next append commits, then the writer panics: the worst moment for it
 /// to die, in the log but not fanned out.
 const CRASH_AFTER_COMMIT: u8 = 1;
@@ -33,6 +34,8 @@ const LOSE_ACK_AFTER_COMMIT: u8 = 2;
 struct Faulty {
     inner: MemoryStore,
     fault: AtomicU8,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 impl Faulty {
@@ -44,8 +47,13 @@ impl Faulty {
 #[async_trait]
 impl LogStore for Faulty {
     async fn append(&self, event: NewEvent) -> Result<Appended, LogError> {
+        let fault = self.fault.swap(NO_FAULT, Ordering::SeqCst);
+        if fault == HOLD_IN_STORE {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
         let result = self.inner.append(event).await;
-        match self.fault.swap(NO_FAULT, Ordering::SeqCst) {
+        match fault {
             CRASH_AFTER_COMMIT => panic!("injected crash after commit"),
             LOSE_ACK_AFTER_COMMIT => Err(LogError::Task("lost ack after commit".into())),
             _ => result,
@@ -479,5 +487,62 @@ async fn a_writer_rebuilds_the_seat_fence_after_a_lost_commit_ack() {
         hub.is_agent_connected(&committee_id, &agent)
     })
     .await;
+    server.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_after_writer_admission_needs_an_authorized_retry() {
+    use senate_server::{Authenticate, Server, ServerConfig};
+    use std::sync::atomic::AtomicBool;
+    struct Gate(AtomicBool);
+    #[async_trait]
+    impl Authenticate for Gate {
+        async fn authenticate(&self, token: &str) -> Option<senate_core::Name> {
+            (token == ALICE && self.0.load(Ordering::SeqCst)).then(|| name("alice"))
+        }
+    }
+    let gate = Arc::new(Gate(AtomicBool::new(true)));
+    let store = Arc::new(Faulty::default());
+    let running = Server::builder(ServerConfig::new(roster(), tokens()), store.clone())
+        .auth(gate.clone())
+        .start()
+        .await
+        .unwrap();
+    let server = TestServer {
+        running,
+        client: reqwest::Client::new(),
+    };
+    let mut sub = server.running.hub.subscribe();
+    let input = note("one");
+    store.arm(HOLD_IN_STORE);
+    {
+        let pending = server.post_event(ALICE, &input);
+        tokio::select! {
+            entered = tokio::time::timeout(WAIT,store.entered.notified()) => entered.unwrap(),
+            _ = pending => panic!("append returned before store release"),
+        }
+    }
+    gate.0.store(false, Ordering::SeqCst);
+    store.release.notify_one();
+    let event = tokio::time::timeout(WAIT, sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.id, input.id);
+    assert_eq!(
+        server.post_event(ALICE, &input).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    gate.0.store(true, Ordering::SeqCst);
+    let receipt = server
+        .post_event(ALICE, &input)
+        .await
+        .json::<AppendResponse>()
+        .await
+        .unwrap();
+    assert!(receipt.duplicate);
+    assert_eq!(receipt.event, event);
+    assert!(matches!(sub.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(store.head(&committee()).await.unwrap(), Seq(1));
     server.running.shutdown().await.unwrap();
 }

@@ -4,6 +4,23 @@ Senate keeps everything on your machine by default. It has **no telemetry, produ
 
 This page lists every network endpoint Senate itself can contact. Each one happens only because of something you ran or configured. Your coding agents (Claude Code, Codex, agy) contact their own providers as they always do; Senate does not change that.
 
+## Bearer authorization during delivery
+
+When serving bearer-authenticated committee appends, Senate checks the
+credential again at the writer before handing the event to storage. It
+also checks before releasing each event-stream frame, including replay and
+idle pings. The credential stays in memory for the request, queued append
+or subscription. It is never copied into the event. A changed principal,
+principal kind or committee scope invalidates the check. An open stream
+ends on refusal. The default verifier runs locally. An embedding host that
+supplies a network-backed verifier must budget for these extra lookups
+and avoid calling back into the same writer.
+
+Revocation takes effect at the next check. It cannot recall a frame already
+released or cancel an admitted storage operation. A client that loses the
+reply should retry the same operation with its original ID and current
+credentials. Local bridges use their own process identity checks.
+
 ## Local session context
 
 [Context observation](context.md) is on by default. Senate reads metadata

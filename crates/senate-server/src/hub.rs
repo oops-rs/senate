@@ -81,7 +81,7 @@ pub const BROADCAST_CAPACITY: usize = 4096;
 /// the client replays from its `Last-Event-ID`).
 pub const STREAM_BUFFER: usize = 1024;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn log_error(error: LogError) -> HubError {
     match error {
@@ -2137,7 +2137,12 @@ impl ServerHub {
     async fn commit(&self, event: NewEvent) -> Result<Appended, HubError> {
         let committee = event.committee.clone();
         self.ask_writer(&committee, |reply| {
-            CommitteeMsg::Append(Box::new(event.clone()), None, reply)
+            CommitteeMsg::Append(
+                Box::new(event.clone()),
+                None,
+                crate::auth::Proof::current(),
+                reply,
+            )
         })
         .await?
         .map_err(log_error)
@@ -2156,6 +2161,7 @@ impl ServerHub {
             CommitteeMsg::Append(
                 Box::new(event.clone()),
                 Some((head, lease_until, guard.clone())),
+                crate::auth::Proof::current(),
                 reply,
             )
         })

@@ -245,6 +245,11 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .fallback(|| async { ApiFailure::not_found("no such route") })
         .method_not_allowed_fallback(|| async { ApiFailure::method_not_allowed() })
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| {
+                crate::auth::request(next.run(req))
+            },
+        ))
         // Outermost, so errors and fallbacks carry it too.
         .layer(map_response_with_state(epoch, stamp_epoch))
         // Outside even that: the epoch header is set before the body is
@@ -299,9 +304,7 @@ impl FromRequestParts<AppState> for Person {
             // An order intake capability is good for its intake alone.
             .filter(|token| !token.starts_with(senate_core::standing_order::ORDER_TOKEN_PREFIX))
             .ok_or_else(refused)?;
-        state
-            .auth
-            .authenticate(token)
+        crate::auth::Proof::identify(&state.auth, &state.hub, token)
             .await
             .map(Person)
             .ok_or_else(refused)

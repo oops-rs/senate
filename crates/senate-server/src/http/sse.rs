@@ -235,8 +235,16 @@ pub(crate) fn feed(
         ping,
         office,
     };
-    futures::stream::unfold(feed, |mut feed| async move {
+    // Response bodies are polled outside the request scope. Keep the
+    // original identity through backlog, live events and idle pings.
+    let proof = crate::auth::Proof::current();
+    futures::stream::unfold((feed, proof), |(mut feed, proof)| async move {
         let frame = feed.next().await?;
-        Some((Ok(frame), feed))
+        if let Some(auth) = &proof
+            && !auth.valid(|| feed.hub.roster_now()).await
+        {
+            return None;
+        }
+        Some((Ok(frame), (feed, proof)))
     })
 }

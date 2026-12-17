@@ -81,6 +81,7 @@ pub(crate) enum CommitteeMsg {
             chrono::DateTime<chrono::Utc>,
             crate::hub::DecisionGuard,
         )>,
+        Option<Arc<crate::auth::Proof>>,
         RpcReplyPort<Result<Appended, LogError>>,
     ),
     SetChair {
@@ -1100,7 +1101,7 @@ impl Actor for CommitteeActor {
         state: &mut CommitteeState,
     ) -> Result<(), ActorProcessingErr> {
         match message {
-            CommitteeMsg::Append(event, expected, reply) => {
+            CommitteeMsg::Append(event, expected, proof, reply) => {
                 // Serialized with all committee appends. A lost store reply can
                 // leave the fan-out watermark behind the durable head.
                 if let Some((expected, lease_until, _)) = &expected {
@@ -1190,6 +1191,27 @@ impl Actor for CommitteeActor {
                 // between the check and the commit.
                 if let Err(error) = state.check_proposal_thread(&event).await {
                     reply_or_log(reply, Err(error));
+                    return Ok(());
+                }
+                // Last admission point before handing off to storage. Once
+                // handed off, revocation or client cancellation cannot undo
+                // an append that may already have become durable.
+                if let Some(proof) = proof
+                    && !proof.valid(|| state.args.seats.snapshot()).await
+                {
+                    reply_or_log(reply, Err(LogError::Invalid(crate::auth::REVOKED.into())));
+                    return Ok(());
+                }
+                // An asynchronous verifier can consume the remainder of a lease.
+                if let Some((_, lease_until, _)) = &expected
+                    && senate_log::now() >= *lease_until
+                {
+                    reply_or_log(
+                        reply,
+                        Err(LogError::Invalid(
+                            "task lease expired while waiting for the writer".into(),
+                        )),
+                    );
                     return Ok(());
                 }
                 // An event written as an agent is its seat too: the first
