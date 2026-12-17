@@ -129,17 +129,23 @@ fn codex_scope(f: &Fixture) -> Vec<Op> {
 }
 
 fn codex_headerless(f: &Fixture) -> Vec<Op> {
-    let message = |thread: &str, text: &str| {
-        codex(
-            json!({"type": "message", "role": "user", "thread_id": thread,
-            "content": [{"type": "input_text", "text": text}]}),
-        )
+    let message = |thread: Option<&str>, text: &str| {
+        let mut row = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]});
+        if let Some(thread) = thread {
+            row["thread_id"] = json!(thread);
+        }
+        codex(row)
     };
+    // No header. A foreign thread comes first, so adopting the first-seen
+    // thread hides this session. Scoping by the registered session keeps
+    // its own and unscoped rows and drops the others.
     std::fs::write(&f.path, "").unwrap();
     vec![Op::Rows(vec![
-        message("thread-a", "first thread A"),
-        message("thread-b", "THREAD-B prompt"),
-        message("thread-a", "second thread A"),
+        message(Some("thread-a"), "FOREIGN first thread A"),
+        message(Some(ID), "own thread prompt"),
+        message(Some("thread-b"), "FOREIGN thread B"),
+        message(None, "unscoped prompt"),
+        message(Some("thread-a"), "FOREIGN second thread A"),
     ])]
 }
 
