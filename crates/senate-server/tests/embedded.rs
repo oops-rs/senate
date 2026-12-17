@@ -658,6 +658,157 @@ async fn a_subscription_delivers_then_ends_when_the_bearer_is_revoked() {
     }
 }
 
+/// A log where Bob seats `codex` in the open committee, `codex` speaks, Bob
+/// unseats it and writes after; when `rejoined`, Bob seats it again and it
+/// speaks once more.
+async fn with_an_unseating(store: Arc<dyn LogStore>, rejoined: bool) -> Arc<dyn LogStore> {
+    use senate_core::CommitteeSeatAction::{Join, Unseat};
+    let change = |action, id| {
+        senate_core::CommitteeSeatChange {
+            senator: "codex".parse().unwrap(),
+            action,
+            by: name("bob"),
+        }
+        .event(open(), EventId::derived(0, id))
+    };
+    let mut events = vec![
+        change(Join, "embedded-test:codex:join"),
+        note(open(), "codex", "seated"),
+        change(Unseat, "embedded-test:codex:unseat"),
+        note(open(), "bob", "after the unseating"),
+    ];
+    if rejoined {
+        events.push(change(Join, "embedded-test:codex:rejoin"));
+        events.push(note(open(), "codex", "back"));
+    }
+    for event in events {
+        store.append(event).await.unwrap();
+    }
+    store
+}
+
+/// What a stream as `codex` from the start said up to `codex`'s last note,
+/// or its refusal.
+type Unseated = Result<Vec<Said>, (u16, String, String)>;
+
+fn last(said: &Said) -> bool {
+    matches!(said, Said::Event(_, body) if body == "back")
+}
+
+async fn embedded_unseated(store: Arc<dyn LogStore>) -> Unseated {
+    let senate = start_embedded(store, Directory::new()).await;
+    let query = StreamQuery {
+        after: Seq(0),
+        senator: Some("codex".parse().unwrap()),
+    };
+    let subscribed = senate
+        .client()
+        .subscribe(&Credentials::bearer(BOB), &open(), query, false)
+        .await;
+    let result = match subscribed {
+        Ok(mut stream) => {
+            let mut seen = Vec::new();
+            while let Some(said) = next_said(&mut stream).await {
+                let done = last(&said);
+                seen.push(said);
+                if done {
+                    break;
+                }
+            }
+            Ok(seen)
+        }
+        Err(refused) => Err((
+            refused.status(),
+            refused.code().to_owned(),
+            refused.message().to_owned(),
+        )),
+    };
+    senate.shutdown().await.unwrap();
+    result
+}
+
+#[cfg(feature = "http")]
+async fn http_unseated(store: Arc<dyn LogStore>) -> Unseated {
+    let server = start_http(store, Directory::new()).await;
+    let response = server.try_stream(BOB, Some("codex"), Some(0), None).await;
+    let result = if response.status().is_success() {
+        let mut stream = common::Sse(Box::pin(eventsource_stream::Eventsource::eventsource(
+            response.bytes_stream(),
+        )));
+        let mut seen = Vec::new();
+        while let Some(frame) = tokio::time::timeout(WAIT, stream.frame())
+            .await
+            .expect("timed out waiting for a frame")
+        {
+            let said = match frame {
+                common::Frame::Office(office) => Said::Office(office),
+                common::Frame::Event(event) => Said::Event(event.seq, event.body),
+                common::Frame::Ping(_) => continue,
+            };
+            let done = last(&said);
+            seen.push(said);
+            if done {
+                break;
+            }
+        }
+        Ok(seen)
+    } else {
+        let status = response.status().as_u16();
+        let body: senate_core::api::ApiError = response.json().await.unwrap();
+        Err((status, body.code, body.message))
+    };
+    server.running.shutdown().await.unwrap();
+    result
+}
+
+/// A named stream for an agent unseated in the log is refused at open; one
+/// for an agent seated again reads the earlier unseating as history. Both
+/// transports agree, over memory and SQLite.
+#[tokio::test]
+async fn a_named_subscription_follows_its_agents_unseating() {
+    let dir = tempfile::tempdir().unwrap();
+    let refused: Unseated = Err((
+        400,
+        "bad_request".into(),
+        "codex must explicitly join refund-v2 before connecting".into(),
+    ));
+    let rejoined: Unseated = Ok(vec![
+        Said::Office(None),
+        Said::Event(Seq(1), String::new()),
+        Said::Event(Seq(2), "seated".into()),
+        Said::Event(Seq(3), String::new()),
+        Said::Event(Seq(4), "after the unseating".into()),
+        Said::Event(Seq(5), String::new()),
+        Said::Event(Seq(6), "back".into()),
+    ]);
+    for (again, expected) in [(false, refused), (true, rejoined)] {
+        let file = |transport: &str| format!("{transport}-{again}.db");
+        assert_eq!(
+            embedded_unseated(with_an_unseating(memory().await, again).await).await,
+            expected
+        );
+        assert_eq!(
+            embedded_unseated(
+                with_an_unseating(sqlite(&dir, &file("embedded")).await, again).await
+            )
+            .await,
+            expected
+        );
+        #[cfg(feature = "http")]
+        {
+            assert_eq!(
+                http_unseated(with_an_unseating(memory().await, again).await).await,
+                expected
+            );
+            assert_eq!(
+                http_unseated(with_an_unseating(sqlite(&dir, &file("http")).await, again).await)
+                    .await,
+                expected
+            );
+        }
+    }
+}
+
 /// The embedded start binds nothing: it succeeds while the configured
 /// listen address is held, where a listening start cannot.
 #[tokio::test]
