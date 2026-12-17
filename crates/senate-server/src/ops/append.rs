@@ -169,6 +169,7 @@ pub(crate) async fn append(
             reject_speaker_keys(&event)?;
         }
     }
+    check_self_request(state, &event).await?;
     check_memory(&roster, sender, &event)?;
     check_duty(state, &roster, sender, &event).await?;
     check_batch_plan(state, &roster, sender, &event).await?;
@@ -1306,6 +1307,24 @@ async fn written_by_chair(state: &Context, event: &NewEvent) -> Result<bool, Api
         return Ok(false);
     }
     is_current_chair(state, &event.committee, &event.from).await
+}
+
+/// A request to oneself is only a chair's delegation mandate: one new
+/// request, to the chair alone, while it still chairs the committee.
+async fn check_self_request(state: &Context, event: &NewEvent) -> Result<(), ApiFailure> {
+    if !senate_core::delegation::is_self_request(&event.kind, &event.from, &event.to) {
+        return Ok(());
+    }
+    if event.to.len() != 1
+        || event.thread.is_some()
+        || event.on_behalf_of.is_some()
+        || !is_current_chair(state, &event.committee, &event.from).await?
+    {
+        return Err(ApiFailure::forbidden(
+            "only the current chair may send a request to itself, as one new request for its delegation mandate",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `who` is `committee`'s chair now.

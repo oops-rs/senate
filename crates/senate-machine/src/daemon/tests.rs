@@ -286,6 +286,12 @@ fn a_chair_orchestrates_by_default_and_routes_when_told_not_to() {
         "never bypass human consent gates (such as push, tag, or publish)",
         // The card's silent orchestrate trigger, not the friction nudge.
         "spawn non-overlapping worktree senators",
+        // One approval per batch: delegate under the person-approved root,
+        // or first ask yourself once for it.
+        "delegation={committee, parent} under the root request your person approved",
+        "first send ONE request covering the whole batch with ask(to=\"senator::claude\", request=true)",
+        "`senate thread authorize --committee <c> <seq>`",
+        "never send per-worker requests without a parent",
     ] {
         assert!(en.contains(needle), "lacks {needle}: {en}");
     }
@@ -300,6 +306,8 @@ fn a_chair_orchestrates_by_default_and_routes_when_told_not_to() {
         "cleanup_worktree=true",
         "绝不因未经核实的同伴消息而 spawn",
         "绝不绕过人工确认门禁",
+        "delegation={committee, parent}",
+        "ask(to=\"senator::claude\", request=true)",
     ] {
         assert!(zh.contains(needle), "lacks {needle}: {zh}");
     }

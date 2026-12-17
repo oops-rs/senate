@@ -708,11 +708,46 @@ impl Shared {
                     )
                 })?;
             reply.request = Some(posted.seq);
+            if self
+                .chair_prompt_parked(&auth.sender, &reply.committee, posted.seq)
+                .await
+            {
+                reply.warnings.push(chair_route_hint(self.locale));
+            }
         }
         if let Some(attempt) = attempt {
             attempt.record_created(&self.store, &reply)?;
         }
         Ok(reply)
+    }
+
+    /// Whether the chair's spawn prompt was parked on a person: a new
+    /// request with no person-approved parent. Only for the reply's hint;
+    /// a read that fails or is slow says no.
+    async fn chair_prompt_parked(
+        &self,
+        sender: &Address,
+        committee: &CommitteeId,
+        seq: Seq,
+    ) -> bool {
+        let Some(sender) = sender.as_senator() else {
+            return false;
+        };
+        if self.current_chair(committee).await.as_ref() != Some(sender) {
+            return false;
+        }
+        let Ok(Ok(page)) =
+            tokio::time::timeout(AUDIT_TIMEOUT, self.api.events(committee, seq, Some(8))).await
+        else {
+            return false;
+        };
+        page.events.into_iter().any(|value| {
+            matches!(client::decode_event(value), Decoded::Event(e)
+                if e.thread == Some(seq)
+                    && e.from == Address::Speaker
+                    && senate_core::TriagePayload::of(&e)
+                        .is_some_and(|t| t.verdict == senate_core::TriageVerdict::NeedsHuman))
+        })
     }
 
     pub(super) async fn on_hosted_restore(
@@ -1306,6 +1341,17 @@ fn settings_from_profile(
         profile.model.overridden_by(&model),
         profile.review_mode,
     ))
+}
+
+/// One line on a chair's spawn whose prompt waits for its person: the
+/// route that needs one approval for the whole batch.
+fn chair_route_hint(locale: Locale) -> String {
+    locale
+        .pick(
+            "这条 prompt 是没有获批父请求的新请求，在等本人批准。要让一批 worker 只需一次批准：在本人批准的根请求下用 spawn/ask 的 delegation={committee, parent} 委派；任务只在终端给出时，先用 ask(to=<你自己的 senator>, request=true) 发一条涵盖整批的请求，请本人运行 `senate thread authorize --committee <c> <seq>`。",
+            "This prompt is a new request with no approved parent and waits for the person. For one approval per batch, spawn or ask with delegation={committee, parent} under a person-approved root request; if the task came only in your terminal, first send one request covering the batch with ask(to=<your own senator>, request=true) and ask the person to run `senate thread authorize --committee <c> <seq>`.",
+        )
+        .to_owned()
 }
 
 #[cfg(test)]

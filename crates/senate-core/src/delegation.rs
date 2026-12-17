@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Address, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Name, SenatorName, Seq,
+    Address, Event, EventId, ExecutionAuthMode, ExecutionAuthPayload, Kind, Name, SenatorName, Seq,
 };
 
 /// Display-only link, also present on a child that still needs approval.
@@ -59,6 +59,14 @@ pub struct DelegationPermit {
     pub owner: Name,
     pub seat: SenatorName,
     pub expires_at: DateTime<Utc>,
+}
+
+/// A request a senator addressed only to itself: how a chair whose task
+/// came from its terminal files the one mandate its person authorizes
+/// before it delegates. The server admits one only from the current chair
+/// as a new root; only the chair's owner in person may decide it.
+pub fn is_self_request(kind: &Kind, from: &Address, to: &[Address]) -> bool {
+    *kind == Kind::Request && from.as_senator().is_some() && to.contains(from)
 }
 
 pub fn grant_id(event: &Event) -> Option<EventId> {

@@ -1080,6 +1080,63 @@ async fn ask_refuses_recipients_that_would_never_answer() {
     h.stop().await;
 }
 
+/// A seat asks itself only as the chair, once, with `request: true`: the
+/// mandate its person approves before it delegates. A member, a question,
+/// a follow-up or a request to itself and another is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_chair_files_one_request_to_itself() {
+    let mut h = Harness::new().await;
+    h.start().await;
+    h.server.seat("codex", "alice");
+    let wd = h.workdir("a", Some("refund-v2"));
+    h.hook(HookKind::SessionStart, "a1", &wd, None).await;
+    let me = claude("alice");
+    let ask = |to: Vec<Address>, request: bool, thread: Option<Seq>| Request::Ask {
+        session: selector("a1"),
+        to,
+        body: "split refunds into SDK and GUI work".into(),
+        refs: None,
+        id: None,
+        request,
+        thread,
+    };
+    let call = |r: Request| {
+        let socket = h.socket();
+        async move {
+            ipc::request::<Posted>(&socket, &r, Duration::from_secs(1), Duration::from_secs(5))
+                .await
+        }
+    };
+    let refused = |r: &Result<Posted, ClientError>| matches!(r, Err(ClientError::Remote(e)) if e.code == "bad_request" && e.message.contains("only the chair"));
+    let before = h.server.events("refund-v2").len();
+    let r = call(ask(vec![me.clone()], true, None)).await;
+    assert!(refused(&r), "a member: {r:?}");
+
+    h.server.state.inner.lock().unwrap().chair = Some((path("claude"), true));
+    for (to, request) in [
+        (vec![me.clone()], false),
+        (vec![me.clone(), senator("codex")], true),
+    ] {
+        let r = call(ask(to.clone(), request, None)).await;
+        assert!(refused(&r), "{to:?} {request}: {r:?}");
+    }
+    assert_eq!(h.server.events("refund-v2").len(), before, "nothing posted");
+
+    let mandate = call(ask(vec![me.clone()], true, None)).await.unwrap();
+    let root = h.server.last_event("refund-v2");
+    assert_eq!(
+        (root.seq, root.kind, root.thread),
+        (mandate.seq, Kind::Request, None)
+    );
+    assert_eq!(
+        (root.from.clone(), root.to.clone()),
+        (me.clone(), vec![me.clone()])
+    );
+    let r = call(ask(vec![me], true, Some(mandate.seq))).await;
+    assert!(refused(&r), "a follow-up: {r:?}");
+    h.stop().await;
+}
+
 /// A resent ask or answer carrying the same id is posted once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resent_request_with_the_same_id_posts_once() {

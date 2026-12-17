@@ -198,6 +198,15 @@ pub fn deterministic_root_triage(
     if !is_triage_candidate(event, roster) {
         return None;
     }
+    // A chair's mandate request to itself waits for its person: no
+    // own-agent rule, seat grant or Speaker judgment releases it.
+    if crate::delegation::is_self_request(&event.kind, &event.from, &event.to) {
+        return Some(ruled_triage(
+            TriageVerdict::NeedsHuman,
+            RULE_REQUEST,
+            request_rule_reason(locale),
+        ));
+    }
     if let Some(asker) = human_request_caller(
         &event.from,
         event.on_behalf_of.as_ref(),

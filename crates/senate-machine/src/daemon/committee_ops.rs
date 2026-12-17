@@ -285,11 +285,21 @@ impl Shared {
         routing::check_ask_recipients(&to, &self.people(), self.locale)
             .map_err(IpcError::bad_request)?;
         let me = Address::senator(&session.agent);
-        if to.contains(&me) {
+        // The one exception: the chair files a single request to itself,
+        // the mandate its person authorizes before it delegates. The server
+        // checks the chair again, and only that person can release it.
+        let mandate = request
+            && thread.is_none()
+            && to == [me.clone()]
+            && self.current_chair(&committee).await.as_ref() == Some(&session.agent);
+        if to.contains(&me) && !mandate {
             return Err(IpcError::bad_request(match self.locale {
-                Locale::Zh => format!("{} 就是这个会话自己；请问队友的 agent", me.in_text()),
+                Locale::Zh => format!(
+                    "{} 就是这个会话自己；请问队友的 agent（只有 chair 可以给自己发一条 request=true 的新请求，向本人申请委派授权）",
+                    me.in_text()
+                ),
                 Locale::En => format!(
-                    "{} is this session's own agent; ask a teammate's agent instead",
+                    "{} is this session's own agent; ask a teammate's agent instead (only the chair may send itself one new request=true request, to ask its person for a delegation mandate)",
                     me.in_text()
                 ),
             }));

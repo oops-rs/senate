@@ -491,6 +491,17 @@ limits which requests Senate can deliver. The chair is responsible for
 keeping the work within the approved goal. Senate does not interpret the
 prompt or restrict a worker's operating system or development tools.
 
+A chair whose task came only from its terminal has no request to approve.
+It files one with MCP `ask(to="senator::<chair>", request=true)` covering
+the whole batch. This is the only request a seat may address to itself.
+The server admits it only as a new root from the current chair, triage
+always parks it on the chair's owner, and only that person, acting as
+themselves on the committee, can approve or refuse it. A Desk Secretary
+proxy, a forward, a seat grant and the Speaker cannot. Approval also
+requires the sender to still chair the committee. The root itself is
+never pushed back to the chair. The chair receives the approval note,
+which states the budget.
+
 Read the parent with `senate thread 42 --committee ledger`. Each child has
 a linked usage note with its worker, child sequence, used and remaining
 slots at submission. These notes and the child's `meta.delegation` label

@@ -878,3 +878,214 @@ async fn an_unjoined_chair_still_takes_a_direct_approval_and_delegates_once_join
     let child = post(&s, &req).await.event;
     assert!(active(&s, &child).await);
 }
+
+/// The chair's own request for a mandate, filed when its task came only
+/// from its terminal.
+fn mandate() -> NewEvent {
+    NewEvent::new(
+        committee(),
+        Kind::Request,
+        agent_addr("lead"),
+        "split refunds into SDK and GUI work",
+    )
+    .to(agent_addr("lead"))
+}
+
+#[tokio::test]
+async fn a_chairs_own_mandate_parks_until_its_person_approves_then_delegates() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    // A seat grant that covers Alice's agents asking the chair does not
+    // release the chair's request to itself.
+    let grant = NewEvent::new(committee(), Kind::Note, person_addr("alice"), "grant").with_meta(
+        meta::SEAT_GRANT,
+        json!({
+            "committee":committee(),"target_seat":"lead","granted_by":"alice","grantee":"alice","include_their_agents":true
+        }),
+    );
+    post(&s, &grant).await;
+    let root = post(&s, &mandate()).await.event;
+    parked(&s, &root).await;
+    let thread = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    assert!(
+        !thread
+            .iter()
+            .filter_map(TriagePayload::of)
+            .any(|t| t.verdict == TriageVerdict::Agent),
+        "{thread:?}"
+    );
+
+    let decision = post(&s, &approval(root.seq)).await.event;
+    assert_eq!(decision.to, vec![agent_addr("lead")]);
+    assert!(decision.meta.contains_key(meta::DELEGATION_BUDGET));
+    assert!(s.heartbeat(ALICE, "fresh").await.status().is_success());
+    for (slot, worker) in [(0, "existing"), (1, "fresh")] {
+        let child = post(&s, &assign(root.seq, worker, "test")).await.event;
+        assert_eq!(child.meta["delegation"]["slot"], slot);
+        assert_eq!(
+            child.meta[meta::EXECUTION_AUTH]["mode"]["kind"],
+            "delegated"
+        );
+        assert!(active(&s, &child).await);
+        let child_thread = s.running.hub.thread(&committee(), child.seq).await.unwrap();
+        assert!(
+            !child_thread
+                .iter()
+                .filter_map(TriagePayload::of)
+                .any(|t| t.verdict == TriageVerdict::NeedsHuman),
+            "no second approval: {child_thread:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_the_current_chair_files_one_new_request_to_itself() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    let member = NewEvent::new(committee(), Kind::Request, agent_addr("existing"), "x")
+        .to(agent_addr("existing"));
+    let with_other = mandate().to(agent_addr("existing"));
+    let root = post(&s, &mandate()).await.event;
+    let follow_up = mandate().in_thread(root.seq);
+    for bad in [member, with_other, follow_up] {
+        assert_eq!(
+            s.post_event(ALICE, &bad).await.status(),
+            StatusCode::FORBIDDEN,
+            "{bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_chairs_mandate_lapses() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    // Replaced before approval: the person cannot approve it.
+    let early = post(&s, &mandate()).await.event;
+    let approved = post(&s, &mandate()).await.event;
+    post(&s, &approval(approved.seq)).await;
+    let child = post(&s, &assign(approved.seq, "existing", "test"))
+        .await
+        .event;
+    assert!(active(&s, &child).await);
+    s.running
+        .hub
+        .set_chair(&committee(), path("existing"))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.post_event(ALICE, &approval(early.seq)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    // Replaced after approval: nothing more under it, nothing pending.
+    assert!(!active(&s, &child).await);
+    assert!(
+        !s.post_event(ALICE, &assign(approved.seq, "fresh", "more"))
+            .await
+            .status()
+            .is_success()
+    );
+    // The old chair can no longer file one either.
+    assert_eq!(
+        s.post_event(ALICE, &mandate()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn a_refused_or_revoked_mandate_delivers_nothing() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    let refused = post(&s, &mandate()).await.event;
+    post(
+        &s,
+        &command(
+            refused.seq,
+            person_addr("alice"),
+            json!({"action":"authorize","refuse":true}),
+        ),
+    )
+    .await;
+    assert!(
+        !s.post_event(ALICE, &assign(refused.seq, "existing", "test"))
+            .await
+            .status()
+            .is_success()
+    );
+
+    let root = post(&s, &mandate()).await.event;
+    post(&s, &approval(root.seq)).await;
+    let child = post(&s, &assign(root.seq, "existing", "test")).await.event;
+    assert!(active(&s, &child).await);
+    post(
+        &s,
+        &command(
+            root.seq,
+            person_addr("alice"),
+            json!({"action":"revoke_delegation"}),
+        ),
+    )
+    .await;
+    assert!(!active(&s, &child).await);
+    assert!(
+        !s.post_event(ALICE, &assign(root.seq, "existing", "again"))
+            .await
+            .status()
+            .is_success()
+    );
+}
+
+#[tokio::test]
+async fn no_proxy_or_other_committee_decides_a_chairs_mandate() {
+    let s = start(Arc::new(MemoryStore::new())).await;
+    let route = senate_core::api::secretaries_of_path(&path("alice"));
+    let response = s
+        .request(Method::PUT, &route, ALICE)
+        .json(&json!({
+            "secretaries": ["existing"],
+            "execution_proxies": [{"secretary": "existing", "expires_at": null}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let by_proxy = |seq| {
+        command(
+            seq,
+            agent_addr("existing"),
+            json!({"action":"authorize","refuse":false}),
+        )
+    };
+    // The same proxy can approve an ordinary request to the chair.
+    let ordinary = parent(&s).await;
+    post(&s, &by_proxy(ordinary.seq)).await;
+
+    let root = post(&s, &mandate()).await.event;
+    assert_eq!(
+        s.post_event(ALICE, &by_proxy(root.seq)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let elsewhere = s
+        .request(
+            Method::POST,
+            &senate_core::api::events_path(&committee()),
+            ALICE,
+        )
+        .header(senate_core::api::CALLER_COMMITTEE_HEADER, "commons")
+        .json(&approval(root.seq))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
+    let thread = s.running.hub.thread(&committee(), root.seq).await.unwrap();
+    assert!(
+        !thread
+            .iter()
+            .any(|e| ExecutionAuthPayload::grant_of(e).is_some()),
+        "{thread:?}"
+    );
+    // Its person still can.
+    assert!(
+        post(&s, &approval(root.seq))
+            .await
+            .event
+            .meta
+            .contains_key(meta::DELEGATION_BUDGET)
+    );
+}

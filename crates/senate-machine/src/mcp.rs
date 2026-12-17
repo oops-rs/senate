@@ -218,8 +218,12 @@ impl DelegationParams {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct AskParams {
-    /// Use the parent chair request’s budget for one local worker.
-    /// Requests beyond the limit need a separate human decision.
+    /// Chair only: use the budget of a root request to you that your person
+    /// approved (`senate thread authorize`) for one local worker, with no
+    /// further approval. With no such request (task given only in your
+    /// terminal), first `ask` yourself once with `request: true` for the
+    /// whole batch and have your person authorize it. Requests beyond the
+    /// limit need a separate human decision.
     #[serde(default)]
     pub delegation: Option<DelegationParams>,
     /// Who to ask: `senator::codex`, `codex` or `senator::*`;
@@ -705,8 +709,13 @@ fn stop_request(
 #[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars", inline)]
 struct SpawnLaunchParams {
-    /// Submit the prompt against the parent budget after normal spawn
-    /// admission. This grants no authority to start or appoint a session.
+    /// Chair only: submit the prompt under a root request to you that your
+    /// person approved (`senate thread authorize`), using its budget, so the
+    /// worker needs no approval of its own. Without one, a prompt waits for
+    /// the person. If the task came only in your terminal, first `ask`
+    /// yourself once with `request: true` for the whole batch and have your
+    /// person authorize it. This grants no authority to start or appoint a
+    /// session.
     #[serde(default)]
     delegation: Option<DelegationParams>,
     /// Isolated worktree name under the configured worktree root.

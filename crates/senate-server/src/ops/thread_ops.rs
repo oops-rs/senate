@@ -91,6 +91,7 @@ async fn apply(
     {
         return Err(ApiFailure::forbidden("delegation requires a local root"));
     }
+    check_mandate_decision(state, &roster, person, caller, &root, &operation, human).await?;
     let from = command.from;
     let result = match operation {
         ThreadOperation::Forward { to, note, .. } => {
@@ -300,6 +301,48 @@ async fn require_thread_editor(
     Err(ApiFailure::forbidden(
         "only a participant or a person can update this thread",
     ))
+}
+
+/// A chair's request to itself is the mandate its person authorizes before
+/// it delegates. Only that person, in person and locally, decides it: no
+/// Desk Secretary proxy or Speaker forward authorizes it. Approval also
+/// needs the sender to chair the committee still.
+async fn check_mandate_decision(
+    state: &Context,
+    roster: &Roster,
+    person: &Person,
+    caller: Option<&CommitteeId>,
+    root: &Event,
+    operation: &ThreadOperation,
+    human: bool,
+) -> Result<(), ApiFailure> {
+    if !senate_core::delegation::is_self_request(&root.kind, &root.from, &root.to)
+        || !operation.requires_execution_authority()
+        || matches!(operation, ThreadOperation::RevokeDelegation)
+    {
+        return Ok(());
+    }
+    let owner = root
+        .from
+        .as_senator()
+        .and_then(|chair| roster.owner_of(chair));
+    if !matches!(
+        operation,
+        ThreadOperation::Authorize { .. } | ThreadOperation::ConfirmAuthorization { .. }
+    ) || !human
+        || caller.is_some_and(|c| c != &root.committee)
+        || owner != Some(&person.0)
+    {
+        return Err(ApiFailure::forbidden(
+            "only the chair's own person decides its mandate request",
+        ));
+    }
+    if !matches!(operation, ThreadOperation::Authorize { refuse: true })
+        && !is_current_chair(state, &root.committee, &root.from).await?
+    {
+        return Err(ApiFailure::forbidden(crate::delegation::LAPSED));
+    }
+    Ok(())
 }
 
 fn execution_authority(
